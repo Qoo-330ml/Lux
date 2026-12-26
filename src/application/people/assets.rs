@@ -167,68 +167,83 @@ impl PeopleService {
             return Err(PeopleError::InvalidComponent(name.to_owned()));
         }
         let people_root = metadata_root(&self.config_dir).join(LEGACY_PEOPLE_DIR);
-        let mut buckets = match fs::read_dir(&people_root).await {
+        let Some(root_metadata) = safe_metadata(&people_root).await? else {
+            return Ok(None);
+        };
+        if !root_metadata.is_dir() {
+            return Err(PeopleError::Io {
+                path: people_root,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    "people metadata root is not a directory",
+                ),
+            });
+        }
+        let prefix = format!("{}-", readable_component(name));
+        let bucket = person_name_bucket(name);
+        for bucket_path in [
+            people_root.join(&bucket),
+            people_root.join("person").join(&bucket),
+        ] {
+            if let Some(image) = self
+                .find_profile_image_in_bucket(&bucket_path, &prefix)
+                .await?
+            {
+                return Ok(Some(image));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_profile_image_in_bucket(
+        &self,
+        bucket_path: &Path,
+        prefix: &str,
+    ) -> Result<Option<PersonImage>, PeopleError> {
+        if safe_metadata(bucket_path)
+            .await?
+            .is_none_or(|metadata| !metadata.is_dir())
+        {
+            return Ok(None);
+        }
+        let mut persons = match fs::read_dir(bucket_path).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {
                 return Err(PeopleError::Io {
-                    path: people_root,
+                    path: bucket_path.to_owned(),
                     source,
                 });
             }
         };
-        let prefix = format!("{}-", readable_component(name));
-        while let Some(bucket) = buckets
+        while let Some(person) = persons
             .next_entry()
             .await
             .map_err(|source| PeopleError::Io {
-                path: people_root.clone(),
+                path: bucket_path.to_owned(),
                 source,
             })?
         {
-            let bucket_path = bucket.path();
-            if safe_metadata(&bucket_path)
+            let file_name = person.file_name();
+            let Some(person_name) = file_name.to_str() else {
+                continue;
+            };
+            if !person_name.starts_with(prefix) {
+                continue;
+            }
+            let person_path = person.path();
+            if safe_metadata(&person_path)
                 .await?
                 .is_none_or(|metadata| !metadata.is_dir())
             {
                 continue;
             }
-            let mut persons =
-                fs::read_dir(&bucket_path)
-                    .await
-                    .map_err(|source| PeopleError::Io {
-                        path: bucket_path.clone(),
-                        source,
-                    })?;
-            while let Some(person) =
-                persons
-                    .next_entry()
-                    .await
-                    .map_err(|source| PeopleError::Io {
-                        path: bucket_path.clone(),
-                        source,
-                    })?
-            {
-                let person_path = person.path();
-                if safe_metadata(&person_path)
-                    .await?
-                    .is_none_or(|metadata| !metadata.is_dir())
+            for extension in PROFILE_EXTENSIONS {
+                if let Some(image) =
+                    image_from_path(&person_path.join(format!("{PERSON_IMAGE}.{extension}")))
+                        .await?
                 {
-                    continue;
-                }
-                let Some(person_name) = person.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if !person_name.starts_with(&prefix) {
-                    continue;
-                }
-                for extension in PROFILE_EXTENSIONS {
-                    if let Some(image) =
-                        image_from_path(&person_path.join(format!("{PERSON_IMAGE}.{extension}")))
-                            .await?
-                    {
-                        return Ok(Some(image));
-                    }
+                    return Ok(Some(image));
                 }
             }
         }
@@ -530,6 +545,13 @@ impl PeopleService {
     }
 }
 
+fn person_name_bucket(name: &str) -> String {
+    name.chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_string())
+        .unwrap_or_else(|| "_".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +590,67 @@ mod tests {
             entries.next_entry().await.expect("person files").is_none(),
             "no profile image may be written for a rejected target"
         );
+    }
+
+    #[tokio::test]
+    async fn profile_image_for_name_scans_only_target_bucket_and_filters_prefix_before_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config_dir = directory.path().to_owned();
+        let service = PeopleService::new(config_dir.clone());
+        let people_root = metadata_root(&config_dir).join(LEGACY_PEOPLE_DIR);
+
+        // Target person in legacy bucket `A`.
+        let alice_dir = people_directory(&config_dir, "Alice Smith", "tmdb", "101")?;
+        tokio::fs::create_dir_all(&alice_dir).await?;
+        let alice_image = alice_dir.join("folder.png");
+        tokio::fs::write(&alice_image, b"\x89PNG\r\n\x1a\n").await?;
+
+        // Target person in canonical lux bucket `演`.
+        let actor_dir = lux_person_directory(&config_dir, "演员甲", "lux-000001")?;
+        tokio::fs::create_dir_all(&actor_dir).await?;
+        let actor_image = actor_dir.join("folder.jpg");
+        tokio::fs::write(&actor_image, &[0xff, 0xd8, 0xff]).await?;
+
+        // Place symlinks in an unrelated bucket AND as a non-matching entry inside bucket `A`.
+        // `safe_metadata` fails with `PeopleError::Symlink` if either is touched, proving that
+        // unrelated buckets are never visited and prefix filtering runs before `safe_metadata`.
+        #[cfg(unix)]
+        {
+            let outside = directory.path().join("outside");
+            tokio::fs::create_dir_all(&outside).await?;
+            tokio::fs::symlink(&outside, people_root.join("Z")).await?;
+            tokio::fs::symlink(&outside, people_root.join("A").join("Other-tmdb-202")).await?;
+        }
+
+        let found_alice = service
+            .profile_image_for_name("Alice Smith")
+            .await?
+            .ok_or("expected Alice profile image")?;
+        assert_eq!(found_alice.path, alice_image);
+        assert_eq!(found_alice.content_type, "image/png");
+
+        let found_actor = service
+            .profile_image_for_name("演员甲")
+            .await?
+            .ok_or("expected lux person profile image")?;
+        assert_eq!(found_actor.path, actor_image);
+        assert_eq!(found_actor.content_type, "image/jpeg");
+
+        // Matching prefix that is a symlink must still be rejected by `safe_metadata`.
+        #[cfg(unix)]
+        {
+            let outside = directory.path().join("outside");
+            let bucket_b = people_root.join("B");
+            tokio::fs::create_dir_all(&bucket_b).await?;
+            tokio::fs::symlink(&outside, bucket_b.join("Bob-tmdb-303")).await?;
+            let error = service
+                .profile_image_for_name("Bob")
+                .await
+                .expect_err("matching symlink entry must still be rejected");
+            assert!(matches!(error, PeopleError::Symlink(_)));
+        }
+
+        Ok(())
     }
 }

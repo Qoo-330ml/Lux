@@ -3,7 +3,8 @@ use std::{
     fmt,
     io::Cursor,
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock, RwLock},
+    time::{Duration, Instant},
 };
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -45,7 +46,15 @@ const AUTO_LIBRARY_COVER_TITLE_FONT_SIZE: f32 = 240.0;
 const AUTO_LIBRARY_COVER_SUBTITLE_FONT_SIZE: f32 = 100.0;
 const AUTO_LIBRARY_COVER_TITLE_Y: i32 = 416;
 const AUTO_LIBRARY_COVER_SUBTITLE_Y: i32 = 646;
+const KNOWN_LIBRARIES_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_CACHED_LIBRARY_IDS: usize = 4096;
 const SMILEY_SANS_FONT: &[u8] = include_bytes!("../../assets/fonts/SmileySans-Oblique.ttf");
+
+#[derive(Clone, Debug)]
+struct CachedLibraryIds {
+    ids: HashSet<LibraryId>,
+    loaded_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct LibraryCoverService {
@@ -53,7 +62,8 @@ pub struct LibraryCoverService {
     directory: PathBuf,
     metadata_directory: Option<PathBuf>,
     font_path: Option<PathBuf>,
-    generation_lock: std::sync::Arc<Semaphore>,
+    generation_lock: Arc<Semaphore>,
+    known_libraries_cache: Arc<RwLock<Option<CachedLibraryIds>>>,
 }
 
 impl LibraryCoverService {
@@ -63,7 +73,43 @@ impl LibraryCoverService {
             directory,
             metadata_directory: None,
             font_path: configured_cover_font(),
-            generation_lock: std::sync::Arc::new(Semaphore::new(1)),
+            generation_lock: Arc::new(Semaphore::new(1)),
+            known_libraries_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn invalidate_known_libraries_cache(&self) {
+        if let Ok(mut guard) = self.known_libraries_cache.write() {
+            *guard = None;
+        }
+    }
+
+    fn cached_library_id_lookup(&self, library_id: LibraryId) -> Option<bool> {
+        let guard = self.known_libraries_cache.read().ok()?;
+        let cached = guard.as_ref()?;
+        if cached.loaded_at.elapsed() >= KNOWN_LIBRARIES_CACHE_TTL {
+            return None;
+        }
+        Some(cached.ids.contains(&library_id))
+    }
+
+    fn remember_library_id(&self, library_id: LibraryId) {
+        if let Ok(mut guard) = self.known_libraries_cache.write()
+            && let Some(cached) = guard.as_mut()
+        {
+            if cached.ids.len() < MAX_CACHED_LIBRARY_IDS {
+                cached.ids.insert(library_id);
+            } else {
+                *guard = None;
+            }
+        }
+    }
+
+    fn forget_library_id(&self, library_id: LibraryId) {
+        if let Ok(mut guard) = self.known_libraries_cache.write()
+            && let Some(cached) = guard.as_mut()
+        {
+            cached.ids.remove(&library_id);
         }
     }
 
@@ -544,6 +590,8 @@ impl LibraryCoverService {
             }
         }
 
+        self.remember_library_id(library_id);
+
         Ok(StoredLibraryCover {
             path: target,
             content_type: format.content_type().to_owned(),
@@ -611,6 +659,7 @@ impl LibraryCoverService {
             let _ = fs::remove_file(&target).await;
             return Err(LibraryCoverError::GeneratedCoverRace);
         }
+        self.remember_library_id(library_id);
         Ok(StoredLibraryCover {
             path: target,
             content_type: ImageFormat::Jpeg.content_type().to_owned(),
@@ -623,9 +672,59 @@ impl LibraryCoverService {
         &self,
         library_id: LibraryId,
     ) -> Result<Option<StoredLibraryCover>, LibraryCoverError> {
-        let library_id_text = library_id.to_string();
-        let Some(library) = self.database.find_library(&library_id_text).await? else {
-            return Ok(None);
+        let library = match self.cached_library_id_lookup(library_id) {
+            Some(false) => return Ok(None),
+            Some(true) => {
+                let library_id_text = library_id.to_string();
+                match self.database.find_library(&library_id_text).await? {
+                    Some(library) => library,
+                    None => {
+                        self.forget_library_id(library_id);
+                        return Ok(None);
+                    }
+                }
+            }
+            None => {
+                let libraries = self.database.list_libraries().await?;
+                let mut ids = HashSet::with_capacity(libraries.len().saturating_add(1));
+                let mut matched = None;
+                for library in libraries {
+                    if let Ok(parsed_id) = library.id.parse::<LibraryId>() {
+                        ids.insert(parsed_id);
+                        if parsed_id == library_id {
+                            matched = Some(library);
+                        }
+                    }
+                }
+                if let Ok(global_id) =
+                    crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.parse::<LibraryId>()
+                {
+                    ids.insert(global_id);
+                }
+                let is_known = ids.contains(&library_id);
+                if ids.len() <= MAX_CACHED_LIBRARY_IDS
+                    && let Ok(mut guard) = self.known_libraries_cache.write()
+                {
+                    *guard = Some(CachedLibraryIds {
+                        ids,
+                        loaded_at: Instant::now(),
+                    });
+                }
+                if !is_known {
+                    return Ok(None);
+                }
+                match matched {
+                    Some(library) => library,
+                    None => {
+                        let library_id_text = library_id.to_string();
+                        let Some(library) = self.database.find_library(&library_id_text).await?
+                        else {
+                            return Ok(None);
+                        };
+                        library
+                    }
+                }
+            }
         };
         let Some(relative_path) = library.cover_image_path.as_deref() else {
             return Ok(None);
@@ -1408,5 +1507,69 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!visible_x.is_empty());
         assert!(visible_x.iter().sum::<u64>() / visible_x.len() as u64 > 497);
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_database_for_non_library_ids_and_tracks_newly_stored_covers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use image::{DynamicImage, ImageFormat as RasterFormat, Rgba};
+
+        use super::LibraryCoverService;
+        use crate::{
+            application::libraries::LibraryService, config::Config, domain::ids::LibraryId,
+            library::LibraryKind, storage::Database,
+        };
+
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let existing_library = libraries
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let covers =
+            LibraryCoverService::new(database.clone(), config.config_dir.join("library-covers"));
+        let media_item_id: LibraryId = uuid::Uuid::now_v7().to_string().parse()?;
+
+        // First call populates the in-memory library ID index.
+        assert!(covers.resolve(media_item_id).await?.is_none());
+
+        // A newly created library whose cover is stored while the cache is warm becomes visible
+        // immediately without waiting for the TTL to expire.
+        let new_library = libraries
+            .create_library("Series", LibraryKind::Series, false)
+            .await?;
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255])))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), RasterFormat::Png)?;
+        covers
+            .store(new_library.id, "image/png", &png_bytes)
+            .await?;
+        assert!(covers.resolve(new_library.id).await?.is_some());
+
+        // Direct SQL cover updates for an existing library remain visible immediately because the
+        // cache tracks active library IDs rather than caching negative cover-path presence.
+        let direct_cover = config.config_dir.join("library-covers/direct.png");
+        tokio::fs::write(&direct_cover, &png_bytes).await?;
+        sqlx::query(
+            "UPDATE libraries
+             SET cover_image_path = 'direct.png', cover_image_content_type = 'image/png',
+                 cover_image_size = ?, cover_image_tag = 'direct-tag'
+             WHERE id = ?",
+        )
+        .bind(png_bytes.len() as i64)
+        .bind(existing_library.id.to_string())
+        .execute(database.pool())
+        .await?;
+        assert!(covers.resolve(existing_library.id).await?.is_some());
+
+        // Closing the database proves subsequent media-item lookups take the zero-DB fast path.
+        database.close().await;
+        let another_media_item_id: LibraryId = uuid::Uuid::now_v7().to_string().parse()?;
+        assert!(covers.resolve(another_media_item_id).await?.is_none());
+        Ok(())
     }
 }

@@ -299,105 +299,10 @@ pub(in super::super) async fn emby_image(
     RawQuery(raw_query): RawQuery,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    let internal_item_id = emby_internal_id(&item_id);
-    // Emby clients describe the size they render instead of the exact variant width the Web
-    // client sends; the parsed box only ever narrows the answer to a cached variant.
-    let display = emby_handlers::EmbyImageDisplayQuery::parse(raw_query.as_deref());
-    let variant_intent = display.variant_intent();
-    let filmly_compat = state.filmly_image_compat_mode == FilmlyImageCompatMode::Compat
-        && is_filmly_image_request(&headers)
-        && query.tag.is_none();
-    let principal = match optional_emby_access_principal(&headers, &state, &query).await {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
-    // Filmly's native image loader drops Emby auth headers and image tags. Its Windows
-    // WebView can also issue the backdrop request with a browser UA, so keep the exception
-    // limited to untagged backdrop artwork; media streams and tagged images remain gated.
-    let untagged_backdrop_compat = state.filmly_image_compat_mode == FilmlyImageCompatMode::Compat
-        && principal.is_none()
-        && query.tag.is_none()
-        && normalize_image_type(&image_type) == Some("FANART");
-    let filmly_branch = (filmly_compat || untagged_backdrop_compat) && principal.is_none();
-    // One desensitized record per served image request; it reports the answer and never the
-    // caller's token, URL, query string, Cookie, IP, full User-Agent or item id.
-    let diagnostics = emby_image_diag::EmbyImageDiagnostics::for_request(
-        &headers,
-        &display,
-        &image_type,
-        query.tag.is_some(),
-        emby_image_diag::EmbyImageAuthMode::for_request(principal.is_some(), filmly_branch),
-    );
-    if normalize_image_type(&image_type) == Some("POSTER")
-        && let Some(response) = serve_emby_library_cover(
-            &state,
-            principal,
-            query.tag.as_deref(),
-            &headers,
-            &method,
-            &item_id,
-            0,
-        )
-        .await
-    {
-        return record_served_image(&diagnostics, ServedImage::uncached(response));
-    }
-    if (principal.is_some() || query.tag.is_some())
-        && let Some(response) = serve_emby_person_item_image(
-            &state,
-            &headers,
-            &method,
-            &item_id,
-            &image_type,
-            0,
-            query.tag.as_deref(),
-        )
-        .await
-    {
-        return record_served_image(&diagnostics, ServedImage::uncached(response));
-    }
-    let images = state.images();
-    if filmly_branch {
-        let response =
-            serve_filmly_compat_image(images, &headers, &method, &internal_item_id, &image_type, 0)
-                .await;
-        return record_served_image(&diagnostics, ServedImage::uncached(response));
-    }
-    let served = match principal {
-        Some(principal) => {
-            serve_image(
-                images,
-                state.image_variants(),
-                principal,
-                &headers,
-                &method,
-                ServeImageTarget {
-                    item_id: &internal_item_id,
-                    image_type: &image_type,
-                    image_index: 0,
-                },
-                variant_intent,
-            )
-            .await
-        }
-        None => {
-            serve_tagged_image(
-                images,
-                state.image_variants(),
-                &headers,
-                &method,
-                ServeTaggedImageTarget {
-                    item_id: &internal_item_id,
-                    image_type: &image_type,
-                    image_index: 0,
-                    tag: query.tag.as_deref(),
-                },
-                variant_intent,
-            )
-            .await
-        }
-    };
-    record_served_image(&diagnostics, served)
+    serve_emby_image(
+        headers, method, item_id, image_type, 0, true, query, raw_query, state,
+    )
+    .await
 }
 
 pub(in super::super) fn is_filmly_image_request(headers: &HeaderMap) -> bool {
@@ -443,7 +348,49 @@ pub(in super::super) async fn emby_image_at_index(
     let Ok(image_index) = image_index.parse::<i64>() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    serve_emby_image(
+        headers,
+        method,
+        item_id,
+        image_type,
+        image_index,
+        false,
+        query,
+        raw_query,
+        state,
+    )
+    .await
+}
+
+/// Whether an Emby path identifier has the shape of a Lux media item UUID (either hyphenated UUID
+/// or its 128-bit decimal public representation above `u64::MAX`). Small decimals (`9`, `104`),
+/// `lux-*` / `local-*` keys, and display names stay on the person-first path.
+fn emby_id_looks_like_media_item(item_id: &str) -> bool {
+    let item_id = item_id.trim();
+    if uuid::Uuid::parse_str(item_id).is_ok() {
+        return true;
+    }
+    match item_id.parse::<u128>() {
+        Ok(value) => value > u128::from(u64::MAX),
+        Err(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_emby_image(
+    headers: HeaderMap,
+    method: Method,
+    item_id: String,
+    image_type: String,
+    image_index: i64,
+    allow_untagged_backdrop_compat: bool,
+    query: EmbyTokenQuery,
+    raw_query: Option<String>,
+    state: ReadyAppState,
+) -> Response {
     let internal_item_id = emby_internal_id(&item_id);
+    // Emby clients describe the size they render instead of the exact variant width the Web
+    // client sends; the parsed box only ever narrows the answer to a cached variant.
     let display = emby_handlers::EmbyImageDisplayQuery::parse(raw_query.as_deref());
     let variant_intent = display.variant_intent();
     let filmly_compat = state.filmly_image_compat_mode == FilmlyImageCompatMode::Compat
@@ -453,7 +400,18 @@ pub(in super::super) async fn emby_image_at_index(
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
-    let filmly_branch = filmly_compat && principal.is_none();
+    let normalized_type = normalize_image_type(&image_type);
+    // Filmly's native image loader drops Emby auth headers and image tags. Its Windows
+    // WebView can also issue the backdrop request with a browser UA, so keep the exception
+    // limited to untagged backdrop artwork; media streams and tagged images remain gated.
+    let untagged_backdrop_compat = allow_untagged_backdrop_compat
+        && state.filmly_image_compat_mode == FilmlyImageCompatMode::Compat
+        && principal.is_none()
+        && query.tag.is_none()
+        && normalized_type == Some("FANART");
+    let filmly_branch = (filmly_compat || untagged_backdrop_compat) && principal.is_none();
+    // One desensitized record per served image request; it reports the answer and never the
+    // caller's token, URL, query string, Cookie, IP, full User-Agent or item id.
     let diagnostics = emby_image_diag::EmbyImageDiagnostics::for_request(
         &headers,
         &display,
@@ -461,7 +419,8 @@ pub(in super::super) async fn emby_image_at_index(
         query.tag.is_some(),
         emby_image_diag::EmbyImageAuthMode::for_request(principal.is_some(), filmly_branch),
     );
-    if normalize_image_type(&image_type) == Some("POSTER")
+    let is_poster = normalized_type == Some("POSTER");
+    if is_poster
         && let Some(response) = serve_emby_library_cover(
             &state,
             principal,
@@ -475,7 +434,11 @@ pub(in super::super) async fn emby_image_at_index(
     {
         return record_served_image(&diagnostics, ServedImage::uncached(response));
     }
-    if (principal.is_some() || query.tag.is_some())
+    let person_eligible =
+        is_poster && image_index == 0 && (principal.is_some() || query.tag.is_some());
+    let prefer_media_over_person = emby_id_looks_like_media_item(&item_id);
+    if person_eligible
+        && !prefer_media_over_person
         && let Some(response) = serve_emby_person_item_image(
             &state,
             &headers,
@@ -536,6 +499,26 @@ pub(in super::super) async fn emby_image_at_index(
             .await
         }
     };
+    let media_not_found = match principal {
+        Some(_) => served.response.status() == StatusCode::NOT_FOUND,
+        None => served.response.status() == StatusCode::UNAUTHORIZED,
+    };
+    if person_eligible
+        && prefer_media_over_person
+        && media_not_found
+        && let Some(response) = serve_emby_person_item_image(
+            &state,
+            &headers,
+            &method,
+            &item_id,
+            &image_type,
+            image_index,
+            query.tag.as_deref(),
+        )
+        .await
+    {
+        return record_served_image(&diagnostics, ServedImage::uncached(response));
+    }
     record_served_image(&diagnostics, served)
 }
 
@@ -1268,4 +1251,146 @@ async fn serve_variant_file(
             .body(body)
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emby_id_shape_distinguishes_media_uuids_from_person_identifiers() {
+        let uuid = uuid::Uuid::now_v7();
+        assert!(emby_id_looks_like_media_item(&uuid.to_string()));
+        assert!(emby_id_looks_like_media_item(&uuid.as_u128().to_string()));
+        assert!(!emby_id_looks_like_media_item("9"));
+        assert!(!emby_id_looks_like_media_item("104"));
+        assert!(!emby_id_looks_like_media_item("lux-000001"));
+        assert!(!emby_id_looks_like_media_item("local-abcdef"));
+        assert!(!emby_id_looks_like_media_item("演员甲"));
+        assert!(!emby_id_looks_like_media_item("Neo Person"));
+    }
+
+    #[tokio::test]
+    async fn emby_media_poster_bypasses_person_lookup_before_media_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            application::{
+                libraries::LibraryService, metadata::MetadataEnricher, scanner::LibraryScanner,
+                setup::SetupService,
+            },
+            auth::{emby::EmbyAuthService, sessions::WebAuthService},
+            config::Config,
+            library::LibraryKind,
+            storage::Database,
+        };
+
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let setup = SetupService::new(database.clone())?;
+        setup.complete("Admin", "Admin", "correct password").await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let media_root = temp_dir.path().join("Movies");
+        let movie_dir = media_root.join("Fast Path Movie (2026)");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::write(movie_dir.join("Fast.Path.Movie.2026.mkv"), b"movie").await?;
+        tokio::fs::write(movie_dir.join("poster.jpg"), b"\xff\xd8\xffposter").await?;
+        libraries
+            .add_root(library.id, media_root.to_str().ok_or("non-utf8 root")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        MetadataEnricher::new(database.clone())
+            .enrich_movie_library(library.id)
+            .await?;
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE sort_title = 'fast path movie'")
+                .fetch_one(database.pool())
+                .await?;
+        let public_item_id = emby_public_id(&item_id);
+
+        // Corrupt `metadata/people` so any premature person lookup would fail with 503.
+        let metadata_dir = config.config_dir.join("metadata");
+        tokio::fs::create_dir_all(&metadata_dir).await?;
+        tokio::fs::write(metadata_dir.join("people"), b"not a directory").await?;
+
+        let web_auth = WebAuthService::new(database.clone())?;
+        let emby_auth = EmbyAuthService::new(database.clone())?;
+        let session = emby_auth
+            .authenticate(
+                "Admin",
+                "correct password",
+                &crate::auth::emby::EmbyDeviceInfo {
+                    client: "LuxTest".to_owned(),
+                    device: "Mac".to_owned(),
+                    device_id: "fast-path-device".to_owned(),
+                    version: "1".to_owned(),
+                    user_id: None,
+                },
+            )
+            .await?
+            .ok_or("admin auth should succeed")?;
+        let app_state = crate::api::AppState::ready(config, database, setup, web_auth, emby_auth);
+        let state = app_state.as_ready().ok_or("app state should be ready")?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-emby-token", session.token.parse()?);
+
+        for requested_id in [item_id.as_str(), public_item_id.as_str()] {
+            let response = emby_image(
+                headers.clone(),
+                Method::GET,
+                Path((requested_id.to_owned(), "Primary".to_owned())),
+                Query(EmbyTokenQuery::default()),
+                RawQuery(None),
+                State(state.clone()),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "media item {requested_id} must resolve before person lookup"
+            );
+
+            let indexed_response = emby_image_at_index(
+                headers.clone(),
+                Method::GET,
+                Path((
+                    requested_id.to_owned(),
+                    "Primary".to_owned(),
+                    "0".to_owned(),
+                )),
+                Query(EmbyTokenQuery::default()),
+                RawQuery(None),
+                State(state.clone()),
+            )
+            .await;
+            assert_eq!(
+                indexed_response.status(),
+                StatusCode::OK,
+                "indexed media item {requested_id} must resolve before person lookup"
+            );
+        }
+
+        // Non-media person identifiers still hit the person-first path and surface the 503.
+        let person_response = emby_image(
+            headers,
+            Method::GET,
+            Path(("Neo Person".to_owned(), "Primary".to_owned())),
+            Query(EmbyTokenQuery::default()),
+            RawQuery(None),
+            State(state),
+        )
+        .await;
+        assert_eq!(person_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        app_state.shutdown_background_workers().await;
+        Ok(())
+    }
 }
