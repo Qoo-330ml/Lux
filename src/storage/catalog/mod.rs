@@ -1033,12 +1033,36 @@ fn catalog_list_query_from_selected(
     outer_order: &str,
     projection: CatalogRowProjection,
 ) -> String {
+    catalog_list_query_from_selected_with_total(
+        selected_sql,
+        extra_selected_columns,
+        outer_order,
+        projection,
+        false,
+    )
+}
+
+fn catalog_list_query_from_selected_with_total(
+    selected_sql: &str,
+    extra_selected_columns: &str,
+    outer_order: &str,
+    projection: CatalogRowProjection,
+    include_resume_total: bool,
+) -> String {
     let stream_columns = catalog_stream_columns(projection);
     let stream_join = catalog_stream_join(projection);
     let stream_order = catalog_stream_order(projection);
+    let total_column = if include_resume_total {
+        ",\n                selected.resume_total AS resume_total"
+    } else {
+        ""
+    };
     // Evaluate item-level columns, image tags, and any per-item sort rollup once per selected item
     // inside `selected AS MATERIALIZED` before joining `media_sources` / `media_streams`, so a
     // multi-stream item does not re-run correlated `item_images` subqueries for every stream row.
+    // Joining `media_sources` and `filesystem_entries` once for the selected item IDs replaces the
+    // duplicate `EXISTS` + `LEFT JOIN` probe on `filesystem_entries` while keeping source-less
+    // containers (`SERIES`, `SEASON`, `BOX_SET`) intact via the outer `LEFT JOIN`.
     format!(
         "WITH selected AS MATERIALIZED (
              SELECT page.*,
@@ -1058,19 +1082,23 @@ fn catalog_list_query_from_selected(
                 selected.added_at, selected.updated_at,
                 selected.poster_image_tag, selected.fanart_image_tag,
                 selected.thumb_image_tag, selected.logo_image_tag,
-                fe.relative_path AS source_relative_path,
+                ms.source_relative_path,
                 ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                 ms.edition_name, ms.quality_label,
                 ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
-                {stream_columns}
+                {stream_columns}{total_column}
          FROM selected
-         LEFT JOIN media_sources ms
-           ON ms.item_id = selected.id
-          AND EXISTS (
-              SELECT 1 FROM filesystem_entries fe_check
-              WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-          )
-         LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         LEFT JOIN (
+             SELECT src.item_id,
+                    fe.relative_path AS source_relative_path,
+                    src.id, src.source_kind, src.container, src.size, src.external_url,
+                    src.edition_name, src.quality_label,
+                    src.bitrate, src.duration_ticks, src.is_default, src.probe_status
+             FROM media_sources src
+             JOIN filesystem_entries fe
+               ON fe.id = src.filesystem_entry_id AND fe.is_missing = 0
+             WHERE src.item_id IN (SELECT id FROM selected)
+         ) ms ON ms.item_id = selected.id
          {stream_join}
          ORDER BY {outer_order}, ms.id{stream_order}"
     )
@@ -1179,7 +1207,8 @@ fn similar_catalog_selected_query<'a>(
     let selected = format!(
         "SELECT candidate.item_id AS id,
                 COUNT(*) AS shared_genres,
-                LOWER(candidate.item_title) AS similar_title
+                LOWER(candidate.item_title) AS similar_title,
+                COUNT(*) OVER () AS resume_total
          FROM ({union}) candidate
          GROUP BY candidate.item_id, candidate.item_title
          ORDER BY shared_genres DESC, similar_title ASC, candidate.item_id ASC

@@ -89,20 +89,32 @@ impl Database {
             }
             if !updates.is_empty() {
                 let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-                for (id, compacted) in &updates {
-                    self.query(
-                        "UPDATE media_streams
-                         SET details_json = ?, updated_at = unixepoch()
-                         WHERE id = ?",
-                    )
-                    .bind(compacted.as_deref())
-                    .bind(id)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
+                for chunk in updates.chunks(200) {
+                    let values = std::iter::repeat_n("(?, CAST(? AS TEXT))", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "WITH batch(id, details_json) AS (
+                             VALUES {values}
+                         )
+                         UPDATE media_streams
+                         SET details_json = batch.details_json,
+                             updated_at = unixepoch()
+                         FROM batch
+                         WHERE media_streams.id = batch.id"
+                    );
+                    let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+                    for (id, compacted) in chunk {
+                        statement = statement.bind(id).bind(compacted.as_deref());
+                    }
+                    let updated = statement
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected();
+                    compacted_total = compacted_total.saturating_add(updated);
                 }
                 transaction.commit().await.map_err(self.sqlx_err())?;
-                compacted_total = compacted_total.saturating_add(updates.len() as u64);
             }
             cursor = last_id;
             if rows.len() < usize::try_from(page_limit).unwrap_or(usize::MAX) {
@@ -207,19 +219,33 @@ impl Database {
             }
             if !updates.is_empty() {
                 let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-                for (item_id, raw, compacted, bytes) in &updates {
+                for chunk in updates.chunks(150) {
                     // Compare against the exact original JSON so a concurrent NFO write cannot be
                     // overwritten by a stale compaction snapshot.
-                    let updated = self
-                        .query(
-                            "UPDATE media_item_nfo_cache
-                             SET json = ?, bytes = ?, updated_at = unixepoch()
-                             WHERE item_id = ? AND json = ?",
-                        )
-                        .bind(compacted)
-                        .bind(bytes)
-                        .bind(item_id)
-                        .bind(raw)
+                    let values = std::iter::repeat_n("(?, ?, ?, CAST(? AS BIGINT))", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "WITH batch(item_id, expected_json, compacted_json, bytes) AS (
+                             VALUES {values}
+                         )
+                         UPDATE media_item_nfo_cache
+                         SET json = batch.compacted_json,
+                             bytes = batch.bytes,
+                             updated_at = unixepoch()
+                         FROM batch
+                         WHERE media_item_nfo_cache.item_id = batch.item_id
+                           AND media_item_nfo_cache.json = batch.expected_json"
+                    );
+                    let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+                    for (item_id, raw, compacted, bytes) in chunk {
+                        statement = statement
+                            .bind(item_id)
+                            .bind(raw)
+                            .bind(compacted)
+                            .bind(*bytes);
+                    }
+                    let updated = statement
                         .execute(&mut *transaction)
                         .await
                         .map_err(self.sqlx_err())?
@@ -471,17 +497,14 @@ impl Database {
             if !to_delete.is_empty() {
                 let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
                 for chunk in to_delete.chunks(200) {
-                    let predicates = std::iter::repeat_n(
-                        "(item_id = ? AND image_type = ? AND candidate_key = ?)",
-                        chunk.len(),
-                    )
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
+                    let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let delete_sql = format!(
                         "DELETE FROM metadata_image_attempts
                          WHERE status = 'UNAVAILABLE'
                            AND error_code = 'NO_IMAGE'
-                           AND ({predicates})"
+                           AND (item_id, image_type, candidate_key) IN (VALUES {values})"
                     );
                     let mut stmt = self.query_dynamic(sqlx::AssertSqlSafe(delete_sql));
                     for (item_id, image_type, candidate_key) in chunk {
@@ -681,29 +704,50 @@ impl Database {
 
             if !snapshots_to_compact.is_empty() {
                 let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-                for snapshot in &snapshots_to_compact {
+                for chunk in snapshots_to_compact.chunks(150) {
                     // Only delete rows that are still `READY` with the exact fingerprint we
                     // compacted, so a concurrent invalidation or write is never lost.
-                    let deleted = self
-                        .query(
-                            "DELETE FROM item_metadata_completeness
-                             WHERE item_id = ?
-                               AND local_state = 'READY'
-                               AND input_fingerprint = ?",
-                        )
-                        .bind(&snapshot.item_id)
-                        .bind(&snapshot.input_fingerprint)
-                        .execute(&mut *transaction)
+                    let delete_values = std::iter::repeat_n("(?, ?)", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let delete_sql = format!(
+                        "DELETE FROM item_metadata_completeness
+                         WHERE local_state = 'READY'
+                           AND (item_id, input_fingerprint) IN (VALUES {delete_values})
+                         RETURNING item_id"
+                    );
+                    let mut delete_stmt =
+                        self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(delete_sql));
+                    for snapshot in chunk {
+                        delete_stmt = delete_stmt
+                            .bind(&snapshot.item_id)
+                            .bind(&snapshot.input_fingerprint);
+                    }
+                    let deleted_item_ids = delete_stmt
+                        .fetch_all(&mut *transaction)
                         .await
-                        .map_err(self.sqlx_err())?
-                        .rows_affected();
-                    if deleted == 0 {
+                        .map_err(self.sqlx_err())?;
+                    if deleted_item_ids.is_empty() {
                         continue;
                     }
-                    self.query(
+                    compacted_total = compacted_total.saturating_add(deleted_item_ids.len() as u64);
+                    let deleted_set: std::collections::HashSet<String> =
+                        deleted_item_ids.into_iter().collect();
+                    let to_upsert: Vec<&CompactCompletenessSnapshot> = chunk
+                        .iter()
+                        .filter(|snapshot| deleted_set.contains(&snapshot.item_id))
+                        .collect();
+                    if to_upsert.is_empty() {
+                        continue;
+                    }
+                    let insert_values =
+                        std::iter::repeat_n("(?, ?, ?, ?, ?, unixepoch())", to_upsert.len())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                    let insert_sql = format!(
                         "INSERT INTO item_metadata_completeness_snapshots (
                              item_id, input_fingerprint, checked_mask, missing_mask, checked_at, updated_at
-                         ) VALUES (?, ?, ?, ?, ?, unixepoch())
+                         ) VALUES {insert_values}
                          ON CONFLICT(item_id) DO UPDATE SET
                              checked_mask = CASE
                                  WHEN item_metadata_completeness_snapshots.input_fingerprint = excluded.input_fingerprint
@@ -719,17 +763,21 @@ impl Database {
                                  item_metadata_completeness_snapshots.checked_at,
                                  excluded.checked_at
                              ),
-                             updated_at = unixepoch()",
-                    )
-                    .bind(&snapshot.item_id)
-                    .bind(&snapshot.input_fingerprint)
-                    .bind(snapshot.checked_mask)
-                    .bind(snapshot.missing_mask)
-                    .bind(snapshot.checked_at)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-                    compacted_total = compacted_total.saturating_add(deleted);
+                             updated_at = unixepoch()"
+                    );
+                    let mut insert_stmt = self.query_dynamic(sqlx::AssertSqlSafe(insert_sql));
+                    for snapshot in to_upsert {
+                        insert_stmt = insert_stmt
+                            .bind(&snapshot.item_id)
+                            .bind(&snapshot.input_fingerprint)
+                            .bind(snapshot.checked_mask)
+                            .bind(snapshot.missing_mask)
+                            .bind(snapshot.checked_at);
+                    }
+                    insert_stmt
+                        .execute(&mut *transaction)
+                        .await
+                        .map_err(self.sqlx_err())?;
                 }
                 transaction.commit().await.map_err(self.sqlx_err())?;
             }

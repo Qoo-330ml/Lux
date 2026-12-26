@@ -255,7 +255,11 @@ impl Database {
              ON CONFLICT(item_id) DO UPDATE SET
                  recent_playback_score = excluded.recent_playback_score,
                  favorite_score = excluded.favorite_score,
-                 refreshed_batch_key = excluded.refreshed_batch_key",
+                 refreshed_batch_key = excluded.refreshed_batch_key
+             WHERE recommendation_item_stats.recent_playback_score
+                   IS DISTINCT FROM excluded.recent_playback_score
+                OR recommendation_item_stats.favorite_score
+                   IS DISTINCT FROM excluded.favorite_score",
         );
         self.query(sqlx::AssertSqlSafe(refresh_query))
             .bind(now - RECOMMENDATION_PLAYBACK_WINDOW_SECONDS)
@@ -379,5 +383,94 @@ impl Database {
         .await
         .map(|result| result.rows_affected() == 1)
         .map_err(self.sqlx_err())
+    }
+}
+
+#[cfg(test)]
+mod recommendations_tests {
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn refresh_recommendation_stats_skips_unchanged_rows_on_next_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('rec-lib', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO users (id, username_normalized, display_name, password_hash)
+             VALUES ('rec-user', 'recuser', 'Rec User', 'hash')",
+        )
+        .execute(database.pool())
+        .await?;
+        for item_id in ["rec-movie-1", "rec-movie-2"] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES (?, 'rec-lib', 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(item_id)
+            .bind(item_id)
+            .bind(item_id)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let now = 1_700_000_000_i64;
+        database
+            .refresh_recommendation_stats(now, 100, 7, Some("fp-1"))
+            .await?;
+
+        sqlx::query("CREATE TABLE rec_stats_update_count (updates INTEGER NOT NULL)")
+            .execute(database.pool())
+            .await?;
+        sqlx::query("INSERT INTO rec_stats_update_count (updates) VALUES (0)")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "CREATE TRIGGER trg_count_rec_stats_updates
+             AFTER UPDATE ON recommendation_item_stats
+             BEGIN
+                 UPDATE rec_stats_update_count SET updates = updates + 1;
+             END",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // Next day batch key with identical playback/favorite scores must rewrite 0 rows.
+        database
+            .refresh_recommendation_stats(now + 86_400, 101, 7, Some("fp-2"))
+            .await?;
+        let unchanged_updates: i64 =
+            sqlx::query_scalar("SELECT updates FROM rec_stats_update_count")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(unchanged_updates, 0);
+
+        // Favoriting only rec-movie-1 must update exactly that 1 row on the next refresh.
+        sqlx::query(
+            "INSERT INTO user_item_state (user_id, item_id, is_favorite)
+             VALUES ('rec-user', 'rec-movie-1', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        database
+            .refresh_recommendation_stats(now + 172_800, 102, 7, Some("fp-3"))
+            .await?;
+        let changed_updates: i64 = sqlx::query_scalar("SELECT updates FROM rec_stats_update_count")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(changed_updates, 1);
+
+        let favorite_score: i64 = sqlx::query_scalar(
+            "SELECT favorite_score FROM recommendation_item_stats WHERE item_id = 'rec-movie-1'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(favorite_score, 5);
+
+        database.close().await;
+        Ok(())
     }
 }

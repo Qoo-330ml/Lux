@@ -124,6 +124,7 @@ const MEDIA_CONTENT_RESTRICTION_INDEX_INVALIDATION_TRIGGER: &str =
 const MEDIA_CONTENT_RESTRICTION_INDEX_QUEUE_TRIGGER: &str =
     "CREATE TRIGGER IF NOT EXISTS trg_media_items_content_restriction_index_queue_insert
      AFTER INSERT ON media_items
+     WHEN NEW.item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE', 'VIDEO')
      BEGIN
          INSERT INTO media_content_restriction_index_queue (item_id)
          VALUES (NEW.id)
@@ -287,6 +288,7 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
             "DROP TRIGGER IF EXISTS trg_media_sources_availability_delete",
             "DROP TRIGGER IF EXISTS trg_filesystem_entries_availability_update",
             "DROP TRIGGER IF EXISTS trg_media_items_content_restriction_index_invalidate_nfo",
+            "DROP TRIGGER IF EXISTS trg_media_items_content_restriction_index_queue_insert",
             "CREATE TABLE media_items_new (
                 id TEXT PRIMARY KEY NOT NULL,
                 library_id TEXT NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
@@ -410,9 +412,13 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
             "CREATE INDEX idx_media_items_library_sortname_sort
              ON media_items(library_id, LOWER(sort_title), id)
              WHERE removed_at IS NULL",
-            "CREATE INDEX idx_media_items_library_added_sort
-             ON media_items(library_id, added_at DESC, LOWER(title), id)
-             WHERE removed_at IS NULL",
+            // idx_media_items_library_added_sort is not recreated: migration 0265 drops it because
+            // DateCreated orders by the per-series episode rollup, never plain added_at.
+            "CREATE INDEX idx_media_items_identity_merge_title
+             ON media_items(library_id, item_type, sort_title, production_year)
+             WHERE removed_at IS NULL
+               AND merged_into_item_id IS NULL
+               AND item_type IN ('MOVIE', 'SERIES')",
             "CREATE INDEX idx_media_items_library_premiere_sort
              ON media_items(
                  library_id,
@@ -464,31 +470,37 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
             END",
             "CREATE TRIGGER media_item_provider_ids_ai
              AFTER INSERT ON media_items
+             WHEN NEW.provider_ids_json IS NOT NULL
+               AND NEW.provider_ids_json <> ''
+               AND NEW.provider_ids_json <> '{}'
              BEGIN
                  INSERT OR IGNORE INTO media_item_provider_ids
                      (media_item_id, item_type, provider, provider_id)
                  SELECT NEW.id, NEW.item_type, lower(json_each.key), json_each.value
-                 FROM json_each(
-                     CASE
-                         WHEN json_valid(NEW.provider_ids_json) THEN NEW.provider_ids_json
-                         ELSE '{}'
-                     END
-                 ) AS json_each
+                 FROM (
+                     SELECT NEW.provider_ids_json AS raw_json
+                     WHERE json_valid(NEW.provider_ids_json)
+                 ) AS valid_providers
+                 JOIN json_each(valid_providers.raw_json) AS json_each
                  WHERE json_each.type = 'text';
              END",
             "CREATE TRIGGER media_item_provider_ids_au
              AFTER UPDATE OF item_type, provider_ids_json ON media_items
+             WHEN OLD.item_type IS NOT NEW.item_type
+               OR OLD.provider_ids_json IS NOT NEW.provider_ids_json
              BEGIN
                  DELETE FROM media_item_provider_ids WHERE media_item_id = NEW.id;
                  INSERT OR IGNORE INTO media_item_provider_ids
                      (media_item_id, item_type, provider, provider_id)
                  SELECT NEW.id, NEW.item_type, lower(json_each.key), json_each.value
-                 FROM json_each(
-                     CASE
-                         WHEN json_valid(NEW.provider_ids_json) THEN NEW.provider_ids_json
-                         ELSE '{}'
-                     END
-                 ) AS json_each
+                 FROM (
+                     SELECT NEW.provider_ids_json AS raw_json
+                     WHERE NEW.provider_ids_json IS NOT NULL
+                       AND NEW.provider_ids_json <> ''
+                       AND NEW.provider_ids_json <> '{}'
+                       AND json_valid(NEW.provider_ids_json)
+                 ) AS valid_providers
+                 JOIN json_each(valid_providers.raw_json) AS json_each
                  WHERE json_each.type = 'text';
              END",
             "CREATE TRIGGER trg_media_sources_availability_insert

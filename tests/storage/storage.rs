@@ -3281,7 +3281,10 @@ async fn sqlite_library_deletion_foreign_key_lookups_have_indexes()
         "idx_library_cover_jobs_library_id",
         "idx_user_library_order_library_id",
         "idx_scan_local_metadata_batches_library_root_id",
-        "idx_scan_manifest_deltas_manifest_root_id",
+        // `idx_scan_manifest_deltas_manifest_root_id` was dropped in migration 0265 because its
+        // `(manifest_id, library_root_id)` key is a strict left prefix of both
+        // `UNIQUE(manifest_id, library_root_id, relative_path)` and
+        // `idx_scan_manifest_deltas_parent_key` below.
         "idx_emby_migration_item_matches_lux_item_id",
         "idx_metadata_reidentify_jobs_library_id",
         "idx_playback_sessions_media_source_id",

@@ -52,21 +52,25 @@ impl Database {
                 continue;
             }
             for library_chunk in migration_library_id_chunks(selected_library_ids) {
-                let predicates = std::iter::repeat_n(
-                    "(provider.item_type = ? AND provider.provider = ? AND provider.provider_id = ?)",
-                    chunk.len(),
-                )
-                .collect::<Vec<_>>()
-                .join(" OR ");
+                let values = std::iter::repeat_n("(?, ?, ?)", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let sql = format!(
-                    "SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.production_year,
+                    "WITH wanted(item_type, provider, provider_id) AS (
+                         VALUES {values}
+                     )
+                     SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.production_year,
                             mi.provider_ids_json, mi.series_id, mi.season_number,
                             mi.episode_number, mi.library_id,
                             provider.provider, provider.provider_id
-                     FROM media_items AS mi
+                     FROM wanted
                      JOIN media_item_provider_ids AS provider
-                       ON provider.media_item_id = mi.id
-                     WHERE mi.removed_at IS NULL AND ({predicates}){}",
+                       ON provider.item_type = wanted.item_type
+                      AND provider.provider = wanted.provider
+                      AND provider.provider_id = wanted.provider_id
+                     JOIN media_items AS mi
+                       ON mi.id = provider.media_item_id
+                     WHERE mi.removed_at IS NULL{}",
                     migration_library_filter_sql(library_chunk),
                 );
                 let mut query = self.query_as_dynamic::<MigrationMediaIdentityProviderRow>(
@@ -134,19 +138,24 @@ impl Database {
             .collect::<Vec<_>>();
         for chunk in title_lookup_keys.chunks(100) {
             for library_chunk in migration_library_id_chunks(selected_library_ids) {
-                let predicates = std::iter::repeat_n(
-                    "(mi.item_type = ? AND mi.sort_title = ? AND
-                      (? IS NULL OR mi.production_year IS NULL OR abs(mi.production_year - ?) <= 1))",
-                    chunk.len(),
-                )
-                .collect::<Vec<_>>()
-                .join(" OR ");
+                let values = std::iter::repeat_n("(?, ?, CAST(? AS BIGINT))", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let sql = format!(
-                    "SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.sort_title,
+                    "WITH wanted(item_type, sort_title, production_year) AS (
+                         VALUES {values}
+                     )
+                     SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.sort_title,
                             mi.production_year, mi.provider_ids_json, mi.series_id,
                             mi.season_number, mi.episode_number, mi.library_id
-                     FROM media_items AS mi
-                     WHERE mi.removed_at IS NULL AND ({predicates}){}",
+                     FROM wanted
+                     JOIN media_items AS mi
+                       ON mi.item_type = wanted.item_type
+                      AND mi.sort_title = wanted.sort_title
+                      AND (wanted.production_year IS NULL
+                           OR mi.production_year IS NULL
+                           OR abs(mi.production_year - wanted.production_year) <= 1)
+                     WHERE mi.removed_at IS NULL{}",
                     migration_library_filter_sql(library_chunk),
                 );
                 let mut query = self
@@ -155,7 +164,6 @@ impl Database {
                     query = query
                         .bind(&lookup.item_type)
                         .bind(sort_title)
-                        .bind(lookup.production_year)
                         .bind(lookup.production_year);
                 }
                 if let Some(library_ids) = library_chunk {
@@ -204,19 +212,24 @@ impl Database {
             .collect::<Vec<_>>();
         for chunk in title_lookups.chunks(100) {
             for library_chunk in migration_library_id_chunks(selected_library_ids) {
-                let predicates = std::iter::repeat_n(
-                    "(mi.item_type = ? AND lower(mi.title) LIKE lower(?) AND
-                      (? IS NULL OR mi.production_year IS NULL OR abs(mi.production_year - ?) <= 1))",
-                    chunk.len(),
-                )
-                .collect::<Vec<_>>()
-                .join(" OR ");
+                let values = std::iter::repeat_n("(?, ?, CAST(? AS BIGINT))", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let sql = format!(
-                    "SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.production_year,
+                    "WITH wanted(item_type, title_pattern, production_year) AS (
+                         VALUES {values}
+                     )
+                     SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.production_year,
                             mi.provider_ids_json, mi.series_id, mi.season_number,
                             mi.episode_number, mi.library_id
-                     FROM media_items AS mi
-                     WHERE mi.removed_at IS NULL AND ({predicates}){}",
+                     FROM wanted
+                     JOIN media_items AS mi
+                       ON mi.item_type = wanted.item_type
+                      AND lower(mi.title) LIKE lower(wanted.title_pattern)
+                      AND (wanted.production_year IS NULL
+                           OR mi.production_year IS NULL
+                           OR abs(mi.production_year - wanted.production_year) <= 1)
+                     WHERE mi.removed_at IS NULL{}",
                     migration_library_filter_sql(library_chunk),
                 );
                 let mut query =
@@ -225,7 +238,6 @@ impl Database {
                     query = query
                         .bind(&lookup.item_type)
                         .bind(&lookup.title_pattern)
-                        .bind(lookup.production_year)
                         .bind(lookup.production_year);
                 }
                 if let Some(library_ids) = library_chunk {
@@ -273,15 +285,20 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let predicates =
-                std::iter::repeat_n("(pi.provider = ? AND pi.provider_id = ?)", chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
+            let values = std::iter::repeat_n("(?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
             let sql = format!(
-                "SELECT p.id, p.display_name, pi.provider, pi.provider_id
-                 FROM people p
-                 JOIN person_identities pi ON pi.person_id = p.id
-                 WHERE p.status = 'ACTIVE' AND ({predicates})"
+                "WITH wanted(provider, provider_id) AS (
+                     VALUES {values}
+                 )
+                 SELECT p.id, p.display_name, pi.provider, pi.provider_id
+                 FROM wanted
+                 JOIN person_identities pi
+                   ON pi.provider = wanted.provider
+                  AND pi.provider_id = wanted.provider_id
+                 JOIN people p ON p.id = pi.person_id
+                 WHERE p.status = 'ACTIVE'"
             );
             let mut query = self
                 .query_as_dynamic::<MigrationPersonIdentityProviderRow>(sqlx::AssertSqlSafe(sql));
@@ -325,13 +342,17 @@ impl Database {
             if chunk.is_empty() {
                 continue;
             }
-            let predicates = std::iter::repeat_n("p.normalized_name = ?", chunk.len())
+            let values = std::iter::repeat_n("(?)", chunk.len())
                 .collect::<Vec<_>>()
-                .join(" OR ");
+                .join(", ");
             let sql = format!(
-                "SELECT p.id, p.display_name
-                 FROM people p
-                 WHERE p.status = 'ACTIVE' AND ({predicates})"
+                "WITH wanted(normalized_name) AS (
+                     VALUES {values}
+                 )
+                 SELECT p.id, p.display_name
+                 FROM wanted
+                 JOIN people p ON p.normalized_name = wanted.normalized_name
+                 WHERE p.status = 'ACTIVE'"
             );
             let mut query =
                 self.query_as_dynamic::<MigrationPersonIdentityNameRow>(sqlx::AssertSqlSafe(sql));

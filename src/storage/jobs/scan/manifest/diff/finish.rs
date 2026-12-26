@@ -45,7 +45,8 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?
         } else if matches!(workflow_version, 2 | 3) && discovery_format_version == 3 {
-            self.query_scalar(
+            let parent_dir_sql = self.manifest_file_parent_directory_sql();
+            let sql = format!(
                 "SELECT CASE WHEN EXISTS (
                      SELECT 1
                      FROM filesystem_entries fe
@@ -56,40 +57,6 @@ impl Database {
                      JOIN scan_manifests manifest ON manifest.id = root.manifest_id
                      JOIN scan_jobs job ON job.id = manifest.job_id
                      WHERE fe.entry_kind = 'FILE' AND fe.is_missing = 0
-                       AND EXISTS (
-                           SELECT 1
-                           FROM scan_manifest_directories directory
-                           WHERE directory.manifest_id = root.manifest_id
-                             AND directory.library_root_id = fe.library_root_id
-                             AND directory.state = 'COMPLETE'
-                             AND (
-                                 (directory.relative_path = ''
-                                  AND fe.relative_path NOT LIKE '%/%' ESCAPE '\\')
-                                 OR (directory.relative_path <> ''
-                                     AND fe.relative_path LIKE (
-                                         REPLACE(
-                                             REPLACE(
-                                                 REPLACE(directory.relative_path, '\\', '\\\\'),
-                                                 '%',
-                                                 '\\%'
-                                             ),
-                                             '_',
-                                             '\\_'
-                                         ) || '/%'
-                                     ) ESCAPE '\\'
-                                     AND fe.relative_path NOT LIKE (
-                                         REPLACE(
-                                             REPLACE(
-                                                 REPLACE(directory.relative_path, '\\', '\\\\'),
-                                                 '%',
-                                                 '\\%'
-                                             ),
-                                             '_',
-                                             '\\_'
-                                         ) || '/%/%'
-                                     ) ESCAPE '\\')
-                             )
-                       )
                        AND COALESCE(fe.last_seen_generation, '') <> job.generation
                        AND NOT EXISTS (
                            SELECT 1 FROM scan_manifest_seen_paths seen
@@ -103,14 +70,23 @@ impl Database {
                              AND delta.library_root_id = fe.library_root_id
                              AND delta.relative_path = fe.relative_path
                        )
-                 ) THEN 1 ELSE 0 END",
-            )
-            .bind(manifest_id)
-            .bind(manifest_id)
-            .bind(manifest_id)
-            .fetch_one(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?
+                       AND EXISTS (
+                           SELECT 1
+                           FROM scan_manifest_directories directory
+                           WHERE directory.manifest_id = root.manifest_id
+                             AND directory.library_root_id = fe.library_root_id
+                             AND directory.state = 'COMPLETE'
+                             AND directory.relative_path = ({parent_dir_sql})
+                       )
+                 ) THEN 1 ELSE 0 END"
+            );
+            self.query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(manifest_id)
+                .bind(manifest_id)
+                .bind(manifest_id)
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?
         } else if matches!(workflow_version, 2 | 3) {
             self.query_scalar(
                 "SELECT CASE WHEN EXISTS (

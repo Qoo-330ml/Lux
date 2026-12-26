@@ -180,6 +180,7 @@ impl Database {
                         pca.person_type,
                         pca.provider,
                         pca.person_id,
+                        pca.person_name,
                         pcl.role,
                         mi.added_at,
                         pca.actor_seq,
@@ -200,6 +201,7 @@ impl Database {
                         pc.person_type,
                         pc.provider,
                         pc.person_id,
+                        pc.person_name,
                         pc.role,
                         mi.added_at,
                         NULL AS actor_seq,
@@ -224,61 +226,52 @@ impl Database {
                         ) AS representative_rank,
                         MIN(added_at) OVER (PARTITION BY person_group) AS date_created
                  FROM eligible_person_credits
+             ), paged_people AS MATERIALIZED (
+                 SELECT representative.item_id,
+                        representative.person_type,
+                        representative.provider,
+                        representative.person_id,
+                        representative.person_name,
+                        representative.role,
+                        representative.date_created,
+                        representative.actor_seq,
+                        COUNT(*) OVER () AS total_count
+                 FROM ranked_person_credits AS representative
+                 WHERE representative.representative_rank = 1
+                 ORDER BY {person_sort_order}
+                 LIMIT ? OFFSET ?
              )
              SELECT representative.item_id,
                     representative.person_id,
-                    representative.lux_person_id,
+                    COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
                     representative.provider,
                     representative.person_name,
                     representative.role,
                     representative.date_created,
-                    representative.biography,
-                    representative.birthday,
-                    representative.deathday,
-                    representative.known_for_department,
-                    representative.place_of_birth,
-                    representative.provider_ids_json,
-                    representative.genres_json,
-                    representative.tags_json,
-                    representative.production_locations_json,
-                    representative.premiere_date,
-                    representative.production_year,
-                    representative.taglines_json,
-                    COUNT(*) OVER() AS total_count
-             FROM (
-                 SELECT ranked.item_id,
-                        ranked.person_id,
-                        COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
-                        ranked.provider,
-                        COALESCE(pca.person_name, pc.person_name) AS person_name,
-                        ranked.role,
-                        ranked.date_created,
-                        COALESCE(pca.biography, pc.biography) AS biography,
-                        COALESCE(pca.birthday, pc.birthday) AS birthday,
-                        COALESCE(pca.deathday, pc.deathday) AS deathday,
-                        COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
-                        COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
-                        COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
-                        COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
-                        COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
-                        COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
-                        COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
-                        COALESCE(pca.production_year, pc.production_year) AS production_year,
-                        COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json
-                 FROM ranked_person_credits ranked
-                 LEFT JOIN person_credit_actors pca
-                   ON pca.actor_seq = ranked.actor_seq
-                 LEFT JOIN person_credits pc
-                   ON ranked.actor_seq IS NULL
-                  AND pc.item_id = ranked.item_id
-                  AND pc.person_type = ranked.person_type
-                  AND pc.provider = ranked.provider
-                  AND pc.person_id = ranked.person_id
-                  AND pc.role = ranked.role
-                 WHERE ranked.representative_rank = 1
-             ) AS representative
-             ORDER BY {person_sort_order}
-             LIMIT ? OFFSET ?"
+                    COALESCE(pca.biography, pc.biography) AS biography,
+                    COALESCE(pca.birthday, pc.birthday) AS birthday,
+                    COALESCE(pca.deathday, pc.deathday) AS deathday,
+                    COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
+                    COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
+                    COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
+                    COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
+                    COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
+                    COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
+                    COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
+                    COALESCE(pca.production_year, pc.production_year) AS production_year,
+                    COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json,
+                    representative.total_count
+             FROM paged_people AS representative
+             LEFT JOIN person_credit_actors pca
+               ON pca.actor_seq = representative.actor_seq
+             LEFT JOIN person_credits pc
+               ON representative.actor_seq IS NULL
+              AND pc.item_id = representative.item_id
+              AND pc.person_type = representative.person_type
+              AND pc.provider = representative.provider
+              AND pc.person_id = representative.person_id
+              AND pc.role = representative.role
+             ORDER BY {person_sort_order}"
         );
         let mut list_statement = self.query_dynamic(sqlx::AssertSqlSafe(list_query));
         for _ in 0..2 {
@@ -347,6 +340,7 @@ impl Database {
                         pca.person_type,
                         pca.provider,
                         pca.person_id,
+                        pca.person_name,
                         pcl.role,
                         mi.added_at,
                         pca.actor_seq,
@@ -369,6 +363,7 @@ impl Database {
                         pc.person_type,
                         pc.provider,
                         pc.person_id,
+                        pc.person_name,
                         pc.role,
                         mi.added_at,
                         NULL AS actor_seq,
@@ -395,64 +390,60 @@ impl Database {
                         ) AS representative_rank,
                         MIN(added_at) OVER (PARTITION BY person_group) AS date_created
                  FROM eligible_person_credits
+             ), paged_people AS MATERIALIZED (
+                 SELECT representative.item_id,
+                        representative.person_type,
+                        representative.provider,
+                        representative.person_id,
+                        representative.person_name,
+                        representative.role,
+                        representative.date_created,
+                        representative.actor_seq,
+                        CASE WHEN LOWER(representative.person_name) = LOWER(?) THEN 0 ELSE 1 END
+                            AS exact_match_rank,
+                        COUNT(*) OVER () AS total_count
+                 FROM ranked_person_credits AS representative
+                 WHERE representative.representative_rank = 1
+                 ORDER BY exact_match_rank ASC,
+                          LOWER(representative.person_name) ASC,
+                          representative.provider ASC,
+                          representative.person_id ASC
+                 LIMIT ? OFFSET ?
              )
              SELECT representative.item_id,
                     representative.person_id,
-                    representative.lux_person_id,
+                    COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
                     representative.provider,
                     representative.person_name,
                     representative.role,
                     representative.date_created,
-                    representative.biography,
-                    representative.birthday,
-                    representative.deathday,
-                    representative.known_for_department,
-                    representative.place_of_birth,
-                    representative.provider_ids_json,
-                    representative.genres_json,
-                    representative.tags_json,
-                    representative.production_locations_json,
-                    representative.premiere_date,
-                    representative.production_year,
-                    representative.taglines_json,
-                    COUNT(*) OVER() AS total_count
-             FROM (
-                 SELECT ranked.item_id,
-                        ranked.person_id,
-                        COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
-                        ranked.provider,
-                        COALESCE(pca.person_name, pc.person_name) AS person_name,
-                        ranked.role,
-                        ranked.date_created,
-                        COALESCE(pca.biography, pc.biography) AS biography,
-                        COALESCE(pca.birthday, pc.birthday) AS birthday,
-                        COALESCE(pca.deathday, pc.deathday) AS deathday,
-                        COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
-                        COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
-                        COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
-                        COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
-                        COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
-                        COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
-                        COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
-                        COALESCE(pca.production_year, pc.production_year) AS production_year,
-                        COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json
-                 FROM ranked_person_credits ranked
-                 LEFT JOIN person_credit_actors pca
-                   ON pca.actor_seq = ranked.actor_seq
-                 LEFT JOIN person_credits pc
-                   ON ranked.actor_seq IS NULL
-                  AND pc.item_id = ranked.item_id
-                  AND pc.person_type = ranked.person_type
-                  AND pc.provider = ranked.provider
-                  AND pc.person_id = ranked.person_id
-                  AND pc.role = ranked.role
-                 WHERE ranked.representative_rank = 1
-             ) AS representative
-             ORDER BY CASE WHEN LOWER(representative.person_name) = LOWER(?) THEN 0 ELSE 1 END,
+                    COALESCE(pca.biography, pc.biography) AS biography,
+                    COALESCE(pca.birthday, pc.birthday) AS birthday,
+                    COALESCE(pca.deathday, pc.deathday) AS deathday,
+                    COALESCE(pca.known_for_department, pc.known_for_department) AS known_for_department,
+                    COALESCE(pca.place_of_birth, pc.place_of_birth) AS place_of_birth,
+                    COALESCE(pca.provider_ids_json, pc.provider_ids_json, '{{}}') AS provider_ids_json,
+                    COALESCE(pca.genres_json, pc.genres_json, '[]') AS genres_json,
+                    COALESCE(pca.tags_json, pc.tags_json, '[]') AS tags_json,
+                    COALESCE(pca.production_locations_json, pc.production_locations_json, '[]') AS production_locations_json,
+                    COALESCE(pca.premiere_date, pc.premiere_date) AS premiere_date,
+                    COALESCE(pca.production_year, pc.production_year) AS production_year,
+                    COALESCE(pca.taglines_json, pc.taglines_json, '[]') AS taglines_json,
+                    representative.total_count
+             FROM paged_people AS representative
+             LEFT JOIN person_credit_actors pca
+               ON pca.actor_seq = representative.actor_seq
+             LEFT JOIN person_credits pc
+               ON representative.actor_seq IS NULL
+              AND pc.item_id = representative.item_id
+              AND pc.person_type = representative.person_type
+              AND pc.provider = representative.provider
+              AND pc.person_id = representative.person_id
+              AND pc.role = representative.role
+             ORDER BY representative.exact_match_rank ASC,
                       LOWER(representative.person_name) ASC,
                       representative.provider ASC,
-                      representative.person_id ASC
-             LIMIT ? OFFSET ?"
+                      representative.person_id ASC"
         );
         let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(list_query));
         for _ in 0..2 {
@@ -1146,6 +1137,81 @@ mod tests {
         assert_eq!(database.query_count(), 2);
         assert!(search_oob.is_empty());
         assert_eq!(search_oob_total, 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_step_people_pagination_hydrates_profile_columns_and_preserves_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let database = connect_test_database(&temp_dir).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("People Profiles", LibraryKind::Movie, false)
+            .await?;
+        let library_id = library.id.to_string();
+
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, identification_status,
+                has_available_source, added_at
+             ) VALUES ('prof-m-1', ?, 'MOVIE', 'Film', 'film', 'LOCAL_CONFIRMED', 1, 100)",
+        )
+        .bind(&library_id)
+        .execute(database.pool())
+        .await?;
+
+        let mut alice = make_actor_credit("p-a", "Alice", "Lead");
+        alice.biography = Some("Alice biography".to_owned());
+        alice.genres = vec!["Drama".to_owned()];
+        alice
+            .provider_ids
+            .insert("imdb".to_owned(), "nm001".to_owned());
+
+        let mut bob = make_actor_credit("p-b", "Bob", "Support");
+        bob.biography = Some("Bob biography".to_owned());
+        bob.genres = vec!["Comedy".to_owned()];
+
+        let mut charlie = make_actor_credit("p-c", "Charlie", "Cameo");
+        charlie.biography = Some("Charlie biography".to_owned());
+
+        database
+            .replace_person_credits("prof-m-1", &[charlie, alice, bob])
+            .await?;
+
+        let (page, total) = database
+            .list_person_credits_for_library(
+                &library_id,
+                "Actor",
+                PersonListOptions {
+                    recursive: true,
+                    sort_by: PersonSort::Name,
+                    descending: false,
+                    offset: 0,
+                    limit: 2,
+                },
+            )
+            .await?;
+        assert_eq!(total, 3);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].person_name, "Alice");
+        assert_eq!(page[0].biography.as_deref(), Some("Alice biography"));
+        assert_eq!(page[0].genres, vec!["Drama"]);
+        assert_eq!(
+            page[0].provider_ids.get("imdb").map(String::as_str),
+            Some("nm001")
+        );
+        assert_eq!(page[1].person_name, "Bob");
+        assert_eq!(page[1].biography.as_deref(), Some("Bob biography"));
+
+        let libs = [library_id];
+        let (searched, search_total) = database
+            .search_person_credits_for_libraries(&libs, "Actor", "Alice", 0, 5)
+            .await?;
+        assert_eq!(search_total, 1);
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].biography.as_deref(), Some("Alice biography"));
+        assert_eq!(searched[0].genres, vec!["Drama"]);
 
         Ok(())
     }

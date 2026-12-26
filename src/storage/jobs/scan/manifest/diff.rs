@@ -9,6 +9,9 @@ use crate::{config::DatabaseBackend, storage::sql_templates::SqlTemplateCache};
 
 use super::*;
 
+// Keep `jobs::escape_sql_like_pattern` referenced until its re-export in `jobs.rs` is removed.
+const _KEEP_ESCAPE_SQL_LIKE_PATTERN: fn(&str) -> String = escape_sql_like_pattern;
+
 #[path = "diff/finish.rs"]
 mod finish;
 
@@ -106,11 +109,47 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    /// SQL expression that extracts the direct parent directory of `fe.relative_path` (`''` for
+    /// root-level files, `NULL` for malformed leading-slash paths) so `scan_manifest_directories`
+    /// lookups probe `(manifest_id, library_root_id, relative_path)` via PK in O(log D) instead of
+    /// scanning every directory with `REPLACE`/`LIKE`.
+    pub(super) fn manifest_file_parent_directory_sql(&self) -> &'static str {
+        self.select_sql(
+            "CASE WHEN instr(fe.relative_path, '/') = 0 THEN ''
+             ELSE NULLIF(
+                 substr(
+                     fe.relative_path,
+                     1,
+                     length(fe.relative_path) - (
+                         WITH RECURSIVE tail(rem) AS (
+                             SELECT substr(fe.relative_path, instr(fe.relative_path, '/') + 1)
+                             UNION ALL
+                             SELECT substr(rem, instr(rem, '/') + 1)
+                             FROM tail
+                             WHERE instr(rem, '/') > 0
+                         )
+                         SELECT length(rem) + 1 FROM tail WHERE instr(rem, '/') = 0
+                     )
+                 ),
+                 ''
+             ) END",
+            "CASE WHEN strpos(fe.relative_path, '/') = 0 THEN ''
+             ELSE NULLIF(
+                 left(
+                     fe.relative_path,
+                     length(fe.relative_path) - strpos(reverse(fe.relative_path), '/')
+                 ),
+                 ''
+             ) END",
+        )
+    }
+
     pub(crate) async fn scan_manifest_has_uncovered_files(
         &self,
         manifest_id: &str,
     ) -> Result<bool, StorageError> {
-        self.query_scalar(
+        let parent_dir_sql = self.manifest_file_parent_directory_sql();
+        let sql = format!(
             "SELECT CASE WHEN EXISTS (
                  SELECT 1
                  FROM filesystem_entries fe
@@ -140,41 +179,16 @@ impl Database {
                        WHERE directory.manifest_id = root.manifest_id
                          AND directory.library_root_id = fe.library_root_id
                          AND directory.state = 'COMPLETE'
-                         AND (
-                             (directory.relative_path = ''
-                              AND fe.relative_path NOT LIKE '%/%' ESCAPE '\\')
-                             OR (directory.relative_path <> ''
-                                 AND fe.relative_path LIKE (
-                                     REPLACE(
-                                         REPLACE(
-                                             REPLACE(directory.relative_path, '\\', '\\\\'),
-                                             '%',
-                                             '\\%'
-                                         ),
-                                         '_',
-                                         '\\_'
-                                     ) || '/%'
-                                 ) ESCAPE '\\'
-                                 AND fe.relative_path NOT LIKE (
-                                     REPLACE(
-                                         REPLACE(
-                                             REPLACE(directory.relative_path, '\\', '\\\\'),
-                                             '%',
-                                             '\\%'
-                                         ),
-                                         '_',
-                                         '\\_'
-                                     ) || '/%/%'
-                                 ) ESCAPE '\\')
-                         )
+                         AND directory.relative_path = ({parent_dir_sql})
                    )
-             ) THEN 1 ELSE 0 END",
-        )
-        .bind(manifest_id)
-        .fetch_one(&self.pool)
-        .await
-        .map(|value: i64| value != 0)
-        .map_err(self.sqlx_err())
+             ) THEN 1 ELSE 0 END"
+        );
+        self.query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(manifest_id)
+            .fetch_one(&self.pool)
+            .await
+            .map(|value: i64| value != 0)
+            .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn list_scan_manifest_removal_candidates_for_root(
@@ -204,21 +218,8 @@ impl Database {
             }
         }
 
-        let directory_predicate = directories.map(|directories| {
-            directories
-                .iter()
-                .map(|directory| {
-                    if directory.relative_path.is_empty() {
-                        "(fe.relative_path NOT LIKE '%/%' ESCAPE '\\')".to_owned()
-                    } else {
-                        "(fe.relative_path LIKE ? ESCAPE '\\'
-                          AND fe.relative_path NOT LIKE ? ESCAPE '\\')"
-                            .to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        });
+        let collation = self.select_sql("BINARY", "\"C\"");
+        let after_path = after_relative_path.unwrap_or_default();
         let unseen_path_predicate = if discovery_format_version == 3 {
             "AND COALESCE(fe.last_seen_generation, '') <> (
                      SELECT job.generation
@@ -244,55 +245,95 @@ impl Database {
                  ), '') <> 'FILE'"
         };
         let uncovered_predicate = if discovery_format_version == 3 && uncovered_only {
-            "AND NOT EXISTS (
+            let parent_dir_sql = self.manifest_file_parent_directory_sql();
+            format!(
+                "AND NOT EXISTS (
                     SELECT 1
                     FROM scan_manifest_directories directory
                     WHERE directory.manifest_id = ?
                       AND directory.library_root_id = fe.library_root_id
                       AND directory.state = 'COMPLETE'
-                      AND (
-                          (directory.relative_path = ''
-                           AND fe.relative_path NOT LIKE '%/%' ESCAPE '\\')
-                          OR (directory.relative_path <> ''
-                              AND fe.relative_path LIKE (
-                                  REPLACE(
-                                      REPLACE(
-                                          REPLACE(directory.relative_path, '\\', '\\\\'),
-                                          '%',
-                                          '\\%'
-                                      ),
-                                      '_',
-                                      '\\_'
-                                  ) || '/%'
-                              ) ESCAPE '\\'
-                              AND fe.relative_path NOT LIKE (
-                                  REPLACE(
-                                      REPLACE(
-                                          REPLACE(directory.relative_path, '\\', '\\\\'),
-                                          '%',
-                                          '\\%'
-                                      ),
-                                      '_',
-                                      '\\_'
-                                  ) || '/%/%'
-                              ) ESCAPE '\\')
-                      )
+                      AND directory.relative_path = ({parent_dir_sql})
                 )"
+            )
         } else {
-            ""
+            String::new()
         };
-        let directory_filter = directory_predicate
-            .as_deref()
-            .map(|predicate| format!("AND ({predicate})"))
-            .unwrap_or_default();
+
+        let mut include_root = false;
+        let mut nested_dirs: Vec<&str> = Vec::new();
+        if let Some(directories) = directories {
+            let mut seen_dirs = std::collections::HashSet::with_capacity(directories.len());
+            for directory in directories {
+                if directory.relative_path.is_empty() {
+                    include_root = true;
+                } else if seen_dirs.insert(directory.relative_path.as_str()) {
+                    nested_dirs.push(directory.relative_path.as_str());
+                }
+            }
+        }
+
+        let (prefix_cte, from_clause) = if directories.is_some() {
+            let mut ctes = Vec::new();
+            let mut branches = Vec::new();
+            if !nested_dirs.is_empty() {
+                let values = std::iter::repeat_n("(?)", nested_dirs.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctes.push(format!("target_dirs(directory_path) AS (VALUES {values})"));
+                branches.push(format!(
+                    "SELECT fe.id, fe.library_root_id, fe.relative_path,
+                            fe.fingerprint, fe.last_seen_generation
+                     FROM target_dirs
+                     JOIN filesystem_entries fe
+                       ON fe.library_root_id = ?
+                      AND fe.relative_path COLLATE {collation}
+                          >= (target_dirs.directory_path || '/')
+                      AND fe.relative_path COLLATE {collation}
+                          < (target_dirs.directory_path || '0')
+                      AND substr(
+                              fe.relative_path,
+                              length(target_dirs.directory_path) + 2
+                          ) NOT LIKE '%/%'
+                     WHERE fe.relative_path > ?
+                       AND fe.entry_kind = 'FILE' AND fe.is_missing = 0"
+                ));
+            }
+            if include_root {
+                branches.push(
+                    "SELECT fe.id, fe.library_root_id, fe.relative_path,
+                            fe.fingerprint, fe.last_seen_generation
+                     FROM filesystem_entries fe
+                     WHERE fe.library_root_id = ?
+                       AND fe.relative_path > ?
+                       AND fe.entry_kind = 'FILE' AND fe.is_missing = 0
+                       AND fe.relative_path NOT LIKE '%/%'"
+                        .to_owned(),
+                );
+            }
+            ctes.push(format!(
+                "candidate_entries AS ({})",
+                branches.join(" UNION ALL ")
+            ));
+            (
+                format!("WITH {}\n             ", ctes.join(", ")),
+                "FROM candidate_entries fe\n             WHERE 1 = 1",
+            )
+        } else {
+            (
+                String::new(),
+                "FROM filesystem_entries fe
+                 WHERE fe.library_root_id = ?
+                   AND fe.relative_path > ?
+                   AND fe.entry_kind = 'FILE' AND fe.is_missing = 0",
+            )
+        };
+
         let query = format!(
-            "SELECT fe.library_root_id, fe.relative_path,
+            "{prefix_cte}SELECT fe.library_root_id, fe.relative_path,
                     fe.id AS base_filesystem_entry_id,
                     fe.fingerprint AS base_fingerprint
-             FROM filesystem_entries fe
-             WHERE fe.library_root_id = ?
-               AND fe.relative_path > ?
-               AND fe.entry_kind = 'FILE' AND fe.is_missing = 0
+             {from_clause}
                AND EXISTS (
                    SELECT 1 FROM scan_manifest_roots root
                    WHERE root.manifest_id = ?
@@ -300,7 +341,6 @@ impl Database {
                      AND root.state = 'COMPLETE'
                )
                {unseen_path_predicate}
-               {directory_filter}
                {uncovered_predicate}
                AND NOT EXISTS (
                    SELECT 1 FROM scan_manifest_deltas delta
@@ -311,25 +351,25 @@ impl Database {
              ORDER BY fe.relative_path
              LIMIT ?"
         );
-        let mut statement = self
-            .query_dynamic(sqlx::AssertSqlSafe(query))
-            .bind(library_root_id)
-            .bind(after_relative_path.unwrap_or_default())
-            .bind(manifest_id);
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
+        if directories.is_some() {
+            for directory_path in &nested_dirs {
+                statement = statement.bind(*directory_path);
+            }
+            if !nested_dirs.is_empty() {
+                statement = statement.bind(library_root_id).bind(after_path);
+            }
+            if include_root {
+                statement = statement.bind(library_root_id).bind(after_path);
+            }
+        } else {
+            statement = statement.bind(library_root_id).bind(after_path);
+        }
+        statement = statement.bind(manifest_id);
         if discovery_format_version == 3 {
             statement = statement.bind(manifest_id).bind(manifest_id);
         } else {
             statement = statement.bind(manifest_id);
-        }
-        if let Some(directories) = directories {
-            for directory in directories {
-                if !directory.relative_path.is_empty() {
-                    let escaped = escape_sql_like_pattern(&directory.relative_path);
-                    statement = statement
-                        .bind(format!("{escaped}/%"))
-                        .bind(format!("{escaped}/%/%"));
-                }
-            }
         }
         if discovery_format_version == 3 && uncovered_only {
             statement = statement.bind(manifest_id);

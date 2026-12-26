@@ -903,6 +903,7 @@ impl Database {
             .fetch_all(&mut **transaction)
             .await
             .map_err(self.sqlx_err())?;
+        let mut candidate_rewrites: Vec<(String, String)> = Vec::new();
         for row in candidate_rows {
             let candidate_id: String = row.try_get("id").map_err(self.sqlx_err())?;
             let raw_json: String = row
@@ -927,17 +928,31 @@ impl Database {
             }
             let rewritten_json = serde_json::to_string(&rewritten)
                 .map_err(|source| StorageError::Serialization(source.to_string()))?;
-            self.query(
-                "UPDATE person_match_candidates
-                 SET candidate_person_ids_json = ?, updated_at = ?
-                 WHERE id = ?",
-            )
-            .bind(rewritten_json)
-            .bind(now)
-            .bind(candidate_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(self.sqlx_err())?;
+            candidate_rewrites.push((candidate_id, rewritten_json));
+        }
+        for chunk in candidate_rewrites.chunks(200) {
+            let values = std::iter::repeat_n("(?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH batch(id, candidate_person_ids_json) AS (
+                     VALUES {values}
+                 )
+                 UPDATE person_match_candidates
+                 SET candidate_person_ids_json = batch.candidate_person_ids_json,
+                     updated_at = ?
+                 FROM batch
+                 WHERE person_match_candidates.id = batch.id"
+            );
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for (candidate_id, rewritten_json) in chunk {
+                statement = statement.bind(candidate_id).bind(rewritten_json);
+            }
+            statement
+                .bind(now)
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
         }
 
         self.query("UPDATE people SET status = 'MERGED', updated_at = ? WHERE id = ?")

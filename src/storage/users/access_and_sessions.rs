@@ -574,7 +574,7 @@ impl Database {
             .iter()
             .filter_map(|row| row.target_id.clone())
             .collect::<Vec<_>>();
-        let item_metadata = self.list_media_item_metadata_by_ids(&item_ids).await?;
+        let item_titles = self.list_media_item_titles_by_ids(&item_ids).await?;
         let mut events = rows
             .into_iter()
             .map(|row| {
@@ -584,8 +584,8 @@ impl Database {
                     target_title: row
                         .target_id
                         .as_deref()
-                        .and_then(|item_id| item_metadata.get(item_id))
-                        .map(|metadata| metadata.title.clone()),
+                        .and_then(|item_id| item_titles.get(item_id))
+                        .cloned(),
                     id: row.id,
                     actor_user_id: row.actor_user_id,
                     event_type: row.event_type,
@@ -633,6 +633,28 @@ impl Database {
             .into_iter()
             .map(|row| (row.id, row.username_normalized))
             .collect())
+    }
+
+    async fn list_media_item_titles_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, String>, StorageError> {
+        let item_ids = item_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let rows = self
+            .fetch_all_by_chunked_ids::<(String, String), _>(
+                &item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!("SELECT id, title FROM media_items WHERE id IN ({placeholders})")
+                },
+            )
+            .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Resolves an Emby access token to its user and its device identity in one JOIN.

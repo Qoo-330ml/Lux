@@ -3,6 +3,7 @@ use super::*;
 // One item ID per bind keeps source freshness checks below SQLite's conservative limit.
 const SCAN_LOCAL_METADATA_SOURCE_IDENTITY_BATCH_SIZE: usize = 500;
 
+#[allow(dead_code)]
 pub(in crate::storage::repository::jobs) fn escape_sql_like_pattern(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -95,36 +96,75 @@ impl Database {
             return Ok(Vec::new());
         }
 
+        let collation = self.select_sql("BINARY", "\"C\"");
         let mut sources = Vec::new();
         let mut directories_with_direct_sources = std::collections::HashSet::new();
         for directories in referenced_directories.chunks(MAX_SCAN_LOCAL_METADATA_BATCH_SOURCES) {
-            let predicates = directories
-                .iter()
-                .map(|(_, directory_path)| {
-                    if directory_path.is_empty() {
-                        "(source_entry.library_root_id = ?
-                          AND source_entry.relative_path NOT LIKE '%/%' ESCAPE '\\')"
-                            .to_owned()
-                    } else {
-                        "(source_entry.library_root_id = ?
-                          AND source_entry.relative_path LIKE ? ESCAPE '\\'
-                          AND source_entry.relative_path NOT LIKE ? ESCAPE '\\')"
-                            .to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" OR ");
+            let mut root_ids = Vec::new();
+            let mut nested_directories = Vec::new();
+            for (library_root_id, directory_path) in directories {
+                if directory_path.is_empty() {
+                    root_ids.push(library_root_id.as_str());
+                } else {
+                    nested_directories.push((library_root_id.as_str(), directory_path.as_str()));
+                }
+            }
+
+            let mut ctes = Vec::new();
+            let mut branches = Vec::new();
+            if !nested_directories.is_empty() {
+                let values = std::iter::repeat_n("(?, ?)", nested_directories.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctes.push(format!(
+                    "requested(library_root_id, directory_path) AS (VALUES {values})"
+                ));
+                branches.push(format!(
+                    "SELECT source_entry.id, source_entry.library_root_id,
+                            source_entry.relative_path
+                     FROM requested
+                     JOIN filesystem_entries source_entry
+                       ON source_entry.library_root_id = requested.library_root_id
+                      AND source_entry.relative_path COLLATE {collation}
+                          >= (requested.directory_path || '/')
+                      AND source_entry.relative_path COLLATE {collation}
+                          < (requested.directory_path || '0')
+                      AND substr(
+                              source_entry.relative_path,
+                              length(requested.directory_path) + 2
+                          ) NOT LIKE '%/%'
+                     WHERE source_entry.entry_kind = 'FILE'
+                       AND source_entry.is_missing = 0"
+                ));
+            }
+            if !root_ids.is_empty() {
+                let placeholders = sql_placeholders(root_ids.len());
+                branches.push(format!(
+                    "SELECT source_entry.id, source_entry.library_root_id,
+                            source_entry.relative_path
+                     FROM filesystem_entries source_entry
+                     WHERE source_entry.entry_kind = 'FILE'
+                       AND source_entry.is_missing = 0
+                       AND source_entry.library_root_id IN ({placeholders})
+                       AND source_entry.relative_path NOT LIKE '%/%'"
+                ));
+            }
+            ctes.push(format!(
+                "matched_entries AS ({})",
+                branches.join(" UNION ALL ")
+            ));
             let query = format!(
-                "SELECT DISTINCT preferred.id AS source_id, mi.id AS item_id, mi.item_type,
+                "WITH {}
+                 SELECT DISTINCT preferred.id AS source_id, mi.id AS item_id, mi.item_type,
                         preferred.probe_status, series.id AS series_id,
                         season.id AS season_id, season.season_number,
                         lr.canonical_path AS root_path,
                         source_entry.library_root_id AS queued_library_root_id,
                         source_entry.relative_path AS queued_relative_path,
                         preferred_entry.relative_path
-                 FROM media_sources queued
-                 JOIN filesystem_entries source_entry
-                   ON source_entry.id = queued.filesystem_entry_id
+                 FROM matched_entries source_entry
+                 JOIN media_sources queued
+                   ON queued.filesystem_entry_id = source_entry.id
                  JOIN media_items mi ON mi.id = queued.item_id
                  JOIN media_sources preferred ON preferred.id = (
                      SELECT candidate.id FROM media_sources candidate
@@ -141,20 +181,16 @@ impl Database {
                    ON season.id = mi.parent_id AND season.item_type = 'SEASON'
                  LEFT JOIN media_items series
                    ON series.id = mi.series_id AND series.item_type = 'SERIES'
-                 WHERE source_entry.entry_kind = 'FILE' AND source_entry.is_missing = 0
-                   AND ({predicates})
-                   AND mi.removed_at IS NULL AND preferred_entry.is_missing = 0
-                 ORDER BY mi.id"
+                 WHERE mi.removed_at IS NULL AND preferred_entry.is_missing = 0
+                 ORDER BY mi.id",
+                ctes.join(", ")
             );
             let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
-            for (library_root_id, directory_path) in directories {
+            for (library_root_id, directory_path) in nested_directories {
+                statement = statement.bind(library_root_id).bind(directory_path);
+            }
+            for library_root_id in root_ids {
                 statement = statement.bind(library_root_id);
-                if !directory_path.is_empty() {
-                    let escaped = escape_sql_like_pattern(directory_path);
-                    statement = statement
-                        .bind(format!("{escaped}/%"))
-                        .bind(format!("{escaped}/%/%"));
-                }
             }
             let rows = statement
                 .fetch_all(&self.pool)
@@ -194,11 +230,11 @@ impl Database {
             })
             .collect::<Vec<_>>();
         for directories in fallback_directories.chunks(MAX_SCAN_LOCAL_METADATA_BATCH_SOURCES) {
-            let values = std::iter::repeat_n("(?, ?, ?)", directories.len())
+            let values = std::iter::repeat_n("(?, ?)", directories.len())
                 .collect::<Vec<_>>()
                 .join(", ");
             let query = format!(
-                "WITH requested(library_root_id, directory_path, path_pattern) AS (
+                "WITH requested(library_root_id, directory_path) AS (
                      VALUES {values}
                  ), ranked AS (
                      SELECT preferred.id AS source_id, mi.id AS item_id, mi.item_type,
@@ -214,7 +250,10 @@ impl Database {
                      FROM requested
                      JOIN filesystem_entries source_entry
                        ON source_entry.library_root_id = requested.library_root_id
-                      AND source_entry.relative_path LIKE requested.path_pattern ESCAPE '\\'
+                      AND source_entry.relative_path COLLATE {collation}
+                          >= (requested.directory_path || '/')
+                      AND source_entry.relative_path COLLATE {collation}
+                          < (requested.directory_path || '0')
                      JOIN media_sources queued
                        ON queued.filesystem_entry_id = source_entry.id
                      JOIN media_items mi ON mi.id = queued.item_id
@@ -259,11 +298,7 @@ impl Database {
             );
             let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (library_root_id, directory_path) in directories {
-                let escaped = escape_sql_like_pattern(directory_path);
-                statement = statement
-                    .bind(library_root_id)
-                    .bind(directory_path)
-                    .bind(format!("{escaped}/%"));
+                statement = statement.bind(library_root_id).bind(directory_path);
             }
             let rows = statement
                 .fetch_all(&self.pool)

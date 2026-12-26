@@ -1,6 +1,20 @@
 use super::*;
 use crate::storage::sql_helpers::{CatalogRepo, DEFAULT_SQL_IN_CHUNK_SIZE};
 
+/// Joins available `media_sources` and their `filesystem_entries` once per row in `selected_items`,
+/// avoiding the redundant `EXISTS` + `LEFT JOIN` double-probe on `filesystem_entries`.
+const SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN: &str = "LEFT JOIN (
+                 SELECT src.item_id,
+                        fe.relative_path AS source_relative_path,
+                        src.id, src.source_kind, src.container, src.size, src.external_url,
+                        src.edition_name, src.quality_label,
+                        src.bitrate, src.duration_ticks, src.is_default, src.probe_status
+                 FROM media_sources src
+                 JOIN filesystem_entries fe
+                   ON fe.id = src.filesystem_entry_id AND fe.is_missing = 0
+                 WHERE src.item_id IN (SELECT item_id FROM selected_items)
+             ) ms ON ms.item_id = si.item_id";
+
 impl Database {
     pub(crate) async fn list_home_resume_items_with_total(
         &self,
@@ -94,7 +108,7 @@ impl Database {
                     si.added_at, si.updated_at,
                     si.poster_image_tag, si.fanart_image_tag,
                     si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -106,13 +120,7 @@ impl Database {
                     mt.is_forced AS stream_is_forced,
                     si.resume_total AS resume_total
              FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
              ORDER BY si.last_played_at DESC NULLS LAST,
                       si.ranked_sort_title, si.item_id,
@@ -440,84 +448,86 @@ impl Database {
             return Ok((Vec::new(), 0));
         }
         let (candidate_where, candidate_binds) = watch_history_candidate_clause(query);
-        let count_sql = format!(
-            "SELECT COUNT(*)
-             FROM media_items mi
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-             JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
-             {candidate_where}"
-        );
-        let mut count_statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
-        count_statement = bind_catalog_values(count_statement, candidate_binds.iter().copied());
-        let total = count_statement
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        if total == 0 || query.offset >= total {
-            return Ok((Vec::new(), total));
-        }
-        let list_sql = format!(
-            "WITH history AS (
-                 SELECT mi.id, mi.sort_title, us.last_played_at
+        let (rows, mut total) = if query.limit <= 0 {
+            (Vec::new(), 0)
+        } else {
+            let list_sql = format!(
+                "WITH history AS (
+                     SELECT mi.id, mi.sort_title, us.last_played_at,
+                            COUNT(*) OVER () AS resume_total
+                     FROM media_items mi
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
+                     {candidate_where}
+                 ),
+                 paged AS (
+                     SELECT id, sort_title, last_played_at, resume_total
+                     FROM history
+                     ORDER BY last_played_at DESC, sort_title, id
+                     LIMIT ? OFFSET ?
+                 ),
+                 selected_items AS MATERIALIZED (
+                     SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                            mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                            series.title AS series_name,
+                            mi.title, mi.sort_title, mi.original_title, mi.overview,
+                            mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                            mi.added_at, mi.updated_at,
+                            paged.last_played_at,
+                            paged.sort_title AS paged_sort_title,
+                            paged.resume_total,
+                            {CATALOG_ITEM_IMAGE_TAG_SUBQUERIES}
+                     FROM paged
+                     JOIN media_items mi ON mi.id = paged.id
+                     LEFT JOIN media_items series ON series.id = mi.series_id
+                 )
+                 SELECT si.item_id, si.library_id, si.item_type,
+                        si.parent_id, si.series_id, si.season_number, si.episode_number,
+                        si.series_name,
+                        si.title, si.sort_title, si.original_title, si.overview,
+                        si.production_year, si.rating, si.rating_source, si.runtime_ticks,
+                        si.added_at, si.updated_at,
+                        si.poster_image_tag, si.fanart_image_tag,
+                        si.thumb_image_tag, si.logo_image_tag,
+                        ms.source_relative_path,
+                        ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
+                        ms.edition_name, ms.quality_label,
+                        ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
+                        mt.id AS stream_id, mt.stream_index, mt.stream_type,
+                        mt.codec, mt.language, mt.title AS stream_title,
+                        mt.details_json AS stream_details_json,
+                        mt.is_external AS stream_is_external,
+                        mt.is_default AS stream_is_default,
+                        mt.is_forced AS stream_is_forced,
+                        si.resume_total AS resume_total
+                 FROM selected_items si
+                 {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
+                 LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
+                 ORDER BY si.last_played_at DESC, si.paged_sort_title, si.item_id,
+                          ms.id, mt.stream_index"
+            );
+            let mut binds = candidate_binds.clone();
+            binds.push(CatalogBind::Integer(query.limit));
+            binds.push(CatalogBind::Integer(query.offset));
+            self.fetch_catalog_rows_with_total(&list_sql, &binds)
+                .await?
+        };
+        if query.limit <= 0 || (rows.is_empty() && query.offset > 0) {
+            let count_sql = format!(
+                "SELECT COUNT(*)
                  FROM media_items mi
                  JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
                  JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
-                 {candidate_where}
-             ),
-             paged AS (
-                 SELECT id, sort_title, last_played_at
-                 FROM history
-                 ORDER BY last_played_at DESC, sort_title, id
-                 LIMIT ? OFFSET ?
-             ),
-             selected_items AS MATERIALIZED (
-                 SELECT mi.id AS item_id, mi.library_id, mi.item_type,
-                        mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
-                        series.title AS series_name,
-                        mi.title, mi.sort_title, mi.original_title, mi.overview,
-                        mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
-                        mi.added_at, mi.updated_at,
-                        paged.last_played_at,
-                        paged.sort_title AS paged_sort_title,
-                        {CATALOG_ITEM_IMAGE_TAG_SUBQUERIES}
-                 FROM paged
-                 JOIN media_items mi ON mi.id = paged.id
-                 LEFT JOIN media_items series ON series.id = mi.series_id
-             )
-             SELECT si.item_id, si.library_id, si.item_type,
-                    si.parent_id, si.series_id, si.season_number, si.episode_number,
-                    si.series_name,
-                    si.title, si.sort_title, si.original_title, si.overview,
-                    si.production_year, si.rating, si.rating_source, si.runtime_ticks,
-                    si.added_at, si.updated_at,
-                    si.poster_image_tag, si.fanart_image_tag,
-                    si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
-                    ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
-                    ms.edition_name, ms.quality_label,
-                    ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
-                    mt.id AS stream_id, mt.stream_index, mt.stream_type,
-                    mt.codec, mt.language, mt.title AS stream_title,
-                    mt.details_json AS stream_details_json,
-                    mt.is_external AS stream_is_external,
-                    mt.is_default AS stream_is_default,
-                    mt.is_forced AS stream_is_forced
-             FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
-             ORDER BY si.last_played_at DESC, si.paged_sort_title, si.item_id,
-                      ms.id, mt.stream_index"
-        );
-        let mut binds = candidate_binds;
-        binds.push(CatalogBind::Integer(query.limit));
-        binds.push(CatalogBind::Integer(query.offset));
-        let rows = self.fetch_catalog_rows(&list_sql, &binds).await?;
+                 {candidate_where}"
+            );
+            let mut count_statement =
+                self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
+            count_statement = bind_catalog_values(count_statement, candidate_binds.iter().copied());
+            total = count_statement
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
         Ok((rows, total))
     }
 
@@ -569,7 +579,7 @@ impl Database {
                     si.added_at, si.updated_at,
                     si.poster_image_tag, si.fanart_image_tag,
                     si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -580,13 +590,7 @@ impl Database {
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
              FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
              ORDER BY si.progress_order DESC, si.series_id, si.season_number,
                       si.episode_number, si.item_id, ms.id, mt.stream_index"
@@ -671,31 +675,39 @@ impl Database {
              {where_clause}",
             kind.as_str()
         );
-        let list_query = format!(
-            "SELECT facet.name_key, MIN(facet.name) AS name, COUNT(*) AS item_count
-             {from}
-             GROUP BY facet.name_key
-             ORDER BY facet.name_key
-             LIMIT ? OFFSET ?"
-        );
-        let mut list =
-            self.query_as_dynamic::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
-        list = bind_catalog_values(list, filter_binds.iter().copied());
-        let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
-        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
-        count = bind_catalog_values(count, filter_binds.iter().copied());
-        let list_future = async {
+        let rows = if limit <= 0 {
+            Vec::new()
+        } else {
+            let list_query = format!(
+                "SELECT facet.name_key, MIN(facet.name) AS name, COUNT(*) AS item_count,
+                        COUNT(*) OVER () AS total_count
+                 {from}
+                 GROUP BY facet.name_key
+                 ORDER BY facet.name_key
+                 LIMIT ? OFFSET ?"
+            );
+            let mut list = self
+                .query_as_dynamic::<(String, String, i64, i64)>(sqlx::AssertSqlSafe(list_query));
+            list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(self.sqlx_err())
+                .map_err(self.sqlx_err())?
         };
-        let count_future = async { count.fetch_one(&self.pool).await.map_err(self.sqlx_err()) };
-        let (rows, total) = tokio::try_join!(list_future, count_future)?;
+        let total = if let Some((_, _, _, total_count)) = rows.first() {
+            *total_count
+        } else if limit <= 0 || offset > 0 {
+            let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
+            let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
+            count = bind_catalog_values(count, filter_binds.iter().copied());
+            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+        } else {
+            0
+        };
         Ok((
             rows.into_iter()
-                .map(|(name_key, name, item_count)| StoredMediaFacet {
+                .map(|(name_key, name, item_count, _)| StoredMediaFacet {
                     name_key,
                     name,
                     item_count,
@@ -740,33 +752,41 @@ impl Database {
         );
         // Both backends run the same query text; only the explicit byte-order collation differs.
         let collation = self.select_sql("BINARY", "\"C\"");
-        let list_query = format!(
-            "SELECT facet.name_key AS name_key,
-                    MIN(facet.name COLLATE {collation}) AS name,
-                    COUNT(*) AS item_count
-             {from}
-             GROUP BY facet.name_key
-             ORDER BY facet.name_key COLLATE {collation}
-             LIMIT ? OFFSET ?"
-        );
-        let mut list =
-            self.query_as_dynamic::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
-        list = bind_catalog_values(list, filter_binds.iter().copied());
-        let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
-        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
-        count = bind_catalog_values(count, filter_binds.iter().copied());
-        let list_future = async {
+        let rows = if limit <= 0 {
+            Vec::new()
+        } else {
+            let list_query = format!(
+                "SELECT facet.name_key AS name_key,
+                        MIN(facet.name COLLATE {collation}) AS name,
+                        COUNT(*) AS item_count,
+                        COUNT(*) OVER () AS total_count
+                 {from}
+                 GROUP BY facet.name_key
+                 ORDER BY facet.name_key COLLATE {collation}
+                 LIMIT ? OFFSET ?"
+            );
+            let mut list = self
+                .query_as_dynamic::<(String, String, i64, i64)>(sqlx::AssertSqlSafe(list_query));
+            list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(self.sqlx_err())
+                .map_err(self.sqlx_err())?
         };
-        let count_future = async { count.fetch_one(&self.pool).await.map_err(self.sqlx_err()) };
-        let (rows, total) = tokio::try_join!(list_future, count_future)?;
+        let total = if let Some((_, _, _, total_count)) = rows.first() {
+            *total_count
+        } else if limit <= 0 || offset > 0 {
+            let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
+            let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
+            count = bind_catalog_values(count, filter_binds.iter().copied());
+            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+        } else {
+            0
+        };
         Ok((
             rows.into_iter()
-                .map(|(name_key, name, item_count)| StoredMediaFacet {
+                .map(|(name_key, name, item_count, _)| StoredMediaFacet {
                     name_key,
                     name,
                     item_count,
@@ -793,30 +813,39 @@ impl Database {
              JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
              {where_clause} AND mi.production_year IS NOT NULL"
         );
-        let list_query = format!(
-            "SELECT mi.production_year, COUNT(*) AS item_count
-             {from}
-             GROUP BY mi.production_year
-             ORDER BY mi.production_year DESC
-             LIMIT ? OFFSET ?"
-        );
-        let mut list = self.query_as_dynamic::<(i64, i64)>(sqlx::AssertSqlSafe(list_query));
-        list = bind_catalog_values(list, filter_binds.iter().copied());
-        let count_query = format!("SELECT COUNT(DISTINCT mi.production_year) {from}");
-        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
-        count = bind_catalog_values(count, filter_binds.iter().copied());
-        let list_future = async {
+        let rows = if limit <= 0 {
+            Vec::new()
+        } else {
+            let list_query = format!(
+                "SELECT mi.production_year, COUNT(*) AS item_count,
+                        COUNT(*) OVER () AS total_count
+                 {from}
+                 GROUP BY mi.production_year
+                 ORDER BY mi.production_year DESC
+                 LIMIT ? OFFSET ?"
+            );
+            let mut list =
+                self.query_as_dynamic::<(i64, i64, i64)>(sqlx::AssertSqlSafe(list_query));
+            list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(self.sqlx_err())
+                .map_err(self.sqlx_err())?
         };
-        let count_future = async { count.fetch_one(&self.pool).await.map_err(self.sqlx_err()) };
-        let (rows, total) = tokio::try_join!(list_future, count_future)?;
+        let total = if let Some((_, _, total_count)) = rows.first() {
+            *total_count
+        } else if limit <= 0 || offset > 0 {
+            let count_query = format!("SELECT COUNT(DISTINCT mi.production_year) {from}");
+            let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
+            count = bind_catalog_values(count, filter_binds.iter().copied());
+            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+        } else {
+            0
+        };
         Ok((
             rows.into_iter()
-                .map(|(year, item_count)| StoredMediaFacet {
+                .map(|(year, item_count, _)| StoredMediaFacet {
                     name_key: year.to_string(),
                     name: year.to_string(),
                     item_count,
@@ -850,31 +879,40 @@ impl Database {
               AND rating.certification_code IS NOT NULL
              {where_clause}"
         );
-        let list_query = format!(
-            "SELECT rating.certification_code AS certification_code, COUNT(*) AS item_count
-             {from}
-             GROUP BY rating.certification_code
-             ORDER BY rating.certification_code
-             LIMIT ? OFFSET ?"
-        );
-        let mut list = self.query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(list_query));
-        list = bind_catalog_values(list, filter_binds.iter().copied());
-        let count_query = format!("SELECT COUNT(DISTINCT rating.certification_code) {from}");
-        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
-        count = bind_catalog_values(count, filter_binds.iter().copied());
-        let list_future = async {
+        let rows = if limit <= 0 {
+            Vec::new()
+        } else {
+            let list_query = format!(
+                "SELECT rating.certification_code AS certification_code, COUNT(*) AS item_count,
+                        COUNT(*) OVER () AS total_count
+                 {from}
+                 GROUP BY rating.certification_code
+                 ORDER BY rating.certification_code
+                 LIMIT ? OFFSET ?"
+            );
+            let mut list =
+                self.query_as_dynamic::<(String, i64, i64)>(sqlx::AssertSqlSafe(list_query));
+            list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(self.sqlx_err())
+                .map_err(self.sqlx_err())?
         };
-        let count_future = async { count.fetch_one(&self.pool).await.map_err(self.sqlx_err()) };
-        let (rows, total) = tokio::try_join!(list_future, count_future)?;
+        let total = if let Some((_, _, total_count)) = rows.first() {
+            *total_count
+        } else if limit <= 0 || offset > 0 {
+            let count_query = format!("SELECT COUNT(DISTINCT rating.certification_code) {from}");
+            let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
+            count = bind_catalog_values(count, filter_binds.iter().copied());
+            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+        } else {
+            0
+        };
         Ok((
             rows.into_iter()
                 .map(
-                    |(certification_code, item_count)| StoredMediaCertification {
+                    |(certification_code, item_count, _)| StoredMediaCertification {
                         certification_code,
                         item_count,
                     },
@@ -907,26 +945,31 @@ impl Database {
         if genre_keys.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let (selected_sql, list_binds) =
-            similar_catalog_selected_query(filter, source_item_id, &genre_keys);
-        let list_sql = catalog_list_query_from_selected(
-            &selected_sql,
-            "",
-            SIMILAR_CATALOG_ITEM_ORDER,
-            CatalogRowProjection::Full,
-        );
-        let (count_sql, count_binds) =
-            similar_catalog_count_query(filter, source_item_id, &genre_keys);
-        let rows_future = self.fetch_catalog_rows(&list_sql, &list_binds);
-        let total_future = async {
+        let (rows, mut total) = if filter.limit <= 0 {
+            (Vec::new(), 0)
+        } else {
+            let (selected_sql, list_binds) =
+                similar_catalog_selected_query(filter, source_item_id, &genre_keys);
+            let list_sql = catalog_list_query_from_selected_with_total(
+                &selected_sql,
+                "",
+                SIMILAR_CATALOG_ITEM_ORDER,
+                CatalogRowProjection::Full,
+                true,
+            );
+            self.fetch_catalog_rows_with_total(&list_sql, &list_binds)
+                .await?
+        };
+        if filter.limit <= 0 || (rows.is_empty() && filter.offset > 0) {
+            let (count_sql, count_binds) =
+                similar_catalog_count_query(filter, source_item_id, &genre_keys);
             let mut statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
             statement = bind_catalog_values(statement, count_binds.iter().copied());
-            statement
+            total = statement
                 .fetch_one(&self.pool)
                 .await
-                .map_err(self.sqlx_err())
-        };
-        let (rows, total) = tokio::try_join!(rows_future, total_future)?;
+                .map_err(self.sqlx_err())?;
+        }
         Ok((rows, total))
     }
 
@@ -958,11 +1001,12 @@ impl Database {
         }
         let (selected_sql, list_binds) =
             similar_catalog_selected_query(filter, source_item_id, &genre_keys);
-        let list_sql = catalog_list_query_from_selected(
+        let list_sql = catalog_list_query_from_selected_with_total(
             &selected_sql,
             "",
             SIMILAR_CATALOG_ITEM_ORDER,
             CatalogRowProjection::Full,
+            true,
         );
         let (count_sql, count_binds) =
             similar_catalog_count_query(filter, source_item_id, &genre_keys);
@@ -1108,19 +1152,13 @@ impl Database {
                     si.added_at, si.updated_at,
                     si.poster_image_tag, si.fanart_image_tag,
                     si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
                     {stream_columns}
              FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
              {stream_join}
              ORDER BY si.sort_title, si.item_id, ms.id{stream_order}"
         );
@@ -1150,7 +1188,7 @@ impl Database {
                     si.added_at, si.updated_at,
                     si.poster_image_tag, si.fanart_image_tag,
                     si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -1161,13 +1199,7 @@ impl Database {
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
              FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
              ORDER BY si.sort_title, si.item_id, ms.id, mt.stream_index",
         );
@@ -1270,7 +1302,7 @@ impl Database {
                         si.added_at, si.updated_at,
                         si.poster_image_tag, si.fanart_image_tag,
                         si.thumb_image_tag, si.logo_image_tag,
-                        fe.relative_path AS source_relative_path,
+                        ms.source_relative_path,
                         ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                         ms.edition_name, ms.quality_label,
                         ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -1281,13 +1313,7 @@ impl Database {
                         mt.is_default AS stream_is_default,
                         mt.is_forced AS stream_is_forced
                  FROM selected_items si
-                 LEFT JOIN media_sources ms
-                   ON ms.item_id = si.item_id
-                  AND EXISTS (
-                      SELECT 1 FROM filesystem_entries fe_check
-                      WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-                  )
-                 LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
                  LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
                  ORDER BY si.sort_title, si.item_id, ms.id, mt.stream_index"
             );
@@ -1373,7 +1399,7 @@ impl Database {
                         si.added_at, si.updated_at,
                         si.poster_image_tag, si.fanart_image_tag,
                         si.thumb_image_tag, si.logo_image_tag,
-                        fe.relative_path AS source_relative_path,
+                        ms.source_relative_path,
                         ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                         ms.edition_name, ms.quality_label,
                         ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -1384,13 +1410,7 @@ impl Database {
                         mt.is_default AS stream_is_default,
                         mt.is_forced AS stream_is_forced
                  FROM selected_items si
-                 LEFT JOIN media_sources ms
-                   ON ms.item_id = si.item_id
-                  AND EXISTS (
-                      SELECT 1 FROM filesystem_entries fe_check
-                      WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-                  )
-                 LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
                  LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
                  ORDER BY si.sort_title, si.item_id, ms.id, mt.stream_index"
             );

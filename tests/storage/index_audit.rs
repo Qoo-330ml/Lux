@@ -56,7 +56,7 @@ async fn explain(
 const EXPECTED_MEDIA_ITEM_INDEXES: [&str; 20] = [
     "idx_media_items_home_unavailable_series",
     "idx_media_items_identity_key",
-    "idx_media_items_library_added_sort",
+    "idx_media_items_identity_merge_title",
     "idx_media_items_library_added_visible",
     "idx_media_items_library_name_sort",
     "idx_media_items_library_premiere_sort",
