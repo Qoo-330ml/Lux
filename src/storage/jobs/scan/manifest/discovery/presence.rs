@@ -39,12 +39,8 @@ impl Database {
             std::collections::HashSet::new();
         if discovery_format_version == 3 && !seen_filesystem_entries.is_empty() {
             if self.is_sqlite() {
-                self.query("DROP TABLE IF EXISTS temp.lux_manifest_presence_incoming")
-                    .execute(&mut **transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
                 self.query(
-                    "CREATE TEMP TABLE lux_manifest_presence_incoming (
+                    "CREATE TEMP TABLE IF NOT EXISTS lux_manifest_presence_incoming (
                          filesystem_entry_id TEXT PRIMARY KEY NOT NULL,
                          relative_path TEXT NOT NULL,
                          fingerprint BLOB NOT NULL,
@@ -79,7 +75,7 @@ impl Database {
                         entries.len(),
                     );
                     let mut statement = match template {
-                        Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                        Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                         Err(_) => {
                             let values =
                                 std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?)", entries.len())
@@ -105,7 +101,7 @@ impl Database {
                                    AND current.entry_kind = 'FILE'
                                    AND current.is_missing = 0"
                             );
-                            self.query(sqlx::AssertSqlSafe(query))
+                            self.query_dynamic(sqlx::AssertSqlSafe(query))
                         }
                     };
                     for entry in entries {
@@ -141,7 +137,7 @@ impl Database {
                     entries.len(),
                 );
                 let mut statement = match template {
-                    Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                    Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                     Err(_) => {
                         let values = std::iter::repeat_n("(?, ?, ?)", entries.len())
                             .collect::<Vec<_>>()
@@ -159,7 +155,7 @@ impl Database {
                                AND entry.last_seen_generation = ?
                                AND entry.fingerprint = incoming.fingerprint"
                         );
-                        self.query(sqlx::AssertSqlSafe(query))
+                        self.query_dynamic(sqlx::AssertSqlSafe(query))
                     }
                 };
                 for entry in entries {
@@ -182,7 +178,7 @@ impl Database {
             }
             if self.is_sqlite() {
                 let _ = self
-                    .query("DROP TABLE IF EXISTS temp.lux_manifest_presence_incoming")
+                    .query("DELETE FROM temp.lux_manifest_presence_incoming")
                     .execute(&mut **transaction)
                     .await;
             }
@@ -209,7 +205,7 @@ impl Database {
                 paths.len(),
             );
             let mut statement = match template {
-                Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let values = std::iter::repeat_n("(?)", paths.len())
                         .collect::<Vec<_>>()
@@ -223,7 +219,7 @@ impl Database {
                          FROM incoming_seen_paths WHERE TRUE
                          ON CONFLICT(manifest_id, library_root_id, relative_path) DO NOTHING"
                     );
-                    self.query(sqlx::AssertSqlSafe(query))
+                    self.query_dynamic(sqlx::AssertSqlSafe(query))
                 }
             };
             for path in paths {
@@ -265,7 +261,7 @@ impl Database {
         let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?)", entries.len())
             .collect::<Vec<_>>()
             .join(", ");
-        let mut insert = self.query(sqlx::AssertSqlSafe(format!(
+        let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "INSERT INTO temp.lux_manifest_presence_incoming (
                  filesystem_entry_id, relative_path, fingerprint, size, modified_at, device, inode
              ) VALUES {values}"
@@ -360,7 +356,7 @@ impl Database {
                                ELSE item.series_id END
                  ON CONFLICT(job_id, media_item_id) DO NOTHING"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for path in paths {
                 statement = statement.bind(path);
             }

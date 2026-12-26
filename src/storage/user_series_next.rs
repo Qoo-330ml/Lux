@@ -31,46 +31,343 @@ pub(crate) struct ResumePointerQuery<'a> {
     pub(crate) limit: i64,
 }
 
-/// `resume_min_ticks` server setting with the default the authoritative query also applies.
-///
-/// Every path that needs the threshold resolves it through this one definition: the pointer
-/// candidate query, the resume list, and the per-event crossing check in
-/// [`Database::record_playback_event`].
-/// Statement that resolves the resume threshold of one item.
-///
-/// Shared by the transaction and the pool readers so both answer with the same setting and
-/// default.
-fn resume_threshold_sql() -> String {
-    format!(
-        "SELECT CASE WHEN EXISTS (
-             SELECT 1 FROM media_items WHERE id = ? AND item_type = 'EPISODE'
-         ) THEN ({RESUME_MINIMUM_TICKS_SQL}) END"
-    )
-}
-
-pub(super) const RESUME_MINIMUM_TICKS_SQL: &str = "COALESCE(
+macro_rules! resume_minimum_ticks_literal {
+    () => {
+        "COALESCE(
     (SELECT CAST(value AS BIGINT) FROM server_settings WHERE key = 'resume_min_ticks'),
     1200000000
-)";
+)"
+    };
+}
 
-/// Per-user played percentage, defaulted and clamped like `home_resume_settings`.
-const RESUME_PLAYED_PERCENT_SQL: &str = "COALESCE(
+macro_rules! resume_played_percent_literal {
+    () => {
+        "COALESCE(
     (SELECT CASE WHEN played_percent < 1 THEN 1 WHEN played_percent > 100 THEN 100
                  ELSE played_percent END
      FROM user_playback_settings WHERE user_id = us.user_id),
     95
-)";
+)"
+    };
+}
 
-/// `WHERE` guard of the pointer UPSERT: only a pointer whose value really changed is written.
-///
-/// `IS DISTINCT FROM` compares equal NULLs as equal and is spelled identically by SQLite and
-/// PostgreSQL, where `IS NOT` between two expressions is SQLite-only syntax. `updated_at` is
-/// deliberately absent: it is the write marker, not part of the pointer value.
-const POINTER_CHANGED_PREDICATE: &str =
-    "user_series_next.next_item_id IS DISTINCT FROM excluded.next_item_id
+macro_rules! pointer_changed_predicate_literal {
+    () => {
+        "user_series_next.next_item_id IS DISTINCT FROM excluded.next_item_id
      OR user_series_next.position_ticks IS DISTINCT FROM excluded.position_ticks
      OR user_series_next.played IS DISTINCT FROM excluded.played
-     OR user_series_next.last_played_at IS DISTINCT FROM excluded.last_played_at";
+     OR user_series_next.last_played_at IS DISTINCT FROM excluded.last_played_at"
+    };
+}
+
+macro_rules! resume_runtime_ticks_literal {
+    () => {
+        "COALESCE(
+        NULLIF(mi.runtime_ticks, 0),
+        (
+            SELECT ms_default.duration_ticks
+            FROM media_sources ms_default
+            JOIN filesystem_entries fe_default
+              ON fe_default.id = ms_default.filesystem_entry_id
+             AND fe_default.is_missing = 0
+            WHERE ms_default.item_id = mi.id
+              AND ms_default.is_default = 1
+              AND ms_default.duration_ticks > 0
+            ORDER BY ms_default.id
+            LIMIT 1
+        ),
+        (
+            SELECT ms_first.duration_ticks
+            FROM media_sources ms_first
+            JOIN filesystem_entries fe_first
+              ON fe_first.id = ms_first.filesystem_entry_id
+             AND fe_first.is_missing = 0
+            WHERE ms_first.item_id = mi.id
+              AND ms_first.duration_ticks > 0
+            ORDER BY ms_first.id
+            LIMIT 1
+        )
+    )"
+    };
+}
+
+/// `resume_min_ticks` server setting with the default the authoritative query also applies.
+///
+/// Every path that needs the threshold resolves it through `resume_minimum_ticks_literal!()`:
+/// the pointer candidate query, the resume list, and the per-event crossing check in
+/// [`Database::record_playback_event`].
+const SELECT_RESUME_MINIMUM_TICKS_SQL: &str =
+    concat!("SELECT (", resume_minimum_ticks_literal!(), ")");
+
+/// Statement that resolves the resume threshold of one item.
+///
+/// Shared by the transaction and the pool readers so both answer with the same setting and
+/// default.
+const RESUME_THRESHOLD_FOR_ITEM_SQL: &str = concat!(
+    "SELECT CASE WHEN EXISTS (
+         SELECT 1 FROM media_items WHERE id = ? AND item_type = 'EPISODE'
+     ) THEN (",
+    resume_minimum_ticks_literal!(),
+    ") END"
+);
+
+macro_rules! rebuild_candidates_cte_sql {
+    () => {
+        concat!(
+            "WITH in_progress AS (
+                     SELECT us.user_id, mi.series_id, mi.id, mi.season_number,
+                            mi.episode_number, us.position_ticks, us.last_played_at
+                     FROM media_items mi
+                     JOIN user_item_state us ON us.item_id = mi.id
+                     WHERE mi.item_type = 'EPISODE'
+                       AND mi.series_id IS NOT NULL
+                       AND mi.season_number IS NOT NULL
+                       AND mi.episode_number IS NOT NULL
+                       AND mi.removed_at IS NULL
+                       AND us.is_played = 0
+                       AND us.position_ticks > 0
+                       AND COALESCE(us.hide_from_resume, 0) = 0
+                       AND ",
+            resume_runtime_ticks_literal!(),
+            " > 0
+                       AND us.position_ticks >= ",
+            resume_minimum_ticks_literal!(),
+            "
+                       AND us.position_ticks * 100 < ",
+            resume_runtime_ticks_literal!(),
+            " * ",
+            resume_played_percent_literal!(),
+            "
+                 ),
+                 completed AS (
+                     SELECT us.user_id, mi.series_id, mi.season_number, mi.episode_number,
+                            mi.id, us.last_played_at, us.play_count,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY us.user_id, mi.series_id
+                                ORDER BY us.last_played_at DESC NULLS LAST,
+                                         mi.season_number DESC, mi.episode_number DESC,
+                                         mi.id DESC
+                            ) AS played_rank
+                     FROM media_items mi
+                     JOIN user_item_state us ON us.item_id = mi.id
+                     WHERE mi.item_type = 'EPISODE'
+                       AND mi.series_id IS NOT NULL
+                       AND mi.season_number IS NOT NULL
+                       AND mi.episode_number IS NOT NULL
+                       AND mi.removed_at IS NULL
+                       AND us.is_played = 1
+                 ),
+                 latest_completed AS (
+                     SELECT user_id, series_id, season_number, episode_number,
+                            last_played_at, play_count
+                     FROM completed WHERE played_rank = 1
+                 ),
+                 next_episodes_ranked AS (
+                     SELECT latest.user_id, latest.series_id, mi.id, mi.season_number,
+                            mi.episode_number,
+                            CASE
+                                WHEN latest.last_played_at IS NOT NULL
+                                 AND (us.last_played_at IS NULL
+                                      OR latest.last_played_at > us.last_played_at)
+                                THEN latest.last_played_at
+                                ELSE COALESCE(us.last_played_at, latest.last_played_at)
+                            END AS last_played_at,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY latest.user_id, latest.series_id
+                                ORDER BY mi.season_number, mi.episode_number,
+                                         mi.sort_title, mi.id
+                            ) AS next_rank
+                     FROM latest_completed latest
+                     JOIN media_items mi
+                       ON mi.series_id = latest.series_id
+                      AND mi.item_type = 'EPISODE'
+                      AND (mi.season_number > latest.season_number
+                        OR (mi.season_number = latest.season_number
+                            AND mi.episode_number > latest.episode_number))
+                     LEFT JOIN user_item_state us
+                       ON us.item_id = mi.id AND us.user_id = latest.user_id
+                     WHERE mi.has_available_source = 1
+                       AND mi.removed_at IS NULL
+                       AND (
+                           COALESCE(us.is_played, 0) = 0
+                           OR (
+                               latest.play_count >= 2
+                               AND (us.last_played_at IS NULL
+                                    OR us.last_played_at < latest.last_played_at)
+                           )
+                       )
+                       AND COALESCE(us.hide_from_resume, 0) = 0
+                 ),
+                 candidates AS (
+                     SELECT user_id, series_id, id, season_number, episode_number,
+                            position_ticks, last_played_at, 0 AS candidate_priority
+                     FROM in_progress
+                     UNION ALL
+                     SELECT user_id, series_id, id, season_number, episode_number,
+                            0 AS position_ticks, last_played_at, 1 AS candidate_priority
+                     FROM next_episodes_ranked WHERE next_rank = 1
+                 ),
+                 resume AS (
+                     SELECT user_id, series_id, id, position_ticks, last_played_at,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY user_id, series_id
+                                ORDER BY last_played_at DESC NULLS LAST,
+                                         candidate_priority ASC,
+                                         season_number DESC, episode_number DESC, id DESC
+                            ) AS resume_rank
+                     FROM candidates
+                 )"
+        )
+    };
+}
+
+const REBUILD_USER_SERIES_NEXT_UPSERT_SQL: &str = concat!(
+    rebuild_candidates_cte_sql!(),
+    "
+             INSERT INTO user_series_next (
+                 user_id, series_id, next_item_id, position_ticks, played, last_played_at,
+                 updated_at
+             )
+             SELECT user_id, series_id, id, position_ticks, 0, last_played_at, unixepoch()
+             FROM resume
+             WHERE resume_rank = 1
+             ON CONFLICT(user_id, series_id) DO UPDATE SET
+                 next_item_id = excluded.next_item_id,
+                 position_ticks = excluded.position_ticks,
+                 played = excluded.played,
+                 last_played_at = excluded.last_played_at,
+                 updated_at = unixepoch()
+             WHERE ",
+    pointer_changed_predicate_literal!()
+);
+
+const REBUILD_USER_SERIES_NEXT_DELETE_SQL: &str = concat!(
+    rebuild_candidates_cte_sql!(),
+    "
+             DELETE FROM user_series_next
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM resume
+                 WHERE resume.resume_rank = 1
+                   AND resume.user_id = user_series_next.user_id
+                   AND resume.series_id = user_series_next.series_id
+             )"
+);
+
+const WRITE_USER_SERIES_NEXT_CANDIDATE_SQL: &str = concat!(
+    "WITH in_progress AS (
+         SELECT mi.id, mi.season_number, mi.episode_number, us.position_ticks,
+                us.last_played_at
+         FROM media_items mi
+         JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
+         WHERE mi.item_type = 'EPISODE'
+           AND mi.series_id = ?
+           AND mi.season_number IS NOT NULL
+           AND mi.episode_number IS NOT NULL
+           AND mi.removed_at IS NULL
+           AND us.is_played = 0
+           AND us.position_ticks > 0
+           AND COALESCE(us.hide_from_resume, 0) = 0
+           AND ",
+    resume_runtime_ticks_literal!(),
+    " > 0
+           AND us.position_ticks >= ",
+    resume_minimum_ticks_literal!(),
+    "
+           AND us.position_ticks * 100 < ",
+    resume_runtime_ticks_literal!(),
+    " * ",
+    resume_played_percent_literal!(),
+    "
+     ),
+     completed AS (
+         SELECT mi.season_number, mi.episode_number, mi.id, us.last_played_at,
+                us.play_count,
+                ROW_NUMBER() OVER (
+                    ORDER BY us.last_played_at DESC NULLS LAST,
+                             mi.season_number DESC, mi.episode_number DESC, mi.id DESC
+                ) AS played_rank
+         FROM media_items mi
+         JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
+         WHERE mi.item_type = 'EPISODE'
+           AND mi.series_id = ?
+           AND mi.season_number IS NOT NULL
+           AND mi.episode_number IS NOT NULL
+           AND mi.removed_at IS NULL
+           AND us.is_played = 1
+     ),
+     latest_completed AS (
+         SELECT season_number, episode_number, last_played_at, play_count
+         FROM completed WHERE played_rank = 1
+     ),
+     next_episodes_ranked AS (
+         SELECT mi.id, mi.season_number, mi.episode_number,
+                CASE
+                    WHEN latest.last_played_at IS NOT NULL
+                     AND (us.last_played_at IS NULL
+                          OR latest.last_played_at > us.last_played_at)
+                    THEN latest.last_played_at
+                    ELSE COALESCE(us.last_played_at, latest.last_played_at)
+                END AS last_played_at,
+                ROW_NUMBER() OVER (
+                    ORDER BY mi.season_number, mi.episode_number, mi.sort_title, mi.id
+                ) AS next_rank
+         FROM latest_completed latest
+         JOIN media_items mi
+           ON mi.series_id = ?
+          AND mi.item_type = 'EPISODE'
+          AND (mi.season_number > latest.season_number
+            OR (mi.season_number = latest.season_number
+                AND mi.episode_number > latest.episode_number))
+         LEFT JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
+         WHERE mi.has_available_source = 1
+           AND mi.removed_at IS NULL
+           AND (
+               COALESCE(us.is_played, 0) = 0
+               OR (
+                   latest.play_count >= 2
+                   AND (us.last_played_at IS NULL
+                        OR us.last_played_at < latest.last_played_at)
+               )
+           )
+           AND COALESCE(us.hide_from_resume, 0) = 0
+     ),
+     candidates AS (
+         SELECT id, season_number, episode_number, position_ticks, last_played_at,
+                0 AS candidate_priority
+         FROM in_progress
+         UNION ALL
+         SELECT id, season_number, episode_number, 0 AS position_ticks,
+                last_played_at, 1 AS candidate_priority
+         FROM next_episodes_ranked WHERE next_rank = 1
+     ),
+     resume AS (
+         SELECT id, position_ticks, last_played_at,
+                ROW_NUMBER() OVER (
+                    ORDER BY last_played_at DESC NULLS LAST,
+                             candidate_priority ASC,
+                             season_number DESC, episode_number DESC, id DESC
+                ) AS resume_rank
+         FROM candidates
+     )
+     SELECT id, position_ticks, last_played_at
+     FROM resume
+     WHERE resume_rank = 1"
+);
+
+const WRITE_USER_SERIES_NEXT_UPSERT_SQL: &str = concat!(
+    "INSERT INTO user_series_next (
+         user_id, series_id, next_item_id, position_ticks, played, last_played_at,
+         updated_at
+     ) VALUES (?, ?, ?, ?, 0, ?, unixepoch())
+     ON CONFLICT(user_id, series_id) DO UPDATE SET
+         next_item_id = excluded.next_item_id,
+         position_ticks = excluded.position_ticks,
+         played = excluded.played,
+         last_played_at = excluded.last_played_at,
+         updated_at = unixepoch()
+     WHERE ",
+    pointer_changed_predicate_literal!()
+);
 
 impl Database {
     #[cfg(test)]
@@ -268,7 +565,7 @@ impl Database {
              ORDER BY resume_at DESC NULLS LAST, sort_title, item_id
              LIMIT ? OFFSET ?"
         );
-        let mut statement = self.query_as::<(String,)>(sqlx::AssertSqlSafe(list_sql));
+        let mut statement = self.query_as_dynamic::<(String,)>(sqlx::AssertSqlSafe(list_sql));
         statement = bind_catalog_values(statement, binds.iter().copied());
         let ids = statement
             .bind(query.limit)
@@ -280,7 +577,7 @@ impl Database {
             .map(|(item_id,)| item_id)
             .collect::<Vec<_>>();
         let count_sql = format!("WITH resume AS ({union}) SELECT COUNT(*) FROM resume");
-        let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
+        let mut statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
         statement = bind_catalog_values(statement, binds.iter().copied());
         let total = statement
             .fetch_one(&self.pool)
@@ -303,141 +600,14 @@ impl Database {
     /// a rebuild never leaves the table empty while a next episode exists.
     pub(crate) async fn rebuild_user_series_next(&self) -> Result<u64, StorageError> {
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let candidates = format!(
-            "WITH in_progress AS (
-                     SELECT us.user_id, mi.series_id, mi.id, mi.season_number,
-                            mi.episode_number, us.position_ticks, us.last_played_at
-                     FROM media_items mi
-                     JOIN user_item_state us ON us.item_id = mi.id
-                     WHERE mi.item_type = 'EPISODE'
-                       AND mi.series_id IS NOT NULL
-                       AND mi.season_number IS NOT NULL
-                       AND mi.episode_number IS NOT NULL
-                       AND mi.removed_at IS NULL
-                       AND us.is_played = 0
-                       AND us.position_ticks > 0
-                       AND COALESCE(us.hide_from_resume, 0) = 0
-                       AND {runtime_ticks} > 0
-                       AND us.position_ticks >= {minimum_ticks}
-                       AND us.position_ticks * 100 < {runtime_ticks} * {played_percent}
-                 ),
-                 completed AS (
-                     SELECT us.user_id, mi.series_id, mi.season_number, mi.episode_number,
-                            mi.id, us.last_played_at, us.play_count,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY us.user_id, mi.series_id
-                                ORDER BY us.last_played_at DESC NULLS LAST,
-                                         mi.season_number DESC, mi.episode_number DESC,
-                                         mi.id DESC
-                            ) AS played_rank
-                     FROM media_items mi
-                     JOIN user_item_state us ON us.item_id = mi.id
-                     WHERE mi.item_type = 'EPISODE'
-                       AND mi.series_id IS NOT NULL
-                       AND mi.season_number IS NOT NULL
-                       AND mi.episode_number IS NOT NULL
-                       AND mi.removed_at IS NULL
-                       AND us.is_played = 1
-                 ),
-                 latest_completed AS (
-                     SELECT user_id, series_id, season_number, episode_number,
-                            last_played_at, play_count
-                     FROM completed WHERE played_rank = 1
-                 ),
-                 next_episodes_ranked AS (
-                     SELECT latest.user_id, latest.series_id, mi.id, mi.season_number,
-                            mi.episode_number,
-                            CASE
-                                WHEN latest.last_played_at IS NOT NULL
-                                 AND (us.last_played_at IS NULL
-                                      OR latest.last_played_at > us.last_played_at)
-                                THEN latest.last_played_at
-                                ELSE COALESCE(us.last_played_at, latest.last_played_at)
-                            END AS last_played_at,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY latest.user_id, latest.series_id
-                                ORDER BY mi.season_number, mi.episode_number,
-                                         mi.sort_title, mi.id
-                            ) AS next_rank
-                     FROM latest_completed latest
-                     JOIN media_items mi
-                       ON mi.series_id = latest.series_id
-                      AND mi.item_type = 'EPISODE'
-                      AND (mi.season_number > latest.season_number
-                        OR (mi.season_number = latest.season_number
-                            AND mi.episode_number > latest.episode_number))
-                     LEFT JOIN user_item_state us
-                       ON us.item_id = mi.id AND us.user_id = latest.user_id
-                     WHERE mi.has_available_source = 1
-                       AND mi.removed_at IS NULL
-                       AND (
-                           COALESCE(us.is_played, 0) = 0
-                           OR (
-                               latest.play_count >= 2
-                               AND (us.last_played_at IS NULL
-                                    OR us.last_played_at < latest.last_played_at)
-                           )
-                       )
-                       AND COALESCE(us.hide_from_resume, 0) = 0
-                 ),
-                 candidates AS (
-                     SELECT user_id, series_id, id, season_number, episode_number,
-                            position_ticks, last_played_at, 0 AS candidate_priority
-                     FROM in_progress
-                     UNION ALL
-                     SELECT user_id, series_id, id, season_number, episode_number,
-                            0 AS position_ticks, last_played_at, 1 AS candidate_priority
-                     FROM next_episodes_ranked WHERE next_rank = 1
-                 ),
-                 resume AS (
-                     SELECT user_id, series_id, id, position_ticks, last_played_at,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY user_id, series_id
-                                ORDER BY last_played_at DESC NULLS LAST,
-                                         candidate_priority ASC,
-                                         season_number DESC, episode_number DESC, id DESC
-                            ) AS resume_rank
-                     FROM candidates
-                 )",
-            runtime_ticks = resume_runtime_ticks_sql(),
-            minimum_ticks = RESUME_MINIMUM_TICKS_SQL,
-            played_percent = RESUME_PLAYED_PERCENT_SQL,
-        );
-        let upsert_sql = format!(
-            "{candidates}
-             INSERT INTO user_series_next (
-                 user_id, series_id, next_item_id, position_ticks, played, last_played_at,
-                 updated_at
-             )
-             SELECT user_id, series_id, id, position_ticks, 0, last_played_at, unixepoch()
-             FROM resume
-             WHERE resume_rank = 1
-             ON CONFLICT(user_id, series_id) DO UPDATE SET
-                 next_item_id = excluded.next_item_id,
-                 position_ticks = excluded.position_ticks,
-                 played = excluded.played,
-                 last_played_at = excluded.last_played_at,
-                 updated_at = unixepoch()
-             WHERE {POINTER_CHANGED_PREDICATE}"
-        );
         let written = self
-            .query(sqlx::AssertSqlSafe(upsert_sql))
+            .query(REBUILD_USER_SERIES_NEXT_UPSERT_SQL)
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?
             .rows_affected();
         // Only the series that the candidate set no longer covers lose their pointer.
-        let delete_sql = format!(
-            "{candidates}
-             DELETE FROM user_series_next
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM resume
-                 WHERE resume.resume_rank = 1
-                   AND resume.user_id = user_series_next.user_id
-                   AND resume.series_id = user_series_next.series_id
-             )"
-        );
-        self.query(sqlx::AssertSqlSafe(delete_sql))
+        self.query(REBUILD_USER_SERIES_NEXT_DELETE_SQL)
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
@@ -502,12 +672,10 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, Any>,
     ) -> Result<i64, StorageError> {
-        self.query_scalar::<i64>(sqlx::AssertSqlSafe(format!(
-            "SELECT ({RESUME_MINIMUM_TICKS_SQL})"
-        )))
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(self.sqlx_err())
+        self.query_scalar::<i64>(SELECT_RESUME_MINIMUM_TICKS_SQL)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())
     }
 
     /// Resolves the resume threshold that decides whether an episode is in progress.
@@ -520,7 +688,7 @@ impl Database {
         transaction: &mut sqlx::Transaction<'_, Any>,
         item_id: &str,
     ) -> Result<Option<i64>, StorageError> {
-        self.query_scalar::<Option<i64>>(sqlx::AssertSqlSafe(resume_threshold_sql()))
+        self.query_scalar::<Option<i64>>(RESUME_THRESHOLD_FOR_ITEM_SQL)
             .bind(item_id)
             .fetch_one(&mut **transaction)
             .await
@@ -537,7 +705,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<i64>, StorageError> {
-        self.query_scalar::<Option<i64>>(sqlx::AssertSqlSafe(resume_threshold_sql()))
+        self.query_scalar::<Option<i64>>(RESUME_THRESHOLD_FOR_ITEM_SQL)
             .bind(item_id)
             .fetch_one(&self.pool)
             .await
@@ -547,7 +715,7 @@ impl Database {
     /// Rewrites one pointer in place.
     ///
     /// The candidate query resolves the next episode first and the pointer is then written by one
-    /// UPSERT guarded by [`POINTER_CHANGED_PREDICATE`], so a refresh that recomputes the same
+    /// UPSERT guarded by the changed-value predicate, so a refresh that recomputes the same
     /// pointer writes nothing and a changed one keeps its row. Only when the series has no
     /// in-progress or unplayed episode left is the row deleted, so a refresh never leaves the
     /// series without a pointer while a next episode still exists.
@@ -557,103 +725,8 @@ impl Database {
         user_id: &str,
         series_id: &str,
     ) -> Result<(), StorageError> {
-        let candidate_sql = format!(
-            "WITH in_progress AS (
-                 SELECT mi.id, mi.season_number, mi.episode_number, us.position_ticks,
-                        us.last_played_at
-                 FROM media_items mi
-                 JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
-                 WHERE mi.item_type = 'EPISODE'
-                   AND mi.series_id = ?
-                   AND mi.season_number IS NOT NULL
-                   AND mi.episode_number IS NOT NULL
-                   AND mi.removed_at IS NULL
-                   AND us.is_played = 0
-                   AND us.position_ticks > 0
-                   AND COALESCE(us.hide_from_resume, 0) = 0
-                   AND {runtime_ticks} > 0
-                   AND us.position_ticks >= {minimum_ticks}
-                   AND us.position_ticks * 100 < {runtime_ticks} * {played_percent}
-             ),
-             completed AS (
-                 SELECT mi.season_number, mi.episode_number, mi.id, us.last_played_at,
-                        us.play_count,
-                        ROW_NUMBER() OVER (
-                            ORDER BY us.last_played_at DESC NULLS LAST,
-                                     mi.season_number DESC, mi.episode_number DESC, mi.id DESC
-                        ) AS played_rank
-                 FROM media_items mi
-                 JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
-                 WHERE mi.item_type = 'EPISODE'
-                   AND mi.series_id = ?
-                   AND mi.season_number IS NOT NULL
-                   AND mi.episode_number IS NOT NULL
-                   AND mi.removed_at IS NULL
-                   AND us.is_played = 1
-             ),
-             latest_completed AS (
-                 SELECT season_number, episode_number, last_played_at, play_count
-                 FROM completed WHERE played_rank = 1
-             ),
-             next_episodes_ranked AS (
-                 SELECT mi.id, mi.season_number, mi.episode_number,
-                        CASE
-                            WHEN latest.last_played_at IS NOT NULL
-                             AND (us.last_played_at IS NULL
-                                  OR latest.last_played_at > us.last_played_at)
-                            THEN latest.last_played_at
-                            ELSE COALESCE(us.last_played_at, latest.last_played_at)
-                        END AS last_played_at,
-                        ROW_NUMBER() OVER (
-                            ORDER BY mi.season_number, mi.episode_number, mi.sort_title, mi.id
-                        ) AS next_rank
-                 FROM latest_completed latest
-                 JOIN media_items mi
-                   ON mi.series_id = ?
-                  AND mi.item_type = 'EPISODE'
-                  AND (mi.season_number > latest.season_number
-                    OR (mi.season_number = latest.season_number
-                        AND mi.episode_number > latest.episode_number))
-                 LEFT JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
-                 WHERE mi.has_available_source = 1
-                   AND mi.removed_at IS NULL
-                   AND (
-                       COALESCE(us.is_played, 0) = 0
-                       OR (
-                           latest.play_count >= 2
-                           AND (us.last_played_at IS NULL
-                                OR us.last_played_at < latest.last_played_at)
-                       )
-                   )
-                   AND COALESCE(us.hide_from_resume, 0) = 0
-             ),
-             candidates AS (
-                 SELECT id, season_number, episode_number, position_ticks, last_played_at,
-                        0 AS candidate_priority
-                 FROM in_progress
-                 UNION ALL
-                 SELECT id, season_number, episode_number, 0 AS position_ticks,
-                        last_played_at, 1 AS candidate_priority
-                 FROM next_episodes_ranked WHERE next_rank = 1
-             ),
-             resume AS (
-                 SELECT id, position_ticks, last_played_at,
-                        ROW_NUMBER() OVER (
-                            ORDER BY last_played_at DESC NULLS LAST,
-                                     candidate_priority ASC,
-                                     season_number DESC, episode_number DESC, id DESC
-                        ) AS resume_rank
-                 FROM candidates
-             )
-             SELECT id, position_ticks, last_played_at
-             FROM resume
-             WHERE resume_rank = 1",
-            runtime_ticks = resume_runtime_ticks_sql(),
-            minimum_ticks = RESUME_MINIMUM_TICKS_SQL,
-            played_percent = RESUME_PLAYED_PERCENT_SQL,
-        );
         let candidate: Option<(String, i64, Option<i64>)> = self
-            .query_as(sqlx::AssertSqlSafe(candidate_sql))
+            .query_as(WRITE_USER_SERIES_NEXT_CANDIDATE_SQL)
             .bind(user_id)
             .bind(series_id)
             .bind(user_id)
@@ -674,20 +747,7 @@ impl Database {
                 .map(|_| ())
                 .map_err(self.sqlx_err());
         };
-        let upsert_sql = format!(
-            "INSERT INTO user_series_next (
-                 user_id, series_id, next_item_id, position_ticks, played, last_played_at,
-                 updated_at
-             ) VALUES (?, ?, ?, ?, 0, ?, unixepoch())
-             ON CONFLICT(user_id, series_id) DO UPDATE SET
-                 next_item_id = excluded.next_item_id,
-                 position_ticks = excluded.position_ticks,
-                 played = excluded.played,
-                 last_played_at = excluded.last_played_at,
-                 updated_at = unixepoch()
-             WHERE {POINTER_CHANGED_PREDICATE}"
-        );
-        self.query(sqlx::AssertSqlSafe(upsert_sql))
+        self.query(WRITE_USER_SERIES_NEXT_UPSERT_SQL)
             .bind(user_id)
             .bind(series_id)
             .bind(next_item_id)
@@ -697,5 +757,15 @@ impl Database {
             .await
             .map(|_| ())
             .map_err(self.sqlx_err())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_resume_runtime_ticks_matches_shared_predicate() {
+        assert_eq!(resume_runtime_ticks_literal!(), resume_runtime_ticks_sql());
     }
 }

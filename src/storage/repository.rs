@@ -461,7 +461,9 @@ fn sqlite_after_connect_sql(synchronous: SqliteSynchronous) -> String {
     format!(
         "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
          PRAGMA synchronous = {}; PRAGMA busy_timeout = 5000;
-         PRAGMA journal_size_limit = 67108864;",
+         PRAGMA journal_size_limit = 67108864;
+         PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;",
         synchronous.pragma_name()
     )
 }
@@ -1534,6 +1536,38 @@ impl Database {
         #[cfg(test)]
         self.query_count.fetch_add(1, AtomicOrdering::Relaxed);
         sqlx::query_scalar(adapt_sql_for_backend(self.backend, sql))
+    }
+
+    /// Builds a dynamically-shaped statement with `.persistent(false)` so varying-length
+    /// `IN (?, ...)` or multi-row `VALUES` queries never evict hot static statements from
+    /// sqlx's per-connection prepared-statement LRU cache.
+    pub(in crate::storage) fn query_dynamic(
+        &self,
+        sql: impl AdaptSqlText,
+    ) -> sqlx::query::Query<'static, sqlx::Any, sqlx::any::AnyArguments> {
+        self.query(sql).persistent(false)
+    }
+
+    /// Typed-row variant of [`Database::query_dynamic`].
+    pub(in crate::storage) fn query_as_dynamic<O>(
+        &self,
+        sql: impl AdaptSqlText,
+    ) -> sqlx::query::QueryAs<'static, sqlx::Any, O, sqlx::any::AnyArguments>
+    where
+        O: for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow>,
+    {
+        self.query_as(sql).persistent(false)
+    }
+
+    /// Scalar variant of [`Database::query_dynamic`].
+    pub(in crate::storage) fn query_scalar_dynamic<O>(
+        &self,
+        sql: impl AdaptSqlText,
+    ) -> sqlx::query::QueryScalar<'static, sqlx::Any, O, sqlx::any::AnyArguments>
+    where
+        (O,): for<'r> sqlx::FromRow<'r, sqlx::any::AnyRow>,
+    {
+        self.query_scalar(sql).persistent(false)
     }
 }
 

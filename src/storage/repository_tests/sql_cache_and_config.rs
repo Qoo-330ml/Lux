@@ -1648,6 +1648,7 @@ async fn postgres_progressive_scan_metadata_storage_contract()
 
 #[tokio::test]
 async fn write_probe_reports_a_query_only_sqlite_connection() {
+    sqlx::any::install_default_drivers();
     let pool = AnyPoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -2307,6 +2308,44 @@ async fn sqlite_synchronous_level_reaches_the_connection_pragma()
             busy_timeout, 5000,
             "the busy timeout survives the new pragma"
         );
+        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(cache_size, -16384, "16 MiB per-connection page cache");
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(temp_store, 2, "temp_store = MEMORY (2)");
+        let mmap_size: i64 = sqlx::query_scalar("PRAGMA mmap_size")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(mmap_size, 268_435_456, "256 MiB bounded mmap");
+        let journal_size_limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(journal_size_limit, 67_108_864);
     }
     Ok(())
+}
+
+#[test]
+fn sqlite_after_connect_sql_includes_expected_runtime_pragmas() {
+    use super::{SqliteSynchronous, sqlite_after_connect_sql};
+
+    let sql = sqlite_after_connect_sql(SqliteSynchronous::Full);
+    for expected in [
+        "PRAGMA foreign_keys = ON;",
+        "PRAGMA journal_mode = WAL;",
+        "PRAGMA synchronous = FULL;",
+        "PRAGMA busy_timeout = 5000;",
+        "PRAGMA journal_size_limit = 67108864;",
+        "PRAGMA cache_size = -16384;",
+        "PRAGMA temp_store = MEMORY;",
+        "PRAGMA mmap_size = 268435456;",
+    ] {
+        assert!(
+            sql.contains(expected),
+            "sqlite_after_connect_sql missing {expected:?}: {sql}"
+        );
+    }
 }

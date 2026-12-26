@@ -198,11 +198,12 @@ impl Database {
         let policy = match known_policy {
             Some(policy) => (policy.can_play, policy.max_simultaneous_playbacks),
             None => {
-                let policy_query = format!(
-                    "SELECT can_play, max_simultaneous_playbacks FROM users WHERE id = ?{row_lock}"
+                let policy_query = self.select_sql(
+                    "SELECT can_play, max_simultaneous_playbacks FROM users WHERE id = ?",
+                    "SELECT can_play, max_simultaneous_playbacks FROM users WHERE id = ? FOR UPDATE",
                 );
                 let policy = self
-                    .query_as::<PlaybackPolicyRow>(sqlx::AssertSqlSafe(policy_query))
+                    .query_as::<PlaybackPolicyRow>(policy_query)
                     .bind(user_id)
                     .fetch_optional(&mut *transaction)
                     .await
@@ -377,14 +378,17 @@ impl Database {
         now: i64,
         renew_after: i64,
     ) -> Result<bool, StorageError> {
-        let max_function = self.scalar_max_function();
-        let query = format!(
+        let query = self.select_sql(
             "UPDATE playback_admissions
-             SET last_seen_at = {max_function}(last_seen_at, ?)
+             SET last_seen_at = MAX(last_seen_at, ?)
              WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'
-               AND last_seen_at > ?"
+               AND last_seen_at > ?",
+            "UPDATE playback_admissions
+             SET last_seen_at = GREATEST(last_seen_at, ?)
+             WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'
+               AND last_seen_at > ?",
         );
-        self.query(sqlx::AssertSqlSafe(query))
+        self.query(query)
             .bind(now.max(0))
             .bind(user_id)
             .bind(play_session_id)
@@ -402,13 +406,15 @@ impl Database {
         play_session_id: &str,
         now: i64,
     ) -> Result<bool, StorageError> {
-        let max_function = self.scalar_max_function();
-        let query = format!(
+        let query = self.select_sql(
             "UPDATE playback_admissions
-             SET state = 'RELEASED', last_seen_at = {max_function}(last_seen_at, ?)
-             WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'"
+             SET state = 'RELEASED', last_seen_at = MAX(last_seen_at, ?)
+             WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'",
+            "UPDATE playback_admissions
+             SET state = 'RELEASED', last_seen_at = GREATEST(last_seen_at, ?)
+             WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'",
         );
-        self.query(sqlx::AssertSqlSafe(query))
+        self.query(query)
             .bind(now.max(0))
             .bind(user_id)
             .bind(play_session_id)
@@ -509,8 +515,113 @@ impl Database {
         &self,
         event: NewPlaybackEvent<'_>,
     ) -> Result<PlaybackEventEffects, StorageError> {
+        macro_rules! playback_session_upsert_sql {
+            ($max_fn:literal) => {
+                concat!(
+                    "INSERT INTO playback_sessions (
+                        id, user_id, item_id, media_source_id, play_session_id,
+                        device_id, client, device_name, client_version, device_type,
+                        remote_ip, state,
+                        position_ticks, duration_ticks, is_paused
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, play_session_id) DO UPDATE SET
+                        item_id = excluded.item_id,
+                        media_source_id = excluded.media_source_id,
+                        device_id = CASE
+                            WHEN excluded.device_id = 'unknown' THEN playback_sessions.device_id
+                            ELSE excluded.device_id END,
+                        client = COALESCE(excluded.client, playback_sessions.client),
+                        device_name = COALESCE(excluded.device_name, playback_sessions.device_name),
+                        client_version = COALESCE(excluded.client_version, playback_sessions.client_version),
+                        device_type = COALESCE(excluded.device_type, playback_sessions.device_type),
+                        remote_ip = COALESCE(excluded.remote_ip, playback_sessions.remote_ip),
+                        state = excluded.state,
+                        position_ticks = ",
+                    $max_fn,
+                    "(playback_sessions.position_ticks, excluded.position_ticks),
+                        duration_ticks = COALESCE(excluded.duration_ticks, playback_sessions.duration_ticks),
+                        is_paused = excluded.is_paused,
+                        last_event_at = unixepoch()"
+                )
+            };
+        }
+        macro_rules! same_session_sql {
+            () => {
+                "user_item_state.last_play_session_id = excluded.last_play_session_id"
+            };
+        }
+        macro_rules! newer_session_sql {
+            () => {
+                "(user_item_state.last_play_session_id IS NULL OR EXISTS (
+                    SELECT 1
+                    FROM playback_sessions incoming
+                    LEFT JOIN playback_sessions previous
+                      ON previous.user_id = user_item_state.user_id
+                     AND previous.play_session_id = user_item_state.last_play_session_id
+                    WHERE incoming.user_id = excluded.user_id
+                      AND incoming.item_id = excluded.item_id
+                      AND incoming.play_session_id = excluded.last_play_session_id
+                      AND (
+                          previous.id IS NULL
+                          OR incoming.started_at > previous.started_at
+                          OR (incoming.started_at = previous.started_at AND incoming.id > previous.id)
+                      )
+                ))"
+            };
+        }
+        macro_rules! user_item_state_upsert_sql {
+            ($max_fn:literal) => {
+                concat!(
+                    "INSERT INTO user_item_state (
+                        user_id, item_id, position_ticks, last_played_at, last_play_session_id
+                     ) VALUES (?, ?, ?, unixepoch(), ?)
+                     ON CONFLICT(user_id, item_id) DO UPDATE SET
+                        position_ticks = CASE
+                            WHEN ",
+                    same_session_sql!(),
+                    "
+                            THEN ",
+                    $max_fn,
+                    "(user_item_state.position_ticks, excluded.position_ticks)
+                            ELSE excluded.position_ticks END,
+                        last_played_at = CASE
+                            WHEN ",
+                    same_session_sql!(),
+                    " AND excluded.position_ticks <= user_item_state.position_ticks
+                            THEN user_item_state.last_played_at
+                            ELSE excluded.last_played_at END,
+                        last_play_session_id = excluded.last_play_session_id,
+                        hide_from_resume = 0,
+                        version = user_item_state.version + CASE
+                            WHEN ",
+                    same_session_sql!(),
+                    "
+                                 AND excluded.position_ticks <= user_item_state.position_ticks
+                                 AND user_item_state.hide_from_resume = 0
+                            THEN 0 ELSE 1 END
+                     WHERE ",
+                    same_session_sql!(),
+                    " OR ",
+                    newer_session_sql!(),
+                    "
+                     RETURNING last_play_session_id, is_played, position_ticks"
+                )
+            };
+        }
+        const PLAYBACK_SESSION_UPSERT_SQLITE: &str = playback_session_upsert_sql!("MAX");
+        const PLAYBACK_SESSION_UPSERT_POSTGRES: &str = playback_session_upsert_sql!("GREATEST");
+        const RENEW_ADMISSION_SQLITE: &str = "UPDATE playback_admissions
+             SET last_seen_at = MAX(last_seen_at, unixepoch())
+             WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'
+               AND last_seen_at > unixepoch() - ?";
+        const RENEW_ADMISSION_POSTGRES: &str = "UPDATE playback_admissions
+             SET last_seen_at = GREATEST(last_seen_at, unixepoch())
+             WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'
+               AND last_seen_at > unixepoch() - ?";
+        const USER_ITEM_STATE_UPSERT_SQLITE: &str = user_item_state_upsert_sql!("MAX");
+        const USER_ITEM_STATE_UPSERT_POSTGRES: &str = user_item_state_upsert_sql!("GREATEST");
+
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let max_function = self.scalar_max_function();
         let auto_played = event.duration_ticks.is_some_and(|duration_ticks| {
             playback_reached_played_threshold(
                 event.position_ticks,
@@ -518,31 +629,11 @@ impl Database {
                 event.played_percent,
             )
         });
-        let playback_session_query = format!(
-            "INSERT INTO playback_sessions (
-                id, user_id, item_id, media_source_id, play_session_id,
-                device_id, client, device_name, client_version, device_type,
-                remote_ip, state,
-                position_ticks, duration_ticks, is_paused
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id, play_session_id) DO UPDATE SET
-                item_id = excluded.item_id,
-                media_source_id = excluded.media_source_id,
-                device_id = CASE
-                    WHEN excluded.device_id = 'unknown' THEN playback_sessions.device_id
-                    ELSE excluded.device_id END,
-                client = COALESCE(excluded.client, playback_sessions.client),
-                device_name = COALESCE(excluded.device_name, playback_sessions.device_name),
-                client_version = COALESCE(excluded.client_version, playback_sessions.client_version),
-                device_type = COALESCE(excluded.device_type, playback_sessions.device_type),
-                remote_ip = COALESCE(excluded.remote_ip, playback_sessions.remote_ip),
-                state = excluded.state,
-                position_ticks = {max_function}(playback_sessions.position_ticks, excluded.position_ticks),
-                duration_ticks = COALESCE(excluded.duration_ticks, playback_sessions.duration_ticks),
-                is_paused = excluded.is_paused,
-                last_event_at = unixepoch()"
+        let playback_session_query = self.select_sql(
+            PLAYBACK_SESSION_UPSERT_SQLITE,
+            PLAYBACK_SESSION_UPSERT_POSTGRES,
         );
-        self.query(sqlx::AssertSqlSafe(playback_session_query))
+        self.query(playback_session_query)
             .bind(Uuid::now_v7().to_string())
             .bind(event.user_id)
             .bind(event.item_id)
@@ -562,13 +653,8 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
         if event.renew_admission {
-            let renew_query = format!(
-                "UPDATE playback_admissions
-                 SET last_seen_at = {max_function}(last_seen_at, unixepoch())
-                 WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'
-                   AND last_seen_at > unixepoch() - ?"
-            );
-            self.query(sqlx::AssertSqlSafe(renew_query))
+            let renew_query = self.select_sql(RENEW_ADMISSION_SQLITE, RENEW_ADMISSION_POSTGRES);
+            self.query(renew_query)
                 .bind(event.user_id)
                 .bind(event.play_session_id)
                 .bind(PLAYBACK_SESSION_STALE_AFTER_SECONDS)
@@ -576,47 +662,12 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
         }
-        let same_session = "user_item_state.last_play_session_id = excluded.last_play_session_id";
-        let newer_session = "(user_item_state.last_play_session_id IS NULL OR EXISTS (
-            SELECT 1
-            FROM playback_sessions incoming
-            LEFT JOIN playback_sessions previous
-              ON previous.user_id = user_item_state.user_id
-             AND previous.play_session_id = user_item_state.last_play_session_id
-            WHERE incoming.user_id = excluded.user_id
-              AND incoming.item_id = excluded.item_id
-              AND incoming.play_session_id = excluded.last_play_session_id
-              AND (
-                  previous.id IS NULL
-                  OR incoming.started_at > previous.started_at
-                  OR (incoming.started_at = previous.started_at AND incoming.id > previous.id)
-              )
-        ))";
-        let user_item_state_query = format!(
-            "INSERT INTO user_item_state (
-                user_id, item_id, position_ticks, last_played_at, last_play_session_id
-             ) VALUES (?, ?, ?, unixepoch(), ?)
-             ON CONFLICT(user_id, item_id) DO UPDATE SET
-                position_ticks = CASE
-                    WHEN {same_session}
-                    THEN {max_function}(user_item_state.position_ticks, excluded.position_ticks)
-                    ELSE excluded.position_ticks END,
-                last_played_at = CASE
-                    WHEN {same_session} AND excluded.position_ticks <= user_item_state.position_ticks
-                    THEN user_item_state.last_played_at
-                    ELSE excluded.last_played_at END,
-                last_play_session_id = excluded.last_play_session_id,
-                hide_from_resume = 0,
-                version = user_item_state.version + CASE
-                    WHEN {same_session}
-                         AND excluded.position_ticks <= user_item_state.position_ticks
-                         AND user_item_state.hide_from_resume = 0
-                    THEN 0 ELSE 1 END
-             WHERE {same_session} OR {newer_session}
-             RETURNING last_play_session_id, is_played, position_ticks"
+        let user_item_state_query = self.select_sql(
+            USER_ITEM_STATE_UPSERT_SQLITE,
+            USER_ITEM_STATE_UPSERT_POSTGRES,
         );
         let persisted_session = self
-            .query_as::<PlaySessionPointerRow>(sqlx::AssertSqlSafe(user_item_state_query))
+            .query_as::<PlaySessionPointerRow>(user_item_state_query)
             .bind(event.user_id)
             .bind(event.item_id)
             .bind(event.position_ticks)
@@ -811,7 +862,7 @@ impl Database {
              LEFT JOIN parent_states ON parent_states.parent_id = parent_scope.id"
         );
         let mut parent_state_query =
-            self.query_as::<PlayedParentStateRow>(sqlx::AssertSqlSafe(parent_state_sql));
+            self.query_as_dynamic::<PlayedParentStateRow>(sqlx::AssertSqlSafe(parent_state_sql));
         for parent_id in &parent_ids {
             parent_state_query = parent_state_query.bind(parent_id);
         }
@@ -827,7 +878,7 @@ impl Database {
         let values = std::iter::repeat_n("(?, ?, ?, CASE WHEN ? = 1 THEN 1 ELSE 0 END, CASE WHEN ? = 1 THEN unixepoch() ELSE NULL END)", parent_states.len())
             .collect::<Vec<_>>()
             .join(", ");
-        let mut state_write = self.query(sqlx::AssertSqlSafe(format!(
+        let mut state_write = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "INSERT INTO user_item_state (user_id, item_id, is_played, play_count, last_played_at)
              VALUES {values}
              ON CONFLICT(user_id, item_id) DO UPDATE SET
@@ -985,33 +1036,37 @@ impl Database {
         media_source_id: Option<&str>,
         device_id: Option<&str>,
     ) -> Result<Option<StoredPlaybackSession>, StorageError> {
-        let media_source_filter = if media_source_id.is_some() {
-            " AND media_source_id = ?"
-        } else {
-            ""
+        macro_rules! active_session_for_stop_sql {
+            ($device_filter:literal, $media_source_filter:literal) => {
+                concat!(
+                    "SELECT id, user_id, item_id, media_source_id, play_session_id,
+                            device_id, client, device_name, client_version, device_type,
+                            remote_ip, state,
+                            position_ticks, duration_ticks, is_paused, started_at,
+                            last_event_at
+                     FROM playback_sessions
+                     WHERE user_id = ?
+                       AND item_id = ?",
+                    $device_filter,
+                    "
+                       AND state != 'STOPPED'
+                       AND last_event_at > unixepoch() - ?",
+                    $media_source_filter,
+                    "
+                     ORDER BY last_event_at DESC, id
+                     LIMIT 2"
+                )
+            };
+        }
+        let query = match (device_id.is_some(), media_source_id.is_some()) {
+            (false, false) => active_session_for_stop_sql!("", ""),
+            (true, false) => active_session_for_stop_sql!(" AND device_id = ?", ""),
+            (false, true) => active_session_for_stop_sql!("", " AND media_source_id = ?"),
+            (true, true) => {
+                active_session_for_stop_sql!(" AND device_id = ?", " AND media_source_id = ?")
+            }
         };
-        let device_filter = if device_id.is_some() {
-            " AND device_id = ?"
-        } else {
-            ""
-        };
-        let query = format!(
-            "SELECT id, user_id, item_id, media_source_id, play_session_id,
-                    device_id, client, device_name, client_version, device_type,
-                    remote_ip, state,
-                    position_ticks, duration_ticks, is_paused, started_at,
-                    last_event_at
-             FROM playback_sessions
-             WHERE user_id = ?
-               AND item_id = ?
-               {device_filter}
-               AND state != 'STOPPED'
-               AND last_event_at > unixepoch() - ?
-               {media_source_filter}
-             ORDER BY last_event_at DESC, id
-             LIMIT 2"
-        );
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query(query);
         statement = statement.bind(user_id).bind(item_id);
         if let Some(device_id) = device_id {
             statement = statement.bind(device_id);
@@ -1509,7 +1564,7 @@ impl Database {
              FROM web_playback_sessions
              WHERE state = 'ACTIVE' AND play_session_id IN ({placeholders})"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         for play_session_id in play_session_ids {
             statement = statement.bind(play_session_id);
         }
@@ -1659,7 +1714,7 @@ impl Database {
              WHERE id IN ({placeholders}) AND state = 'ACTIVE' AND {eligibility}
              RETURNING id"
         );
-        let mut query = self.query_scalar::<String>(sqlx::AssertSqlSafe(sql));
+        let mut query = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(sql));
         query = query.bind(now);
         for session in &sessions {
             query = query.bind(&session.id);

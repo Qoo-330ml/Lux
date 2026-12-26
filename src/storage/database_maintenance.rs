@@ -809,11 +809,10 @@ impl Database {
     /// wrong input for the composite indexes the catalog relies on (`library_id` + `removed_at` +
     /// `has_available_source` and friends are anything but uniform).
     ///
-    /// The first pass after a library appears runs a full `ANALYZE`; later passes only run
-    /// `PRAGMA optimize`, which decides for itself whether any table grew enough to be worth
-    /// re-sampling. The `analysis_limit` a pooled connection may have inherited from a previous
-    /// `PRAGMA optimize` is restored after the full pass, so this never turns into sampled
-    /// statistics by accident.
+    /// The first pass after a library appears runs a bounded `ANALYZE` (`analysis_limit = 1000`);
+    /// later passes only run `PRAGMA optimize`, which decides for itself whether any table grew
+    /// enough to be worth re-sampling. The `analysis_limit` is read, updated, used for `ANALYZE`,
+    /// and restored on the same pooled connection so it never leaks across connections.
     pub async fn refresh_query_statistics(&self) -> Result<SqliteStatisticsRefresh, StorageError> {
         if !self.is_sqlite() {
             return Ok(SqliteStatisticsRefresh::SkippedBackend);
@@ -905,31 +904,33 @@ impl Database {
     }
 
     async fn analyze_catalog(&self) -> Result<(), StorageError> {
+        let mut conn = self.pool.acquire().await.map_err(self.sqlx_err())?;
         let previous: Option<i64> = self
             .query_scalar("PRAGMA analysis_limit")
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(self.sqlx_err())?;
-        self.query("PRAGMA analysis_limit = 0")
-            .execute(&self.pool)
+        self.query("PRAGMA analysis_limit = 1000")
+            .execute(&mut *conn)
             .await
             .map_err(self.sqlx_err())?;
         let analyzed = tokio::time::timeout(
             SQLITE_ANALYZE_TIMEOUT,
-            self.query("ANALYZE").execute(&self.pool),
+            self.query("ANALYZE").execute(&mut *conn),
         )
         .await;
         if let Some(limit) = previous {
-            // The connection goes back to the pool, so hand it over the way it was handed to us.
+            // Restore on the exact same connection before returning it to the pool.
             let restore = format!("PRAGMA analysis_limit = {limit}");
             let _ = self
-                .query(sqlx::AssertSqlSafe(restore))
-                .execute(&self.pool)
+                .query_dynamic(sqlx::AssertSqlSafe(restore))
+                .execute(&mut *conn)
                 .await;
         }
+        drop(conn);
         match analyzed {
             Ok(Ok(_)) => {
-                tracing::info!("analyzed sqlite catalog statistics for the first time");
+                tracing::info!("analyzed sqlite catalog statistics");
                 Ok(())
             }
             Ok(Err(source)) => Err(StorageError::Sqlx {
@@ -1592,5 +1593,74 @@ mod tests {
             ..Default::default()
         };
         assert!(full_compacted.hit_budget());
+    }
+
+    #[tokio::test]
+    async fn analyze_catalog_uses_single_connection_and_restores_analysis_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, db) = crate::storage::test_database().await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-1', 'Movies', 'MOVIE')")
+            .execute(db.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES ('item-1', 'lib-1', 'MOVIE', 'Alpha', 'alpha', 'LOCAL_CONFIRMED')",
+        )
+        .execute(db.pool())
+        .await?;
+
+        // Fill every slot in the SQLite pool and assign each connection a distinct non-zero
+        // `analysis_limit`. Because the pool is at capacity, `analyze_catalog` must reuse one
+        // of these seeded connections (it cannot open a fresh default-0 connection) and must
+        // restore that exact connection's previous value without leaking 0 or 1000.
+        let pool_capacity = usize::try_from(db.pool_max_connections)?;
+        let mut seeded_conns = Vec::with_capacity(pool_capacity);
+        let mut expected = Vec::with_capacity(pool_capacity);
+        for index in 0..pool_capacity {
+            let mut conn = db.pool().acquire().await?;
+            let limit = 41 + i64::try_from(index)?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA analysis_limit = {limit}"
+            )))
+            .execute(&mut *conn)
+            .await?;
+            expected.push(limit);
+            seeded_conns.push(conn);
+        }
+        drop(seeded_conns);
+        while db.pool().num_idle() < pool_capacity {
+            tokio::task::yield_now().await;
+        }
+
+        db.analyze_catalog().await?;
+
+        let described: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl = 'media_items'")
+                .fetch_one(db.pool())
+                .await?;
+        assert!(described > 0, "ANALYZE must populate sqlite_stat1");
+
+        while db.pool().num_idle() < pool_capacity {
+            tokio::task::yield_now().await;
+        }
+        let mut conns = Vec::with_capacity(pool_capacity);
+        let mut observed = Vec::with_capacity(pool_capacity);
+        for _ in 0..pool_capacity {
+            let mut conn = db.pool().acquire().await?;
+            let limit: i64 = sqlx::query_scalar("PRAGMA analysis_limit")
+                .fetch_one(&mut *conn)
+                .await?;
+            observed.push(limit);
+            conns.push(conn);
+        }
+        drop(conns);
+
+        observed.sort_unstable();
+        assert_eq!(
+            observed, expected,
+            "analyze_catalog must restore the acquired connection's analysis_limit without leaking 0 or 1000"
+        );
+        Ok(())
     }
 }

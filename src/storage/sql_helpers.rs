@@ -163,7 +163,7 @@ impl Database {
         for chunk in ids.chunks(chunk_size) {
             let placeholders = sql_placeholders(chunk.len());
             let sql = build_sql(&placeholders);
-            let mut statement = self.query_as::<O>(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_as_dynamic::<O>(sqlx::AssertSqlSafe(sql));
             for value in prefix_binds {
                 statement = statement.bind(*value);
             }
@@ -200,7 +200,7 @@ impl Database {
         for chunk in ids.chunks(chunk_size) {
             let placeholders = sql_placeholders(chunk.len());
             let sql = build_sql(&placeholders);
-            let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for value in prefix_binds {
                 statement = statement.bind(*value);
             }
@@ -239,7 +239,7 @@ impl Database {
         for chunk in ids.chunks(chunk_size) {
             let placeholders = sql_placeholders(chunk.len());
             let sql = build_sql(&placeholders);
-            let mut statement = self.query_scalar::<O>(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_scalar_dynamic::<O>(sqlx::AssertSqlSafe(sql));
             for value in prefix_binds {
                 statement = statement.bind(*value);
             }
@@ -279,7 +279,7 @@ impl Database {
         for chunk in ids.chunks(chunk_size) {
             let placeholders = sql_placeholders(chunk.len());
             let sql = build_sql(&placeholders);
-            let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for value in prefix_binds {
                 statement = statement.bind(*value);
             }
@@ -324,7 +324,7 @@ impl Database {
         for chunk in ids.chunks(chunk_size) {
             let placeholders = sql_placeholders(chunk.len());
             let sql = build_sql(&placeholders);
-            let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for value in prefix_binds {
                 statement = statement.bind(*value);
             }
@@ -367,7 +367,7 @@ impl Database {
         for chunk in ids.chunks(chunk_size) {
             let placeholders = sql_placeholders(chunk.len());
             let sql = build_sql(&placeholders);
-            let mut statement = self.query_as::<O>(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_as_dynamic::<O>(sqlx::AssertSqlSafe(sql));
             for value in prefix_binds {
                 statement = statement.bind(*value);
             }
@@ -563,6 +563,31 @@ mod tests {
         let _libraries_copy = libraries;
         let plugins = db.plugins_repo();
         let _plugins_copy = plugins;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_dynamic_helpers_disable_prepared_statement_persistence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx::Execute;
+
+        let (_dir, db) = crate::storage::test_database().await?;
+
+        let static_query = db.query("SELECT 1");
+        assert!(Execute::persistent(&static_query));
+
+        let dynamic_query = db.query_dynamic(sqlx::AssertSqlSafe("SELECT 1".to_owned()));
+        assert!(!Execute::persistent(&dynamic_query));
+        let row = dynamic_query.fetch_one(db.pool()).await?;
+        assert_eq!(row.get::<i64, _>(0), 1);
+
+        let dynamic_as = db.query_as_dynamic::<(i64,)>(sqlx::AssertSqlSafe("SELECT 2".to_owned()));
+        assert_eq!(dynamic_as.fetch_one(db.pool()).await?.0, 2);
+
+        let dynamic_scalar =
+            db.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe("SELECT 3".to_owned()));
+        assert_eq!(dynamic_scalar.fetch_one(db.pool()).await?, 3);
 
         Ok(())
     }
