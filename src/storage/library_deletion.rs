@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LibraryDeletionBatch {
@@ -216,29 +217,6 @@ pub(crate) const MEDIA_ITEM_CHILD_DELETES: &[(&str, &str, DeletionParent)] = &[
     ),
 ];
 
-fn media_item_child_delete_sql(table: &str, column: &str, parent: DeletionParent) -> String {
-    match parent {
-        DeletionParent::MediaItems => format!(
-            "DELETE FROM {table} WHERE {column} IN \
-             (SELECT id FROM media_items WHERE library_id = ? LIMIT ?)"
-        ),
-        DeletionParent::MediaSources => format!(
-            "DELETE FROM {table} WHERE {column} IN (SELECT id FROM media_sources \
-             WHERE item_id IN (SELECT id FROM media_items WHERE library_id = ? LIMIT ?))"
-        ),
-    }
-}
-
-fn media_item_child_deletes() -> &'static [String] {
-    static STATEMENTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    STATEMENTS.get_or_init(|| {
-        MEDIA_ITEM_CHILD_DELETES
-            .iter()
-            .map(|(table, column, parent)| media_item_child_delete_sql(table, column, *parent))
-            .collect()
-    })
-}
-
 const LIBRARY_DELETION_JOB_COLUMNS: &str =
     "id, library_id, library_name, status, stage, processed_count, error_code,
      created_at, updated_at, started_at, finished_at";
@@ -258,19 +236,24 @@ const JOB_ROW_DELETION_BATCH: i64 = 50;
 /// deletion job is restartable and every batch is idempotent, so the worker may
 /// run at `NORMAL`: WAL stays crash-safe and only the tail of an interrupted run
 /// can be lost. The pragmas are applied to a checked-out connection and restored
-/// before it returns to the pool.
+/// to the connection's prior `synchronous` level before it returns to the pool.
 const SQLITE_DELETION_DURABILITY_PRAGMAS: &[&str] = &[
     "PRAGMA synchronous = NORMAL",
     "PRAGMA wal_autocheckpoint = 20000",
 ];
-const SQLITE_DELETION_RESTORE_PRAGMAS: &[&str] = &[
+const SQLITE_DELETION_RESTORE_PRAGMAS_FULL: &[&str] = &[
     "PRAGMA synchronous = FULL",
     "PRAGMA wal_autocheckpoint = 1000",
 ];
+const SQLITE_DELETION_RESTORE_PRAGMAS_NORMAL: &[&str] = &[
+    "PRAGMA synchronous = NORMAL",
+    "PRAGMA wal_autocheckpoint = 1000",
+];
 
-/// Batch size for one library-deletion statement. Every statement binds only the
-/// library identifier and the limit, so these sizes are bounded by lock hold time
-/// rather than by a bind-parameter budget.
+/// Batch size for one library-deletion statement. Media-item deletes materialize
+/// the batch IDs once and chunk `IN (?, ...)` at [`DEFAULT_SQL_IN_CHUNK_SIZE`],
+/// while auxiliary batches bind only the library identifier and limit, so these
+/// sizes are bounded by lock hold time rather than by a bind-parameter budget.
 pub(crate) fn resolve_library_deletion_batch_size(
     backend: DatabaseBackend,
     batch: LibraryDeletionBatch,
@@ -297,8 +280,28 @@ fn deletion_durability_pragmas(backend: DatabaseBackend) -> &'static [&'static s
     select_by_backend::<&'static [&'static str]>(backend, SQLITE_DELETION_DURABILITY_PRAGMAS, &[])
 }
 
+fn deletion_restore_pragmas_for(
+    backend: DatabaseBackend,
+    synchronous: SqliteSynchronous,
+) -> &'static [&'static str] {
+    let sqlite_pragmas = match synchronous {
+        SqliteSynchronous::Full => SQLITE_DELETION_RESTORE_PRAGMAS_FULL,
+        SqliteSynchronous::Normal => SQLITE_DELETION_RESTORE_PRAGMAS_NORMAL,
+    };
+    select_by_backend::<&'static [&'static str]>(backend, sqlite_pragmas, &[])
+}
+
+fn sqlite_synchronous_from_pragma(value: Option<i64>) -> SqliteSynchronous {
+    match value {
+        Some(1) => SqliteSynchronous::Normal,
+        Some(2) => SqliteSynchronous::Full,
+        _ => sqlite_synchronous(),
+    }
+}
+
+#[cfg(test)]
 fn deletion_restore_pragmas(backend: DatabaseBackend) -> &'static [&'static str] {
-    select_by_backend::<&'static [&'static str]>(backend, SQLITE_DELETION_RESTORE_PRAGMAS, &[])
+    deletion_restore_pragmas_for(backend, SqliteSynchronous::Full)
 }
 
 /// Translates the admin list filter into a SQL predicate and its bound parameter.
@@ -577,22 +580,149 @@ impl Database {
     ) -> Result<Option<u64>, StorageError> {
         // One checked-out connection per batch: the reduced-durability pragmas must
         // never be inherited by a pooled connection that a later request reuses.
+        // Capture the connection's current `synchronous` level so a database opened
+        // with `LUX_SQLITE_SYNCHRONOUS=normal` is restored to `NORMAL` instead of
+        // being silently promoted to `FULL`.
         let mut connection = self.pool.acquire().await.map_err(self.sqlx_err())?;
-        for &pragma in deletion_durability_pragmas(self.backend()) {
-            self.query(pragma)
-                .execute(&mut *connection)
+        let restore_synchronous = if self.is_sqlite() {
+            let previous: Option<i64> = self
+                .query_scalar("PRAGMA synchronous")
+                .fetch_optional(&mut *connection)
                 .await
                 .map_err(self.sqlx_err())?;
+            sqlite_synchronous_from_pragma(previous)
+        } else {
+            SqliteSynchronous::Full
+        };
+        let mut setup_error = None;
+        for &pragma in deletion_durability_pragmas(self.backend()) {
+            if let Err(error) = self.query(pragma).execute(&mut *connection).await {
+                setup_error = Some(error);
+                break;
+            }
         }
-        let result = self
-            .delete_library_deletion_batch_on(&mut connection, job_id, library_id, batch, limit)
-            .await;
-        for &pragma in deletion_restore_pragmas(self.backend()) {
+        let result = match setup_error {
+            Some(error) => Err(self.sqlx_err()(error)),
+            None => {
+                self.delete_library_deletion_batch_on(
+                    &mut connection,
+                    job_id,
+                    library_id,
+                    batch,
+                    limit,
+                )
+                .await
+            }
+        };
+        for &pragma in deletion_restore_pragmas_for(self.backend(), restore_synchronous) {
             // A failed restore must not hide the batch outcome, but it must also not
             // leave reduced durability behind for the next borrower.
             let _ = self.query(pragma).execute(&mut *connection).await;
         }
         result
+    }
+
+    async fn fetch_batch_media_source_ids(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        item_ids: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        let mut source_ids = Vec::new();
+        for chunk in item_ids.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!("SELECT id FROM media_sources WHERE item_id IN ({placeholders})");
+            let mut statement = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(sql));
+            for id in chunk {
+                statement = statement.bind(id.as_str());
+            }
+            source_ids.extend(
+                statement
+                    .fetch_all(&mut **transaction)
+                    .await
+                    .map_err(self.sqlx_err())?,
+            );
+        }
+        Ok(source_ids)
+    }
+
+    async fn delete_rows_by_chunked_ids_in_tx(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        table: &str,
+        column: &str,
+        ids: &[String],
+    ) -> Result<u64, StorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0_u64;
+        for chunk in ids.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!("DELETE FROM {table} WHERE {column} IN ({placeholders})");
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for id in chunk {
+                statement = statement.bind(id.as_str());
+            }
+            let affected = statement
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?
+                .rows_affected();
+            deleted = deleted.saturating_add(affected);
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_library_media_items_batch(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        library_id: &str,
+        limit: i64,
+    ) -> Result<u64, StorageError> {
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let batch_item_ids: Vec<String> = self
+            .query_scalar("SELECT id FROM media_items WHERE library_id = ? LIMIT ?")
+            .bind(library_id)
+            .bind(limit)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        if batch_item_ids.is_empty() {
+            return Ok(0);
+        }
+
+        // Watch state and playback history have to be copied out before anything below removes
+        // them: the set-based child deletes on SQLite and the foreign-key cascade on PostgreSQL
+        // both take both tables with the item, and the user expects the history back when the
+        // same title is added to another library. Scoping both archive writes to `batch_item_ids`
+        // keeps total archive work O(N) across the deletion while staying crash-safe: each batch
+        // archives and deletes the exact same items inside one atomic transaction.
+        self.archive_watch_state_for_items(transaction, &batch_item_ids)
+            .await?;
+        self.archive_playback_history_for_items(transaction, &batch_item_ids)
+            .await?;
+
+        if self.is_sqlite() {
+            let batch_source_ids = self
+                .fetch_batch_media_source_ids(transaction, &batch_item_ids)
+                .await?;
+            // Set-based child deletes: same rows, a fixed number of statements instead
+            // of one foreign-key cascade lookup per parent row, reusing the materialized
+            // batch item/source IDs instead of repeating the `media_items` subquery per table.
+            for &(table, column, parent) in MEDIA_ITEM_CHILD_DELETES {
+                let ids = match parent {
+                    DeletionParent::MediaSources => batch_source_ids.as_slice(),
+                    DeletionParent::MediaItems => batch_item_ids.as_slice(),
+                };
+                self.delete_rows_by_chunked_ids_in_tx(transaction, table, column, ids)
+                    .await?;
+            }
+        }
+
+        self.delete_rows_by_chunked_ids_in_tx(transaction, "media_items", "id", &batch_item_ids)
+            .await
     }
 
     async fn delete_library_deletion_batch_on(
@@ -629,41 +759,44 @@ impl Database {
             transaction.rollback().await.map_err(self.sqlx_err())?;
             return Ok(None);
         }
-        if batch == LibraryDeletionBatch::MediaItems {
-            // Watch state and playback history have to be copied out before anything below removes
-            // them: the set-based child deletes on SQLite and the foreign-key cascade on PostgreSQL
-            // both take both tables with the item, and the user expects the history back when the
-            // same title is added to another library.
-            self.archive_watch_state_for_library(&mut transaction, library_id)
-                .await?;
-            self.archive_playback_history_for_library(&mut transaction, library_id)
-                .await?;
-        }
-        if batch == LibraryDeletionBatch::MediaItems && self.is_sqlite() {
-            // Set-based child deletes: same rows, a fixed number of statements instead
-            // of one foreign-key cascade lookup per parent row.
-            for statement in media_item_child_deletes() {
-                self.query(sqlx::AssertSqlSafe(statement.clone()))
-                    .bind(library_id)
-                    .bind(limit)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(self.sqlx_err())?;
-            }
-        }
-        let result = match batch {
+        let deleted = match batch {
             LibraryDeletionBatch::MediaItems => {
-                self.query(
-                    "DELETE FROM media_items
-                     WHERE id IN (
-                         SELECT id FROM media_items WHERE library_id = ? LIMIT ?
-                     )",
-                )
-                .bind(library_id)
-                .bind(limit)
-                .execute(&mut *transaction)
-                .await
+                self.delete_library_media_items_batch(&mut transaction, library_id, limit)
+                    .await?
             }
+            other => {
+                self.delete_library_auxiliary_batch(&mut transaction, library_id, other, limit)
+                    .await?
+            }
+        };
+        if deleted > 0 {
+            self.query(
+                "UPDATE library_deletion_jobs
+                 SET processed_count = processed_count + ?, updated_at = unixepoch()
+                 WHERE id = ? AND status = 'RUNNING'",
+            )
+            .bind(i64::try_from(deleted).unwrap_or(i64::MAX))
+            .bind(job_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        }
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        // Deleting a library batch cascades into the catalog/search outboxes and can remove the
+        // collection references the global collection sync watches.
+        self.signal_outbox_consumers_if_changed(deleted);
+        Ok(Some(deleted))
+    }
+
+    async fn delete_library_auxiliary_batch(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        library_id: &str,
+        batch: LibraryDeletionBatch,
+        limit: i64,
+    ) -> Result<u64, StorageError> {
+        let result = match batch {
+            LibraryDeletionBatch::MediaItems => return Ok(0),
             LibraryDeletionBatch::FilesystemEntries => {
                 self.query(
                     "DELETE FROM filesystem_entries
@@ -676,7 +809,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::StrmProbeJobs => {
@@ -695,7 +828,7 @@ impl Database {
                 .bind(library_id)
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanManifestDeltas => {
@@ -710,7 +843,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanManifestEntries => {
@@ -726,7 +859,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanManifestDirectories => {
@@ -742,7 +875,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanManifestSeenPaths => {
@@ -757,7 +890,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanManifestRoots => {
@@ -772,7 +905,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanManifests => {
@@ -784,7 +917,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanJobTargets => {
@@ -799,7 +932,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanJobPaths => {
@@ -814,7 +947,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ReconciliationEntries => {
@@ -830,7 +963,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanJobFileChanges => {
@@ -845,7 +978,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanJobProcessedMediaItems => {
@@ -860,7 +993,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanJobEvents => {
@@ -875,7 +1008,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanLocalMetadataBatches => {
@@ -890,7 +1023,7 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
             LibraryDeletionBatch::ScanJobs => {
@@ -902,29 +1035,12 @@ impl Database {
                 )
                 .bind(library_id)
                 .bind(limit)
-                .execute(&mut *transaction)
+                .execute(&mut **transaction)
                 .await
             }
         }
         .map_err(self.sqlx_err())?;
-        let deleted = result.rows_affected();
-        if deleted > 0 {
-            self.query(
-                "UPDATE library_deletion_jobs
-                 SET processed_count = processed_count + ?, updated_at = unixepoch()
-                 WHERE id = ? AND status = 'RUNNING'",
-            )
-            .bind(i64::try_from(deleted).unwrap_or(i64::MAX))
-            .bind(job_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(self.sqlx_err())?;
-        }
-        transaction.commit().await.map_err(self.sqlx_err())?;
-        // Deleting a library batch cascades into the catalog/search outboxes and can remove the
-        // collection references the global collection sync watches.
-        self.signal_outbox_consumers_if_changed(deleted);
-        Ok(Some(deleted))
+        Ok(result.rows_affected())
     }
 
     pub(crate) async fn complete_library_deletion(
@@ -990,3 +1106,472 @@ impl Database {
 #[cfg(test)]
 #[path = "library_deletion_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod batch_archiving_and_pragma_tests {
+    use super::*;
+
+    async fn open_test_db_with_synchronous(
+        level: SqliteSynchronous,
+    ) -> Result<(tempfile::TempDir, Database), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let database = Database::connect_with_sqlite_synchronous(
+            &crate::config::Config {
+                http_addr: "127.0.0.1:8097".parse()?,
+                config_dir: temp_dir.path().join("config"),
+            },
+            &DatabaseConfiguration::Sqlite,
+            level,
+        )
+        .await?;
+        Ok((temp_dir, database))
+    }
+
+    async fn seed_series_hierarchy_library(
+        database: &Database,
+        library_id: &str,
+        job_id: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let statements = [
+            format!(
+                "INSERT INTO libraries (id, name, kind, deletion_state)
+                 VALUES ('{library_id}', 'Series Library', 'SERIES', 'DELETING')"
+            ),
+            format!(
+                "INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('root-{library_id}', '{library_id}', '/media/{library_id}',
+                           '/media/{library_id}', 1, 1)"
+            ),
+            format!(
+                "INSERT INTO library_deletion_jobs (
+                     id, library_id, library_name, status, stage
+                 ) VALUES ('{job_id}', '{library_id}', 'Series Library', 'RUNNING', 'MEDIA_ITEMS')"
+            ),
+            "INSERT OR IGNORE INTO users (id, username_normalized, display_name, password_hash)
+             VALUES ('user-del', 'user-del', 'Deletion User', 'not-a-real-hash')"
+                .to_owned(),
+            // 1. SERIES
+            format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     provider_ids_json
+                 ) VALUES ('series-1', '{library_id}', 'SERIES', 'Show One', '01 show one',
+                           'ONLINE_CONFIRMED', '{{\"tmdb\":\"1001\"}}')"
+            ),
+            // 2. SEASON
+            format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id, season_number,
+                     title, sort_title, identification_status, provider_ids_json
+                 ) VALUES ('season-1', '{library_id}', 'SEASON', 'series-1', 'series-1', 1,
+                           'Season 1', '02 season 1', 'ONLINE_CONFIRMED', '{{\"tmdb\":\"1002\"}}')"
+            ),
+            // 3-5. EPISODEs
+            format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id, season_number,
+                     episode_number, title, sort_title, identification_status, provider_ids_json
+                 ) VALUES ('ep-1', '{library_id}', 'EPISODE', 'season-1', 'series-1', 1, 1,
+                           'Episode 1', '03 episode 1', 'ONLINE_CONFIRMED', '{{\"tmdb\":\"1003\"}}')"
+            ),
+            format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id, season_number,
+                     episode_number, title, sort_title, identification_status, provider_ids_json
+                 ) VALUES ('ep-2', '{library_id}', 'EPISODE', 'season-1', 'series-1', 1, 2,
+                           'Episode 2', '04 episode 2', 'ONLINE_CONFIRMED', '{{\"tmdb\":\"1004\"}}')"
+            ),
+            format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id, season_number,
+                     episode_number, title, sort_title, identification_status, provider_ids_json
+                 ) VALUES ('ep-3', '{library_id}', 'EPISODE', 'season-1', 'series-1', 1, 3,
+                           'Episode 3', '05 episode 3', 'ONLINE_CONFIRMED', '{{\"tmdb\":\"1005\"}}')"
+            ),
+            // 6. MOVIE
+            format!(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     provider_ids_json
+                 ) VALUES ('movie-1', '{library_id}', 'MOVIE', 'Bonus Film', '06 bonus film',
+                           'ONLINE_CONFIRMED', '{{\"tmdb\":\"1006\"}}')"
+            ),
+        ];
+        for sql in &statements {
+            sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(database.pool())
+                .await?;
+        }
+
+        // Attach filesystem entries, media sources, and streams to playable items.
+        for (idx, item_id) in ["ep-1", "ep-2", "ep-3", "movie-1"].iter().enumerate() {
+            let entry_id = format!("entry-{library_id}-{idx}");
+            let source_id = format!("source-{library_id}-{idx}");
+            let stream_id = format!("stream-{library_id}-{idx}");
+            let rel_path = format!("item-{idx}.mkv");
+            sqlx::query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation
+                 ) VALUES (?, ?, ?, 'FILE', 100, 1700000000, '1')",
+            )
+            .bind(&entry_id)
+            .bind(format!("root-{library_id}"))
+            .bind(&rel_path)
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, container
+                 ) VALUES (?, ?, 'LOCAL_FILE', ?, 'mkv')",
+            )
+            .bind(&source_id)
+            .bind(*item_id)
+            .bind(&entry_id)
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO media_streams (
+                     id, media_source_id, stream_index, stream_type
+                 ) VALUES (?, ?, 0, 'VIDEO')",
+            )
+            .bind(&stream_id)
+            .bind(&source_id)
+            .execute(database.pool())
+            .await?;
+        }
+
+        // Attach watch state and playback history to every item (including series & season).
+        for (idx, item_id) in ["series-1", "season-1", "ep-1", "ep-2", "ep-3", "movie-1"]
+            .iter()
+            .enumerate()
+        {
+            let offset = i64::try_from(idx)?;
+            sqlx::query(
+                "INSERT INTO user_item_state (
+                     user_id, item_id, position_ticks, is_played, is_favorite, play_count,
+                     last_played_at
+                 ) VALUES ('user-del', ?, ?, 1, 1, ?, ?)",
+            )
+            .bind(*item_id)
+            .bind((offset + 1) * 1_000)
+            .bind(offset + 1)
+            .bind(1_700_000_000 + offset)
+            .execute(database.pool())
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO playback_history_events (
+                     id, user_id, item_id, event_type, position_ticks, occurred_at, source,
+                     source_event_key
+                 ) VALUES (?, 'user-del', ?, 'MARKED_PLAYED', ?, ?, 'emby-import', ?)",
+            )
+            .bind(format!("evt-{library_id}-{idx}"))
+            .bind(*item_id)
+            .bind((offset + 1) * 1_000)
+            .bind(1_700_000_000 + offset)
+            .bind(format!("key-{library_id}-{idx}"))
+            .execute(database.pool())
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_restore_pragmas_for_honors_synchronous_level() {
+        let sqlite_backend = DatabaseConfiguration::Sqlite.backend();
+        assert_eq!(
+            deletion_restore_pragmas_for(sqlite_backend, SqliteSynchronous::Full),
+            [
+                "PRAGMA synchronous = FULL",
+                "PRAGMA wal_autocheckpoint = 1000"
+            ]
+        );
+        assert_eq!(
+            deletion_restore_pragmas_for(sqlite_backend, SqliteSynchronous::Normal),
+            [
+                "PRAGMA synchronous = NORMAL",
+                "PRAGMA wal_autocheckpoint = 1000"
+            ]
+        );
+        assert_eq!(
+            sqlite_synchronous_from_pragma(Some(1)),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            sqlite_synchronous_from_pragma(Some(2)),
+            SqliteSynchronous::Full
+        );
+    }
+
+    /// Multi-batch deletion must archive only the items in each batch (preventing O(N^2/B)
+    /// repeated full-library archiving) and still archive every item across series, seasons,
+    /// episodes, and movies once all batches finish.
+    #[tokio::test]
+    async fn multi_batch_deletion_archives_per_batch_across_series_hierarchy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = open_test_db_with_synchronous(SqliteSynchronous::Full).await?;
+        seed_series_hierarchy_library(&database, "lib-multi", "job-multi").await?;
+
+        // Batch 1 (limit = 2): only the 2 deleted items should be archived so far.
+        let deleted_1 = database
+            .delete_library_deletion_batch(
+                "job-multi",
+                "lib-multi",
+                LibraryDeletionBatch::MediaItems,
+                2,
+            )
+            .await?;
+        assert_eq!(deleted_1, Some(2));
+        let archived_ws_1: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_item_state_archive")
+            .fetch_one(database.pool())
+            .await?;
+        let archived_ph_1: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM playback_history_event_archive")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(
+            archived_ws_1, 2,
+            "batch 1 must archive only its 2 items, not the entire library"
+        );
+        assert_eq!(
+            archived_ph_1, 2,
+            "batch 1 must archive only its 2 playback history events, not the entire library"
+        );
+        let remaining_live_ws: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_item_state")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(remaining_live_ws, 4);
+
+        // Batch 2 (limit = 2): 4 items archived total.
+        let deleted_2 = database
+            .delete_library_deletion_batch(
+                "job-multi",
+                "lib-multi",
+                LibraryDeletionBatch::MediaItems,
+                2,
+            )
+            .await?;
+        assert_eq!(deleted_2, Some(2));
+        let archived_ws_2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_item_state_archive")
+            .fetch_one(database.pool())
+            .await?;
+        let archived_ph_2: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM playback_history_event_archive")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(archived_ws_2, 4);
+        assert_eq!(archived_ph_2, 4);
+
+        // Batch 3 (limit = 2): remaining 2 items archived and deleted (total 6).
+        let deleted_3 = database
+            .delete_library_deletion_batch(
+                "job-multi",
+                "lib-multi",
+                LibraryDeletionBatch::MediaItems,
+                2,
+            )
+            .await?;
+        assert_eq!(deleted_3, Some(2));
+
+        // Batch 4 (limit = 2): empty batch terminates cleanly.
+        let deleted_4 = database
+            .delete_library_deletion_batch(
+                "job-multi",
+                "lib-multi",
+                LibraryDeletionBatch::MediaItems,
+                2,
+            )
+            .await?;
+        assert_eq!(deleted_4, Some(0));
+
+        // All 6 items (SERIES, SEASON, 3 EPISODEs, MOVIE) are archived and removed from live tables.
+        let archived_ws_total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_item_state_archive")
+                .fetch_one(database.pool())
+                .await?;
+        let archived_ph_total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM playback_history_event_archive")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(archived_ws_total, 6);
+        assert_eq!(archived_ph_total, 6);
+
+        for (table, expected) in [
+            ("media_items", 0_i64),
+            ("media_sources", 0_i64),
+            ("media_streams", 0_i64),
+            ("user_item_state", 0_i64),
+            ("playback_history_events", 0_i64),
+        ] {
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(database.pool())
+                    .await?;
+            assert_eq!(count, expected, "{table} must have no leftover rows");
+        }
+
+        let job = database
+            .get_library_deletion_job("job-multi")
+            .await?
+            .ok_or("deletion job missing")?;
+        assert_eq!(job.processed_count, 6);
+        Ok(())
+    }
+
+    /// An interrupted deletion job that is retried and resumed must still archive every item's
+    /// watch state and playback history without losing any rows across the restart boundary.
+    #[tokio::test]
+    async fn interrupted_and_resumed_deletion_preserves_all_watch_state_and_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = open_test_db_with_synchronous(SqliteSynchronous::Full).await?;
+        seed_series_hierarchy_library(&database, "lib-resume", "job-resume").await?;
+
+        // First batch deletes 2 of 6 items, then the job fails (simulating crash/interruption).
+        assert_eq!(
+            database
+                .delete_library_deletion_batch(
+                    "job-resume",
+                    "lib-resume",
+                    LibraryDeletionBatch::MediaItems,
+                    2,
+                )
+                .await?,
+            Some(2)
+        );
+        database
+            .fail_library_deletion_job("job-resume", "INTERRUPTED")
+            .await?;
+
+        // Calling a batch while FAILED is a no-op and returns None.
+        assert_eq!(
+            database
+                .delete_library_deletion_batch(
+                    "job-resume",
+                    "lib-resume",
+                    LibraryDeletionBatch::MediaItems,
+                    2,
+                )
+                .await?,
+            None
+        );
+
+        // Retry and re-claim the job, then drain the remaining batches.
+        let retried = database
+            .retry_library_deletion_job("job-resume")
+            .await?
+            .ok_or("retried job missing")?;
+        assert_eq!(retried.status, "PENDING");
+        assert!(database.claim_library_deletion_job("job-resume").await?);
+
+        let mut resumed_deleted = 0_u64;
+        loop {
+            let deleted = database
+                .delete_library_deletion_batch(
+                    "job-resume",
+                    "lib-resume",
+                    LibraryDeletionBatch::MediaItems,
+                    2,
+                )
+                .await?
+                .ok_or("resumed batch unexpectedly stopped")?;
+            if deleted == 0 {
+                break;
+            }
+            resumed_deleted += deleted;
+        }
+        assert_eq!(resumed_deleted, 4);
+
+        let archived_providers: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_id FROM user_item_state_archive ORDER BY provider_id",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            archived_providers,
+            vec!["1001", "1002", "1003", "1004", "1005", "1006"]
+        );
+
+        let archived_events: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_id FROM playback_history_event_archive ORDER BY provider_id",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            archived_events,
+            vec!["1001", "1002", "1003", "1004", "1005", "1006"]
+        );
+        Ok(())
+    }
+
+    /// Restoring durability pragmas after a deletion batch must honor the configured SQLite
+    /// `synchronous` level (`NORMAL` stays `1`, `FULL` returns to `2`) on both normal completion
+    /// and early-exit paths.
+    #[tokio::test]
+    async fn deletion_batch_restores_configured_sqlite_synchronous_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (level, expected_synchronous) in [
+            (SqliteSynchronous::Normal, 1_i64),
+            (SqliteSynchronous::Full, 2_i64),
+        ] {
+            let (_temp, database) = open_test_db_with_synchronous(level).await?;
+            seed_series_hierarchy_library(&database, "lib-sync", "job-sync").await?;
+
+            // Normal deletion batch path.
+            let deleted = database
+                .delete_library_deletion_batch(
+                    "job-sync",
+                    "lib-sync",
+                    LibraryDeletionBatch::MediaItems,
+                    2,
+                )
+                .await?;
+            assert_eq!(deleted, Some(2));
+
+            let mut conn = database.pool().acquire().await?;
+            let sync_after_batch: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut *conn)
+                .await?;
+            let wal_after_batch: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+                .fetch_one(&mut *conn)
+                .await?;
+            drop(conn);
+            assert_eq!(
+                sync_after_batch, expected_synchronous,
+                "synchronous level must be restored to {level:?} after normal batch"
+            );
+            assert_eq!(wal_after_batch, 1000);
+
+            // Early-exit path (job not RUNNING -> returns Ok(None)).
+            database
+                .fail_library_deletion_job("job-sync", "STOPPED")
+                .await?;
+            let stopped = database
+                .delete_library_deletion_batch(
+                    "job-sync",
+                    "lib-sync",
+                    LibraryDeletionBatch::MediaItems,
+                    2,
+                )
+                .await?;
+            assert_eq!(stopped, None);
+
+            let mut conn = database.pool().acquire().await?;
+            let sync_after_early_exit: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut *conn)
+                .await?;
+            let wal_after_early_exit: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+                .fetch_one(&mut *conn)
+                .await?;
+            drop(conn);
+            assert_eq!(
+                sync_after_early_exit, expected_synchronous,
+                "synchronous level must be restored to {level:?} after early-exit batch"
+            );
+            assert_eq!(wal_after_early_exit, 1000);
+        }
+        Ok(())
+    }
+}

@@ -23,6 +23,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
 /// Identities examined per reconciler pass. The pass is cheap and idempotent, so a title that
 /// reappears late is picked up by a later run rather than by a longer pass.
@@ -255,6 +256,10 @@ impl Database {
     /// Every identified item contributes one row per provider identity, so one archive row can be
     /// matched by TMDb while another is matched by IMDb. Items without an identity contribute
     /// nothing, which is what lets the purge tell "safe to drop" from "would lose history".
+    ///
+    /// Chunks `item_ids` at [`DEFAULT_SQL_IN_CHUNK_SIZE`] and uses [`Database::query_dynamic`]
+    /// so large batches stay under SQLite's bind-parameter ceiling and never pollute sqlx's
+    /// prepared-statement cache with varying-length `IN (?, ...)` clauses.
     pub(crate) async fn archive_watch_state_for_items(
         &self,
         transaction: &mut sqlx::Transaction<'_, Any>,
@@ -263,45 +268,24 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(0);
         }
-        let placeholders = sql_placeholders(item_ids.len());
-        let scope = format!("s.item_id IN ({placeholders})");
-        let binds = item_ids.iter().map(String::as_str).collect::<Vec<_>>();
-        self.archive_watch_state_in_scope(transaction, &scope, &binds)
-            .await
-    }
-
-    /// Copies the watch state of every identified item in a library into the archive.
-    ///
-    /// Called before the library-deletion batches remove anything, and repeated per batch on
-    /// purpose: the archive write is an upsert, so a resumed deletion job folds the same values in
-    /// again instead of needing to know which items an earlier run already covered.
-    pub(crate) async fn archive_watch_state_for_library(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        library_id: &str,
-    ) -> Result<u64, StorageError> {
-        let scope = "s.item_id IN (SELECT id FROM media_items WHERE library_id = ?)";
-        self.archive_watch_state_in_scope(transaction, scope, &[library_id])
-            .await
-    }
-
-    async fn archive_watch_state_in_scope(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        scope: &str,
-        binds: &[&str],
-    ) -> Result<u64, StorageError> {
-        let sql =
-            format!("{ARCHIVE_INSERT_PREFIX}{scope}{ARCHIVE_GROUP_BY}{ARCHIVE_UPSERT_CLAUSE}");
-        let mut statement = self.query(sqlx::AssertSqlSafe(sql));
-        for value in binds {
-            statement = statement.bind(*value);
+        let mut archived = 0_u64;
+        for chunk in item_ids.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "{ARCHIVE_INSERT_PREFIX}s.item_id IN ({placeholders}){ARCHIVE_GROUP_BY}{ARCHIVE_UPSERT_CLAUSE}"
+            );
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for item_id in chunk {
+                statement = statement.bind(item_id.as_str());
+            }
+            let affected = statement
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?
+                .rows_affected();
+            archived = archived.saturating_add(affected);
         }
-        statement
-            .execute(&mut **transaction)
-            .await
-            .map(|result| result.rows_affected())
-            .map_err(self.sqlx_err())
+        Ok(archived)
     }
 
     /// Reattaches detached watch state to the items that carry the same identity again.
@@ -570,6 +554,75 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), worker.shutdown())
             .await
             .expect("shutdown must interrupt the initial reconcile delay");
+        Ok(())
+    }
+
+    /// Archiving more than one SQL `IN (...)` chunk must span chunks cleanly and archive every
+    /// identified item's watch state without exceeding bind limits.
+    #[tokio::test]
+    async fn archive_watch_state_for_items_chunks_large_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let database = Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        })
+        .await?;
+
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-ws', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO users (id, username_normalized, display_name, password_hash)
+             VALUES ('user-ws', 'user-ws', 'Watch User', 'not-a-real-hash')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let total_items = DEFAULT_SQL_IN_CHUNK_SIZE + 5;
+        let mut item_ids = Vec::with_capacity(total_items);
+        let mut seed_tx = database.pool().begin().await?;
+        for idx in 0..total_items {
+            let item_id = format!("item-ws-{idx:04}");
+            let title = format!("Movie {idx:04}");
+            let sort_title = format!("movie {idx:04}");
+            let provider_json = format!(r#"{{"tmdb":"{}"}}"#, 10_000 + idx);
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     provider_ids_json
+                 ) VALUES (?, 'lib-ws', 'MOVIE', ?, ?, 'ONLINE_CONFIRMED', ?)",
+            )
+            .bind(&item_id)
+            .bind(&title)
+            .bind(&sort_title)
+            .bind(&provider_json)
+            .execute(&mut *seed_tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO user_item_state (
+                     user_id, item_id, position_ticks, is_played, is_favorite, play_count,
+                     last_played_at
+                 ) VALUES ('user-ws', ?, 1234, 1, 0, 2, 1700000000)",
+            )
+            .bind(&item_id)
+            .execute(&mut *seed_tx)
+            .await?;
+            item_ids.push(item_id);
+        }
+        seed_tx.commit().await?;
+
+        let mut tx = database.pool().begin().await?;
+        let archived = database
+            .archive_watch_state_for_items(&mut tx, &item_ids)
+            .await?;
+        tx.commit().await?;
+
+        assert_eq!(archived, total_items as u64);
+        let stored_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_item_state_archive")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(stored_count, total_items as i64);
         Ok(())
     }
 }

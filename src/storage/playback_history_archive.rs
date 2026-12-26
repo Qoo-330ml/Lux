@@ -74,6 +74,10 @@ LIMIT ?";
 
 impl Database {
     /// Copies the playback history of exactly these items into the archive.
+    ///
+    /// Chunks `item_ids` at [`DEFAULT_SQL_IN_CHUNK_SIZE`] and uses [`Database::query_dynamic`]
+    /// so large batches stay under SQLite's bind-parameter ceiling and never pollute sqlx's
+    /// prepared-statement cache with varying-length `IN (?, ...)` clauses.
     pub(crate) async fn archive_playback_history_for_items(
         &self,
         transaction: &mut sqlx::Transaction<'_, Any>,
@@ -82,40 +86,24 @@ impl Database {
         if item_ids.is_empty() {
             return Ok(0);
         }
-        let placeholders = sql_placeholders(item_ids.len());
-        let scope = format!("e.item_id IN ({placeholders})");
-        let binds = item_ids.iter().map(String::as_str).collect::<Vec<_>>();
-        self.archive_playback_history_in_scope(transaction, &scope, &binds)
-            .await
-    }
-
-    /// Copies the playback history of every identified item in a library into the archive.
-    pub(crate) async fn archive_playback_history_for_library(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        library_id: &str,
-    ) -> Result<u64, StorageError> {
-        let scope = "e.item_id IN (SELECT id FROM media_items WHERE library_id = ?)";
-        self.archive_playback_history_in_scope(transaction, scope, &[library_id])
-            .await
-    }
-
-    async fn archive_playback_history_in_scope(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, Any>,
-        scope: &str,
-        binds: &[&str],
-    ) -> Result<u64, StorageError> {
-        let sql = format!("{ARCHIVE_INSERT_PREFIX}{scope}{ARCHIVE_UPSERT_CLAUSE}");
-        let mut statement = self.query(sqlx::AssertSqlSafe(sql));
-        for value in binds {
-            statement = statement.bind(*value);
+        let mut archived = 0_u64;
+        for chunk in item_ids.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "{ARCHIVE_INSERT_PREFIX}e.item_id IN ({placeholders}){ARCHIVE_UPSERT_CLAUSE}"
+            );
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for item_id in chunk {
+                statement = statement.bind(item_id.as_str());
+            }
+            let affected = statement
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?
+                .rows_affected();
+            archived = archived.saturating_add(affected);
         }
-        statement
-            .execute(&mut **transaction)
-            .await
-            .map(|result| result.rows_affected())
-            .map_err(self.sqlx_err())
+        Ok(archived)
     }
 
     /// Reattaches archived playback history to the items that carry the same identity again.
@@ -170,7 +158,7 @@ impl Database {
                  ORDER BY a.provider, a.provider_id
                  ON CONFLICT DO NOTHING"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(insert));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(insert));
             for id in chunk {
                 statement = statement.bind(id.as_str());
             }
@@ -181,7 +169,7 @@ impl Database {
                 .rows_affected();
             let delete =
                 format!("DELETE FROM playback_history_event_archive WHERE id IN ({placeholders})");
-            let mut statement = self.query(sqlx::AssertSqlSafe(delete));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(delete));
             for id in chunk {
                 statement = statement.bind(id.as_str());
             }
@@ -251,5 +239,84 @@ impl PlaybackRepo<'_> {
                 format!("DELETE FROM playback_history_events WHERE id IN ({placeholders})")
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Archiving more than one SQL `IN (...)` chunk must span chunks cleanly and archive every
+    /// identified item's playback history events without exceeding bind limits.
+    #[tokio::test]
+    async fn archive_playback_history_for_items_chunks_large_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let database = Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        })
+        .await?;
+
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-ph', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO users (id, username_normalized, display_name, password_hash)
+             VALUES ('user-ph', 'user-ph', 'History User', 'not-a-real-hash')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        let total_items = DEFAULT_SQL_IN_CHUNK_SIZE + 5;
+        let mut item_ids = Vec::with_capacity(total_items);
+        let mut seed_tx = database.pool().begin().await?;
+        for idx in 0..total_items {
+            let item_id = format!("item-ph-{idx:04}");
+            let event_id = format!("evt-ph-{idx:04}");
+            let event_key = format!("key-ph-{idx:04}");
+            let title = format!("Film {idx:04}");
+            let sort_title = format!("film {idx:04}");
+            let provider_json = format!(r#"{{"tmdb":"{}"}}"#, 20_000 + idx);
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     provider_ids_json
+                 ) VALUES (?, 'lib-ph', 'MOVIE', ?, ?, 'ONLINE_CONFIRMED', ?)",
+            )
+            .bind(&item_id)
+            .bind(&title)
+            .bind(&sort_title)
+            .bind(&provider_json)
+            .execute(&mut *seed_tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO playback_history_events (
+                     id, user_id, item_id, event_type, position_ticks, occurred_at, source,
+                     source_event_key
+                 ) VALUES (?, 'user-ph', ?, 'PLAY_STARTED', 0, 1700000000, 'emby-import', ?)",
+            )
+            .bind(&event_id)
+            .bind(&item_id)
+            .bind(&event_key)
+            .execute(&mut *seed_tx)
+            .await?;
+            item_ids.push(item_id);
+        }
+        seed_tx.commit().await?;
+
+        let mut tx = database.pool().begin().await?;
+        let archived = database
+            .archive_playback_history_for_items(&mut tx, &item_ids)
+            .await?;
+        tx.commit().await?;
+
+        assert_eq!(archived, total_items as u64);
+        let stored_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM playback_history_event_archive")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(stored_count, total_items as i64);
+        Ok(())
     }
 }
