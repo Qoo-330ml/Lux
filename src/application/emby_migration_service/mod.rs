@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -78,6 +78,7 @@ impl MigrationExecutionGate {
 #[derive(Clone)]
 pub struct EmbyMigrationService {
     database: Database,
+    user_store: Arc<OnceLock<UserStore>>,
     plugin: EmbyMigrationPluginClient,
     config_dir: PathBuf,
     execution: Arc<MigrationExecutionGate>,

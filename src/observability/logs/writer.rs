@@ -29,12 +29,44 @@ impl Write for LogWriter {
     }
 }
 
+/// Buffered wrapper around the active daily log file so batch writes coalesce into a single
+/// write syscall while callers that need fsync (`logs.rs`, rotation) can still sync the handle.
+pub(super) struct BufferedLogFile(io::BufWriter<fs::File>);
+
+impl BufferedLogFile {
+    fn new(file: fs::File) -> Self {
+        Self(io::BufWriter::new(file))
+    }
+
+    pub(super) fn sync_all(&self) -> io::Result<()> {
+        self.0.get_ref().sync_all()
+    }
+
+    fn get_ref(&self) -> &fs::File {
+        self.0.get_ref()
+    }
+}
+
+impl Write for BufferedLogFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.0.write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub(super) struct LogManager {
     pub(super) log_dir: PathBuf,
     pub(super) archive_dir: PathBuf,
     pub(super) active_date: Date,
     pub(super) active_path: PathBuf,
-    pub(super) active_file: Option<fs::File>,
+    pub(super) active_file: Option<BufferedLogFile>,
     pub(super) active_bytes: u64,
     pub(super) pending_bytes: Vec<u8>,
     pub(super) segment_limit: u64,
@@ -142,15 +174,64 @@ impl LogManager {
         let file = options.open(&self.active_path)?;
         restrict_log_file_permissions(&self.active_path)?;
         self.active_bytes = repair_incomplete_jsonl_tail(&file)?;
-        self.active_file = Some(file);
+        self.active_file = Some(BufferedLogFile::new(file));
         Ok(())
     }
 
     pub(super) fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.pending_bytes.extend_from_slice(bytes);
-        while let Some(newline) = self.pending_bytes.iter().position(|byte| *byte == b'\n') {
-            let line = self.pending_bytes.drain(..=newline).collect::<Vec<_>>();
-            self.write_line(&line)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let today = OffsetDateTime::now_utc().date();
+        let mut wrote_any = false;
+        if self.pending_bytes.is_empty() {
+            let mut consumed = 0;
+            while let Some(offset) = bytes[consumed..].iter().position(|byte| *byte == b'\n') {
+                let end = consumed + offset + 1;
+                if let Err(error) = self.write_line_for_date_buffered(today, &bytes[consumed..end])
+                {
+                    if wrote_any {
+                        let _ = self.flush_active_file();
+                    }
+                    return Err(error);
+                }
+                wrote_any = true;
+                consumed = end;
+            }
+            if consumed < bytes.len() {
+                self.pending_bytes.extend_from_slice(&bytes[consumed..]);
+            }
+        } else {
+            let mut pending = std::mem::take(&mut self.pending_bytes);
+            pending.extend_from_slice(bytes);
+            let mut consumed = 0;
+            let mut write_result = Ok(());
+            while let Some(offset) = pending[consumed..].iter().position(|byte| *byte == b'\n') {
+                let end = consumed + offset + 1;
+                match self.write_line_for_date_buffered(today, &pending[consumed..end]) {
+                    Ok(()) => {
+                        wrote_any = true;
+                        consumed = end;
+                    }
+                    Err(error) => {
+                        write_result = Err(error);
+                        break;
+                    }
+                }
+            }
+            if consumed > 0 {
+                pending.drain(..consumed);
+            }
+            self.pending_bytes = pending;
+            if let Err(error) = write_result {
+                if wrote_any {
+                    let _ = self.flush_active_file();
+                }
+                return Err(error);
+            }
+        }
+        if wrote_any {
+            self.flush_active_file()?;
         }
         Ok(())
     }
@@ -161,31 +242,46 @@ impl LogManager {
             if !line.ends_with(b"\n") {
                 line.push(b'\n');
             }
-            self.write_line(&line)?;
+            self.write_line_for_date_buffered(OffsetDateTime::now_utc().date(), &line)?;
         }
+        self.flush_active_file()
+    }
+
+    fn flush_active_file(&mut self) -> io::Result<()> {
         if let Some(file) = self.active_file.as_mut() {
             file.flush()?;
         }
         Ok(())
     }
 
+    fn repair_external_tail_if_modified(&mut self) -> io::Result<()> {
+        let Some(file) = self.active_file.as_mut() else {
+            return Ok(());
+        };
+        file.flush()?;
+        let raw_file = file.get_ref();
+        if raw_file.metadata()?.len() != self.active_bytes {
+            self.active_bytes = repair_incomplete_jsonl_tail(raw_file)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        self.repair_external_tail_if_modified()?;
         self.write_line_for_date(OffsetDateTime::now_utc().date(), line)
     }
 
     pub(super) fn write_line_for_date(&mut self, date: Date, line: &[u8]) -> io::Result<()> {
+        self.write_line_for_date_buffered(date, line)?;
+        self.flush_active_file()
+    }
+
+    fn write_line_for_date_buffered(&mut self, date: Date, line: &[u8]) -> io::Result<()> {
         if date != self.active_date {
             self.archive_active()?;
             self.active_date = date;
             self.active_path = self.log_dir.join(log_file_name(date));
             self.open_active_file()?;
-        }
-        // `active_bytes` tracks every write, so a plain size comparison detects a torn tail left
-        // by another writer (or a previous crash) without re-reading the file per line.
-        if let Some(file) = self.active_file.as_ref()
-            && file.metadata()?.len() != self.active_bytes
-        {
-            self.active_bytes = repair_incomplete_jsonl_tail(file)?;
         }
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
         if self.active_bytes > 0 && self.active_bytes.saturating_add(line_len) > self.segment_limit
@@ -343,4 +439,40 @@ pub(super) fn repair_incomplete_jsonl_tail(file: &fs::File) -> io::Result<u64> {
     file.set_len(0)?;
     file.sync_all()?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    #[test]
+    fn write_bytes_flushes_multiline_and_split_batches_immediately() -> io::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let today = OffsetDateTime::now_utc().date();
+        let mut manager = LogManager::open_with_limits(temp_dir.path(), today, 1024, 5)?;
+
+        manager.write_bytes(b"{\"line\":1}\n{\"line\":2}\n{\"partial\":")?;
+        assert_eq!(
+            fs::read(&manager.active_path)?,
+            b"{\"line\":1}\n{\"line\":2}\n"
+        );
+        assert_eq!(manager.active_bytes, 22);
+        assert_eq!(manager.pending_bytes, b"{\"partial\":");
+
+        manager.write_bytes(b"3}\n{\"tail\":4}")?;
+        assert_eq!(
+            fs::read(&manager.active_path)?,
+            b"{\"line\":1}\n{\"line\":2}\n{\"partial\":3}\n"
+        );
+        assert_eq!(manager.active_bytes, 36);
+        assert_eq!(manager.pending_bytes, b"{\"tail\":4}");
+
+        manager.flush_pending()?;
+        assert_eq!(
+            fs::read(&manager.active_path)?,
+            b"{\"line\":1}\n{\"line\":2}\n{\"partial\":3}\n{\"tail\":4}\n"
+        );
+        assert!(manager.pending_bytes.is_empty());
+        Ok(())
+    }
 }

@@ -1,11 +1,12 @@
 //! Line-oriented redaction for `tracing` JSON output.
 //!
-//! [`super::init`] attaches two `tracing_subscriber::fmt` JSON layers: one to stdout and one to
-//! the daily log file. Before this module existed that path never called
+//! [`super::init`] attaches a single `tracing_subscriber::fmt` JSON layer feeding one non-blocking
+//! background worker. Before this module existed that path never called
 //! [`super::logs::redact_sensitive_log_values`], so an event whose field carried a complete
 //! external URL, `token=...`, or `Authorization: ...` reached both sinks verbatim even though
-//! `docs/LUX-DEVELOPMENT.md` §18.3 forbids it. [`RedactingMakeWriter`] wraps a `MakeWriter` so
-//! every complete JSON line goes through the same redaction the application-event path uses.
+//! `docs/LUX-DEVELOPMENT.md` §18.3 forbids it. [`RedactingWriter`] runs once on the background
+//! worker thread so every complete JSON line goes through the same redaction the application-event
+//! path uses before [`TeeWriter`] fans the already-redacted bytes out to stdout and the daily file.
 //!
 //! The wrapper is deliberately conservative about when it does work:
 //!
@@ -40,27 +41,62 @@
 use std::io::{self, Write};
 
 use serde_json::Value;
-use tracing_subscriber::fmt::MakeWriter;
 
 use super::logs::{
     SENSITIVE_KEY_FRAGMENTS, SENSITIVE_KEY_SUFFIXES, SENSITIVE_URL_MARKERS,
     SENSITIVE_VALUE_MARKERS, redact_sensitive_log_values,
 };
 
-/// Wraps a [`MakeWriter`] so every line it emits is redacted before it is written.
+/// Fans already-redacted log bytes out to two sinks (stdout and the daily file) without letting a
+/// broken sink block or duplicate lines in the healthy sink.
+pub(crate) struct TeeWriter<A: Write, B: Write> {
+    primary: A,
+    secondary: B,
+}
+
+impl<A: Write, B: Write> TeeWriter<A, B> {
+    pub(crate) fn new(primary: A, secondary: B) -> Self {
+        Self { primary, secondary }
+    }
+}
+
+impl<A: Write, B: Write> Write for TeeWriter<A, B> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let primary_result = self.primary.write_all(bytes);
+        let secondary_result = self.secondary.write_all(bytes);
+        match (primary_result, secondary_result) {
+            (Ok(()), _) | (_, Ok(())) => Ok(bytes.len()),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let primary_result = self.primary.flush();
+        let secondary_result = self.secondary.flush();
+        match (primary_result, secondary_result) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+}
+
+/// Wraps a [`tracing_subscriber::fmt::MakeWriter`] for synchronous unit tests.
+#[cfg(test)]
 pub(crate) struct RedactingMakeWriter<M> {
     inner: M,
 }
 
+#[cfg(test)]
 impl<M> RedactingMakeWriter<M> {
     pub(crate) fn new(inner: M) -> Self {
         Self { inner }
     }
 }
 
-impl<'a, M> MakeWriter<'a> for RedactingMakeWriter<M>
+#[cfg(test)]
+impl<'a, M> tracing_subscriber::fmt::MakeWriter<'a> for RedactingMakeWriter<M>
 where
-    M: MakeWriter<'a>,
+    M: tracing_subscriber::fmt::MakeWriter<'a>,
 {
     type Writer = RedactingWriter<M::Writer>;
 
@@ -76,7 +112,7 @@ pub(crate) struct RedactingWriter<W: Write> {
 }
 
 impl<W: Write> RedactingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             pending: Vec::new(),
@@ -381,7 +417,7 @@ mod tests {
         SENSITIVE_KEY_SUFFIXES, SENSITIVE_URL_MARKERS, SENSITIVE_VALUE_MARKERS,
         redact_sensitive_log_values,
     };
-    use super::{RedactingMakeWriter, RedactingWriter, may_need_redaction};
+    use super::{RedactingMakeWriter, RedactingWriter, TeeWriter, may_need_redaction};
 
     /// In-memory sink shared by the test subscriber and the assertions.
     #[derive(Clone, Default)]
@@ -905,5 +941,42 @@ mod tests {
             Value::String("file probe".to_owned())
         );
         Ok(())
+    }
+
+    #[test]
+    fn tee_writer_redacts_once_for_both_sinks_and_isolates_sink_failures() {
+        let primary = SharedBuffer::default();
+        let secondary = SharedBuffer::default();
+        let mut writer = RedactingWriter::new(TeeWriter::new(primary.clone(), secondary.clone()));
+        writer
+            .write_all(b"{\"fields\":{\"token\":\"secret-1\",\"message\":\"ok\"}}\n")
+            .expect("write");
+        writer.flush().expect("flush");
+
+        assert_eq!(primary.captured(), secondary.captured());
+        let text = primary.captured_text();
+        assert!(!text.contains("secret-1"), "{text}");
+        let event: Value = serde_json::from_str(text.trim_end()).expect("JSON event");
+        assert_eq!(
+            event["fields"]["token"],
+            Value::String("[REDACTED]".to_owned())
+        );
+
+        let healthy = SharedBuffer::default();
+        let broken_primary = FlakyWriter {
+            buffer: SharedBuffer::default(),
+            fail_on_call: 1,
+            calls: 0,
+        };
+        let mut isolated = RedactingWriter::new(TeeWriter::new(broken_primary, healthy.clone()));
+        isolated
+            .write_all(b"{\"fields\":{\"token\":\"secret-2\"}}\n")
+            .expect("healthy secondary accepts bytes without error");
+        isolated.flush().expect("flush");
+        drop(isolated);
+
+        let healthy_text = healthy.captured_text();
+        assert_eq!(healthy_text.lines().count(), 1, "{healthy_text}");
+        assert!(!healthy_text.contains("secret-2"), "{healthy_text}");
     }
 }

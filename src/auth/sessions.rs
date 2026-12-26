@@ -36,10 +36,17 @@ const WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL: Duration = Duration::from_secs(5 
 const DEVICE_ACTIVITY_CACHE_MAX_ENTRIES: usize = 4_096;
 const DEVICE_ACTIVITY_CACHE_RETENTION: Duration = Duration::from_secs(60 * 60);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ObservedWebDevice {
     observed_at: Instant,
     remote_ip: Option<IpAddr>,
+}
+
+pub(crate) struct WebDeviceObservationClaim {
+    user_id: String,
+    device_id: String,
+    claimed: ObservedWebDevice,
+    previous: Option<ObservedWebDevice>,
 }
 
 #[derive(Debug, Default)]
@@ -49,23 +56,73 @@ struct WebDeviceActivityCache {
 }
 
 impl WebDeviceActivityCache {
-    fn observation_due(
-        &self,
+    /// Atomically claims the right to persist a Web device observation when the device is new,
+    /// its remote IP changed, or [`WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL`] has elapsed.
+    ///
+    /// Returns `Some(previous)` when this caller won the claim (where `previous` is restored if
+    /// the database write fails), or `None` when another caller already observed or claimed this
+    /// `(user_id, device_id, remote_ip)` within the window.
+    fn try_claim_observation(
+        &mut self,
         user_id: &str,
         device_id: &str,
         remote_ip: Option<IpAddr>,
         now: Instant,
-    ) -> bool {
-        let Some(entry) = self
-            .by_user
-            .get(user_id)
-            .and_then(|devices| devices.get(device_id))
-        else {
-            return true;
+    ) -> Option<Option<ObservedWebDevice>> {
+        let entry = ObservedWebDevice {
+            observed_at: now,
+            remote_ip,
         };
-        entry.remote_ip != remote_ip
-            || now.saturating_duration_since(entry.observed_at)
-                >= WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL
+        if let Some(devices) = self.by_user.get_mut(user_id) {
+            if let Some(existing) = devices.get_mut(device_id) {
+                let due = existing.remote_ip != remote_ip
+                    || now.saturating_duration_since(existing.observed_at)
+                        >= WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL;
+                if !due {
+                    return None;
+                }
+                let previous = std::mem::replace(existing, entry);
+                return Some(Some(previous));
+            }
+            devices.insert(device_id.to_owned(), entry);
+            self.total_entries = self.total_entries.saturating_add(1);
+            self.prune(now);
+            return Some(None);
+        }
+        let mut devices = HashMap::new();
+        devices.insert(device_id.to_owned(), entry);
+        self.by_user.insert(user_id.to_owned(), devices);
+        self.total_entries = self.total_entries.saturating_add(1);
+        self.prune(now);
+        Some(None)
+    }
+
+    fn restore_observation(
+        &mut self,
+        user_id: &str,
+        device_id: &str,
+        claimed: ObservedWebDevice,
+        previous: Option<ObservedWebDevice>,
+    ) {
+        let Some(devices) = self.by_user.get_mut(user_id) else {
+            return;
+        };
+        if devices.get(device_id) != Some(&claimed) {
+            return;
+        }
+        match previous {
+            Some(prev) => {
+                devices.insert(device_id.to_owned(), prev);
+            }
+            None => {
+                if devices.remove(device_id).is_some() {
+                    self.total_entries = self.total_entries.saturating_sub(1);
+                }
+                if devices.is_empty() {
+                    self.by_user.remove(user_id);
+                }
+            }
+        }
     }
 
     fn mark_observed(
@@ -490,16 +547,37 @@ impl WebAuthService {
             .map_err(|_| WebAuthError::AccessRulesUnavailable)
     }
 
-    pub(crate) fn device_observation_due(
+    pub(crate) fn try_claim_device_observation(
         &self,
         user_id: &str,
         device_id: &str,
         remote_ip: Option<IpAddr>,
-    ) -> bool {
+    ) -> Option<WebDeviceObservationClaim> {
         let now = Instant::now();
         self.with_device_activity_cache(|cache| {
-            cache.observation_due(user_id, device_id, remote_ip, now)
+            cache
+                .try_claim_observation(user_id, device_id, remote_ip, now)
+                .map(|previous| WebDeviceObservationClaim {
+                    user_id: user_id.to_owned(),
+                    device_id: device_id.to_owned(),
+                    claimed: ObservedWebDevice {
+                        observed_at: now,
+                        remote_ip,
+                    },
+                    previous,
+                })
         })
+    }
+
+    pub(crate) fn restore_device_observation(&self, claim: WebDeviceObservationClaim) {
+        self.with_device_activity_cache(|cache| {
+            cache.restore_observation(
+                &claim.user_id,
+                &claim.device_id,
+                claim.claimed,
+                claim.previous,
+            )
+        });
     }
 
     pub(crate) fn mark_device_observed(
@@ -1144,8 +1222,10 @@ mod principal_tests {
     }
 
     #[test]
-    fn web_device_observation_is_throttled_within_window_and_refreshes_on_change_or_expiry() {
-        use super::{WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL, WebDeviceActivityCache};
+    fn web_device_observation_claims_atomically_and_restores_on_failure() {
+        use super::{
+            ObservedWebDevice, WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL, WebDeviceActivityCache,
+        };
         use std::net::IpAddr;
         use std::time::{Duration, Instant};
 
@@ -1154,36 +1234,71 @@ mod principal_tests {
         let loopback: IpAddr = "127.0.0.1".parse().expect("loopback ip");
         let lan: IpAddr = "10.0.0.2".parse().expect("lan ip");
 
-        assert!(cache.observation_due("user-1", "device-1", Some(loopback), start));
-        cache.mark_observed("user-1", "device-1", Some(loopback), start);
+        // First request claims atomically; a concurrent request for the same tuple is suppressed.
+        assert_eq!(
+            cache.try_claim_observation("user-1", "device-1", Some(loopback), start),
+            Some(None)
+        );
+        assert_eq!(
+            cache.try_claim_observation(
+                "user-1",
+                "device-1",
+                Some(loopback),
+                start + Duration::from_secs(60),
+            ),
+            None
+        );
 
-        // Repeated requests for the same (user, device, IP) within the window skip writes.
-        assert!(!cache.observation_due(
+        // Rolling back a failed first claim removes the entry and decrements the count.
+        let initial_claim = ObservedWebDevice {
+            observed_at: start,
+            remote_ip: Some(loopback),
+        };
+        cache.restore_observation("user-1", "device-1", initial_claim, None);
+        assert_eq!(cache.total_entries, 0);
+        assert_eq!(
+            cache.try_claim_observation("user-1", "device-1", Some(loopback), start),
+            Some(None)
+        );
+
+        // A changed remote IP or different device claims immediately.
+        let ip_change_at = start + Duration::from_secs(1);
+        assert_eq!(
+            cache.try_claim_observation("user-1", "device-1", Some(lan), ip_change_at),
+            Some(Some(initial_claim))
+        );
+        // Rolling back restores the prior IP/timestamp so the IP change retries.
+        cache.restore_observation(
             "user-1",
             "device-1",
-            Some(loopback),
-            start + Duration::from_secs(60),
-        ));
-        // A changed remote IP or different device refreshes immediately.
-        assert!(cache.observation_due(
-            "user-1",
-            "device-1",
-            Some(lan),
-            start + Duration::from_secs(1),
-        ));
-        assert!(cache.observation_due(
-            "user-1",
-            "device-2",
-            Some(loopback),
-            start + Duration::from_secs(1),
-        ));
-        // Once the refresh window elapses, the same (user, device, IP) becomes due again.
-        assert!(cache.observation_due(
-            "user-1",
-            "device-1",
-            Some(loopback),
-            start + WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL,
-        ));
+            ObservedWebDevice {
+                observed_at: ip_change_at,
+                remote_ip: Some(lan),
+            },
+            Some(initial_claim),
+        );
+        assert_eq!(
+            cache.try_claim_observation("user-1", "device-1", Some(lan), ip_change_at),
+            Some(Some(initial_claim))
+        );
+        // A stale rollback from an older claim never overwrites the newer entry.
+        cache.restore_observation("user-1", "device-1", initial_claim, None);
+        assert_eq!(
+            cache.try_claim_observation("user-1", "device-1", Some(lan), ip_change_at),
+            None
+        );
+
+        assert_eq!(
+            cache.try_claim_observation("user-1", "device-2", Some(loopback), ip_change_at),
+            Some(None)
+        );
+        // Once the refresh window elapses, the same (user, device, IP) becomes claimable again.
+        let after_window = ip_change_at + WEB_DEVICE_OBSERVATION_REFRESH_INTERVAL;
+        assert!(
+            cache
+                .try_claim_observation("user-1", "device-1", Some(lan), after_window)
+                .is_some()
+        );
     }
 
     #[test]

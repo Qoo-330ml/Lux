@@ -1,12 +1,12 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use serde::Serialize;
-use tokio::{fs, process::Command, sync::Mutex as AsyncMutex};
+use tokio::{fs, sync::Mutex as AsyncMutex};
 
 mod cpu_capacity;
 
@@ -44,6 +44,8 @@ const HOME_P95_TARGET_MS: u64 = 400;
 const PROBE_HOME_LATENCY_WINDOW: Duration = Duration::from_secs(30);
 const PROBE_MEMORY_SAMPLE_TTL: Duration = Duration::from_secs(5);
 const PROBE_PRESSURE_MAX_AGE: Duration = Duration::from_secs(10);
+const RESOURCE_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
+const MEDIA_STORAGE_CACHE_TTL: Duration = Duration::from_secs(30);
 const METADATA_METRIC_SAMPLE_CAPACITY: usize = 128;
 const METADATA_GLOBAL_HARD_CAP: usize = 16;
 const METADATA_P95_SEVERE_MS: u64 = 1_000;
@@ -65,6 +67,33 @@ struct CachedProbeMemory {
 impl CachedProbeMemory {
     fn is_fresh_at(self, now: Instant) -> bool {
         now.saturating_duration_since(self.sampled_at) < PROBE_MEMORY_SAMPLE_TTL
+    }
+}
+
+#[derive(Clone)]
+struct CachedSystemResources {
+    sampled_at: Instant,
+    cpu: CpuSnapshot,
+    memory: MemorySnapshot,
+}
+
+impl CachedSystemResources {
+    fn is_fresh_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.sampled_at) < RESOURCE_SNAPSHOT_CACHE_TTL
+    }
+}
+
+#[derive(Clone)]
+struct CachedMediaStorage {
+    sampled_at: Instant,
+    path: PathBuf,
+    snapshot: MediaStorageSnapshot,
+}
+
+impl CachedMediaStorage {
+    fn is_fresh_for(&self, path: &Path, now: Instant) -> bool {
+        self.path == path
+            && now.saturating_duration_since(self.sampled_at) < MEDIA_STORAGE_CACHE_TTL
     }
 }
 
@@ -97,6 +126,8 @@ pub struct ResourceMetrics {
     cpu_sample: Arc<Mutex<Option<CpuSample>>>,
     home_latency_samples: Arc<Mutex<VecDeque<HomeLatencySample>>>,
     probe_memory: Arc<AsyncMutex<Option<CachedProbeMemory>>>,
+    system_resources: Arc<AsyncMutex<Option<CachedSystemResources>>>,
+    media_storage: Arc<AsyncMutex<Option<CachedMediaStorage>>>,
     metadata: Arc<Mutex<MetadataMetricState>>,
 }
 
@@ -115,6 +146,8 @@ impl ResourceMetrics {
                 HOME_LATENCY_SAMPLE_CAPACITY,
             ))),
             probe_memory: Arc::new(AsyncMutex::new(None)),
+            system_resources: Arc::new(AsyncMutex::new(None)),
+            media_storage: Arc::new(AsyncMutex::new(None)),
             metadata: Arc::new(Mutex::new(MetadataMetricState::default())),
         }
     }
@@ -421,10 +454,7 @@ impl ResourceMetrics {
     }
 
     pub async fn metadata_concurrency(&self, configured: usize) -> usize {
-        let (cpu, memory) = tokio::join!(
-            cpu_snapshot(Arc::clone(&self.cpu_sample)),
-            memory_snapshot(),
-        );
+        let (cpu, memory) = self.cached_system_resources().await;
         recommended_metadata_concurrency(
             configured,
             self.home_latency_p95_ms(),
@@ -445,10 +475,9 @@ impl ResourceMetrics {
     }
 
     pub async fn snapshot(&self) -> ResourceSnapshot {
-        let (cpu, memory, media_storage) = tokio::join!(
-            cpu_snapshot(Arc::clone(&self.cpu_sample)),
-            memory_snapshot(),
-            media_storage_snapshot(),
+        let ((cpu, memory), media_storage) = tokio::join!(
+            self.cached_system_resources(),
+            self.cached_media_storage(MEDIA_PATH),
         );
         let metadata = self.metadata_snapshot();
         ResourceSnapshot {
@@ -458,6 +487,60 @@ impl ResourceMetrics {
             media_storage,
             metadata,
         }
+    }
+
+    #[cfg(test)]
+    async fn snapshot_uncached(&self) -> ResourceSnapshot {
+        let (cpu, memory, media_storage) = tokio::join!(
+            cpu_snapshot(Arc::clone(&self.cpu_sample)),
+            memory_snapshot(),
+            media_storage_snapshot_for_path(MEDIA_PATH),
+        );
+        let metadata = self.metadata_snapshot();
+        ResourceSnapshot {
+            runtime_seconds: self.started_at.elapsed().as_secs(),
+            cpu,
+            memory,
+            media_storage,
+            metadata,
+        }
+    }
+
+    async fn cached_system_resources(&self) -> (CpuSnapshot, MemorySnapshot) {
+        let mut cached = self.system_resources.lock().await;
+        let now = Instant::now();
+        if let Some(sample) = cached.as_ref()
+            && sample.is_fresh_at(now)
+        {
+            return (sample.cpu.clone(), sample.memory.clone());
+        }
+        let (cpu, memory) = tokio::join!(
+            cpu_snapshot(Arc::clone(&self.cpu_sample)),
+            memory_snapshot(),
+        );
+        *cached = Some(CachedSystemResources {
+            sampled_at: Instant::now(),
+            cpu: cpu.clone(),
+            memory: memory.clone(),
+        });
+        (cpu, memory)
+    }
+
+    async fn cached_media_storage(&self, path: &'static str) -> MediaStorageSnapshot {
+        let mut cached = self.media_storage.lock().await;
+        let now = Instant::now();
+        if let Some(sample) = cached.as_ref()
+            && sample.is_fresh_for(Path::new(path), now)
+        {
+            return sample.snapshot.clone();
+        }
+        let snapshot = media_storage_snapshot_for_path(path).await;
+        *cached = Some(CachedMediaStorage {
+            sampled_at: Instant::now(),
+            path: PathBuf::from(path),
+            snapshot: snapshot.clone(),
+        });
+        snapshot
     }
 
     fn metadata_snapshot(&self) -> MetadataPerformanceSnapshot {
@@ -564,7 +647,7 @@ fn percentile95(samples: &VecDeque<u64>) -> Option<u64> {
         .copied()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[cfg_attr(
     feature = "ts-bindings",
@@ -583,7 +666,7 @@ pub struct CpuSnapshot {
     pub limit_cores: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[cfg_attr(
     feature = "ts-bindings",
@@ -603,7 +686,7 @@ pub struct MemorySnapshot {
     pub usage_percent: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[cfg_attr(
     feature = "ts-bindings",
@@ -681,50 +764,182 @@ async fn cpu_snapshot(previous_sample: Arc<Mutex<Option<CpuSample>>>) -> CpuSnap
     }
 }
 
+#[derive(Default)]
+struct CgroupPaths {
+    v2_cpu_dir: Option<PathBuf>,
+    v2_memory_dir: Option<PathBuf>,
+    v1_cpuacct_dir: Option<PathBuf>,
+    v1_cpu_dir: Option<PathBuf>,
+    v1_memory_dir: Option<PathBuf>,
+}
+
+static CGROUP_PATHS: OnceLock<CgroupPaths> = OnceLock::new();
+static HOST_MEMORY_TOTAL_BYTES: OnceLock<Option<u64>> = OnceLock::new();
+
+async fn resolve_cgroup_paths() -> &'static CgroupPaths {
+    if let Some(paths) = CGROUP_PATHS.get() {
+        return paths;
+    }
+    let discovered = discover_cgroup_paths().await;
+    let _ = CGROUP_PATHS.set(discovered);
+    CGROUP_PATHS.get_or_init(CgroupPaths::default)
+}
+
+async fn discover_cgroup_paths() -> CgroupPaths {
+    let Some(relative) = cgroup_relative_path().await else {
+        return CgroupPaths::default();
+    };
+    let pid = std::process::id();
+    let v2_candidates = cgroup_dir_candidates(PathBuf::from(CGROUP_ROOT), &relative);
+    let (v2_cpu_dir, v2_memory_dir) = tokio::join!(
+        find_verified_cgroup_dir(v2_candidates.clone(), pid, "cpu.stat"),
+        find_verified_cgroup_dir(v2_candidates, pid, "memory.current"),
+    );
+
+    let (v1_cpuacct_dir, v1_cpu_dir) = if v2_cpu_dir.is_none() {
+        let cpu_cpuacct_for_acct =
+            cgroup_dir_candidates(Path::new(CGROUP_ROOT).join("cpu,cpuacct"), &relative);
+        let cpu_cpuacct_for_cpu = cpu_cpuacct_for_acct.clone();
+        let cpuacct_only = cgroup_dir_candidates(Path::new(CGROUP_ROOT).join("cpuacct"), &relative);
+        let cpu_only = cgroup_dir_candidates(Path::new(CGROUP_ROOT).join("cpu"), &relative);
+        let (cpuacct_dir, cpu_dir) = tokio::join!(
+            async {
+                if let Some(dir) =
+                    find_verified_cgroup_dir(cpu_cpuacct_for_acct, pid, "cpuacct.usage").await
+                {
+                    return Some(dir);
+                }
+                find_verified_cgroup_dir(cpuacct_only, pid, "cpuacct.usage").await
+            },
+            async {
+                if let Some(dir) =
+                    find_verified_cgroup_dir(cpu_cpuacct_for_cpu, pid, "cpu.cfs_quota_us").await
+                {
+                    return Some(dir);
+                }
+                find_verified_cgroup_dir(cpu_only, pid, "cpu.cfs_quota_us").await
+            },
+        );
+        (cpuacct_dir, cpu_dir)
+    } else {
+        (None, None)
+    };
+
+    let v1_memory_dir = if v2_memory_dir.is_none() {
+        let memory = cgroup_dir_candidates(Path::new(CGROUP_ROOT).join("memory"), &relative);
+        find_verified_cgroup_dir(memory, pid, "memory.usage_in_bytes").await
+    } else {
+        None
+    };
+
+    CgroupPaths {
+        v2_cpu_dir,
+        v2_memory_dir,
+        v1_cpuacct_dir,
+        v1_cpu_dir,
+        v1_memory_dir,
+    }
+}
+
+fn cgroup_dir_candidates(base: PathBuf, relative: &Path) -> Vec<PathBuf> {
+    if relative.as_os_str().is_empty() {
+        vec![base]
+    } else {
+        vec![base.join(relative), base]
+    }
+}
+
+async fn find_verified_cgroup_dir(
+    candidates: Vec<PathBuf>,
+    pid: u32,
+    probe_file: &str,
+) -> Option<PathBuf> {
+    for dir in candidates {
+        let Ok(processes) = fs::read_to_string(dir.join("cgroup.procs")).await else {
+            continue;
+        };
+        if !process_is_member(&processes, pid) {
+            continue;
+        }
+        if fs::read_to_string(dir.join(probe_file)).await.is_ok() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+async fn host_memory_total_bytes() -> Option<u64> {
+    if let Some(&cached) = HOST_MEMORY_TOTAL_BYTES.get() {
+        return cached;
+    }
+    let total = fs::read_to_string("/proc/meminfo")
+        .await
+        .ok()
+        .and_then(|meminfo| parse_meminfo_total_bytes(&meminfo));
+    let _ = HOST_MEMORY_TOTAL_BYTES.set(total);
+    HOST_MEMORY_TOTAL_BYTES.get().copied().flatten()
+}
+
 async fn read_cpu_usage() -> Option<(u64, Option<f64>)> {
-    if let Some(stat) = read_cgroup_v2_file("cpu.stat").await {
-        let usage_usec = parse_keyed_value(&stat, "usage_usec")?;
-        let max = read_cgroup_v2_file("cpu.max").await?;
+    let paths = resolve_cgroup_paths().await;
+    if let Some(dir) = paths.v2_cpu_dir.as_deref() {
+        let (stat, max) = tokio::join!(
+            fs::read_to_string(dir.join("cpu.stat")),
+            fs::read_to_string(dir.join("cpu.max")),
+        );
+        let usage_usec = parse_keyed_value(&stat.ok()?, "usage_usec")?;
+        let max = max.ok()?;
         return Some((usage_usec, parse_cpu_limit(&max)));
     }
 
-    let usage_ns = read_cgroup_v1_file("cpu,cpuacct", "cpuacct.usage")
+    let cpuacct_dir = paths.v1_cpuacct_dir.as_deref()?;
+    let usage_ns = fs::read_to_string(cpuacct_dir.join("cpuacct.usage"))
         .await
-        .or(read_cgroup_v1_file("cpuacct", "cpuacct.usage").await)
+        .ok()
         .and_then(|value| parse_unsigned(&value))?;
-    let quota = read_cgroup_v1_file("cpu,cpuacct", "cpu.cfs_quota_us")
-        .await
-        .or(read_cgroup_v1_file("cpu", "cpu.cfs_quota_us").await);
-    let period = read_cgroup_v1_file("cpu,cpuacct", "cpu.cfs_period_us")
-        .await
-        .or(read_cgroup_v1_file("cpu", "cpu.cfs_period_us").await);
-    let limit_cores = quota
-        .zip(period)
-        .and_then(|(quota, period)| parse_cpu_quota(&quota, &period));
+    let limit_cores = if let Some(cpu_dir) = paths.v1_cpu_dir.as_deref() {
+        let (quota, period) = tokio::join!(
+            fs::read_to_string(cpu_dir.join("cpu.cfs_quota_us")),
+            fs::read_to_string(cpu_dir.join("cpu.cfs_period_us")),
+        );
+        quota
+            .ok()
+            .zip(period.ok())
+            .and_then(|(quota, period)| parse_cpu_quota(&quota, &period))
+    } else {
+        None
+    };
     Some((usage_ns / 1_000, limit_cores))
 }
 
 async fn memory_snapshot() -> MemorySnapshot {
-    let (current, limit) = if let Some(current) = read_cgroup_v2_file("memory.current").await {
-        let current = parse_unsigned(&current);
-        let limit = read_cgroup_v2_file("memory.max")
-            .await
-            .and_then(|value| parse_cgroup_limit(&value));
-        (current, limit)
-    } else {
-        let current = read_cgroup_v1_file("memory", "memory.usage_in_bytes")
-            .await
-            .and_then(|value| parse_unsigned(&value));
-        let limit = read_cgroup_v1_file("memory", "memory.limit_in_bytes")
-            .await
-            .and_then(|value| parse_cgroup_limit(&value));
-        (current, limit)
-    };
-
-    let host_total = tokio::fs::read_to_string("/proc/meminfo")
-        .await
-        .ok()
-        .and_then(|meminfo| parse_meminfo_total_bytes(&meminfo));
+    let paths = resolve_cgroup_paths().await;
+    let ((current, limit), host_total) = tokio::join!(
+        async {
+            if let Some(dir) = paths.v2_memory_dir.as_deref() {
+                let (current, limit) = tokio::join!(
+                    fs::read_to_string(dir.join("memory.current")),
+                    fs::read_to_string(dir.join("memory.max")),
+                );
+                (
+                    current.ok().and_then(|value| parse_unsigned(&value)),
+                    limit.ok().and_then(|value| parse_cgroup_limit(&value)),
+                )
+            } else if let Some(dir) = paths.v1_memory_dir.as_deref() {
+                let (current, limit) = tokio::join!(
+                    fs::read_to_string(dir.join("memory.usage_in_bytes")),
+                    fs::read_to_string(dir.join("memory.limit_in_bytes")),
+                );
+                (
+                    current.ok().and_then(|value| parse_unsigned(&value)),
+                    limit.ok().and_then(|value| parse_cgroup_limit(&value)),
+                )
+            } else {
+                (None, None)
+            }
+        },
+        host_memory_total_bytes(),
+    );
 
     MemorySnapshot {
         available: current.is_some(),
@@ -736,26 +951,19 @@ async fn memory_snapshot() -> MemorySnapshot {
     }
 }
 
-async fn media_storage_snapshot() -> MediaStorageSnapshot {
-    let output = Command::new("df")
-        .args(["-P", "-k", MEDIA_PATH])
-        .output()
-        .await;
-    let Some(output) = output.ok().filter(|output| output.status.success()) else {
-        return unavailable_media_storage();
-    };
-    let Ok(stdout) = String::from_utf8(output.stdout) else {
-        return unavailable_media_storage();
-    };
-    let Some((total_bytes, used_bytes, available_bytes)) = parse_media_storage_values(&stdout)
-    else {
-        return unavailable_media_storage();
+async fn media_storage_snapshot_for_path(path: &'static str) -> MediaStorageSnapshot {
+    let values = tokio::task::spawn_blocking(move || statvfs_storage_values(Path::new(path)))
+        .await
+        .ok()
+        .flatten();
+    let Some((total_bytes, used_bytes, available_bytes)) = values else {
+        return unavailable_media_storage(path);
     };
 
     MediaStorageSnapshot {
         available: true,
         source: "container-filesystem",
-        path: MEDIA_PATH,
+        path,
         total_bytes: Some(total_bytes),
         used_bytes: Some(used_bytes),
         available_bytes: Some(available_bytes),
@@ -763,11 +971,11 @@ async fn media_storage_snapshot() -> MediaStorageSnapshot {
     }
 }
 
-fn unavailable_media_storage() -> MediaStorageSnapshot {
+fn unavailable_media_storage(path: &'static str) -> MediaStorageSnapshot {
     MediaStorageSnapshot {
         available: false,
         source: "container-filesystem",
-        path: MEDIA_PATH,
+        path,
         total_bytes: None,
         used_bytes: None,
         available_bytes: None,
@@ -775,43 +983,57 @@ fn unavailable_media_storage() -> MediaStorageSnapshot {
     }
 }
 
-async fn read_cgroup_v2_file(name: &str) -> Option<String> {
-    let relative = cgroup_relative_path().await?;
-    let root = Path::new(CGROUP_ROOT);
-    let mut paths = vec![root.join(&relative).join(name)];
-    if !relative.as_os_str().is_empty() {
-        paths.push(root.join(name));
+#[cfg(unix)]
+fn statvfs_storage_values(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c_path` is a NUL-terminated C string and `stats` points to writable aligned memory
+    // for `libc::statvfs`.
+    let status = unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) };
+    if status != 0 {
+        return None;
     }
-    read_current_cgroup_file(paths).await
+    // SAFETY: `libc::statvfs` returned 0, so `stats` has been initialized by the OS.
+    let stats = unsafe { stats.assume_init() };
+    let frsize = u128::from(stats.f_frsize);
+    let bsize = u128::from(stats.f_bsize);
+    let unit_bytes = if frsize > 0 { frsize } else { bsize };
+    storage_bytes_from_statvfs_blocks(
+        unit_bytes,
+        u128::from(stats.f_blocks),
+        u128::from(stats.f_bfree),
+        u128::from(stats.f_bavail),
+    )
 }
 
-async fn read_cgroup_v1_file(controller: &str, name: &str) -> Option<String> {
-    let relative = cgroup_relative_path().await?;
-    let root = Path::new(CGROUP_ROOT).join(controller);
-    let mut paths = vec![root.join(&relative).join(name)];
-    if !relative.as_os_str().is_empty() {
-        paths.push(root.join(name));
-    }
-    read_current_cgroup_file(paths).await
-}
-
-async fn read_current_cgroup_file(paths: Vec<PathBuf>) -> Option<String> {
-    let pid = std::process::id();
-    for path in paths {
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let Ok(processes) = fs::read_to_string(parent.join("cgroup.procs")).await else {
-            continue;
-        };
-        if !process_is_member(&processes, pid) {
-            continue;
-        }
-        if let Ok(value) = fs::read_to_string(path).await {
-            return Some(value);
-        }
-    }
+#[cfg(not(unix))]
+fn statvfs_storage_values(_path: &Path) -> Option<(u64, u64, u64)> {
     None
+}
+
+fn storage_bytes_from_statvfs_blocks(
+    unit_bytes: u128,
+    blocks: u128,
+    bfree: u128,
+    bavail: u128,
+) -> Option<(u64, u64, u64)> {
+    if unit_bytes == 0 || blocks == 0 {
+        return None;
+    }
+    let total_u128 = blocks.saturating_mul(unit_bytes);
+    let available_u128 = bavail.saturating_mul(unit_bytes).min(total_u128);
+    let used_u128 = blocks
+        .saturating_sub(bfree)
+        .saturating_mul(unit_bytes)
+        .min(total_u128);
+    let to_u64 = |value: u128| u64::try_from(value).unwrap_or(u64::MAX);
+    Some((
+        to_u64(total_u128),
+        to_u64(used_u128),
+        to_u64(available_u128),
+    ))
 }
 
 async fn cgroup_relative_path() -> Option<PathBuf> {
@@ -880,27 +1102,6 @@ fn parse_cpu_quota(quota: &str, period: &str) -> Option<f64> {
     let quota = quota.parse::<f64>().ok()?;
     let period = period.parse::<f64>().ok()?;
     (quota > 0.0 && period > 0.0).then_some(quota / period)
-}
-
-fn parse_blocks(input: &str) -> Option<u64> {
-    input.parse::<u64>().ok()?.checked_mul(1024)
-}
-
-fn parse_media_storage_values(output: &str) -> Option<(u64, u64, u64)> {
-    let line = output
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with("Filesystem"))?;
-    let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields.len() < 6 {
-        return None;
-    }
-    let data = &fields[fields.len() - 5..fields.len() - 1];
-    Some((
-        parse_blocks(data[0])?,
-        parse_blocks(data[1])?,
-        parse_blocks(data[2])?,
-    ))
 }
 
 fn calculate_cpu_usage_percent(
@@ -990,12 +1191,18 @@ pub fn recommended_metadata_concurrency(
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedProbeMemory, HomeLatencySample, ResourceMetrics, calculate_cpu_usage_cores,
+        CachedMediaStorage, CachedProbeMemory, CachedSystemResources, CpuSnapshot,
+        HomeLatencySample, MEDIA_STORAGE_CACHE_TTL, MediaStorageSnapshot, MemorySnapshot,
+        RESOURCE_SNAPSHOT_CACHE_TTL, ResourceMetrics, calculate_cpu_usage_cores,
         calculate_cpu_usage_percent, memory_usage_percent, parse_cgroup_limit,
-        parse_media_storage_values, parse_meminfo_total_bytes, process_is_member,
-        recommended_background_concurrency, recommended_metadata_concurrency, select_cpu_capacity,
+        parse_meminfo_total_bytes, process_is_member, recommended_background_concurrency,
+        recommended_metadata_concurrency, select_cpu_capacity, statvfs_storage_values,
+        storage_bytes_from_statvfs_blocks,
     };
-    use std::time::{Duration, Instant};
+    use std::{
+        path::{Path, PathBuf},
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn cgroup_max_is_an_unlimited_container_limit() {
@@ -1049,13 +1256,93 @@ mod tests {
     }
 
     #[test]
-    fn parses_posix_df_output_without_trusting_the_mount_label() {
+    fn statvfs_block_arithmetic_handles_normal_reserved_and_overflow_values() {
         assert_eq!(
-            parse_media_storage_values(
-                "Filesystem 1024-blocks Used Available Capacity Mounted on\n                 overlay 102400 20480 81920 20% /media\n"
-            ),
-            Some((102_400 * 1024, 20_480 * 1024, 81_920 * 1024))
+            storage_bytes_from_statvfs_blocks(4096, 100, 60, 50),
+            Some((409_600, 163_840, 204_800))
         );
+        assert_eq!(storage_bytes_from_statvfs_blocks(0, 100, 50, 50), None);
+        assert_eq!(storage_bytes_from_statvfs_blocks(4096, 0, 0, 0), None);
+        assert_eq!(
+            storage_bytes_from_statvfs_blocks(u128::from(u64::MAX), 4, 1, 1),
+            Some((u64::MAX, u64::MAX, u64::MAX))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn statvfs_reports_live_filesystem_and_returns_none_for_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (total, used, available) =
+            statvfs_storage_values(dir.path()).expect("statvfs succeeds for existing directory");
+        assert!(total > 0);
+        assert!(used <= total);
+        assert!(available <= total);
+        assert_eq!(
+            statvfs_storage_values(&dir.path().join("does-not-exist")),
+            None
+        );
+    }
+
+    #[test]
+    fn system_resource_and_storage_caches_honor_ttl_and_path_invalidation() {
+        let now = Instant::now();
+        let system = CachedSystemResources {
+            sampled_at: now,
+            cpu: CpuSnapshot {
+                available: false,
+                source: "cgroup",
+                usage_cores: None,
+                capacity_cores: None,
+                usage_percent: None,
+                limit_cores: None,
+            },
+            memory: MemorySnapshot {
+                available: false,
+                source: "cgroup",
+                used_bytes: None,
+                limit_bytes: None,
+                host_total_bytes: None,
+                usage_percent: None,
+            },
+        };
+        assert!(system.is_fresh_at(now + RESOURCE_SNAPSHOT_CACHE_TTL - Duration::from_millis(1)));
+        assert!(!system.is_fresh_at(now + RESOURCE_SNAPSHOT_CACHE_TTL));
+
+        let storage = CachedMediaStorage {
+            sampled_at: now,
+            path: PathBuf::from("/media"),
+            snapshot: MediaStorageSnapshot {
+                available: true,
+                source: "container-filesystem",
+                path: "/media",
+                total_bytes: Some(100),
+                used_bytes: Some(20),
+                available_bytes: Some(80),
+                usage_percent: Some(20.0),
+            },
+        };
+        assert!(storage.is_fresh_for(
+            Path::new("/media"),
+            now + MEDIA_STORAGE_CACHE_TTL - Duration::from_millis(1),
+        ));
+        assert!(!storage.is_fresh_for(Path::new("/media"), now + MEDIA_STORAGE_CACHE_TTL));
+        assert!(!storage.is_fresh_for(Path::new("/other"), now));
+    }
+
+    #[tokio::test]
+    async fn snapshot_uncached_reflects_live_metadata_counters() {
+        let metrics = ResourceMetrics::new();
+        metrics.record_metadata_image_bytes(128);
+        let first = metrics.snapshot().await;
+        assert_eq!(first.metadata.counters["image.bytes"], 128);
+
+        metrics.record_metadata_image_bytes(64);
+        let second = metrics.snapshot().await;
+        assert_eq!(second.metadata.counters["image.bytes"], 192);
+
+        let uncached = metrics.snapshot_uncached().await;
+        assert_eq!(uncached.metadata.counters["image.bytes"], 192);
     }
 
     #[test]

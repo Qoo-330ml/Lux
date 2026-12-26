@@ -8,11 +8,25 @@ impl EmbyMigrationService {
     ) -> Self {
         Self {
             database,
+            user_store: Arc::new(OnceLock::new()),
             plugin: EmbyMigrationPluginClient::new(plugins),
             config_dir,
             execution: Arc::new(MigrationExecutionGate::default()),
             cancellations: CancelRegistry::new(),
         }
+    }
+
+    fn user_store(&self) -> Result<&UserStore, UserStoreError> {
+        if let Some(store) = self.user_store.get() {
+            return Ok(store);
+        }
+        let store = UserStore::new(self.database.clone())?;
+        let _ = self.user_store.set(store);
+        self.user_store.get().ok_or_else(|| {
+            UserStoreError::from(crate::auth::password::PasswordError::Hash(
+                "user store is unavailable".to_owned(),
+            ))
+        })
     }
 
     pub async fn create_job(
@@ -327,7 +341,7 @@ impl EmbyMigrationService {
         {
             return Ok(false);
         }
-        let user_store = UserStore::new(self.database.clone()).map_err(UserStoreError::from)?;
+        let user_store = self.user_store()?;
         user_store
             .update_user(
                 &binding.lux_user_id,
@@ -562,7 +576,7 @@ impl EmbyMigrationService {
                 return Err(error);
             }
         };
-        let user_store = UserStore::new(self.database.clone()).map_err(UserStoreError::from)?;
+        let user_store = self.user_store()?;
         let mut source_usernames = users
             .iter()
             .filter_map(|user| {
@@ -594,7 +608,7 @@ impl EmbyMigrationService {
             let write_started = Instant::now();
             let prepared = self
                 .prepare_user(
-                    &user_store,
+                    user_store,
                     &mut lux_users_by_username,
                     &job,
                     user,

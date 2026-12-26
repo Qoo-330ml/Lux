@@ -30,13 +30,8 @@ pub(crate) struct RequestMetrics {
 struct MetricsState {
     started_at: Option<u64>,
     total_requests: u64,
-    routes: HashMap<RouteKey, RouteMetrics>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct RouteKey {
-    method: String,
-    route: String,
+    tracked_routes: usize,
+    routes: HashMap<String, HashMap<String, RouteMetrics>>,
 }
 
 #[derive(Default)]
@@ -88,39 +83,56 @@ impl RequestMetrics {
 
     /// Records one completed request. `status >= 500` counts as an error; 4xx is expected traffic.
     pub(crate) fn record(&self, method: &str, route: &str, status: u16, duration: Duration) {
+        let now = unix_now();
+        let recorded_at = Instant::now();
+        let mut method_buf = [0_u8; 16];
+        let method_str = normalize_method_str(method, &mut method_buf);
+        let route_str = normalize_route_str(route);
+        let duration_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
-        let now = unix_now();
         state.started_at.get_or_insert(now);
         state.total_requests = state.total_requests.saturating_add(1);
 
-        let mut key = RouteKey {
-            method: normalize_method(method),
-            route: normalize_route(route),
-        };
-        if !state.routes.contains_key(&key) && state.routes.len() >= MAX_ROUTES {
-            key = RouteKey {
-                method: OVERFLOW_METHOD.to_owned(),
-                route: OVERFLOW_ROUTE.to_owned(),
-            };
+        if let Some(metrics) = state
+            .routes
+            .get_mut(method_str)
+            .and_then(|by_route| by_route.get_mut(route_str))
+        {
+            record_sample(metrics, status, duration_us, now, recorded_at);
+            return;
         }
 
-        let duration_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-        let metrics = state.routes.entry(key).or_default();
-        metrics.requests = metrics.requests.saturating_add(1);
-        if status >= 500 {
-            metrics.errors = metrics.errors.saturating_add(1);
+        let (target_method, target_route) = if state.tracked_routes >= MAX_ROUTES {
+            (OVERFLOW_METHOD, OVERFLOW_ROUTE)
+        } else {
+            (method_str, route_str)
+        };
+
+        if let Some(metrics) = state
+            .routes
+            .get_mut(target_method)
+            .and_then(|by_route| by_route.get_mut(target_route))
+        {
+            record_sample(metrics, status, duration_us, now, recorded_at);
+            return;
         }
-        metrics.max_us = metrics.max_us.max(duration_us);
-        metrics.last_seen_at = Some(now);
-        if metrics.samples.len() == SAMPLE_CAPACITY {
-            metrics.samples.pop_front();
+
+        state.tracked_routes = state.tracked_routes.saturating_add(1);
+        if let Some(by_route) = state.routes.get_mut(target_method) {
+            let metrics = by_route.entry(target_route.to_owned()).or_default();
+            record_sample(metrics, status, duration_us, now, recorded_at);
+            return;
         }
-        metrics.samples.push_back(RouteSample {
-            recorded_at: Instant::now(),
-            micros: duration_us,
-        });
+        let metrics = state
+            .routes
+            .entry(target_method.to_owned())
+            .or_default()
+            .entry(target_route.to_owned())
+            .or_default();
+        record_sample(metrics, status, duration_us, now, recorded_at);
     }
 
     /// p95 latency (microseconds) across every retained sample of the matching routes.
@@ -130,14 +142,19 @@ impl RequestMetrics {
     /// as the reference view of the per-route buffer.
     #[cfg(test)]
     pub(crate) fn route_p95_us(&self, route_needle: &str) -> Option<u64> {
-        let state = self.inner.lock().ok()?;
-        let mut samples: Vec<u64> = Vec::new();
-        for (key, metrics) in &state.routes {
-            if !key.route.contains(route_needle) {
-                continue;
+        let mut samples = {
+            let state = self.inner.lock().ok()?;
+            let mut samples: Vec<u64> = Vec::new();
+            for by_route in state.routes.values() {
+                for (route, metrics) in by_route {
+                    if !route.contains(route_needle) {
+                        continue;
+                    }
+                    samples.extend(metrics.samples.iter().map(|sample| sample.micros));
+                }
             }
-            samples.extend(metrics.samples.iter().map(|sample| sample.micros));
-        }
+            samples
+        };
         nearest_rank_p95(&mut samples)
     }
 
@@ -148,39 +165,62 @@ impl RequestMetrics {
     /// form: it answers "is the foreground slow now" and stops applying pressure once the window
     /// has moved past the burst.
     pub(crate) fn route_p95_recent_us(&self, route_needle: &str, window: Duration) -> Option<u64> {
-        let state = self.inner.lock().ok()?;
         let now = Instant::now();
-        let mut samples: Vec<u64> = Vec::new();
-        for (key, metrics) in &state.routes {
-            if !key.route.contains(route_needle) {
-                continue;
+        let mut samples = {
+            let state = self.inner.lock().ok()?;
+            let mut samples: Vec<u64> = Vec::new();
+            for by_route in state.routes.values() {
+                for (route, metrics) in by_route {
+                    if !route.contains(route_needle) {
+                        continue;
+                    }
+                    samples.extend(
+                        metrics
+                            .samples
+                            .iter()
+                            .filter(|sample| {
+                                now.saturating_duration_since(sample.recorded_at) < window
+                            })
+                            .map(|sample| sample.micros),
+                    );
+                }
             }
-            samples.extend(
-                metrics
-                    .samples
-                    .iter()
-                    .filter(|sample| now.saturating_duration_since(sample.recorded_at) < window)
-                    .map(|sample| sample.micros),
-            );
-        }
+            samples
+        };
         nearest_rank_p95(&mut samples)
     }
 
     pub(crate) fn snapshot(&self) -> RequestMetricsSnapshot {
         let now = unix_now();
-        let Ok(state) = self.inner.lock() else {
-            return RequestMetricsSnapshot {
-                started_at: None,
-                generated_at: now,
-                total_requests: 0,
-                tracked_routes: 0,
-                routes: Vec::new(),
+        let (started_at, total_requests, raw_routes) = {
+            let Ok(state) = self.inner.lock() else {
+                return RequestMetricsSnapshot {
+                    started_at: None,
+                    generated_at: now,
+                    total_requests: 0,
+                    tracked_routes: 0,
+                    routes: Vec::new(),
+                };
             };
+            let mut raw_routes = Vec::with_capacity(state.tracked_routes);
+            for (method, by_route) in &state.routes {
+                for (route, metrics) in by_route {
+                    raw_routes.push(RawRouteSnapshot {
+                        method: method.clone(),
+                        route: route.clone(),
+                        requests: metrics.requests,
+                        errors: metrics.errors,
+                        max_us: metrics.max_us,
+                        last_seen_at: metrics.last_seen_at,
+                        samples: metrics.samples.iter().map(|sample| sample.micros).collect(),
+                    });
+                }
+            }
+            (state.started_at, state.total_requests, raw_routes)
         };
-        let mut routes = state
-            .routes
-            .iter()
-            .map(|(key, metrics)| route_snapshot(key, metrics, now))
+        let mut routes = raw_routes
+            .into_iter()
+            .map(|raw| route_snapshot(raw, now))
             .collect::<Vec<_>>();
         routes.sort_by(|left, right| {
             right
@@ -190,42 +230,70 @@ impl RequestMetrics {
                 .then_with(|| left.method.cmp(&right.method))
         });
         RequestMetricsSnapshot {
-            started_at: state.started_at,
+            started_at,
             generated_at: now,
-            total_requests: state.total_requests,
+            total_requests,
             tracked_routes: routes.len(),
             routes,
         }
     }
 }
 
-fn route_snapshot(key: &RouteKey, metrics: &RouteMetrics, now: u64) -> RouteSnapshot {
-    let mut samples = metrics
-        .samples
-        .iter()
-        .map(|sample| sample.micros)
-        .collect::<Vec<_>>();
-    samples.sort_unstable();
-    let avg_ms = if samples.is_empty() {
+struct RawRouteSnapshot {
+    method: String,
+    route: String,
+    requests: u64,
+    errors: u64,
+    max_us: u64,
+    last_seen_at: Option<u64>,
+    samples: Vec<u64>,
+}
+
+fn record_sample(
+    metrics: &mut RouteMetrics,
+    status: u16,
+    duration_us: u64,
+    now: u64,
+    recorded_at: Instant,
+) {
+    metrics.requests = metrics.requests.saturating_add(1);
+    if status >= 500 {
+        metrics.errors = metrics.errors.saturating_add(1);
+    }
+    metrics.max_us = metrics.max_us.max(duration_us);
+    metrics.last_seen_at = Some(now);
+    if metrics.samples.len() == SAMPLE_CAPACITY {
+        metrics.samples.pop_front();
+    }
+    metrics.samples.push_back(RouteSample {
+        recorded_at,
+        micros: duration_us,
+    });
+}
+
+fn route_snapshot(mut raw: RawRouteSnapshot, now: u64) -> RouteSnapshot {
+    raw.samples.sort_unstable();
+    let avg_ms = if raw.samples.is_empty() {
         0.0
     } else {
-        let total = samples
+        let total = raw
+            .samples
             .iter()
             .fold(0_u128, |total, value| total + u128::from(*value));
-        total as f64 / samples.len() as f64 / 1000.0
+        total as f64 / raw.samples.len() as f64 / 1000.0
     };
     RouteSnapshot {
-        method: key.method.clone(),
-        route: key.route.clone(),
-        requests: metrics.requests,
-        errors: metrics.errors,
-        p50_ms: percentile_ms(&samples, 50),
-        p90_ms: percentile_ms(&samples, 90),
-        p95_ms: percentile_ms(&samples, 95),
-        p99_ms: percentile_ms(&samples, 99),
+        method: raw.method,
+        route: raw.route,
+        requests: raw.requests,
+        errors: raw.errors,
+        p50_ms: percentile_ms(&raw.samples, 50),
+        p90_ms: percentile_ms(&raw.samples, 90),
+        p95_ms: percentile_ms(&raw.samples, 95),
+        p99_ms: percentile_ms(&raw.samples, 99),
         avg_ms,
-        max_ms: metrics.max_us as f64 / 1000.0,
-        last_seen_seconds_ago: metrics
+        max_ms: raw.max_us as f64 / 1000.0,
+        last_seen_seconds_ago: raw
             .last_seen_at
             .map_or(0, |last_seen| now.saturating_sub(last_seen)),
     }
@@ -256,19 +324,22 @@ fn percentile_ms(sorted_us: &[u64], percentile: usize) -> f64 {
     sorted_us[rank - 1] as f64 / 1000.0
 }
 
-fn normalize_method(method: &str) -> String {
+fn normalize_method_str<'a>(method: &str, buf: &'a mut [u8; 16]) -> &'a str {
     if method.is_empty() || method.len() > 16 {
-        OVERFLOW_METHOD.to_owned()
-    } else {
-        method.to_ascii_uppercase()
+        return OVERFLOW_METHOD;
     }
+    let bytes = method.as_bytes();
+    for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = src.to_ascii_uppercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(OVERFLOW_METHOD)
 }
 
-fn normalize_route(route: &str) -> String {
+fn normalize_route_str(route: &str) -> &str {
     if route.is_empty() || route.len() > MAX_ROUTE_LENGTH {
-        OVERFLOW_ROUTE.to_owned()
+        OVERFLOW_ROUTE
     } else {
-        route.to_owned()
+        route
     }
 }
 
@@ -411,5 +482,16 @@ mod tests {
         assert!(value.get("totalRequests").is_some());
         assert!(value["routes"].is_array());
         assert!(value["routes"][0].get("p95Ms").is_some());
+    }
+
+    #[test]
+    fn method_normalization_folds_case_without_creating_duplicate_routes() {
+        let metrics = RequestMetrics::new();
+        metrics.record("get", "/api/v1/home", 200, Duration::from_millis(2));
+        metrics.record("GET", "/api/v1/home", 200, Duration::from_millis(4));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.tracked_routes, 1);
+        assert_eq!(snapshot.routes[0].method, "GET");
+        assert_eq!(snapshot.routes[0].requests, 2);
     }
 }

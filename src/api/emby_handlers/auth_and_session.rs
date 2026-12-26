@@ -14,14 +14,24 @@ pub(in super::super) async fn emby_authenticate(
     // one exact display-name match) so the username, its display name and this account's id route
     // all share one failure budget. Unresolvable names keep a normalized name bucket, and a
     // storage fault is answered with 503 before any reservation is taken.
-    let login_identity = match auth.login_target_user_id(&request.username).await {
-        Ok(Some(user_id)) => login_attempt_identity_for_user(&user_id),
-        Ok(None) => login_attempt_identity_for_unknown_name(&request.username),
-        Err(crate::auth::emby::EmbyAuthError::UserStore(
-            crate::auth::users::UserStoreError::InvalidUsername,
-        )) => login_attempt_identity_for_unknown_name(&request.username),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let (resolved_user_id, login_identity) =
+        match auth.login_target_user_id(&request.username).await {
+            Ok(Some(user_id)) => {
+                let identity = login_attempt_identity_for_user(&user_id);
+                (Some(user_id), identity)
+            }
+            Ok(None) => (
+                None,
+                login_attempt_identity_for_unknown_name(&request.username),
+            ),
+            Err(crate::auth::emby::EmbyAuthError::UserStore(
+                crate::auth::users::UserStoreError::InvalidUsername,
+            )) => (
+                None,
+                login_attempt_identity_for_unknown_name(&request.username),
+            ),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
     let login_key = login_attempt_key(&headers, &login_identity);
     if !state.login_rate_limiter.try_acquire(&login_key).await {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -102,10 +112,7 @@ pub(in super::super) async fn emby_authenticate(
             // the resolver result this handler already holds instead of resolving it again.
             let failed_login_remote_ip = client_ip.map(|ip| ip.to_string());
             log_authentication_failure(failed_login_remote_ip.as_deref());
-            if let Ok(Some(user_id)) = auth
-                .find_failed_authentication_user_id(&request.username)
-                .await
-            {
+            if let Some(user_id) = resolved_user_id {
                 record_failed_authentication_event(
                     Some(state.database()),
                     &state.admin_events,
@@ -145,9 +152,13 @@ pub(in super::super) async fn emby_authenticate_user_id(
     let auth = state.emby_auth().clone();
     // This route authenticates the same account as `/Users/AuthenticateByName`, so it must key the
     // attempt on the resolved account as well; only ids that match no row keep their own bucket.
-    let login_identity = match auth.user_by_id(&user_id).await {
-        Ok(Some(user)) => login_attempt_identity_for_user(&user.id.to_string()),
-        Ok(None) => login_attempt_identity_for_unknown_id(&user_id),
+    let (resolved_user_id, login_identity) = match auth.user_by_id(&user_id).await {
+        Ok(Some(user)) => {
+            let resolved_id = user.id.to_string();
+            let identity = login_attempt_identity_for_user(&resolved_id);
+            (Some(resolved_id), identity)
+        }
+        Ok(None) => (None, login_attempt_identity_for_unknown_id(&user_id)),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let login_key = login_attempt_key(&headers, &login_identity);
@@ -191,11 +202,11 @@ pub(in super::super) async fn emby_authenticate_user_id(
             // Same as above: log the attempt even when the id matches no account, once.
             let failed_login_remote_ip = client_ip.map(|ip| ip.to_string());
             log_authentication_failure(failed_login_remote_ip.as_deref());
-            if let Ok(Some(user)) = auth.user_by_id(&user_id).await {
+            if let Some(resolved_user_id) = resolved_user_id {
                 record_failed_authentication_event(
                     Some(state.database()),
                     &state.admin_events,
-                    &user.id.to_string(),
+                    &resolved_user_id,
                     "LUX_EMBY",
                     failed_login_remote_ip,
                 )
@@ -235,13 +246,13 @@ pub(super) async fn emby_authentication_success_response(
     }
     let detected_platform = lux_platform_from_request(headers, Some(&result.device.client));
     let user_id = result.user.id.to_string();
+    let remote_ip = client_ip.map(|ip| ip.to_string());
     if let Some(device_id) = bounded_emby_device_field(&result.device.device_id) {
         {
             let database = state.database();
             let device_name = bounded_emby_device_field(&result.device.device);
             let client_name = bounded_emby_device_field(&result.device.client);
             let client_version = bounded_emby_device_field(&result.device.version);
-            let remote_ip = request_client_ip(headers, state).await;
             let seen_at = super::playback::current_unix_timestamp();
             if let Err(error) = database
                 .upsert_user_device(NewUserDeviceObservation {
@@ -271,14 +282,22 @@ pub(super) async fn emby_authentication_success_response(
             "clientVersion": result.device.version,
             "deviceName": result.device.device,
             "deviceType": detected_platform.as_deref().unwrap_or(&result.device.device),
-            "remoteIp": request_client_ip(headers, state).await,
+            "remoteIp": remote_ip,
         }),
     )
     .await;
-    let server_name = current_emby_server_name(state).await;
-    let ordered_views = emby_ordered_views(state, &result.user).await;
-    let configuration = emby_user_configuration(state, &result.user, &ordered_views).await;
-    let snapshots = emby_user_access_snapshots(state, std::slice::from_ref(&result.user)).await;
+    let (server_name, ordered_views, (stored_configuration, force_admin_library_order), snapshots) = tokio::join!(
+        current_emby_server_name(state),
+        emby_ordered_views(state, &result.user),
+        load_emby_user_configuration_raw(state, &result.user),
+        emby_user_access_snapshots(state, std::slice::from_ref(&result.user)),
+    );
+    let configuration = emby_user_configuration_from_stored(
+        stored_configuration.as_deref(),
+        &result.user,
+        &ordered_views,
+        force_admin_library_order,
+    );
     Json(json!({
         "User": emby_user_json(
             &result.user,
@@ -781,7 +800,15 @@ pub(in super::super) async fn require_emby_user_with_query(
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(token) = emby_token_from_headers(headers).or_else(|| query.api_key.clone()) {
-        record_emby_device_access(headers, state, auth, &token, &user.id.to_string()).await;
+        record_emby_device_access(
+            headers,
+            state,
+            auth,
+            &token,
+            &user.id.to_string(),
+            client_ip,
+        )
+        .await;
     }
     Ok(user)
 }
@@ -876,7 +903,15 @@ pub(super) async fn require_emby_principal_scoped(
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(user) = principal.user() {
-        record_emby_device_access(headers, state, auth, &token, &user.id.to_string()).await;
+        record_emby_device_access(
+            headers,
+            state,
+            auth,
+            &token,
+            &user.id.to_string(),
+            client_ip,
+        )
+        .await;
     }
     Ok(principal)
 }
@@ -887,15 +922,19 @@ pub(super) async fn record_emby_device_access(
     auth: &EmbyAuthService,
     token: &str,
     user_id: &str,
+    client_ip: Option<std::net::IpAddr>,
 ) {
-    let database = state.database();
-    if !auth.device_access_refresh_due(token) {
+    let Some(claim) = auth.try_claim_device_access_refresh(token) else {
         return;
-    }
+    };
     let device = match auth.device_info(token).await {
         Ok(Some(device)) => device,
-        Ok(None) => return,
+        Ok(None) => {
+            auth.restore_device_access_refresh(claim);
+            return;
+        }
         Err(_) => {
+            auth.restore_device_access_refresh(claim);
             tracing::warn!("failed to read Emby device for user activity");
             return;
         }
@@ -903,12 +942,13 @@ pub(super) async fn record_emby_device_access(
     let Some(device_id) = bounded_emby_device_field(&device.device_id) else {
         return;
     };
+    let database = state.database();
     let device_name = bounded_emby_device_field(&device.device);
     let client_name = bounded_emby_device_field(&device.client);
     let client_version = bounded_emby_device_field(&device.version);
     let detected_platform = lux_platform_from_request(headers, client_name.as_deref());
-    let last_remote_ip = request_client_ip(headers, state).await;
-    match database
+    let last_remote_ip = client_ip.map(|ip| ip.to_string());
+    if database
         .upsert_user_device(NewUserDeviceObservation {
             user_id,
             device_id: &device_id,
@@ -920,9 +960,10 @@ pub(super) async fn record_emby_device_access(
             seen_at: super::playback::current_unix_timestamp(),
         })
         .await
+        .is_err()
     {
-        Ok(()) => auth.mark_device_access_refreshed(token),
-        Err(_) => tracing::warn!("failed to update Emby user device activity"),
+        auth.restore_device_access_refresh(claim);
+        tracing::warn!("failed to update Emby user device activity");
     }
 }
 
@@ -1033,22 +1074,36 @@ pub(super) fn emby_user_date(timestamp: Option<i64>) -> Value {
         .map_or(Value::Null, Value::String)
 }
 
+async fn load_emby_user_configuration_raw(
+    state: &ReadyAppState,
+    user: &UserRecord,
+) -> (Option<String>, bool) {
+    let database = state.database();
+    let user_id = user.id.to_string();
+    tokio::join!(
+        async {
+            database
+                .find_user_emby_configuration(&user_id)
+                .await
+                .ok()
+                .flatten()
+        },
+        async {
+            if user.is_admin {
+                false
+            } else {
+                database.force_admin_library_order().await.unwrap_or(false)
+            }
+        },
+    )
+}
+
 pub(super) async fn emby_user_configuration(
     state: &ReadyAppState,
     user: &UserRecord,
     ordered_views: &[String],
 ) -> Value {
-    let database = state.database();
-    let stored = database
-        .find_user_emby_configuration(&user.id.to_string())
-        .await
-        .ok()
-        .flatten();
-    let force_admin_library_order = if user.is_admin {
-        false
-    } else {
-        database.force_admin_library_order().await.unwrap_or(false)
-    };
+    let (stored, force_admin_library_order) = load_emby_user_configuration_raw(state, user).await;
     emby_user_configuration_from_stored(
         stored.as_deref(),
         user,

@@ -201,6 +201,10 @@ fn key_digest(key: &str) -> [u8; 32] {
 
 const REQUEST_WINDOW: Duration = Duration::from_secs(60);
 const REQUEST_MAX_ENTRIES: usize = 8192;
+const REQUEST_SHARDS: usize = 16;
+const REQUEST_SHARD_MAX_ENTRIES: usize = REQUEST_MAX_ENTRIES / REQUEST_SHARDS;
+const _: () = assert!(REQUEST_SHARDS.is_power_of_two());
+const _: () = assert!(REQUEST_SHARD_MAX_ENTRIES > 0);
 /// Generous per-peer budget: a player fetching HLS segments and artwork bursts stays well below
 /// it, while a runaway client cannot monopolise the server.
 pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 2_400;
@@ -212,7 +216,7 @@ pub const DANMAKU_SEARCH_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct RequestRateLimiter {
-    state: Arc<std::sync::Mutex<RequestRateLimiterState>>,
+    shards: Arc<[std::sync::Mutex<RequestRateLimiterState>; REQUEST_SHARDS]>,
     limit: u32,
     window: Duration,
 }
@@ -230,10 +234,13 @@ impl RequestRateLimiter {
 
     /// Builds a limiter with a shorter or longer window than the default minute.
     pub fn with_window(limit: u32, window: Duration) -> Self {
+        let now = Instant::now();
         Self {
-            state: Arc::new(std::sync::Mutex::new(RequestRateLimiterState {
-                entries: HashMap::new(),
-                last_cleanup: Instant::now(),
+            shards: Arc::new(std::array::from_fn(|_| {
+                std::sync::Mutex::new(RequestRateLimiterState {
+                    entries: HashMap::new(),
+                    last_cleanup: now,
+                })
             })),
             limit: limit.max(1),
             window,
@@ -264,8 +271,8 @@ impl RequestRateLimiter {
 
     fn allow_digest(&self, key: u128) -> bool {
         let now = Instant::now();
-        let mut state = self
-            .state
+        let shard_index = (key as usize) & (REQUEST_SHARDS - 1);
+        let mut state = self.shards[shard_index]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if now.saturating_duration_since(state.last_cleanup) >= self.window {
@@ -288,8 +295,18 @@ impl RequestRateLimiter {
             entry.count = entry.count.saturating_add(1);
             return true;
         }
-        if state.entries.len() >= REQUEST_MAX_ENTRIES {
-            return false;
+        if state.entries.len() >= REQUEST_SHARD_MAX_ENTRIES {
+            // Reclaim expired windows before deciding whether this shard is genuinely saturated.
+            state
+                .entries
+                .retain(|_, entry| now.saturating_duration_since(entry.started_at) < self.window);
+            state.last_cleanup = now;
+            if state.entries.len() >= REQUEST_SHARD_MAX_ENTRIES {
+                // A saturated shard must never deny an untracked peer: otherwise a flood of unique
+                // keys would lock legitimate traffic out. Tracked keys keep their counters while
+                // untracked keys fail open until expired entries are reclaimed.
+                return true;
+            }
         }
         state.entries.insert(
             key,
@@ -340,7 +357,8 @@ struct RequestWindow {
 mod tests {
     use super::{
         CLEANUP_INTERVAL, DanmakuSearchRateLimiter, KeyedRateLimiter, LoginAttempt,
-        LoginRateLimiter, MAX_ENTRIES, MAX_FAILURES, RequestRateLimiter, WINDOW, key_digest,
+        LoginRateLimiter, MAX_ENTRIES, MAX_FAILURES, REQUEST_SHARD_MAX_ENTRIES, REQUEST_SHARDS,
+        REQUEST_WINDOW, RequestRateLimiter, RequestWindow, WINDOW, key_digest,
     };
     use std::{
         sync::Arc,
@@ -523,5 +541,69 @@ mod tests {
         assert!(!limiter.allow("session-a").await);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(limiter.allow("session-a").await);
+    }
+
+    #[tokio::test]
+    async fn request_limiter_fails_open_when_shard_is_saturated_and_evicts_expired_entries() {
+        let limiter = RequestRateLimiter::new(2);
+        let tracked_key = "tracked-peer";
+        let tracked_digest = xxhash_rust::xxh3::xxh3_128(tracked_key.as_bytes());
+        let shard_index = (tracked_digest as usize) & (REQUEST_SHARDS - 1);
+
+        assert!(limiter.allow(tracked_key).await);
+        {
+            let mut shard = limiter.shards[shard_index]
+                .lock()
+                .expect("shard lock should succeed");
+            let now = Instant::now();
+            for index in 0..(REQUEST_SHARD_MAX_ENTRIES - 1) {
+                let synthetic_digest = ((index as u128 + 1) << 8) | (shard_index as u128);
+                shard.entries.insert(
+                    synthetic_digest,
+                    RequestWindow {
+                        started_at: now,
+                        count: 1,
+                    },
+                );
+            }
+            assert_eq!(shard.entries.len(), REQUEST_SHARD_MAX_ENTRIES);
+        }
+
+        // Tracked keys still respect their rate limit even when the shard is full.
+        assert!(limiter.allow(tracked_key).await);
+        assert!(!limiter.allow(tracked_key).await);
+
+        // An untracked key landing in the saturated shard fails open without growing the table.
+        let untracked_digest = (999_999_u128 << 8) | (shard_index as u128);
+        assert!(limiter.allow_digest(untracked_digest));
+        {
+            let shard = limiter.shards[shard_index]
+                .lock()
+                .expect("shard lock should succeed");
+            assert_eq!(shard.entries.len(), REQUEST_SHARD_MAX_ENTRIES);
+            assert!(!shard.entries.contains_key(&untracked_digest));
+        }
+
+        // When entries in a full shard are expired, inserting a new key evicts them first and
+        // tracks the new key normally even before the periodic cleanup interval has elapsed.
+        let expired_at = Instant::now() - REQUEST_WINDOW - Duration::from_secs(1);
+        {
+            let mut shard = limiter.shards[shard_index]
+                .lock()
+                .expect("shard lock should succeed");
+            for entry in shard.entries.values_mut() {
+                entry.started_at = expired_at;
+            }
+            shard.last_cleanup = Instant::now();
+        }
+        assert!(limiter.allow_digest(untracked_digest));
+        assert!(limiter.allow_digest(untracked_digest));
+        assert!(!limiter.allow_digest(untracked_digest));
+        {
+            let shard = limiter.shards[shard_index]
+                .lock()
+                .expect("shard lock should succeed");
+            assert_eq!(shard.entries.len(), 1);
+        }
     }
 }

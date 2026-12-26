@@ -788,13 +788,15 @@ pub(super) async fn record_web_device_observation(
     let Some(device_id) = device_id else {
         return;
     };
-    if !state
+    let Some(claim) = state
         .auth()
-        .device_observation_due(user_id, device_id, remote_ip)
-    {
+        .try_claim_device_observation(user_id, device_id, remote_ip)
+    else {
         return;
+    };
+    if !upsert_web_device_observation(state, user_id, device_id, remote_ip).await {
+        state.auth().restore_device_observation(claim);
     }
-    record_web_device_observation_now(state, user_id, Some(device_id), remote_ip).await;
 }
 
 pub(super) async fn record_web_device_observation_now(
@@ -806,6 +808,19 @@ pub(super) async fn record_web_device_observation_now(
     let Some(device_id) = device_id else {
         return;
     };
+    if upsert_web_device_observation(state, user_id, device_id, remote_ip).await {
+        state
+            .auth()
+            .mark_device_observed(user_id, device_id, remote_ip);
+    }
+}
+
+async fn upsert_web_device_observation(
+    state: &ReadyAppState,
+    user_id: &str,
+    device_id: &str,
+    remote_ip: Option<std::net::IpAddr>,
+) -> bool {
     let remote_ip_text = remote_ip.map(|address| address.to_string());
     let database = state.database();
     match database
@@ -821,11 +836,10 @@ pub(super) async fn record_web_device_observation_now(
         })
         .await
     {
-        Ok(()) => state
-            .auth()
-            .mark_device_observed(user_id, device_id, remote_ip),
+        Ok(()) => true,
         Err(error) => {
             tracing::warn!(%error, "failed to update web user device inventory");
+            false
         }
     }
 }
@@ -841,22 +855,32 @@ pub(in super::super) async fn auth_login(
     // `Ädmin`, `ädmin` or reaches the account through another route must land in one bucket.
     // An unknown or unusable name keeps a normalized name bucket, and a storage fault is answered
     // with 503 before anything is reserved.
-    let login_identity = match auth.find_user_id_by_username(&request.username).await {
-        Ok(Some(user_id)) => login_attempt_identity_for_user(&user_id),
-        Ok(None) => login_attempt_identity_for_unknown_name(&request.username),
-        Err(crate::auth::sessions::WebAuthError::UserStore(
-            crate::auth::users::UserStoreError::InvalidUsername,
-        )) => login_attempt_identity_for_unknown_name(&request.username),
-        Err(_) => {
-            return api_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "登录暂时不可用",
-            )
-            .into_response();
-        }
-    };
+    let (resolved_user_id, login_identity) =
+        match auth.find_user_id_by_username(&request.username).await {
+            Ok(Some(user_id)) => {
+                let identity = login_attempt_identity_for_user(&user_id);
+                (Some(user_id), identity)
+            }
+            Ok(None) => (
+                None,
+                login_attempt_identity_for_unknown_name(&request.username),
+            ),
+            Err(crate::auth::sessions::WebAuthError::UserStore(
+                crate::auth::users::UserStoreError::InvalidUsername,
+            )) => (
+                None,
+                login_attempt_identity_for_unknown_name(&request.username),
+            ),
+            Err(_) => {
+                return api_error(
+                    &headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::DatabaseUnavailable,
+                    "登录暂时不可用",
+                )
+                .into_response();
+            }
+        };
     let login_key = login_attempt_key(&headers, &login_identity);
     let login_device_id = web_login_device_id(&headers);
     if !state.login_rate_limiter.try_acquire(&login_key).await {
@@ -974,9 +998,7 @@ pub(in super::super) async fn auth_login(
         log_authentication_failure(failed_login_remote_ip.as_deref());
         // The storage side stays gated on the migration outcome: a server-side fault must not be
         // recorded as the user's credential error in the admin activity index.
-        if !migration_auth_failed
-            && let Ok(Some(user_id)) = auth.find_user_id_by_username(&request.username).await
-        {
+        if !migration_auth_failed && let Some(user_id) = resolved_user_id {
             record_failed_authentication_event(
                 Some(state.database()),
                 &state.admin_events,

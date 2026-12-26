@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use argon2::{
     Argon2,
@@ -14,26 +14,48 @@ const MAX_PASSWORD_BYTES: usize = 1024;
 /// login flood from pinning Tokio workers and multiplying that memory.
 const MAX_CONCURRENT_PASSWORD_HASHES: usize = 2;
 
+static DUMMY_HASH: OnceLock<Result<String, String>> = OnceLock::new();
+static GLOBAL_HASH_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn dummy_password_hash() -> Result<&'static str, PasswordError> {
+    let result = DUMMY_HASH.get_or_init(|| {
+        let salt = SaltString::encode_b64(b"lux-dummy-salt-v1").map_err(|err| err.to_string())?;
+        Argon2::default()
+            .hash_password(DUMMY_PASSWORD, &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|err| err.to_string())
+    });
+    match result {
+        Ok(hash) => Ok(hash.as_str()),
+        Err(error) => Err(PasswordError::Hash(error.clone())),
+    }
+}
+
+fn global_hash_semaphore() -> Arc<Semaphore> {
+    Arc::clone(
+        GLOBAL_HASH_SEMAPHORE
+            .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PASSWORD_HASHES))),
+    )
+}
+
 #[derive(Clone)]
 pub struct PasswordService {
-    dummy_hash: String,
+    dummy_hash: &'static str,
     hash_slots: Arc<Semaphore>,
 }
 
 impl PasswordService {
     pub fn new() -> Result<Self, PasswordError> {
-        Self::with_concurrency(MAX_CONCURRENT_PASSWORD_HASHES)
+        Ok(Self {
+            dummy_hash: dummy_password_hash()?,
+            hash_slots: global_hash_semaphore(),
+        })
     }
 
+    #[cfg(test)]
     fn with_concurrency(limit: usize) -> Result<Self, PasswordError> {
-        let salt = SaltString::encode_b64(b"lux-dummy-salt-v1")
-            .map_err(|error| PasswordError::Hash(error.to_string()))?;
-        let dummy_hash = Argon2::default()
-            .hash_password(DUMMY_PASSWORD, &salt)
-            .map_err(|error| PasswordError::Hash(error.to_string()))?
-            .to_string();
         Ok(Self {
-            dummy_hash,
+            dummy_hash: dummy_password_hash()?,
             hash_slots: Arc::new(Semaphore::new(limit.max(1))),
         })
     }
@@ -69,7 +91,7 @@ impl PasswordService {
         }
         // Unknown users still verify against a valid Argon2id hash to keep the work factor
         // comparable to a known user and avoid a username-enumeration timing oracle.
-        let hash = stored_hash.unwrap_or(&self.dummy_hash).to_owned();
+        let hash = stored_hash.unwrap_or(self.dummy_hash).to_owned();
         let password = password.to_owned();
         let verified = self
             .run_hash_worker(move || {
@@ -208,6 +230,24 @@ mod tests {
                 .verify_password(Some("not-a-hash"), "whatever")
                 .await,
             Err(super::PasswordError::InvalidHash(_))
+        ));
+    }
+
+    #[test]
+    fn default_password_services_share_cached_dummy_hash_and_global_semaphore() {
+        let first = PasswordService::new().expect("first password service");
+        let second = PasswordService::new().expect("second password service");
+        let custom = PasswordService::with_concurrency(1).expect("custom password service");
+
+        assert!(std::ptr::eq(first.dummy_hash, second.dummy_hash));
+        assert!(std::ptr::eq(first.dummy_hash, custom.dummy_hash));
+        assert!(std::sync::Arc::ptr_eq(
+            &first.hash_slots,
+            &second.hash_slots
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &first.hash_slots,
+            &custom.hash_slots
         ));
     }
 }

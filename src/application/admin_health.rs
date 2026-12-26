@@ -202,66 +202,100 @@ pub async fn admin_health_report(
     resources: &ResourceMetrics,
     probe_cache: &AdminHealthProbeCache,
 ) -> Result<AdminHealthReport, AdminHealthError> {
-    let schema_version = database
-        .schema_version()
-        .await
-        .map_err(|_| AdminHealthError::DatabaseUnavailable)?;
-    let resources = resources.snapshot().await;
-    let database_pool = database.pool_snapshot();
-    let probes = probe_cache
-        .get_or_probe(|| async {
-            let database_writable = database.probe_write().await.is_ok();
-            let config_available = match config_dir {
-                Some(path) => fs::metadata(path)
-                    .await
-                    .map(|metadata| metadata.is_dir())
-                    .unwrap_or(false),
-                None => false,
-            };
-            let config_writable = match config_dir {
-                Some(path) if config_available => probe_directory_writable(path).await,
-                _ => false,
-            };
-            let ffprobe_available = Command::new("ffprobe")
-                .arg("-version")
-                .output()
-                .await
-                .is_ok_and(|output| output.status.success());
-            AdminHealthProbeSnapshot {
-                database_writable,
-                config_available,
-                config_writable,
-                ffprobe_available,
-            }
-        })
-        .await;
-
-    let library_status = match libraries {
-        Some(libraries) => libraries
-            .list_libraries()
+    let schema_version_fut = async {
+        database
+            .schema_version()
             .await
-            .map_err(|_| AdminHealthError::LibrariesUnavailable)?
-            .iter()
-            .map(|view| AdminHealthLibrary {
-                id: view.library.id.to_string(),
-                name: view.library.name.clone(),
-                is_enabled: view.library.is_enabled,
-                root_count: view.roots.len(),
-                available_root_count: view.roots.iter().filter(|root| root.is_available).count(),
-                writable_root_count: view.roots.iter().filter(|root| root.is_writable).count(),
-            })
-            .collect(),
-        None => Vec::new(),
+            .map_err(|_| AdminHealthError::DatabaseUnavailable)
     };
-    let scan_jobs = database
-        .count_scan_jobs_by_status()
-        .await
-        .map_err(|_| AdminHealthError::ScanJobsUnavailable)?;
-    let metadata_reidentify_running = database
-        .list_active_metadata_reidentify_job_ids()
-        .await
-        .map_err(|_| AdminHealthError::MetadataJobsUnavailable)?
-        .len();
+    let resources_fut = async { Ok::<_, AdminHealthError>(resources.snapshot().await) };
+    let probes_fut = async {
+        Ok::<_, AdminHealthError>(
+            probe_cache
+                .get_or_probe(|| async {
+                    let (database_writable, config_available, config_writable, ffprobe_available) =
+                        tokio::join!(
+                            async { database.probe_write().await.is_ok() },
+                            async {
+                                match config_dir {
+                                    Some(path) => fs::metadata(path)
+                                        .await
+                                        .map(|metadata| metadata.is_dir())
+                                        .unwrap_or(false),
+                                    None => false,
+                                }
+                            },
+                            async {
+                                match config_dir {
+                                    Some(path) => probe_directory_writable(path).await,
+                                    None => false,
+                                }
+                            },
+                            async {
+                                Command::new("ffprobe")
+                                    .arg("-version")
+                                    .output()
+                                    .await
+                                    .is_ok_and(|output| output.status.success())
+                            },
+                        );
+                    AdminHealthProbeSnapshot {
+                        database_writable,
+                        config_available,
+                        config_writable: config_available && config_writable,
+                        ffprobe_available,
+                    }
+                })
+                .await,
+        )
+    };
+    let libraries_fut = async {
+        match libraries {
+            Some(libraries) => Ok(libraries
+                .list_libraries()
+                .await
+                .map_err(|_| AdminHealthError::LibrariesUnavailable)?
+                .iter()
+                .map(|view| AdminHealthLibrary {
+                    id: view.library.id.to_string(),
+                    name: view.library.name.clone(),
+                    is_enabled: view.library.is_enabled,
+                    root_count: view.roots.len(),
+                    available_root_count: view
+                        .roots
+                        .iter()
+                        .filter(|root| root.is_available)
+                        .count(),
+                    writable_root_count: view.roots.iter().filter(|root| root.is_writable).count(),
+                })
+                .collect()),
+            None => Ok(Vec::new()),
+        }
+    };
+    let scan_jobs_fut = async {
+        database
+            .count_scan_jobs_by_status()
+            .await
+            .map_err(|_| AdminHealthError::ScanJobsUnavailable)
+    };
+    let metadata_reidentify_fut = async {
+        database
+            .list_active_metadata_reidentify_job_ids()
+            .await
+            .map(|ids| ids.len())
+            .map_err(|_| AdminHealthError::MetadataJobsUnavailable)
+    };
+
+    let (schema_version, resources, probes, library_status, scan_jobs, metadata_reidentify_running) =
+        tokio::try_join!(
+            schema_version_fut,
+            resources_fut,
+            probes_fut,
+            libraries_fut,
+            scan_jobs_fut,
+            metadata_reidentify_fut,
+        )?;
+    let database_pool = database.pool_snapshot();
     let (database_backend, journal_mode) = database.health_backend_info();
     let status = if probes.database_writable
         && probes.config_available

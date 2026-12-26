@@ -44,27 +44,92 @@ struct EmbyActivityCache {
     device_refreshes: HashMap<Vec<u8>, Instant>,
 }
 
-impl EmbyActivityCache {
-    fn should_touch(&self, token_hash: &[u8], now: Instant) -> bool {
-        self.token_touches
-            .get(token_hash)
-            .is_none_or(|last| now.duration_since(*last) >= ACCESS_TOKEN_TOUCH_INTERVAL)
-    }
+pub(crate) struct EmbyDeviceRefreshClaim {
+    token_hash: Vec<u8>,
+    claimed_at: Instant,
+    previous: Option<Instant>,
+}
 
-    fn mark_touched(&mut self, token_hash: &[u8], now: Instant) {
+impl EmbyActivityCache {
+    /// Atomically claims the right to touch `token_hash` if the throttle window has elapsed.
+    ///
+    /// Returns `Some(previous)` when this caller won the claim (where `previous` is restored if
+    /// the database write fails), or `None` when another caller already refreshed or claimed the
+    /// token within [`ACCESS_TOKEN_TOUCH_INTERVAL`].
+    fn try_claim_token_touch(
+        &mut self,
+        token_hash: &[u8],
+        now: Instant,
+    ) -> Option<Option<Instant>> {
+        if let Some(last) = self.token_touches.get_mut(token_hash) {
+            if now.saturating_duration_since(*last) < ACCESS_TOKEN_TOUCH_INTERVAL {
+                return None;
+            }
+            let previous = std::mem::replace(last, now);
+            return Some(Some(previous));
+        }
         self.token_touches.insert(token_hash.to_vec(), now);
         self.prune(now);
+        Some(None)
     }
 
-    fn device_refresh_due(&self, token_hash: &[u8], now: Instant) -> bool {
-        self.device_refreshes
-            .get(token_hash)
-            .is_none_or(|last| now.duration_since(*last) >= DEVICE_ACCESS_REFRESH_INTERVAL)
+    fn restore_token_touch(
+        &mut self,
+        token_hash: &[u8],
+        claimed_at: Instant,
+        previous: Option<Instant>,
+    ) {
+        if self.token_touches.get(token_hash) != Some(&claimed_at) {
+            return;
+        }
+        match previous {
+            Some(prev) => {
+                self.token_touches.insert(token_hash.to_vec(), prev);
+            }
+            None => {
+                self.token_touches.remove(token_hash);
+            }
+        }
     }
 
-    fn mark_device_refreshed(&mut self, token_hash: &[u8], now: Instant) {
+    /// Atomically claims the right to refresh device activity for `token_hash`.
+    ///
+    /// Returns `Some(previous)` when this caller won the claim, or `None` when another caller
+    /// already refreshed or claimed the device within [`DEVICE_ACCESS_REFRESH_INTERVAL`].
+    fn try_claim_device_refresh(
+        &mut self,
+        token_hash: &[u8],
+        now: Instant,
+    ) -> Option<Option<Instant>> {
+        if let Some(last) = self.device_refreshes.get_mut(token_hash) {
+            if now.saturating_duration_since(*last) < DEVICE_ACCESS_REFRESH_INTERVAL {
+                return None;
+            }
+            let previous = std::mem::replace(last, now);
+            return Some(Some(previous));
+        }
         self.device_refreshes.insert(token_hash.to_vec(), now);
         self.prune(now);
+        Some(None)
+    }
+
+    fn restore_device_refresh(
+        &mut self,
+        token_hash: &[u8],
+        claimed_at: Instant,
+        previous: Option<Instant>,
+    ) {
+        if self.device_refreshes.get(token_hash) != Some(&claimed_at) {
+            return;
+        }
+        match previous {
+            Some(prev) => {
+                self.device_refreshes.insert(token_hash.to_vec(), prev);
+            }
+            None => {
+                self.device_refreshes.remove(token_hash);
+            }
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -72,9 +137,9 @@ impl EmbyActivityCache {
             return;
         }
         self.token_touches
-            .retain(|_, last| now.duration_since(*last) < ACTIVITY_CACHE_RETENTION);
+            .retain(|_, last| now.saturating_duration_since(*last) < ACTIVITY_CACHE_RETENTION);
         self.device_refreshes
-            .retain(|_, last| now.duration_since(*last) < ACTIVITY_CACHE_RETENTION);
+            .retain(|_, last| now.saturating_duration_since(*last) < ACTIVITY_CACHE_RETENTION);
         if self.token_touches.len() + self.device_refreshes.len() > ACTIVITY_CACHE_MAX_ENTRIES {
             self.token_touches.clear();
             self.device_refreshes.clear();
@@ -528,9 +593,12 @@ impl EmbyAuthService {
             return Ok(None);
         }
         // A playback token keeps the expiry it was issued with; it is never refreshed by use.
-        if !is_playback_token && self.should_touch_access_token(&token_hash) {
-            self.database.touch_access_token(&token_hash).await?;
-            self.mark_access_token_touched(&token_hash);
+        if !is_playback_token
+            && let Some((claimed_at, previous)) = self.try_claim_access_token_touch(&token_hash)
+            && let Err(error) = self.database.touch_access_token(&token_hash).await
+        {
+            self.restore_access_token_touch(&token_hash, claimed_at, previous);
+            return Err(error.into());
         }
         Ok(Some(principal.user.clone()))
     }
@@ -667,26 +735,50 @@ impl EmbyAuthService {
             .await?)
     }
 
-    fn should_touch_access_token(&self, token_hash: &[u8]) -> bool {
+    fn try_claim_access_token_touch(
+        &self,
+        token_hash: &[u8],
+    ) -> Option<(Instant, Option<Instant>)> {
         let now = Instant::now();
-        self.with_activity_cache(|cache| cache.should_touch(token_hash, now))
+        self.with_activity_cache(|cache| {
+            cache
+                .try_claim_token_touch(token_hash, now)
+                .map(|previous| (now, previous))
+        })
     }
 
-    fn mark_access_token_touched(&self, token_hash: &[u8]) {
-        let now = Instant::now();
-        self.with_activity_cache(|cache| cache.mark_touched(token_hash, now));
+    fn restore_access_token_touch(
+        &self,
+        token_hash: &[u8],
+        claimed_at: Instant,
+        previous: Option<Instant>,
+    ) {
+        self.with_activity_cache(|cache| {
+            cache.restore_token_touch(token_hash, claimed_at, previous)
+        });
     }
 
-    pub(crate) fn device_access_refresh_due(&self, token: &str) -> bool {
+    pub(crate) fn try_claim_device_access_refresh(
+        &self,
+        token: &str,
+    ) -> Option<EmbyDeviceRefreshClaim> {
         let token_hash = hash_token(token);
         let now = Instant::now();
-        self.with_activity_cache(|cache| cache.device_refresh_due(&token_hash, now))
+        self.with_activity_cache(|cache| {
+            cache
+                .try_claim_device_refresh(&token_hash, now)
+                .map(|previous| EmbyDeviceRefreshClaim {
+                    token_hash,
+                    claimed_at: now,
+                    previous,
+                })
+        })
     }
 
-    pub(crate) fn mark_device_access_refreshed(&self, token: &str) {
-        let token_hash = hash_token(token);
-        let now = Instant::now();
-        self.with_activity_cache(|cache| cache.mark_device_refreshed(&token_hash, now));
+    pub(crate) fn restore_device_access_refresh(&self, claim: EmbyDeviceRefreshClaim) {
+        self.with_activity_cache(|cache| {
+            cache.restore_device_refresh(&claim.token_hash, claim.claimed_at, claim.previous)
+        });
     }
 
     fn with_activity_cache<T>(&self, operation: impl FnOnce(&mut EmbyActivityCache) -> T) -> T {
@@ -1318,26 +1410,66 @@ mod activity_throttle_tests {
     use super::*;
 
     #[test]
-    fn token_touch_is_throttled_per_token() {
+    fn token_touch_claims_atomically_and_restores_on_failure() {
         let mut cache = EmbyActivityCache::default();
         let now = Instant::now();
 
-        assert!(cache.should_touch(b"token-a", now));
-        cache.mark_touched(b"token-a", now);
-        assert!(!cache.should_touch(b"token-a", now + Duration::from_secs(1)));
-        assert!(cache.should_touch(b"token-a", now + ACCESS_TOKEN_TOUCH_INTERVAL));
-        assert!(cache.should_touch(b"token-b", now));
+        // First caller claims atomically; a concurrent caller within the window is suppressed.
+        assert_eq!(cache.try_claim_token_touch(b"token-a", now), Some(None));
+        assert_eq!(
+            cache.try_claim_token_touch(b"token-a", now + Duration::from_secs(1)),
+            None
+        );
+        // Rolling back a failed first claim removes the entry so the next caller retries.
+        cache.restore_token_touch(b"token-a", now, None);
+        assert_eq!(cache.try_claim_token_touch(b"token-a", now), Some(None));
+
+        // Once the window expires, one caller wins the next claim and receives the prior instant.
+        let later = now + ACCESS_TOKEN_TOUCH_INTERVAL;
+        assert_eq!(
+            cache.try_claim_token_touch(b"token-a", later),
+            Some(Some(now))
+        );
+        assert_eq!(cache.try_claim_token_touch(b"token-a", later), None);
+        // Rolling back restores `now`, making `later` claimable again.
+        cache.restore_token_touch(b"token-a", later, Some(now));
+        assert_eq!(
+            cache.try_claim_token_touch(b"token-a", later),
+            Some(Some(now))
+        );
+        // A stale rollback from an older claim does not clobber a newer timestamp.
+        cache.restore_token_touch(b"token-a", now, None);
+        assert_eq!(
+            cache.try_claim_token_touch(b"token-a", later + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(cache.try_claim_token_touch(b"token-b", now), Some(None));
     }
 
     #[test]
-    fn device_refresh_is_throttled_per_token() {
+    fn device_refresh_claims_atomically_and_restores_on_failure() {
         let mut cache = EmbyActivityCache::default();
         let now = Instant::now();
 
-        assert!(cache.device_refresh_due(b"token-a", now));
-        cache.mark_device_refreshed(b"token-a", now);
-        assert!(!cache.device_refresh_due(b"token-a", now + Duration::from_secs(30)));
-        assert!(cache.device_refresh_due(b"token-a", now + DEVICE_ACCESS_REFRESH_INTERVAL));
+        assert_eq!(cache.try_claim_device_refresh(b"token-a", now), Some(None));
+        assert_eq!(
+            cache.try_claim_device_refresh(b"token-a", now + Duration::from_secs(30)),
+            None
+        );
+        cache.restore_device_refresh(b"token-a", now, None);
+        assert_eq!(cache.try_claim_device_refresh(b"token-a", now), Some(None));
+
+        let later = now + DEVICE_ACCESS_REFRESH_INTERVAL;
+        assert_eq!(
+            cache.try_claim_device_refresh(b"token-a", later),
+            Some(Some(now))
+        );
+        assert_eq!(cache.try_claim_device_refresh(b"token-a", later), None);
+        cache.restore_device_refresh(b"token-a", later, Some(now));
+        assert_eq!(
+            cache.try_claim_device_refresh(b"token-a", later),
+            Some(Some(now))
+        );
     }
 
     #[test]
@@ -1353,7 +1485,7 @@ mod activity_throttle_tests {
                 .token_touches
                 .insert(format!("token-{index}").into_bytes(), now);
         }
-        cache.mark_touched(b"token-new", now);
+        assert_eq!(cache.try_claim_token_touch(b"token-new", now), Some(None));
         assert_eq!(cache.token_touches.len(), ACTIVITY_CACHE_MAX_ENTRIES);
         assert!(!cache.token_touches.contains_key(b"token-old".as_slice()));
     }
