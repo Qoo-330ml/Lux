@@ -216,10 +216,11 @@ pub(in super::super) async fn emby_group_latest_page(
     let catalog = state.catalog();
     let mut series_by_id = HashMap::new();
     if !series_ids.is_empty() {
+        let series_count = series_ids.len() as i64;
         let filter = CatalogFilter {
             item_types: vec!["SERIES".to_owned()],
             excluded_item_types: Vec::new(),
-            item_ids: Some(series_ids.clone()),
+            item_ids: Some(series_ids),
             person_id: None,
             media_source_ids: None,
             provider_id_equals: None,
@@ -236,7 +237,7 @@ pub(in super::super) async fn emby_group_latest_page(
             include_total: true,
         };
         let series_page = catalog
-            .list_all_items_filtered(principal, &filter, 0, series_ids.len() as i64)
+            .list_all_items_filtered(principal, &filter, 0, series_count)
             .await
             .map_err(emby_catalog_error_status)?;
         series_by_id.extend(
@@ -636,47 +637,88 @@ pub(in super::super) async fn emby_catalog_items_for_user_with_preferred_source(
     can_delete: bool,
     preferred_source_id: Option<&str>,
 ) -> Result<Vec<Value>, StatusCode> {
+    emby_catalog_items_slice_for_user_with_preferred_source(
+        state,
+        user_id,
+        &page.items,
+        fields,
+        can_download,
+        can_delete,
+        preferred_source_id,
+    )
+    .await
+}
+
+async fn emby_catalog_items_slice_for_user_with_preferred_source(
+    state: &ReadyAppState,
+    user_id: &str,
+    catalog_items: &[CatalogItem],
+    fields: Option<&str>,
+    can_download: bool,
+    can_delete: bool,
+    preferred_source_id: Option<&str>,
+) -> Result<Vec<Value>, StatusCode> {
+    if catalog_items.is_empty() {
+        return Ok(Vec::new());
+    }
     let database = state.database();
-    let item_ids = page
-        .items
-        .iter()
-        .map(|item| item.id.clone())
-        .collect::<Vec<_>>();
-    let user_states = match database.list_user_item_states(user_id, &item_ids).await {
-        Ok(states) => states,
-        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-    };
     let catalog = state.catalog();
-    let mut catalog_items = page.items.clone();
-    if catalog
-        .populate_image_tags(&mut catalog_items)
-        .await
-        .is_err()
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let unplayed_item_counts =
-        match emby_unplayed_episode_counts(catalog, user_id, &catalog_items).await {
-            Ok(counts) => counts,
-            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        };
     let field_set = EmbyFieldSet::parse(fields);
-    if field_set.includes(EmbyField::Chapters)
-        && catalog.populate_chapters(&mut catalog_items).await.is_err()
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let include_chapters = field_set.includes(EmbyField::Chapters);
+    let include_path = field_set.includes(EmbyField::Path);
     let include_nfo = field_set.nfo_fields_requested();
     let include_people = field_set.explicitly_includes(EmbyField::People);
     let include_top_level_media_streams = field_set.explicitly_includes(EmbyField::MediaStreams);
-    let extras = load_emby_item_extras(
-        Some(state.local_nfo().clone()),
-        Some(state.people().clone()),
-        &catalog_items,
-        include_nfo,
-        include_people,
-    )
-    .await;
+    let item_ids = catalog_items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<Vec<_>>();
+
+    let (
+        user_states,
+        stored_image_tags,
+        unplayed_item_counts,
+        chapters_by_source,
+        strm_paths,
+        extras,
+    ) = tokio::try_join!(
+        async {
+            database
+                .list_user_item_states(user_id, &item_ids)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        load_emby_item_image_tags(database, catalog_items),
+        async {
+            emby_unplayed_episode_counts(catalog, user_id, catalog_items)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            if include_chapters {
+                load_emby_source_chapters(database, catalog_items)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        load_emby_strm_item_paths(catalog, catalog_items, include_path),
+        async {
+            Ok::<_, StatusCode>(
+                load_emby_item_extras(
+                    include_nfo.then(|| state.local_nfo()),
+                    include_people.then(|| state.people()),
+                    catalog_items,
+                    &item_ids,
+                    include_nfo,
+                    include_people,
+                )
+                .await,
+            )
+        },
+    )?;
+
     let mut items = Vec::with_capacity(catalog_items.len());
     for (item, (nfo, actors)) in catalog_items.iter().zip(extras) {
         let mut value = emby_catalog_item_json_with_state_and_aspect_ratio(
@@ -694,6 +736,11 @@ pub(in super::super) async fn emby_catalog_items_for_user_with_preferred_source(
                 // data already rides along with the media sources, so this adds no query.
                 include_top_level_media_streams,
                 unplayed_item_count: unplayed_item_counts.get(&item.id).copied(),
+                image_tags: Some(EmbyItemImageTags::from_item_and_stored(
+                    item,
+                    &stored_image_tags,
+                )),
+                chapters_by_source: chapters_by_source.as_ref(),
             },
         );
         if let Some(source_id) = preferred_source_id
@@ -717,30 +764,88 @@ pub(in super::super) async fn emby_catalog_items_for_user_with_preferred_source(
         }
         items.push(value);
     }
-    emby_apply_strm_item_paths(catalog, &catalog_items, &mut items).await?;
+    emby_apply_strm_item_paths(catalog_items, &strm_paths, &mut items);
     Ok(items)
 }
 
-pub(super) async fn emby_apply_strm_item_paths(
+pub(in super::super) async fn load_emby_item_image_tags(
+    database: &Database,
+    items: &[CatalogItem],
+) -> Result<HashMap<String, Vec<crate::storage::StoredCatalogImageTag>>, StatusCode> {
+    if items.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.id.as_str()) {
+            ids.push(item.id.clone());
+        }
+        if matches!(item.item_type.as_str(), "SEASON" | "EPISODE")
+            && let Some(series_id) = item.series_id.as_deref().or(item.parent_id.as_deref())
+            && seen.insert(series_id)
+        {
+            ids.push(series_id.to_owned());
+        }
+    }
+    database
+        .list_catalog_image_tags_by_ids(&ids)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn load_emby_source_chapters(
+    database: &Database,
+    items: &[CatalogItem],
+) -> Result<HashMap<String, Vec<crate::storage::StoredMediaChapter>>, StatusCode> {
+    let mut seen = HashSet::new();
+    let mut source_ids = Vec::new();
+    for item in items {
+        for source in &item.media_sources {
+            if seen.insert(source.id.as_str()) {
+                source_ids.push(source.id.clone());
+            }
+        }
+    }
+    if source_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    database
+        .list_media_chapters_by_source_ids(&source_ids)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+pub(in super::super) async fn load_emby_strm_item_paths(
     catalog: &CatalogService,
     items: &[CatalogItem],
-    values: &mut [Value],
-) -> Result<(), StatusCode> {
-    if !values.iter().any(|value| value.get("Path").is_some()) {
-        return Ok(());
+    include_path: bool,
+) -> Result<HashMap<String, String>, StatusCode> {
+    if !include_path || items.is_empty() {
+        return Ok(HashMap::new());
     }
-    let filesystem_paths = catalog
+    catalog
         .strm_item_filesystem_paths(items)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+pub(super) fn emby_apply_strm_item_paths(
+    items: &[CatalogItem],
+    filesystem_paths: &HashMap<String, String>,
+    values: &mut [Value],
+) {
+    if filesystem_paths.is_empty() {
+        return;
+    }
     for (item, value) in items.iter().zip(values) {
         if let Some(path) = filesystem_paths.get(&item.id)
             && let Value::Object(object) = value
+            && object.contains_key("Path")
         {
             object.insert("Path".to_owned(), json!(path));
         }
     }
-    Ok(())
 }
 
 async fn emby_unplayed_episode_counts(
@@ -753,6 +858,9 @@ async fn emby_unplayed_episode_counts(
         .filter(|item| matches!(item.item_type.as_str(), "SERIES" | "SEASON"))
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
+    if item_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     catalog
         .list_unplayed_episode_counts(user_id, &item_ids)
         .await
@@ -773,9 +881,10 @@ pub(super) async fn emby_unplayed_episode_count(
 }
 
 async fn load_emby_item_extras(
-    local_nfo: Option<LocalNfoMetadataStore>,
-    people: Option<PeopleService>,
+    local_nfo: Option<&LocalNfoMetadataStore>,
+    people: Option<&PeopleService>,
     items: &[CatalogItem],
+    item_ids: &[String],
     include_nfo: bool,
     include_people: bool,
 ) -> Vec<(
@@ -787,65 +896,78 @@ async fn load_emby_item_extras(
         return extras;
     }
 
-    // One query for the whole page instead of one per item.
-    if include_nfo && let Some(store) = local_nfo.as_ref() {
-        let item_ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
-        match store.read_items(&item_ids).await {
-            Ok(details) => {
-                for (index, item) in items.iter().enumerate() {
-                    extras[index].0 = details.get(&item.id).cloned();
-                }
+    let (nfo_details, actor_entries) = tokio::join!(
+        async {
+            if !include_nfo {
+                return None;
             }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "derived local NFO cache is unavailable for Emby list response"
-                );
-            }
-        }
-    }
-
-    if !include_people {
-        return extras;
-    }
-    let Some(people) = people else {
-        return extras;
-    };
-    // Actor relations are file-backed, so they stay per item but remain concurrency-bounded.
-    let semaphore = Arc::new(Semaphore::new(EMBY_ITEM_EXTRA_CONCURRENCY));
-    let mut tasks = JoinSet::new();
-    for (index, item) in items.iter().enumerate() {
-        let permit = match Arc::clone(&semaphore).acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => break,
-        };
-        let item_id = item.id.clone();
-        let people = people.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            let actors = match people.list_item_actors(&item_id).await {
-                Ok(actors) => actors,
+            let store = local_nfo?;
+            // One query for the whole page instead of one per item.
+            match store.read_items(item_ids).await {
+                Ok(details) => Some(details),
                 Err(error) => {
                     tracing::warn!(
-                        item_id = %item_id,
                         %error,
-                        "derived actor relation is unavailable for Emby list response"
+                        "derived local NFO cache is unavailable for Emby list response"
                     );
-                    Vec::new()
+                    None
                 }
+            }
+        },
+        async {
+            let mut results = Vec::new();
+            if !include_people {
+                return results;
+            }
+            let Some(people) = people else {
+                return results;
             };
-            (index, actors)
-        });
+            // Actor relations are file-backed, so they stay per item but remain concurrency-bounded.
+            let semaphore = Arc::new(Semaphore::new(EMBY_ITEM_EXTRA_CONCURRENCY));
+            let mut tasks = JoinSet::new();
+            for (index, item) in items.iter().enumerate() {
+                let permit = match Arc::clone(&semaphore).acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
+                let item_id = item.id.clone();
+                let people = people.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let actors = match people.list_item_actors(&item_id).await {
+                        Ok(actors) => actors,
+                        Err(error) => {
+                            tracing::warn!(
+                                item_id = %item_id,
+                                %error,
+                                "derived actor relation is unavailable for Emby list response"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    (index, actors)
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                match result {
+                    Ok(entry) => results.push(entry),
+                    Err(error) => {
+                        tracing::error!(%error, "Emby item extras task failed");
+                    }
+                }
+            }
+            results
+        },
+    );
+
+    if let Some(mut details) = nfo_details {
+        for (index, item) in items.iter().enumerate() {
+            extras[index].0 = details.remove(&item.id);
+        }
     }
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok((index, actors)) if index < extras.len() => {
-                extras[index].1 = actors;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::error!(%error, "Emby item extras task failed");
-            }
+    for (index, actors) in actor_entries {
+        if index < extras.len() {
+            extras[index].1 = actors;
         }
     }
     extras
@@ -1000,22 +1122,32 @@ pub(in super::super) async fn emby_list_items(
     match emby_catalog_page_from_query(state, principal, query).await {
         Ok(page) => {
             let preferred_source_id = emby_compat_media_source_id(query.ids.as_deref(), &page);
-            emby_catalog_page_for_user_with_preferred_source_and_options(
-                state,
-                &principal.user_id_string(),
-                &page,
-                query.fields.as_deref(),
-                can_download,
-                EmbyCatalogPageOptions {
+            let user_id = principal.user_id_string();
+            let (items_result, include_start_index) = tokio::join!(
+                emby_catalog_items_for_user_with_preferred_source(
+                    state,
+                    &user_id,
+                    &page,
+                    query.fields.as_deref(),
+                    can_download,
                     can_delete,
                     preferred_source_id,
-                    include_start_index: emby_query_requests_series_children(
-                        state, principal, query,
-                    )
-                    .await,
-                },
-            )
-            .await
+                ),
+                emby_query_requests_series_children(state, principal, query),
+            );
+            match items_result {
+                Ok(items) => {
+                    let mut body = json!({
+                        "Items": items,
+                        "TotalRecordCount": page.total,
+                    });
+                    if include_start_index && let Value::Object(object) = &mut body {
+                        object.insert("StartIndex".to_owned(), json!(page.offset));
+                    }
+                    Json(body).into_response()
+                }
+                Err(status) => status.into_response(),
+            }
         }
         Err(status) => status.into_response(),
     }
@@ -1041,35 +1173,37 @@ async fn emby_global_collection_root_items_response(
         Ok(page) => page,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let catalog_page = CatalogPage::new(
-        page.cards.iter().map(|card| card.item.clone()).collect(),
-        page.total,
-        offset,
-        limit,
-    );
-    let mut items = match emby_catalog_items_for_user(
+    let total = page.total;
+    let mut member_counts = Vec::with_capacity(page.cards.len());
+    let mut card_items = Vec::with_capacity(page.cards.len());
+    for card in page.cards {
+        member_counts.push(card.member_count);
+        card_items.push(card.item);
+    }
+    let mut items = match emby_catalog_items_slice_for_user_with_preferred_source(
         state,
         user_id,
-        &catalog_page,
+        &card_items,
         query.fields.as_deref(),
         can_download,
         can_delete,
+        None,
     )
     .await
     {
         Ok(items) => items,
         Err(status) => return status.into_response(),
     };
-    for (item, card) in items.iter_mut().zip(&page.cards) {
+    for (item, member_count) in items.iter_mut().zip(member_counts) {
         if let Value::Object(object) = item {
-            object.insert("ChildCount".to_owned(), json!(card.member_count));
-            object.insert("RecursiveItemCount".to_owned(), json!(card.member_count));
+            object.insert("ChildCount".to_owned(), json!(member_count));
+            object.insert("RecursiveItemCount".to_owned(), json!(member_count));
             object.insert("IsFolder".to_owned(), Value::Bool(true));
         }
     }
     Json(json!({
         "Items": items,
-        "TotalRecordCount": page.total,
+        "TotalRecordCount": total,
         "StartIndex": offset,
     }))
     .into_response()
@@ -1137,44 +1271,86 @@ pub(in super::super) async fn emby_single_id_lookup_response(
         }
         Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => (None, None),
     };
-    let mut item = item?;
+    let item = item?;
     let field_set = EmbyFieldSet::parse(query.fields.as_deref());
-    if preferred_source_id.is_some()
-        && field_set.includes(EmbyField::Chapters)
-        && catalog
-            .populate_chapters(std::slice::from_mut(&mut item))
-            .await
-            .is_err()
-    {
-        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
-    }
     let work_plan = emby_item_detail_work_plan(query.fields.as_deref());
-    if work_plan.populate_image_tags
-        && catalog
-            .populate_image_tags(std::slice::from_mut(&mut item))
-            .await
-            .is_err()
-    {
-        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
-    }
-    let database = Some(state.database())?;
-    let nfo = if field_set.nfo_fields_requested() {
-        read_local_nfo_details(state, &item.id).await
-    } else {
-        None
+    let database = state.database();
+    let user_id = principal.user_id_string();
+    let need_chapters = preferred_source_id.is_some() && field_set.includes(EmbyField::Chapters);
+    let need_nfo = field_set.nfo_fields_requested();
+    let need_path = field_set.includes(EmbyField::Path);
+    let need_people = field_set.includes(EmbyField::People);
+    let item_slice = std::slice::from_ref(&item);
+
+    let (
+        chapters_by_source,
+        stored_image_tags,
+        nfo,
+        user_state,
+        unplayed_item_count,
+        strm_paths,
+        actors,
+    ) = match tokio::try_join!(
+        async {
+            if need_chapters {
+                load_emby_source_chapters(database, item_slice)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if work_plan.populate_image_tags {
+                load_emby_item_image_tags(database, item_slice)
+                    .await
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            Ok::<_, StatusCode>(if need_nfo {
+                read_local_nfo_details(state, &item.id).await
+            } else {
+                None
+            })
+        },
+        async {
+            database
+                .find_user_item_state(&user_id, &item.id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            emby_unplayed_episode_count(catalog, &user_id, &item)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        load_emby_strm_item_paths(catalog, item_slice, need_path),
+        async {
+            Ok::<_, StatusCode>(if need_people {
+                let people = state.people();
+                match people.list_item_actors(&item.id).await {
+                    Ok(actors) => actors,
+                    Err(error) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            %error,
+                            "derived actor relation is unavailable for Emby ID lookup"
+                        );
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            })
+        },
+    ) {
+        Ok(result) => result,
+        Err(status) => return Some(status.into_response()),
     };
-    let user_state = match database
-        .find_user_item_state(&principal.user_id_string(), &item.id)
-        .await
-    {
-        Ok(state) => state,
-        Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
-    };
-    let unplayed_item_count =
-        match emby_unplayed_episode_count(catalog, &principal.user_id_string(), &item).await {
-            Ok(count) => count,
-            Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
-        };
+
     let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
         &item,
         &state.server_id,
@@ -1187,6 +1363,10 @@ pub(in super::super) async fn emby_single_id_lookup_response(
             primary_image_aspect_ratio: None,
             include_top_level_media_streams: field_set.explicitly_includes(EmbyField::MediaStreams),
             unplayed_item_count,
+            image_tags: stored_image_tags
+                .as_ref()
+                .map(|tags| EmbyItemImageTags::from_item_and_stored(&item, tags)),
+            chapters_by_source: chapters_by_source.as_ref(),
         },
     );
     if let Some(source_id) = preferred_source_id
@@ -1203,41 +1383,20 @@ pub(in super::super) async fn emby_single_id_lookup_response(
         let source = sources.remove(index);
         sources.insert(0, source);
     }
-    if emby_apply_strm_item_paths(
-        catalog,
-        std::slice::from_ref(&item),
+    emby_apply_strm_item_paths(
+        item_slice,
+        &strm_paths,
         std::slice::from_mut(&mut item_json),
-    )
-    .await
-    .is_err()
-    {
-        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
-    }
-    if field_set.includes(EmbyField::People) {
-        let actors = {
-            let people = state.people();
-            match people.list_item_actors(&item.id).await {
-                Ok(actors) => actors,
-                Err(error) => {
-                    tracing::warn!(
-                        item_id = %item.id,
-                        %error,
-                        "derived actor relation is unavailable for Emby ID lookup"
-                    );
-                    Vec::new()
-                }
-            }
-        };
-        if let Value::Object(object) = &mut item_json {
-            let mut people = actors
-                .into_iter()
-                .map(|actor| emby_credit_person_json(actor, &state.server_id))
-                .collect::<Vec<_>>();
-            if let Some(nfo) = nfo.as_ref() {
-                people.extend(emby_nfo_crew_json(nfo));
-            }
-            object.insert("People".to_owned(), Value::Array(people));
+    );
+    if need_people && let Value::Object(object) = &mut item_json {
+        let mut people = actors
+            .into_iter()
+            .map(|actor| emby_credit_person_json(actor, &state.server_id))
+            .collect::<Vec<_>>();
+        if let Some(nfo) = nfo.as_ref() {
+            people.extend(emby_nfo_crew_json(nfo));
         }
+        object.insert("People".to_owned(), Value::Array(people));
     }
     Some(
         Json(json!({

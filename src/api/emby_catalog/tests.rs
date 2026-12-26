@@ -1265,3 +1265,475 @@ mod media_folder_root_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod concurrent_enrichment_tests {
+    use std::collections::BTreeMap;
+
+    use axum::http::StatusCode;
+    use serde_json::Value;
+
+    use super::{
+        EmbyFieldSet, EmbyItemJsonOptions, emby_catalog_item_json_with_state_and_aspect_ratio,
+        emby_catalog_items_for_user,
+    };
+    use crate::{
+        api::AppState,
+        application::{
+            access::AccessPrincipal,
+            catalog::{CatalogItem, CatalogPage, CatalogSource},
+            libraries::LibraryService,
+            setup::SetupService,
+        },
+        auth::{emby::EmbyAuthService, sessions::WebAuthService},
+        config::Config,
+        library::LibraryKind,
+        storage::{Database, NewLibraryRoot},
+    };
+
+    async fn test_ready_state() -> Result<
+        (
+            tempfile::TempDir,
+            AppState,
+            super::ReadyAppState,
+            Database,
+            crate::auth::users::UserRecord,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let setup = SetupService::new(database.clone())?;
+        let user = setup.complete("Admin", "Admin", "correct password").await?;
+        let app_state = AppState::ready(
+            config,
+            database.clone(),
+            setup,
+            WebAuthService::new(database.clone())?,
+            EmbyAuthService::new(database.clone())?,
+        );
+        let ready = app_state.as_ready().ok_or("test state is not ready")?;
+        Ok((temp_dir, app_state, ready, database, user))
+    }
+
+    fn base_catalog_item(
+        id: &str,
+        library_id: &str,
+        item_type: &str,
+        parent_id: Option<&str>,
+        series_id: Option<&str>,
+        title: &str,
+        media_sources: Vec<CatalogSource>,
+    ) -> CatalogItem {
+        CatalogItem {
+            id: id.to_owned(),
+            library_id: library_id.to_owned(),
+            item_type: item_type.to_owned(),
+            parent_id: parent_id.map(str::to_owned),
+            series_id: series_id.map(str::to_owned),
+            series_name: None,
+            season_number: (item_type == "SEASON" || item_type == "EPISODE").then_some(1),
+            episode_number: (item_type == "EPISODE").then_some(1),
+            title: title.to_owned(),
+            sort_title: title.to_owned(),
+            original_title: None,
+            overview: Some("Overview text".to_owned()),
+            premiere_date: None,
+            last_air_date: None,
+            status: None,
+            original_language: None,
+            provider_ids: BTreeMap::new(),
+            season_count: (item_type == "SERIES").then_some(1),
+            episode_count: matches!(item_type, "SERIES" | "SEASON").then_some(1),
+            production_year: Some(2025),
+            rating: Some(8.4),
+            rating_source: None,
+            runtime_ticks: Some(36_000_000_000),
+            added_at: 1_700_000_000,
+            updated_at: 1_700_000_100,
+            poster_image_tag: Some("fallback-poster-tag".to_owned()),
+            series_primary_image_tag: None,
+            series_fanart_image_tags: Vec::new(),
+            series_logo_image_tag: None,
+            series_thumb_image_tag: None,
+            fanart_image_tag: Some("fallback-fanart-tag".to_owned()),
+            fanart_image_tags: vec!["fallback-fanart-tag".to_owned()],
+            thumb_image_tag: None,
+            logo_image_tag: None,
+            banner_image_tag: None,
+            disc_image_tag: None,
+            art_image_tag: None,
+            wallpaper_image_tag: None,
+            media_sources,
+            has_recent_playback: false,
+            recent_arrival_rank: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_catalog_page_skips_all_enrichment_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, app_state, state, database, user) = test_ready_state().await?;
+        let empty_page = CatalogPage::new(Vec::new(), 0, 0, 50);
+
+        database.reset_query_count();
+        let items = emby_catalog_items_for_user(
+            &state,
+            &user.id.to_string(),
+            &empty_page,
+            None,
+            true,
+            true,
+        )
+        .await
+        .expect("empty page succeeds");
+
+        assert!(items.is_empty());
+        assert_eq!(
+            database.query_count(),
+            0,
+            "empty Emby catalog pages must execute zero enrichment queries"
+        );
+
+        app_state.shutdown_background_workers().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_enrichment_matches_mutating_population_without_mutating_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (temp_dir, app_state, state, database, user) = test_ready_state().await?;
+        let user_id = user.id.to_string();
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Shows", LibraryKind::Series, false)
+            .await?;
+        let library_id = library.id.to_string();
+        let root_path = temp_dir.path().join("shows-root");
+        std::fs::create_dir_all(&root_path)?;
+        let root_str = root_path.to_string_lossy().to_string();
+        database
+            .insert_library_root(NewLibraryRoot {
+                id: "root-shows",
+                library_id: &library_id,
+                canonical_path: &root_str,
+                display_path: &root_str,
+                is_available: true,
+                is_writable: true,
+            })
+            .await?;
+        sqlx::query("UPDATE libraries SET chapter_source_id = 'test-provider' WHERE id = ?")
+            .bind(&library_id)
+            .execute(database.pool())
+            .await?;
+
+        let series_id = uuid::Uuid::now_v7().to_string();
+        let season_id = uuid::Uuid::now_v7().to_string();
+        let episode_id = uuid::Uuid::now_v7().to_string();
+        let fallback_boxset_id = uuid::Uuid::now_v7().to_string();
+        let entry_id = uuid::Uuid::now_v7().to_string();
+        let source_id = uuid::Uuid::now_v7().to_string();
+
+        for (id, item_type, parent_id, series_col, title, season_no, ep_no) in [
+            (
+                series_id.as_str(),
+                "SERIES",
+                None,
+                None,
+                "Test Series",
+                None,
+                None,
+            ),
+            (
+                season_id.as_str(),
+                "SEASON",
+                Some(series_id.as_str()),
+                Some(series_id.as_str()),
+                "Season 1",
+                Some(1_i64),
+                None,
+            ),
+            (
+                episode_id.as_str(),
+                "EPISODE",
+                Some(season_id.as_str()),
+                Some(series_id.as_str()),
+                "Pilot",
+                Some(1_i64),
+                Some(1_i64),
+            ),
+            (
+                fallback_boxset_id.as_str(),
+                "BOX_SET",
+                None,
+                None,
+                "Fallback Collection",
+                None,
+                None,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id, season_number, episode_number,
+                     title, sort_title, identification_status
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED')",
+            )
+            .bind(id)
+            .bind(&library_id)
+            .bind(item_type)
+            .bind(parent_id)
+            .bind(series_col)
+            .bind(season_no)
+            .bind(ep_no)
+            .bind(title)
+            .bind(title)
+            .execute(database.pool())
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 last_seen_generation, is_missing
+             ) VALUES (?, 'root-shows', 'Show/Season 01/S01E01.strm', 'FILE', 128, 1700000000, 'gen-1', 0)",
+        )
+        .bind(&entry_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_sources (
+                 id, item_id, filesystem_entry_id, source_kind, external_url, container,
+                 is_default, probe_status
+             ) VALUES (?, ?, ?, 'STRM_URL', 'https://cdn.example.invalid/s01e01.mkv', 'mkv', 1, 'READY')",
+        )
+        .bind(&source_id)
+        .bind(&episode_id)
+        .bind(&entry_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_chapters (
+                 id, media_source_id, provider_id, start_position_ticks, name, marker_type,
+                 chapter_index, confidence
+             ) VALUES ('chap-1', ?, 'test-provider', 100000000, 'Opening', 'INTRO_START', 0, 1.0)",
+        )
+        .bind(&source_id)
+        .execute(database.pool())
+        .await?;
+
+        for (img_id, item_id, image_type, image_index) in [
+            ("img-series-poster", series_id.as_str(), "POSTER", 0_i64),
+            ("img-series-fanart-0", series_id.as_str(), "FANART", 0),
+            ("img-series-fanart-1", series_id.as_str(), "FANART", 1),
+            ("img-series-logo", series_id.as_str(), "LOGO", 0),
+            ("img-series-thumb", series_id.as_str(), "THUMB", 0),
+            ("img-ep-thumb", episode_id.as_str(), "THUMB", 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO item_images (
+                     id, item_id, image_type, image_index, local_path, source
+                 ) VALUES (?, ?, ?, ?, ?, 'LOCAL')",
+            )
+            .bind(img_id)
+            .bind(item_id)
+            .bind(image_type)
+            .bind(image_index)
+            .bind(format!("/images/{img_id}.jpg"))
+            .execute(database.pool())
+            .await?;
+        }
+        database
+            .set_user_item_favorite(&user_id, &episode_id, true)
+            .await?;
+
+        let ep_source = CatalogSource {
+            id: source_id.clone(),
+            source_kind: "STRM_URL".to_owned(),
+            file_name: Some("S01E01.strm".to_owned()),
+            container: Some("mkv".to_owned()),
+            size: Some(128),
+            external_url: Some("https://cdn.example.invalid/s01e01.mkv".to_owned()),
+            edition_name: None,
+            quality_label: None,
+            bitrate: None,
+            duration_ticks: Some(36_000_000_000),
+            is_default: true,
+            probe_status: "READY".to_owned(),
+            streams: Vec::new(),
+            chapters: Vec::new(),
+        };
+        let mut episode_item = base_catalog_item(
+            &episode_id,
+            &library_id,
+            "EPISODE",
+            Some(&season_id),
+            Some(&series_id),
+            "Pilot",
+            vec![ep_source],
+        );
+        episode_item.poster_image_tag = None;
+        let page = CatalogPage::new(
+            vec![
+                base_catalog_item(
+                    &series_id,
+                    &library_id,
+                    "SERIES",
+                    None,
+                    None,
+                    "Test Series",
+                    Vec::new(),
+                ),
+                base_catalog_item(
+                    &season_id,
+                    &library_id,
+                    "SEASON",
+                    Some(&series_id),
+                    Some(&series_id),
+                    "Season 1",
+                    Vec::new(),
+                ),
+                episode_item,
+                base_catalog_item(
+                    &fallback_boxset_id,
+                    &library_id,
+                    "BOX_SET",
+                    None,
+                    None,
+                    "Fallback Collection",
+                    Vec::new(),
+                ),
+            ],
+            4,
+            0,
+            50,
+        );
+
+        // Build reference DTOs using the original mutating CatalogService methods.
+        let catalog = state.catalog();
+        let mut expected_items = page.items.clone();
+        catalog.populate_image_tags(&mut expected_items).await?;
+        catalog.populate_chapters(&mut expected_items).await?;
+        let item_ids = expected_items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let user_states = database.list_user_item_states(&user_id, &item_ids).await?;
+        let unplayed = catalog
+            .list_unplayed_episode_counts(&user_id, &[series_id.clone(), season_id.clone()])
+            .await?;
+        let strm_paths = catalog.strm_item_filesystem_paths(&expected_items).await?;
+        let mut expected_values = Vec::with_capacity(expected_items.len());
+        for item in &expected_items {
+            let mut value = emby_catalog_item_json_with_state_and_aspect_ratio(
+                item,
+                &state.server_id,
+                user_states.get(&item.id),
+                EmbyItemJsonOptions {
+                    nfo: None,
+                    can_download: true,
+                    can_delete: true,
+                    field_set: EmbyFieldSet::parse(None),
+                    primary_image_aspect_ratio: None,
+                    include_top_level_media_streams: false,
+                    unplayed_item_count: unplayed.get(&item.id).copied(),
+                    image_tags: None,
+                    chapters_by_source: None,
+                },
+            );
+            if let Some(path) = strm_paths.get(&item.id)
+                && let Value::Object(object) = &mut value
+            {
+                object.insert("Path".to_owned(), serde_json::json!(path));
+            }
+            expected_values.push(value);
+        }
+
+        let actual_values = emby_catalog_items_for_user(&state, &user_id, &page, None, true, true)
+            .await
+            .expect("concurrent enrichment succeeds");
+
+        assert_eq!(actual_values, expected_values);
+        // Verify specific enriched details: series fanart, episode thumb->Primary, chapters,
+        // STRM filesystem path, unplayed count, and preserved fallback tags when item_images is empty.
+        assert_eq!(actual_values[0]["UserData"]["UnplayedItemCount"], 1);
+        assert_eq!(
+            actual_values[0]["BackdropImageTags"],
+            serde_json::json!(["img-series-fanart-0", "img-series-fanart-1"])
+        );
+        assert_eq!(actual_values[2]["ImageTags"]["Primary"], "img-ep-thumb");
+        assert_eq!(
+            actual_values[2]["SeriesPrimaryImageTag"],
+            "img-series-poster"
+        );
+        assert_eq!(actual_values[2]["ParentLogoImageTag"], "img-series-logo");
+        assert_eq!(actual_values[2]["Chapters"][0]["Name"], "Opening");
+        assert_eq!(actual_values[2]["UserData"]["IsFavorite"], true);
+        assert_eq!(
+            actual_values[2]["Path"],
+            format!("{root_str}/Show/Season 01/S01E01.strm")
+        );
+        assert_eq!(
+            actual_values[3]["ImageTags"]["Primary"],
+            "fallback-poster-tag"
+        );
+        assert_eq!(
+            actual_values[3]["BackdropImageTags"],
+            serde_json::json!(["fallback-fanart-tag"])
+        );
+
+        // Verify narrow Fields without Path or Chapters skips those fields cleanly.
+        let narrow =
+            emby_catalog_items_for_user(&state, &user_id, &page, Some("Overview"), true, true)
+                .await
+                .expect("narrow field projection succeeds");
+        assert!(narrow[2].get("Path").is_none());
+        assert!(narrow[2].get("Chapters").is_none());
+
+        // Verify item detail route works identically under concurrent enrichment too.
+        let detail_response = super::emby_item_response(
+            &state,
+            AccessPrincipal::new(user.id, user.is_admin),
+            &episode_id,
+            true,
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(detail_response.status(), StatusCode::OK);
+
+        app_state.shutdown_background_workers().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_enrichment_propagates_storage_failure_as_service_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, app_state, state, database, user) = test_ready_state().await?;
+        let page = CatalogPage::new(
+            vec![base_catalog_item(
+                "item-err",
+                "lib-err",
+                "MOVIE",
+                None,
+                None,
+                "Broken DB",
+                Vec::new(),
+            )],
+            1,
+            0,
+            50,
+        );
+        database.pool().close().await;
+
+        let result =
+            emby_catalog_items_for_user(&state, &user.id.to_string(), &page, None, true, true)
+                .await;
+        assert_eq!(result, Err(StatusCode::SERVICE_UNAVAILABLE));
+
+        app_state.shutdown_background_workers().await;
+        Ok(())
+    }
+}

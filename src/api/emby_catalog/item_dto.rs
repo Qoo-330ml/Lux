@@ -1,5 +1,130 @@
 use super::*;
 
+pub(in super::super) struct EmbyItemImageTags<'a> {
+    pub(super) poster: Option<&'a str>,
+    pub(super) fanart: Option<&'a str>,
+    pub(super) fanart_tags: Vec<&'a str>,
+    pub(super) thumb: Option<&'a str>,
+    pub(super) logo: Option<&'a str>,
+    pub(super) banner: Option<&'a str>,
+    pub(super) disc: Option<&'a str>,
+    pub(super) art: Option<&'a str>,
+    pub(super) wallpaper: Option<&'a str>,
+    pub(super) series_primary: Option<&'a str>,
+    pub(super) series_fanart_tags: Vec<&'a str>,
+    pub(super) series_logo: Option<&'a str>,
+    pub(super) series_thumb: Option<&'a str>,
+}
+
+impl<'a> EmbyItemImageTags<'a> {
+    pub(super) fn from_item(item: &'a CatalogItem) -> Self {
+        Self {
+            poster: item.poster_image_tag.as_deref(),
+            fanart: item.fanart_image_tag.as_deref(),
+            fanart_tags: item.fanart_image_tags.iter().map(String::as_str).collect(),
+            thumb: item.thumb_image_tag.as_deref(),
+            logo: item.logo_image_tag.as_deref(),
+            banner: item.banner_image_tag.as_deref(),
+            disc: item.disc_image_tag.as_deref(),
+            art: item.art_image_tag.as_deref(),
+            wallpaper: item.wallpaper_image_tag.as_deref(),
+            series_primary: item.series_primary_image_tag.as_deref(),
+            series_fanart_tags: item
+                .series_fanart_image_tags
+                .iter()
+                .map(String::as_str)
+                .collect(),
+            series_logo: item.series_logo_image_tag.as_deref(),
+            series_thumb: item.series_thumb_image_tag.as_deref(),
+        }
+    }
+
+    /// Projects stored image-tag rows onto a borrowed `CatalogItem` with the exact semantics of
+    /// [`CatalogService::populate_image_tags`], avoiding full-page item clones on cached pages.
+    pub(in super::super) fn from_item_and_stored(
+        item: &'a CatalogItem,
+        stored: &'a HashMap<String, Vec<crate::storage::StoredCatalogImageTag>>,
+    ) -> Self {
+        let mut poster = item.poster_image_tag.as_deref();
+        let mut fanart = item.fanart_image_tag.as_deref();
+        let mut fanart_tags = Vec::new();
+        let mut thumb = item.thumb_image_tag.as_deref();
+        let mut logo = item.logo_image_tag.as_deref();
+        let mut banner = item.banner_image_tag.as_deref();
+        let mut disc = item.disc_image_tag.as_deref();
+        let mut art = item.art_image_tag.as_deref();
+        let mut wallpaper = item.wallpaper_image_tag.as_deref();
+        if let Some(item_tags) = stored.get(&item.id) {
+            for tag in item_tags {
+                if tag.image_type != "FANART" && tag.image_index != 0 {
+                    continue;
+                }
+                match tag.image_type.as_str() {
+                    "POSTER" => poster = Some(tag.id.as_str()),
+                    "FANART" => fanart_tags.push(tag.id.as_str()),
+                    "THUMB" => thumb = Some(tag.id.as_str()),
+                    "LOGO" => logo = Some(tag.id.as_str()),
+                    "BANNER" => banner = Some(tag.id.as_str()),
+                    "DISC" => disc = Some(tag.id.as_str()),
+                    "ART" => art = Some(tag.id.as_str()),
+                    "WALLPAPER" => wallpaper = Some(tag.id.as_str()),
+                    _ => {}
+                }
+            }
+            fanart = fanart_tags.first().copied();
+        }
+
+        let mut series_primary = item.series_primary_image_tag.as_deref();
+        let mut series_fanart_tags: Vec<&'a str> = item
+            .series_fanart_image_tags
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut series_logo = item.series_logo_image_tag.as_deref();
+        let mut series_thumb = item.series_thumb_image_tag.as_deref();
+        if matches!(item.item_type.as_str(), "SEASON" | "EPISODE")
+            && let Some(series_id) = item.series_id.as_deref().or(item.parent_id.as_deref())
+            && let Some(series_tags) = stored.get(series_id)
+        {
+            let mut series_fanart = Vec::new();
+            for tag in series_tags {
+                match tag.image_type.as_str() {
+                    "POSTER" if tag.image_index == 0 => {
+                        series_primary = Some(tag.id.as_str());
+                    }
+                    "FANART" if tag.image_index == 0 => {
+                        series_fanart.push(tag.id.as_str());
+                    }
+                    "LOGO" if tag.image_index == 0 => {
+                        series_logo = Some(tag.id.as_str());
+                    }
+                    "THUMB" if tag.image_index == 0 => {
+                        series_thumb = Some(tag.id.as_str());
+                    }
+                    _ => {}
+                }
+            }
+            series_fanart_tags = series_fanart;
+        }
+
+        Self {
+            poster,
+            fanart,
+            fanart_tags,
+            thumb,
+            logo,
+            banner,
+            disc,
+            art,
+            wallpaper,
+            series_primary,
+            series_fanart_tags,
+            series_logo,
+            series_thumb,
+        }
+    }
+}
+
 pub(in super::super) struct EmbyItemJsonOptions<'a> {
     pub(super) nfo: Option<&'a LocalNfoDetails>,
     pub(super) can_download: bool,
@@ -8,6 +133,9 @@ pub(in super::super) struct EmbyItemJsonOptions<'a> {
     pub(super) primary_image_aspect_ratio: Option<f64>,
     pub(super) include_top_level_media_streams: bool,
     pub(super) unplayed_item_count: Option<i64>,
+    pub(super) image_tags: Option<EmbyItemImageTags<'a>>,
+    pub(super) chapters_by_source:
+        Option<&'a HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
 }
 
 pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
@@ -24,7 +152,10 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         primary_image_aspect_ratio,
         include_top_level_media_streams,
         unplayed_item_count,
+        image_tags: image_tags_override,
+        chapters_by_source,
     } = options;
+    let tags = image_tags_override.unwrap_or_else(|| EmbyItemImageTags::from_item(item));
     let public_item_id = emby_public_id(&item.id);
     let default_source = item
         .media_sources
@@ -40,44 +171,40 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         Some((state.position_ticks.max(0) as f64 * 100.0 / runtime_ticks as f64).clamp(0.0, 100.0))
     });
     let mut image_tags = serde_json::Map::new();
-    if let Some(tag) = item.poster_image_tag.as_ref() {
-        image_tags.insert("Primary".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.poster {
+        image_tags.insert("Primary".to_owned(), Value::String(tag.to_owned()));
     } else if item.item_type == "EPISODE"
-        && let Some(tag) = item.thumb_image_tag.as_ref()
+        && let Some(tag) = tags.thumb
     {
         // Filmly requests episode thumbnails through the standard Primary
         // image tag. A local Kodi-style `-thumb` image is the episode's
         // primary artwork when no dedicated poster exists.
-        image_tags.insert("Primary".to_owned(), Value::String(tag.clone()));
+        image_tags.insert("Primary".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item.logo_image_tag.as_ref() {
-        image_tags.insert("Logo".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.logo {
+        image_tags.insert("Logo".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item.thumb_image_tag.as_ref() {
-        image_tags.insert("Thumb".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.thumb {
+        image_tags.insert("Thumb".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item.banner_image_tag.as_ref() {
-        image_tags.insert("Banner".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.banner {
+        image_tags.insert("Banner".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item.disc_image_tag.as_ref() {
-        image_tags.insert("Disc".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.disc {
+        image_tags.insert("Disc".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item.art_image_tag.as_ref() {
-        image_tags.insert("Art".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.art {
+        image_tags.insert("Art".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item.wallpaper_image_tag.as_ref() {
-        image_tags.insert("Wallpaper".to_owned(), Value::String(tag.clone()));
+    if let Some(tag) = tags.wallpaper {
+        image_tags.insert("Wallpaper".to_owned(), Value::String(tag.to_owned()));
     }
-    if let Some(tag) = item
-        .fanart_image_tags
-        .first()
-        .or(item.fanart_image_tag.as_ref())
-    {
+    if let Some(tag) = tags.fanart_tags.first().copied().or(tags.fanart) {
         // Emby exposes the first backdrop through `ImageTags` as well as the
         // full list in `BackdropImageTags`. Filmly derives its backdrop tag
         // from `ImageTags["Backdrop"]`, so an item without this key renders no
         // background even though `BackdropImageTags` is populated.
-        image_tags.insert("Backdrop".to_owned(), Value::String(tag.clone()));
+        image_tags.insert("Backdrop".to_owned(), Value::String(tag.to_owned()));
     }
     let parent_id = emby_public_id(item.parent_id.as_deref().unwrap_or(&item.library_id));
     let child_count = match item.item_type.as_str() {
@@ -175,17 +302,16 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         );
     }
 
-    let backdrop_image_tags = if item.fanart_image_tags.is_empty() {
-        match item.fanart_image_tag.as_ref() {
-            Some(tag) => Value::Array(vec![Value::String(tag.clone())]),
+    let backdrop_image_tags = if tags.fanart_tags.is_empty() {
+        match tags.fanart {
+            Some(tag) => Value::Array(vec![Value::String(tag.to_owned())]),
             None => Value::Array(Vec::new()),
         }
     } else {
         Value::Array(
-            item.fanart_image_tags
+            tags.fanart_tags
                 .iter()
-                .cloned()
-                .map(Value::String)
+                .map(|tag| Value::String((*tag).to_owned()))
                 .collect(),
         )
     };
@@ -247,10 +373,9 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             (
                 "ParentBackdropImageTags".to_owned(),
                 Value::Array(
-                    item.series_fanart_image_tags
+                    tags.series_fanart_tags
                         .iter()
-                        .cloned()
-                        .map(Value::String)
+                        .map(|tag| Value::String((*tag).to_owned()))
                         .collect(),
                 ),
             ),
@@ -339,9 +464,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         emby_insert_optional(
             &mut object,
             "PrimaryImageItemId",
-            item.poster_image_tag
-                .as_ref()
-                .map(|_| Value::String(public_item_id)),
+            tags.poster.map(|_| Value::String(public_item_id)),
         );
         emby_insert_optional(
             &mut object,
@@ -356,7 +479,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
         emby_insert_optional(
             &mut object,
             "SeriesPrimaryImageTag",
-            item.series_primary_image_tag.clone().map(Value::String),
+            tags.series_primary.map(|tag| Value::String(tag.to_owned())),
         );
         emby_insert_optional(&mut object, "SeasonName", season_name.map(Value::String));
         emby_insert_optional(
@@ -404,12 +527,12 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             emby_insert_optional(
                 &mut object,
                 "ParentLogoImageTag",
-                item.series_logo_image_tag.clone().map(Value::String),
+                tags.series_logo.map(|tag| Value::String(tag.to_owned())),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentThumbImageTag",
-                item.series_thumb_image_tag.clone().map(Value::String),
+                tags.series_thumb.map(|tag| Value::String(tag.to_owned())),
             );
             emby_insert_optional(
                 &mut object,
@@ -438,7 +561,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             emby_insert_optional(
                 &mut object,
                 "SeriesPrimaryImageTag",
-                item.series_primary_image_tag.clone().map(Value::String),
+                tags.series_primary.map(|tag| Value::String(tag.to_owned())),
             );
             emby_insert_optional(&mut object, "SeasonName", season_name.map(Value::String));
             emby_insert_optional(
@@ -454,10 +577,9 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             object.insert(
                 "ParentBackdropImageTags".to_owned(),
                 Value::Array(
-                    item.series_fanart_image_tags
+                    tags.series_fanart_tags
                         .iter()
-                        .cloned()
-                        .map(Value::String)
+                        .map(|tag| Value::String((*tag).to_owned()))
                         .collect(),
                 ),
             );
@@ -601,12 +723,12 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             emby_insert_optional(
                 &mut object,
                 "ParentLogoImageTag",
-                item.series_logo_image_tag.clone().map(Value::String),
+                tags.series_logo.map(|tag| Value::String(tag.to_owned())),
             );
             emby_insert_optional(
                 &mut object,
                 "ParentThumbImageTag",
-                item.series_thumb_image_tag.clone().map(Value::String),
+                tags.series_thumb.map(|tag| Value::String(tag.to_owned())),
             );
             emby_insert_optional(
                 &mut object,
@@ -638,12 +760,13 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
                 item.media_sources
                     .iter()
                     .map(|source| {
-                        let mut value = emby_media_source_json_for_item(
+                        let mut value = emby_media_source_json_for_item_with_chapters(
                             item,
                             source,
                             include_media_streams,
                             false,
                             include_chapters,
+                            chapters_by_source,
                         );
                         if let Value::Object(object) = &mut value {
                             object.insert(
@@ -686,7 +809,7 @@ pub(in super::super) fn emby_catalog_item_json_with_state_and_aspect_ratio(
             "Chapters".to_owned(),
             Value::Array(
                 default_source
-                    .map(|source| source.chapters.iter().map(emby_chapter_json).collect())
+                    .map(|source| emby_source_chapters_json(source, chapters_by_source))
                     .unwrap_or_default(),
             ),
         );
@@ -1176,6 +1299,24 @@ pub(in super::super) fn emby_media_source_json_for_item(
     strm_resolver_available: bool,
     include_chapters: bool,
 ) -> Value {
+    emby_media_source_json_for_item_with_chapters(
+        item,
+        source,
+        include_media_streams,
+        strm_resolver_available,
+        include_chapters,
+        None,
+    )
+}
+
+fn emby_media_source_json_for_item_with_chapters(
+    item: &CatalogItem,
+    source: &crate::application::catalog::CatalogSource,
+    include_media_streams: bool,
+    strm_resolver_available: bool,
+    include_chapters: bool,
+    chapters_by_source: Option<&HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
+) -> Value {
     let media_source_path = emby_safe_media_source_path(item, source);
     emby_media_source_json_with_path(
         &item.id,
@@ -1184,6 +1325,7 @@ pub(in super::super) fn emby_media_source_json_for_item(
         include_media_streams,
         strm_resolver_available,
         include_chapters,
+        chapters_by_source,
     )
 }
 
@@ -1204,6 +1346,7 @@ pub(in super::super) fn emby_media_source_json_with_resolver_and_chapters(
         include_media_streams,
         strm_resolver_available,
         include_chapters,
+        None,
     )
 }
 
@@ -1214,6 +1357,7 @@ fn emby_media_source_json_with_path(
     include_media_streams: bool,
     strm_resolver_available: bool,
     include_chapters: bool,
+    chapters_by_source: Option<&HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
 ) -> Value {
     let public_item_id = emby_public_id(item_id);
     let strm_target_kind = (source.source_kind == "STRM_URL").then(|| {
@@ -1308,7 +1452,7 @@ fn emby_media_source_json_with_path(
     if include_chapters && let Value::Object(object) = &mut value {
         object.insert(
             "Chapters".to_owned(),
-            Value::Array(source.chapters.iter().map(emby_chapter_json).collect()),
+            Value::Array(emby_source_chapters_json(source, chapters_by_source)),
         );
     }
     if include_media_streams && let Value::Object(object) = &mut value {
@@ -1462,25 +1606,64 @@ pub(in super::super) fn emby_signed_direct_stream_url_parts(
     Some(url)
 }
 
-pub(in super::super) fn emby_chapter_json(
-    chapter: &crate::application::catalog::CatalogChapter,
+fn emby_chapter_parts_json(
+    start_position_ticks: i64,
+    name: Option<&str>,
+    marker_type: &str,
+    chapter_index: i64,
 ) -> Value {
     let mut value = json!({
-        "StartPositionTicks": chapter.start_position_ticks,
-        "MarkerType": match chapter.marker_type.as_str() {
+        "StartPositionTicks": start_position_ticks,
+        "MarkerType": match marker_type {
             "INTRO_START" => "IntroStart",
             "INTRO_END" => "IntroEnd",
             "CREDITS_START" => "CreditsStart",
             _ => "Chapter",
         },
-        "ChapterIndex": chapter.chapter_index,
+        "ChapterIndex": chapter_index,
     });
-    if let Some(name) = chapter.name.as_deref().filter(|name| !name.is_empty())
+    if let Some(name) = name.filter(|name| !name.is_empty())
         && let Value::Object(object) = &mut value
     {
         object.insert("Name".to_owned(), json!(name));
     }
     value
+}
+
+fn emby_source_chapters_json(
+    source: &crate::application::catalog::CatalogSource,
+    chapters_by_source: Option<&HashMap<String, Vec<crate::storage::StoredMediaChapter>>>,
+) -> Vec<Value> {
+    match chapters_by_source {
+        Some(by_source) => by_source
+            .get(&source.id)
+            .map(|chapters| {
+                chapters
+                    .iter()
+                    .map(|chapter| {
+                        emby_chapter_parts_json(
+                            chapter.start_position_ticks,
+                            chapter.name.as_deref(),
+                            &chapter.marker_type,
+                            chapter.chapter_index,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => source.chapters.iter().map(emby_chapter_json).collect(),
+    }
+}
+
+pub(in super::super) fn emby_chapter_json(
+    chapter: &crate::application::catalog::CatalogChapter,
+) -> Value {
+    emby_chapter_parts_json(
+        chapter.start_position_ticks,
+        chapter.name.as_deref(),
+        &chapter.marker_type,
+        chapter.chapter_index,
+    )
 }
 
 pub(in super::super) fn is_http_strm_target(value: &str) -> bool {

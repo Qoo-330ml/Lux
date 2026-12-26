@@ -621,15 +621,19 @@ pub(in super::super) async fn emby_item_response(
             .await
         }
         Some(item) if resolved_from_media_source_id => {
-            let unplayed_item_count = match emby_unplayed_episode_count(
-                catalog,
-                &principal.user_id_string(),
-                &item,
-            )
-            .await
-            {
-                Ok(count) => count,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            let field_set = EmbyFieldSet::parse(response_fields.as_deref());
+            let user_id = principal.user_id_string();
+            let item_slice = std::slice::from_ref(&item);
+            let (unplayed_item_count, strm_paths) = match tokio::try_join!(
+                async {
+                    emby_unplayed_episode_count(catalog, &user_id, &item)
+                        .await
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                },
+                load_emby_strm_item_paths(catalog, item_slice, field_set.includes(EmbyField::Path)),
+            ) {
+                Ok(result) => result,
+                Err(status) => return status.into_response(),
             };
             let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
                 &item,
@@ -639,57 +643,67 @@ pub(in super::super) async fn emby_item_response(
                     nfo: None,
                     can_download,
                     can_delete,
-                    field_set: EmbyFieldSet::parse(response_fields.as_deref()),
+                    field_set,
                     primary_image_aspect_ratio: None,
                     include_top_level_media_streams: true,
                     unplayed_item_count,
+                    image_tags: None,
+                    chapters_by_source: None,
                 },
             );
-            if emby_apply_strm_item_paths(
-                catalog,
-                std::slice::from_ref(&item),
+            emby_apply_strm_item_paths(
+                item_slice,
+                &strm_paths,
                 std::slice::from_mut(&mut item_json),
-            )
-            .await
-            .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
+            );
             Json(item_json).into_response()
         }
-        Some(mut item) => {
+        Some(item) => {
             let database = state.database();
             let work_plan = emby_item_detail_work_plan(fields);
-            if work_plan.populate_image_tags
-                && catalog
-                    .populate_image_tags(std::slice::from_mut(&mut item))
-                    .await
-                    .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
+            let field_set = EmbyFieldSet::parse(response_fields.as_deref());
             let user_id = principal.user_id_string();
-            let (nfo, user_state, aspect_ratio, actors, unplayed_item_count) = tokio::join!(
+            let item_slice = std::slice::from_ref(&item);
+            let (
+                stored_image_tags,
+                nfo,
+                user_state,
+                aspect_ratio,
+                actors,
+                unplayed_item_count,
+                strm_paths,
+            ) = match tokio::try_join!(
                 async {
-                    if work_plan.read_nfo {
+                    if work_plan.populate_image_tags {
+                        load_emby_item_image_tags(database, item_slice)
+                            .await
+                            .map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    Ok::<_, StatusCode>(if work_plan.read_nfo {
                         read_local_nfo_details(state, &item.id).await
                     } else {
                         None
-                    }
+                    })
                 },
-                database.find_user_item_state(&user_id, &item.id),
                 async {
-                    if work_plan.read_primary_image_aspect_ratio {
+                    database
+                        .find_user_item_state(&user_id, &item.id)
+                        .await
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                },
+                async {
+                    Ok::<_, StatusCode>(if work_plan.read_primary_image_aspect_ratio {
                         emby_primary_image_aspect_ratio(state, principal, &item.id).await
                     } else {
                         None
-                    }
+                    })
                 },
                 async {
-                    if !work_plan.read_people {
-                        return Vec::new();
-                    }
-                    {
+                    Ok::<_, StatusCode>(if work_plan.read_people {
                         let people = state.people();
                         match people.list_item_actors(&item.id).await {
                             Ok(actors) => actors,
@@ -702,17 +716,19 @@ pub(in super::super) async fn emby_item_response(
                                 Vec::new()
                             }
                         }
-                    }
+                    } else {
+                        Vec::new()
+                    })
                 },
-                emby_unplayed_episode_count(catalog, &user_id, &item),
-            );
-            let user_state = match user_state {
-                Ok(state) => state,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            let unplayed_item_count = match unplayed_item_count {
-                Ok(count) => count,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                async {
+                    emby_unplayed_episode_count(catalog, &user_id, &item)
+                        .await
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                },
+                load_emby_strm_item_paths(catalog, item_slice, field_set.includes(EmbyField::Path)),
+            ) {
+                Ok(result) => result,
+                Err(status) => return status.into_response(),
             };
             let mut item_json = emby_catalog_item_json_with_state_and_aspect_ratio(
                 &item,
@@ -722,22 +738,21 @@ pub(in super::super) async fn emby_item_response(
                     nfo: nfo.as_ref(),
                     can_download,
                     can_delete,
-                    field_set: EmbyFieldSet::parse(response_fields.as_deref()),
+                    field_set,
                     primary_image_aspect_ratio: aspect_ratio,
                     include_top_level_media_streams: true,
                     unplayed_item_count,
+                    image_tags: stored_image_tags
+                        .as_ref()
+                        .map(|tags| EmbyItemImageTags::from_item_and_stored(&item, tags)),
+                    chapters_by_source: None,
                 },
             );
-            if emby_apply_strm_item_paths(
-                catalog,
-                std::slice::from_ref(&item),
+            emby_apply_strm_item_paths(
+                item_slice,
+                &strm_paths,
                 std::slice::from_mut(&mut item_json),
-            )
-            .await
-            .is_err()
-            {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
+            );
             if work_plan.read_people
                 && let Value::Object(object) = &mut item_json
             {
