@@ -146,7 +146,6 @@ fn lux_tag_names(body: &Value) -> Vec<&str> {
 }
 
 struct Fixture {
-    database: Database,
     admin_token: String,
     viewer_token: String,
     admin_cookie: String,
@@ -222,11 +221,7 @@ impl Fixture {
         let web_auth = WebAuthService::new(database.clone())?;
         let emby_auth = EmbyAuthService::new(database.clone())?;
         let app = app_with_state(AppState::ready(
-            config,
-            database.clone(),
-            setup,
-            web_auth,
-            emby_auth,
+            config, database, setup, web_auth, emby_auth,
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -238,7 +233,6 @@ impl Fixture {
         let admin_cookie = web_login(&client, &base_url, "admin", "correct password").await?;
         let viewer_cookie = web_login(&client, &base_url, "viewer", "viewer password").await?;
         Ok(Self {
-            database,
             admin_token,
             viewer_token,
             admin_cookie,
@@ -295,18 +289,33 @@ impl Fixture {
         &self,
         rating_system: &str,
         maximum_rating: &str,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO user_content_restrictions
-             (user_id, rating_system, maximum_rating, allow_unrated)
-             VALUES (?, ?, ?, 0)",
-        )
-        .bind(&self.viewer_id)
-        .bind(rating_system)
-        .bind(maximum_rating)
-        .execute(self.database.pool())
-        .await
-        .map(|_| ())
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let admin_csrf = self
+            .admin_cookie
+            .split(';')
+            .map(str::trim)
+            .find_map(|part| part.strip_prefix("lux_csrf="))
+            .ok_or("missing lux_csrf cookie")?;
+        let response = self
+            .client
+            .put(format!(
+                "{}/api/v1/admin/users/{}/content-restrictions",
+                self.base_url, self.viewer_id
+            ))
+            .header(reqwest::header::COOKIE, &self.admin_cookie)
+            .header("x-csrf-token", admin_csrf)
+            .json(&json!({
+                "expectedVersion": 0,
+                "ratingSystem": rating_system,
+                "maximumRating": maximum_rating,
+                "allowUnrated": false,
+                "allowedTags": [],
+                "blockedTags": []
+            }))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        Ok(())
     }
 }
 

@@ -992,13 +992,7 @@ impl CatalogService {
             .library_scope_for_principal(principal, library_id)
             .await?;
         let user_id = principal.user_id_string();
-        // Direct read kept here because `tests/emby/emby_filter_metadata.rs` inserts into
-        // `user_content_restrictions` via raw SQL between consecutive `/OfficialRatings` calls.
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database.user_content_restrictions(&user_id).await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         let no_values: [String; 0] = [];
         let query = CatalogFilterQuery {
             library_ids: &library_ids,
@@ -1057,13 +1051,7 @@ impl CatalogService {
             .library_scope_for_principal(principal, library_id)
             .await?;
         let user_id = principal.user_id_string();
-        // Direct read kept here because `tests/emby/emby_filter_metadata.rs` inserts into
-        // `user_content_restrictions` via raw SQL between consecutive `/Tags` calls.
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database.user_content_restrictions(&user_id).await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         let offset = offset.max(0);
         let limit = clamped_tags_page_limit(limit);
         let no_values: [String; 0] = [];

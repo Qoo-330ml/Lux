@@ -697,15 +697,33 @@ async fn lux_similar_excludes_items_blocked_by_content_restrictions()
 -> Result<(), Box<dyn std::error::Error>> {
     let harness = start_server().await?;
     // The viewer may watch up to PG-13 and unrated items are not allowed; every relevant item has
-    // an index row, and Charlie is the only one above the limit.
-    sqlx::query(
-        "INSERT INTO user_content_restrictions
-         (user_id, rating_system, maximum_rating, allow_unrated)
-         VALUES (?, 'MPA', 'PG-13', 0)",
-    )
-    .bind(&harness.viewer_id)
-    .execute(harness.database.pool())
-    .await?;
+    // an index row, and Charlie is the only one above the limit. Set the policy through the admin
+    // API so the live server's access-change epochs invalidate the cached viewer restriction policy.
+    let admin_csrf = harness
+        .admin_cookie
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix("lux_csrf="))
+        .ok_or("missing lux_csrf cookie")?;
+    let update = harness
+        .client
+        .put(format!(
+            "{}/api/v1/admin/users/{}/content-restrictions",
+            harness.base_url, harness.viewer_id
+        ))
+        .header(COOKIE, &harness.admin_cookie)
+        .header("x-csrf-token", admin_csrf)
+        .json(&json!({
+            "expectedVersion": 0,
+            "ratingSystem": "MPA",
+            "maximumRating": "PG-13",
+            "allowUnrated": false,
+            "allowedTags": [],
+            "blockedTags": []
+        }))
+        .send()
+        .await?;
+    assert_eq!(update.status(), reqwest::StatusCode::OK);
     for (item_id, certification) in [
         ("sim-movie-source", "PG"),
         ("sim-movie-alpha", "PG"),
