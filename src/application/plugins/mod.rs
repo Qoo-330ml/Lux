@@ -1114,6 +1114,13 @@ impl From<StorageError> for PluginServiceError {
     }
 }
 
+impl PluginService {
+    /// Persists any pending debounced provider response cache entries during shutdown.
+    pub(crate) async fn flush_provider_cache(&self) {
+        self.provider_cache.flush().await;
+    }
+}
+
 pub mod host_api;
 pub use host_api::PluginTaskProgressSnapshot;
 mod catalog_and_install;

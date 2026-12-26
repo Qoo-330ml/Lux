@@ -219,9 +219,44 @@ impl PluginService {
     /// Fetches the danmaku XML of one episode through the enabled plugin (ADR-052 P4).
     ///
     /// The same byte budget and structural XML rules as `danmaku.match` apply, and nothing is
-    /// written here: the plugin payload is decoded and validated with `validate_danmaku_xml`
-    /// before it is returned, and callers still own persistence.
+    /// written here: the plugin payload is decoded and validated with `validate_danmaku_xml` on a
+    /// blocking worker before it is returned, and callers still own persistence.
     pub async fn fetch_danmaku(
+        &self,
+        provider: Option<&str>,
+        episode_id: &str,
+    ) -> Result<DanmakuFetchResult, PluginServiceError> {
+        let result = self.fetch_danmaku_raw(provider, episode_id).await?;
+        tokio::task::spawn_blocking(move || {
+            result
+                .decode_xml()
+                .map_err(|_| PluginServiceError::InvalidResponse)?;
+            Ok::<_, PluginServiceError>(result)
+        })
+        .await
+        .map_err(|_| PluginServiceError::InvalidResponse)?
+    }
+
+    /// Fetches, base64-decodes, validates, and SHA-256 fingerprints one episode's danmaku XML in a
+    /// single `spawn_blocking` pass so manual-match workers never decode or parse the XML twice.
+    pub(crate) async fn fetch_danmaku_xml_and_fingerprint(
+        &self,
+        provider: Option<&str>,
+        episode_id: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), PluginServiceError> {
+        let result = self.fetch_danmaku_raw(provider, episode_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let xml = result
+                .decode_xml()
+                .map_err(|_| PluginServiceError::InvalidResponse)?;
+            let digest = crate::application::danmaku::fingerprint(&xml);
+            Ok((xml, digest))
+        })
+        .await
+        .map_err(|_| PluginServiceError::InvalidResponse)?
+    }
+
+    async fn fetch_danmaku_raw(
         &self,
         provider: Option<&str>,
         episode_id: &str,
@@ -242,12 +277,7 @@ impl PluginService {
         let value = self
             .call_danmaku_rpc(&plugin_id, DANMAKU_FETCH_METHOD, params)
             .await?;
-        let result = DanmakuFetchResult::from_value(value)
-            .map_err(|_| PluginServiceError::InvalidResponse)?;
-        result
-            .decode_xml()
-            .map_err(|_| PluginServiceError::InvalidResponse)?;
-        Ok(result)
+        DanmakuFetchResult::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)
     }
 
     /// Resolves the enabled danmaku plugin and proves it may serve a manual-match RPC.

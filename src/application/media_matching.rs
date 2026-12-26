@@ -46,29 +46,29 @@ pub(crate) fn parse_media_name_with_variant_suffix(
         strip_source_variant_suffix(&stem_without_provider_ids)
     };
     let normalized = normalize_separators(&stem_without_source_variant);
-    let words = normalized.split_whitespace().collect::<Vec<_>>();
-    if words.is_empty() {
+    let tokens = tokenize_media_words(&normalized);
+    if tokens.is_empty() {
         return None;
     }
-    let production_year = words.iter().find_map(|word| parse_year(word));
-    let (season, episode) = extract_sequence(&normalized);
+    let production_year = tokens.iter().find_map(|word| parse_year(word));
+    let (season, episode) = extract_sequence_from_tokens(&tokens);
     let has_source_variant = source_variant.is_some();
-    let edition_name = source_variant.or_else(|| parse_edition_name(&words));
-    let quality_label = parse_quality_label(&words);
-    let title_input = if matches!(kind, MediaKind::Movie) {
+    let edition_name = source_variant.or_else(|| parse_edition_name(&tokens));
+    let quality_label = parse_quality_label(&tokens);
+    let title_tokens = if matches!(kind, MediaKind::Movie) {
         production_year
             .and_then(|year| {
-                words
+                tokens
                     .iter()
-                    .position(|word| *word == year.to_string())
-                    .map(|index| words[..index].join(" "))
+                    .position(|word| parse_year(word) == Some(year))
+                    .filter(|index| *index > 0)
+                    .map(|index| &tokens[..index])
             })
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| normalized.clone())
+            .unwrap_or(&tokens)
     } else {
-        normalized.clone()
+        &tokens
     };
-    let mut title = clean_title_with_metadata(&title_input, production_year, season, episode);
+    let mut title = clean_title_from_tokens(title_tokens, production_year, season, episode);
     if title.is_empty() {
         return None;
     }
@@ -176,9 +176,10 @@ pub fn has_source_variant_marker(input: &str) -> bool {
 pub fn clean_title(value: &str) -> String {
     let (value_without_source_variant, _) = strip_source_variant_suffix(value);
     let normalized = normalize_separators(&value_without_source_variant);
-    let production_year = normalized.split_whitespace().find_map(parse_year);
-    let (season, episode) = extract_sequence(&normalized);
-    clean_title_with_metadata(&normalized, production_year, season, episode)
+    let tokens = tokenize_media_words(&normalized);
+    let production_year = tokens.iter().find_map(|word| parse_year(word));
+    let (season, episode) = extract_sequence_from_tokens(&tokens);
+    clean_title_from_tokens(&tokens, production_year, season, episode)
 }
 
 pub fn title_candidates(title: &str) -> Vec<String> {
@@ -213,8 +214,123 @@ pub fn title_candidates(title: &str) -> Vec<String> {
     if !latin.is_empty() && latin != title {
         candidates.push(latin);
     }
-    candidates.dedup();
-    candidates
+    dedup_preserving_order(candidates)
+}
+
+fn dedup_preserving_order(values: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::with_capacity(values.len());
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
+}
+
+#[cfg(test)]
+pub(crate) fn levenshtein(left: &[char], right: &[char]) -> usize {
+    levenshtein_bounded(left, right, usize::MAX).unwrap_or_else(|| left.len().max(right.len()))
+}
+
+pub(crate) fn levenshtein_bounded<'a>(
+    mut left: &'a [char],
+    mut right: &'a [char],
+    max_distance: usize,
+) -> Option<usize> {
+    if left.len().abs_diff(right.len()) > max_distance {
+        return None;
+    }
+
+    let common_prefix = left
+        .iter()
+        .zip(right.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    left = &left[common_prefix..];
+    right = &right[common_prefix..];
+
+    let common_suffix = left
+        .iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    left = &left[..left.len() - common_suffix];
+    right = &right[..right.len() - common_suffix];
+
+    if left.is_empty() {
+        return (right.len() <= max_distance).then_some(right.len());
+    }
+    if right.is_empty() {
+        return (left.len() <= max_distance).then_some(left.len());
+    }
+    if left.len() < right.len() {
+        std::mem::swap(&mut left, &mut right);
+    }
+    if left.len() - right.len() > max_distance {
+        return None;
+    }
+
+    let mut row = (0..=right.len()).collect::<Vec<_>>();
+    for (left_index, left_character) in left.iter().enumerate() {
+        let mut prev_diag = row[0];
+        row[0] = left_index + 1;
+        let mut row_min = row[0];
+        for (right_index, right_character) in right.iter().enumerate() {
+            let upper = row[right_index + 1];
+            let cost = if left_character == right_character {
+                prev_diag
+            } else {
+                1 + prev_diag.min(upper).min(row[right_index])
+            };
+            prev_diag = upper;
+            row[right_index + 1] = cost;
+            if cost < row_min {
+                row_min = cost;
+            }
+        }
+        if row_min > max_distance {
+            return None;
+        }
+    }
+    let distance = row[right.len()];
+    (distance <= max_distance).then_some(distance)
+}
+
+#[cfg(test)]
+pub(crate) fn similarity_percent(left: &str, right: &str) -> u8 {
+    similarity_percent_at_least(left, right, 0)
+}
+
+pub(crate) fn similarity_percent_at_least(left: &str, right: &str, min_percent: u8) -> u8 {
+    if left == right {
+        return 100;
+    }
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
+    let max_length = left_len.max(right_len);
+    if max_length == 0 {
+        return 100;
+    }
+    let max_distance = if min_percent == 0 {
+        max_length
+    } else {
+        let max_drop = usize::from(100_u8.saturating_sub(min_percent));
+        max_length
+            .saturating_mul(max_drop.saturating_add(1))
+            .saturating_sub(1)
+            / 100
+    };
+    if left_len.abs_diff(right_len) > max_distance {
+        return 0;
+    }
+    let left_chars = left.chars().collect::<Vec<_>>();
+    let right_chars = right.chars().collect::<Vec<_>>();
+    let Some(distance) = levenshtein_bounded(&left_chars, &right_chars, max_distance) else {
+        return 0;
+    };
+    let similarity = 100_usize.saturating_sub(distance.saturating_mul(100) / max_length);
+    u8::try_from(similarity).unwrap_or(0)
 }
 
 pub fn normalize_title(value: &str) -> String {
@@ -284,38 +400,63 @@ fn is_group_closing_delimiter(value: char) -> bool {
 }
 
 fn parse_year(word: &str) -> Option<i32> {
-    let characters = word.chars().collect::<Vec<_>>();
-    parse_year_chars(&characters)
+    let bytes = word.as_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let year = word.parse::<i32>().ok()?;
+    (1900..=2099).contains(&year).then_some(year)
 }
 
 fn parse_year_chars(characters: &[char]) -> Option<i32> {
     if characters.len() != 4 || !characters.iter().all(char::is_ascii_digit) {
         return None;
     }
-    let year = characters.iter().collect::<String>().parse::<i32>().ok()?;
+    let mut year = 0_i32;
+    for character in characters {
+        year = year * 10 + i32::from((*character as u8) - b'0');
+    }
     (1900..=2099).contains(&year).then_some(year)
 }
 
-fn extract_sequence(value: &str) -> (Option<u32>, Option<u32>) {
-    let words = value
-        .replace('第', " 第 ")
-        .replace('季', " 季 ")
-        .replace('集', " 集 ")
-        .replace('话', " 话 ")
-        .replace('話', " 話 ")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    for (index, word) in words.iter().enumerate() {
+fn is_cjk_sequence_marker(character: char) -> bool {
+    matches!(character, '第' | '季' | '集' | '话' | '話')
+}
+
+fn tokenize_media_words(value: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut token_start: Option<usize> = None;
+    for (byte_index, character) in value.char_indices() {
+        if character.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                tokens.push(&value[start..byte_index]);
+            }
+        } else if is_cjk_sequence_marker(character) {
+            if let Some(start) = token_start.take() {
+                tokens.push(&value[start..byte_index]);
+            }
+            tokens.push(&value[byte_index..byte_index + character.len_utf8()]);
+        } else if token_start.is_none() {
+            token_start = Some(byte_index);
+        }
+    }
+    if let Some(start) = token_start {
+        tokens.push(&value[start..]);
+    }
+    tokens
+}
+
+fn extract_sequence_from_tokens(words: &[&str]) -> (Option<u32>, Option<u32>) {
+    for (index, &word) in words.iter().enumerate() {
         if let Some((season, episode)) = parse_compact_sequence(word) {
             return (Some(season), Some(episode));
         }
         if word == "第" {
             let number = words.get(index + 1).and_then(|value| value.parse().ok());
-            match words.get(index + 2).map(String::as_str) {
+            match words.get(index + 2).copied() {
                 Some("季") => {
                     let episode = (index + 3..words.len()).find_map(|position| {
-                        (words.get(position).map(String::as_str) == Some("第"))
+                        (words.get(position).copied() == Some("第"))
                             .then(|| words.get(position + 1).and_then(|value| value.parse().ok()))
                             .flatten()
                     });
@@ -342,28 +483,23 @@ fn parse_compact_sequence(value: &str) -> Option<(u32, u32)> {
     Some((season, episode))
 }
 
-fn clean_title_with_metadata(
-    value: &str,
+fn clean_title_from_tokens(
+    words: &[&str],
     production_year: Option<i32>,
     season: Option<u32>,
     episode: Option<u32>,
 ) -> String {
-    let words = value
-        .replace('第', " 第 ")
-        .replace('季', " 季 ")
-        .replace('集', " 集 ")
-        .replace('话', " 话 ")
-        .replace('話', " 話 ")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let mut result = Vec::new();
+    let episode_marker = match (season, episode) {
+        (Some(season), Some(episode)) => Some(format!("S{season:02}E{episode:02}")),
+        _ => None,
+    };
+    let mut result = Vec::with_capacity(words.len());
     let mut skip_chinese_number = false;
-    for word in words {
-        if parse_compact_sequence(&word).is_some() {
+    for &word in words {
+        if parse_compact_sequence(word).is_some() {
             continue;
         }
-        if word == "第" || matches!(word.as_str(), "季" | "集" | "话" | "話") {
+        if word == "第" || matches!(word, "季" | "集" | "话" | "話") {
             skip_chinese_number = word == "第";
             continue;
         }
@@ -372,11 +508,11 @@ fn clean_title_with_metadata(
             continue;
         }
         skip_chinese_number = false;
-        if production_year.is_some_and(|year| word == year.to_string())
-            || is_technical_word(&word)
-            || (season.is_some()
-                && episode.is_some()
-                && word == format_episode_marker(&season, &episode))
+        if (production_year.is_some() && parse_year(word) == production_year)
+            || is_technical_word(word)
+            || episode_marker
+                .as_deref()
+                .is_some_and(|marker| word == marker)
         {
             continue;
         }
@@ -385,16 +521,21 @@ fn clean_title_with_metadata(
     result.join(" ")
 }
 
-fn format_episode_marker(season: &Option<u32>, episode: &Option<u32>) -> String {
-    match (season, episode) {
-        (Some(season), Some(episode)) => format!("S{season:02}E{episode:02}"),
-        _ => String::new(),
-    }
-}
-
 fn is_technical_word(value: &str) -> bool {
-    let normalized = value.to_ascii_lowercase().replace(' ', "");
-    if is_multi_part_marker(&normalized) {
+    let mut stack = [0_u8; 32];
+    let mut owned = None;
+    let normalized: &str = if value.len() <= stack.len() && !value.as_bytes().contains(&b' ') {
+        let bytes = value.as_bytes();
+        for (slot, &byte) in stack[..bytes.len()].iter_mut().zip(bytes) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack[..bytes.len()]).unwrap_or(value)
+    } else {
+        owned
+            .insert(value.to_ascii_lowercase().replace(' ', ""))
+            .as_str()
+    };
+    if is_multi_part_marker(normalized) {
         return true;
     }
     if normalized == "h"
@@ -405,7 +546,7 @@ fn is_technical_word(value: &str) -> bool {
         return normalized == "h" || normalized == "264" || normalized == "265";
     }
     matches!(
-        normalized.as_str(),
+        normalized,
         "4k" | "8k"
             | "uhd"
             | "2160p"
@@ -583,7 +724,9 @@ fn is_cjk(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MediaKind, parse_media_name, parse_media_name_with_variant_suffix, split_part_marker,
+        MediaKind, dedup_preserving_order, levenshtein, levenshtein_bounded, parse_media_name,
+        parse_media_name_with_variant_suffix, similarity_percent, similarity_percent_at_least,
+        split_part_marker, tokenize_media_words,
     };
 
     #[test]
@@ -619,5 +762,67 @@ mod tests {
             .expect("unpaired filename stays a movie");
         assert_eq!(unpaired.title, "ADN 610 C");
         assert_eq!(unpaired.edition_name, None);
+    }
+
+    #[test]
+    fn shared_levenshtein_trims_prefix_suffix_and_prunes_by_bound() {
+        let chars = |value: &str| value.chars().collect::<Vec<_>>();
+        assert_eq!(levenshtein(&chars(""), &chars("")), 0);
+        assert_eq!(levenshtein(&chars("matrix"), &chars("matrix")), 0);
+        assert_eq!(levenshtein(&chars("kitten"), &chars("sitting")), 3);
+        assert_eq!(
+            levenshtein(&chars("prefix-abc-suffix"), &chars("prefix-axc-suffix")),
+            1
+        );
+        assert_eq!(levenshtein(&chars("流浪地球"), &chars("流浪地球2")), 1);
+
+        assert_eq!(
+            levenshtein_bounded(&chars("kitten"), &chars("sitting"), 3),
+            Some(3)
+        );
+        assert_eq!(
+            levenshtein_bounded(&chars("kitten"), &chars("sitting"), 2),
+            None
+        );
+        // O(1) length-difference pruning rejects distant lengths immediately.
+        assert_eq!(
+            levenshtein_bounded(&chars("short"), &chars("muchlongerstring"), 3),
+            None
+        );
+
+        assert_eq!(similarity_percent("thematrix", "thematrix"), 100);
+        assert_eq!(similarity_percent("thematrix", "thematrxx"), 89);
+        assert_eq!(
+            similarity_percent_at_least("thematrix", "thematrxx", 80),
+            89
+        );
+        assert_eq!(similarity_percent_at_least("thematrix", "thematrxx", 90), 0);
+        assert_eq!(similarity_percent_at_least("a", "abcdefghij", 70), 0);
+    }
+
+    #[test]
+    fn single_pass_tokenizer_handles_chinese_markers_and_order_preserving_dedup() {
+        assert_eq!(
+            tokenize_media_words("剧名第3季第12集 1080p"),
+            vec!["剧名", "第", "3", "季", "第", "12", "集", "1080p"]
+        );
+        let parsed = parse_media_name("三体第1季第02集.2023.1080p.WEB-DL.mkv", MediaKind::Episode)
+            .expect("single-pass chinese episode parses");
+        assert_eq!(parsed.title, "三体");
+        assert_eq!(parsed.production_year, Some(2023));
+        assert_eq!(parsed.season, Some(1));
+        assert_eq!(parsed.episode, Some(2));
+        assert_eq!(parsed.quality_label.as_deref(), Some("1080p"));
+
+        assert_eq!(
+            dedup_preserving_order(vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+                "alpha".to_owned(),
+                "gamma".to_owned(),
+                "beta".to_owned(),
+            ]),
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+        );
     }
 }

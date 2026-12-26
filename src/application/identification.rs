@@ -1,6 +1,9 @@
-use crate::application::scraper::{
-    ScraperError, ScraperGetRequest, ScraperItemType, ScraperProvider, ScraperSearchRequest,
-    ScraperSearchResult,
+use crate::application::{
+    media_matching::similarity_percent_at_least,
+    scraper::{
+        ScraperError, ScraperGetRequest, ScraperItemType, ScraperProvider, ScraperSearchRequest,
+        ScraperSearchResult,
+    },
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,7 +254,7 @@ fn score_candidate(
             let similarity = [candidate_title, candidate_original]
                 .into_iter()
                 .filter(|title| !title.is_empty())
-                .map(|title| similarity_percent(normalized_title, &title))
+                .map(|title| similarity_percent_at_least(normalized_title, &title, 70))
                 .max()
                 .unwrap_or(0);
             if similarity >= 85 {
@@ -291,41 +294,40 @@ fn release_year(value: Option<&str>) -> Option<i32> {
     (1800..=2200).contains(&year).then_some(year)
 }
 
-fn similarity_percent(left: &str, right: &str) -> u8 {
-    let left = left.chars().collect::<Vec<_>>();
-    let right = right.chars().collect::<Vec<_>>();
-    let max_length = left.len().max(right.len());
-    if max_length == 0 {
-        return 100;
-    }
-    let distance = levenshtein(&left, &right);
-    let similarity = 100_usize.saturating_sub(distance.saturating_mul(100) / max_length);
-    u8::try_from(similarity).unwrap_or(0)
-}
-
-fn levenshtein(left: &[char], right: &[char]) -> usize {
-    let mut previous = (0..=right.len()).collect::<Vec<_>>();
-    for (left_index, left_character) in left.iter().enumerate() {
-        let mut current = vec![left_index + 1; right.len() + 1];
-        for (right_index, right_character) in right.iter().enumerate() {
-            current[right_index + 1] = if left_character == right_character {
-                previous[right_index]
-            } else {
-                1 + previous[right_index]
-                    .min(previous[right_index + 1])
-                    .min(current[right_index])
-            };
-        }
-        previous = current;
-    }
-    previous[right.len()]
-}
-
 fn pending<C>(reason: IdentificationReason) -> IdentificationDecision<C> {
     IdentificationDecision {
         status: IdentificationStatus::Pending,
         candidate: None,
         score: 0,
         reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_title, score_candidate};
+    use crate::application::scraper::ScraperSearchResult;
+
+    #[test]
+    fn fuzzy_scoring_uses_shared_bounded_similarity_thresholds() {
+        let near_match = ScraperSearchResult {
+            title: Some("The Matrxx".to_owned()),
+            production_year: Some(1999),
+            ..ScraperSearchResult::default()
+        };
+        assert_eq!(
+            score_candidate(&normalize_title("The Matrix"), Some(1999), &near_match),
+            85
+        );
+
+        let distant_match = ScraperSearchResult {
+            title: Some("Completely Different Long Title".to_owned()),
+            production_year: Some(1999),
+            ..ScraperSearchResult::default()
+        };
+        assert_eq!(
+            score_candidate(&normalize_title("The Matrix"), Some(1999), &distant_match),
+            0
+        );
     }
 }

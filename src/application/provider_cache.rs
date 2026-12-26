@@ -26,7 +26,7 @@ const MAX_CACHE_ENTRIES: usize = 4096;
 /// worst-case cache RSS bounded even when plugins return large responses.
 const MAX_CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const NEGATIVE_ENTRY_BYTES: usize = 4;
-const CACHE_PERSIST_DEBOUNCE: Duration = Duration::from_secs(2);
+const CACHE_PERSIST_DEBOUNCE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(crate) struct ProviderResponseCache {
@@ -42,10 +42,10 @@ pub(crate) struct ProviderResponseCache {
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<String, CacheEntry>,
-    expiry_order: BTreeSet<(i64, String)>,
+    entries: HashMap<Arc<str>, CacheEntry>,
+    expiry_order: BTreeSet<(i64, Arc<str>)>,
     total_bytes: usize,
-    inflight: HashMap<String, Arc<Notify>>,
+    inflight: HashMap<Arc<str>, Arc<Notify>>,
     /// Bumped by `clear`; an owner that began before the clear must not write its result back.
     generation: u64,
     /// Per-provider equivalents of `generation`, bumped by `clear_provider`. Per-provider scoping
@@ -58,22 +58,23 @@ impl CacheState {
         key.len().saturating_add(entry.serialized_bytes)
     }
 
-    fn insert(&mut self, key: String, entry: CacheEntry) {
-        self.remove(&key);
+    fn insert(&mut self, key: impl Into<Arc<str>>, entry: CacheEntry) {
+        let key: Arc<str> = key.into();
+        self.remove(key.as_ref());
         self.total_bytes = self
             .total_bytes
-            .saturating_add(Self::entry_weight(&key, &entry));
-        self.expiry_order.insert((entry.expires_at, key.clone()));
+            .saturating_add(Self::entry_weight(key.as_ref(), &entry));
+        self.expiry_order
+            .insert((entry.expires_at, Arc::clone(&key)));
         self.entries.insert(key, entry);
     }
 
     fn remove(&mut self, key: &str) -> Option<CacheEntry> {
-        let entry = self.entries.remove(key)?;
+        let (stored_key, entry) = self.entries.remove_entry(key)?;
         self.total_bytes = self
             .total_bytes
-            .saturating_sub(Self::entry_weight(key, &entry));
-        self.expiry_order
-            .remove(&(entry.expires_at, key.to_owned()));
+            .saturating_sub(Self::entry_weight(stored_key.as_ref(), &entry));
+        self.expiry_order.remove(&(entry.expires_at, stored_key));
         Some(entry)
     }
 
@@ -94,7 +95,7 @@ impl CacheState {
             .collect::<Vec<_>>();
         let removed = keys.len();
         for key in keys {
-            self.remove(&key);
+            self.remove(key.as_ref());
         }
         removed
     }
@@ -111,25 +112,25 @@ impl CacheState {
             };
             if self
                 .entries
-                .get(&key)
+                .get(key.as_ref())
                 .is_some_and(|entry| entry.expires_at == expires_at)
-                && let Some(entry) = self.entries.remove(&key)
+                && let Some(entry) = self.entries.remove(key.as_ref())
             {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(Self::entry_weight(&key, &entry));
+                    .saturating_sub(Self::entry_weight(key.as_ref(), &entry));
                 removed += 1;
             }
         }
         removed
     }
 
-    fn evict_oldest(&mut self) -> Option<String> {
+    fn evict_oldest(&mut self) -> Option<Arc<str>> {
         while let Some((_, key)) = self.expiry_order.pop_first() {
-            if let Some(entry) = self.entries.remove(&key) {
+            if let Some(entry) = self.entries.remove(key.as_ref()) {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(Self::entry_weight(&key, &entry));
+                    .saturating_sub(Self::entry_weight(key.as_ref(), &entry));
                 return Some(key);
             }
         }
@@ -187,7 +188,7 @@ pub(crate) enum CacheLookup {
 
 pub(crate) struct CacheOwner {
     state: Arc<Mutex<CacheState>>,
-    key: String,
+    key: Arc<str>,
     generation: u64,
     provider_generation: u64,
     notify: Arc<Notify>,
@@ -201,7 +202,7 @@ impl CacheOwner {
 
     fn is_current(&self, state: &CacheState) -> bool {
         state.generation == self.generation
-            && state.provider_generation(&self.key) == self.provider_generation
+            && state.provider_generation(self.key.as_ref()) == self.provider_generation
     }
 
     fn release(&mut self) {
@@ -213,10 +214,10 @@ impl CacheOwner {
             let mut state = lock_state(&self.state);
             let owned = state
                 .inflight
-                .get(&self.key)
+                .get(self.key.as_ref())
                 .is_some_and(|current| Arc::ptr_eq(current, &self.notify));
             if owned {
-                state.inflight.remove(&self.key)
+                state.inflight.remove(self.key.as_ref())
             } else {
                 None
             }
@@ -253,6 +254,19 @@ impl ProviderResponseCache {
         }
     }
 
+    /// Returns a live, non-negative cached value without registering an in-flight owner.
+    pub(crate) async fn peek(&self, key: &str) -> Option<Arc<Value>> {
+        self.ensure_loaded().await;
+        let now = unix_now();
+        let state = lock_state(&self.state);
+        let entry = state.entries.get(key)?;
+        if entry.expires_at > now && !entry.negative {
+            Some(Arc::clone(&entry.value))
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn begin(&self, key: &str) -> CacheLookup {
         self.ensure_loaded().await;
         let now = unix_now();
@@ -272,13 +286,16 @@ impl ProviderResponseCache {
             waiter.as_mut().enable();
             return CacheLookup::Wait(waiter);
         }
+        let shared_key: Arc<str> = Arc::from(key);
         let notify = Arc::new(Notify::new());
-        state.inflight.insert(key.to_owned(), notify.clone());
+        state
+            .inflight
+            .insert(Arc::clone(&shared_key), notify.clone());
         let generation = state.generation;
-        let provider_generation = state.provider_generation(key);
+        let provider_generation = state.provider_generation(shared_key.as_ref());
         CacheLookup::Owner(CacheOwner {
             state: self.state.clone(),
-            key: key.to_owned(),
+            key: shared_key,
             generation,
             provider_generation,
             notify,
@@ -288,7 +305,8 @@ impl ProviderResponseCache {
 
     #[cfg(test)]
     pub(crate) async fn store_shared(&self, key: &str, value: Arc<Value>, ttl_seconds: i64) {
-        self.store_shared_inner(key, value, ttl_seconds, None).await;
+        self.store_shared_inner(Arc::from(key), value, ttl_seconds, None)
+            .await;
     }
 
     /// Stores a request result only if the cache was not cleared since the owner began.
@@ -302,13 +320,13 @@ impl ProviderResponseCache {
         value: Arc<Value>,
         ttl_seconds: i64,
     ) -> bool {
-        self.store_shared_inner(&owner.key, value, ttl_seconds, Some(owner))
+        self.store_shared_inner(Arc::clone(&owner.key), value, ttl_seconds, Some(owner))
             .await
     }
 
     async fn store_shared_inner(
         &self,
-        key: &str,
+        key: Arc<str>,
         value: Arc<Value>,
         ttl_seconds: i64,
         owner: Option<&CacheOwner>,
@@ -332,10 +350,10 @@ impl ProviderResponseCache {
                 return false;
             }
             state.remove_expired(unix_now());
-            state.remove(key);
+            state.remove(key.as_ref());
             state.evict_to_budget(MAX_CACHE_ENTRIES, MAX_CACHE_TOTAL_BYTES, incoming_bytes);
             state.insert(
-                key.to_owned(),
+                key,
                 CacheEntry {
                     value,
                     expires_at,
@@ -350,7 +368,8 @@ impl ProviderResponseCache {
 
     #[cfg(test)]
     pub(crate) async fn store_negative(&self, key: &str, ttl_seconds: i64) {
-        self.store_negative_inner(key, ttl_seconds, None).await;
+        self.store_negative_inner(Arc::from(key), ttl_seconds, None)
+            .await;
     }
 
     pub(crate) async fn store_negative_for_owner(
@@ -358,13 +377,13 @@ impl ProviderResponseCache {
         owner: &CacheOwner,
         ttl_seconds: i64,
     ) -> bool {
-        self.store_negative_inner(&owner.key, ttl_seconds, Some(owner))
+        self.store_negative_inner(Arc::clone(&owner.key), ttl_seconds, Some(owner))
             .await
     }
 
     async fn store_negative_inner(
         &self,
-        key: &str,
+        key: Arc<str>,
         ttl_seconds: i64,
         owner: Option<&CacheOwner>,
     ) -> bool {
@@ -381,10 +400,10 @@ impl ProviderResponseCache {
                 return false;
             }
             state.remove_expired(unix_now());
-            state.remove(key);
+            state.remove(key.as_ref());
             state.evict_to_budget(MAX_CACHE_ENTRIES, MAX_CACHE_TOTAL_BYTES, incoming_bytes);
             state.insert(
-                key.to_owned(),
+                key,
                 CacheEntry {
                     value: Arc::new(Value::Null),
                     expires_at,
@@ -437,20 +456,23 @@ impl ProviderResponseCache {
         if self.path.is_none() {
             return;
         }
+        self.persist_dirty.store(false, Ordering::Release);
         if !self.persist_now().await {
             tracing::warn!("provider response cache could not be persisted after it was cleared");
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn flush(&self) {
         if self.path.is_none() {
             return;
         }
+        if !self.persist_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         self.ensure_loaded().await;
-        self.persist_dirty.store(false, Ordering::Release);
-        self.persist_now().await;
-        if self.persist_dirty.load(Ordering::Acquire) {
+        if !self.persist_now().await {
+            self.persist_dirty.store(true, Ordering::Release);
+        } else if self.persist_dirty.load(Ordering::Acquire) {
             self.persist_notify.notify_one();
         }
     }
@@ -528,13 +550,16 @@ impl ProviderResponseCache {
         let state = Arc::clone(&self.state);
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            let now = unix_now();
             let snapshot = {
                 let guard = lock_state(&state);
-                guard
-                    .entries
-                    .iter()
-                    .map(|(key, entry)| (key.clone(), entry.clone()))
-                    .collect::<Vec<_>>()
+                let mut items = Vec::with_capacity(guard.entries.len());
+                for (key, entry) in &guard.entries {
+                    if entry.expires_at > now {
+                        items.push((Arc::clone(key), entry.clone()));
+                    }
+                }
+                items
             };
             write_cache_entries_to_disk(&path, &snapshot)
         })
@@ -543,7 +568,7 @@ impl ProviderResponseCache {
     }
 }
 
-struct PersistedCacheMap<'a>(&'a [(String, CacheEntry)]);
+struct PersistedCacheMap<'a>(&'a [(Arc<str>, CacheEntry)]);
 
 impl Serialize for PersistedCacheMap<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -552,13 +577,13 @@ impl Serialize for PersistedCacheMap<'_> {
     {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, entry) in self.0 {
-            map.serialize_entry(key, entry)?;
+            map.serialize_entry(key.as_ref(), entry)?;
         }
         map.end()
     }
 }
 
-fn load_cache_entries_from_disk(path: &Path) -> Option<Vec<(String, CacheEntry)>> {
+fn load_cache_entries_from_disk(path: &Path) -> Option<Vec<(Arc<str>, CacheEntry)>> {
     let file = std::fs::File::open(path).ok()?;
     let reader = std::io::BufReader::new(file);
     let entries = match serde_json::from_reader::<_, HashMap<String, CacheEntry>>(reader) {
@@ -581,7 +606,7 @@ fn load_cache_entries_from_disk(path: &Path) -> Option<Vec<(String, CacheEntry)>
                 serialized_value_size(entry.value.as_ref(), MAX_ENTRY_BYTES)?
             };
             entry.serialized_bytes = size;
-            Some((key, entry))
+            Some((Arc::<str>::from(key), entry))
         })
         .collect::<Vec<_>>();
     // Keep the freshest entries when trimming a persisted file down to the in-memory budget.
@@ -589,7 +614,7 @@ fn load_cache_entries_from_disk(path: &Path) -> Option<Vec<(String, CacheEntry)>
     Some(live)
 }
 
-fn write_cache_entries_to_disk(path: &Path, snapshot: &[(String, CacheEntry)]) -> bool {
+fn write_cache_entries_to_disk(path: &Path, snapshot: &[(Arc<str>, CacheEntry)]) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
@@ -745,14 +770,21 @@ mod tests {
             },
         );
         assert_eq!(state.expiry_order.len(), 3);
-        assert!(!state.expiry_order.contains(&(100, "stale".to_owned())));
+        assert!(
+            !state
+                .expiry_order
+                .contains(&(100, Arc::<str>::from("stale")))
+        );
         assert_eq!(state.remove_expired(200), 1);
         assert!(state.entries.contains_key("stale"));
         assert!(!state.entries.contains_key("expired"));
         assert!(state.entries.contains_key("live"));
         assert_eq!(
             state.expiry_order,
-            BTreeSet::from([(250, "stale".to_owned()), (300, "live".to_owned()),])
+            BTreeSet::from([
+                (250, Arc::<str>::from("stale")),
+                (300, Arc::<str>::from("live")),
+            ])
         );
     }
 
@@ -783,7 +815,7 @@ mod tests {
         assert!(state.entries.contains_key("later"));
         assert_eq!(
             state.expiry_order,
-            BTreeSet::from([(20, "later".to_owned())])
+            BTreeSet::from([(20, Arc::<str>::from("later"))])
         );
     }
 
@@ -1182,5 +1214,79 @@ mod tests {
             ),
             "streamed persist and blocking load must round-trip valid entries"
         );
+    }
+
+    #[tokio::test]
+    async fn flush_skips_disk_write_when_clean_and_persists_dirty_entries_before_debounce() {
+        let directory = tempfile::tempdir().expect("temporary cache directory");
+        let path = directory.path().join("provider-cache.json");
+        let resources = crate::observability::resources::ResourceMetrics::new();
+        let cache = ProviderResponseCache::new(Some(path.clone()));
+        cache.with_resource_metrics(resources.clone());
+
+        assert!(
+            super::CACHE_PERSIST_DEBOUNCE >= Duration::from_secs(15),
+            "debounce window should coalesce bursts over at least 15s"
+        );
+
+        // Clean flush does not touch disk or record a persist metric.
+        cache.flush().await;
+        assert!(!path.exists());
+        assert_eq!(
+            resources
+                .snapshot()
+                .await
+                .metadata
+                .counters
+                .get("cache.persist.success.count")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        let CacheLookup::Owner(owner) = cache.begin("org.lux.tmdb\nmetadata.get\n1").await else {
+            panic!("first lookup should own the key");
+        };
+        assert!(
+            cache
+                .store_shared_for_owner(&owner, Arc::new(json!({"id": 1})), 60)
+                .await
+        );
+        owner.finish();
+
+        // Explicit shutdown flush persists immediately without waiting for the 15s debounce.
+        cache.flush().await;
+        assert!(path.exists());
+        assert_eq!(
+            resources.snapshot().await.metadata.counters["cache.persist.success.count"],
+            1
+        );
+
+        // Second flush without new writes is a no-op.
+        cache.flush().await;
+        assert_eq!(
+            resources.snapshot().await.metadata.counters["cache.persist.success.count"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn peek_returns_live_positive_entries_and_ignores_negative_or_inflight_keys() {
+        let cache = ProviderResponseCache::new(None);
+        let CacheLookup::Owner(inflight) = cache.begin("inflight").await else {
+            panic!("first lookup should own inflight key");
+        };
+        assert!(cache.peek("inflight").await.is_none());
+        inflight.finish();
+
+        cache
+            .store_shared("positive", Arc::new(json!({"ok": true})), 60)
+            .await;
+        cache.store_negative("negative", 60).await;
+
+        let hit = cache.peek("positive").await.expect("positive peek hit");
+        assert_eq!(hit["ok"], true);
+        assert!(cache.peek("negative").await.is_none());
+        assert!(cache.peek("missing").await.is_none());
     }
 }

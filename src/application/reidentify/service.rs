@@ -1,4 +1,79 @@
 use super::*;
+use crate::{
+    application::candidates::{FillMissingPlanPrefetch, SelectionPrefetch},
+    storage::{StoredItemImage, StoredMediaMetadata, StoredMediaWritebackContext},
+};
+
+#[derive(Default)]
+struct ExpandedClaimBatchPrefetch {
+    base: ClaimBatchPrefetch,
+    active_metadata: Option<HashMap<String, StoredMediaMetadata>>,
+    image_policies: Option<HashMap<String, ImageSelectionPolicy>>,
+    indexed_images: Option<HashMap<String, Vec<StoredItemImage>>>,
+    writeback_contexts: Option<HashMap<String, StoredMediaWritebackContext>>,
+}
+
+#[derive(Default)]
+struct ExpandedItemPrefetch {
+    base: ItemPrefetch,
+    active_metadata: Option<StoredMediaMetadata>,
+    image_policy: Option<ImageSelectionPolicy>,
+    indexed_images: Option<Vec<StoredItemImage>>,
+    writeback_context: Option<StoredMediaWritebackContext>,
+}
+
+impl ExpandedClaimBatchPrefetch {
+    fn for_item(&self, item_id: &str) -> ExpandedItemPrefetch {
+        ExpandedItemPrefetch {
+            base: self.base.for_item(item_id),
+            active_metadata: self
+                .active_metadata
+                .as_ref()
+                .and_then(|rows| rows.get(item_id).cloned()),
+            image_policy: self
+                .image_policies
+                .as_ref()
+                .and_then(|policies| policies.get(item_id).copied()),
+            indexed_images: self
+                .indexed_images
+                .as_ref()
+                .map(|images| images.get(item_id).cloned().unwrap_or_default()),
+            writeback_context: self
+                .writeback_contexts
+                .as_ref()
+                .and_then(|contexts| contexts.get(item_id).cloned()),
+        }
+    }
+}
+
+struct RoleRefreshPrefetch<'a> {
+    image_policy: Option<ImageSelectionPolicy>,
+    writeback_context: Option<&'a StoredMediaWritebackContext>,
+    local_image_types: Option<std::collections::BTreeSet<String>>,
+    checked_primary_images: bool,
+    nfo_projection: Option<crate::application::nfo::LocalNfoProjection>,
+}
+
+struct RefreshItemCall<'a> {
+    options: RefreshItemOptions<'a>,
+    selection_prefetch: SelectionPrefetch<'a>,
+}
+
+fn should_enqueue_actor_enrichment(item_type: &str, actor_count: usize) -> bool {
+    actor_count > 0 && matches!(item_type, "MOVIE" | "SERIES")
+}
+
+fn candidate_json_has_actors(candidate_json: &str) -> bool {
+    serde_json::from_str::<Value>(candidate_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("actors")
+                .and_then(Value::as_array)
+                .map(|actors| !actors.is_empty())
+        })
+        .unwrap_or(false)
+}
 
 impl MetadataReidentifyService {
     pub(crate) async fn list_jobs(
@@ -17,6 +92,8 @@ impl MetadataReidentifyService {
         if let Some(dispatchers) = self.fill_missing_dispatchers.as_ref() {
             if let Some(workers) = dispatchers.shutdown().await {
                 let actor_enrichment = self.actor_enrichment.clone();
+                let scraper = self.scraper.clone();
+                let resolver = self.resolver.clone();
                 tokio::spawn(async move {
                     for worker in workers {
                         if let Err(error) = worker.await {
@@ -28,10 +105,18 @@ impl MetadataReidentifyService {
                         }
                     }
                     actor_enrichment.shutdown().await;
+                    scraper.flush_response_cache().await;
+                    if let Some(resolver) = resolver {
+                        resolver.flush_response_cache().await;
+                    }
                 });
             }
         } else {
             self.actor_enrichment.shutdown().await;
+        }
+        self.scraper.flush_response_cache().await;
+        if let Some(resolver) = &self.resolver {
+            resolver.flush_response_cache().await;
         }
     }
 
@@ -73,6 +158,9 @@ impl MetadataReidentifyService {
         resolver: Option<ScraperResolver>,
         selection: Option<MetadataSelectionService>,
     ) -> Self {
+        if let Some(selection) = selection.as_ref() {
+            selection.attach_lazy_hydration(scraper.clone(), resolver.clone());
+        }
         Self {
             candidates: MetadataCandidateService::new(database.clone()),
             selection,
@@ -559,6 +647,11 @@ impl MetadataReidentifyService {
         let Some(selection) = self.selection.as_ref() else {
             return Ok(());
         };
+        if let Some(kind) = self.database.find_media_item_kind(item_id).await?
+            && !matches!(kind.item_type.as_str(), "MOVIE" | "SERIES")
+        {
+            return Ok(());
+        }
         let candidate = self
             .database
             .find_metadata_candidate(item_id, candidate_id)
@@ -566,6 +659,9 @@ impl MetadataReidentifyService {
             .ok_or(MetadataReidentifyError::Selection(
                 MetadataSelectionError::CandidateNotFound,
             ))?;
+        if !candidate_json_has_actors(&candidate.candidate_json) {
+            return Ok(());
+        }
         let scrapers = self
             .providers_for_item(item_id, false, None)
             .await
@@ -842,11 +938,10 @@ impl MetadataReidentifyService {
                     self.resources
                         .record_metadata_stage("queue_wait", queue_wait);
                 }
-                // Two batch reads for the whole claim instead of two reads per item
-                // (`docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md` S4). The reads happen right
-                // after the claim and before any worker for this batch starts, so each item's
-                // snapshot still reflects everything earlier batches wrote to it.
-                let prefetch = self.prefetch_claimed_items(&item_ids, mode).await;
+                // Batch-read scraper configuration, attempt history, active metadata, image
+                // policies, indexed images, and writeback contexts once per claimed batch instead
+                // of repeating keyed queries for every claimed item.
+                let prefetch = self.prefetch_claimed_items_expanded(&item_ids, mode).await;
                 for (item_id, worker_permit) in item_ids.into_iter().zip(worker_permits) {
                     let service = self.clone();
                     let job_id = job_id.to_owned();
@@ -855,7 +950,13 @@ impl MetadataReidentifyService {
                     workers.spawn(async move {
                         let _worker_permit = worker_permit;
                         service
-                            .process_item(&job_id, &item_id, mode, job_library_name, &item_prefetch)
+                            .process_item_with_expanded_prefetch(
+                                &job_id,
+                                &item_id,
+                                mode,
+                                job_library_name,
+                                &item_prefetch,
+                            )
                             .await;
                     });
                 }
@@ -1014,6 +1115,7 @@ impl MetadataReidentifyService {
         Ok(false)
     }
 
+    #[cfg(test)]
     pub(super) async fn process_item(
         &self,
         job_id: &str,
@@ -1022,13 +1124,42 @@ impl MetadataReidentifyService {
         job_library_name: Option<Option<String>>,
         prefetch: &ItemPrefetch,
     ) {
+        let expanded = ExpandedItemPrefetch {
+            base: ItemPrefetch {
+                scraper_configuration: prefetch.scraper_configuration.clone(),
+                metadata_attempts: prefetch.metadata_attempts.clone(),
+            },
+            ..ExpandedItemPrefetch::default()
+        };
+        self.process_item_with_expanded_prefetch(
+            job_id,
+            item_id,
+            mode,
+            job_library_name,
+            &expanded,
+        )
+        .await;
+    }
+
+    async fn process_item_with_expanded_prefetch(
+        &self,
+        job_id: &str,
+        item_id: &str,
+        mode: MetadataRefreshMode,
+        job_library_name: Option<Option<String>>,
+        prefetch: &ExpandedItemPrefetch,
+    ) {
         let item_started = Instant::now();
         let mut item_title = None;
-        let result = match self
-            .database
-            .find_media_item_metadata_with_active_state(item_id)
-            .await
-        {
+        let item_lookup = match prefetch.active_metadata.clone() {
+            Some(item) => Ok(Some((item, true))),
+            None => {
+                self.database
+                    .find_media_item_metadata_with_active_state(item_id)
+                    .await
+            }
+        };
+        let result = match item_lookup {
             Ok(Some((item, false))) => {
                 item_title = Some(bounded_display_text(&item.title));
                 Ok(RefreshItemOutcome::SkippedInactive(0))
@@ -1043,13 +1174,18 @@ impl MetadataReidentifyService {
                 } else if item.title.trim().is_empty() {
                     Err(MetadataReidentifyError::InvalidSearch)
                 } else {
-                    let request_plan = if matches!(mode, MetadataRefreshMode::FillMissing) {
+                    let resolved_plan = if matches!(mode, MetadataRefreshMode::FillMissing) {
                         if let Some(selection) = self.selection.as_ref() {
                             selection
-                                .fill_missing_request_plan_for_current(
+                                .fill_missing_request_plan_for_current_with_prefetch(
                                     item_id,
                                     &item,
-                                    prefetch.metadata_attempts.as_ref(),
+                                    FillMissingPlanPrefetch {
+                                        metadata_attempts: prefetch.base.metadata_attempts.as_ref(),
+                                        image_policy: prefetch.image_policy,
+                                        indexed_images: prefetch.indexed_images.as_deref(),
+                                        writeback_context: prefetch.writeback_context.as_ref(),
+                                    },
                                 )
                                 .await
                                 .map_err(MetadataReidentifyError::Selection)
@@ -1060,38 +1196,62 @@ impl MetadataReidentifyService {
                     } else {
                         Ok(None)
                     };
-                    match request_plan {
-                        Ok(Some(plan))
+                    match resolved_plan {
+                        Ok(Some(resolved))
                             if matches!(mode, MetadataRefreshMode::FillMissing)
-                                && metadata_request_plan_is_complete(plan.requestable) =>
+                                && metadata_request_plan_is_complete(resolved.plan.requestable) =>
                         {
                             Ok(RefreshItemOutcome::Confirmed(0))
                         }
-                        Ok(request_plan) => {
+                        Ok(resolved_plan) => {
                             match self
                                 .providers_for_item(
                                     item_id,
                                     !matches!(mode, MetadataRefreshMode::Reidentify),
-                                    prefetch.scraper_configuration.as_ref(),
+                                    prefetch.base.scraper_configuration.as_ref(),
                                 )
                                 .await
                             {
                                 Ok(Some(providers)) => {
-                                    if matches!(mode, MetadataRefreshMode::FillMissing)
-                                        && let Some(plan) = request_plan
-                                    {
-                                        self.schedule_thumbnail_scraper_retry_if_needed(
-                                            item_id, plan,
-                                        )
-                                        .await;
-                                    }
-                                    self.refresh_with_scraper_roles(
+                                    let (
+                                        request_plan,
+                                        local_image_types,
+                                        checked_primary_images,
+                                        nfo_projection,
+                                    ) = match resolved_plan {
+                                        Some(resolved) => {
+                                            if matches!(mode, MetadataRefreshMode::FillMissing) {
+                                                self.schedule_thumbnail_scraper_retry_if_needed(
+                                                    item_id,
+                                                    resolved.plan,
+                                                )
+                                                .await;
+                                            }
+                                            (
+                                                Some(resolved.plan.requestable),
+                                                Some(resolved.local_image_types),
+                                                resolved.checked_primary_images,
+                                                resolved.nfo_projection,
+                                            )
+                                        }
+                                        None => (None, None, false, None),
+                                    };
+                                    self.refresh_with_scraper_roles_with_prefetch(
                                         job_id,
                                         item_id,
                                         &item,
                                         mode,
                                         &providers,
-                                        request_plan.map(|plan| plan.requestable),
+                                        request_plan,
+                                        RoleRefreshPrefetch {
+                                            image_policy: request_plan
+                                                .and_then(|plan| plan.image_policy)
+                                                .or(prefetch.image_policy),
+                                            writeback_context: prefetch.writeback_context.as_ref(),
+                                            local_image_types,
+                                            checked_primary_images,
+                                            nfo_projection,
+                                        },
                                     )
                                     .await
                                 }
@@ -1459,6 +1619,86 @@ impl MetadataReidentifyService {
         prefetch
     }
 
+    /// Reads the full per-batch metadata prefetch snapshot for claimed items: scraper
+    /// configurations, attempt history, active item metadata rows, library image policies,
+    /// indexed item images, and writeback contexts.
+    async fn prefetch_claimed_items_expanded(
+        &self,
+        item_ids: &[String],
+        mode: MetadataRefreshMode,
+    ) -> ExpandedClaimBatchPrefetch {
+        let mut prefetch = ExpandedClaimBatchPrefetch {
+            base: self.prefetch_claimed_items(item_ids, mode).await,
+            ..ExpandedClaimBatchPrefetch::default()
+        };
+        if item_ids.is_empty() {
+            return prefetch;
+        }
+        match self
+            .database
+            .list_active_media_item_metadata_by_ids(item_ids)
+            .await
+        {
+            Ok(rows) => prefetch.active_metadata = Some(rows),
+            Err(error) => tracing::warn!(
+                item_count = item_ids.len(),
+                %error,
+                "metadata refresh could not prefetch item metadata; reading it per item"
+            ),
+        }
+        if self.selection.is_some() {
+            match self
+                .database
+                .list_item_media_strategy_settings_by_ids(item_ids)
+                .await
+            {
+                Ok(strategies) => {
+                    let policies = strategies
+                        .into_iter()
+                        .map(|(item_id, (library_strategy, global_strategy))| {
+                            (
+                                item_id,
+                                ImageSelectionPolicy::from_json(
+                                    library_strategy.as_deref(),
+                                    global_strategy.as_deref(),
+                                ),
+                            )
+                        })
+                        .collect();
+                    prefetch.image_policies = Some(policies);
+                }
+                Err(error) => tracing::warn!(
+                    item_count = item_ids.len(),
+                    %error,
+                    "metadata refresh could not prefetch media strategies; reading them per item"
+                ),
+            }
+            match self
+                .database
+                .list_media_item_writeback_contexts_by_ids(item_ids)
+                .await
+            {
+                Ok(contexts) => prefetch.writeback_contexts = Some(contexts),
+                Err(error) => tracing::warn!(
+                    item_count = item_ids.len(),
+                    %error,
+                    "metadata refresh could not prefetch writeback contexts; reading them per item"
+                ),
+            }
+            if matches!(mode, MetadataRefreshMode::FillMissing) {
+                match self.database.list_item_images_by_ids(item_ids).await {
+                    Ok(images) => prefetch.indexed_images = Some(images),
+                    Err(error) => tracing::warn!(
+                        item_count = item_ids.len(),
+                        %error,
+                        "metadata refresh could not prefetch item images; reading them per item"
+                    ),
+                }
+            }
+        }
+        prefetch
+    }
+
     fn default_resolved_scrapers(&self) -> Vec<ResolvedScraper> {
         vec![ResolvedScraper {
             scraper_id: self
@@ -1527,6 +1767,7 @@ impl MetadataReidentifyService {
         Ok(available)
     }
 
+    #[cfg(test)]
     pub(super) async fn refresh_with_scraper_roles(
         &self,
         job_id: &str,
@@ -1535,6 +1776,35 @@ impl MetadataReidentifyService {
         mode: MetadataRefreshMode,
         scrapers: &[ResolvedScraper],
         request_plan: Option<MetadataRequestPlan>,
+    ) -> Result<RefreshItemOutcome, MetadataReidentifyError> {
+        self.refresh_with_scraper_roles_with_prefetch(
+            job_id,
+            item_id,
+            item,
+            mode,
+            scrapers,
+            request_plan,
+            RoleRefreshPrefetch {
+                image_policy: request_plan.and_then(|plan| plan.image_policy),
+                writeback_context: None,
+                local_image_types: None,
+                checked_primary_images: false,
+                nfo_projection: None,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_with_scraper_roles_with_prefetch(
+        &self,
+        job_id: &str,
+        item_id: &str,
+        item: &crate::storage::StoredMediaMetadata,
+        mode: MetadataRefreshMode,
+        scrapers: &[ResolvedScraper],
+        request_plan: Option<MetadataRequestPlan>,
+        prefetch: RoleRefreshPrefetch<'_>,
     ) -> Result<RefreshItemOutcome, MetadataReidentifyError> {
         let mut candidate_count = 0_i64;
         let already_confirmed = item_identity_is_confirmed(item, mode);
@@ -1551,6 +1821,11 @@ impl MetadataReidentifyService {
         // needs-review attempt may already have rewritten the NFO projection, so the caller's
         // snapshot is only reusable for the first primary attempt.
         let mut current_snapshot = Some(item);
+        let mut primary_local_image_types = prefetch.local_image_types;
+        let mut primary_nfo_projection = prefetch.nfo_projection;
+        let primary_checked_images = prefetch.checked_primary_images;
+        let prefetched_image_policy = prefetch.image_policy;
+        let prefetched_writeback_context = prefetch.writeback_context;
         let should_refresh_primary = !already_confirmed
             || request_plan.is_none_or(|plan| !metadata_request_plan_is_complete(plan));
         if should_refresh_primary {
@@ -1569,19 +1844,35 @@ impl MetadataReidentifyService {
                     )
                 }
             }) {
+                let attempt_local_images = primary_local_image_types.take();
+                let attempt_nfo_projection = primary_nfo_projection.take();
+                let attempt_checked_primary =
+                    attempt_local_images.is_some() && primary_checked_images;
                 match self
                     .refresh_item(
                         item_id,
                         item,
                         mode,
                         &scraper.provider,
-                        RefreshItemOptions {
-                            scraper_id: Some(scraper.scraper_id.clone()),
-                            supplemental: false,
-                            preserve_identity: false,
-                            request_plan,
-                            image_policy: request_plan.and_then(|plan| plan.image_policy),
-                            current: current_snapshot.take(),
+                        RefreshItemCall {
+                            options: RefreshItemOptions {
+                                scraper_id: Some(scraper.scraper_id.clone()),
+                                supplemental: false,
+                                preserve_identity: false,
+                                request_plan,
+                                image_policy: request_plan
+                                    .and_then(|plan| plan.image_policy)
+                                    .or(prefetched_image_policy),
+                                current: current_snapshot.take(),
+                            },
+                            selection_prefetch: SelectionPrefetch {
+                                writeback_context: prefetched_writeback_context,
+                                local_image_types: attempt_local_images.as_ref(),
+                                local_image_types_checked_primary: attempt_checked_primary,
+                                nfo_projection: attempt_nfo_projection.as_ref(),
+                                scraper: Some(&scraper.provider),
+                                request_plan,
+                            },
                         },
                     )
                     .await
@@ -1677,7 +1968,12 @@ impl MetadataReidentifyService {
                         },
                     };
                     let fallback_plan = selection
-                        .fallback_request_plan_for_current(item_id, &current)
+                        .fallback_request_plan_for_current_with_prefetch(
+                            item_id,
+                            &current,
+                            prefetched_image_policy,
+                            prefetched_writeback_context,
+                        )
                         .await
                         .map_err(MetadataReidentifyError::Selection)?;
                     if metadata_request_plan_is_complete(fallback_plan) {
@@ -1689,13 +1985,25 @@ impl MetadataReidentifyService {
                             &current,
                             mode,
                             &scraper.provider,
-                            RefreshItemOptions {
-                                scraper_id: Some(scraper.scraper_id.clone()),
-                                supplemental: false,
-                                preserve_identity: true,
-                                request_plan: Some(fallback_plan),
-                                image_policy: fallback_plan.image_policy,
-                                current: Some(&current),
+                            RefreshItemCall {
+                                options: RefreshItemOptions {
+                                    scraper_id: Some(scraper.scraper_id.clone()),
+                                    supplemental: false,
+                                    preserve_identity: true,
+                                    request_plan: Some(fallback_plan),
+                                    image_policy: fallback_plan
+                                        .image_policy
+                                        .or(prefetched_image_policy),
+                                    current: Some(&current),
+                                },
+                                selection_prefetch: SelectionPrefetch {
+                                    writeback_context: prefetched_writeback_context,
+                                    local_image_types: None,
+                                    local_image_types_checked_primary: false,
+                                    nfo_projection: None,
+                                    scraper: Some(&scraper.provider),
+                                    request_plan: Some(fallback_plan),
+                                },
                             },
                         )
                         .await;
@@ -1759,7 +2067,7 @@ impl MetadataReidentifyService {
                 let supplemental_plan = if let Some(selection) = self.selection.as_ref() {
                     Some(
                         selection
-                            .supplemental_request_plan(item_id)
+                            .supplemental_request_plan_with_policy(item_id, prefetched_image_policy)
                             .await
                             .map_err(MetadataReidentifyError::Selection)?,
                     )
@@ -1772,15 +2080,27 @@ impl MetadataReidentifyService {
                         item,
                         mode,
                         &scraper.provider,
-                        RefreshItemOptions {
-                            scraper_id: Some(scraper.scraper_id.clone()),
-                            supplemental: true,
-                            preserve_identity: false,
-                            request_plan: supplemental_plan,
-                            image_policy: supplemental_plan.and_then(|plan| plan.image_policy),
-                            // Supplemental attempts run after earlier writers, so `item` is stale
-                            // here; the selection must re-read the row.
-                            current: None,
+                        RefreshItemCall {
+                            options: RefreshItemOptions {
+                                scraper_id: Some(scraper.scraper_id.clone()),
+                                supplemental: true,
+                                preserve_identity: false,
+                                request_plan: supplemental_plan,
+                                image_policy: supplemental_plan
+                                    .and_then(|plan| plan.image_policy)
+                                    .or(prefetched_image_policy),
+                                // Supplemental attempts run after earlier writers, so `item` is stale
+                                // here; the selection must re-read the row.
+                                current: None,
+                            },
+                            selection_prefetch: SelectionPrefetch {
+                                writeback_context: prefetched_writeback_context,
+                                local_image_types: None,
+                                local_image_types_checked_primary: false,
+                                nfo_projection: None,
+                                scraper: Some(&scraper.provider),
+                                request_plan: supplemental_plan,
+                            },
                         },
                     )
                     .await
@@ -1818,14 +2138,18 @@ impl MetadataReidentifyService {
         Ok(RefreshItemOutcome::Confirmed(candidate_count))
     }
 
-    pub(super) async fn refresh_item(
+    async fn refresh_item(
         &self,
         item_id: &str,
         item: &crate::storage::StoredMediaMetadata,
         mode: MetadataRefreshMode,
         provider: &ScraperProvider,
-        options: RefreshItemOptions<'_>,
+        call: RefreshItemCall<'_>,
     ) -> Result<RefreshItemOutcome, MetadataReidentifyError> {
+        let RefreshItemCall {
+            options,
+            selection_prefetch,
+        } = call;
         let page = if matches!(mode, MetadataRefreshMode::FillMissing)
             || options.supplemental
             || options.preserve_identity
@@ -1902,43 +2226,47 @@ impl MetadataReidentifyService {
             image_policy: options.image_policy,
             current: options.current,
         };
-        if options.preserve_identity {
+        let report = if options.preserve_identity {
             selection
-                .select_fallback_with_scraper_and_policy(
+                .select_fallback_with_scraper_and_prefetch(
                     item_id,
                     &candidate.id,
                     options.scraper_id.as_deref().unwrap_or_default(),
                     inputs,
+                    selection_prefetch,
                 )
                 .await
         } else if needs_review {
             selection
-                .select_for_review_with_scraper_and_policy(
+                .select_for_review_with_scraper_and_prefetch(
                     item_id,
                     &candidate.id,
                     selection_mode,
                     options.scraper_id.as_deref(),
                     options.supplemental,
                     inputs,
+                    selection_prefetch,
                 )
                 .await
         } else {
             selection
-                .select_with_scraper_and_policy(
+                .select_with_scraper_and_prefetch(
                     item_id,
                     &candidate.id,
                     selection_mode,
                     options.scraper_id.as_deref(),
                     options.supplemental,
                     inputs,
+                    selection_prefetch,
                 )
                 .await
         }
         .map_err(MetadataReidentifyError::Selection)?;
-        if !self
-            .actor_enrichment
-            .enqueue(item_id, &candidate.id, selection.clone(), provider.clone())
-            .await
+        if should_enqueue_actor_enrichment(&item.item_type, report.actor_count)
+            && !self
+                .actor_enrichment
+                .enqueue(item_id, &candidate.id, selection.clone(), provider.clone())
+                .await
         {
             return Err(MetadataReidentifyError::SelectionUnavailable);
         }
@@ -2292,7 +2620,19 @@ fn format_provider_ids_summary(provider_ids: &serde_json::Value) -> Option<Strin
 mod notification_helper_tests {
     use serde_json::json;
 
-    use super::format_provider_ids_summary;
+    use super::{
+        MetadataReidentifyService, candidate_json_has_actors, format_provider_ids_summary,
+        should_enqueue_actor_enrichment,
+    };
+    use crate::{
+        application::{
+            candidates::MetadataSelectionService, images::ImageWriteService,
+            libraries::LibraryService, scanner::LibraryScanner, scraper::ScraperProvider,
+        },
+        config::Config,
+        library::LibraryKind,
+        storage::Database,
+    };
 
     #[test]
     fn format_provider_ids_summary_prefers_standard_ids_in_order() {
@@ -2307,5 +2647,87 @@ mod notification_helper_tests {
             Some("TMDb 27205 · IMDb tt1375666 · TVDb 999")
         );
         assert_eq!(format_provider_ids_summary(&json!({})), None);
+    }
+
+    #[test]
+    fn actor_enrichment_gate_skips_zero_actor_and_child_items() {
+        assert!(should_enqueue_actor_enrichment("MOVIE", 1));
+        assert!(should_enqueue_actor_enrichment("SERIES", 5));
+        assert!(!should_enqueue_actor_enrichment("MOVIE", 0));
+        assert!(!should_enqueue_actor_enrichment("SERIES", 0));
+        assert!(!should_enqueue_actor_enrichment("SEASON", 3));
+        assert!(!should_enqueue_actor_enrichment("EPISODE", 3));
+
+        assert!(!candidate_json_has_actors(
+            r#"{"title":"Movie","actors":[]}"#
+        ));
+        assert!(!candidate_json_has_actors(r#"{"title":"Movie"}"#));
+        assert!(candidate_json_has_actors(
+            r#"{"title":"Movie","actors":[{"id":"1","name":"Actor"}]}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn expanded_claim_batch_prefetch_batches_metadata_policies_images_and_contexts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("Movies");
+        for index in 0..3 {
+            let movie_dir = root.join(format!("Batch Movie {index} (2020)"));
+            tokio::fs::create_dir_all(&movie_dir).await?;
+            tokio::fs::write(
+                movie_dir.join(format!("Batch.Movie.{index}.2020.mkv")),
+                b"movie",
+            )
+            .await?;
+        }
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        LibraryService::new(database.clone())
+            .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        let item_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' ORDER BY id")
+                .fetch_all(database.pool())
+                .await?;
+        assert_eq!(item_ids.len(), 3);
+
+        let selection = MetadataSelectionService::with_config_dir(
+            database.clone(),
+            ImageWriteService::new_with_config_dir(database.clone(), config.config_dir.clone())?,
+            config.config_dir.clone(),
+        );
+        let service = MetadataReidentifyService::with_selection(
+            database.clone(),
+            ScraperProvider::unconfigured(),
+            Some(selection),
+        );
+
+        database.reset_query_count();
+        let prefetch = service
+            .prefetch_claimed_items_expanded(&item_ids, super::MetadataRefreshMode::FillMissing)
+            .await;
+        let batch_queries = database.query_count();
+        // 1 attempt history + 1 active metadata + 1 media strategies + 1 writeback contexts + 1 item images = 5 batch queries regardless of batch size.
+        assert_eq!(batch_queries, 5);
+        for item_id in &item_ids {
+            let item = prefetch.for_item(item_id);
+            assert!(item.active_metadata.is_some());
+            assert!(item.image_policy.is_some());
+            assert!(item.indexed_images.is_some());
+            assert!(item.writeback_context.is_some());
+        }
+
+        database.close().await;
+        Ok(())
     }
 }

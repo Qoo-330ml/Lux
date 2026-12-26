@@ -250,6 +250,10 @@ pub trait ScraperAdapter: Send + Sync {
     fn clear_response_cache(&self) -> ScraperFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
+
+    fn flush_response_cache(&self) -> ScraperFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -469,6 +473,13 @@ impl ScraperProvider {
         match self {
             Self::Adapter(adapter) => adapter.clear_response_cache().await,
             Self::Generic(client) => client.clear_response_cache().await,
+        }
+    }
+
+    pub(crate) async fn flush_response_cache(&self) {
+        match self {
+            Self::Adapter(adapter) => adapter.flush_response_cache().await,
+            Self::Generic(client) => client.flush_response_cache().await,
         }
     }
 }
@@ -1441,6 +1452,258 @@ done
             &["tmdb".to_owned()]
         ));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cached_bundle_serves_single_capability_calls_without_extra_plugin_rpcs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const PLUGIN_ID: &str = "org.lux.test-bundle-reuse";
+        let root = tempfile::tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}"));
+        let binaries_dir = plugin_dir.join("binaries");
+        tokio::fs::create_dir_all(&binaries_dir).await?;
+        let call_log = root.path().join("bundle-calls.log");
+        let entrypoint = binaries_dir.join("plugin");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.shutdown"'*)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+  printf '%s\n' "$line" >> "__CALL_LOG__"
+  case "$line" in
+    *'"metadata.bundle"'*)
+      printf '{"id":"%s","result":{"metadata":{"Type":"Movie","Name":"Matrix","OriginalLanguage":"en","ProviderIds":{"Tmdb":"603"}},"images":{"images":[{"Type":"Primary","Url":"https://image.example/p.jpg"}],"originalLanguageMode":true},"credits":{"cast":[{"Id":"1","Name":"Keanu"}],"crew":[]},"externalIds":{"ProviderIds":{"Tmdb":"603","Imdb":"tt0133093"}},"trailers":{"trailers":[{"Name":"Official","Url":"https://video.example/t"}]}}}\n' "$id"
+      ;;
+    *'"metadata.images"'*)
+      printf '{"id":"%s","result":{"images":[{"Type":"Primary","Url":"https://image.example/ja.jpg"}],"originalLanguageMode":true}}\n' "$id"
+      ;;
+    *)
+      printf '{"id":"%s","error":{"code":"PLUGIN_PROVIDER_NOT_FOUND","message":"unexpected"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace(
+            "__CALL_LOG__",
+            call_log.to_str().ok_or("utf8 call log path")?,
+        );
+        tokio::fs::write(&entrypoint, script).await?;
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test Bundle Reuse",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "providerKey": "tmdb",
+                "capabilities": [
+                    "metadata.search",
+                    "metadata.bundle",
+                    "metadata.get",
+                    "metadata.images",
+                    "metadata.credits",
+                    "metadata.externalIds",
+                    "metadata.trailers"
+                ],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        plugins.install(PLUGIN_ID).await?;
+        let client = plugins.scraper_client(PLUGIN_ID).await?;
+
+        let bundle = client
+            .bundle(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "603",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(bundle.metadata.title.as_deref(), Some("Matrix"));
+
+        let meta = client
+            .get(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "603",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(meta.title.as_deref(), Some("Matrix"));
+
+        let mut same_lang_images =
+            super::ScraperImageRequest::new(super::ScraperItemType::Movie, "603", "zh-CN");
+        same_lang_images.original_language = Some("en".to_owned());
+        let images = client.images(same_lang_images).await?;
+        assert_eq!(images.images.len(), 1);
+        assert_eq!(images.images[0].url, "https://image.example/p.jpg");
+
+        let credits = client
+            .credits(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "603",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(credits.cast[0].name.as_deref(), Some("Keanu"));
+
+        let external_ids = client
+            .external_ids(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "603",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(
+            external_ids.provider_ids.get("Imdb").map(String::as_str),
+            Some("tt0133093")
+        );
+
+        let trailers = client
+            .trailers(super::ScraperGetRequest::new(
+                super::ScraperItemType::Movie,
+                "603",
+                "zh-CN",
+            ))
+            .await?;
+        assert_eq!(trailers.trailers.len(), 1);
+
+        let calls_after_reuse = tokio::fs::read_to_string(&call_log).await?.lines().count();
+        assert_eq!(
+            calls_after_reuse, 1,
+            "all five single-capability calls should reuse the cached metadata.bundle"
+        );
+
+        // Requesting images for a different originalLanguage when originalLanguageMode=true
+        // must bypass the bundle cache and fetch fresh language-specific images.
+        let mut other_lang_images =
+            super::ScraperImageRequest::new(super::ScraperItemType::Movie, "603", "zh-CN");
+        other_lang_images.original_language = Some("ja".to_owned());
+        let refreshed_images = client.images(other_lang_images).await?;
+        assert_eq!(
+            refreshed_images.images[0].url,
+            "https://image.example/ja.jpg"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&call_log).await?.lines().count(),
+            2
+        );
+
+        plugins.stop_all().await;
+        database.close().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn season_bundle_with_episodes_array_hydrates_episode_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const PLUGIN_ID: &str = "org.lux.test-season-bundle-hydrate";
+        let root = tempfile::tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}"));
+        let binaries_dir = plugin_dir.join("binaries");
+        tokio::fs::create_dir_all(&binaries_dir).await?;
+        let call_log = root.path().join("season-bundle-calls.log");
+        let entrypoint = binaries_dir.join("plugin");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.shutdown"'*)
+      printf '{"id":"%s","result":{}}\n' "$id"
+      exit 0
+      ;;
+  esac
+  printf '%s\n' "$line" >> "__CALL_LOG__"
+  printf '{"id":"%s","result":{"metadata":{"Type":"Season","Name":"Season 1","ProviderIds":{"Tmdb":"s1"},"Episodes":[{"SeasonNumber":1,"EpisodeNumber":1,"Name":"Ep 1","Overview":"Pilot","ProviderIds":{"Tmdb":"ep1"}},{"SeasonNumber":2,"EpisodeNumber":1,"Name":"Wrong Season","Overview":"Ignore","ProviderIds":{"Tmdb":"wrong"}}]},"images":{"images":[]},"credits":{"cast":[],"crew":[]},"externalIds":{"ProviderIds":{}},"trailers":{"trailers":[]}}}\n' "$id"
+done
+"#
+        .replace(
+            "__CALL_LOG__",
+            call_log.to_str().ok_or("utf8 call log path")?,
+        );
+        tokio::fs::write(&entrypoint, script).await?;
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Test Season Bundle Hydrate",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "providerKey": "tmdb",
+                "capabilities": ["metadata.search", "metadata.bundle", "metadata.get"],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        plugins.install(PLUGIN_ID).await?;
+        let client = plugins.scraper_client(PLUGIN_ID).await?;
+
+        let season_bundle = client
+            .bundle(super::ScraperGetRequest::for_season("207468", 1, "zh-CN"))
+            .await?;
+        assert_eq!(season_bundle.metadata.title.as_deref(), Some("Season 1"));
+
+        let ep1 = client
+            .get(super::ScraperGetRequest::for_episode(
+                "207468", 1, 1, "zh-CN",
+            ))
+            .await?;
+        assert_eq!(ep1.title.as_deref(), Some("Ep 1"));
+        assert_eq!(ep1.overview.as_deref(), Some("Pilot"));
+        assert_eq!(ep1.provider_id("tmdb"), Some("ep1"));
+
+        assert_eq!(
+            tokio::fs::read_to_string(&call_log).await?.lines().count(),
+            1,
+            "episode get should hit cache hydrated by season metadata.bundle"
+        );
+
+        plugins.stop_all().await;
+        database.close().await;
+        Ok(())
+    }
 }
 
 impl ScraperSearchResult {
@@ -1880,6 +2143,10 @@ impl ScraperPluginClient {
         self.response_cache.clear().await;
     }
 
+    pub(crate) async fn flush_response_cache(&self) {
+        self.response_cache.flush().await;
+    }
+
     pub async fn search(
         &self,
         request: ScraperSearchRequest,
@@ -1986,7 +2253,12 @@ impl ScraperPluginClient {
                 CacheLookup::Owner(owner) => break owner,
             }
         };
-        let season_hydration_params = (method == "metadata.get"
+        if let Some(extracted) = self.extract_from_cached_bundle(method, &params).await {
+            cache_owner.finish();
+            self.record_metadata_call(method, true, started);
+            return Ok(Arc::new(extracted));
+        }
+        let season_hydration_params = (matches!(method, "metadata.get" | "metadata.bundle")
             && params.get("itemType").and_then(Value::as_str) == Some("Season"))
         .then(|| params.clone());
         let result = self.call_scraper_with_retry(method, params).await;
@@ -2020,6 +2292,23 @@ impl ScraperPluginClient {
         }
     }
 
+    async fn extract_from_cached_bundle(&self, method: &str, params: &Value) -> Option<Value> {
+        if !matches!(
+            method,
+            "metadata.get"
+                | "metadata.images"
+                | "metadata.credits"
+                | "metadata.externalIds"
+                | "metadata.trailers"
+        ) {
+            return None;
+        }
+        let bundle_params = bundle_params_for_single_capability(params)?;
+        let bundle_key = cache_key(&self.plugin_id, "metadata.bundle", &bundle_params)?;
+        let bundle = self.response_cache.peek(&bundle_key).await?;
+        extract_capability_from_bundle(method, params, bundle.as_ref())
+    }
+
     async fn hydrate_season_episode_cache(&self, season_params: &Value, season_response: &Value) {
         let Some(provider_id) = season_params
             .get("providerId")
@@ -2042,27 +2331,64 @@ impl ScraperPluginClient {
         else {
             return;
         };
-        let Some(metadata) = season_response.get("metadata") else {
-            return;
-        };
-        let Some(items) = metadata
-            .get("Items")
-            .or_else(|| metadata.get("items"))
-            .and_then(Value::as_array)
-        else {
-            return;
+        let (items, require_episode_type) = match season_response.get("metadata") {
+            Some(metadata) => {
+                if let Some(items) = metadata
+                    .get("Items")
+                    .or_else(|| metadata.get("items"))
+                    .and_then(Value::as_array)
+                {
+                    (items, true)
+                } else if let Some(episodes) = metadata
+                    .get("Episodes")
+                    .or_else(|| metadata.get("episodes"))
+                    .or_else(|| season_response.get("episodes"))
+                    .or_else(|| season_response.get("Episodes"))
+                    .and_then(Value::as_array)
+                {
+                    (episodes, false)
+                } else {
+                    return;
+                }
+            }
+            None => match season_response
+                .get("episodes")
+                .or_else(|| season_response.get("Episodes"))
+                .and_then(Value::as_array)
+            {
+                Some(episodes) => (episodes, false),
+                None => return,
+            },
         };
         let ttl = ttl_for_method("metadata.get");
         for item in items.iter().take(MAX_HYDRATED_SEASON_EPISODES) {
             let Some(item_object) = item.as_object() else {
                 continue;
             };
-            let is_episode = item_object
+            if require_episode_type {
+                let is_episode = item_object
+                    .get("Type")
+                    .or_else(|| item_object.get("type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|item_type| item_type.eq_ignore_ascii_case("Episode"));
+                if !is_episode {
+                    continue;
+                }
+            } else if let Some(item_type) = item_object
                 .get("Type")
                 .or_else(|| item_object.get("type"))
                 .and_then(Value::as_str)
-                .is_some_and(|item_type| item_type.eq_ignore_ascii_case("Episode"));
-            if !is_episode {
+                && !item_type.eq_ignore_ascii_case("Episode")
+            {
+                continue;
+            }
+            if let Some(item_season) = item_object
+                .get("SeasonNumber")
+                .or_else(|| item_object.get("seasonNumber"))
+                .and_then(Value::as_i64)
+                .and_then(|value| i32::try_from(value).ok())
+                && item_season != season_number
+            {
                 continue;
             }
             let Some(episode_number) = item_object
@@ -2173,6 +2499,86 @@ impl ScraperPluginClient {
         };
         resources.record_metadata_request(method, cache_hit);
         resources.record_metadata_stage(method, started.elapsed());
+    }
+}
+
+fn bundle_params_for_single_capability(params: &Value) -> Option<Value> {
+    let item_type =
+        serde_json::from_value::<ScraperItemType>(params.get("itemType")?.clone()).ok()?;
+    let provider_id = params
+        .get("providerId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())?;
+    let language = params
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())?;
+    let season_number = params
+        .get("seasonNumber")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok());
+    let episode_number = params
+        .get("episodeNumber")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok());
+    serde_json::to_value(ScraperGetRequest {
+        item_type,
+        provider_id: provider_id.to_owned(),
+        language: language.to_owned(),
+        season_number,
+        episode_number,
+    })
+    .ok()
+}
+
+fn extract_capability_from_bundle(method: &str, params: &Value, bundle: &Value) -> Option<Value> {
+    match method {
+        "metadata.get" => {
+            let metadata = bundle.get("metadata").filter(|value| value.is_object())?;
+            Some(serde_json::json!({ "metadata": metadata }))
+        }
+        "metadata.images" => {
+            let images = bundle.get("images").filter(|value| value.is_object())?;
+            images.get("images").and_then(Value::as_array)?;
+            if let Some(requested_original_language) = params
+                .get("originalLanguage")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && images
+                    .get("originalLanguageMode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let bundle_original_language = bundle
+                    .get("metadata")
+                    .and_then(|meta| {
+                        meta.get("OriginalLanguage")
+                            .or_else(|| meta.get("originalLanguage"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())?;
+                if !bundle_original_language.eq_ignore_ascii_case(requested_original_language) {
+                    return None;
+                }
+            }
+            Some(images.clone())
+        }
+        "metadata.credits" => bundle
+            .get("credits")
+            .filter(|value| value.is_object())
+            .cloned(),
+        "metadata.externalIds" => bundle
+            .get("externalIds")
+            .or_else(|| bundle.get("external_ids"))
+            .filter(|value| value.is_object())
+            .cloned(),
+        "metadata.trailers" => bundle
+            .get("trailers")
+            .filter(|value| value.is_object())
+            .cloned(),
+        _ => None,
     }
 }
 
@@ -2290,6 +2696,10 @@ impl ScraperResolver {
     /// placeholder adapter alone would be a no-op.
     pub(crate) async fn clear_response_cache(&self) {
         self.plugins.provider_cache().clear().await;
+    }
+
+    pub(crate) async fn flush_response_cache(&self) {
+        self.plugins.flush_provider_cache().await;
     }
 
     async fn client_for_scraper(

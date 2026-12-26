@@ -1,4 +1,23 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
 use super::*;
+use crate::{
+    application::{
+        metadata_paths::{
+            canonical_person_directory, lux_person_directory, people_directory,
+            people_index_path_for_provider,
+        },
+        nfo::LocalNfoProjection,
+        people::{ActorView, PersonMetadata},
+        scraper::ScraperResolver,
+    },
+    storage::{StoredItemImage, StoredMediaWritebackContext},
+};
+
+const MAX_LOCAL_PERSON_JSON_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +57,43 @@ pub(crate) struct SelectionInputs<'a> {
     pub(crate) current: Option<&'a StoredMediaMetadata>,
 }
 
+/// Optional batch-prefetched state threaded from claim-batch planning into selection so
+/// `select_internal` reuses already-loaded writeback contexts, local image presence, NFO
+/// projections, and scraper handles instead of repeating DB/disk reads.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SelectionPrefetch<'a> {
+    pub(crate) writeback_context: Option<&'a StoredMediaWritebackContext>,
+    pub(crate) local_image_types: Option<&'a BTreeSet<String>>,
+    pub(crate) local_image_types_checked_primary: bool,
+    pub(crate) nfo_projection: Option<&'a LocalNfoProjection>,
+    pub(crate) scraper: Option<&'a ScraperProvider>,
+    pub(crate) request_plan: Option<MetadataRequestPlan>,
+}
+
+/// Optional batch-prefetched state for computing an item's fill-missing request plan.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FillMissingPlanPrefetch<'a> {
+    pub(crate) metadata_attempts: Option<&'a MetadataAttemptHistory>,
+    pub(crate) image_policy: Option<ImageSelectionPolicy>,
+    pub(crate) indexed_images: Option<&'a [StoredItemImage]>,
+    pub(crate) writeback_context: Option<&'a StoredMediaWritebackContext>,
+}
+
+/// Fill-missing request plan together with reusable artifacts computed during planning.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedFillMissingPlan {
+    pub(crate) plan: FillMissingRequestPlan,
+    pub(crate) local_image_types: BTreeSet<String>,
+    pub(crate) checked_primary_images: bool,
+    pub(crate) nfo_projection: Option<LocalNfoProjection>,
+}
+
+#[derive(Clone)]
+pub(super) struct LazyCandidateHydration {
+    pub(super) scraper: ScraperProvider,
+    pub(super) resolver: Option<ScraperResolver>,
+}
+
 pub(super) struct MetadataSelectionOptions<'a> {
     pub(super) keep_pending: bool,
     pub(super) scraper_id: Option<&'a str>,
@@ -49,16 +105,19 @@ pub(super) struct MetadataSelectionOptions<'a> {
     /// `docs/PERFORMANCE-DB-AUDIT-HLS-SCRAPE-METADATA.md` M8: selection re-read the same
     /// `media_items` row (wide projection, NFO cache columns) the caller already held.
     pub(super) current: Option<&'a StoredMediaMetadata>,
+    pub(super) prefetch: SelectionPrefetch<'a>,
 }
 
 #[derive(Clone)]
 pub struct MetadataSelectionService {
     pub(super) database: Database,
+    pub(super) config_dir: PathBuf,
     pub(super) nfo: NfoWriteService,
     pub(super) images: ImageWriteService,
     pub(super) people: crate::application::people::PeopleService,
     pub(super) resources: ResourceMetrics,
     pub(super) home: Option<HomeService>,
+    pub(super) lazy_hydration: Arc<RwLock<Option<LazyCandidateHydration>>>,
 }
 
 impl MetadataSelectionService {
@@ -74,12 +133,26 @@ impl MetadataSelectionService {
         Self {
             nfo: NfoWriteService::new_with_config_dir(database.clone(), config_dir.clone()),
             database: database.clone(),
+            config_dir: config_dir.clone(),
             images,
             people: crate::application::people::PeopleService::new(config_dir)
                 .with_database(database.clone()),
             resources: ResourceMetrics::new(),
             home: None,
+            lazy_hydration: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn attach_lazy_hydration(
+        &self,
+        scraper: ScraperProvider,
+        resolver: Option<ScraperResolver>,
+    ) {
+        let mut guard = self
+            .lazy_hydration
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(LazyCandidateHydration { scraper, resolver });
     }
 
     pub fn with_people(mut self, people: crate::application::people::PeopleService) -> Self {
@@ -98,37 +171,85 @@ impl MetadataSelectionService {
         self
     }
 
+    #[cfg(test)]
     pub(crate) async fn fill_missing_request_plan_for_current(
         &self,
         item_id: &str,
         current: &StoredMediaMetadata,
         prefetched_attempts: Option<&MetadataAttemptHistory>,
     ) -> Result<FillMissingRequestPlan, MetadataSelectionError> {
-        let (_, requestable, actual_missing_image_mask) = self
-            .fill_missing_request_plans_for_current(
+        let resolved = self
+            .fill_missing_request_plan_for_current_with_prefetch(
+                item_id,
+                current,
+                FillMissingPlanPrefetch {
+                    metadata_attempts: prefetched_attempts,
+                    ..FillMissingPlanPrefetch::default()
+                },
+            )
+            .await?;
+        Ok(resolved.plan)
+    }
+
+    pub(crate) async fn fill_missing_request_plan_for_current_with_prefetch(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        prefetch: FillMissingPlanPrefetch<'_>,
+    ) -> Result<ResolvedFillMissingPlan, MetadataSelectionError> {
+        let (
+            _,
+            requestable,
+            actual_missing_image_mask,
+            local_image_types,
+            checked_primary_images,
+            nfo_projection,
+        ) = self
+            .fill_missing_request_plans_for_current_with_prefetch(
                 item_id,
                 current,
                 MetadataAttemptMode::RespectRetryState,
-                prefetched_attempts,
+                prefetch,
             )
             .await?;
-        Ok(FillMissingRequestPlan {
-            requestable,
-            actual_missing_image_mask,
+        Ok(ResolvedFillMissingPlan {
+            plan: FillMissingRequestPlan {
+                requestable,
+                actual_missing_image_mask,
+            },
+            local_image_types,
+            checked_primary_images,
+            nfo_projection,
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn fallback_request_plan_for_current(
         &self,
         item_id: &str,
         current: &StoredMediaMetadata,
     ) -> Result<MetadataRequestPlan, MetadataSelectionError> {
-        let (actual_plan, _, _) = self
-            .fill_missing_request_plans_for_current(
+        self.fallback_request_plan_for_current_with_prefetch(item_id, current, None, None)
+            .await
+    }
+
+    pub(crate) async fn fallback_request_plan_for_current_with_prefetch(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        prefetched_image_policy: Option<ImageSelectionPolicy>,
+        prefetched_writeback_context: Option<&StoredMediaWritebackContext>,
+    ) -> Result<MetadataRequestPlan, MetadataSelectionError> {
+        let (actual_plan, _, _, _, _, _) = self
+            .fill_missing_request_plans_for_current_with_prefetch(
                 item_id,
                 current,
                 MetadataAttemptMode::IgnoreRetryState,
-                None,
+                FillMissingPlanPrefetch {
+                    image_policy: prefetched_image_policy,
+                    writeback_context: prefetched_writeback_context,
+                    ..FillMissingPlanPrefetch::default()
+                },
             )
             .await?;
         Ok(actual_plan)
@@ -303,18 +424,50 @@ impl MetadataSelectionService {
         current: &StoredMediaMetadata,
         image_policy: ImageSelectionPolicy,
         actual_missing_image_mask: u16,
-        writeback_context: Option<&crate::storage::StoredMediaWritebackContext>,
+        writeback_context: Option<&StoredMediaWritebackContext>,
         page_caches: Option<LocalCompletenessPlanningCaches>,
     ) -> Result<(MetadataRequestPlan, Option<(String, String)>, Option<i64>), MetadataSelectionError>
     {
+        let (plan, identity, retry_after, _) = self
+            .actual_request_plan_for_current_with_projection(
+                item_id,
+                current,
+                image_policy,
+                actual_missing_image_mask,
+                writeback_context,
+                page_caches,
+            )
+            .await?;
+        Ok((plan, identity, retry_after))
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn actual_request_plan_for_current_with_projection(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        image_policy: ImageSelectionPolicy,
+        actual_missing_image_mask: u16,
+        writeback_context: Option<&StoredMediaWritebackContext>,
+        page_caches: Option<LocalCompletenessPlanningCaches>,
+    ) -> Result<
+        (
+            MetadataRequestPlan,
+            Option<(String, String)>,
+            Option<i64>,
+            Option<LocalNfoProjection>,
+        ),
+        MetadataSelectionError,
+    > {
         let details = current
             .nfo_metadata_json
             .as_deref()
             .and_then(local_nfo_details_from_cache_json);
+        let mut loaded_disk_projection = None;
         let details = if details.is_some() {
             details
         } else {
-            let disk_details = if let (Some(page_caches), Some(context)) =
+            let disk_projection = if let (Some(page_caches), Some(context)) =
                 (page_caches.as_ref(), writeback_context)
             {
                 self.nfo
@@ -325,25 +478,25 @@ impl MetadataSelectionService {
                     )
                     .await?
                     .0
-                    .map(|projection| projection.details)
             } else if let Some(context) = writeback_context {
                 self.nfo
                     .read_item_projection_with_writeback_context(current.season_number, context)
                     .await?
-                    .map(|projection| projection.details)
             } else {
-                self.nfo
-                    .read_item_projection(item_id)
-                    .await?
-                    .map(|projection| projection.details)
+                self.nfo.read_item_projection(item_id).await?
             };
             let current_ids = current_provider_ids(current);
-            disk_details.filter(|details| {
-                !crate::application::metadata::provider_ids_conflict(
-                    &current_ids,
-                    &details.provider_ids,
-                )
-            })
+            let disk_details = disk_projection
+                .as_ref()
+                .map(|projection| projection.details.clone())
+                .filter(|details| {
+                    !crate::application::metadata::provider_ids_conflict(
+                        &current_ids,
+                        &details.provider_ids,
+                    )
+                });
+            loaded_disk_projection = disk_projection;
+            disk_details
         };
         let (credits_missing, actor_profiles_missing, actor_profile_retry_after) =
             match current.item_type.as_str() {
@@ -385,14 +538,19 @@ impl MetadataSelectionService {
             actual_plan,
             selected_capability_identity(current),
             actor_profile_retry_after,
+            loaded_disk_projection,
         ))
     }
 
-    pub(crate) async fn supplemental_request_plan(
+    pub(crate) async fn supplemental_request_plan_with_policy(
         &self,
         item_id: &str,
+        prefetched_image_policy: Option<ImageSelectionPolicy>,
     ) -> Result<MetadataRequestPlan, MetadataSelectionError> {
-        let image_policy = self.image_selection_policy(item_id).await?;
+        let image_policy = match prefetched_image_policy {
+            Some(policy) => policy,
+            None => self.image_selection_policy(item_id).await?,
+        };
         Ok(MetadataRequestPlan {
             image_policy: Some(image_policy),
             ..MetadataRequestPlan::full()
@@ -420,36 +578,71 @@ impl MetadataSelectionService {
         request_plan.actual_missing_image_mask & thumbnail_mask != 0
     }
 
-    pub(super) async fn fill_missing_request_plans_for_current(
+    #[allow(clippy::type_complexity)]
+    async fn fill_missing_request_plans_for_current_with_prefetch(
         &self,
         item_id: &str,
         current: &StoredMediaMetadata,
         attempt_mode: MetadataAttemptMode,
-        prefetched_attempts: Option<&MetadataAttemptHistory>,
-    ) -> Result<(MetadataRequestPlan, MetadataRequestPlan, u16), MetadataSelectionError> {
+        prefetch: FillMissingPlanPrefetch<'_>,
+    ) -> Result<
+        (
+            MetadataRequestPlan,
+            MetadataRequestPlan,
+            u16,
+            BTreeSet<String>,
+            bool,
+            Option<LocalNfoProjection>,
+        ),
+        MetadataSelectionError,
+    > {
         if fill_missing_fields(&current.item_type).is_none() {
-            return Ok((MetadataRequestPlan::full(), MetadataRequestPlan::full(), 0));
+            return Ok((
+                MetadataRequestPlan::full(),
+                MetadataRequestPlan::full(),
+                0,
+                BTreeSet::new(),
+                false,
+                None,
+            ));
         }
-        let image_policy = self.image_selection_policy(item_id).await?;
+        let image_policy = match prefetch.image_policy {
+            Some(policy) => policy,
+            None => self.image_selection_policy(item_id).await?,
+        };
         let image_types = image_policy.enabled_types_for_item_type(&current.item_type);
-        let local_image_types = if image_policy
+        let prefers_screenshots = image_policy
             .thumbnail_scraping_mode_for_item_type(&current.item_type)
-            .prefers_screenshots()
+            .prefers_screenshots();
+        let local_image_types = if let (Some(indexed_images), Some(writeback_context)) =
+            (prefetch.indexed_images, prefetch.writeback_context)
         {
+            self.images
+                .local_image_types_with_indexed_images_and_context(
+                    item_id,
+                    &image_types,
+                    prefers_screenshots,
+                    indexed_images,
+                    writeback_context,
+                )
+                .await?
+        } else if prefers_screenshots {
             self.images
                 .local_image_types_including_fallback(item_id, &image_types)
                 .await?
         } else {
             self.images.local_image_types(item_id, &image_types).await?
         };
+        let checked_primary_images =
+            image_types.contains(&"POSTER") && image_types.contains(&"THUMB");
         let actual_missing_image_mask = missing_image_mask(&image_types, &local_image_types);
-        let (actual_plan, selected_identity, actor_profile_retry_after) = self
-            .actual_request_plan_for_current(
+        let (actual_plan, selected_identity, actor_profile_retry_after, nfo_projection) = self
+            .actual_request_plan_for_current_with_projection(
                 item_id,
                 current,
                 image_policy,
                 actual_missing_image_mask,
-                None,
+                prefetch.writeback_context,
                 None,
             )
             .await?;
@@ -470,7 +663,7 @@ impl MetadataSelectionService {
         let read_attempts;
         let attempts: Option<&MetadataAttemptHistory> = if !should_read_attempt_state {
             None
-        } else if let Some(prefetched_attempts) = prefetched_attempts {
+        } else if let Some(prefetched_attempts) = prefetch.metadata_attempts {
             Some(prefetched_attempts)
         } else {
             read_attempts = self.database.list_metadata_attempts(item_id).await?;
@@ -483,7 +676,14 @@ impl MetadataSelectionService {
             attempts,
             actor_profile_retry_after,
         );
-        Ok((actual_plan, requestable_plan, actual_missing_image_mask))
+        Ok((
+            actual_plan,
+            requestable_plan,
+            actual_missing_image_mask,
+            local_image_types,
+            checked_primary_images,
+            nfo_projection,
+        ))
     }
 
     pub async fn select(
@@ -503,6 +703,7 @@ impl MetadataSelectionService {
                 preserve_identity: false,
                 image_policy: None,
                 current: None,
+                prefetch: SelectionPrefetch::default(),
             },
         )
         .await
@@ -536,6 +737,29 @@ impl MetadataSelectionService {
         supplemental: bool,
         inputs: SelectionInputs<'_>,
     ) -> Result<MetadataSelectionReport, MetadataSelectionError> {
+        self.select_with_scraper_and_prefetch(
+            item_id,
+            candidate_id,
+            mode,
+            scraper_id,
+            supplemental,
+            inputs,
+            SelectionPrefetch::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_scraper_and_prefetch(
+        &self,
+        item_id: &str,
+        candidate_id: &str,
+        mode: MetadataSelectionMode,
+        scraper_id: Option<&str>,
+        supplemental: bool,
+        inputs: SelectionInputs<'_>,
+        prefetch: SelectionPrefetch<'_>,
+    ) -> Result<MetadataSelectionReport, MetadataSelectionError> {
         self.select_internal(
             item_id,
             candidate_id,
@@ -547,12 +771,14 @@ impl MetadataSelectionService {
                 preserve_identity: false,
                 image_policy: inputs.image_policy,
                 current: inputs.current,
+                prefetch,
             },
         )
         .await
     }
 
-    pub(crate) async fn select_for_review_with_scraper_and_policy(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_for_review_with_scraper_and_prefetch(
         &self,
         item_id: &str,
         candidate_id: &str,
@@ -560,6 +786,7 @@ impl MetadataSelectionService {
         scraper_id: Option<&str>,
         supplemental: bool,
         inputs: SelectionInputs<'_>,
+        prefetch: SelectionPrefetch<'_>,
     ) -> Result<MetadataSelectionReport, MetadataSelectionError> {
         self.select_internal(
             item_id,
@@ -572,6 +799,7 @@ impl MetadataSelectionService {
                 preserve_identity: false,
                 image_policy: inputs.image_policy,
                 current: inputs.current,
+                prefetch,
             },
         )
         .await
@@ -594,6 +822,7 @@ impl MetadataSelectionService {
                 preserve_identity: false,
                 image_policy: None,
                 current: None,
+                prefetch: SelectionPrefetch::default(),
             },
         )
         .await
@@ -614,16 +843,104 @@ impl MetadataSelectionService {
         if actors.is_empty() {
             return Ok(0);
         }
-        enrich_actor_metadata(scraper, &mut actors).await;
+        let candidate_provider = candidate.provider.trim().to_ascii_lowercase();
         for actor in &mut actors {
             if actor.provider.is_none() && !actor.id.trim().is_empty() {
-                actor.provider = Some(candidate.provider.to_ascii_lowercase());
+                actor.provider = Some(candidate_provider.clone());
             }
+        }
+        let (needs_remote_fetch, populated_from_manifest) = self
+            .hydrate_actors_from_local_metadata(item_id, &candidate_provider, &mut actors)
+            .await;
+        if needs_remote_fetch {
+            enrich_actor_metadata(scraper, &mut actors).await;
+        } else if !populated_from_manifest {
+            return Ok(0);
         }
         self.people
             .update_item_actor_metadata(item_id, &candidate.provider, &actors)
             .await
             .map_err(MetadataSelectionError::People)
+    }
+
+    async fn hydrate_actors_from_local_metadata(
+        &self,
+        item_id: &str,
+        default_provider: &str,
+        actors: &mut [ActorCredit],
+    ) -> (bool, bool) {
+        let local_actors = self
+            .people
+            .list_item_actors(item_id)
+            .await
+            .unwrap_or_default();
+        let top_len = actors.len().min(MAX_ACTOR_DETAIL_FETCHES);
+        let mut manifest_lookups = Vec::new();
+        for (index, actor) in actors.iter_mut().take(top_len).enumerate() {
+            if actor
+                .person
+                .as_ref()
+                .is_some_and(has_complete_local_person_metadata)
+            {
+                continue;
+            }
+            let actor_id = actor.id.trim();
+            if actor_id.is_empty() {
+                continue;
+            }
+            let provider = actor
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(default_provider);
+            let matching_view = local_actors.iter().find(|view| {
+                view.id.eq_ignore_ascii_case(actor_id)
+                    && view
+                        .provider
+                        .as_deref()
+                        .is_none_or(|view_provider| view_provider.eq_ignore_ascii_case(provider))
+            });
+            if let Some(view) = matching_view {
+                let local_meta = person_metadata_from_actor_view(view);
+                if has_complete_local_person_metadata(&local_meta) {
+                    actor.person = Some(local_meta);
+                    continue;
+                }
+            }
+            manifest_lookups.push(LocalPersonManifestLookup {
+                index,
+                name: actor.name.clone(),
+                provider: provider.to_ascii_lowercase(),
+                actor_id: actor_id.to_owned(),
+                lookup_id: matching_view.map(|view| view.lookup_id.clone()),
+            });
+        }
+
+        let mut populated_from_manifest = false;
+        if !manifest_lookups.is_empty() {
+            let config_dir = self.config_dir.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                load_complete_local_person_manifests_sync(&config_dir, &manifest_lookups)
+            })
+            .await
+            .unwrap_or_default();
+            for (index, person) in loaded {
+                if let Some(actor) = actors.get_mut(index) {
+                    actor.person = Some(person);
+                    populated_from_manifest = true;
+                }
+            }
+        }
+
+        let needs_remote_fetch = actors.iter().take(top_len).any(|actor| {
+            !actor.id.trim().is_empty()
+                && !actor
+                    .person
+                    .as_ref()
+                    .is_some_and(has_complete_local_person_metadata)
+        });
+        (needs_remote_fetch, populated_from_manifest)
     }
 
     pub async fn confirm_best_pending(
@@ -639,12 +956,13 @@ impl MetadataSelectionService {
             .await
     }
 
-    pub(crate) async fn select_fallback_with_scraper_and_policy(
+    pub(crate) async fn select_fallback_with_scraper_and_prefetch(
         &self,
         item_id: &str,
         candidate_id: &str,
         scraper_id: &str,
         inputs: SelectionInputs<'_>,
+        prefetch: SelectionPrefetch<'_>,
     ) -> Result<MetadataSelectionReport, MetadataSelectionError> {
         self.select_internal(
             item_id,
@@ -657,6 +975,7 @@ impl MetadataSelectionService {
                 preserve_identity: true,
                 image_policy: inputs.image_policy,
                 current: inputs.current,
+                prefetch,
             },
         )
         .await
@@ -682,7 +1001,7 @@ impl MetadataSelectionService {
                 &fetched_current
             }
         };
-        let candidate = self
+        let mut candidate = self
             .database
             .find_metadata_candidate(item_id, candidate_id)
             .await?
@@ -691,6 +1010,39 @@ impl MetadataSelectionService {
             return Err(MetadataSelectionError::CandidateNotPending(
                 candidate.status,
             ));
+        }
+        let mut resolved_image_policy = options.image_policy;
+        if options
+            .prefetch
+            .request_plan
+            .is_none_or(|plan| plan.needs_metadata)
+            && candidate_needs_lazy_hydration(&candidate.candidate_json, &current.item_type)
+        {
+            let scraper = match options.prefetch.scraper {
+                Some(scraper) => Some(scraper.clone()),
+                None => {
+                    self.resolve_lazy_hydration_scraper(item_id, &candidate.provider)
+                        .await
+                }
+            };
+            if let Some(scraper) = scraper.as_ref() {
+                let image_policy = match resolved_image_policy {
+                    Some(image_policy) => image_policy,
+                    None => {
+                        let policy = self.image_selection_policy(item_id).await?;
+                        resolved_image_policy = Some(policy);
+                        policy
+                    }
+                };
+                self.hydrate_lazy_candidate(
+                    item_id,
+                    current,
+                    &mut candidate,
+                    scraper,
+                    image_policy,
+                )
+                .await?;
+            }
         }
         let mut payload = candidate_payload(&candidate)?;
         let collection_reference = (current.item_type == "MOVIE")
@@ -749,15 +1101,32 @@ impl MetadataSelectionService {
         );
         let mut conflicted_nfo_provider_ids = None;
         if matches!(mode, MetadataSelectionMode::FillMissing) || options.supplemental {
-            let projection = self.nfo.read_item_projection(item_id).await?;
+            let loaded_projection;
+            let projection = match options.prefetch.nfo_projection {
+                Some(projection) => Some(projection),
+                None => {
+                    loaded_projection = match options.prefetch.writeback_context {
+                        Some(context) => {
+                            self.nfo
+                                .read_item_projection_with_writeback_context(
+                                    current.season_number,
+                                    context,
+                                )
+                                .await?
+                        }
+                        None => self.nfo.read_item_projection(item_id).await?,
+                    };
+                    loaded_projection.as_ref()
+                }
+            };
             let nfo_conflicted = merge_supplemental_movie_nfo(
                 &mut payload.movie_nfo,
                 &candidate_provider,
                 &candidate.provider_id,
-                projection.as_ref(),
+                projection,
                 options.supplemental,
             );
-            if nfo_conflicted && let Some(projection) = projection.as_ref() {
+            if nfo_conflicted && let Some(projection) = projection {
                 conflicted_nfo_provider_ids =
                     Some(crate::application::metadata::normalize_provider_ids(
                         &projection.details.provider_ids,
@@ -779,7 +1148,7 @@ impl MetadataSelectionService {
             && conflicted_nfo_provider_ids.is_some();
         let replace_conflicting_identity = conflicting_local_nfo || current_conflicts;
         let image_source = options.scraper_id.unwrap_or(candidate.provider.as_str());
-        let image_policy = match options.image_policy {
+        let image_policy = match resolved_image_policy {
             Some(image_policy) => image_policy,
             None => self.image_selection_policy(item_id).await?,
         };
@@ -806,6 +1175,16 @@ impl MetadataSelectionService {
         movie_nfo.base = state.metadata.clone();
         movie_nfo.provider_ids =
             crate::application::metadata::normalize_provider_ids(&movie_nfo.provider_ids);
+        let screenshot_fallback_types = if image_policy
+            .thumbnail_scraping_mode_for_item_type(&current.item_type)
+            .prefers_screenshots()
+        {
+            self.images
+                .fallback_image_types(item_id, &["POSTER", "THUMB"])
+                .await?
+        } else {
+            BTreeSet::new()
+        };
         let image_types = self
             .write_selected_images(
                 item_id,
@@ -817,24 +1196,26 @@ impl MetadataSelectionService {
                     mode: application_mode,
                     supplemental: options.supplemental,
                 },
+                &screenshot_fallback_types,
+                options.prefetch.writeback_context,
             )
             .await?;
-        let screenshot_fallback_types = if image_policy
-            .thumbnail_scraping_mode_for_item_type(&current.item_type)
-            .prefers_screenshots()
-        {
-            self.images
-                .fallback_image_types(item_id, &["POSTER", "THUMB"])
-                .await?
-        } else {
-            BTreeSet::new()
-        };
-        let has_primary_artwork = image_types
+        let has_primary_artwork = if image_types
             .iter()
             .any(|image_type| matches!(*image_type, "POSTER" | "THUMB"))
             || !screenshot_fallback_types.is_empty()
-            || self.images.has_local_image(item_id, "POSTER").await?
-            || self.images.has_local_image(item_id, "THUMB").await?;
+            || options
+                .prefetch
+                .local_image_types
+                .is_some_and(|types| types.contains("POSTER") || types.contains("THUMB"))
+        {
+            true
+        } else if options.prefetch.local_image_types_checked_primary {
+            false
+        } else {
+            self.images.has_local_image(item_id, "POSTER").await?
+                || self.images.has_local_image(item_id, "THUMB").await?
+        };
         // An empty credits response means the provider did not supply cast data;
         // avoid rewriting the persisted relation (and its database index) on
         // every fill-missing refresh. Existing local/NFO credits remain intact.
@@ -858,26 +1239,38 @@ impl MetadataSelectionService {
         let nfo_started = std::time::Instant::now();
         let replace_conflicting_disk_nfo =
             (!options.supplemental && !options.preserve_identity) || !item_conflicts_with_candidate;
-        let nfo_report = match match current.item_type.as_str() {
-            "MOVIE" if replace_conflicting_disk_nfo => {
-                self.nfo
-                    .write_item_movie_nfo_for_identity(item_id, &movie_nfo, &candidate_identity)
-                    .await
+        let nfo_report = if options
+            .prefetch
+            .writeback_context
+            .is_some_and(|context| context.source.is_none())
+        {
+            None
+        } else {
+            match match current.item_type.as_str() {
+                "MOVIE" if replace_conflicting_disk_nfo => {
+                    self.nfo
+                        .write_item_movie_nfo_for_identity(item_id, &movie_nfo, &candidate_identity)
+                        .await
+                }
+                "MOVIE" => self.nfo.write_item_movie_nfo(item_id, &movie_nfo).await,
+                "SERIES" if replace_conflicting_disk_nfo => {
+                    self.nfo
+                        .write_item_series_nfo_for_identity(
+                            item_id,
+                            &movie_nfo,
+                            &candidate_identity,
+                        )
+                        .await
+                }
+                "SERIES" => self.nfo.write_item_series_nfo(item_id, &movie_nfo).await,
+                _ => self.nfo.write_item_nfo(item_id, &state.metadata).await,
+            } {
+                Ok(report) => Some(report),
+                // Items without a sidecar NFO directory (such as a root-level series or an item with
+                // no active local source) still persist their database metadata without failing.
+                Err(NfoWriteError::ItemNotFound) => None,
+                Err(error) => return Err(MetadataSelectionError::Nfo(error)),
             }
-            "MOVIE" => self.nfo.write_item_movie_nfo(item_id, &movie_nfo).await,
-            "SERIES" if replace_conflicting_disk_nfo => {
-                self.nfo
-                    .write_item_series_nfo_for_identity(item_id, &movie_nfo, &candidate_identity)
-                    .await
-            }
-            "SERIES" => self.nfo.write_item_series_nfo(item_id, &movie_nfo).await,
-            _ => self.nfo.write_item_nfo(item_id, &state.metadata).await,
-        } {
-            Ok(report) => Some(report),
-            // Items without a sidecar NFO directory (such as a root-level series or an item with
-            // no active local source) still persist their database metadata without failing.
-            Err(NfoWriteError::ItemNotFound) => None,
-            Err(error) => return Err(MetadataSelectionError::Nfo(error)),
         };
         self.resources
             .record_metadata_stage("nfo_write", nfo_started.elapsed());
@@ -1011,12 +1404,359 @@ impl MetadataSelectionService {
         })
     }
 
+    async fn resolve_lazy_hydration_scraper(
+        &self,
+        item_id: &str,
+        provider: &str,
+    ) -> Option<ScraperProvider> {
+        let hydration = {
+            let guard = self
+                .lazy_hydration
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()?
+        };
+        if let Some(resolver) = hydration.resolver.as_ref()
+            && let Ok(scrapers) = resolver.for_item_ordered(item_id).await
+            && let Some(matched) = scrapers
+                .into_iter()
+                .find(|scraper| provider_matches_scraper(provider, &scraper.provider))
+        {
+            return Some(matched.provider);
+        }
+        (!hydration.scraper.provider_key().trim().is_empty()
+            && provider_matches_scraper(provider, &hydration.scraper))
+        .then_some(hydration.scraper)
+    }
+
+    async fn hydrate_lazy_candidate(
+        &self,
+        item_id: &str,
+        current: &StoredMediaMetadata,
+        candidate: &mut StoredMetadataCandidate,
+        scraper: &ScraperProvider,
+        image_policy: ImageSelectionPolicy,
+    ) -> Result<(), MetadataSelectionError> {
+        let item_type = match current.item_type.as_str() {
+            "MOVIE" => ScraperItemType::Movie,
+            "SERIES" => ScraperItemType::Series,
+            _ => return Ok(()),
+        };
+        let provider_id = candidate.provider_id.trim().to_owned();
+        if provider_id.is_empty() {
+            return Ok(());
+        }
+        let mut value: Value = serde_json::from_str(&candidate.candidate_json)
+            .map_err(|error| MetadataSelectionError::InvalidCandidate(error.to_string()))?;
+        let (
+            details,
+            images_response,
+            credits,
+            external_ids,
+            trailers,
+            mut capability_results,
+            capability_failures,
+        ) = match scraper
+            .bundle_generic(ScraperGetRequest::new(
+                item_type,
+                provider_id.clone(),
+                "zh-CN",
+            ))
+            .await
+        {
+            Ok(bundle) => {
+                let capability_results = vec![
+                    MetadataCapabilityResult {
+                        capability: CAPABILITY_CREDITS,
+                        has_data: !bundle.credits.cast.is_empty()
+                            || !bundle.credits.crew.is_empty(),
+                    },
+                    MetadataCapabilityResult {
+                        capability: CAPABILITY_EXTERNAL_IDS,
+                        has_data: !bundle.external_ids.provider_ids.is_empty(),
+                    },
+                    MetadataCapabilityResult {
+                        capability: CAPABILITY_TRAILERS,
+                        has_data: bundle.trailers.trailers.iter().any(|trailer| {
+                            trailer.url.as_deref().is_some_and(|url| !url.is_empty())
+                        }),
+                    },
+                ];
+                let trailers = bundle
+                    .trailers
+                    .trailers
+                    .into_iter()
+                    .filter_map(|trailer| trailer.url)
+                    .collect::<Vec<_>>();
+                (
+                    bundle.metadata,
+                    Some(bundle.images),
+                    bundle.credits,
+                    Some(bundle.external_ids),
+                    trailers,
+                    capability_results,
+                    Vec::new(),
+                )
+            }
+            Err(error) if is_bundle_unsupported_error(&error) => {
+                let details = match scraper
+                    .get_generic(ScraperGetRequest::new(
+                        item_type,
+                        provider_id.clone(),
+                        "zh-CN",
+                    ))
+                    .await
+                {
+                    Ok(details) => details,
+                    Err(ScraperError::UnsupportedCapability(_)) => return Ok(()),
+                    Err(error) => {
+                        return Err(MetadataSelectionError::InvalidCandidate(format!(
+                            "lazy candidate metadata fetch failed: {error}"
+                        )));
+                    }
+                };
+                let image_original_language = details.original_language.clone().or_else(|| {
+                    value
+                        .get("originalLanguage")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+                let (images_response, credits_result, external_ids_result, trailers_result) = tokio::join!(
+                    async {
+                        let mut image_request =
+                            ScraperImageRequest::new(item_type, provider_id.clone(), "zh-CN");
+                        image_request.original_language = image_original_language;
+                        scraper.images_generic(image_request).await.ok()
+                    },
+                    async {
+                        scraper
+                            .credits_generic(ScraperGetRequest::new(
+                                item_type,
+                                provider_id.clone(),
+                                "zh-CN",
+                            ))
+                            .await
+                    },
+                    async {
+                        if item_type == ScraperItemType::Movie {
+                            Some(
+                                scraper
+                                    .external_ids_generic(ScraperGetRequest::new(
+                                        item_type,
+                                        provider_id.clone(),
+                                        "zh-CN",
+                                    ))
+                                    .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        scraper
+                            .trailers_generic(ScraperGetRequest::new(
+                                item_type,
+                                provider_id.clone(),
+                                "zh-CN",
+                            ))
+                            .await
+                    }
+                );
+                let mut capability_results = Vec::new();
+                let mut capability_failures = Vec::new();
+                let credits = match credits_result {
+                    Ok(credits) => {
+                        capability_results.push(MetadataCapabilityResult {
+                            capability: CAPABILITY_CREDITS,
+                            has_data: !credits.cast.is_empty() || !credits.crew.is_empty(),
+                        });
+                        credits
+                    }
+                    Err(error) => {
+                        capability_failures.push((CAPABILITY_CREDITS, error));
+                        crate::application::scraper::ScraperCreditsResponse::default()
+                    }
+                };
+                let external_ids = match external_ids_result {
+                    Some(Ok(external_ids)) => {
+                        capability_results.push(MetadataCapabilityResult {
+                            capability: CAPABILITY_EXTERNAL_IDS,
+                            has_data: !external_ids.provider_ids.is_empty(),
+                        });
+                        Some(external_ids)
+                    }
+                    Some(Err(error)) => {
+                        capability_failures.push((CAPABILITY_EXTERNAL_IDS, error));
+                        None
+                    }
+                    None => None,
+                };
+                let trailers = match trailers_result {
+                    Ok(response) => {
+                        let trailers = response
+                            .trailers
+                            .into_iter()
+                            .filter_map(|trailer| trailer.url)
+                            .collect::<Vec<_>>();
+                        capability_results.push(MetadataCapabilityResult {
+                            capability: CAPABILITY_TRAILERS,
+                            has_data: !trailers.is_empty(),
+                        });
+                        trailers
+                    }
+                    Err(error) => {
+                        capability_failures.push((CAPABILITY_TRAILERS, error));
+                        Vec::new()
+                    }
+                };
+                (
+                    details,
+                    images_response,
+                    credits,
+                    external_ids,
+                    trailers,
+                    capability_results,
+                    capability_failures,
+                )
+            }
+            Err(error) => {
+                return Err(MetadataSelectionError::InvalidCandidate(format!(
+                    "lazy candidate bundle fetch failed: {error}"
+                )));
+            }
+        };
+
+        let mut transient_failures = Vec::new();
+        for (capability, error) in capability_failures {
+            if capability_error_is_permanent(&error) {
+                capability_results.push(MetadataCapabilityResult {
+                    capability,
+                    has_data: false,
+                });
+            } else {
+                transient_failures.push(capability);
+            }
+        }
+        if !capability_results.is_empty() || !transient_failures.is_empty() {
+            let now = current_unix_timestamp();
+            self.database
+                .record_metadata_capability_writes(
+                    item_id,
+                    &[MetadataCapabilityWrite {
+                        provider: scraper.provider_key().to_owned(),
+                        provider_id: provider_id.clone(),
+                        results: capability_results,
+                        transient_failures,
+                        now,
+                    }],
+                )
+                .await?;
+        }
+        if images_response
+            .as_ref()
+            .is_some_and(|response| response.images.is_empty())
+        {
+            let plan = MetadataRequestPlan {
+                image_policy: Some(image_policy),
+                ..MetadataRequestPlan::full()
+            };
+            let unavailable_types = explicitly_unavailable_image_types_for_plan(
+                plan,
+                &current.item_type,
+                details.poster_url.as_deref(),
+                details.backdrop_url.as_deref(),
+            );
+            if !unavailable_types.is_empty() {
+                let canonical_source = provider_key_from_plugin_id(scraper.provider_key());
+                let source = if canonical_source.is_empty() {
+                    scraper.provider_key()
+                } else {
+                    canonical_source.as_str()
+                };
+                let now = current_unix_timestamp();
+                let candidate_keys = unavailable_types
+                    .iter()
+                    .map(|image_type| {
+                        (
+                            *image_type,
+                            image_no_candidate_key(source, image_type, &provider_id),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let unavailable = candidate_keys
+                    .iter()
+                    .map(|(image_type, candidate_key)| MetadataImageUnavailable {
+                        image_type,
+                        candidate_key,
+                    })
+                    .collect::<Vec<_>>();
+                self.database
+                    .mark_metadata_images_unavailable(item_id, &unavailable, now)
+                    .await?;
+            }
+        }
+
+        value = MetadataCandidateService::merge_scraper_metadata_into_candidate(value, &details)
+            .map_err(|error| MetadataSelectionError::InvalidCandidate(error.to_string()))?;
+        let mut provider_ids = candidate_provider_ids(&value)?;
+        insert_provider_id_if_missing(&mut provider_ids, scraper.provider_key(), &provider_id);
+        if let Some(external_ids) = external_ids {
+            crate::application::metadata::merge_normalized_provider_ids_replacing(
+                &mut provider_ids,
+                &external_ids.provider_ids,
+            );
+        }
+        let object = value.as_object_mut().ok_or_else(|| {
+            MetadataSelectionError::InvalidCandidate("candidate must be an object".to_owned())
+        })?;
+        object.insert("providerIds".to_owned(), json!(provider_ids));
+        if let Some(collection) = details.collection.as_ref() {
+            if let Some(name) = collection.name.as_ref() {
+                object.insert("collectionName".to_owned(), json!(name));
+            }
+            if let Some(id) = collection.provider_id.as_ref() {
+                object.insert("collectionProviderId".to_owned(), json!(id));
+            }
+        }
+        if let Some(premiere_date) = details.premiere_date.as_ref() {
+            object.insert("releaseDate".to_owned(), json!(premiere_date));
+        }
+        let directors = generic_candidate_crew(&credits.crew, CrewRole::Director);
+        if !directors.is_empty() {
+            object.insert("directors".to_owned(), json!(directors));
+        }
+        let writers = generic_candidate_crew(&credits.crew, CrewRole::Writer);
+        if !writers.is_empty() {
+            object.insert("writers".to_owned(), json!(writers));
+        }
+        if !trailers.is_empty() {
+            object.insert("trailers".to_owned(), json!(trailers));
+        }
+        if let Some(images_response) = images_response.as_ref() {
+            let images = candidate_images_by_type(&images_response.images, item_type);
+            object.insert("images".to_owned(), json!(images));
+        }
+        let actors = generic_candidate_actors(&credits.cast);
+        if !actors.is_empty() {
+            object.insert("actors".to_owned(), json!(actors));
+        }
+        let updated_json = serde_json::to_string(&value)
+            .map_err(|error| MetadataSelectionError::InvalidCandidate(error.to_string()))?;
+        self.database
+            .update_pending_metadata_candidate_json(item_id, &candidate.id, &updated_json)
+            .await?;
+        candidate.candidate_json = updated_json;
+        Ok(())
+    }
+
     pub(super) async fn write_selected_images(
         &self,
         item_id: &str,
         payload: &CandidatePayload,
         image_policy: ImageSelectionPolicy,
         context: SelectedImageWrite<'_>,
+        screenshot_fallback_types: &BTreeSet<String>,
+        writeback_context: Option<&StoredMediaWritebackContext>,
     ) -> Result<Vec<&'static str>, MetadataSelectionError> {
         let SelectedImageWrite {
             item_type,
@@ -1025,16 +1765,6 @@ impl MetadataSelectionService {
             supplemental,
         } = context;
         let mut specs = Vec::new();
-        let screenshot_fallback_types = if image_policy
-            .thumbnail_scraping_mode_for_item_type(item_type)
-            .prefers_screenshots()
-        {
-            self.images
-                .fallback_image_types(item_id, &["POSTER", "THUMB"])
-                .await?
-        } else {
-            BTreeSet::new()
-        };
         // A level/type cell may forbid online images; local-only cells keep
         // whatever the media directory already has.
         let source_role = if image_policy.has_scraper_role_restrictions(item_type) {
@@ -1174,7 +1904,9 @@ impl MetadataSelectionService {
         if specs.is_empty() && poster_disc_fallback.is_none() {
             return Ok(Vec::new());
         }
-        if !self.images.has_local_writeback_directory(item_id).await? {
+        if writeback_context.is_some_and(|context| context.source.is_none())
+            || !self.images.has_local_writeback_directory(item_id).await?
+        {
             return Ok(Vec::new());
         }
         let mut tasks = BoundedTaskPool::new(IMAGE_ITEM_CONCURRENCY);
@@ -2088,4 +2820,436 @@ pub(super) fn image_type_index_from_settings_key(key: &str) -> Option<usize> {
         _ => return None,
     };
     image_type_index(image_type)
+}
+
+fn candidate_needs_lazy_hydration(candidate_json: &str, item_type: &str) -> bool {
+    if !matches!(item_type, "MOVIE" | "SERIES") {
+        return false;
+    }
+    serde_json::from_str::<Value>(candidate_json)
+        .ok()
+        .and_then(|value| value.get("metadataFetched").and_then(Value::as_bool))
+        == Some(false)
+}
+
+fn person_metadata_from_actor_view(view: &ActorView) -> PersonMetadata {
+    PersonMetadata {
+        biography: view.biography.clone(),
+        birthday: view.birthday.clone(),
+        deathday: view.deathday.clone(),
+        known_for_department: view.known_for_department.clone(),
+        place_of_birth: view.place_of_birth.clone(),
+        provider_ids: view.provider_ids.clone(),
+        genres: view.genres.clone(),
+        tags: view.tags.clone(),
+        production_locations: view.production_locations.clone(),
+        premiere_date: view.premiere_date.clone(),
+        production_year: view
+            .production_year
+            .and_then(|value| i32::try_from(value).ok()),
+        taglines: view.taglines.clone(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalPersonManifestMetadata {
+    #[serde(default)]
+    person: Option<PersonMetadata>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalPersonIndexEntry {
+    #[serde(default)]
+    person_key: Option<String>,
+}
+
+fn read_bounded_regular_file_sync(path: &Path) -> Option<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_LOCAL_PERSON_JSON_BYTES
+    {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+fn read_complete_person_manifest_sync(path: &Path) -> Option<PersonMetadata> {
+    let bytes = read_bounded_regular_file_sync(path)?;
+    let manifest = serde_json::from_slice::<LocalPersonManifestMetadata>(&bytes).ok()?;
+    let person = manifest.person?;
+    has_complete_local_person_metadata(&person).then_some(person)
+}
+
+struct LocalPersonManifestLookup {
+    index: usize,
+    name: String,
+    provider: String,
+    actor_id: String,
+    lookup_id: Option<String>,
+}
+
+fn load_complete_local_person_manifests_sync(
+    config_dir: &Path,
+    lookups: &[LocalPersonManifestLookup],
+) -> Vec<(usize, PersonMetadata)> {
+    let mut found = Vec::new();
+    for lookup in lookups {
+        let mut candidate_paths = Vec::with_capacity(3);
+        if let Some(lux_id) = lookup
+            .lookup_id
+            .as_deref()
+            .filter(|value| value.starts_with("lux-"))
+            && let Ok(dir) = lux_person_directory(config_dir, &lookup.name, lux_id)
+        {
+            candidate_paths.push(dir.join("person.json"));
+        }
+        if let Ok(index_path) =
+            people_index_path_for_provider(config_dir, &lookup.provider, &lookup.actor_id)
+            && let Some(bytes) = read_bounded_regular_file_sync(&index_path)
+            && let Ok(entry) = serde_json::from_slice::<LocalPersonIndexEntry>(&bytes)
+            && let Some(person_key) = entry.person_key.as_deref()
+        {
+            let dir = if person_key.starts_with("lux-") {
+                lux_person_directory(config_dir, &lookup.name, person_key).ok()
+            } else {
+                canonical_person_directory(config_dir, person_key).ok()
+            };
+            if let Some(dir) = dir {
+                candidate_paths.push(dir.join("person.json"));
+            }
+        }
+        if let Ok(legacy_dir) =
+            people_directory(config_dir, &lookup.name, &lookup.provider, &lookup.actor_id)
+        {
+            candidate_paths.push(legacy_dir.join("person.json"));
+        }
+        for manifest_path in candidate_paths {
+            if let Some(person) = read_complete_person_manifest_sync(&manifest_path) {
+                found.push((lookup.index, person));
+                break;
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod lazy_and_prefetch_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{
+        application::{
+            libraries::LibraryService,
+            scanner::LibraryScanner,
+            scraper::{
+                ScraperActorCredit, ScraperAdapter, ScraperCreditsResponse,
+                ScraperExternalIdsResponse, ScraperFuture, ScraperImagesResponse,
+                ScraperMetadataBundle, ScraperSearchRequest, ScraperSearchResponse,
+                ScraperTrailersResponse,
+            },
+        },
+        config::Config,
+        library::LibraryKind,
+    };
+
+    struct LazyHydrationAdapter {
+        bundle_calls: Arc<AtomicUsize>,
+        person_calls: Arc<AtomicUsize>,
+    }
+
+    impl ScraperAdapter for LazyHydrationAdapter {
+        fn provider_key(&self) -> &str {
+            "tmdb"
+        }
+
+        fn search(
+            &self,
+            _request: ScraperSearchRequest,
+        ) -> ScraperFuture<'_, Result<ScraperSearchResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperSearchResponse::default())))
+        }
+
+        fn get(
+            &self,
+            request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperMetadata, ScraperError>> {
+            if request.item_type == ScraperItemType::Person {
+                self.person_calls.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(std::future::ready(Ok(ScraperMetadata {
+                    item_type: Some("Person".to_owned()),
+                    overview: Some("Remote actor bio".to_owned()),
+                    birthday: Some("1982-03-04".to_owned()),
+                    ..ScraperMetadata::default()
+                })));
+            }
+            Box::pin(std::future::ready(Ok(ScraperMetadata::default())))
+        }
+
+        fn bundle(
+            &self,
+            request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperMetadataBundle, ScraperError>> {
+            self.bundle_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(ScraperMetadataBundle {
+                metadata: ScraperMetadata {
+                    item_type: Some("Movie".to_owned()),
+                    title: Some("Hydrated Movie".to_owned()),
+                    original_title: Some("Hydrated Movie Original".to_owned()),
+                    overview: Some("Full hydrated overview".to_owned()),
+                    production_year: Some(2020),
+                    premiere_date: Some("2020-05-01".to_owned()),
+                    original_language: Some("en".to_owned()),
+                    rating: Some(8.4),
+                    genres: vec!["Sci-Fi".to_owned()],
+                    provider_ids: BTreeMap::from([("tmdb".to_owned(), request.provider_id)]),
+                    ..ScraperMetadata::default()
+                },
+                credits: ScraperCreditsResponse {
+                    cast: vec![ScraperActorCredit {
+                        provider_id: "person-1".to_owned(),
+                        name: Some("Local Actor".to_owned()),
+                        character: Some("Lead".to_owned()),
+                        order: Some(0),
+                        profile_url: None,
+                    }],
+                    crew: Vec::new(),
+                },
+                external_ids: ScraperExternalIdsResponse {
+                    provider_ids: BTreeMap::from([("imdb".to_owned(), "tt0009999".to_owned())]),
+                },
+                images: ScraperImagesResponse::default(),
+                trailers: ScraperTrailersResponse::default(),
+            })))
+        }
+
+        fn images(
+            &self,
+            _request: ScraperImageRequest,
+        ) -> ScraperFuture<'_, Result<ScraperImagesResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperImagesResponse::default())))
+        }
+
+        fn credits(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperCreditsResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperCreditsResponse::default())))
+        }
+
+        fn external_ids(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperExternalIdsResponse, ScraperError>> {
+            Box::pin(std::future::ready(
+                Ok(ScraperExternalIdsResponse::default()),
+            ))
+        }
+
+        fn trailers(
+            &self,
+            _request: ScraperGetRequest,
+        ) -> ScraperFuture<'_, Result<ScraperTrailersResponse, ScraperError>> {
+            Box::pin(std::future::ready(Ok(ScraperTrailersResponse::default())))
+        }
+    }
+
+    #[tokio::test]
+    async fn select_lazily_hydrates_summary_candidate_and_skips_local_person_rpc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("Movies");
+        let movie_dir = root.join("Example Movie (2020)");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::write(movie_dir.join("Example.Movie.2020.mkv"), b"movie").await?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        LibraryService::new(database.clone())
+            .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+
+        let summary_json = json!({
+            "title": "Example Movie",
+            "productionYear": 2020,
+            "providerIds": { "tmdb": "603" },
+            "metadataFetched": false
+        })
+        .to_string();
+        database
+            .insert_metadata_candidates(&[NewMetadataCandidate {
+                id: "lazy-candidate",
+                item_id: &item_id,
+                provider: "tmdb",
+                provider_id: "603",
+                candidate_json: &summary_json,
+                score: 95.0,
+                expires_at: None,
+            }])
+            .await?;
+
+        // Pre-populate a complete local person.json manifest so actor enrichment skips RPC.
+        let person_dir = people_directory(&config.config_dir, "Local Actor", "tmdb", "person-1")?;
+        tokio::fs::create_dir_all(&person_dir).await?;
+        tokio::fs::write(
+            person_dir.join("person.json"),
+            serde_json::to_vec(&json!({
+                "person": {
+                    "biography": "Cached local bio",
+                    "birthday": "1975-06-07"
+                }
+            }))?,
+        )
+        .await?;
+
+        let bundle_calls = Arc::new(AtomicUsize::new(0));
+        let person_calls = Arc::new(AtomicUsize::new(0));
+        let scraper = ScraperProvider::from_adapter(LazyHydrationAdapter {
+            bundle_calls: Arc::clone(&bundle_calls),
+            person_calls: Arc::clone(&person_calls),
+        });
+        let selection = MetadataSelectionService::with_config_dir(
+            database.clone(),
+            ImageWriteService::new_with_config_dir(database.clone(), config.config_dir.clone())?,
+            config.config_dir.clone(),
+        );
+        selection.attach_lazy_hydration(scraper.clone(), None);
+
+        let report = selection
+            .select(
+                &item_id,
+                "lazy-candidate",
+                MetadataSelectionMode::FillMissing,
+            )
+            .await?;
+
+        assert_eq!(bundle_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.status, "ONLINE_CONFIRMED");
+        assert_eq!(report.actor_count, 1);
+        let stored_overview: Option<String> =
+            sqlx::query_scalar("SELECT overview FROM media_items WHERE id = ?")
+                .bind(&item_id)
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(stored_overview.as_deref(), Some("Full hydrated overview"));
+
+        let updated = selection
+            .enrich_selected_actors(&item_id, "lazy-candidate", &scraper)
+            .await?;
+        assert_eq!(
+            person_calls.load(Ordering::SeqCst),
+            0,
+            "complete local person.json must avoid calling get_generic(Person)"
+        );
+        assert!(updated >= 1);
+
+        // Second call finds complete metadata already in the item's people.json and is a no-op.
+        let repeated = selection
+            .enrich_selected_actors(&item_id, "lazy-candidate", &scraper)
+            .await?;
+        assert_eq!(person_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(repeated, 0);
+
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefetched_selection_reduces_database_statements()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("Movies");
+        let movie_dir = root.join("Example Movie (2020)");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::write(movie_dir.join("Example.Movie.2020.mkv"), b"movie").await?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        LibraryService::new(database.clone())
+            .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+        let current = database
+            .find_media_item_metadata(&item_id)
+            .await?
+            .ok_or("movie missing")?;
+        let strategies = database
+            .list_item_media_strategy_settings_by_ids(std::slice::from_ref(&item_id))
+            .await?;
+        let (lib_strategy, global_strategy) = strategies.get(&item_id).ok_or("strategy missing")?;
+        let image_policy =
+            ImageSelectionPolicy::from_json(lib_strategy.as_deref(), global_strategy.as_deref());
+        let indexed_images = database
+            .list_item_images_by_ids(std::slice::from_ref(&item_id))
+            .await?;
+        let writeback_contexts = database
+            .list_media_item_writeback_contexts_by_ids(std::slice::from_ref(&item_id))
+            .await?;
+        let selection = MetadataSelectionService::with_config_dir(
+            database.clone(),
+            ImageWriteService::new_with_config_dir(database.clone(), config.config_dir.clone())?,
+            config.config_dir.clone(),
+        );
+
+        database.reset_query_count();
+        let unprefetched = selection
+            .fill_missing_request_plan_for_current(&item_id, &current, None)
+            .await?;
+        let unprefetched_queries = database.query_count();
+
+        database.reset_query_count();
+        let prefetched = selection
+            .fill_missing_request_plan_for_current_with_prefetch(
+                &item_id,
+                &current,
+                FillMissingPlanPrefetch {
+                    metadata_attempts: None,
+                    image_policy: Some(image_policy),
+                    indexed_images: Some(
+                        indexed_images
+                            .get(&item_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                    ),
+                    writeback_context: writeback_contexts.get(&item_id),
+                },
+            )
+            .await?;
+        let prefetched_queries = database.query_count();
+
+        assert_eq!(prefetched.plan, unprefetched);
+        assert!(
+            prefetched_queries < unprefetched_queries,
+            "prefetched fill-missing plan ({prefetched_queries}) must use fewer queries than unprefetched ({unprefetched_queries})"
+        );
+
+        database.close().await;
+        Ok(())
+    }
 }
