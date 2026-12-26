@@ -2477,10 +2477,13 @@ mod tests {
         database
             .set_user_library_access(&user_id, &library_id, true)
             .await?;
-        let mut candidates = (0..60)
+        let hidden_count = usize::try_from(
+            crate::application::recommendations::RECOMMENDATION_CANDIDATE_POOL_PER_TYPE,
+        )? + 5;
+        let mut candidates = (0..hidden_count)
             .map(|index| {
                 (
-                    format!("recommendation-policy-hidden-{index:02}"),
+                    format!("recommendation-policy-hidden-{index:03}"),
                     "R",
                     1_000_000_000_i64,
                 )

@@ -986,8 +986,8 @@ mod tests {
         .collect::<Vec<_>>();
         assert!(
             plan.iter()
-                .any(|detail| detail.contains("idx_user_item_state_next_up")),
-            "played query did not use idx_user_item_state_next_up: {plan:?}"
+                .any(|detail| detail.contains("idx_user_item_state_played")),
+            "played query did not use idx_user_item_state_played: {plan:?}"
         );
 
         Ok(())

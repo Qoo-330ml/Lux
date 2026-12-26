@@ -83,7 +83,7 @@ fn deletion_durability_pragmas_are_sqlite_only_and_restored() {
         deletion_restore_pragmas(DatabaseBackend::Sqlite),
         [
             "PRAGMA synchronous = FULL",
-            "PRAGMA wal_autocheckpoint = 1000"
+            "PRAGMA wal_autocheckpoint = 2000"
         ]
     );
 }

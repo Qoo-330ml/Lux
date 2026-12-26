@@ -1629,11 +1629,11 @@ mod tests {
         .execute(db.pool())
         .await?;
 
-        // Fill every slot in the SQLite pool and assign each connection a distinct non-zero
-        // `analysis_limit`. Because the pool is at capacity, `analyze_catalog` must reuse one
+        // Fill every slot in the SQLite RW pool and assign each connection a distinct non-zero
+        // `analysis_limit`. Because the RW pool is at capacity, `analyze_catalog` must reuse one
         // of these seeded connections (it cannot open a fresh default-0 connection) and must
         // restore that exact connection's previous value without leaking 0 or 1000.
-        let pool_capacity = usize::try_from(db.pool_max_connections)?;
+        let pool_capacity = usize::try_from(db.pool().options().get_max_connections())?;
         let mut seeded_conns = Vec::with_capacity(pool_capacity);
         let mut expected = Vec::with_capacity(pool_capacity);
         for index in 0..pool_capacity {
@@ -1707,7 +1707,7 @@ mod tests {
             "PRAGMA optimize should complete on an idle pool"
         );
 
-        let pool_capacity = usize::try_from(db.pool_max_connections)?;
+        let pool_capacity = usize::try_from(db.pool().options().get_max_connections())?;
         let mut held = Vec::with_capacity(pool_capacity);
         for _ in 0..pool_capacity {
             held.push(db.pool().acquire().await?);

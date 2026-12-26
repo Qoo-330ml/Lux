@@ -243,11 +243,11 @@ const SQLITE_DELETION_DURABILITY_PRAGMAS: &[&str] = &[
 ];
 const SQLITE_DELETION_RESTORE_PRAGMAS_FULL: &[&str] = &[
     "PRAGMA synchronous = FULL",
-    "PRAGMA wal_autocheckpoint = 1000",
+    "PRAGMA wal_autocheckpoint = 2000",
 ];
 const SQLITE_DELETION_RESTORE_PRAGMAS_NORMAL: &[&str] = &[
     "PRAGMA synchronous = NORMAL",
-    "PRAGMA wal_autocheckpoint = 1000",
+    "PRAGMA wal_autocheckpoint = 2000",
 ];
 
 /// Batch size for one library-deletion statement. Media-item deletes materialize
@@ -1286,14 +1286,14 @@ mod batch_archiving_and_pragma_tests {
             deletion_restore_pragmas_for(sqlite_backend, SqliteSynchronous::Full),
             [
                 "PRAGMA synchronous = FULL",
-                "PRAGMA wal_autocheckpoint = 1000"
+                "PRAGMA wal_autocheckpoint = 2000"
             ]
         );
         assert_eq!(
             deletion_restore_pragmas_for(sqlite_backend, SqliteSynchronous::Normal),
             [
                 "PRAGMA synchronous = NORMAL",
-                "PRAGMA wal_autocheckpoint = 1000"
+                "PRAGMA wal_autocheckpoint = 2000"
             ]
         );
         assert_eq!(
@@ -1542,7 +1542,7 @@ mod batch_archiving_and_pragma_tests {
                 sync_after_batch, expected_synchronous,
                 "synchronous level must be restored to {level:?} after normal batch"
             );
-            assert_eq!(wal_after_batch, 1000);
+            assert_eq!(wal_after_batch, 2000);
 
             // Early-exit path (job not RUNNING -> returns Ok(None)).
             database
@@ -1570,7 +1570,7 @@ mod batch_archiving_and_pragma_tests {
                 sync_after_early_exit, expected_synchronous,
                 "synchronous level must be restored to {level:?} after early-exit batch"
             );
-            assert_eq!(wal_after_early_exit, 1000);
+            assert_eq!(wal_after_early_exit, 2000);
         }
         Ok(())
     }
