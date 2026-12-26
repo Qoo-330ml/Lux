@@ -723,7 +723,7 @@ impl Database {
         source_fingerprint: &[u8],
         markers: &[NewMediaChapterMarker],
     ) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let current = if source_fingerprint.is_empty() {
             None
         } else {

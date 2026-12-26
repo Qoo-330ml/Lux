@@ -1316,7 +1316,7 @@ impl Database {
     }
 
     pub(crate) async fn uninstall_plugin(&self, plugin_id: &str) -> Result<(), StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let rows: Vec<(String, String, i64, String)> = self
             .query_as(
                 "SELECT library_id, scraper_id, position, role

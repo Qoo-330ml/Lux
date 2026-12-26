@@ -740,7 +740,7 @@ impl Database {
         plugin_id: Option<&str>,
         resource_limit_json: &str,
     ) -> Result<Option<StoredScheduledTaskPlan>, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let existing: Option<(String, String, i64)> = self
             .query_as(
                 "SELECT task_type, scope_type, is_default
@@ -924,7 +924,7 @@ impl Database {
         &self,
         plan_id: &str,
     ) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let existing: Option<(String, String, i64, String, Option<String>)> = self
             .query_as(
                 "SELECT task_type, scope_type, is_default, source_type, plugin_id
@@ -1124,7 +1124,7 @@ impl Database {
         schedule: Option<&str>,
         is_enabled: bool,
     ) -> Result<Option<StoredScheduledTaskConfig>, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let existing: Option<LegacyScheduledTaskConfigRow> = self
             .query_as(
                 "SELECT task_name, task_description, source_type, plugin_id,

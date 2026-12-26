@@ -77,7 +77,7 @@ impl Database {
             ));
         }
 
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_scan_write_transaction().await?;
         let current = self
             .query_scalar::<i64>(
                 "SELECT 1 FROM scan_job_file_changes
@@ -349,7 +349,7 @@ impl Database {
         &self,
         update: ExternalSubtitleUpdate<'_>,
     ) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let exists = self
             .query_scalar::<i64>(
                 "SELECT 1 FROM media_streams mt

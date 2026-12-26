@@ -223,7 +223,7 @@ impl Database {
         job_id: &str,
         library_root_id: &str,
     ) -> Result<i64, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_scan_write_transaction().await?;
         let file_count: i64 = self
             .query_scalar(
                 "SELECT COUNT(*) FROM reconciliation_scan_entries

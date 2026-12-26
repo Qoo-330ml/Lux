@@ -139,7 +139,7 @@ impl Database {
         max_total_bytes: usize,
     ) -> Result<PluginKvSetOutcome, StorageError> {
         let value_bytes = value_json.len();
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let other_bytes: i64 = self
             .query_scalar(
                 "SELECT COALESCE(SUM(value_bytes), 0)
@@ -434,7 +434,7 @@ impl Database {
         is_default: bool,
         is_forced: bool,
     ) -> Result<i64, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         if is_default {
             self.query(
                 "UPDATE media_streams

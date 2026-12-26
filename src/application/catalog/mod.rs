@@ -1093,7 +1093,7 @@ impl CatalogSource {
 
     /// Part number (`cd1` -> 1) when this source is one part of a multi-part version.
     pub fn part_index(&self) -> Option<u32> {
-        self.split_part().1
+        self.multi_part().map(|(_, part)| part)
     }
 
     fn split_part(&self) -> (String, Option<u32>) {
@@ -1123,17 +1123,59 @@ impl CatalogSource {
             (_, None) => (format!("{label}|{quality}"), None),
         }
     }
+
+    fn multi_part(&self) -> Option<(String, u32)> {
+        use crate::application::media_matching::split_part_marker;
+        let (label, part) = match self.edition_name.as_deref() {
+            Some(edition) if !edition.is_empty() => split_part_marker(edition),
+            _ => (String::new(), None),
+        };
+        if let Some(part) = part {
+            let quality = self
+                .quality_label
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            return Some((format!("{}|{quality}", label.to_lowercase()), part));
+        }
+        let stem = self
+            .file_name
+            .as_deref()
+            .map(|name| name.rsplit_once('.').map_or(name, |(stem, _)| stem))
+            .unwrap_or_default();
+        if stem.is_empty() {
+            return None;
+        }
+        let (stem_key, part) = split_part_marker(stem);
+        let part = part?;
+        let quality = self
+            .quality_label
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        Some((
+            format!(
+                "{}|{quality}|{}",
+                label.to_lowercase(),
+                stem_key.to_lowercase()
+            ),
+            part,
+        ))
+    }
 }
 
 /// Number of parts that make up the version `source` belongs to (1 for a single file).
 pub fn catalog_source_part_count(sources: &[CatalogSource], source: &CatalogSource) -> usize {
-    if source.part_index().is_none() {
+    let Some((key, _)) = source.multi_part() else {
         return 1;
-    }
-    let key = source.version_key();
+    };
     sources
         .iter()
-        .filter(|candidate| candidate.part_index().is_some() && candidate.version_key() == key)
+        .filter(|candidate| {
+            candidate
+                .multi_part()
+                .is_some_and(|(candidate_key, _)| candidate_key == key)
+        })
         .count()
         .max(1)
 }
@@ -1147,9 +1189,12 @@ pub fn belongs_to_default_version(sources: &[CatalogSource], source: &CatalogSou
     let Some(default) = sources.iter().find(|candidate| candidate.is_default) else {
         return false;
     };
-    default.part_index().is_some()
-        && source.part_index().is_some()
-        && default.version_key() == source.version_key()
+    let Some((default_key, _)) = default.multi_part() else {
+        return false;
+    };
+    source
+        .multi_part()
+        .is_some_and(|(source_key, _)| source_key == default_key)
 }
 
 /// Keeps the parts of one version together, in part order, and makes sure only the
@@ -1158,134 +1203,171 @@ fn arrange_source_parts(sources: &mut Vec<CatalogSource>) {
     if sources.len() < 2 {
         return;
     }
-    let mut groups: Vec<(String, Vec<CatalogSource>)> = Vec::new();
-    for source in sources.drain(..) {
-        let key = source.version_key();
-        match groups.iter_mut().find(|(group_key, members)| {
-            *group_key == key
-                && members.iter().any(|member| member.part_index().is_some())
-                && source.part_index().is_some()
-        }) {
-            Some((_, members)) => members.push(source),
-            None => groups.push((key, vec![source])),
+    let parts: Vec<Option<(String, u32)>> = sources.iter().map(CatalogSource::multi_part).collect();
+    if parts.iter().all(Option::is_none) {
+        let default_index = sources
+            .iter()
+            .position(|source| source.is_default)
+            .unwrap_or(0);
+        for (index, source) in sources.iter_mut().enumerate() {
+            source.is_default = index == default_index;
+        }
+        return;
+    }
+    type SourcePartGroup = (Option<String>, Vec<(u32, CatalogSource)>);
+    let mut groups: Vec<SourcePartGroup> = Vec::with_capacity(sources.len());
+    for (source, part) in sources.drain(..).zip(parts) {
+        if let Some((key, part_index)) = part {
+            match groups
+                .iter_mut()
+                .find(|(group_key, _)| group_key.as_deref() == Some(key.as_str()))
+            {
+                Some((_, members)) => members.push((part_index, source)),
+                None => groups.push((Some(key), vec![(part_index, source)])),
+            }
+        } else {
+            groups.push((None, vec![(0, source)]));
         }
     }
     for (_, members) in &mut groups {
-        members.sort_by_key(|member| member.part_index().unwrap_or(0));
+        if members.len() > 1 {
+            members.sort_by_key(|(part_index, _)| *part_index);
+        }
     }
     let default_group = groups
         .iter()
-        .position(|(_, members)| members.iter().any(|member| member.is_default));
+        .position(|(_, members)| members.iter().any(|(_, member)| member.is_default))
+        .unwrap_or(0);
     for (_, members) in &mut groups {
-        for member in members.iter_mut() {
+        for (_, member) in members.iter_mut() {
             member.is_default = false;
         }
     }
-    let default_group = default_group.unwrap_or(0);
-    if let Some(first) = groups
+    if let Some((_, first)) = groups
         .get_mut(default_group)
         .and_then(|(_, members)| members.first_mut())
     {
         first.is_default = true;
     }
-    sources.extend(groups.into_iter().flat_map(|(_, members)| members));
+    sources.extend(
+        groups
+            .into_iter()
+            .flat_map(|(_, members)| members.into_iter().map(|(_, source)| source)),
+    );
 }
 
 fn assemble_items(rows: Vec<StoredCatalogRow>) -> Vec<CatalogItem> {
-    let mut items = Vec::new();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut items: Vec<CatalogItem> = Vec::new();
+    let mut item_index_by_id: HashMap<String, usize> = HashMap::new();
     for row in rows {
-        let item_index = match items
-            .iter()
-            .position(|item: &CatalogItem| item.id == row.item_id)
-        {
-            Some(index) => index,
-            None => {
-                items.push(CatalogItem {
-                    id: row.item_id.clone(),
-                    library_id: row.library_id.clone(),
-                    item_type: row.item_type.clone(),
-                    parent_id: row.parent_id.clone(),
-                    series_id: row.series_id.clone(),
-                    series_name: row.series_name.clone(),
-                    season_number: row.season_number,
-                    episode_number: row.episode_number,
-                    title: row.title.clone(),
-                    sort_title: row.sort_title.clone(),
-                    original_title: row.original_title.clone(),
-                    overview: row.overview.clone(),
-                    premiere_date: None,
-                    last_air_date: None,
-                    status: None,
-                    original_language: None,
-                    provider_ids: BTreeMap::new(),
-                    season_count: None,
-                    episode_count: None,
-                    production_year: row.production_year,
-                    rating: row.rating,
-                    rating_source: row.rating_source.clone(),
-                    runtime_ticks: row.runtime_ticks,
-                    added_at: row.added_at,
-                    updated_at: row.updated_at,
-                    poster_image_tag: row.poster_image_tag.clone(),
-                    series_primary_image_tag: None,
-                    series_fanart_image_tags: Vec::new(),
-                    series_logo_image_tag: None,
-                    series_thumb_image_tag: None,
-                    fanart_image_tag: row.fanart_image_tag.clone(),
-                    fanart_image_tags: row.fanart_image_tag.clone().into_iter().collect(),
-                    thumb_image_tag: row.thumb_image_tag.clone(),
-                    logo_image_tag: row.logo_image_tag.clone(),
-                    banner_image_tag: None,
-                    disc_image_tag: None,
-                    art_image_tag: None,
-                    wallpaper_image_tag: None,
-                    media_sources: Vec::new(),
-                    has_recent_playback: row.has_recent_playback,
-                    recent_arrival_rank: row
-                        .recent_arrival_rank
-                        .and_then(|rank| usize::try_from(rank).ok()),
-                });
-                items.len() - 1
+        let item_index = if items.last().is_some_and(|item| item.id == row.item_id) {
+            items.len() - 1
+        } else if let Some(&index) = item_index_by_id.get(row.item_id.as_str()) {
+            index
+        } else {
+            let item_index = items.len();
+            if item_index == 1 {
+                if let Some(first) = items.first() {
+                    item_index_by_id.insert(first.id.clone(), 0);
+                }
+                item_index_by_id.insert(row.item_id.clone(), 1);
+            } else if item_index > 1 {
+                item_index_by_id.insert(row.item_id.clone(), item_index);
             }
+            let fanart_image_tags = row.fanart_image_tag.clone().into_iter().collect();
+            items.push(CatalogItem {
+                id: row.item_id,
+                library_id: row.library_id,
+                item_type: row.item_type,
+                parent_id: row.parent_id,
+                series_id: row.series_id,
+                series_name: row.series_name,
+                season_number: row.season_number,
+                episode_number: row.episode_number,
+                title: row.title,
+                sort_title: row.sort_title,
+                original_title: row.original_title,
+                overview: row.overview,
+                premiere_date: None,
+                last_air_date: None,
+                status: None,
+                original_language: None,
+                provider_ids: BTreeMap::new(),
+                season_count: None,
+                episode_count: None,
+                production_year: row.production_year,
+                rating: row.rating,
+                rating_source: row.rating_source,
+                runtime_ticks: row.runtime_ticks,
+                added_at: row.added_at,
+                updated_at: row.updated_at,
+                poster_image_tag: row.poster_image_tag,
+                series_primary_image_tag: None,
+                series_fanart_image_tags: Vec::new(),
+                series_logo_image_tag: None,
+                series_thumb_image_tag: None,
+                fanart_image_tag: row.fanart_image_tag,
+                fanart_image_tags,
+                thumb_image_tag: row.thumb_image_tag,
+                logo_image_tag: row.logo_image_tag,
+                banner_image_tag: None,
+                disc_image_tag: None,
+                art_image_tag: None,
+                wallpaper_image_tag: None,
+                media_sources: Vec::new(),
+                has_recent_playback: row.has_recent_playback,
+                recent_arrival_rank: row
+                    .recent_arrival_rank
+                    .and_then(|rank| usize::try_from(rank).ok()),
+            });
+            item_index
         };
         let Some(source_id) = row.source_id else {
             continue;
         };
         let item = &mut items[item_index];
-        let source_index = match item
+        let source_index = if item
             .media_sources
+            .last()
+            .is_some_and(|source| source.id == source_id)
+        {
+            item.media_sources.len() - 1
+        } else if let Some(index) = item.media_sources[..item.media_sources.len().saturating_sub(1)]
             .iter()
             .position(|source| source.id == source_id)
         {
-            Some(index) => index,
-            None => {
-                item.media_sources.push(CatalogSource {
-                    id: source_id,
-                    source_kind: row.source_kind.unwrap_or_else(|| "LOCAL_FILE".to_owned()),
-                    file_name: catalog_source_file_name(row.source_relative_path.as_deref()),
-                    container: row.container.clone(),
-                    size: row.size,
-                    external_url: row.external_url.clone(),
-                    edition_name: row.edition_name.clone(),
-                    quality_label: row.quality_label.clone(),
-                    bitrate: row.bitrate,
-                    duration_ticks: row.duration_ticks,
-                    is_default: row.is_default.unwrap_or(false),
-                    probe_status: row.probe_status.unwrap_or_else(|| "PENDING".to_owned()),
-                    streams: Vec::new(),
-                    chapters: Vec::new(),
-                });
-                item.media_sources.len() - 1
-            }
+            index
+        } else {
+            item.media_sources.push(CatalogSource {
+                id: source_id,
+                source_kind: row.source_kind.unwrap_or_else(|| "LOCAL_FILE".to_owned()),
+                file_name: catalog_source_file_name(row.source_relative_path.as_deref()),
+                container: row.container,
+                size: row.size,
+                external_url: row.external_url,
+                edition_name: row.edition_name,
+                quality_label: row.quality_label,
+                bitrate: row.bitrate,
+                duration_ticks: row.duration_ticks,
+                is_default: row.is_default.unwrap_or(false),
+                probe_status: row.probe_status.unwrap_or_else(|| "PENDING".to_owned()),
+                streams: Vec::new(),
+                chapters: Vec::new(),
+            });
+            item.media_sources.len() - 1
         };
-        let Some(stream_id) = row.stream_id else {
+        if row.stream_id.is_none() {
             continue;
-        };
+        }
         let source = &mut item.media_sources[source_index];
+        let candidate_stream_index = row.stream_index.unwrap_or(-1);
         if source
             .streams
             .iter()
-            .any(|stream| stream.index == row.stream_index.unwrap_or(-1))
+            .any(|stream| stream.index == candidate_stream_index)
         {
             continue;
         }
@@ -1304,7 +1386,6 @@ fn assemble_items(rows: Vec<StoredCatalogRow>) -> Vec<CatalogItem> {
                 .and_then(|value| serde_json::from_str(value).ok())
                 .unwrap_or_default(),
         });
-        let _ = stream_id;
     }
     for item in &mut items {
         arrange_source_parts(&mut item.media_sources);
@@ -1647,5 +1728,221 @@ impl CatalogService {
             item_id,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod assemble_items_tests {
+    use super::*;
+
+    fn catalog_row(
+        item_id: &str,
+        source_id: Option<&str>,
+        stream_index: Option<i64>,
+    ) -> StoredCatalogRow {
+        StoredCatalogRow {
+            item_id: item_id.to_owned(),
+            library_id: "lib-1".to_owned(),
+            item_type: "MOVIE".to_owned(),
+            parent_id: None,
+            series_id: None,
+            series_name: None,
+            season_number: None,
+            episode_number: None,
+            title: format!("Title {item_id}"),
+            sort_title: format!("title {item_id}"),
+            original_title: Some(format!("Original {item_id}")),
+            overview: Some(format!("Overview {item_id}")),
+            production_year: Some(2024),
+            rating: Some(8.5),
+            rating_source: Some("tmdb".to_owned()),
+            runtime_ticks: Some(72_000_000_000),
+            added_at: 1_700_000_000,
+            updated_at: 1_700_000_100,
+            poster_image_tag: Some(format!("poster-{item_id}")),
+            fanart_image_tag: Some(format!("fanart-{item_id}")),
+            thumb_image_tag: Some(format!("thumb-{item_id}")),
+            logo_image_tag: Some(format!("logo-{item_id}")),
+            source_id: source_id.map(str::to_owned),
+            source_relative_path: source_id.map(|id| format!("Movies/{id}.mkv")),
+            source_kind: source_id.map(|_| "LOCAL_FILE".to_owned()),
+            container: source_id.map(|_| "mkv".to_owned()),
+            size: source_id.map(|_| 4_096),
+            external_url: None,
+            edition_name: None,
+            quality_label: source_id.map(|_| "1080p".to_owned()),
+            bitrate: source_id.map(|_| 8_000_000),
+            duration_ticks: source_id.map(|_| 72_000_000_000),
+            is_default: source_id.map(|_| false),
+            probe_status: source_id.map(|_| "READY".to_owned()),
+            stream_id: stream_index.map(|idx| format!("{item_id}-stream-{idx}")),
+            stream_index,
+            stream_type: stream_index.map(|idx| {
+                if idx == 0 {
+                    "VIDEO".to_owned()
+                } else {
+                    "AUDIO".to_owned()
+                }
+            }),
+            codec: stream_index.map(|idx| {
+                if idx == 0 {
+                    "hevc".to_owned()
+                } else {
+                    "aac".to_owned()
+                }
+            }),
+            language: stream_index.map(|_| "eng".to_owned()),
+            stream_title: stream_index.map(|idx| format!("Track {idx}")),
+            stream_details_json: stream_index.map(|idx| format!(r#"{{"track":{idx}}}"#)),
+            stream_is_external: stream_index.map(|_| false),
+            stream_is_default: stream_index.map(|idx| idx == 0),
+            stream_is_forced: stream_index.map(|_| false),
+            has_recent_playback: true,
+            recent_arrival_rank: Some(2),
+        }
+    }
+
+    #[test]
+    fn assemble_items_handles_empty_and_single_item_fast_path() {
+        assert!(assemble_items(Vec::new()).is_empty());
+
+        let single_rows = vec![
+            catalog_row("item-only", Some("src-1"), Some(0)),
+            catalog_row("item-only", Some("src-1"), Some(1)),
+            catalog_row("item-only", Some("src-1"), Some(1)),
+        ];
+        let items = assemble_items(single_rows);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "item-only");
+        assert_eq!(
+            items[0].fanart_image_tag.as_deref(),
+            Some("fanart-item-only")
+        );
+        assert_eq!(items[0].fanart_image_tags, vec!["fanart-item-only"]);
+        assert_eq!(items[0].recent_arrival_rank, Some(2));
+        assert_eq!(items[0].media_sources.len(), 1);
+        assert_eq!(items[0].media_sources[0].id, "src-1");
+        assert_eq!(items[0].media_sources[0].streams.len(), 2);
+        assert_eq!(items[0].media_sources[0].streams[0].index, 0);
+        assert_eq!(items[0].media_sources[0].streams[1].index, 1);
+    }
+
+    #[test]
+    fn assemble_items_matches_for_contiguous_and_interleaved_rows() {
+        let mut a_s1_st0 = catalog_row("item-a", Some("src-a1"), Some(0));
+        a_s1_st0.is_default = Some(true);
+        let a_s1_st1 = catalog_row("item-a", Some("src-a1"), Some(1));
+        let a_s1_st1_dup = catalog_row("item-a", Some("src-a1"), Some(1));
+        let mut a_s2_st0 = catalog_row("item-a", Some("src-a2"), Some(0));
+        a_s2_st0.quality_label = Some("4K".to_owned());
+
+        let mut b_container = catalog_row("item-b", None, None);
+        b_container.item_type = "SERIES".to_owned();
+        b_container.fanart_image_tag = None;
+
+        let mut c_s1_st0 = catalog_row("item-c", Some("src-c1"), Some(0));
+        c_s1_st0.is_default = Some(true);
+        let c_s1_st1 = catalog_row("item-c", Some("src-c1"), Some(1));
+        let c_s1_st2 = catalog_row("item-c", Some("src-c1"), Some(2));
+
+        let contiguous = assemble_items(vec![
+            a_s1_st0.clone(),
+            a_s1_st1.clone(),
+            a_s1_st1_dup.clone(),
+            a_s2_st0.clone(),
+            b_container.clone(),
+            c_s1_st0.clone(),
+            c_s1_st1.clone(),
+            c_s1_st2.clone(),
+        ]);
+        let interleaved = assemble_items(vec![
+            a_s1_st0,
+            b_container,
+            c_s1_st0,
+            a_s2_st0,
+            c_s1_st1,
+            a_s1_st1,
+            a_s1_st1_dup,
+            c_s1_st2,
+        ]);
+
+        assert_eq!(contiguous, interleaved);
+        assert_eq!(
+            contiguous
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["item-a", "item-b", "item-c"]
+        );
+        assert_eq!(contiguous[0].media_sources.len(), 2);
+        assert_eq!(contiguous[0].media_sources[0].id, "src-a1");
+        assert!(contiguous[0].media_sources[0].is_default);
+        assert_eq!(contiguous[0].media_sources[0].streams.len(), 2);
+        assert_eq!(contiguous[0].media_sources[1].id, "src-a2");
+        assert!(!contiguous[0].media_sources[1].is_default);
+        assert_eq!(contiguous[0].media_sources[1].streams.len(), 1);
+        assert!(contiguous[1].media_sources.is_empty());
+        assert!(contiguous[1].fanart_image_tags.is_empty());
+        assert_eq!(contiguous[2].media_sources.len(), 1);
+        assert_eq!(contiguous[2].media_sources[0].streams.len(), 3);
+        assert_eq!(
+            contiguous[2].media_sources[0].streams[2]
+                .details
+                .get("track"),
+            Some(&serde_json::json!(2))
+        );
+    }
+
+    #[test]
+    fn assemble_items_arranges_multi_part_versions_without_merging_non_part_sources() {
+        let mut single_cut = catalog_row("item-parts", Some("cut-single"), None);
+        single_cut.edition_name = Some("Director's Cut".to_owned());
+        single_cut.quality_label = None;
+        single_cut.source_relative_path = Some("Movies/Movie.mkv".to_owned());
+
+        let mut cut_cd2 = catalog_row("item-parts", Some("cut-cd2"), None);
+        cut_cd2.edition_name = Some("Director's Cut cd2".to_owned());
+        cut_cd2.quality_label = None;
+        cut_cd2.source_relative_path = Some("Movies/Movie.cd2.mkv".to_owned());
+
+        let mut hd_cd2 = catalog_row("item-parts", Some("hd-cd2"), None);
+        hd_cd2.edition_name = None;
+        hd_cd2.quality_label = Some("1080p".to_owned());
+        hd_cd2.source_relative_path = Some("Movies/Movie.1080p.cd2.mkv".to_owned());
+        hd_cd2.is_default = Some(true);
+
+        let mut cut_cd1 = catalog_row("item-parts", Some("cut-cd1"), None);
+        cut_cd1.edition_name = Some("Director's Cut cd1".to_owned());
+        cut_cd1.quality_label = None;
+        cut_cd1.source_relative_path = Some("Movies/Movie.cd1.mkv".to_owned());
+
+        let mut hd_cd1 = catalog_row("item-parts", Some("hd-cd1"), None);
+        hd_cd1.edition_name = None;
+        hd_cd1.quality_label = Some("1080p".to_owned());
+        hd_cd1.source_relative_path = Some("Movies/Movie.1080p.cd1.mkv".to_owned());
+
+        let items = assemble_items(vec![single_cut, cut_cd2, hd_cd2, cut_cd1, hd_cd1]);
+        assert_eq!(items.len(), 1);
+        let sources = &items[0].media_sources;
+        assert_eq!(
+            sources
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cut-single", "cut-cd1", "cut-cd2", "hd-cd1", "hd-cd2"]
+        );
+        assert_eq!(
+            sources
+                .iter()
+                .filter(|source| source.is_default)
+                .map(|source| source.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hd-cd1"]
+        );
+        assert_eq!(catalog_source_part_count(sources, &sources[0]), 1);
+        assert_eq!(catalog_source_part_count(sources, &sources[1]), 2);
+        assert_eq!(catalog_source_part_count(sources, &sources[3]), 2);
+        assert!(!belongs_to_default_version(sources, &sources[0]));
+        assert!(belongs_to_default_version(sources, &sources[4]));
     }
 }

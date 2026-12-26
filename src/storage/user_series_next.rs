@@ -627,7 +627,7 @@ impl Database {
         user_id: &str,
         item_id: &str,
     ) -> Result<(), StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         self.refresh_user_series_next_for_item_in(&mut transaction, user_id, item_id)
             .await?;
         transaction.commit().await.map_err(self.sqlx_err())

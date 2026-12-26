@@ -344,7 +344,7 @@ impl Database {
         library_id: &str,
         job_id: &str,
     ) -> Result<Option<StoredLibraryDeletionJob>, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         if self.is_postgres() {
             self.query("SET LOCAL lock_timeout = '2s'")
                 .execute(&mut *transaction)

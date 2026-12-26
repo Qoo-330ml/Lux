@@ -240,7 +240,7 @@ impl Database {
         evidence_json: &str,
     ) -> Result<StoredPersonIdentityMove, StorageError> {
         let now = current_unix_timestamp();
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let candidate = self
             .query(
                 "SELECT id, item_id, provider, provider_id,
@@ -369,7 +369,7 @@ impl Database {
         evidence_json: &str,
     ) -> Result<StoredPersonIdentityMove, StorageError> {
         let now = current_unix_timestamp();
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let candidate = self
             .query(
                 "SELECT id, item_id, provider, provider_id,

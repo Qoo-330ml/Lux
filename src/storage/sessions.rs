@@ -833,7 +833,7 @@ impl Database {
         }
 
         let parent_placeholders = sql_placeholders(parent_ids.len());
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let parent_state_sql = format!(
             "WITH parent_scope AS (
                  SELECT id, item_type FROM media_items WHERE id IN ({parent_placeholders})

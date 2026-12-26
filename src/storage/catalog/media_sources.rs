@@ -1184,7 +1184,7 @@ impl Database {
         &self,
         item_id: &str,
     ) -> Result<Option<(Option<i64>, Option<i64>)>, StorageError> {
-        sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+        self.query_as::<(Option<i64>, Option<i64>)>(
             "SELECT season_number, episode_number FROM media_items WHERE id = ?",
         )
         .bind(item_id)
