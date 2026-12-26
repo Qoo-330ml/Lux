@@ -2727,7 +2727,8 @@ async fn person_credit_replacement_batches_large_credit_sets() {
         .replace_person_credits("item-large-credits", &credits)
         .await
         .expect("large credit replacement");
-    assert_eq!(database.query_count(), 8);
+    // Batched person_credit_actors/links upserts execute 41 credits in 6 statements (down from 8).
+    assert_eq!(database.query_count(), 6);
     let stored_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM person_credit_links pcl
          JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
