@@ -1,0 +1,3880 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-accent="purple">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="light dark" />
+<script>
+try {
+  const saved = localStorage.getItem("lux-proto-scheme");
+  if (saved === "light" || saved === "dark") {
+    document.querySelector('meta[name="color-scheme"]').content = saved;
+  }
+} catch {}
+</script>
+<title>Lux × Apple Podcasts — 沉浸式交互原型 v3（对齐 Lux 手机端轮播与取色融合）</title>
+<style>
+  /* ==========================================================================
+     1. DESIGN TOKENS — APPLE PODCASTS DUAL-CANVAS × LUX POSTER TINT BLEED
+     ========================================================================== */
+  :root {
+    color-scheme: light dark;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --font-serif: "New York", "Songti SC", "STSong", Georgia, "Times New Roman", serif;
+    --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    /* Light Mode: Pure White Editorial Canvas */
+    --bg: #ffffff;
+    --bg-sidebar: rgba(246, 246, 248, 0.9);
+    --bg-elevated: #f5f5f7;
+    --bg-pill: rgba(118, 118, 128, 0.12);
+    --bg-pill-hover: rgba(118, 118, 128, 0.2);
+    --bg-glass: rgba(255, 255, 255, 0.82);
+    --bg-tabbar: rgba(255, 255, 255, 0.86);
+
+    /* Dual-Canvas Settings Surface */
+    --bg-settings: #f2f2f7;
+    --bg-settings-group: #ffffff;
+
+    --ink: #1d1d1f;
+    --ink-2: #515156;
+    --ink-3: #6e6e73;
+    --ink-4: #8e8e93;
+
+    --line: rgba(0, 0, 0, 0.08);
+    --line-strong: rgba(0, 0, 0, 0.15);
+
+    /* Dynamic Poster Tint Palette (computed live per slide / item like PosterTint.swift) */
+    --tint-top: #ffffff;
+    --tint-bottom: #ffffff;
+
+    /* Default Accent: Apple Podcasts Purple */
+    --accent: #872ec4;
+    --accent-hover: #7323ab;
+    --accent-soft: rgba(135, 46, 196, 0.12);
+    --accent-ink: #ffffff;
+
+    /* Detail primary pill button (matches Lux iOS detail-v2-movie-light/dark) */
+    --cta-bg: #2f3142;
+    --cta-ink: #ffffff;
+
+    --green: #248a3d;
+    --amber: #c96a00;
+    --red: #d70015;
+    --blue: #007aff;
+
+    --poster-shadow: 0 8px 24px rgba(0, 0, 0, 0.11), 0 1px 4px rgba(0, 0, 0, 0.06);
+    --poster-shadow-hover: 0 14px 34px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08);
+    --poster-ring: rgba(0, 0, 0, 0.07);
+    --switch-off: rgba(120, 120, 128, 0.28);
+
+    --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
+    --radius-poster: 12px;
+    --radius-group: 14px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:has(> head > meta[name="color-scheme"][content="light dark"]) {
+      --bg: #000000;
+      --bg-sidebar: rgba(22, 22, 24, 0.92);
+      --bg-elevated: #1c1c1e;
+      --bg-pill: rgba(118, 118, 128, 0.24);
+      --bg-pill-hover: rgba(118, 118, 128, 0.34);
+      --bg-glass: rgba(14, 14, 16, 0.84);
+      --bg-tabbar: rgba(18, 18, 20, 0.88);
+      --bg-settings: #000000;
+      --bg-settings-group: #1c1c1e;
+      --ink: #f5f5f7;
+      --ink-2: rgba(235, 235, 245, 0.74);
+      --ink-3: rgba(235, 235, 245, 0.56);
+      --ink-4: #636366;
+      --line: rgba(255, 255, 255, 0.11);
+      --line-strong: rgba(255, 255, 255, 0.2);
+      --accent: #bf5af2;
+      --accent-hover: #cf79f9;
+      --accent-soft: rgba(191, 90, 242, 0.19);
+      --cta-bg: #d6dae8;
+      --cta-ink: #111218;
+      --green: #30d158;
+      --amber: #ff9f0a;
+      --red: #ff453a;
+      --blue: #0a84ff;
+      --poster-shadow: 0 12px 30px rgba(0, 0, 0, 0.56);
+      --poster-shadow-hover: 0 18px 42px rgba(0, 0, 0, 0.74);
+      --poster-ring: rgba(255, 255, 255, 0.11);
+      --switch-off: #39393d;
+    }
+  }
+
+  :root:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+    --bg: #000000;
+    --bg-sidebar: rgba(22, 22, 24, 0.92);
+    --bg-elevated: #1c1c1e;
+    --bg-pill: rgba(118, 118, 128, 0.24);
+    --bg-pill-hover: rgba(118, 118, 128, 0.34);
+    --bg-glass: rgba(14, 14, 16, 0.84);
+    --bg-tabbar: rgba(18, 18, 20, 0.88);
+    --bg-settings: #000000;
+    --bg-settings-group: #1c1c1e;
+    --ink: #f5f5f7;
+    --ink-2: rgba(235, 235, 245, 0.74);
+    --ink-3: rgba(235, 235, 245, 0.56);
+    --ink-4: #636366;
+    --line: rgba(255, 255, 255, 0.11);
+    --line-strong: rgba(255, 255, 255, 0.2);
+    --accent: #bf5af2;
+    --accent-hover: #cf79f9;
+    --accent-soft: rgba(191, 90, 242, 0.19);
+    --cta-bg: #d6dae8;
+    --cta-ink: #111218;
+    --green: #30d158;
+    --amber: #ff9f0a;
+    --red: #ff453a;
+    --blue: #0a84ff;
+    --poster-shadow: 0 12px 30px rgba(0, 0, 0, 0.56);
+    --poster-shadow-hover: 0 18px 42px rgba(0, 0, 0, 0.74);
+    --poster-ring: rgba(255, 255, 255, 0.11);
+    --switch-off: #39393d;
+  }
+
+  /* Accent Presets */
+  :root[data-accent="blue"] {
+    --accent: #007aff;
+    --accent-hover: #0062cc;
+    --accent-soft: rgba(0, 122, 255, 0.11);
+    --accent-ink: #ffffff;
+  }
+  :root[data-accent="blue"]:has(> head > meta[name="color-scheme"][content="dark"]) {
+    --accent: #0a84ff;
+    --accent-hover: #409cff;
+    --accent-soft: rgba(10, 132, 255, 0.19);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root[data-accent="blue"]:has(> head > meta[name="color-scheme"][content="light dark"]) {
+      --accent: #0a84ff;
+      --accent-hover: #409cff;
+      --accent-soft: rgba(10, 132, 255, 0.19);
+    }
+  }
+
+  :root[data-accent="silver"] {
+    --accent: #2c2f36;
+    --accent-hover: #181a1f;
+    --accent-soft: rgba(44, 47, 54, 0.1);
+    --accent-ink: #ffffff;
+  }
+  :root[data-accent="silver"]:has(> head > meta[name="color-scheme"][content="dark"]) {
+    --accent: #e5e7eb;
+    --accent-hover: #ffffff;
+    --accent-soft: rgba(255, 255, 255, 0.14);
+    --accent-ink: #111318;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root[data-accent="silver"]:has(> head > meta[name="color-scheme"][content="light dark"]) {
+      --accent: #e5e7eb;
+      --accent-hover: #ffffff;
+      --accent-soft: rgba(255, 255, 255, 0.14);
+      --accent-ink: #111318;
+    }
+  }
+
+  :root[data-accent="berry"] {
+    --accent: #d247bf;
+    --accent-hover: #b636a5;
+    --accent-soft: rgba(210, 71, 191, 0.12);
+    --accent-ink: #ffffff;
+  }
+  :root[data-accent="amber"] {
+    --accent: #c88224;
+    --accent-hover: #aa6b18;
+    --accent-soft: rgba(200, 130, 36, 0.13);
+    --accent-ink: #ffffff;
+  }
+
+  /* Lux SVG Logo Light/Dark Switch */
+  .lux-logo-dark { display: none; }
+  .lux-logo-light { display: block; }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .lux-logo-light { display: none; }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) .lux-logo-dark { display: block; }
+  @media (prefers-color-scheme: dark) {
+    :root:has(> head > meta[name="color-scheme"][content="light dark"]) .lux-logo-light { display: none; }
+    :root:has(> head > meta[name="color-scheme"][content="light dark"]) .lux-logo-dark { display: block; }
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    block-size: 100%;
+    font-family: var(--font-sans);
+    background: #101013;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    overflow: hidden;
+  }
+
+  button, input, select { font-family: inherit; color: inherit; }
+  button { cursor: pointer; background: none; border: none; }
+  svg { display: block; flex-shrink: 0; }
+
+  .tabular { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-mono); }
+  .no-scrollbar { scrollbar-width: none; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
+
+  /* ==========================================================================
+     2. PROTOTYPE STAGE & CONTROL BAR
+     ========================================================================== */
+  .proto-root {
+    display: flex;
+    flex-direction: column;
+    block-size: 100dvh;
+    inline-size: 100%;
+  }
+
+  .proto-bar {
+    color-scheme: only dark;
+    block-size: 44px;
+    flex-shrink: 0;
+    background: #161619;
+    border-block-end: 1px solid rgba(255, 255, 255, 0.09);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-inline: 14px;
+    gap: 10px;
+    color: #f5f5f7;
+    font-size: 12px;
+    z-index: 50;
+  }
+
+  .proto-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .proto-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+
+  .proto-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(191, 90, 242, 0.24);
+    color: #e9c2ff;
+  }
+
+  .proto-seg {
+    display: inline-flex;
+    align-items: center;
+    background: rgba(255, 255, 255, 0.07);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .proto-seg button {
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 550;
+    color: rgba(255, 255, 255, 0.68);
+    transition: background 0.18s var(--ease-apple), color 0.18s ease;
+    white-space: nowrap;
+  }
+  .proto-seg button:hover { color: #ffffff; }
+  .proto-seg button.is-active {
+    background: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+  }
+
+  .accent-swatches {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding-inline: 4px;
+  }
+
+  .swatch {
+    inline-size: 15px;
+    block-size: 15px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    transition: transform 0.16s var(--ease-apple), border-color 0.16s ease;
+  }
+  .swatch:hover { transform: scale(1.15); }
+  .swatch.is-active { border-color: #ffffff; transform: scale(1.1); }
+
+  .proto-stage {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    display: flex;
+    align-items: stretch;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 0%, #1d1d24, #0d0d10 70%);
+    overflow: hidden;
+    transition: padding 0.28s var(--ease-apple);
+  }
+
+  .proto-stage.is-mobile {
+    padding: 18px 16px;
+    align-items: center;
+  }
+
+  /* ==========================================================================
+     3. DEVICE SHELL (DESKTOP FULL CANVAS VS IPHONE 16 PRO)
+     ========================================================================== */
+  .device-frame {
+    container: viewport / inline-size;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    inline-size: 100%;
+    block-size: 100%;
+    background: var(--bg);
+    color: var(--ink);
+    overflow: hidden;
+    transition: inline-size 0.32s var(--ease-apple), block-size 0.32s var(--ease-apple), border-radius 0.32s var(--ease-apple), box-shadow 0.32s var(--ease-apple);
+  }
+
+  .proto-stage.is-mobile .device-frame {
+    inline-size: 393px;
+    max-inline-size: 100%;
+    block-size: min(844px, 100%);
+    border-radius: 48px;
+    border: 7px solid #26262a;
+    box-shadow: 0 32px 90px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.12);
+  }
+
+  /* iPhone Status Bar */
+  .ios-statusbar {
+    display: none;
+    block-size: 48px;
+    flex-shrink: 0;
+    padding: 12px 26px 0;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 650;
+    background: var(--bg);
+    color: var(--ink);
+    position: relative;
+    z-index: 35;
+    transition: background 0.2s ease, color 0.2s ease;
+  }
+
+  .ios-statusbar::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 10px;
+    inset-inline-start: 50%;
+    transform: translateX(-50%);
+    inline-size: 108px;
+    block-size: 28px;
+    border-radius: 999px;
+    background: #000000;
+  }
+
+  .device-frame[data-surface="settings"] .ios-statusbar {
+    background: var(--bg-settings);
+  }
+
+  .proto-stage.is-mobile .device-frame[data-immersive="true"]:not([data-scrolled="true"]) .ios-statusbar {
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0;
+    background: transparent;
+    color: #ffffff;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.38);
+  }
+
+  .ios-home-indicator {
+    display: none;
+    position: absolute;
+    inset-block-end: 7px;
+    inset-inline-start: 50%;
+    transform: translateX(-50%);
+    inline-size: 132px;
+    block-size: 4.5px;
+    border-radius: 999px;
+    background: var(--ink);
+    opacity: 0.28;
+    pointer-events: none;
+    z-index: 40;
+  }
+
+  .proto-stage.is-mobile .ios-statusbar { display: flex; }
+  .proto-stage.is-mobile .ios-home-indicator { display: block; }
+
+  /* ==========================================================================
+     4. APP SHELL — SIDEBAR + OVERLAYING TOPBAR + POSTER-TINTED CANVAS
+     ========================================================================== */
+  .app-shell {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    display: flex;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .sidebar {
+    inline-size: 248px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    border-inline-end: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px 14px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    transition: inline-size 0.26s var(--ease-apple), padding 0.26s var(--ease-apple), opacity 0.2s ease;
+    z-index: 25;
+  }
+
+  .sidebar.is-collapsed {
+    inline-size: 0;
+    padding-inline: 0;
+    border-inline-end-color: transparent;
+    overflow: hidden;
+    opacity: 0;
+  }
+
+  .sidebar-brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 10px 14px;
+  }
+
+  .brand-lockup {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: 17px;
+    letter-spacing: -0.03em;
+  }
+
+  .brand-version {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: var(--bg-pill);
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  /* Single unified Desktop Search Entry (no redundant Search nav button) */
+  .sidebar-search {
+    position: relative;
+    margin-block-end: 16px;
+    padding-inline: 2px;
+  }
+
+  .sidebar-search input {
+    inline-size: 100%;
+    block-size: 34px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--bg-pill);
+    padding: 0 42px 0 31px;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .sidebar-search input:focus {
+    border-color: var(--accent);
+    background: var(--bg);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .sidebar-search-icon {
+    position: absolute;
+    inset-inline-start: 11px;
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-3);
+    pointer-events: none;
+  }
+
+  .sidebar-search-kbd {
+    position: absolute;
+    inset-inline-end: 9px;
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: var(--bg-glass);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 5px;
+    pointer-events: none;
+  }
+
+  .nav-group { margin-block-end: 16px; }
+
+  .nav-group-label {
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--ink-3);
+    padding: 4px 10px 6px;
+    letter-spacing: 0.02em;
+  }
+
+  .nav-item {
+    inline-size: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7.5px 10px;
+    border-radius: 9px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--ink);
+    text-align: start;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+
+  .nav-item svg { color: var(--accent); opacity: 0.9; }
+  .nav-item:hover { background: var(--bg-pill); }
+  .nav-item.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .nav-count {
+    margin-inline-start: auto;
+    font-size: 11.5px;
+    color: var(--ink-3);
+  }
+  .nav-item.is-active .nav-count { color: var(--accent); opacity: 0.85; }
+
+  .sidebar-footer {
+    margin-block-start: auto;
+    padding-block-start: 12px;
+    border-block-start: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .scan-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .pulse-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 24%, transparent);
+    flex-shrink: 0;
+  }
+
+  .user-mini {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    transition: background 0.15s ease;
+  }
+  .user-mini:hover { background: var(--bg-pill); }
+
+  .avatar-circle {
+    inline-size: 28px;
+    block-size: 28px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #c12b7c, #5d124a);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  }
+
+  /* Main Canvas */
+  .canvas-col {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    transition: background 0.26s ease;
+    position: relative;
+  }
+
+  .device-frame[data-surface="settings"] .canvas-col {
+    background: var(--bg-settings);
+  }
+
+  /* Top Bar: overlays seamlessly on immersive routes, solidifies on scroll */
+  .topbar {
+    block-size: 52px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-inline: 22px;
+    border-block-end: 1px solid transparent;
+    background: transparent;
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0;
+    z-index: 24;
+    transition: background 0.24s ease, border-color 0.24s ease;
+  }
+
+  .topbar.is-scrolled {
+    background: var(--bg-glass);
+    backdrop-filter: blur(24px) saturate(170%);
+    -webkit-backdrop-filter: blur(24px) saturate(170%);
+    border-block-end-color: var(--line);
+  }
+
+  .topbar-left, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .topbar-mobile-brand {
+    display: none;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .topbar-collapsed-title {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.18s ease, transform 0.18s var(--ease-apple);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .topbar.is-scrolled .topbar-collapsed-title {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .icon-btn {
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--ink-2);
+    transition: background 0.18s ease, color 0.18s ease, transform 0.14s var(--ease-apple);
+  }
+  .icon-btn:hover { background: var(--bg-pill); color: var(--ink); }
+  .icon-btn:active { transform: scale(0.93); }
+
+  /* Floating frosted pill controls when sitting on top of immersive artwork */
+  .device-frame[data-immersive="true"]:not([data-scrolled="true"]) .topbar .icon-btn {
+    color: #ffffff;
+    background: rgba(14, 14, 18, 0.3);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+  }
+  .device-frame[data-immersive="true"]:not([data-scrolled="true"]) .topbar .icon-btn:hover {
+    background: rgba(14, 14, 18, 0.52);
+  }
+
+  .main-scroll {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    position: relative;
+  }
+
+  /* Continuous Poster-Tinted Page Canvas (mirrors HomeTintBackground / DetailTintPalette) */
+  .tint-page {
+    position: relative;
+    min-block-size: 100%;
+    background: linear-gradient(
+      180deg,
+      var(--tint-top) 0%,
+      var(--tint-top) var(--tint-hold, 520px),
+      var(--tint-bottom) calc(var(--tint-hold, 520px) + 260px),
+      var(--bg) calc(var(--tint-hold, 520px) + 640px)
+    );
+  }
+
+  .tint-page.is-detail-tint {
+    background: linear-gradient(
+      180deg,
+      var(--tint-top) 0%,
+      var(--tint-top) var(--tint-hold, 440px),
+      var(--tint-bottom) 85%,
+      var(--tint-bottom) 100%
+    );
+  }
+
+  .page-wrap {
+    max-inline-size: 1200px;
+    margin-inline: auto;
+    padding: 58px 34px 64px;
+  }
+
+  .page-wrap.is-after-hero {
+    padding-block-start: 20px;
+  }
+
+  .page-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding-block: 4px 20px;
+    border-block-end: 1px solid var(--line);
+    margin-block-end: 26px;
+  }
+
+  .large-title {
+    font-size: 32px;
+    font-weight: 750;
+    letter-spacing: -0.032em;
+    line-height: 1.12;
+  }
+
+  .page-sub {
+    font-size: 13.5px;
+    color: var(--ink-2);
+    margin-block-start: 4px;
+  }
+
+  /* Mobile Floating Liquid Glass Bottom Tab Bar (matches Lux iOS discover-carousel.png) */
+  .mobile-tabbar-wrap {
+    display: none;
+    position: absolute;
+    inset-block-end: 18px;
+    inset-inline: 16px;
+    z-index: 32;
+    align-items: center;
+    gap: 10px;
+    pointer-events: none;
+  }
+
+  .mobile-tabbar-pill {
+    pointer-events: auto;
+    flex: 1 1 auto;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 5px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-tabbar) 78%, transparent);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
+    border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
+  }
+
+  .mobile-search-orb {
+    pointer-events: auto;
+    inline-size: 52px;
+    block-size: 52px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--ink);
+    background: color-mix(in srgb, var(--bg-tabbar) 80%, transparent);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
+    border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
+    transition: transform 0.15s var(--ease-apple), color 0.16s ease;
+  }
+  .mobile-search-orb:active { transform: scale(0.92); }
+  .mobile-search-orb.is-active { color: var(--accent); }
+
+  .tab-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 10px;
+    font-weight: 550;
+    color: var(--ink-2);
+    padding: 5px 2px;
+    border-radius: 999px;
+    transition: color 0.16s ease, background 0.16s ease, transform 0.14s var(--ease-apple);
+  }
+  .tab-btn:active { transform: scale(0.92); }
+  .tab-btn.is-active {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+    font-weight: 650;
+  }
+
+  @container viewport (inline-size <= 760px) {
+    .sidebar { display: none; }
+    .desktop-only { display: none !important; }
+    .mobile-tabbar-wrap { display: flex; }
+    .topbar { block-size: 46px; padding-inline: 18px; }
+    .topbar-mobile-brand { display: inline-flex; }
+    .proto-stage.is-mobile .device-frame[data-immersive="true"] .topbar {
+      inset-block-start: 46px;
+    }
+    .proto-stage.is-mobile .device-frame[data-immersive="true"][data-scrolled="true"] .topbar {
+      inset-block-start: 0;
+    }
+    .page-wrap { padding: 52px 18px 92px; }
+    .page-wrap.is-after-hero { padding-block-start: 16px; }
+    .large-title { font-size: 28px; }
+    .page-header { padding-block: 2px 14px; margin-block-end: 20px; }
+  }
+
+  /* ==========================================================================
+     5. LUX MOBILE-INSPIRED IMMERSIVE CAROUSEL (SEAM WIPE + TINT BLEED + DOTS)
+     ========================================================================== */
+  .lux-carousel {
+    position: relative;
+    inline-size: 100%;
+    block-size: clamp(440px, 58cqb, 540px);
+    overflow: clip;
+    isolation: isolate;
+    user-select: none;
+    touch-action: pan-y;
+    cursor: pointer;
+  }
+
+  .lux-carousel.is-dragging {
+    cursor: grabbing;
+  }
+
+  /* Dual Artwork Stack for Horizontal Seam Wipe (mirrors CarouselView.seamArtwork) */
+  .carousel-art-stage {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    /* Exact HomeHeroPortraitFade alpha mask: picture fades into shared --tint-top underneath! */
+    -webkit-mask-image: linear-gradient(
+      to top,
+      rgba(0, 0, 0, 0) 0%,
+      rgba(0, 0, 0, 0.15) 20%,
+      rgba(0, 0, 0, 0.5) 40%,
+      rgba(0, 0, 0, 0.85) 60%,
+      rgba(0, 0, 0, 1) 76%
+    );
+    mask-image: linear-gradient(
+      to top,
+      rgba(0, 0, 0, 0) 0%,
+      rgba(0, 0, 0, 0.15) 20%,
+      rgba(0, 0, 0, 0.5) 40%,
+      rgba(0, 0, 0, 0.85) 60%,
+      rgba(0, 0, 0, 1) 76%
+    );
+  }
+
+  .carousel-art-layer {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center 22%;
+  }
+
+  .carousel-art-layer.is-leaving {
+    z-index: 2;
+    /* Sweeping vertical seam clip */
+    clip-path: inset(0 calc((1 - var(--seam, 1)) * 100%) 0 0);
+  }
+
+  .carousel-art-layer.is-arriving {
+    z-index: 1;
+  }
+
+  /* Subtle atmospheric light grain inside poster artwork */
+  .carousel-art-ornament {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 65% 45% at 50% 24%, rgba(255, 255, 255, 0.18), transparent 64%),
+      linear-gradient(180deg, rgba(0, 0, 0, 0.24) 0%, transparent 26%);
+  }
+
+  /* Copy layer slides with finger / transition (mirrors CarouselView.copyPager) */
+  .carousel-copy-viewport {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    padding: 76px 28px 42px;
+    pointer-events: none;
+  }
+
+  .carousel-copy-track {
+    position: relative;
+    inline-size: 100%;
+    max-inline-size: 680px;
+    min-block-size: 162px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .carousel-copy-slide {
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    will-change: transform, opacity;
+  }
+
+  /* ClearLogo / Editorial Display Title (adaptive ink on light pastel mist or dark tint) */
+  .carousel-wordmark {
+    font-size: clamp(32px, 4.2cqi, 50px);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.06;
+    color: var(--ink);
+    text-shadow: 0 4px 20px color-mix(in srgb, var(--tint-top) 60%, transparent);
+    max-inline-size: 16ch;
+  }
+
+  .carousel-wordmark.is-serif {
+    font-family: var(--font-serif);
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+
+  .carousel-wordmark.is-tracked {
+    letter-spacing: 0.08em;
+    font-weight: 750;
+  }
+
+  .carousel-facts {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--ink-2);
+    letter-spacing: -0.005em;
+  }
+
+  /* RatingsBadgeStrip (compact multi-source score marks like Lux iOS) */
+  .ratings-strip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-block-start: 1px;
+  }
+
+  .rating-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 650;
+    color: var(--ink);
+  }
+
+  .rating-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 850;
+    line-height: 1;
+    padding: 2.5px 4.5px;
+    border-radius: 4px;
+    letter-spacing: -0.02em;
+  }
+
+  .rating-mark.is-imdb { background: #f5c518; color: #000000; }
+  .rating-mark.is-tmdb { background: #01b4e4; color: #ffffff; }
+  .rating-mark.is-rt { background: #fa320a; color: #ffffff; }
+  .rating-mark.is-douban { background: #00b51d; color: #ffffff; }
+
+  .carousel-overview {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--ink-2);
+    max-inline-size: 54ch;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: clip;
+  }
+
+  /* Distance-scaled PageDots (exact Lux iOS CarouselSupportingViews.swift math!) */
+  .carousel-dots {
+    position: absolute;
+    inset-block-end: 8px;
+    inset-inline-start: 50%;
+    transform: translateX(-50%);
+    z-index: 5;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .carousel-dot-btn {
+    inline-size: 22px;
+    block-size: 32px;
+    display: grid;
+    place-items: center;
+    position: relative;
+  }
+
+  .carousel-dot-circle {
+    border-radius: 50%;
+    background: var(--ink);
+    opacity: 0.34;
+    transition: inline-size 0.24s var(--ease-apple), block-size 0.24s var(--ease-apple), opacity 0.2s ease, transform 0.2s var(--ease-apple);
+  }
+
+  .carousel-dot-btn.is-active .carousel-dot-circle {
+    opacity: 0.86;
+  }
+
+  .carousel-dot-btn.is-paused .carousel-dot-circle {
+    opacity: 0.95;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 28%, transparent);
+  }
+
+  /* Desktop hover arrows (clean, minimal, non-intrusive) */
+  .carousel-arrow {
+    position: absolute;
+    inset-block-start: 44%;
+    transform: translateY(-50%);
+    inline-size: 38px;
+    block-size: 38px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--ink);
+    background: color-mix(in srgb, var(--bg-glass) 78%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--line-strong);
+    opacity: 0;
+    transition: opacity 0.2s ease, transform 0.2s var(--ease-apple), background 0.16s ease;
+    z-index: 6;
+  }
+  .lux-carousel:hover .carousel-arrow,
+  .carousel-arrow:focus-visible { opacity: 1; }
+  .carousel-arrow:hover { transform: translateY(-50%) scale(1.07); }
+  .carousel-arrow.is-prev { inset-inline-start: 18px; }
+  .carousel-arrow.is-next { inset-inline-end: 18px; }
+
+  /* Subtle interactive hint chip on desktop hover only */
+  .carousel-swipe-hint {
+    position: absolute;
+    inset-block-start: 16px;
+    inset-inline-end: 66px;
+    z-index: 5;
+    font-size: 11px;
+    font-weight: 550;
+    padding: 4px 10px;
+    border-radius: 999px;
+    color: rgba(255, 255, 255, 0.88);
+    background: rgba(16, 16, 20, 0.34);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.22s ease;
+  }
+  .lux-carousel:hover .carousel-swipe-hint { opacity: 1; }
+
+  @container viewport (inline-size <= 760px) {
+    .lux-carousel {
+      block-size: 516px;
+    }
+    .carousel-copy-viewport {
+      padding: 108px 22px 40px;
+    }
+    .carousel-wordmark {
+      font-size: 34px;
+    }
+    .carousel-overview {
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      font-size: 12px;
+    }
+    .carousel-arrow,
+    .carousel-swipe-hint {
+      display: none;
+    }
+  }
+
+  /* ==========================================================================
+     6. IMMERSIVE DETAIL HERO (ALIGNED WITH LUX iOS detail-v2-movie-light/dark)
+     ========================================================================== */
+  .detail-immersive {
+    position: relative;
+    inline-size: 100%;
+    min-block-size: clamp(410px, 54cqb, 500px);
+    display: flex;
+    align-items: flex-end;
+    overflow: clip;
+    isolation: isolate;
+  }
+
+  .detail-immersive-bg {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    -webkit-mask-image: linear-gradient(
+      to top,
+      rgba(0, 0, 0, 0) 0%,
+      rgba(0, 0, 0, 0.18) 22%,
+      rgba(0, 0, 0, 0.56) 44%,
+      rgba(0, 0, 0, 0.88) 64%,
+      rgba(0, 0, 0, 1) 80%
+    );
+    mask-image: linear-gradient(
+      to top,
+      rgba(0, 0, 0, 0) 0%,
+      rgba(0, 0, 0, 0.18) 22%,
+      rgba(0, 0, 0, 0.56) 44%,
+      rgba(0, 0, 0, 0.88) 64%,
+      rgba(0, 0, 0, 1) 80%
+    );
+  }
+
+  .detail-immersive-inner {
+    position: relative;
+    z-index: 2;
+    inline-size: 100%;
+    max-inline-size: 1200px;
+    margin-inline: auto;
+    padding: 90px 34px 28px;
+    display: grid;
+    grid-template-columns: 184px 1fr;
+    gap: 28px;
+    align-items: end;
+  }
+
+  .detail-poster-float {
+    box-shadow: 0 22px 52px rgba(0, 0, 0, 0.36);
+  }
+
+  .detail-info {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .detail-title {
+    font-size: clamp(30px, 3.8cqi, 44px);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.08;
+    color: var(--ink);
+  }
+  .detail-title.is-serif {
+    font-family: var(--font-serif);
+    font-weight: 700;
+  }
+
+  .detail-en {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    margin-block-start: -4px;
+  }
+
+  .detail-meta-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 550;
+    color: var(--ink);
+  }
+
+  .detail-tech-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .tech-chip {
+    font-size: 11px;
+    font-weight: 650;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+    color: var(--ink);
+  }
+
+  .rating-cert {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1.2px solid color-mix(in srgb, var(--ink) 45%, transparent);
+    color: var(--ink);
+  }
+
+  .detail-overview {
+    font-size: 13.5px;
+    line-height: 1.62;
+    color: var(--ink-2);
+    max-inline-size: 62ch;
+  }
+
+  .detail-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-block-start: 4px;
+  }
+
+  .btn-detail-play {
+    background: var(--cta-bg);
+    color: var(--cta-ink);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  }
+  .btn-detail-play:hover { opacity: 0.92; }
+
+  .version-select-tinted {
+    block-size: 36px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 550;
+    outline: none;
+  }
+
+  /* 4-column minimal mobile icon action row (mirrors detail-v2-movie-light.png) */
+  .detail-mobile-actions {
+    display: none;
+    grid-template-columns: repeat(4, 1fr);
+    inline-size: 100%;
+    gap: 6px;
+    margin-block-start: 6px;
+  }
+
+  .detail-icon-act {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--ink);
+    padding-block: 4px;
+  }
+  .detail-icon-act svg { opacity: 0.88; }
+  .detail-icon-act:active { transform: scale(0.94); }
+
+  @container viewport (inline-size <= 760px) {
+    .detail-immersive {
+      min-block-size: 470px;
+    }
+    .detail-immersive-inner {
+      grid-template-columns: 1fr;
+      padding: 230px 20px 18px;
+      gap: 10px;
+      justify-items: center;
+      text-align: center;
+    }
+    .detail-poster-float { display: none; }
+    .detail-info { align-items: center; inline-size: 100%; }
+    .detail-meta-row, .detail-tech-row { justify-content: center; }
+    .detail-actions {
+      inline-size: 100%;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .detail-actions .btn-detail-play {
+      inline-size: 100%;
+      block-size: 46px;
+      font-size: 15px;
+    }
+    .detail-actions .desktop-detail-btn { display: none; }
+    .detail-mobile-actions { display: grid; }
+    .detail-overview { text-align: start; }
+  }
+
+  /* ==========================================================================
+     7. SHARED EDITORIAL SECTIONS, BUTTONS, RAILS & CARDS
+     ========================================================================== */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    block-size: 38px;
+    padding-inline: 18px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    font-weight: 600;
+    transition: transform 0.16s var(--ease-apple), background 0.16s ease, opacity 0.16s ease;
+    white-space: nowrap;
+  }
+  .btn:active { transform: scale(0.96); }
+
+  .btn-primary { background: var(--accent); color: var(--accent-ink); }
+  .btn-primary:hover { background: var(--accent-hover); }
+
+  .btn-soft {
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+    color: var(--ink);
+  }
+  .btn-soft:hover { background: color-mix(in srgb, var(--ink) 16%, transparent); }
+
+  .section { margin-block-end: 34px; }
+
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-block-end: 14px;
+  }
+
+  .section-title {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+  }
+
+  .section-more {
+    font-size: 13px;
+    font-weight: 550;
+    color: var(--ink-2);
+  }
+  .section-more:hover { color: var(--accent); }
+
+  .rail {
+    display: flex;
+    gap: 15px;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    padding-block: 2px 6px;
+  }
+
+  .continue-card {
+    flex: 0 0 264px;
+    scroll-snap-align: start;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  @container viewport (inline-size <= 760px) {
+    .continue-card { flex: 0 0 218px; }
+  }
+
+  .still-box {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--radius-poster);
+    overflow: clip;
+    box-shadow: var(--poster-shadow);
+    transition: transform 0.22s var(--ease-apple), box-shadow 0.22s var(--ease-apple);
+  }
+  .continue-card:hover .still-box {
+    transform: translateY(-2px);
+    box-shadow: var(--poster-shadow-hover);
+  }
+  .still-box::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--poster-ring);
+    pointer-events: none;
+  }
+
+  .still-play-badge {
+    position: absolute;
+    inset-inline-end: 10px;
+    inset-block-end: 14px;
+    inline-size: 32px;
+    block-size: 32px;
+    border-radius: 50%;
+    background: rgba(20, 20, 24, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #ffffff;
+    display: grid;
+    place-items: center;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+  }
+
+  .progress-track {
+    position: absolute;
+    inset-inline: 10px;
+    inset-block-end: 8px;
+    block-size: 3px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.28);
+    overflow: clip;
+  }
+  .progress-fill { block-size: 100%; border-radius: inherit; background: #ffffff; }
+
+  .poster-card {
+    flex: 0 0 152px;
+    scroll-snap-align: start;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+  @container viewport (inline-size <= 760px) {
+    .poster-card { flex: 0 0 116px; }
+  }
+
+  .poster-art {
+    position: relative;
+    aspect-ratio: 2 / 3;
+    border-radius: var(--radius-poster);
+    overflow: clip;
+    box-shadow: var(--poster-shadow);
+    transition: transform 0.22s var(--ease-apple), box-shadow 0.22s var(--ease-apple);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10px;
+    color: #ffffff;
+  }
+  .poster-card:hover .poster-art {
+    transform: translateY(-3px);
+    box-shadow: var(--poster-shadow-hover);
+  }
+  .poster-art::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--poster-ring);
+    pointer-events: none;
+  }
+
+  .poster-badge-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+    z-index: 1;
+  }
+
+  .micro-tag {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: rgba(255, 255, 255, 0.94);
+  }
+
+  .poster-cover-title {
+    position: relative;
+    z-index: 1;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+  }
+
+  .poster-cover-en {
+    position: relative;
+    z-index: 1;
+    font-size: 9px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    opacity: 0.72;
+    margin-block-start: 3px;
+  }
+
+  .card-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.28;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .card-sub {
+    font-size: 12px;
+    color: var(--ink-2);
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .lib-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 14px;
+  }
+  @container viewport (inline-size <= 760px) {
+    .lib-grid { grid-template-columns: repeat(2, 1fr); gap: 11px; }
+  }
+
+  .lib-tile {
+    position: relative;
+    border-radius: 15px;
+    aspect-ratio: 16 / 10;
+    padding: 16px;
+    color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: clip;
+    box-shadow: var(--poster-shadow);
+    cursor: pointer;
+    transition: transform 0.22s var(--ease-apple), box-shadow 0.22s var(--ease-apple);
+  }
+  .lib-tile:hover { transform: translateY(-2px); box-shadow: var(--poster-shadow-hover); }
+  .lib-tile::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+    pointer-events: none;
+  }
+
+  .lib-tile-count { font-size: 11px; font-weight: 600; opacity: 0.85; }
+  .lib-tile-name { font-size: 18px; font-weight: 750; letter-spacing: -0.025em; }
+
+  .poster-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 20px 16px;
+  }
+  .poster-grid .poster-card { flex: unset; }
+  @container viewport (inline-size <= 760px) {
+    .poster-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 10px; }
+    .poster-grid .poster-cover-title { font-size: 13px; }
+  }
+
+  .pill-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    flex-wrap: balance;
+    gap: 8px;
+    margin-block-end: 20px;
+  }
+
+  .filter-pill {
+    padding: 6px 13px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 550;
+    background: color-mix(in srgb, var(--ink) 9%, transparent);
+    color: var(--ink-2);
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .filter-pill:hover { background: color-mix(in srgb, var(--ink) 15%, transparent); color: var(--ink); }
+  .filter-pill.is-active { background: var(--accent); color: var(--accent-ink); }
+
+  /* Episode Rows & Technical Metadata */
+  .episode-list { display: flex; flex-direction: column; }
+
+  .episode-row {
+    display: grid;
+    grid-template-columns: 152px 1fr auto;
+    gap: 16px;
+    align-items: center;
+    padding-block: 14px;
+    border-block-end: 1px solid var(--line);
+    cursor: pointer;
+    transition: background 0.15s ease;
+    border-radius: 10px;
+  }
+  .episode-row:hover {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    padding-inline: 10px;
+    margin-inline: -10px;
+  }
+
+  .episode-thumb {
+    aspect-ratio: 16 / 9;
+    border-radius: 9px;
+    overflow: clip;
+    position: relative;
+    box-shadow: inset 0 0 0 1px var(--poster-ring);
+  }
+
+  .episode-body { min-inline-size: 0; }
+  .episode-kicker {
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-block-end: 2px;
+  }
+  .episode-title { font-size: 15px; font-weight: 650; letter-spacing: -0.015em; margin-block-end: 4px; }
+  .episode-desc {
+    font-size: 13px;
+    color: var(--ink-2);
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: clip;
+  }
+
+  @container viewport (inline-size <= 760px) {
+    .episode-row { grid-template-columns: 104px 1fr; gap: 12px; }
+    .episode-row .episode-cta { display: none; }
+  }
+
+  .cast-card {
+    flex: 0 0 88px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 6px;
+  }
+  .cast-avatar {
+    inline-size: 70px;
+    block-size: 70px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 20px;
+    color: #ffffff;
+    box-shadow: var(--poster-shadow);
+  }
+
+  .spec-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 14px;
+    padding-block: 16px;
+    border-block: 1px solid var(--line);
+  }
+  .spec-item-label { font-size: 11.5px; color: var(--ink-3); margin-block-end: 3px; }
+  .spec-item-val { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+
+  /* ==========================================================================
+     8. ADMIN CONSOLE — APPLE SYSTEM SETTINGS INSET GROUPED DUAL-CANVAS
+     ========================================================================== */
+  .admin-subnav {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--bg-pill);
+    margin-block-end: 22px;
+    max-inline-size: 100%;
+    overflow-x: auto;
+  }
+
+  .admin-subnav button {
+    padding: 6px 13px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+    white-space: nowrap;
+    transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+  }
+  .admin-subnav button.is-active {
+    background: var(--bg-settings-group);
+    color: var(--ink);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-block-end: 24px;
+  }
+  .kpi-card {
+    background: var(--bg-settings-group);
+    border-radius: var(--radius-group);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .kpi-label { font-size: 12px; font-weight: 550; color: var(--ink-2); }
+  .kpi-value { font-size: 26px; font-weight: 750; letter-spacing: -0.03em; line-height: 1.1; }
+  .kpi-delta { font-size: 11.5px; color: var(--green); font-weight: 550; }
+
+  .inset-section { margin-block-end: 22px; }
+  .inset-heading {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-2);
+    padding: 0 14px 7px;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+  .inset-group {
+    background: var(--bg-settings-group);
+    border-radius: var(--radius-group);
+    overflow: clip;
+  }
+  .inset-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 13px 16px;
+    position: relative;
+  }
+  .inset-row + .inset-row::before {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 16px;
+    inset-inline-end: 0;
+    block-size: 1px;
+    background: var(--line);
+  }
+  .inset-row-main { min-inline-size: 0; display: flex; flex-direction: column; gap: 2px; }
+  .inset-row-title { font-size: 14.5px; font-weight: 550; }
+  .inset-row-sub { font-size: 12.5px; color: var(--ink-2); }
+
+  .ios-switch {
+    position: relative;
+    inline-size: 46px;
+    block-size: 28px;
+    border-radius: 999px;
+    background: var(--switch-off);
+    flex-shrink: 0;
+    transition: background 0.2s var(--ease-apple);
+  }
+  .ios-switch::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 2px;
+    inset-inline-start: 2px;
+    inline-size: 24px;
+    block-size: 24px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+    transition: transform 0.22s var(--ease-apple);
+  }
+  .ios-switch[aria-checked="true"] { background: var(--green); }
+  .ios-switch[aria-checked="true"]::after { transform: translateX(18px); }
+
+  .status-pill {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--green) 14%, transparent);
+    color: var(--green);
+    white-space: nowrap;
+  }
+  .status-pill.is-blue { background: color-mix(in srgb, var(--blue) 14%, transparent); color: var(--blue); }
+  .status-pill.is-amber { background: color-mix(in srgb, var(--amber) 14%, transparent); color: var(--amber); }
+
+  .search-input-lg {
+    inline-size: 100%;
+    block-size: 44px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--bg-pill);
+    padding: 0 16px 0 42px;
+    font-size: 15px;
+    outline: none;
+    transition: border-color 0.16s ease, background 0.16s ease;
+  }
+  .search-input-lg:focus { border-color: var(--accent); background: var(--bg); }
+
+  .cat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 12px;
+  }
+  .cat-tile {
+    border-radius: 14px;
+    padding: 18px 16px;
+    min-block-size: 86px;
+    color: #ffffff;
+    display: flex;
+    align-items: flex-end;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    cursor: pointer;
+    box-shadow: var(--poster-shadow);
+    transition: transform 0.2s var(--ease-apple);
+  }
+  .cat-tile:hover { transform: translateY(-2px); }
+
+  /* ==========================================================================
+     9. NATIVE <DIALOG> — LUXPLAYER IMMERSIVE PREVIEW
+     ========================================================================== */
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+    border: none;
+    padding: 0;
+    background: transparent;
+    max-inline-size: min(880px, 94dvw);
+    inline-size: 100%;
+    color: inherit;
+  }
+
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .player-modal {
+    color-scheme: only dark;
+    background: #09090c;
+    color: #f5f5f7;
+    border-radius: 18px;
+    overflow: clip;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.8);
+  }
+
+  .player-stage {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 18px 20px;
+    overflow: hidden;
+  }
+
+  .player-danmaku {
+    position: absolute;
+    inset-block-start: 22%;
+    inset-inline: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    pointer-events: none;
+    font-size: 14px;
+    font-weight: 600;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+    color: rgba(255, 255, 255, 0.9);
+  }
+
+  .player-controls {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .player-bar-track {
+    block-size: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.24);
+    overflow: clip;
+  }
+  .player-bar-fill {
+    block-size: 100%;
+    inline-size: 38%;
+    background: #ffffff;
+    border-radius: inherit;
+  }
+
+  .player-bar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+  }
+
+  .skip-intro-btn {
+    align-self: flex-end;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.18);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    color: #ffffff;
+    font-size: 12.5px;
+    font-weight: 600;
+    z-index: 2;
+  }
+  .skip-intro-btn:hover { background: rgba(255, 255, 255, 0.28); }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    inset-block-end: 28px;
+    inset-inline-start: 50%;
+    transform: translateX(-50%) translateY(16px);
+    background: rgba(28, 28, 32, 0.92);
+    color: #ffffff;
+    padding: 10px 16px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 550;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.24s var(--ease-apple);
+    z-index: 90;
+    white-space: nowrap;
+  }
+  .toast.is-show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 820px) {
+    .proto-hide-sm { display: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="proto-root">
+  <!-- PROTOTYPE CONTROL BAR -->
+  <header class="proto-bar" aria-label="原型切换工具栏">
+    <div class="proto-group">
+      <div class="proto-title">
+        <span>Lux × Apple Podcasts</span>
+        <span class="proto-tag">v3 · 对齐手机端轮播</span>
+      </div>
+      <div class="proto-seg" role="group" aria-label="视口模式" id="viewportSeg">
+        <button type="button" class="is-active" data-viewport="desktop">桌面端</button>
+        <button type="button" data-viewport="mobile">iPhone 移动端</button>
+      </div>
+    </div>
+
+    <div class="proto-group proto-hide-sm">
+      <div class="proto-seg" role="group" aria-label="快速跳转" id="quickRouteSeg">
+        <button type="button" class="is-active" data-route="home">首页</button>
+        <button type="button" data-route="detail">沉浸详情</button>
+        <button type="button" data-route="library">媒体库</button>
+        <button type="button" data-route="admin">管理控制台</button>
+      </div>
+    </div>
+
+    <div class="proto-group">
+      <div class="proto-seg" role="group" aria-label="明暗主题" id="schemeSeg">
+        <button type="button" data-scheme="light">浅色</button>
+        <button type="button" data-scheme="dark">深色</button>
+        <button type="button" class="is-active" data-scheme="system">跟随系统</button>
+      </div>
+      <div class="accent-swatches proto-hide-sm" role="group" aria-label="强调色" id="accentSwatches">
+        <button type="button" class="swatch is-active" data-accent="purple" style="background:#9b42d9" title="Apple Podcasts 紫"></button>
+        <button type="button" class="swatch" data-accent="blue" style="background:#007aff" title="Apple 蓝"></button>
+        <button type="button" class="swatch" data-accent="silver" style="background:#8e94a0" title="Lux 曜银"></button>
+        <button type="button" class="swatch" data-accent="berry" style="background:#d247bf" title="Lux 莓果"></button>
+        <button type="button" class="swatch" data-accent="amber" style="background:#c88224" title="Lux 琥珀"></button>
+      </div>
+    </div>
+  </header>
+
+  <!-- INTERACTIVE DEVICE STAGE -->
+  <div class="proto-stage" id="protoStage">
+    <div class="device-frame" id="deviceFrame" data-surface="editorial" data-immersive="true" data-scrolled="false">
+      <!-- iPhone Status Bar -->
+      <div class="ios-statusbar" aria-hidden="true">
+        <span class="tabular">23:27</span>
+        <span style="display:inline-flex;align-items:center;gap:6px;">
+          <svg width="14" height="10" viewBox="0 0 14 10" fill="currentColor"><rect x="0" y="6" width="2.4" height="4" rx="0.8"/><rect x="3.8" y="4" width="2.4" height="6" rx="0.8"/><rect x="7.6" y="2" width="2.4" height="8" rx="0.8"/><rect x="11.4" y="0" width="2.4" height="10" rx="0.8"/></svg>
+          <svg width="20" height="10" viewBox="0 0 22 11" fill="none"><rect x="0.7" y="0.7" width="18" height="9.6" rx="2.4" stroke="currentColor" stroke-width="1.3"/><rect x="2.4" y="2.4" width="13.8" height="6.2" rx="1.2" fill="currentColor"/><rect x="19.6" y="3.5" width="1.8" height="4" rx="0.8" fill="currentColor"/></svg>
+        </span>
+      </div>
+
+      <div class="app-shell">
+        <!-- DESKTOP SIDEBAR -->
+        <aside class="sidebar no-scrollbar" id="sidebar" aria-label="主导航">
+          <div class="sidebar-brand">
+            <button type="button" class="brand-lockup" data-nav="home">
+              <svg class="lux-logo-light" width="22" height="22" viewBox="0 0 100 100" aria-hidden="true">
+                <polygon points="10,4 32,16 32,76 10,96" fill="#1d1d1f"/>
+                <polygon points="10,4 94,48 73,59 32,37 32,16" fill="#1d1d1f"/>
+                <polygon points="10,96 32,76 73,59 94,48" fill="#1d1d1f"/>
+              </svg>
+              <svg class="lux-logo-dark" width="22" height="22" viewBox="0 0 100 100" aria-hidden="true">
+                <polygon points="10,4 32,16 32,76 10,96" fill="#f5f5f7"/>
+                <polygon points="10,4 94,48 73,59 32,37 32,16" fill="#f5f5f7"/>
+                <polygon points="10,96 32,76 73,59 94,48" fill="#f5f5f7"/>
+              </svg>
+              <span>Lux</span>
+              <span class="brand-version">v0.8</span>
+            </button>
+          </div>
+
+          <!-- Unified Desktop Search Entry (no redundant Search nav item) -->
+          <div class="sidebar-search">
+            <svg class="sidebar-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="sidebarSearchInput" type="search" placeholder="搜索片名、演员、类型..." aria-label="搜索媒体库" />
+            <span class="sidebar-search-kbd">⌘K</span>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">浏览</div>
+            <button type="button" class="nav-item is-active" data-nav="home">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2h-4v-6H9v6H5a2 2 0 0 1-2-2z"/></svg>
+              <span>首页</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="favorites">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20.5 4.6 13.3a5 5 0 0 1 7.4-6.7 5 5 0 0 1 7.4 6.7z"/></svg>
+              <span>收藏</span>
+              <span class="nav-count tabular">6</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="history">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <span>观看历史</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">媒体库</div>
+            <button type="button" class="nav-item" data-nav="library" data-lib="movies">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 5v14M17 5v14M3 10h4M17 10h4M3 14h4M17 14h4"/></svg>
+              <span>电影</span>
+              <span class="nav-count tabular">1,248</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="library" data-lib="series">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+              <span>剧集</span>
+              <span class="nav-count tabular">186</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="library" data-lib="anime">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5z"/></svg>
+              <span>动画</span>
+              <span class="nav-count tabular">94</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="library" data-lib="family">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="m9 7 1.5-3h3L15 7"/></svg>
+              <span>家庭视频</span>
+              <span class="nav-count tabular">312</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">服务端</div>
+            <button type="button" class="nav-item" data-nav="admin" data-admin-tab="dashboard">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+              <span>控制台</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="admin" data-admin-tab="plugins">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v5M7 5v2M17 5v2M5 10h14v3a7 7 0 0 1-14 0zM12 20v2"/></svg>
+              <span>插件与弹幕</span>
+              <span class="nav-count tabular">6</span>
+            </button>
+            <button type="button" class="nav-item" data-nav="admin" data-admin-tab="settings">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+              <span>设置与转码</span>
+            </button>
+          </div>
+
+          <div class="sidebar-footer">
+            <div class="scan-pill">
+              <span class="pulse-dot"></span>
+              <span>Emby 兼容层在线 · 直连</span>
+            </div>
+            <button type="button" class="user-mini" data-nav="admin" data-admin-tab="settings">
+              <span class="avatar-circle">Q</span>
+              <div style="text-align:start;min-inline-size:0;">
+                <div style="font-size:13px;font-weight:600;line-height:1.2;">Qoo</div>
+                <div style="font-size:11px;color:var(--ink-3);">管理员 · 本地 + 115 STRM</div>
+              </div>
+            </button>
+          </div>
+        </aside>
+
+        <!-- MAIN CANVAS COLUMN -->
+        <div class="canvas-col">
+          <div class="topbar" id="topbar">
+            <div class="topbar-left">
+              <button type="button" class="icon-btn desktop-only" id="toggleSidebarBtn" title="收起 / 展开侧边栏" aria-label="切换侧边栏">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+              </button>
+              <!-- Mobile top-left Lux prism mark (matches Lux iOS HomeTopBar) -->
+              <button type="button" class="topbar-mobile-brand" id="mobileBrandBtn" data-nav="home" aria-label="Lux 首页">
+                <svg class="lux-logo-light" width="22" height="22" viewBox="0 0 100 100"><polygon points="10,4 32,16 32,76 10,96" fill="currentColor"/><polygon points="10,4 94,48 73,59 32,37 32,16" fill="currentColor"/><polygon points="10,96 32,76 73,59 94,48" fill="currentColor"/></svg>
+                <svg class="lux-logo-dark" width="22" height="22" viewBox="0 0 100 100"><polygon points="10,4 32,16 32,76 10,96" fill="#ffffff"/><polygon points="10,4 94,48 73,59 32,37 32,16" fill="#ffffff"/><polygon points="10,96 32,76 73,59 94,48" fill="#ffffff"/></svg>
+              </button>
+              <button type="button" class="icon-btn" id="backBtn" style="display:none;" aria-label="返回">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>
+              </button>
+              <span class="topbar-collapsed-title" id="collapsedTitle">首页</span>
+            </div>
+            <div class="topbar-right">
+              <button type="button" class="icon-btn desktop-only" id="triggerScanBtn" title="增量扫描媒体库" aria-label="增量扫描媒体库">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              </button>
+              <button type="button" class="icon-btn" data-nav="admin" data-admin-tab="settings" title="管理与账号" aria-label="管理与账号" style="padding:0;overflow:hidden;border:none;background:none;">
+                <span class="avatar-circle" style="inline-size:30px;block-size:30px;">Q</span>
+              </button>
+            </div>
+          </div>
+
+          <main class="main-scroll" id="mainScroll">
+            <div id="pageRoot"></div>
+          </main>
+        </div>
+
+        <!-- MOBILE FLOATING LIQUID GLASS TAB BAR + ORB SEARCH (Matches Lux iOS!) -->
+        <nav class="mobile-tabbar-wrap" id="mobileTabbar" aria-label="移动底部导航">
+          <div class="mobile-tabbar-pill">
+            <button type="button" class="tab-btn is-active" data-nav="home">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2h-4v-6H9v6H5a2 2 0 0 1-2-2z"/></svg>
+              <span>首页</span>
+            </button>
+            <button type="button" class="tab-btn" data-nav="library" data-lib="all">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16M16 4v16"/></svg>
+              <span>媒体库</span>
+            </button>
+            <button type="button" class="tab-btn" data-nav="favorites">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20.5 4.6 13.3a5 5 0 0 1 7.4-6.7 5 5 0 0 1 7.4 6.7z"/></svg>
+              <span>收藏</span>
+            </button>
+            <button type="button" class="tab-btn" data-nav="admin" data-admin-tab="dashboard">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+              <span>管理</span>
+            </button>
+          </div>
+          <button type="button" class="mobile-search-orb" data-nav="search" aria-label="搜索">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </button>
+        </nav>
+      </div>
+
+      <div class="ios-home-indicator" aria-hidden="true"></div>
+    </div>
+  </div>
+</div>
+
+<!-- NATIVE <DIALOG> LUXPLAYER PREVIEW -->
+<dialog id="playerDialog" closedby="any" aria-label="Lux 播放器预览">
+  <div class="player-modal">
+    <div class="player-stage" id="playerStage">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;z-index:2;">
+        <div style="display:flex;align-items:center;gap:10px;min-inline-size:0;">
+          <span class="micro-tag" style="background:rgba(48,209,88,0.28);color:#86efac;">DirectPlay · 本地直放</span>
+          <strong id="playerTitle" style="font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">沙丘 2</strong>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" style="color:#ffffff;background:rgba(255,255,255,0.14);" aria-label="关闭播放器">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </form>
+      </div>
+
+      <div class="player-danmaku" id="danmakuLayer">
+        <span style="align-self:flex-end;margin-inline-end:8%;">前方高能名场面！4K DoVi 质感绝了</span>
+        <span style="align-self:flex-start;margin-inline-start:18%;opacity:0.7;">Hans Zimmer 配乐一响鸡皮疙瘩起来了</span>
+      </div>
+
+      <button type="button" class="skip-intro-btn" id="skipIntroBtn">跳过片头 01:32 →</button>
+
+      <div class="player-controls">
+        <div class="player-bar-track"><div class="player-bar-fill" id="playerProgressFill"></div></div>
+        <div class="player-bar-row">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <button type="button" class="btn" style="block-size:30px;padding-inline:12px;font-size:12px;background:#ffffff;color:#111114;" id="playPauseBtn">暂停</button>
+            <span class="tabular" style="color:rgba(255,255,255,0.75);">00:54:12 / 02:46:00</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="micro-tag">4K HEVC · 72.4 Mbps</span>
+            <span class="micro-tag">中英特效 ASS</span>
+            <button type="button" class="micro-tag" id="toggleDanmakuBtn" style="cursor:pointer;border:1px solid rgba(255,255,255,0.22);">弹幕：开</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  /* ========================================================================
+     MEDIA DATA (includes sampled poster tint RGB + multi-source ratings)
+     ======================================================================== */
+  const MEDIA = [
+    {
+      id: "dune2",
+      title: "沙丘 2",
+      en: "DUNE: PART TWO",
+      wordmarkStyle: "is-tracked",
+      type: "movie",
+      lib: "movies",
+      year: 2024,
+      cert: "PG-13",
+      rating: "8.5",
+      ratings: [["imdb", "IMDb", "8.5"], ["tmdb", "TMDb", "8.4"], ["rt", "🍅", "92%"], ["douban", "豆", "8.2"]],
+      duration: "2h 46m",
+      size: "72.4 GB",
+      quality: "4K DoVi",
+      audio: "Dolby Atmos",
+      codec: "HEVC 10-bit · 72.4 Mbps",
+      subs: "简繁特效 ASS · English PGS",
+      source: "本地 MKV · 72.4 GB",
+      favorite: true,
+      watched: false,
+      unwatched: false,
+      progress: 0.62,
+      remain: "剩余 58 分钟",
+      genres: ["科幻", "冒险", "剧情"],
+      tagline: "Long live the fighters.",
+      overview: "保罗·厄崔迪与契妮及弗雷曼人联手，在厄拉科斯星球的广袤沙海中踏上复仇之路，并在挚爱与已知宇宙的命运之间做出艰难抉择。",
+      tint: [194, 112, 48],
+      grad: "linear-gradient(155deg, #c97b36 0%, #7d3c16 48%, #1d110a 100%)",
+      banner: "radial-gradient(circle at 62% 24%, rgba(255,204,132,0.82), transparent 46%), radial-gradient(circle at 26% 64%, rgba(196,94,28,0.52), transparent 55%), linear-gradient(135deg, #3a1c0a 0%, #a8541c 46%, #40200e 100%)",
+      factsTag: "今日推荐"
+    },
+    {
+      id: "severance",
+      title: "人生切割术",
+      en: "SEVERANCE",
+      wordmarkStyle: "is-serif",
+      type: "series",
+      lib: "series",
+      year: 2025,
+      cert: "TV-MA",
+      rating: "8.9",
+      ratings: [["imdb", "IMDb", "8.7"], ["tmdb", "TMDb", "8.4"], ["rt", "🍅", "96%"], ["douban", "豆", "9.1"]],
+      duration: "第 2 季 · 10 集",
+      size: "STRM 直连",
+      quality: "4K HDR10",
+      audio: "EAC3 Atmos",
+      codec: "HEVC 10-bit · 24.8 Mbps",
+      subs: "双语 SRT · 简体 ASS",
+      source: "115 STRM 直连（Hexgate 302）",
+      favorite: true,
+      watched: false,
+      unwatched: false,
+      progress: 0.44,
+      remain: "S2 · E04 剩余 26 分钟",
+      genres: ["悬疑", "科幻", "惊悚"],
+      tagline: "There's more to work than life.",
+      overview: "马克率领卢蒙工业宏观数据精算部的同事们接受了记忆分离手术，工作与生活记忆彻底割裂，而一场打破边界的调查正揭开公司深层秘密。",
+      tint: [28, 118, 152],
+      grad: "linear-gradient(160deg, #1b5c6e 0%, #0f3342 52%, #08151c 100%)",
+      banner: "radial-gradient(circle at 58% 22%, rgba(96,225,229,0.68), transparent 46%), radial-gradient(circle at 24% 58%, rgba(24,104,138,0.62), transparent 56%), linear-gradient(140deg, #0b2636 0%, #196880 48%, #0d2b3b 100%)",
+      factsTag: "追更热播"
+    },
+    {
+      id: "frieren",
+      title: "葬送的芙莉莲",
+      en: "FRIEREN: BEYOND JOURNEY'S END",
+      wordmarkStyle: "is-serif",
+      type: "series",
+      lib: "anime",
+      year: 2024,
+      cert: "TV-14",
+      rating: "9.4",
+      ratings: [["imdb", "IMDb", "8.9"], ["tmdb", "TMDb", "8.8"], ["douban", "豆", "9.5"]],
+      duration: "第 1 季 · 28 集",
+      size: "本地 MKV",
+      quality: "1080p BDRip",
+      audio: "FLAC 2.0",
+      codec: "HEVC 10-bit · 14.2 Mbps",
+      subs: "内封特效 ASS · 本地弹幕 XML",
+      source: "本地 MKV · 含弹幕旁车",
+      favorite: true,
+      watched: false,
+      unwatched: false,
+      progress: 0.78,
+      remain: "S1 · E22 剩余 6 分钟",
+      genres: ["动画", "奇幻", "治愈"],
+      tagline: "A journey to understand humanity.",
+      overview: "打倒魔王之后，长命的精灵魔法使芙莉莲踏上重新认识人类情感与记忆的旅途，沿着勇者小队曾经走过的路，前往灵魂安息之地。",
+      tint: [92, 126, 212],
+      grad: "linear-gradient(155deg, #5e7fd4 0%, #3a4f91 50%, #161d36 100%)",
+      banner: "radial-gradient(circle at 54% 24%, rgba(190,222,255,0.78), transparent 46%), radial-gradient(circle at 28% 66%, rgba(102,134,224,0.52), transparent 56%), linear-gradient(135deg, #1d2b57 0%, #4b6fc2 50%, #243361 100%)",
+      factsTag: "高分必看"
+    },
+    {
+      id: "interstellar",
+      title: "星际穿越",
+      en: "INTERSTELLAR",
+      wordmarkStyle: "is-tracked",
+      type: "movie",
+      lib: "movies",
+      year: 2014,
+      cert: "PG-13",
+      rating: "9.4",
+      ratings: [["imdb", "IMDb", "8.7"], ["tmdb", "TMDb", "8.4"], ["rt", "🍅", "73%"], ["douban", "豆", "9.4"]],
+      duration: "2h 49m",
+      size: "68.4 GB",
+      quality: "4K Remux",
+      audio: "DTS-HD MA 5.1",
+      codec: "HEVC HDR10 · 68.4 Mbps",
+      subs: "简繁 PGS · 中英 SRT",
+      source: "本地 Remux · 68.4 GB",
+      favorite: true,
+      watched: true,
+      unwatched: false,
+      progress: 0.32,
+      remain: "剩余 1 小时 54 分",
+      genres: ["科幻", "剧情", "冒险"],
+      tagline: "Mankind was born on Earth. It was never meant to die here.",
+      overview: "近未来地球遭遇严重生态危机，前宇航员库珀穿越土星旁的虫洞，在星际深处为人类寻找新的宜居星球。",
+      tint: [66, 98, 146],
+      grad: "linear-gradient(160deg, #3c485e 0%, #1b2230 52%, #0a0c12 100%)",
+      banner: "radial-gradient(circle at 60% 30%, rgba(255,222,168,0.62), transparent 42%), radial-gradient(circle at 25% 40%, rgba(72,118,186,0.52), transparent 55%), linear-gradient(135deg, #10192b 0%, #2f466e 52%, #131c2e 100%)",
+      factsTag: "IMAX 典藏"
+    },
+    {
+      id: "shogun",
+      title: "幕府将军",
+      en: "SHOGUN",
+      wordmarkStyle: "is-serif",
+      type: "series",
+      lib: "series",
+      year: 2024,
+      cert: "TV-MA",
+      rating: "8.7",
+      ratings: [["imdb", "IMDb", "8.6"], ["rt", "🍅", "99%"], ["douban", "豆", "8.3"]],
+      duration: "迷你剧 · 10 集",
+      size: "STRM 直连",
+      quality: "4K HDR",
+      audio: "EAC3 Atmos",
+      codec: "HEVC 10-bit · 22.1 Mbps",
+      subs: "简体 SRT · 日英双语",
+      source: "115 STRM 直连",
+      favorite: false,
+      watched: false,
+      unwatched: true,
+      progress: 0,
+      genres: ["历史", "剧情", "战争"],
+      tagline: "An epic saga of war, passion, and power.",
+      overview: "1600 年日本战国前夜，英国领航员漂流至伊豆渔村，意外卷入吉井虎永将军与五大老之间的权力暗战。",
+      tint: [162, 46, 50],
+      grad: "linear-gradient(155deg, #8f2c2c 0%, #4d1717 55%, #170808 100%)",
+      banner: "radial-gradient(circle at 62% 26%, rgba(242,118,98,0.62), transparent 44%), linear-gradient(135deg, #2b0c0c 0%, #8f2929 52%, #240c0c 100%)",
+      factsTag: "年度艾美"
+    },
+    {
+      id: "andor",
+      title: "安多",
+      en: "ANDOR",
+      wordmarkStyle: "is-tracked",
+      type: "series",
+      lib: "series",
+      year: 2025,
+      cert: "TV-14",
+      rating: "8.6",
+      ratings: [["imdb", "IMDb", "8.5"], ["rt", "🍅", "96%"], ["douban", "豆", "8.7"]],
+      duration: "第 2 季 · 12 集",
+      size: "STRM 直连",
+      quality: "4K DoVi",
+      audio: "Dolby Atmos",
+      codec: "HEVC 10-bit · 26.5 Mbps",
+      subs: "简体 ASS",
+      source: "115 STRM 直连",
+      favorite: false,
+      watched: false,
+      unwatched: true,
+      progress: 0,
+      genres: ["科幻", "谍战", "动作"],
+      tagline: "The rebellion begins.",
+      overview: "在帝国统治日益收紧的阴影下，卡西安·安多从独行侠成长为义军同盟关键情报核心的五年隐秘史诗。",
+      tint: [72, 134, 68],
+      grad: "linear-gradient(160deg, #4b5c49 0%, #263125 55%, #0e120e 100%)",
+      banner: "radial-gradient(circle at 60% 24%, rgba(154,218,136,0.58), transparent 44%), linear-gradient(135deg, #142814 0%, #3d7038 54%, #142214 100%)",
+      factsTag: "新季热播"
+    },
+    {
+      id: "oppenheimer",
+      title: "奥本海默",
+      en: "OPPENHEIMER",
+      wordmarkStyle: "is-tracked",
+      type: "movie",
+      lib: "movies",
+      year: 2023,
+      cert: "R",
+      rating: "8.8",
+      ratings: [["imdb", "IMDb", "8.3"], ["rt", "🍅", "93%"], ["douban", "豆", "8.8"]],
+      duration: "3h 00m",
+      size: "54.2 GB",
+      quality: "4K IMAX",
+      audio: "DTS-HD 5.1",
+      codec: "HEVC 10-bit · 61.0 Mbps",
+      subs: "简繁 PGS",
+      source: "本地 MKV · 54.2 GB",
+      favorite: true,
+      watched: false,
+      unwatched: false,
+      progress: 0,
+      genres: ["传记", "历史", "剧情"],
+      tagline: "The world forever changes.",
+      overview: "理论物理学家罗伯特·奥本海默领导曼哈顿计划研制原子弹，却在战后听证会与良知风暴中直面历史审判。",
+      tint: [198, 92, 34],
+      grad: "linear-gradient(155deg, #d45b1c 0%, #6e2309 55%, #1a0904 100%)",
+      banner: "radial-gradient(circle at 68% 28%, rgba(255,158,72,0.72), transparent 44%), linear-gradient(132deg, #280d05 0%, #b54512 52%, #1d0905 100%)",
+      factsTag: "奥斯卡最佳"
+    },
+    {
+      id: "spirited",
+      title: "千与千寻",
+      en: "SPIRITED AWAY",
+      wordmarkStyle: "is-serif",
+      type: "movie",
+      lib: "anime",
+      year: 2001,
+      cert: "PG",
+      rating: "9.4",
+      ratings: [["imdb", "IMDb", "8.6"], ["rt", "🍅", "96%"], ["douban", "豆", "9.4"]],
+      duration: "2h 05m",
+      size: "31.8 GB",
+      quality: "1080p Remux",
+      audio: "DTS-HD 6.1",
+      codec: "AVC · 34.0 Mbps",
+      subs: "双语特效 ASS",
+      source: "本地 Remux · 31.8 GB",
+      favorite: true,
+      watched: true,
+      unwatched: false,
+      progress: 0,
+      genres: ["动画", "奇幻", "冒险"],
+      tagline: "Never forget your name.",
+      overview: "误入神灵世界的少女千寻为了拯救变成猪的父母，在汤屋中学会勇气、成长与守护真正的名字。",
+      tint: [184, 62, 92],
+      grad: "linear-gradient(160deg, #c2425a 0%, #6d2037 52%, #1e0b14 100%)",
+      banner: "radial-gradient(circle at 64% 26%, rgba(255,152,178,0.62), transparent 44%), linear-gradient(132deg, #290e18 0%, #a33350 52%, #1d0a12 100%)",
+      factsTag: "经典动画"
+    },
+    {
+      id: "bladerunner",
+      title: "银翼杀手 2049",
+      en: "BLADE RUNNER 2049",
+      wordmarkStyle: "is-tracked",
+      type: "movie",
+      lib: "movies",
+      year: 2017,
+      cert: "R",
+      rating: "8.5",
+      ratings: [["imdb", "IMDb", "8.0"], ["rt", "🍅", "88%"], ["douban", "豆", "8.5"]],
+      duration: "2h 44m",
+      size: "64.1 GB",
+      quality: "4K DoVi",
+      audio: "TrueHD Atmos",
+      codec: "HEVC 10-bit · 66.2 Mbps",
+      subs: "简繁 PGS",
+      source: "本地 Remux · 64.1 GB",
+      favorite: false,
+      watched: false,
+      unwatched: true,
+      needsConfirm: true,
+      progress: 0,
+      genres: ["科幻", "赛博朋克", "悬疑"],
+      tagline: "More human than human.",
+      overview: "新一代银翼杀手 K 揭开尘封三十年的秘密，踏上寻找失踪前辈瑞克·戴克并拷问自我存在的旅程。",
+      tint: [152, 74, 152],
+      grad: "linear-gradient(155deg, #277d8c 0%, #994624 58%, #1a1012 100%)",
+      banner: "radial-gradient(circle at 72% 30%, rgba(255,144,86,0.58), transparent 44%), radial-gradient(circle at 24% 35%, rgba(44,196,214,0.48), transparent 48%), linear-gradient(132deg, #102429 0%, #733922 56%, #140d10 100%)",
+      factsTag: "视觉圣经"
+    },
+    {
+      id: "slowhorses",
+      title: "流人",
+      en: "SLOW HORSES",
+      wordmarkStyle: "is-serif",
+      type: "series",
+      lib: "series",
+      year: 2024,
+      cert: "TV-MA",
+      rating: "8.8",
+      ratings: [["imdb", "IMDb", "8.3"], ["rt", "🍅", "98%"], ["douban", "豆", "8.8"]],
+      duration: "第 4 季 · 6 集",
+      size: "STRM 直连",
+      quality: "4K HDR",
+      audio: "Dolby Atmos",
+      codec: "HEVC 10-bit · 21.6 Mbps",
+      subs: "简体 SRT",
+      source: "115 STRM 直连",
+      favorite: true,
+      watched: false,
+      unwatched: true,
+      progress: 0,
+      genres: ["谍战", "英剧", "黑色幽默"],
+      tagline: "Second-rate spies, first-rate chaos.",
+      overview: "被军情五处发配到斯劳屋的“边缘特工”们在毒舌上司杰克逊·兰姆带领下，一次次撞破伦敦最危险的阴谋。",
+      tint: [92, 102, 128],
+      grad: "linear-gradient(155deg, #525766 0%, #2a2d36 55%, #111217 100%)",
+      banner: "radial-gradient(circle at 70% 26%, rgba(164,174,198,0.48), transparent 44%), linear-gradient(132deg, #13151c 0%, #3b404f 54%, #0f1014 100%)",
+      factsTag: "口碑神剧"
+    }
+  ];
+
+  // 6 slides so distance-scaled PageDots show the classic Lux iOS taper!
+  const HERO_SLIDES = MEDIA.slice(0, 6);
+
+  const LIBRARIES = [
+    { id: "movies", name: "电影", count: "1,248 部 · 4K 占 38%", grad: "linear-gradient(135deg, #7c3aed 0%, #4c1d95 100%)" },
+    { id: "series", name: "剧集", count: "186 部 · 3,420 集", grad: "linear-gradient(135deg, #0284c7 0%, #0c4a6e 100%)" },
+    { id: "anime", name: "动画", count: "94 部 · 含弹幕旁车", grad: "linear-gradient(135deg, #db2777 0%, #831843 100%)" },
+    { id: "family", name: "家庭视频", count: "312 条 · 本地直放", grad: "linear-gradient(135deg, #059669 0%, #064e3b 100%)" }
+  ];
+
+  const EPISODES = [
+    { no: "E01", title: "你好，柯贝尔女士", dur: "52 分钟", desc: "马克回到宏观数据精算部，却发现熟悉的三位同事已被悄然替换，走廊尽头出现新的监控盲区。", progress: 1, intro: "已标记片头 01:14" },
+    { no: "E02", title: "再见，塞尔维格", dur: "48 分钟", desc: "外界的马克在妹妹的协助下重新拼凑起“加班应急程序”当晚的零散线索。", progress: 1, intro: "已标记片头 01:08" },
+    { no: "E03", title: "谁活着？", dur: "54 分钟", desc: "海莉和迪伦在光学与设计部找到一张未归档的走廊草图，指向神秘的出口电梯。", progress: 1, intro: "已标记片头 01:12" },
+    { no: "E04", title: "悲伤谷", dur: "51 分钟", desc: "团队获批参加罕见的户外团建，冰封峡谷中的营火夜彻底改写了四人彼此间的信任。", progress: 0.44, intro: "继续播放 · 剩 26 分" },
+    { no: "E05", title: "特洛伊之马", dur: "49 分钟", desc: "返回办公区后气氛骤冷，米尔契克接到董事会发来的首次绩效考核通知。", progress: 0, intro: "未观看" }
+  ];
+
+  /* ========================================================================
+     EXACT LUX iOS DetailTintPalette MATH (from PosterTint.swift)
+     ======================================================================== */
+  const metaScheme = document.querySelector('meta[name="color-scheme"]');
+  const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+  function isDarkScheme() {
+    if (metaScheme.content === "dark") return true;
+    if (metaScheme.content === "light") return false;
+    return darkMedia.matches;
+  }
+
+  function fittedTint(rgb, dark) {
+    let r = rgb[0] / 255;
+    let g = rgb[1] / 255;
+    let b = rgb[2] / 255;
+    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (dark) {
+      const ceiling = 0.6;
+      if (luma > ceiling) {
+        const s = ceiling / luma;
+        r *= s; g *= s; b *= s;
+      }
+    } else {
+      const floor = 0.5;
+      if (luma < floor) {
+        const amt = (floor - luma) / (1 - luma);
+        r += (1 - r) * amt;
+        g += (1 - g) * amt;
+        b += (1 - b) * amt;
+      }
+    }
+    return [r, g, b];
+  }
+
+  function mixChannel(fg, bg, weight) {
+    return Math.round((fg * weight + bg * (1 - weight)) * 255);
+  }
+
+  function resolveTintPalette(rgb, dark) {
+    const bg = dark ? 0 : 1;
+    const weights = dark ? { top: 0.50, bottom: 0.22 } : { top: 0.34, bottom: 0.15 };
+    const [r, g, b] = fittedTint(rgb, dark);
+    return {
+      top: `rgb(${mixChannel(r, bg, weights.top)}, ${mixChannel(g, bg, weights.top)}, ${mixChannel(b, bg, weights.top)})`,
+      bottom: `rgb(${mixChannel(r, bg, weights.bottom)}, ${mixChannel(g, bg, weights.bottom)}, ${mixChannel(b, bg, weights.bottom)})`
+    };
+  }
+
+  function blendRGB(a, b, t) {
+    return [
+      a[0] + (b[0] - a[0]) * t,
+      a[1] + (b[1] - a[1]) * t,
+      a[2] + (b[2] - a[2]) * t
+    ];
+  }
+
+  /* ========================================================================
+     APP STATE & DOM REFERENCES
+     ======================================================================== */
+  const state = {
+    route: "home",
+    prevRoute: "home",
+    heroIndex: 0,
+    heroPaused: false,
+    heroHovering: false,
+    libFilter: "all",
+    pillFilter: "all",
+    selectedMediaId: "dune2",
+    searchQuery: "",
+    adminTab: "dashboard",
+    season: 2,
+    settings: {
+      watchFs: true,
+      strmDirect: true,
+      hwTranscode: true,
+      embyCompat: true,
+      danmakuAuto: true,
+      nfoWriteback: false
+    }
+  };
+
+  const els = {
+    protoStage: document.getElementById("protoStage"),
+    deviceFrame: document.getElementById("deviceFrame"),
+    sidebar: document.getElementById("sidebar"),
+    topbar: document.getElementById("topbar"),
+    collapsedTitle: document.getElementById("collapsedTitle"),
+    backBtn: document.getElementById("backBtn"),
+    mobileBrandBtn: document.getElementById("mobileBrandBtn"),
+    mainScroll: document.getElementById("mainScroll"),
+    pageRoot: document.getElementById("pageRoot"),
+    sidebarSearchInput: document.getElementById("sidebarSearchInput"),
+    playerDialog: document.getElementById("playerDialog"),
+    playerTitle: document.getElementById("playerTitle"),
+    playerStage: document.getElementById("playerStage"),
+    danmakuLayer: document.getElementById("danmakuLayer"),
+    toast: document.getElementById("toast")
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.add("is-show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => els.toast.classList.remove("is-show"), 2200);
+  }
+
+  function applyTintToRoot(rgb) {
+    const pal = resolveTintPalette(rgb, isDarkScheme());
+    els.deviceFrame.style.setProperty("--tint-top", pal.top);
+    els.deviceFrame.style.setProperty("--tint-bottom", pal.bottom);
+  }
+
+  function syncActiveTint() {
+    if (state.route === "home") {
+      applyTintToRoot(HERO_SLIDES[state.heroIndex].tint);
+    } else if (state.route === "detail") {
+      const item = MEDIA.find((m) => m.id === state.selectedMediaId) || MEDIA[0];
+      applyTintToRoot(item.tint);
+    } else {
+      els.deviceFrame.style.removeProperty("--tint-top");
+      els.deviceFrame.style.removeProperty("--tint-bottom");
+    }
+  }
+
+  /* ========================================================================
+     REUSABLE MARKUP HELPERS
+     ======================================================================== */
+  function ratingsStripHTML(ratings) {
+    if (!ratings || !ratings.length) return "";
+    return `
+      <div class="ratings-strip tabular" aria-label="多源评分">
+        ${ratings.map(([cls, mark, score]) => `
+          <span class="rating-badge">
+            <span class="rating-mark is-${cls}">${mark}</span>
+            <span>${score}</span>
+          </span>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function carouselCopyHTML(slide) {
+    const typeLabel = slide.type === "series" ? "剧集" : "电影";
+    return `
+      <h1 class="carousel-wordmark ${slide.wordmarkStyle || ""}">${slide.title}</h1>
+      <div class="carousel-facts tabular">${slide.factsTag} · ${slide.year} · ${typeLabel} · ★ ${slide.rating}</div>
+      ${ratingsStripHTML(slide.ratings)}
+      <p class="carousel-overview">${slide.overview}</p>
+    `;
+  }
+
+  function dotDiameter(distance) {
+    // Exact CarouselSupportingViews.PageDots formula: max(5, 8 - 0.8 * distance)
+    return Math.max(5, 8 - 0.8 * distance).toFixed(1);
+  }
+
+  function carouselDotsHTML() {
+    return HERO_SLIDES.map((s, idx) => {
+      const isActive = idx === state.heroIndex;
+      const d = dotDiameter(Math.abs(idx - state.heroIndex));
+      return `
+        <button
+          type="button"
+          class="carousel-dot-btn ${isActive ? "is-active" : ""} ${isActive && state.heroPaused ? "is-paused" : ""}"
+          data-hero-dot="${idx}"
+          aria-label="${isActive ? (state.heroPaused ? "恢复自动轮播" : "暂停自动轮播") : `切换到 ${s.title}`}"
+          title="${isActive ? (state.heroPaused ? "点击恢复自动轮播" : "点击暂停自动轮播") : s.title}"
+        >
+          <span class="carousel-dot-circle" style="inline-size:${d}px;block-size:${d}px;"></span>
+        </button>
+      `;
+    }).join("");
+  }
+
+  function posterCardHTML(item) {
+    return `
+      <article class="poster-card" data-open-detail="${item.id}" tabindex="0" role="button" aria-label="查看 ${item.title}">
+        <div class="poster-art" style="background:${item.grad};">
+          <div class="poster-badge-row">
+            <span class="micro-tag tabular">★ ${item.rating}</span>
+            ${item.favorite ? '<span class="micro-tag" style="color:#ff8aa8;">♥</span>' : ""}
+          </div>
+          <div>
+            <div class="poster-cover-title">${item.title}</div>
+            <div class="poster-cover-en">${item.en}</div>
+          </div>
+        </div>
+        <div>
+          <div class="card-title">${item.title}</div>
+          <div class="card-sub tabular">${item.year} · ${item.quality}</div>
+        </div>
+      </article>
+    `;
+  }
+
+  /* ========================================================================
+     SEAM WIPE CAROUSEL CONTROLLER (Mirrors Lux iOS HorizontalSeamClip + Swipe)
+     ======================================================================== */
+  let seamAnimRaf = null;
+  let dragCtx = null;
+
+  function setSeamFrame(leftIdx, rightIdx, progress, dir) {
+    const hero = document.getElementById("homeHero");
+    if (!hero) return;
+    const leavingEl = document.getElementById("heroArtLeaving");
+    const arrivingEl = document.getElementById("heroArtArriving");
+    const copyCurrent = document.getElementById("heroCopyCurrent");
+    const copyIncoming = document.getElementById("heroCopyIncoming");
+    if (!leavingEl || !arrivingEl || !copyCurrent || !copyIncoming) return;
+
+    const p = Math.min(Math.max(progress, 0), 1);
+    const leftSlide = HERO_SLIDES[leftIdx];
+    const rightSlide = HERO_SLIDES[rightIdx];
+
+    // Artwork seam: when moving forward (dir = 1), leaving sits on top and clips from right->left (boundary = 1 - p)
+    // When moving backward (dir = -1), arriving sits on top and reveals from left->right (boundary = p)
+    if (dir >= 0) {
+      leavingEl.style.background = leftSlide.banner;
+      arrivingEl.style.background = rightSlide.banner;
+      leavingEl.style.setProperty("--seam", String(1 - p));
+    } else {
+      leavingEl.style.background = rightSlide.banner;
+      arrivingEl.style.background = leftSlide.banner;
+      leavingEl.style.setProperty("--seam", String(p));
+    }
+
+    // Copy slides with finger while artwork stays stationary behind seam!
+    const width = hero.clientWidth || 600;
+    const travel = Math.min(width * 0.55, 340);
+    copyCurrent.style.transform = `translateX(${-dir * p * travel}px)`;
+    copyCurrent.style.opacity = String(Math.max(0, 1 - p * 1.45));
+
+    copyIncoming.style.display = p > 0.001 ? "flex" : "none";
+    copyIncoming.style.transform = `translateX(${dir * (1 - p) * travel}px)`;
+    copyIncoming.style.opacity = String(Math.max(0, (p - 0.12) / 0.88));
+
+    // Real-time tint bleed along the seam (mirrors CarouselSwipe.tint!)
+    const blended = blendRGB(leftSlide.tint, rightSlide.tint, p);
+    applyTintToRoot(blended);
+  }
+
+  function settleCarouselDOM(newIdx) {
+    state.heroIndex = newIdx;
+    const slide = HERO_SLIDES[newIdx];
+    const leavingEl = document.getElementById("heroArtLeaving");
+    const arrivingEl = document.getElementById("heroArtArriving");
+    const copyCurrent = document.getElementById("heroCopyCurrent");
+    const copyIncoming = document.getElementById("heroCopyIncoming");
+    const dotsEl = document.getElementById("heroDots");
+    if (!leavingEl || !copyCurrent) return;
+
+    leavingEl.style.background = slide.banner;
+    leavingEl.style.setProperty("--seam", "1");
+    arrivingEl.style.background = HERO_SLIDES[(newIdx + 1) % HERO_SLIDES.length].banner;
+
+    copyCurrent.innerHTML = carouselCopyHTML(slide);
+    copyCurrent.style.transform = "translateX(0)";
+    copyCurrent.style.opacity = "1";
+
+    copyIncoming.style.display = "none";
+    copyIncoming.innerHTML = "";
+
+    if (dotsEl) dotsEl.innerHTML = carouselDotsHTML();
+    applyTintToRoot(slide.tint);
+  }
+
+  function animateSeamTo(targetIdx, explicitDir, fromProgress = 0) {
+    if (seamAnimRaf) cancelAnimationFrame(seamAnimRaf);
+    const startIdx = state.heroIndex;
+    const total = HERO_SLIDES.length;
+    const destIdx = ((targetIdx % total) + total) % total;
+    if (destIdx === startIdx && fromProgress === 0) return;
+
+    const dir = explicitDir || (destIdx > startIdx ? 1 : -1);
+    const copyIncoming = document.getElementById("heroCopyIncoming");
+    if (copyIncoming) {
+      copyIncoming.innerHTML = carouselCopyHTML(HERO_SLIDES[destIdx]);
+    }
+
+    const duration = 360 * (1 - fromProgress);
+    const t0 = performance.now();
+
+    function tick(now) {
+      const raw = duration <= 1 ? 1 : Math.min((now - t0) / duration, 1);
+      // Apple spring-like ease-out curve
+      const eased = 1 - Math.pow(1 - raw, 3);
+      const p = fromProgress + (1 - fromProgress) * eased;
+      setSeamFrame(startIdx, destIdx, p, dir);
+      if (raw < 1) {
+        seamAnimRaf = requestAnimationFrame(tick);
+      } else {
+        seamAnimRaf = null;
+        settleCarouselDOM(destIdx);
+      }
+    }
+    seamAnimRaf = requestAnimationFrame(tick);
+  }
+
+  function animateSeamCancel(targetIdx, dir, fromProgress) {
+    if (seamAnimRaf) cancelAnimationFrame(seamAnimRaf);
+    const startIdx = state.heroIndex;
+    const duration = 220 * fromProgress;
+    const t0 = performance.now();
+    function tick(now) {
+      const raw = duration <= 1 ? 1 : Math.min((now - t0) / duration, 1);
+      const p = fromProgress * (1 - raw * raw);
+      setSeamFrame(startIdx, targetIdx, p, dir);
+      if (raw < 1) {
+        seamAnimRaf = requestAnimationFrame(tick);
+      } else {
+        seamAnimRaf = null;
+        settleCarouselDOM(startIdx);
+      }
+    }
+    seamAnimRaf = requestAnimationFrame(tick);
+  }
+
+  function bindCarouselGestures() {
+    const hero = document.getElementById("homeHero");
+    if (!hero) return;
+
+    hero.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button")) return;
+      if (seamAnimRaf) {
+        cancelAnimationFrame(seamAnimRaf);
+        seamAnimRaf = null;
+      }
+      dragCtx = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        locked: false,
+        cancelled: false,
+        dir: 0,
+        targetIdx: state.heroIndex,
+        progress: 0
+      };
+      hero.setPointerCapture(e.pointerId);
+    });
+
+    hero.addEventListener("pointermove", (e) => {
+      if (!dragCtx || dragCtx.pointerId !== e.pointerId || dragCtx.cancelled) return;
+      const dx = e.clientX - dragCtx.startX;
+      const dy = e.clientY - dragCtx.startY;
+      if (!dragCtx.locked) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+          dragCtx.cancelled = true;
+          return;
+        }
+        if (Math.abs(dx) > 8) {
+          dragCtx.locked = true;
+          hero.classList.add("is-dragging");
+        } else {
+          return;
+        }
+      }
+      const dir = dx < 0 ? 1 : -1;
+      const total = HERO_SLIDES.length;
+      const targetIdx = (state.heroIndex + dir + total) % total;
+      if (dir !== dragCtx.dir) {
+        dragCtx.dir = dir;
+        dragCtx.targetIdx = targetIdx;
+        const copyIncoming = document.getElementById("heroCopyIncoming");
+        if (copyIncoming) copyIncoming.innerHTML = carouselCopyHTML(HERO_SLIDES[targetIdx]);
+      }
+      const w = Math.max(hero.clientWidth, 260);
+      dragCtx.progress = Math.min(Math.abs(dx) / (w * 0.72), 1);
+      setSeamFrame(state.heroIndex, dragCtx.targetIdx, dragCtx.progress, dragCtx.dir);
+    });
+
+    function finishDrag(e) {
+      if (!dragCtx || dragCtx.pointerId !== e.pointerId) return;
+      const ctx = dragCtx;
+      dragCtx = null;
+      hero.classList.remove("is-dragging");
+      if (hero.hasPointerCapture(e.pointerId)) hero.releasePointerCapture(e.pointerId);
+
+      if (!ctx.locked) {
+        // Pure tap on slide -> open detail page (mirrors Lux iOS NavigationLink!)
+        if (!ctx.cancelled && !e.target.closest("button")) {
+          navigate("detail", { mediaId: HERO_SLIDES[state.heroIndex].id });
+        }
+        return;
+      }
+
+      if (ctx.progress >= 0.24) {
+        animateSeamTo(ctx.targetIdx, ctx.dir, ctx.progress);
+      } else {
+        animateSeamCancel(ctx.targetIdx, ctx.dir, ctx.progress);
+      }
+    }
+
+    hero.addEventListener("pointerup", finishDrag);
+    hero.addEventListener("pointercancel", finishDrag);
+  }
+
+  /* ========================================================================
+     PAGE RENDERERS
+     ======================================================================== */
+  function renderHeroHTML() {
+    const slide = HERO_SLIDES[state.heroIndex];
+    const nextSlide = HERO_SLIDES[(state.heroIndex + 1) % HERO_SLIDES.length];
+    return `
+      <section class="lux-carousel" id="homeHero" aria-label="精选沉浸轮播，点击查看详情，左右拖拽接缝切换">
+        <div class="carousel-art-stage">
+          <div class="carousel-art-layer is-arriving" id="heroArtArriving" style="background:${nextSlide.banner};"></div>
+          <div class="carousel-art-layer is-leaving" id="heroArtLeaving" style="background:${slide.banner};--seam:1;"></div>
+          <div class="carousel-art-ornament"></div>
+        </div>
+
+        <span class="carousel-swipe-hint">点击进入详情 · 左右拖拽接缝切换</span>
+
+        <button type="button" class="carousel-arrow is-prev" data-hero-step="-1" aria-label="上一张推荐">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <button type="button" class="carousel-arrow is-next" data-hero-step="1" aria-label="下一张推荐">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+
+        <div class="carousel-copy-viewport">
+          <div class="carousel-copy-track">
+            <div class="carousel-copy-slide" id="heroCopyCurrent">${carouselCopyHTML(slide)}</div>
+            <div class="carousel-copy-slide" id="heroCopyIncoming" style="display:none;"></div>
+          </div>
+        </div>
+
+        <div class="carousel-dots" id="heroDots" role="tablist" aria-label="轮播指示器（点击当前点可暂停）">
+          ${carouselDotsHTML()}
+        </div>
+      </section>
+    `;
+  }
+
+  function renderHome() {
+    const cont = MEDIA.filter((m) => m.progress > 0);
+    const movies = MEDIA.filter((m) => m.type === "movie");
+    const series = MEDIA.filter((m) => m.type === "series");
+
+    return `
+      <div class="tint-page" style="--tint-hold:516px;">
+        ${renderHeroHTML()}
+        <div class="page-wrap is-after-hero">
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">继续观看</h2>
+              <button type="button" class="section-more" data-nav="history">全部 ›</button>
+            </div>
+            <div class="rail no-scrollbar">
+              ${cont.map((m) => `
+                <article class="continue-card" data-open-detail="${m.id}">
+                  <div class="still-box" style="background:${m.banner || m.grad};">
+                    <div style="position:absolute;inset-block-start:10px;inset-inline-start:10px;">
+                      <span class="micro-tag tabular">★ ${m.rating}</span>
+                    </div>
+                    <button type="button" class="still-play-badge" data-play="${m.id}" aria-label="继续播放 ${m.title}">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="7 5 19 12 7 19"/></svg>
+                    </button>
+                    <div class="progress-track"><div class="progress-fill" style="inline-size:${Math.round(m.progress * 100)}%;"></div></div>
+                  </div>
+                  <div>
+                    <div class="card-title">${m.title}</div>
+                    <div class="card-sub">${m.remain}</div>
+                  </div>
+                </article>
+              `).join("")}
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">我的媒体库</h2>
+              <button type="button" class="section-more" data-nav="library" data-lib="all">4 个库 ›</button>
+            </div>
+            <div class="lib-grid">
+              ${LIBRARIES.map((lib) => `
+                <article class="lib-tile" style="background:${lib.grad};" data-nav="library" data-lib="${lib.id}">
+                  <span class="lib-tile-count">${lib.count}</span>
+                  <span class="lib-tile-name">${lib.name}</span>
+                </article>
+              `).join("")}
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">最近添加 · 电影</h2>
+              <button type="button" class="section-more" data-nav="library" data-lib="movies">全部 ›</button>
+            </div>
+            <div class="rail no-scrollbar">${movies.map(posterCardHTML).join("")}</div>
+          </section>
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">最近更新 · 剧集与动画</h2>
+              <button type="button" class="section-more" data-nav="library" data-lib="series">全部 ›</button>
+            </div>
+            <div class="rail no-scrollbar">${series.map(posterCardHTML).join("")}</div>
+          </section>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDetail() {
+    const item = MEDIA.find((m) => m.id === state.selectedMediaId) || MEDIA[0];
+    const similar = MEDIA.filter((m) => m.id !== item.id).slice(0, 6);
+    const cast = [
+      ["提莫西·查拉梅", "饰 保罗", "linear-gradient(135deg,#3b82f6,#1e3a8a)"],
+      ["赞达亚", "饰 契妮", "linear-gradient(135deg,#ec4899,#831843)"],
+      ["丽贝卡·弗格森", "饰 杰西卡", "linear-gradient(135deg,#10b981,#064e3b)"],
+      ["哈维尔·巴登", "饰 斯第尔格", "linear-gradient(135deg,#f59e0b,#78350f)"],
+      ["丹尼斯·维伦纽瓦", "导演", "linear-gradient(135deg,#8b5cf6,#4c1d95)"]
+    ];
+
+    return `
+      <div class="tint-page is-detail-tint" style="--tint-hold:460px;">
+        <section class="detail-immersive">
+          <div class="detail-immersive-bg" style="background:${item.banner || item.grad};">
+            <div class="carousel-art-ornament"></div>
+          </div>
+
+          <div class="detail-immersive-inner">
+            <div class="poster-art detail-poster-float" style="background:${item.grad};">
+              <div class="poster-badge-row"><span class="micro-tag">${item.quality}</span></div>
+              <div>
+                <div class="poster-cover-title" style="font-size:19px;">${item.title}</div>
+                <div class="poster-cover-en">${item.en}</div>
+              </div>
+            </div>
+
+            <div class="detail-info">
+              <h1 class="detail-title ${item.wordmarkStyle || ""}">${item.title}</h1>
+              <div class="detail-en">${item.en}</div>
+
+              <div class="detail-meta-row tabular">
+                <span style="color:var(--amber);font-weight:700;">★ ${item.rating}</span>
+                <span style="opacity:0.35;">|</span>
+                <span>${item.year}</span>
+                <span style="opacity:0.35;">|</span>
+                <span>${item.genres.slice(0, 2).join(" / ")}</span>
+                <span class="rating-cert">${item.cert}</span>
+              </div>
+
+              <div class="detail-tech-row tabular">
+                <span>${item.duration} · ${item.size}</span>
+                <span class="tech-chip">${item.quality}</span>
+                <span class="tech-chip">${item.audio}</span>
+              </div>
+
+              ${ratingsStripHTML(item.ratings)}
+
+              <div class="detail-actions">
+                <select class="version-select-tinted" aria-label="选择媒体版本">
+                  <option>${item.quality} · ${item.source}</option>
+                  <option>1080p HEVC · 115 STRM 直连</option>
+                </select>
+                <button type="button" class="btn btn-detail-play" data-play="${item.id}">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20"/></svg>
+                  ${item.progress > 0 ? "继续播放" : "播放"}
+                </button>
+                <button type="button" class="btn btn-soft desktop-detail-btn" data-toggle-fav="${item.id}">
+                  ${item.favorite ? "♥ 已收藏" : "♡ 收藏"}
+                </button>
+                <button type="button" class="btn btn-soft desktop-detail-btn" data-toggle-watched="${item.id}">
+                  ${item.watched ? "✓ 已看" : "○ 标记已看"}
+                </button>
+                <button type="button" class="btn btn-soft desktop-detail-btn" id="danmakuMatchBtn">匹配弹幕</button>
+              </div>
+
+              <!-- Mobile 4-icon minimal action bar (exact Lux iOS detail-v2 layout) -->
+              <div class="detail-mobile-actions">
+                <button type="button" class="detail-icon-act" data-toggle-fav="${item.id}">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="${item.favorite ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.9"><path d="M12 20.5 4.6 13.3a5 5 0 0 1 7.4-6.7 5 5 0 0 1 7.4 6.7z"/></svg>
+                  <span>${item.favorite ? "已收藏" : "收藏"}</span>
+                </button>
+                <button type="button" class="detail-icon-act" data-toggle-watched="${item.id}">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.8-5"/></svg>
+                  <span>${item.watched ? "已看" : "标记已看"}</span>
+                </button>
+                <button type="button" class="detail-icon-act" id="danmakuMatchBtnMobile">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+                  <span>弹幕与音轨</span>
+                </button>
+                <button type="button" class="detail-icon-act" id="shareDetailBtn">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="m16 6-4-4-4 4M12 2v13"/></svg>
+                  <span>分享</span>
+                </button>
+              </div>
+
+              <p class="detail-overview">${item.overview}</p>
+              ${item.tagline ? `<p style="font-style:italic;font-size:13px;color:var(--ink-3);">${item.tagline}</p>` : ""}
+            </div>
+          </div>
+        </section>
+
+        <div class="page-wrap is-after-hero">
+          ${item.type === "series" ? `
+            <section class="section">
+              <div class="section-head">
+                <h2 class="section-title">剧集列表</h2>
+                <div class="pill-row" style="margin:0;">
+                  <button type="button" class="filter-pill ${state.season === 1 ? "is-active" : ""}" data-season="1">第 1 季</button>
+                  <button type="button" class="filter-pill ${state.season === 2 ? "is-active" : ""}" data-season="2">第 2 季</button>
+                </div>
+              </div>
+              <div class="episode-list">
+                ${EPISODES.map((ep, idx) => `
+                  <article class="episode-row" data-play="${item.id}" data-ep="${ep.no} ${ep.title}">
+                    <div class="episode-thumb" style="background:${item.grad};filter:brightness(${0.86 + idx * 0.05});">
+                      <span class="micro-tag" style="position:absolute;inset-block-start:6px;inset-inline-start:6px;">S${state.season} · ${ep.no}</span>
+                      ${ep.progress > 0 ? `<div class="progress-track"><div class="progress-fill" style="inline-size:${Math.round(ep.progress * 100)}%;"></div></div>` : ""}
+                    </div>
+                    <div class="episode-body">
+                      <div class="episode-kicker tabular">第 ${idx + 1} 集 · ${ep.dur} · ${ep.intro}</div>
+                      <div class="episode-title">${ep.title}</div>
+                      <div class="episode-desc">${ep.desc}</div>
+                    </div>
+                    <button type="button" class="btn btn-soft episode-cta" data-play="${item.id}" data-ep="${ep.no} ${ep.title}">播放</button>
+                  </article>
+                `).join("")}
+              </div>
+            </section>
+          ` : ""}
+
+          <section class="section">
+            <div class="section-head">
+              <h2 class="section-title">演职人员</h2>
+              <span class="section-more">${cast.length} 位</span>
+            </div>
+            <div class="rail no-scrollbar">
+              ${cast.map(([name, role, bg]) => `
+                <div class="cast-card">
+                  <div class="cast-avatar" style="background:${bg};">${name.slice(0, 1)}</div>
+                  <div class="card-title" style="font-size:12.5px;">${name}</div>
+                  <div class="card-sub" style="font-size:11px;">${role}</div>
+                </div>
+              `).join("")}
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head"><h2 class="section-title">媒体信息</h2></div>
+            <div class="spec-strip">
+              <div><div class="spec-item-label">视频轨</div><div class="spec-item-val tabular">${item.codec || "HEVC 10-bit"}</div></div>
+              <div><div class="spec-item-label">音频轨</div><div class="spec-item-val">${item.audio}</div></div>
+              <div><div class="spec-item-label">字幕与弹幕</div><div class="spec-item-val">${item.subs || "内封中英"}</div></div>
+              <div><div class="spec-item-label">存储来源</div><div class="spec-item-val">${item.source}</div></div>
+            </div>
+          </section>
+
+          <section class="section">
+            <div class="section-head"><h2 class="section-title">相似推荐</h2></div>
+            <div class="rail no-scrollbar">${similar.map(posterCardHTML).join("")}</div>
+          </section>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLibrary() {
+    const libNameMap = { all: "全部媒体库", movies: "电影", series: "剧集", anime: "动画", family: "家庭视频" };
+    let items = state.libFilter === "all" ? MEDIA : MEDIA.filter((m) => m.lib === state.libFilter);
+    if (state.pillFilter === "unwatched") items = items.filter((m) => m.unwatched);
+    if (state.pillFilter === "4k") items = items.filter((m) => m.quality.includes("4K"));
+    if (state.pillFilter === "favorite") items = items.filter((m) => m.favorite);
+    if (state.pillFilter === "confirm") items = items.filter((m) => m.needsConfirm);
+
+    return `
+      <div class="page-wrap">
+        <div class="page-header">
+          <div>
+            <h1 class="large-title">${libNameMap[state.libFilter] || "媒体库"}</h1>
+            <p class="page-sub tabular">当前筛选共 ${items.length} 条 · 本地与 .strm 混合索引</p>
+          </div>
+          <button type="button" class="btn btn-soft desktop-only" id="libScanQuickBtn">局部增量扫描</button>
+        </div>
+
+        <div class="pill-row" role="tablist" aria-label="媒体库筛选">
+          ${[
+            ["all", "全部"],
+            ["unwatched", "未观看"],
+            ["4k", "4K HDR / DoVi"],
+            ["favorite", "已收藏"],
+            ["confirm", "待确认 (1)"]
+          ].map(([k, label]) => `
+            <button type="button" class="filter-pill ${state.pillFilter === k ? "is-active" : ""}" data-pill="${k}">${label}</button>
+          `).join("")}
+        </div>
+
+        ${items.length ? `<div class="poster-grid">${items.map(posterCardHTML).join("")}</div>` : `
+          <div style="padding:56px 20px;text-align:center;color:var(--ink-2);">
+            <div style="font-size:16px;font-weight:650;color:var(--ink);margin-block-end:6px;">该筛选条件下暂无内容</div>
+            <div style="font-size:13px;">点击「全部」可查看当前媒体库所有条目。</div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderFavorites() {
+    const favs = MEDIA.filter((m) => m.favorite);
+    return `
+      <div class="page-wrap">
+        <div class="page-header">
+          <div>
+            <h1 class="large-title">收藏</h1>
+            <p class="page-sub tabular">共 ${favs.length} 部收藏影片与剧集</p>
+          </div>
+        </div>
+        <div class="poster-grid">${favs.map(posterCardHTML).join("")}</div>
+      </div>
+    `;
+  }
+
+  function renderHistory() {
+    const hist = MEDIA.slice(0, 5);
+    return `
+      <div class="page-wrap">
+        <div class="page-header">
+          <div>
+            <h1 class="large-title">观看历史</h1>
+            <p class="page-sub">跨 Web、Lux 客户端与 Emby 第三方客户端实时同步进度</p>
+          </div>
+        </div>
+        <div class="episode-list">
+          ${hist.map((m, i) => `
+            <article class="episode-row" data-open-detail="${m.id}">
+              <div class="episode-thumb" style="background:${m.banner || m.grad};">
+                ${m.progress > 0 ? `<div class="progress-track"><div class="progress-fill" style="inline-size:${Math.round(m.progress * 100)}%;"></div></div>` : ""}
+              </div>
+              <div class="episode-body">
+                <div class="episode-kicker tabular">${i === 0 ? "今天 14:22" : `${i + 1} 天前`} · ${m.source}</div>
+                <div class="episode-title">${m.title}</div>
+                <div class="episode-desc">${m.remain || "已看完"} · ${m.quality} · ${m.audio}</div>
+              </div>
+              <button type="button" class="btn btn-soft episode-cta" data-play="${m.id}">继续</button>
+            </article>
+          `).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSearch() {
+    const q = state.searchQuery.trim().toLowerCase();
+    const matched = q
+      ? MEDIA.filter((m) =>
+          m.title.toLowerCase().includes(q) ||
+          m.en.toLowerCase().includes(q) ||
+          m.genres.some((g) => g.includes(q))
+        )
+      : [];
+
+    const cats = [
+      ["科幻精选", "linear-gradient(135deg,#2563eb,#1e3a8a)"],
+      ["4K 杜比视界", "linear-gradient(135deg,#7c3aed,#4c1d95)"],
+      ["高分剧集", "linear-gradient(135deg,#0891b2,#164e63)"],
+      ["动画与弹幕", "linear-gradient(135deg,#e11d48,#881337)"],
+      ["悬疑惊悚", "linear-gradient(135deg,#334155,#0f172a)"],
+      ["原盘收藏", "linear-gradient(135deg,#d97706,#78350f)"]
+    ];
+
+    return `
+      <div class="page-wrap">
+        <div class="page-header">
+          <div>
+            <h1 class="large-title">${q ? `搜索“${state.searchQuery}”` : "搜索"}</h1>
+            <p class="page-sub">桌面端可直接使用左侧搜索栏（⌘K），移动端点右下悬浮放大镜检索</p>
+          </div>
+        </div>
+
+        <div style="position:relative;margin-block-end:26px;">
+          <svg style="position:absolute;inset-inline-start:14px;inset-block-start:50%;transform:translateY(-50%);color:var(--ink-3);" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input class="search-input-lg" id="pageSearchInput" type="search" value="${state.searchQuery.replace(/"/g, "&quot;")}" placeholder="试试输入「沙丘」「科幻」「芙莉莲」..." aria-label="搜索媒体库" />
+        </div>
+
+        ${q ? `
+          <section class="section">
+            <div class="section-head"><h2 class="section-title">搜索结果（${matched.length}）</h2></div>
+            ${matched.length ? `<div class="poster-grid">${matched.map(posterCardHTML).join("")}</div>` : `<p style="color:var(--ink-2);font-size:14px;">未找到与“${state.searchQuery}”匹配的媒体。</p>`}
+          </section>
+        ` : `
+          <section class="section">
+            <div class="section-head"><h2 class="section-title">浏览分类</h2></div>
+            <div class="cat-grid">
+              ${cats.map(([label, bg]) => `
+                <button type="button" class="cat-tile" style="background:${bg};" data-quick-search="${label.slice(0, 2)}">${label}</button>
+              `).join("")}
+            </div>
+          </section>
+        `}
+      </div>
+    `;
+  }
+
+  function renderAdmin() {
+    const switchRow = (key, title, sub) => `
+      <div class="inset-row">
+        <div class="inset-row-main">
+          <div class="inset-row-title">${title}</div>
+          <div class="inset-row-sub">${sub}</div>
+        </div>
+        <button type="button" class="ios-switch" role="switch" aria-checked="${state.settings[key]}" data-toggle-setting="${key}" aria-label="${title}"></button>
+      </div>
+    `;
+
+    let body = "";
+    if (state.adminTab === "dashboard") {
+      body = `
+        <div class="kpi-grid">
+          <div class="kpi-card"><span class="kpi-label">媒体条目总数</span><span class="kpi-value tabular">1,840</span><span class="kpi-delta">+12 今日新增</span></div>
+          <div class="kpi-card"><span class="kpi-label">当前正在播放</span><span class="kpi-value tabular">2</span><span class="kpi-delta">全部直放 · 0 转码</span></div>
+          <div class="kpi-card"><span class="kpi-label">Rust 进程内存</span><span class="kpi-value tabular">148 MB</span><span class="kpi-delta">预算内 · 低负载</span></div>
+          <div class="kpi-card"><span class="kpi-label">活跃插件</span><span class="kpi-value tabular">6</span><span class="kpi-delta">TMDb · 弹幕 · 章节</span></div>
+        </div>
+
+        <div class="inset-section">
+          <div class="inset-heading">正在播放</div>
+          <div class="inset-group">
+            <div class="inset-row">
+              <div class="inset-row-main">
+                <div class="inset-row-title">沙丘 2 · 4K DoVi</div>
+                <div class="inset-row-sub">Qoo · Lux macOS · 本地原画直放（72.4 Mbps）</div>
+              </div>
+              <span class="status-pill">DirectPlay</span>
+            </div>
+            <div class="inset-row">
+              <div class="inset-row-main">
+                <div class="inset-row-title">人生切割术 S2E04</div>
+                <div class="inset-row-sub">Guest · Lux iOS · .strm 302 直连（Hexgate）</div>
+              </div>
+              <span class="status-pill is-blue">STRM 直连</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="inset-section">
+          <div class="inset-heading">近期活动流</div>
+          <div class="inset-group">
+            <div class="inset-row">
+              <div class="inset-row-main">
+                <div class="inset-row-title">增量扫描完成 · 剧集库</div>
+                <div class="inset-row-sub">新增 2 集，耗时 0.42s，已自动匹配片头章节</div>
+              </div>
+              <span class="inset-row-sub tabular">12 分钟前</span>
+            </div>
+            <div class="inset-row">
+              <div class="inset-row-main">
+                <div class="inset-row-title">Emby Webhook 通知已送达</div>
+                <div class="inset-row-sub">已推送至 Telegram 频道与 Hexgate 播放监控</div>
+              </div>
+              <span class="inset-row-sub tabular">38 分钟前</span>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (state.adminTab === "plugins") {
+      body = `
+        <div class="inset-section">
+          <div class="inset-heading">已安装独立进程插件（6）</div>
+          <div class="inset-group">
+            ${[
+              ["TMDb 元数据刮削器", "PRIMARY 主刮削器 · 中文海报与演职员", "运行中", ""],
+              ["弹幕匹配引擎（Dandanplay）", "自动匹配并原子写回同目录 .xml 旁车", "运行中", ""],
+              ["STRM 媒体探测插件", "后台探测 Hexgate .strm 音视频轨与 UA 透传", "运行中", "is-blue"],
+              ["片头 / 片尾章节检测", "支持远程查询退避与本地缓存", "运行中", ""],
+              ["Emby 数据迁移工具", "导入用户、观看进度与收藏状态", "按需", "is-amber"]
+            ].map(([t, s, st, cls]) => `
+              <div class="inset-row">
+                <div class="inset-row-main"><div class="inset-row-title">${t}</div><div class="inset-row-sub">${s}</div></div>
+                <span class="status-pill ${cls}">${st}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    } else {
+      body = `
+        <div class="inset-section">
+          <div class="inset-heading">播放与媒体库策略</div>
+          <div class="inset-group">
+            ${switchRow("watchFs", "文件系统实时监听", "目录变更时自动触发局部增量扫描")}
+            ${switchRow("strmDirect", ".strm 严守直连边界", "永远只直连 / 302 重定向，不代理字节、不转码")}
+            ${switchRow("hwTranscode", "服务端 GPU 硬件转码（0–4 档）", "VAAPI / QSV / NVENC 按需升级为会话级 HLS")}
+            ${switchRow("danmakuAuto", "新入库自动匹配弹幕", "匹配成功后原子写回同目录 .xml 旁车")}
+            ${switchRow("nfoWriteback", "元数据变更写回媒体目录 NFO", "关闭时仅写入 /config/metadata/library")}
+          </div>
+        </div>
+        <div class="inset-section">
+          <div class="inset-heading">Emby 兼容与网络</div>
+          <div class="inset-group">
+            ${switchRow("embyCompat", "Emby 兼容层与 UDP 7359 发现", "支持 Lux 客户端、VidHub、Infuse 与 Hexgate 联动")}
+            <div class="inset-row">
+              <div class="inset-row-main">
+                <div class="inset-row-title">数据库引擎</div>
+                <div class="inset-row-sub">/config/lux.db（SQLite WAL 单写者模式）</div>
+              </div>
+              <span class="status-pill">健康</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="page-wrap">
+        <div class="page-header">
+          <div>
+            <h1 class="large-title">管理控制台</h1>
+            <p class="page-sub">Apple System Settings 双画布分组列表（与 Hexgate v2 保持一致）</p>
+          </div>
+          <button type="button" class="btn btn-primary" id="adminScanBtn">立即扫描</button>
+        </div>
+
+        <div class="admin-subnav no-scrollbar" role="tablist" aria-label="控制台分区">
+          ${[
+            ["dashboard", "仪表盘"],
+            ["plugins", "插件生态"],
+            ["settings", "设置与转码"]
+          ].map(([k, label]) => `
+            <button type="button" class="${state.adminTab === k ? "is-active" : ""}" data-admin-tab="${k}">${label}</button>
+          `).join("")}
+        </div>
+
+        ${body}
+      </div>
+    `;
+  }
+
+  /* ========================================================================
+     RENDER ORCHESTRATOR
+     ======================================================================== */
+  const ROUTE_TITLES = {
+    home: "首页",
+    library: "媒体库",
+    detail: "影片详情",
+    favorites: "收藏",
+    history: "观看历史",
+    search: "搜索",
+    admin: "管理控制台"
+  };
+
+  function syncScrollChrome() {
+    const threshold = (state.route === "home" || state.route === "detail") ? 190 : 28;
+    const scrolled = els.mainScroll.scrollTop > threshold;
+    els.topbar.classList.toggle("is-scrolled", scrolled);
+    els.deviceFrame.dataset.scrolled = String(scrolled);
+  }
+
+  function render(opts = {}) {
+    if (seamAnimRaf) {
+      cancelAnimationFrame(seamAnimRaf);
+      seamAnimRaf = null;
+    }
+
+    const isImmersive = state.route === "home" || state.route === "detail";
+    els.deviceFrame.dataset.surface = state.route === "admin" ? "settings" : "editorial";
+    els.deviceFrame.dataset.immersive = String(isImmersive);
+
+    syncActiveTint();
+
+    let html = "";
+    if (state.route === "home") html = renderHome();
+    else if (state.route === "library") html = renderLibrary();
+    else if (state.route === "detail") html = renderDetail();
+    else if (state.route === "favorites") html = renderFavorites();
+    else if (state.route === "history") html = renderHistory();
+    else if (state.route === "search") html = renderSearch();
+    else if (state.route === "admin") html = renderAdmin();
+
+    els.pageRoot.innerHTML = html;
+
+    if (state.route === "home") {
+      bindCarouselGestures();
+    }
+
+    const currentItem = MEDIA.find((m) => m.id === state.selectedMediaId);
+    els.collapsedTitle.textContent = state.route === "detail" && currentItem
+      ? currentItem.title
+      : (ROUTE_TITLES[state.route] || "Lux");
+
+    els.backBtn.style.display = state.route === "detail" ? "grid" : "none";
+    els.mobileBrandBtn.style.display = state.route === "detail" ? "none" : "";
+
+    document.querySelectorAll(".sidebar .nav-item").forEach((btn) => {
+      const matchRoute = btn.dataset.nav === state.route;
+      const matchLib = state.route !== "library" || btn.dataset.lib === state.libFilter;
+      btn.classList.toggle("is-active", matchRoute && matchLib);
+    });
+    document.querySelectorAll("#mobileTabbar [data-nav]").forEach((btn) => {
+      const target = btn.dataset.nav;
+      const active = target === state.route || (state.route === "detail" && target === "library") || (state.route === "history" && target === "home");
+      btn.classList.toggle("is-active", active);
+    });
+    document.querySelectorAll("#quickRouteSeg button").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.route === state.route);
+    });
+
+    if (!opts.keepScroll) {
+      els.mainScroll.scrollTop = 0;
+    }
+    syncScrollChrome();
+
+    if (state.route === "search" && opts.focusPageSearch) {
+      const input = document.getElementById("pageSearchInput");
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    }
+  }
+
+  function navigate(route, opts = {}) {
+    if (route !== state.route) state.prevRoute = state.route;
+    state.route = route;
+    if (opts.lib) state.libFilter = opts.lib;
+    if (opts.mediaId) state.selectedMediaId = opts.mediaId;
+    if (opts.adminTab) state.adminTab = opts.adminTab;
+    render({ keepScroll: opts.keepScroll, focusPageSearch: opts.focusPageSearch });
+  }
+
+  function openPlayer(mediaId, epLabel) {
+    const item = MEDIA.find((m) => m.id === mediaId) || MEDIA[0];
+    els.playerTitle.textContent = epLabel ? `${item.title} · ${epLabel}` : `${item.title} · ${item.en}`;
+    els.playerStage.style.background = item.banner || item.grad;
+    els.playerDialog.showModal();
+  }
+
+  // Auto-advance every 6s (exact CarouselView.advanceInterval = 6) with Seam Wipe!
+  setInterval(() => {
+    if (state.route === "home" && !state.heroPaused && !state.heroHovering && !dragCtx && !els.playerDialog.open) {
+      animateSeamTo((state.heroIndex + 1) % HERO_SLIDES.length, 1);
+    }
+  }, 6000);
+
+  els.pageRoot.addEventListener("pointerenter", (e) => {
+    if (e.target.closest("#homeHero")) state.heroHovering = true;
+  }, true);
+  els.pageRoot.addEventListener("pointerleave", (e) => {
+    if (e.target.closest("#homeHero")) state.heroHovering = false;
+  }, true);
+
+  els.mainScroll.addEventListener("scroll", syncScrollChrome);
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (els.protoStage.classList.contains("is-mobile")) {
+        navigate("search", { focusPageSearch: true });
+      } else {
+        els.sidebar.classList.remove("is-collapsed");
+        els.sidebarSearchInput.focus();
+        els.sidebarSearchInput.select();
+      }
+    } else if (state.route === "home" && !els.playerDialog.open && document.activeElement.tagName !== "INPUT") {
+      if (e.key === "ArrowRight") animateSeamTo((state.heroIndex + 1) % HERO_SLIDES.length, 1);
+      if (e.key === "ArrowLeft") animateSeamTo((state.heroIndex - 1 + HERO_SLIDES.length) % HERO_SLIDES.length, -1);
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    const heroStep = e.target.closest("[data-hero-step]");
+    if (heroStep) {
+      e.stopPropagation();
+      const delta = Number(heroStep.dataset.heroStep);
+      animateSeamTo((state.heroIndex + delta + HERO_SLIDES.length) % HERO_SLIDES.length, delta > 0 ? 1 : -1);
+      return;
+    }
+
+    const heroDot = e.target.closest("[data-hero-dot]");
+    if (heroDot) {
+      e.stopPropagation();
+      const idx = Number(heroDot.dataset.heroDot);
+      if (idx === state.heroIndex) {
+        // Mirrors CarouselSupportingViews.swift: tapping active dot toggles autoplay pause!
+        state.heroPaused = !state.heroPaused;
+        const dotsEl = document.getElementById("heroDots");
+        if (dotsEl) dotsEl.innerHTML = carouselDotsHTML();
+        showToast(state.heroPaused ? "已暂停轮播自动切换（再点当前圆点恢复）" : "已恢复轮播自动切换");
+      } else {
+        animateSeamTo(idx, idx > state.heroIndex ? 1 : -1);
+      }
+      return;
+    }
+
+    const favToggle = e.target.closest("[data-toggle-fav]");
+    if (favToggle) {
+      e.stopPropagation();
+      const item = MEDIA.find((m) => m.id === favToggle.dataset.toggleFav);
+      if (item) {
+        item.favorite = !item.favorite;
+        render({ keepScroll: true });
+        showToast(item.favorite ? `已收藏《${item.title}》` : `已取消收藏《${item.title}》`);
+      }
+      return;
+    }
+
+    const watchedToggle = e.target.closest("[data-toggle-watched]");
+    if (watchedToggle) {
+      e.stopPropagation();
+      const item = MEDIA.find((m) => m.id === watchedToggle.dataset.toggleWatched);
+      if (item) {
+        item.watched = !item.watched;
+        render({ keepScroll: true });
+        showToast(item.watched ? `已将《${item.title}》标记为已看` : `已取消《${item.title}》已看标记`);
+      }
+      return;
+    }
+
+    const playBtn = e.target.closest("[data-play]");
+    if (playBtn) {
+      e.stopPropagation();
+      openPlayer(playBtn.dataset.play, playBtn.dataset.ep);
+      return;
+    }
+
+    const detailTrigger = e.target.closest("[data-open-detail]");
+    if (detailTrigger) {
+      navigate("detail", { mediaId: detailTrigger.dataset.openDetail });
+      return;
+    }
+
+    const navBtn = e.target.closest("[data-nav]");
+    if (navBtn) {
+      navigate(navBtn.dataset.nav, { lib: navBtn.dataset.lib, adminTab: navBtn.dataset.adminTab });
+      return;
+    }
+
+    const pillBtn = e.target.closest("[data-pill]");
+    if (pillBtn) {
+      state.pillFilter = pillBtn.dataset.pill;
+      render({ keepScroll: true });
+      return;
+    }
+
+    const seasonBtn = e.target.closest("[data-season]");
+    if (seasonBtn) {
+      state.season = Number(seasonBtn.dataset.season);
+      render({ keepScroll: true });
+      return;
+    }
+
+    const adminTabBtn = e.target.closest("[data-admin-tab]");
+    if (adminTabBtn && !adminTabBtn.dataset.nav) {
+      state.adminTab = adminTabBtn.dataset.adminTab;
+      render();
+      return;
+    }
+
+    const toggleSettingBtn = e.target.closest("[data-toggle-setting]");
+    if (toggleSettingBtn) {
+      const key = toggleSettingBtn.dataset.toggleSetting;
+      state.settings[key] = !state.settings[key];
+      render({ keepScroll: true });
+      showToast(`已${state.settings[key] ? "开启" : "关闭"}设置项`);
+      return;
+    }
+
+    const quickSearch = e.target.closest("[data-quick-search]");
+    if (quickSearch) {
+      state.searchQuery = quickSearch.dataset.quickSearch;
+      els.sidebarSearchInput.value = state.searchQuery;
+      render({ keepScroll: true });
+      return;
+    }
+
+    if (e.target.closest("#danmakuMatchBtn") || e.target.closest("#danmakuMatchBtnMobile")) {
+      showToast("已通过 Dandanplay 插件匹配 3,842 条弹幕并写入 .xml");
+      return;
+    }
+
+    if (e.target.closest("#shareDetailBtn")) {
+      showToast("已复制影片分享链接");
+      return;
+    }
+
+    if (e.target.closest("#triggerScanBtn") || e.target.closest("#libScanQuickBtn") || e.target.closest("#adminScanBtn")) {
+      showToast("已启动增量扫描 · 未发现变动目录，耗时 0.18s");
+      return;
+    }
+  });
+
+  els.pageRoot.addEventListener("input", (e) => {
+    if (e.target.id === "pageSearchInput") {
+      state.searchQuery = e.target.value;
+      els.sidebarSearchInput.value = state.searchQuery;
+      render({ keepScroll: true, focusPageSearch: true });
+    }
+  });
+
+  els.sidebarSearchInput.addEventListener("focus", () => {
+    if (state.route !== "search") {
+      state.prevRoute = state.route;
+      state.route = "search";
+      render({ keepScroll: false, focusPageSearch: false });
+    }
+  });
+
+  els.sidebarSearchInput.addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    if (state.route !== "search") {
+      state.prevRoute = state.route;
+      state.route = "search";
+    }
+    render({ keepScroll: true, focusPageSearch: false });
+  });
+
+  els.backBtn.addEventListener("click", () => {
+    navigate(state.prevRoute === "detail" ? "home" : state.prevRoute);
+  });
+
+  document.getElementById("toggleSidebarBtn").addEventListener("click", () => {
+    els.sidebar.classList.toggle("is-collapsed");
+  });
+
+  document.getElementById("viewportSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-viewport]");
+    if (!btn) return;
+    els.protoStage.classList.toggle("is-mobile", btn.dataset.viewport === "mobile");
+    document.querySelectorAll("#viewportSeg button").forEach((b) => b.classList.toggle("is-active", b === btn));
+  });
+
+  document.getElementById("quickRouteSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-route]");
+    if (!btn) return;
+    navigate(btn.dataset.route);
+  });
+
+  function syncSchemeButtons(val) {
+    const mode = val === "light" || val === "dark" ? val : "system";
+    document.querySelectorAll("#schemeSeg button").forEach((b) => b.classList.toggle("is-active", b.dataset.scheme === mode));
+  }
+  syncSchemeButtons(metaScheme.content);
+
+  document.getElementById("schemeSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-scheme]");
+    if (!btn) return;
+    const mode = btn.dataset.scheme;
+    if (mode === "system") {
+      metaScheme.content = "light dark";
+      try { localStorage.removeItem("lux-proto-scheme"); } catch {}
+    } else {
+      metaScheme.content = mode;
+      try { localStorage.setItem("lux-proto-scheme", mode); } catch {}
+    }
+    syncSchemeButtons(metaScheme.content);
+    syncActiveTint();
+  });
+
+  darkMedia.addEventListener("change", syncActiveTint);
+
+  document.getElementById("accentSwatches").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-accent]");
+    if (!btn) return;
+    document.documentElement.dataset.accent = btn.dataset.accent;
+    document.querySelectorAll("#accentSwatches .swatch").forEach((s) => s.classList.toggle("is-active", s === btn));
+  });
+
+  document.getElementById("toggleDanmakuBtn").addEventListener("click", (e) => {
+    const visible = els.danmakuLayer.style.display !== "none";
+    els.danmakuLayer.style.display = visible ? "none" : "flex";
+    e.target.textContent = visible ? "弹幕：关" : "弹幕：开";
+  });
+
+  document.getElementById("skipIntroBtn").addEventListener("click", () => {
+    document.getElementById("playerProgressFill").style.inlineSize = "48%";
+    showToast("已跳过片头章节");
+  });
+
+  document.getElementById("playPauseBtn").addEventListener("click", (e) => {
+    e.target.textContent = e.target.textContent === "暂停" ? "继续" : "暂停";
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e, d) => {
+      const r = d.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    els.playerDialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, els.playerDialog); });
+    els.playerDialog.addEventListener("pointerup", (e) => {
+      if (pressedOutside && outside(e, els.playerDialog)) els.playerDialog.close();
+    });
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
