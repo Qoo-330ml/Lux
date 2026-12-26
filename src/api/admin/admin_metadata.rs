@@ -183,7 +183,7 @@ fn metadata_dispatch_unavailable(
 }
 
 pub(crate) async fn admin_refresh_library_local_metadata(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -209,9 +209,9 @@ pub(crate) async fn admin_refresh_library_local_metadata(
             ),
             _ => StatusCode::SERVICE_UNAVAILABLE.into(),
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LOCAL_METADATA_REFRESH_STARTED",
         Some("library"),
         Some(&library_id.to_string()),
@@ -229,7 +229,7 @@ pub(crate) async fn admin_refresh_library_local_metadata(
 }
 
 pub(crate) async fn admin_start_library_reidentify(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -249,9 +249,9 @@ pub(crate) async fn admin_start_library_reidentify(
         .dispatch_job(&job)
         .await
         .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_REIDENTIFY_STARTED",
         Some("library"),
         Some(&library_id.to_string()),
@@ -271,7 +271,7 @@ pub(crate) async fn admin_start_library_reidentify(
 }
 
 pub(crate) async fn admin_start_library_metadata_refresh(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -290,9 +290,9 @@ pub(crate) async fn admin_start_library_metadata_refresh(
         .dispatch_job(&job)
         .await
         .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_REFRESH_STARTED",
         Some("library"),
         Some(&library_id.to_string()),
@@ -365,7 +365,7 @@ pub(crate) async fn admin_list_metadata_reidentify(
 }
 
 pub(crate) async fn admin_start_metadata_reidentify(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataReidentifyRequest>,
@@ -386,9 +386,9 @@ pub(crate) async fn admin_start_metadata_reidentify(
         .dispatch_job(&job)
         .await
         .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_REIDENTIFY_STARTED",
         Some("metadata_reidentify_job"),
         Some(&job.id),
@@ -402,7 +402,7 @@ pub(crate) async fn admin_start_metadata_reidentify(
 }
 
 pub(crate) async fn admin_confirm_metadata(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<MetadataBatchConfirmationRequest>,
@@ -451,9 +451,9 @@ pub(crate) async fn admin_confirm_metadata(
             }
         }
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_BATCH_CONFIRMED",
         Some("metadata_items"),
         None,
@@ -476,7 +476,7 @@ pub(crate) async fn admin_confirm_metadata(
 }
 
 pub(crate) async fn admin_merge_items(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<ItemMergeRequest>,
@@ -513,9 +513,9 @@ pub(crate) async fn admin_merge_items(
         StorageError::Conflict(message) => ApiError::conflict(&headers, &message),
         _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "MEDIA_ITEMS_MERGED",
         Some("media_items"),
         Some(&result.primary_item_id),
@@ -548,7 +548,7 @@ pub(crate) async fn admin_get_metadata_reidentify(
 }
 
 pub(crate) async fn admin_retry_metadata_reidentify(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -559,9 +559,9 @@ pub(crate) async fn admin_retry_metadata_reidentify(
         .dispatch_job(&job)
         .await
         .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_REIDENTIFY_RETRIED",
         Some("metadata_reidentify_job"),
         Some(&job.id),
@@ -575,7 +575,7 @@ pub(crate) async fn admin_retry_metadata_reidentify(
 }
 
 pub(crate) async fn admin_cancel_metadata_reidentify(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -588,9 +588,9 @@ pub(crate) async fn admin_cancel_metadata_reidentify(
     })
     .to_string();
     reidentify.cancel(&job_id).await.api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_REIDENTIFY_CANCELLED",
         Some("metadata_reidentify_job"),
         Some(&job_id),
@@ -620,7 +620,7 @@ pub(crate) async fn admin_list_item_candidates(
 }
 
 pub(crate) async fn admin_search_item_candidates(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -640,9 +640,9 @@ pub(crate) async fn admin_search_item_candidates(
         )
         .await
         .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_SEARCHED",
         Some("item"),
         Some(&item_id),
@@ -689,7 +689,7 @@ pub(crate) async fn admin_list_item_images(
 }
 
 pub(crate) async fn admin_upload_item_image(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, image_type)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -716,9 +716,9 @@ pub(crate) async fn admin_upload_item_image(
         .into_iter()
         .find(|image| image.id == report.id)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "IMAGE_UPLOADED",
         Some("item_image"),
         Some(&image.id),
@@ -729,7 +729,7 @@ pub(crate) async fn admin_upload_item_image(
 }
 
 pub(crate) async fn admin_delete_item_image(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, image_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -746,9 +746,9 @@ pub(crate) async fn admin_delete_item_image(
         .delete_item_image(&item_id, &image_id)
         .await
         .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "IMAGE_DELETED",
         Some("item_image"),
         Some(&image_id),
@@ -764,7 +764,7 @@ pub(crate) struct MetadataSelectionRequest {
 }
 
 pub(crate) async fn admin_select_candidate(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, candidate_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -785,9 +785,9 @@ pub(crate) async fn admin_select_candidate(
     )
     .await
     .map_err(|error| metadata_selection_error(&headers, &item_id, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_SELECTED",
         Some("item"),
         Some(&report.item_id),
@@ -1699,7 +1699,7 @@ impl IntoApiError for MetadataCandidateError {
 }
 
 pub(crate) async fn admin_start_item_metadata_refresh(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -1718,9 +1718,9 @@ pub(crate) async fn admin_start_item_metadata_refresh(
         .dispatch_job(&job)
         .await
         .map_err(|error| metadata_dispatch_unavailable(&headers, &job.id, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "METADATA_REFRESH_STARTED",
         Some("item"),
         Some(&item_id.to_string()),

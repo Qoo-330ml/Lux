@@ -53,19 +53,23 @@ pub(in super::super) async fn auth_account_profile(
 ) -> ApiResult {
     let database = state.database();
     let users = state.user_store();
-    let profile = users
-        .find_admin_profile_by_id(&user.id.to_string())
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let pending_email = pending_user_email_change(
-        database,
-        &user.id.to_string(),
-        super::playback::current_unix_timestamp(),
-    )
-    .await
-    .api_err(&headers)?
-    .map(|pending| pending.pending_email);
+    let user_id = user.id.to_string();
+    let now = super::playback::current_unix_timestamp();
+    let (profile, pending_email) = tokio::try_join!(
+        async {
+            users
+                .find_admin_profile_by_id(&user_id)
+                .await
+                .map_err(|_| ApiError::from(StatusCode::SERVICE_UNAVAILABLE))?
+                .ok_or_else(|| ApiError::from(StatusCode::NOT_FOUND))
+        },
+        async {
+            pending_user_email_change(database, &user_id, now)
+                .await
+                .api_err(&headers)
+                .map(|pending| pending.map(|pending| pending.pending_email))
+        },
+    )?;
     Ok((
         [("Cache-Control", "no-store")],
         Json(account_profile_json(&profile, pending_email.as_deref())),
@@ -120,27 +124,30 @@ pub(in super::super) async fn auth_update_account_profile(
             }
         }
     }
-    let profile = if let Some(display_name) = request.display_name.as_deref() {
-        users
-            .update_profile(&user_id, Some(display_name), None)
-            .await
-            .map_err(|_| ApiError::service_unavailable(&headers, "账户资料暂时无法保存"))?
-            .ok_or(StatusCode::NOT_FOUND)?
-    } else {
-        users
-            .find_admin_profile_by_id(&user_id)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .ok_or(StatusCode::NOT_FOUND)?
-    };
-    let pending_email = pending_user_email_change(
-        database,
-        &user_id,
-        super::playback::current_unix_timestamp(),
-    )
-    .await
-    .api_err(&headers)?
-    .map(|pending| pending.pending_email);
+    let now = super::playback::current_unix_timestamp();
+    let (profile, pending_email) = tokio::try_join!(
+        async {
+            if let Some(display_name) = request.display_name.as_deref() {
+                users
+                    .update_profile(&user_id, Some(display_name), None)
+                    .await
+                    .map_err(|_| ApiError::service_unavailable(&headers, "账户资料暂时无法保存"))?
+                    .ok_or_else(|| ApiError::from(StatusCode::NOT_FOUND))
+            } else {
+                users
+                    .find_admin_profile_by_id(&user_id)
+                    .await
+                    .map_err(|_| ApiError::from(StatusCode::SERVICE_UNAVAILABLE))?
+                    .ok_or_else(|| ApiError::from(StatusCode::NOT_FOUND))
+            }
+        },
+        async {
+            pending_user_email_change(database, &user_id, now)
+                .await
+                .api_err(&headers)
+                .map(|pending| pending.map(|pending| pending.pending_email))
+        },
+    )?;
     Ok((
         [("Cache-Control", "no-store")],
         Json(account_profile_json(&profile, pending_email.as_deref())),
@@ -233,13 +240,20 @@ pub(in super::super) async fn auth_settings(
 ) -> JsonResult {
     let database = state.database();
     let libraries = state.libraries();
-    let preferences = get_account_preferences(database, &user.id.to_string())
-        .await
-        .api_err(&headers)?;
-    let (use_admin_library_order, library_order_forced) = libraries
-        .uses_admin_library_order(&user.id.to_string(), user.is_admin)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let user_id = user.id.to_string();
+    let (preferences, (use_admin_library_order, library_order_forced)) = tokio::try_join!(
+        async {
+            get_account_preferences(database, &user_id)
+                .await
+                .api_err(&headers)
+        },
+        async {
+            libraries
+                .uses_admin_library_order(&user_id, user.is_admin)
+                .await
+                .map_err(|_| ApiError::from(StatusCode::SERVICE_UNAVAILABLE))
+        },
+    )?;
     Ok(Json(json!({
         "playedPercent": preferences.played_percent,
         "preferencesVersion": preferences.version,
@@ -254,11 +268,20 @@ pub(in super::super) async fn auth_account_preferences(
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     let database = state.database();
-    let mut preferences = get_account_preferences(database, &user.id.to_string())
-        .await
-        .api_err(&headers)?;
-    let accessible_library_ids =
-        library_order_access_scope(&state, AccessPrincipal::new(user.id, user.is_admin)).await?;
+    let user_id = user.id.to_string();
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    let (mut preferences, accessible_library_ids) = tokio::try_join!(
+        async {
+            get_account_preferences(database, &user_id)
+                .await
+                .api_err(&headers)
+        },
+        async {
+            library_order_access_scope(&state, principal)
+                .await
+                .map_err(ApiError::from)
+        },
+    )?;
     preferences
         .library_order
         .retain(|library_id| accessible_library_ids.contains(library_id));
@@ -497,16 +520,22 @@ pub(super) async fn library_order_access_scope(
     principal: AccessPrincipal,
 ) -> Result<Vec<String>, StatusCode> {
     let access = state.access();
-    let mut library_ids = access
-        .accessible_library_ids(principal)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let catalog = state.catalog();
-    let collections = catalog
-        .list_global_collection_cards(principal, 0, 1)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if collections.total > 0 {
+    let (mut library_ids, collection_count) = tokio::try_join!(
+        async {
+            access
+                .accessible_library_ids(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            catalog
+                .count_global_collection_cards(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    )?;
+    if collection_count > 0 {
         library_ids.push(crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
     }
     Ok(library_ids)
@@ -519,19 +548,24 @@ pub(in super::super) async fn auth_library_order(
 ) -> ApiResult {
     let libraries = state.libraries();
     let database = state.database();
-    let preferences = get_account_preferences(database, &user.id.to_string())
-        .await
-        .api_err(&headers)?;
+    let user_id = user.id.to_string();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = library_order_access_scope(&state, principal).await?;
-    let library_order = effective_library_order(
-        libraries,
-        &user.id.to_string(),
-        user.is_admin,
-        &accessible_library_ids,
-    )
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (preferences, accessible_library_ids) = tokio::try_join!(
+        async {
+            get_account_preferences(database, &user_id)
+                .await
+                .api_err(&headers)
+        },
+        async {
+            library_order_access_scope(&state, principal)
+                .await
+                .map_err(ApiError::from)
+        },
+    )?;
+    let library_order =
+        effective_library_order(libraries, &user_id, user.is_admin, &accessible_library_ids)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(user_library_order_response(
         library_order,
         preferences.version,
@@ -556,30 +590,37 @@ pub(in super::super) async fn auth_update_library_order(
     }
     let libraries = state.libraries();
     let database = state.database();
-    let preferences = get_account_preferences(database, &user.id.to_string())
-        .await
-        .api_err(&headers)?;
+    let user_id = user.id.to_string();
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    let (preferences, accessible_library_ids, (use_admin_library_order, _)) = tokio::try_join!(
+        async {
+            get_account_preferences(database, &user_id)
+                .await
+                .api_err(&headers)
+        },
+        async {
+            library_order_access_scope(&state, principal)
+                .await
+                .map_err(ApiError::from)
+        },
+        async {
+            libraries
+                .uses_admin_library_order(&user_id, user.is_admin)
+                .await
+                .map_err(|_| ApiError::from(StatusCode::SERVICE_UNAVAILABLE))
+        },
+    )?;
     if request
         .expected_version
         .is_some_and(|expected| expected != preferences.version)
     {
         return Err(AccountPreferencesError::VersionConflict.into_api_error(&headers));
     }
-    let principal = AccessPrincipal::new(user.id, user.is_admin);
-    let accessible_library_ids = library_order_access_scope(&state, principal).await?;
-    let (use_admin_library_order, _) = libraries
-        .uses_admin_library_order(&user.id.to_string(), user.is_admin)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if use_admin_library_order && !user.is_admin {
-        let library_order = effective_library_order(
-            libraries,
-            &user.id.to_string(),
-            user.is_admin,
-            &accessible_library_ids,
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let library_order =
+            effective_library_order(libraries, &user_id, user.is_admin, &accessible_library_ids)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return Ok(user_library_order_response(
             library_order,
             preferences.version,
@@ -678,21 +719,29 @@ pub(in super::super) async fn auth_sessions(
     } else {
         request_cookie(&headers, "lux_session").unwrap_or_default()
     };
-    let web_sessions = auth
-        .list_sessions(&user.id, &current_web_token)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let current_client_session_id = match client_token.as_deref() {
-        Some(token) => emby_auth
-            .current_login_session_id(&user.id, token)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        None => None,
-    };
-    let (client_sessions, _) = emby_auth
-        .list_admin_login_sessions(&user.id.to_string(), 100, 0)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let user_id = user.id.to_string();
+    let (web_sessions, current_client_session_id, (client_sessions, _)) = tokio::try_join!(
+        async {
+            auth.list_sessions(&user.id, &current_web_token)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            match client_token.as_deref() {
+                Some(token) => emby_auth
+                    .current_login_session_id(&user.id, token)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+                None => Ok(None),
+            }
+        },
+        async {
+            emby_auth
+                .list_admin_login_sessions(&user_id, 100, 0)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    )?;
     let mut sessions = web_sessions
         .into_iter()
         .map(|session| {

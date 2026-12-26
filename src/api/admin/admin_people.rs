@@ -109,7 +109,7 @@ pub(crate) async fn admin_list_people_index_rebuild(
 }
 
 pub(crate) async fn admin_queue_people_index_rebuild(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -132,9 +132,9 @@ pub(crate) async fn admin_queue_people_index_rebuild(
                 ApiError::service_unavailable(&headers, "人物索引任务暂时不可用")
             }
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PEOPLE_INDEX_REBUILD_QUEUED",
         Some("library"),
         Some(&library_id_string),
@@ -149,7 +149,7 @@ pub(crate) async fn admin_queue_people_index_rebuild(
 }
 
 pub(crate) async fn admin_cancel_people_index_rebuild(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -169,9 +169,9 @@ pub(crate) async fn admin_cancel_people_index_rebuild(
                     ApiError::service_unavailable(&headers, "人物索引任务暂时不可用")
                 }
             })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PEOPLE_INDEX_REBUILD_CANCEL_REQUESTED",
         Some("library"),
         Some(&library_id_string),
@@ -218,7 +218,7 @@ pub(crate) async fn admin_list_pending_person_matches(
 }
 
 pub(crate) async fn admin_confirm_person_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(candidate_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -234,9 +234,9 @@ pub(crate) async fn admin_confirm_person_match(
         .confirm_person_match_candidate(&candidate_id, &request.target_person_id, &evidence_json)
         .await
         .map_err(|error| people_match_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PERSON_MATCH_CONFIRMED",
         Some("person_match_candidate"),
         Some(&candidate_id),
@@ -257,7 +257,7 @@ pub(crate) async fn admin_confirm_person_match(
 }
 
 pub(crate) async fn admin_reject_person_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(candidate_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -269,9 +269,9 @@ pub(crate) async fn admin_reject_person_match(
         .reject_person_match_candidate(&candidate_id, &evidence_json)
         .await
         .map_err(|error| people_match_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PERSON_MATCH_REJECTED",
         Some("person_match_candidate"),
         Some(&candidate_id),
@@ -285,7 +285,7 @@ pub(crate) async fn admin_reject_person_match(
 }
 
 pub(crate) async fn admin_undo_person_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(candidate_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -297,9 +297,9 @@ pub(crate) async fn admin_undo_person_match(
         .undo_person_match_candidate(&candidate_id, &evidence_json)
         .await
         .map_err(|error| people_match_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PERSON_MATCH_UNDONE",
         Some("person_match_candidate"),
         Some(&candidate_id),
@@ -314,7 +314,7 @@ pub(crate) async fn admin_undo_person_match(
 }
 
 pub(crate) async fn admin_split_person_identity(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -332,9 +332,9 @@ pub(crate) async fn admin_split_person_identity(
         )
         .await
         .map_err(|error| people_match_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PERSON_IDENTITY_SPLIT",
         Some("person"),
         Some(&person_id),
@@ -356,7 +356,7 @@ pub(crate) async fn admin_split_person_identity(
 }
 
 pub(crate) async fn admin_set_person_field_locks(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -369,9 +369,9 @@ pub(crate) async fn admin_set_person_field_locks(
         .set_person_field_locks(&person_id, &request.fields, &evidence_json)
         .await
         .map_err(|error| people_match_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PERSON_FIELD_LOCKS_UPDATED",
         Some("person"),
         Some(&person_id),
@@ -399,7 +399,7 @@ fn default_person_merge_evidence() -> serde_json::Value {
 }
 
 pub(crate) async fn admin_merge_people(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<PersonMergeRequest>,
@@ -414,9 +414,9 @@ pub(crate) async fn admin_merge_people(
         )
         .await
         .map_err(|error| people_match_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PEOPLE_MERGED",
         Some("person"),
         Some(&result.target_person_id),

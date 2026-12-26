@@ -2227,6 +2227,8 @@ async fn metadata_jobs_process_series_before_seasons_and_episodes() {
         .expect("insert metadata job item");
     }
     let database = Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-metadata-order-test")),
         pool_max_connections: 1,
@@ -2245,6 +2247,8 @@ async fn metadata_jobs_process_series_before_seasons_and_episodes() {
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),
@@ -2363,6 +2367,8 @@ async fn metadata_jobs_claim_items_in_priority_order_as_a_batch() {
         "priority lookup should use the claim index: {plan_details:?}"
     );
     let database = Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-metadata-batch-claim-test")),
         pool_max_connections: 1,
@@ -2381,6 +2387,8 @@ async fn metadata_jobs_claim_items_in_priority_order_as_a_batch() {
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),
@@ -2485,6 +2493,8 @@ async fn metadata_jobs_reconcile_items_left_running_by_workers() {
         .expect("insert metadata job item");
     }
     let database = Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-metadata-reconcile-test")),
         pool_max_connections: 1,
@@ -2503,6 +2513,8 @@ async fn metadata_jobs_reconcile_items_left_running_by_workers() {
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),

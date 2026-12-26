@@ -298,18 +298,6 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn user_deletion_grace_days(&self) -> Result<i64, StorageError> {
-        let value: Option<String> = self
-            .query_scalar(
-                "SELECT value FROM server_settings
-                 WHERE key = 'user_deletion_grace_days'",
-            )
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(normalize_user_deletion_grace_days(value))
-    }
-
     pub(crate) async fn set_user_deletion_grace_days(&self, days: i64) -> Result<(), StorageError> {
         if !(1..=MAX_USER_DELETION_GRACE_DAYS).contains(&days) {
             return Err(StorageError::Serialization(

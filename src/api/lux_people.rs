@@ -233,14 +233,13 @@ pub(super) struct LuxPersonUpdateRequest {
 }
 
 pub(super) async fn lux_update_person(
-    _admin: AdminCsrfUser,
-    WebPrincipal(auth_principal): WebPrincipal,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(person_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxPersonUpdateRequest>,
 ) -> ApiResult {
-    let principal = emby_access_principal(&auth_principal, None)?;
+    let principal = actor.access_principal();
     if !person_update_is_bounded(&request) {
         return Err(ApiError::bad_request(
             &headers,
@@ -279,9 +278,9 @@ pub(super) async fn lux_update_person(
         }
         Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE.into()),
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PERSON_METADATA_EDITED",
         Some("person"),
         Some(&person_id),

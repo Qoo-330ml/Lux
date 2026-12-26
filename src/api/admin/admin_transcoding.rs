@@ -126,8 +126,7 @@ fn transcoding_session_json(session: &LiveTranscodingSession) -> Value {
 
 /// Stops one active transcoding session on behalf of its owner and records the audit event.
 pub(crate) async fn admin_stop_transcoding_session(
-    _admin: AdminCsrfUser,
-    headers: HeaderMap,
+    AdminCsrfUser(actor): AdminCsrfUser,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
@@ -146,9 +145,9 @@ pub(crate) async fn admin_stop_transcoding_session(
             }
             _ => StatusCode::SERVICE_UNAVAILABLE,
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "TRANSCODING_SESSION_STOPPED",
         Some("transcoding_session"),
         Some(&session.item_id),

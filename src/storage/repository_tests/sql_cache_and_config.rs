@@ -178,7 +178,7 @@ fn database_pool_max_connections_uses_backend_defaults() {
     assert_eq!(
         resolve_database_pool_max_connections(DatabaseBackend::Postgres, None)
             .expect("PostgreSQL default pool size"),
-        8
+        20
     );
 }
 
@@ -1666,6 +1666,8 @@ async fn write_probe_reports_a_query_only_sqlite_connection() {
         .expect("enable query-only mode");
 
     let database = Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-query-only-test")),
         pool_max_connections: 1,
@@ -1684,6 +1686,8 @@ async fn write_probe_reports_a_query_only_sqlite_connection() {
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),
@@ -2400,7 +2404,11 @@ async fn sqlite_synchronous_level_reaches_the_connection_pragma()
         let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
             .fetch_one(database.pool())
             .await?;
-        assert_eq!(cache_size, -16384, "16 MiB per-connection page cache");
+        assert_eq!(cache_size, -32768, "32 MiB per-connection RW page cache");
+        let wal_autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(wal_autocheckpoint, 2000, "2000-page WAL autocheckpoint");
         let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
             .fetch_one(database.pool())
             .await?;
@@ -2428,7 +2436,8 @@ fn sqlite_after_connect_sql_includes_expected_runtime_pragmas() {
         "PRAGMA synchronous = FULL;",
         "PRAGMA busy_timeout = 5000;",
         "PRAGMA journal_size_limit = 67108864;",
-        "PRAGMA cache_size = -16384;",
+        "PRAGMA wal_autocheckpoint = 2000;",
+        "PRAGMA cache_size = -32768;",
         "PRAGMA temp_store = MEMORY;",
         "PRAGMA mmap_size = 268435456;",
     ] {

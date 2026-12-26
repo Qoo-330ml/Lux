@@ -225,7 +225,7 @@ pub(crate) async fn admin_get_user_playback_policy(
 }
 
 pub(crate) async fn admin_set_user_playback_policy(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -254,9 +254,9 @@ pub(crate) async fn admin_set_user_playback_policy(
         "allowVideoTranscode": policy.allow_video_transcode,
     })
     .to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_PLAYBACK_POLICY_UPDATED",
         Some("user"),
         Some(&user_id),
@@ -287,7 +287,7 @@ pub(super) async fn admin_get_user_content_restrictions(
 }
 
 pub(super) async fn admin_update_user_content_restrictions(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -314,9 +314,9 @@ pub(super) async fn admin_update_user_content_restrictions(
         "version": policy.version,
     })
     .to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_CONTENT_RESTRICTIONS_UPDATED",
         Some("user"),
         Some(&user_id.to_string()),
@@ -408,7 +408,7 @@ pub(crate) async fn admin_list_user_library_access(
 }
 
 pub(crate) async fn admin_replace_user_library_access(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -454,9 +454,9 @@ pub(crate) async fn admin_replace_user_library_access(
         "libraryIds": library_ids,
     })
     .to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_ACCESS_MODE_UPDATED",
         Some("user_library_access"),
         Some(&user_id),
@@ -484,7 +484,7 @@ pub(crate) struct CreateUserRequest {
 }
 
 pub(crate) async fn admin_create_user(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateUserRequest>,
@@ -505,9 +505,9 @@ pub(crate) async fn admin_create_user(
         .await
         .api_err(&headers)?;
     let target_id = user.id.to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_CREATED",
         Some("user"),
         Some(&target_id),
@@ -543,7 +543,7 @@ pub(crate) struct UpdateUserRequest {
 }
 
 pub(crate) async fn admin_update_user(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -575,9 +575,9 @@ pub(crate) async fn admin_update_user(
     } else {
         "USER_UPDATED"
     };
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         event_type,
         Some("user"),
         Some(&user_id),
@@ -588,7 +588,7 @@ pub(crate) async fn admin_update_user(
 }
 
 pub(crate) async fn admin_delete_user(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -608,9 +608,9 @@ pub(crate) async fn admin_delete_user(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_DELETED",
         Some("user"),
         Some(&user_id),
@@ -621,7 +621,7 @@ pub(crate) async fn admin_delete_user(
 }
 
 pub(crate) async fn admin_restore_user(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -639,9 +639,9 @@ pub(crate) async fn admin_restore_user(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_RESTORED",
         Some("user"),
         Some(&user_id),
@@ -652,7 +652,7 @@ pub(crate) async fn admin_restore_user(
 }
 
 pub(crate) async fn admin_purge_user(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -674,9 +674,9 @@ pub(crate) async fn admin_purge_user(
     {
         tracing::warn!(%error, "failed to remove purged user avatar");
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_PURGED",
         Some("user"),
         Some(&user_id),
@@ -756,7 +756,7 @@ pub(crate) fn user_json(user: &UserRecord) -> Value {
 }
 
 pub(crate) async fn admin_set_library_access(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((user_id, library_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -788,9 +788,9 @@ pub(crate) async fn admin_set_library_access(
             }
         }
     })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_ACCESS_UPDATED",
         Some("user_library_access"),
         Some(&user_id),

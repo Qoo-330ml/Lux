@@ -75,7 +75,7 @@ impl Database {
         let rows = statement
             .bind(after_item_id.unwrap_or(""))
             .bind(limit.clamp(1, 1000))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(rows.into_iter().map(|row| row.get("item_id")).collect())
@@ -164,7 +164,7 @@ impl Database {
                 count_statement = count_statement.bind(person_type);
             }
             count_statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };
@@ -288,7 +288,7 @@ impl Database {
         let raw_rows = list_statement
             .bind(options.limit)
             .bind(options.offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let total = if let Some(first_row) = raw_rows.first() {
@@ -456,7 +456,7 @@ impl Database {
             .bind(query.trim())
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
             .bind(effective_offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let total = if let Some(first_row) = raw_rows.first() {
@@ -506,7 +506,7 @@ impl Database {
                 count_statement = count_statement.bind(person_type).bind(&like_query);
             }
             count_statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
         } else {
@@ -687,7 +687,7 @@ impl Database {
             }
         }
         let rows = statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()
@@ -842,7 +842,7 @@ impl Database {
             statement = statement.bind(person_type).bind(person_name);
         }
         let rows = statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()

@@ -5,6 +5,173 @@ use super::*;
 const LUX_SEARCH_ITEM_TYPES: [&str; 3] = ["MOVIE", "SERIES", "VIDEO"];
 const MAX_HOME_LATEST_LIBRARY_IDS: usize = 100;
 const HOME_LATEST_ITEMS_PER_LIBRARY: i64 = 12;
+const MAX_HOME_ETAG_CACHE_ENTRIES: usize = 256;
+
+struct CachedHomeEtagEntry {
+    snapshot: std::sync::Weak<crate::application::home::HomeSnapshot>,
+    accessible_libraries_hash: u128,
+    projection_hash: u128,
+    etag: String,
+}
+
+#[derive(Default)]
+struct HomeEtagCache {
+    entries: std::sync::RwLock<HashMap<(String, String), CachedHomeEtagEntry>>,
+}
+
+impl HomeEtagCache {
+    fn lookup(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        snapshot: &Arc<crate::application::home::HomeSnapshot>,
+        accessible_libraries_hash: u128,
+        projection_hash: u128,
+    ) -> Option<String> {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get(&(server_id.to_owned(), user_id.to_owned()))?;
+        let cached_snapshot = entry.snapshot.upgrade()?;
+        if Arc::ptr_eq(&cached_snapshot, snapshot)
+            && entry.accessible_libraries_hash == accessible_libraries_hash
+            && entry.projection_hash == projection_hash
+        {
+            Some(entry.etag.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        snapshot: &Arc<crate::application::home::HomeSnapshot>,
+        accessible_libraries_hash: u128,
+        projection_hash: u128,
+        etag: String,
+    ) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.len() >= MAX_HOME_ETAG_CACHE_ENTRIES {
+            entries.retain(|_, entry| entry.snapshot.strong_count() > 0);
+            if entries.len() >= MAX_HOME_ETAG_CACHE_ENTRIES {
+                entries.clear();
+            }
+        }
+        entries.insert(
+            (server_id.to_owned(), user_id.to_owned()),
+            CachedHomeEtagEntry {
+                snapshot: Arc::downgrade(snapshot),
+                accessible_libraries_hash,
+                projection_hash,
+                etag,
+            },
+        );
+    }
+}
+
+static HOME_ETAG_CACHE: std::sync::OnceLock<HomeEtagCache> = std::sync::OnceLock::new();
+
+fn home_etag_cache() -> &'static HomeEtagCache {
+    HOME_ETAG_CACHE.get_or_init(HomeEtagCache::default)
+}
+
+/// Computes the exact strong ETag format emitted by `json_response_etag` in `src/api/routes.rs`.
+fn home_json_etag(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = xxhash_rust::xxh3::xxh3_128(bytes).to_be_bytes();
+    let mut out = String::with_capacity(34);
+    out.push('"');
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out.push('"');
+    out
+}
+
+fn home_accessible_libraries_hash(accessible_library_ids: &[String]) -> u128 {
+    let mut sorted = accessible_library_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
+    for id in sorted {
+        hasher.update(&(id.len() as u64).to_le_bytes());
+        hasher.update(id.as_bytes());
+    }
+    hasher.digest128()
+}
+
+fn home_projection_state_hash(state: &LuxCatalogProjectionState) -> u128 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+
+    let mut user_states = state.user_states.iter().collect::<Vec<_>>();
+    user_states.sort_unstable_by_key(|(left, _)| *left);
+    hasher.update(&(user_states.len() as u64).to_le_bytes());
+    for (item_id, user_state) in user_states {
+        hasher.update(&(item_id.len() as u64).to_le_bytes());
+        hasher.update(item_id.as_bytes());
+        hasher.update(&[
+            u8::from(user_state.is_favorite),
+            u8::from(user_state.is_played),
+            u8::from(user_state.hide_from_resume),
+        ]);
+        hasher.update(&user_state.play_count.to_le_bytes());
+        hasher.update(&user_state.position_ticks.to_le_bytes());
+        hasher.update(&user_state.version.to_le_bytes());
+        match user_state.last_played_at {
+            Some(ts) => {
+                hasher.update(&[1]);
+                hasher.update(&ts.to_le_bytes());
+            }
+            None => hasher.update(&[0]),
+        }
+    }
+
+    let mut pending = state
+        .pending_item_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    pending.sort_unstable();
+    hasher.update(&(pending.len() as u64).to_le_bytes());
+    for item_id in pending {
+        hasher.update(&(item_id.len() as u64).to_le_bytes());
+        hasher.update(item_id.as_bytes());
+    }
+
+    let mut local_pending = state
+        .local_metadata_pending_item_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    local_pending.sort_unstable();
+    hasher.update(&(local_pending.len() as u64).to_le_bytes());
+    for item_id in local_pending {
+        hasher.update(&(item_id.len() as u64).to_le_bytes());
+        hasher.update(item_id.as_bytes());
+    }
+
+    hasher.digest128()
+}
+
+fn home_not_modified_response(etag: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(axum::http::header::ETAG, etag)
+        .header(CACHE_CONTROL, "private, no-cache")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
 
 // Unknown query parameters (such as the Web client's cache-busting `tag`) are intentionally
 // accepted and ignored because `deny_unknown_fields` is not set.
@@ -254,6 +421,7 @@ async fn lux_catalog_items_json_for_user_refs(
 
 pub(in super::super) async fn lux_home(
     WebUser(user): WebUser,
+    headers: HeaderMap,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     let home = state.home();
@@ -265,6 +433,7 @@ pub(in super::super) async fn lux_home(
         .accessible_library_ids(principal)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let accessible_libraries_hash = home_accessible_libraries_hash(&accessible_library_ids);
     let snapshot = home
         .snapshot(principal, accessible_library_ids.clone())
         .await
@@ -290,6 +459,17 @@ pub(in super::super) async fn lux_home(
         load_lux_catalog_projection_state_for_refs(catalog, &user_id, &all_item_refs)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let projection_hash = home_projection_state_hash(&projection_state);
+    if let Some(cached_etag) = home_etag_cache().lookup(
+        &state.server_id,
+        &user_id,
+        &snapshot,
+        accessible_libraries_hash,
+        projection_hash,
+    ) && if_none_match_matches(&headers, &cached_etag)
+    {
+        return Ok(home_not_modified_response(&cached_etag));
+    }
     let mut latest_by_library = HashMap::<&str, Vec<&CatalogItem>>::new();
     for item in latest_item_refs {
         latest_by_library
@@ -332,7 +512,26 @@ pub(in super::super) async fn lux_home(
         recently_added_total: snapshot.recently_added.total,
         recommended: LuxCatalogItemsListView::new(&snapshot.recommended, &projection_state, full),
     };
-    Ok(Json(response).into_response())
+    let bytes = serde_json::to_vec(&response).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let etag = home_json_etag(&bytes);
+    home_etag_cache().store(
+        &state.server_id,
+        &user_id,
+        &snapshot,
+        accessible_libraries_hash,
+        projection_hash,
+        etag.clone(),
+    );
+    if if_none_match_matches(&headers, &etag) {
+        return Ok(home_not_modified_response(&etag));
+    }
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .header(axum::http::header::ETAG, etag)
+        .header(CACHE_CONTROL, "private, no-cache")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 pub(in super::super) async fn lux_home_carousel(
@@ -837,20 +1036,10 @@ pub(in super::super) async fn lux_list_libraries(
     if collection_count > 0 {
         order_scope.push(crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
     }
-    let (views, order) = tokio::try_join!(
-        async {
-            libraries
-                .list_libraries_for_user(&user_id, user.is_admin, &accessible_library_ids)
-                .await
-                .api_err(&headers)
-        },
-        async {
-            libraries
-                .saved_library_order_for_user(&user_id, user.is_admin, &order_scope)
-                .await
-                .map_err(|_| ApiError::from(StatusCode::SERVICE_UNAVAILABLE))
-        },
-    )?;
+    let (views, order) = libraries
+        .list_libraries_and_order_for_user(&user_id, user.is_admin, &order_scope)
+        .await
+        .api_err(&headers)?;
     let mut visible = Vec::with_capacity(views.len() + usize::from(collection_count > 0));
     for view in views {
         visible.push(LuxLibrarySummaryView {
@@ -1119,16 +1308,20 @@ pub(in super::super) async fn lux_list_library_items(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use axum::http::{HeaderMap, StatusCode, header::CACHE_CONTROL};
 
     use super::{
+        HomeEtagCache, LuxCatalogProjectionState, home_accessible_libraries_hash, home_json_etag,
+        home_not_modified_response, home_projection_state_hash, if_none_match_matches,
         lux_catalog_item_values_by_id, lux_catalog_item_values_by_id_from_refs,
         lux_catalog_items_json_for_user_refs, lux_catalog_items_json_for_user_with_projection,
     };
     use crate::{
         application::{
             access::MediaAccessService,
-            catalog::{CatalogItem, CatalogItemProjection, CatalogService},
+            catalog::{CatalogItem, CatalogItemProjection, CatalogPage, CatalogService},
             libraries::LibraryService,
         },
         auth::users::UserStore,
@@ -1512,5 +1705,103 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn home_etag_cache_hits_on_matching_snapshot_and_misses_on_changes() {
+        let cache = HomeEtagCache::default();
+        let snapshot_v1 = Arc::new(crate::application::home::HomeSnapshot {
+            continue_watching: CatalogPage::new(Vec::new(), 0, 0, 10),
+            recently_added: CatalogPage::new(Vec::new(), 0, 0, 12),
+            recommended: Vec::new(),
+            latest_groups: Vec::new(),
+            views: Vec::new(),
+        });
+        let snapshot_v2 = Arc::new(crate::application::home::HomeSnapshot {
+            continue_watching: CatalogPage::new(Vec::new(), 0, 0, 10),
+            recently_added: CatalogPage::new(Vec::new(), 0, 0, 12),
+            recommended: Vec::new(),
+            latest_groups: Vec::new(),
+            views: Vec::new(),
+        });
+        let libs_a = home_accessible_libraries_hash(&["lib-b".to_owned(), "lib-a".to_owned()]);
+        let libs_a_reordered =
+            home_accessible_libraries_hash(&["lib-a".to_owned(), "lib-b".to_owned()]);
+        assert_eq!(libs_a, libs_a_reordered);
+
+        let mut projection = LuxCatalogProjectionState::default();
+        let proj_hash_1 = home_projection_state_hash(&projection);
+        let etag = home_json_etag(br#"{"libraries":[]}"#);
+        assert_eq!(etag.len(), 34);
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+        cache.store(
+            "srv-1",
+            "user-1",
+            &snapshot_v1,
+            libs_a,
+            proj_hash_1,
+            etag.clone(),
+        );
+        assert_eq!(
+            cache.lookup(
+                "srv-1",
+                "user-1",
+                &snapshot_v1,
+                libs_a_reordered,
+                proj_hash_1
+            ),
+            Some(etag.clone())
+        );
+
+        // New HomeSnapshot allocation misses immediately.
+        assert_eq!(
+            cache.lookup("srv-1", "user-1", &snapshot_v2, libs_a, proj_hash_1),
+            None
+        );
+
+        // Changing user item state (e.g. favorite) alters projection hash and misses immediately.
+        projection.user_states.insert(
+            "item-1".to_owned(),
+            crate::storage::StoredUserItemState {
+                position_ticks: 0,
+                is_played: false,
+                is_favorite: true,
+                hide_from_resume: false,
+                play_count: 0,
+                last_played_at: None,
+                version: 1,
+            },
+        );
+        let proj_hash_2 = home_projection_state_hash(&projection);
+        assert_ne!(proj_hash_1, proj_hash_2);
+        assert_eq!(
+            cache.lookup("srv-1", "user-1", &snapshot_v1, libs_a, proj_hash_2),
+            None
+        );
+
+        // Early 304 response carries matching ETag and private, no-cache policy.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            axum::http::HeaderValue::from_str(&etag).expect("valid etag header"),
+        );
+        assert!(if_none_match_matches(&headers, &etag));
+        let response = home_not_modified_response(&etag);
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
     }
 }

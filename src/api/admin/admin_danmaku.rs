@@ -183,7 +183,7 @@ pub(crate) async fn admin_search_item_danmaku(
 }
 
 pub(crate) async fn admin_start_manual_danmaku_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -205,9 +205,9 @@ pub(crate) async fn admin_start_manual_danmaku_match(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "DANMAKU_MANUAL_MATCH_STARTED",
         Some("danmaku_match_job"),
         Some(&started.job.id),
@@ -224,7 +224,7 @@ pub(crate) async fn admin_start_manual_danmaku_match(
 }
 
 pub(crate) async fn admin_delete_item_danmaku(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<ManualDanmakuDeleteQuery>,
@@ -244,9 +244,9 @@ pub(crate) async fn admin_delete_item_danmaku(
         .api_err(&headers)?;
     // Audit the source the delete actually resolved (the item's default source when the
     // request omitted `sourceId`), never a `null` request parameter.
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "DANMAKU_SIDECAR_DELETED",
         Some("danmaku_track"),
         Some(&source_id),

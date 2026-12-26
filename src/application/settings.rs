@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::Path,
 };
@@ -7,9 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    application::transcoding::{
-        TranscodingSettings, read_transcoding_settings, write_transcoding_settings,
-    },
+    application::transcoding::{TranscodingSettings, write_transcoding_settings},
     application::{
         admin_dashboard::DEFAULT_SERVER_NAME,
         home::HomeService,
@@ -409,47 +407,43 @@ struct StoredAdminSettings {
     transcoding: TranscodingSettings,
 }
 
+const ADMIN_SETTINGS_KEYS: [&str; 11] = [
+    "resume_played_percent",
+    "resume_min_ticks",
+    "media_strategy",
+    "force_admin_library_order",
+    "user_deletion_grace_days",
+    "user_activity_retention_days",
+    "trusted_proxy_cidrs",
+    "new_user_permissions",
+    "login_background_source",
+    "server_name",
+    "transcoding",
+];
+
 pub(crate) async fn read_admin_settings(
     database: &Database,
     plugins: Option<&PluginService>,
     config_dir: Option<&Path>,
 ) -> Result<AdminSettingsSnapshot, ()> {
-    let (resume_played_percent, resume_min_ticks) =
-        database.resume_settings().await.map_err(|_| ())?;
-    let media_strategy = read_media_strategy_settings(database).await?;
-    let force_admin_library_order = database.force_admin_library_order().await.map_err(|_| ())?;
-    let user_deletion_grace_days = database.user_deletion_grace_days().await.map_err(|_| ())?;
-    let user_activity_retention_days = database
-        .user_activity_retention_days()
-        .await
-        .map_err(|_| ())?;
-    let trusted_proxy_cidrs = read_trusted_proxy_cidrs(database).await?;
-    let new_user_permissions = read_new_user_permissions(database).await?;
-    let login_background_source = match database.login_background_source().await.map_err(|_| ())? {
-        Some(source) if is_valid_login_background_source(&source) => source,
-        _ => DEFAULT_LOGIN_BACKGROUND_SOURCE.to_owned(),
-    };
+    let (stored, network_proxy) = tokio::try_join!(read_stored_admin_settings(database), async {
+        Ok::<_, ()>(network_proxy_settings(config_dir).await)
+    })?;
     let login_background_source_status =
-        login_background_source_status(plugins, &login_background_source).await;
-    let server_name = match database.server_name().await.map_err(|_| ())? {
-        Some(name) if !name.trim().is_empty() => name,
-        _ => DEFAULT_SERVER_NAME.to_owned(),
-    };
-    let network_proxy = network_proxy_settings(config_dir).await;
-    let transcoding = read_transcoding_settings(database).await;
+        login_background_source_status(plugins, &stored.login_background_source).await;
     Ok(AdminSettingsSnapshot {
-        server_name,
-        resume_played_percent,
-        resume_min_ticks,
-        force_admin_library_order,
-        user_deletion_grace_days,
-        user_activity_retention_days,
-        trusted_proxy_cidrs,
-        new_user_permissions,
-        login_background_source,
+        server_name: stored.server_name,
+        resume_played_percent: stored.resume_played_percent,
+        resume_min_ticks: stored.resume_min_ticks,
+        force_admin_library_order: stored.force_admin_library_order,
+        user_deletion_grace_days: stored.user_deletion_grace_days,
+        user_activity_retention_days: stored.user_activity_retention_days,
+        trusted_proxy_cidrs: stored.trusted_proxy_cidrs,
+        new_user_permissions: stored.new_user_permissions,
+        login_background_source: stored.login_background_source,
         login_background_source_status,
-        media_strategy,
-        transcoding,
+        media_strategy: stored.media_strategy,
+        transcoding: stored.transcoding,
         network_proxy,
     })
 }
@@ -633,26 +627,84 @@ pub(crate) async fn update_admin_settings(
 }
 
 async fn read_stored_admin_settings(database: &Database) -> Result<StoredAdminSettings, ()> {
-    let (resume_played_percent, resume_min_ticks) =
-        database.resume_settings().await.map_err(|_| ())?;
-    let media_strategy = read_media_strategy_settings(database).await?;
-    let force_admin_library_order = database.force_admin_library_order().await.map_err(|_| ())?;
-    let user_deletion_grace_days = database.user_deletion_grace_days().await.map_err(|_| ())?;
-    let user_activity_retention_days = database
-        .user_activity_retention_days()
+    let values = database
+        .list_server_settings(&ADMIN_SETTINGS_KEYS)
         .await
         .map_err(|_| ())?;
-    let trusted_proxy_cidrs = read_trusted_proxy_cidrs(database).await?;
-    let new_user_permissions = read_new_user_permissions(database).await?;
-    let login_background_source = match database.login_background_source().await.map_err(|_| ())? {
-        Some(source) if is_valid_login_background_source(&source) => source,
+    parse_stored_admin_settings(&values)
+}
+
+fn parse_stored_admin_settings(
+    values: &HashMap<String, String>,
+) -> Result<StoredAdminSettings, ()> {
+    let resume_played_percent = values
+        .get("resume_played_percent")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(90)
+        .clamp(1, 100);
+    let resume_min_ticks = values
+        .get("resume_min_ticks")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(1_200_000_000)
+        .max(0);
+    let media_strategy = match values.get("media_strategy") {
+        Some(value) => serde_json::from_str(value).map_err(|_| ())?,
+        None => MediaStrategySettings::default(),
+    };
+    let force_admin_library_order =
+        values.get("force_admin_library_order").map(String::as_str) == Some("1");
+    let user_deletion_grace_days = values
+        .get("user_deletion_grace_days")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|days| (1..=3_650).contains(days))
+        .unwrap_or(7);
+    let user_activity_retention_days = values
+        .get("user_activity_retention_days")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|days| (1..=3_650).contains(days))
+        .unwrap_or(7);
+    let trusted_proxy_cidrs = match values.get("trusted_proxy_cidrs") {
+        Some(stored) => {
+            let parsed = serde_json::from_str::<Vec<String>>(stored).map_err(|_| ())?;
+            normalize_trusted_proxy_cidrs(parsed).map_err(|_| ())?
+        }
+        None => Vec::new(),
+    };
+    let new_user_permissions = match values.get("new_user_permissions") {
+        Some(stored) => match serde_json::from_str::<NewUserPermissions>(stored) {
+            Ok(mut permissions) => {
+                permissions.normalize_empty_selection();
+                if permissions.has_valid_shape() {
+                    permissions
+                } else {
+                    NewUserPermissions::default()
+                }
+            }
+            Err(_) => NewUserPermissions::default(),
+        },
+        None => NewUserPermissions::default(),
+    };
+    let login_background_source = match values.get("login_background_source") {
+        Some(source) if is_valid_login_background_source(source) => source.clone(),
         _ => DEFAULT_LOGIN_BACKGROUND_SOURCE.to_owned(),
     };
-    let server_name = match database.server_name().await.map_err(|_| ())? {
-        Some(name) if !name.trim().is_empty() => name,
+    let server_name = match values.get("server_name") {
+        Some(name) if !name.trim().is_empty() => name.clone(),
         _ => DEFAULT_SERVER_NAME.to_owned(),
     };
-    let transcoding = read_transcoding_settings(database).await;
+    let transcoding = match values.get("transcoding") {
+        Some(stored) => match serde_json::from_str::<TranscodingSettings>(stored)
+            .ok()
+            .and_then(|settings| settings.normalized().ok())
+        {
+            Some(settings) => settings,
+            None => {
+                tracing::warn!("stored transcoding settings are invalid; using defaults");
+                TranscodingSettings::default()
+            }
+        },
+        None => TranscodingSettings::default(),
+    };
     Ok(StoredAdminSettings {
         server_name,
         resume_played_percent,
@@ -1447,5 +1499,54 @@ mod image_level_tests {
             "artworks": { "poster": { "enable": true } }
         });
         assert!(serde_json::from_value::<MediaImageLevelSettings>(raw).is_err());
+    }
+}
+
+#[cfg(test)]
+mod batched_admin_settings_tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn read_admin_settings_batches_all_keys_into_a_single_database_query()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (temp, database) = test_database().await?;
+        let config_dir = temp.path().join("config");
+        database.set_server_name("Studio Lux").await?;
+        database
+            .set_server_settings(
+                88,
+                900_000_000,
+                &serde_json::to_string(&MediaStrategySettings::default())?,
+                true,
+                RECENTLY_ADDED_LOGIN_BACKGROUND_SOURCE,
+            )
+            .await?;
+        database.set_user_deletion_grace_days(14).await?;
+        database.set_user_activity_retention_days(30).await?;
+
+        database.reset_query_count();
+        let snapshot = read_admin_settings(&database, None, Some(&config_dir))
+            .await
+            .expect("batched admin settings");
+        assert_eq!(
+            database.query_count(),
+            1,
+            "read_admin_settings must read all server_settings keys in a single SQL query"
+        );
+        assert_eq!(snapshot.server_name, "Studio Lux");
+        assert_eq!(snapshot.resume_played_percent, 88);
+        assert_eq!(snapshot.resume_min_ticks, 900_000_000);
+        assert!(snapshot.force_admin_library_order);
+        assert_eq!(snapshot.user_deletion_grace_days, 14);
+        assert_eq!(snapshot.user_activity_retention_days, 30);
+        assert_eq!(
+            snapshot.login_background_source,
+            RECENTLY_ADDED_LOGIN_BACKGROUND_SOURCE
+        );
+        assert_eq!(snapshot.login_background_source_status, "READY");
+
+        database.close().await;
+        Ok(())
     }
 }

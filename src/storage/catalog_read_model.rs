@@ -848,7 +848,7 @@ impl Database {
             statement
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
                 .map(|rows| rows.into_iter().map(|(id,)| id).collect::<Vec<_>>())
@@ -886,13 +886,13 @@ impl Database {
             list_future,
             async {
                 count_branch(available_count_query)
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.read_pool())
                     .await
                     .map_err(self.sqlx_err())
             },
             async {
                 count_branch(container_count_query)
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.read_pool())
                     .await
                     .map_err(self.sqlx_err())
             },
@@ -972,7 +972,7 @@ impl Database {
             statement
                 .bind(query.limit)
                 .bind(query.offset.max(0))
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map(|rows| {
                     rows.into_iter()
@@ -1017,13 +1017,13 @@ impl Database {
             list_future,
             async {
                 count_scope(&available_count_sql)
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.read_pool())
                     .await
                     .map_err(self.sqlx_err())
             },
             async {
                 count_scope(&container_count_sql)
-                    .fetch_one(&self.pool)
+                    .fetch_one(self.read_pool())
                     .await
                     .map_err(self.sqlx_err())
             },
@@ -1077,7 +1077,7 @@ impl Database {
                 .bind(query.limit_per_library.max(1));
         }
         let rows = statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
@@ -1206,7 +1206,7 @@ impl Database {
                 statement = statement.bind(id);
             }
             statement
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };
@@ -1239,7 +1239,7 @@ impl Database {
                 statement = statement.bind(id);
             }
             statement
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };

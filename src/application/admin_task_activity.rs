@@ -94,12 +94,72 @@ impl AdminTaskActivity {
 pub(crate) async fn list_admin_task_activity(
     database: &Database,
 ) -> Result<Vec<AdminTaskActivity>, StorageError> {
-    let mut activities = Vec::new();
+    let (scan_jobs, metadata_jobs, strm_jobs, chapter_jobs, danmaku_jobs, cover_jobs) = tokio::try_join!(
+        database.list_scan_jobs_for_activity(ACTIVITY_JOB_LIMIT),
+        database.list_metadata_reidentify_jobs_for_activity(ACTIVITY_JOB_LIMIT),
+        database.list_strm_probe_jobs_for_activity(ACTIVITY_JOB_LIMIT),
+        database.list_chapter_detection_jobs_for_activity(ACTIVITY_JOB_LIMIT),
+        database.list_danmaku_match_jobs_for_activity(ACTIVITY_JOB_LIMIT),
+        database.list_library_cover_jobs_for_activity(ACTIVITY_JOB_LIMIT),
+    )?;
 
-    for job in database
-        .list_scan_jobs_for_activity(ACTIVITY_JOB_LIMIT)
-        .await?
-    {
+    let metadata_job_ids = metadata_jobs
+        .iter()
+        .map(|job| job.id.clone())
+        .collect::<Vec<_>>();
+    let chapter_job_ids = chapter_jobs
+        .iter()
+        .map(|(id, ..)| id.clone())
+        .collect::<Vec<_>>();
+    let danmaku_job_ids = danmaku_jobs
+        .iter()
+        .map(|(id, ..)| id.clone())
+        .collect::<Vec<_>>();
+
+    let (metadata_items, chapter_items, danmaku_items) = tokio::try_join!(
+        async {
+            if metadata_job_ids.is_empty() {
+                Ok(Vec::new())
+            } else {
+                database
+                    .list_current_metadata_reidentify_items(&metadata_job_ids)
+                    .await
+            }
+        },
+        async {
+            if chapter_job_ids.is_empty() {
+                Ok(Vec::new())
+            } else {
+                database
+                    .list_current_chapter_detection_items(&chapter_job_ids)
+                    .await
+            }
+        },
+        async {
+            if danmaku_job_ids.is_empty() {
+                Ok(Vec::new())
+            } else {
+                database
+                    .list_current_danmaku_match_items(&danmaku_job_ids)
+                    .await
+            }
+        },
+    )?;
+
+    let metadata_labels = activity_item_labels(metadata_items);
+    let chapter_labels = activity_item_labels(chapter_items);
+    let danmaku_labels = activity_item_labels(danmaku_items);
+
+    let mut activities = Vec::with_capacity(
+        scan_jobs.len()
+            + metadata_jobs.len()
+            + strm_jobs.len()
+            + chapter_jobs.len()
+            + danmaku_jobs.len()
+            + cover_jobs.len(),
+    );
+
+    for job in scan_jobs {
         activities.push(AdminTaskActivity::Scan {
             id: job.id,
             task_type: job.job_type,
@@ -115,19 +175,6 @@ pub(crate) async fn list_admin_task_activity(
         });
     }
 
-    let metadata_jobs = database
-        .list_metadata_reidentify_jobs_for_activity(ACTIVITY_JOB_LIMIT)
-        .await?;
-    let metadata_labels = activity_item_labels(
-        database
-            .list_current_metadata_reidentify_items(
-                &metadata_jobs
-                    .iter()
-                    .map(|job| job.id.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .await?,
-    );
     for job in metadata_jobs {
         activities.push(AdminTaskActivity::Metadata {
             current_item: metadata_labels.get(&job.id).cloned(),
@@ -141,83 +188,49 @@ pub(crate) async fn list_admin_task_activity(
         });
     }
 
-    for status in ["PENDING", "RUNNING"] {
-        for job in database
-            .list_strm_probe_jobs(Some(status), 0, ACTIVITY_JOB_LIMIT)
-            .await?
-        {
-            activities.push(AdminTaskActivity::Strm {
-                id: job.id,
-                library_id: job.library_id,
-                status: job.status,
-                processed_count: job.processed_count,
-                total_count: job.total_count,
-                cancel_requested: job.cancel_requested,
-            });
-        }
+    for (id, library_id, status, processed_count, total_count, cancel_requested) in strm_jobs {
+        activities.push(AdminTaskActivity::Strm {
+            id,
+            library_id,
+            status,
+            processed_count,
+            total_count,
+            cancel_requested,
+        });
+    }
 
-        let chapter_jobs = database
-            .list_chapter_detection_jobs(Some(status), 0, ACTIVITY_JOB_LIMIT)
-            .await?;
-        let chapter_labels = activity_item_labels(
-            database
-                .list_current_chapter_detection_items(
-                    &chapter_jobs
-                        .iter()
-                        .map(|job| job.id.clone())
-                        .collect::<Vec<_>>(),
-                )
-                .await?,
-        );
-        for job in chapter_jobs {
-            activities.push(AdminTaskActivity::Chapter {
-                current_item: chapter_labels.get(&job.id).cloned(),
-                id: job.id,
-                library_id: job.library_id,
-                status: job.status,
-                processed_count: job.processed_count,
-                total_count: job.total_count,
-                cancel_requested: job.cancel_requested,
-            });
-        }
+    for (id, library_id, status, processed_count, total_count, cancel_requested) in chapter_jobs {
+        activities.push(AdminTaskActivity::Chapter {
+            current_item: chapter_labels.get(&id).cloned(),
+            id,
+            library_id,
+            status,
+            processed_count,
+            total_count,
+            cancel_requested,
+        });
+    }
 
-        let danmaku_jobs = database
-            .list_danmaku_match_jobs(Some(status), 0, ACTIVITY_JOB_LIMIT)
-            .await?;
-        let danmaku_labels = activity_item_labels(
-            database
-                .list_current_danmaku_match_items(
-                    &danmaku_jobs
-                        .iter()
-                        .map(|job| job.id.clone())
-                        .collect::<Vec<_>>(),
-                )
-                .await?,
-        );
-        for job in danmaku_jobs {
-            activities.push(AdminTaskActivity::Danmaku {
-                current_item: danmaku_labels.get(&job.id).cloned(),
-                id: job.id,
-                library_id: job.library_id,
-                status: job.status,
-                processed_count: job.processed_count,
-                total_count: job.total_count,
-                cancel_requested: job.cancel_requested,
-            });
-        }
+    for (id, library_id, status, processed_count, total_count, cancel_requested) in danmaku_jobs {
+        activities.push(AdminTaskActivity::Danmaku {
+            current_item: danmaku_labels.get(&id).cloned(),
+            id,
+            library_id,
+            status,
+            processed_count,
+            total_count,
+            cancel_requested,
+        });
+    }
 
-        for job in database
-            .list_library_cover_jobs(Some(status), 0, ACTIVITY_JOB_LIMIT)
-            .await?
-        {
-            activities.push(AdminTaskActivity::Cover {
-                id: job.id,
-                library_id: job.library_id,
-                status: job.status,
-                processed_count: job.processed_count,
-                total_count: job.total_count,
-            });
-        }
+    for (id, library_id, status, processed_count, total_count, _) in cover_jobs {
+        activities.push(AdminTaskActivity::Cover {
+            id,
+            library_id,
+            status,
+            processed_count,
+            total_count,
+        });
     }
 
     activities.sort_by(|left, right| {
@@ -359,5 +372,70 @@ fn map_library_pipeline_activity(
                     .collect(),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn list_admin_task_activity_uses_one_query_per_family_and_merges_pending_and_running()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind)
+             VALUES ('act-lib-1', 'Movies', 'MOVIE'),
+                    ('act-lib-2', 'Shows', 'SERIES')",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // Idle case: 6 family queries (one per job table) and zero current-item lookups.
+        database.reset_query_count();
+        let empty = list_admin_task_activity(&database).await?;
+        assert!(empty.is_empty());
+        assert_eq!(
+            database.query_count(),
+            6,
+            "idle task activity should execute exactly one query per job family"
+        );
+
+        // Seed PENDING, RUNNING, and COMPLETED rows across strm and cover families.
+        sqlx::query(
+            "INSERT INTO strm_probe_jobs (
+                 id, operation_id, library_id, status, concurrency, processed_count, total_count, cancel_requested
+             ) VALUES ('strm-run', 'op-1', 'act-lib-1', 'RUNNING', 2, 2, 10, 0),
+                      ('strm-pend', 'op-2', 'act-lib-2', 'PENDING', 2, 0, 5, 1),
+                      ('strm-done', 'op-3', 'act-lib-1', 'COMPLETED', 2, 5, 5, 0)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO library_cover_jobs (id, library_id, status, processed_count, total_count)
+             VALUES ('cover-pend', 'act-lib-1', 'PENDING', 0, 1),
+                    ('cover-done', 'act-lib-1', 'COMPLETED', 1, 1)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        database.reset_query_count();
+        let activities = list_admin_task_activity(&database).await?;
+        assert_eq!(
+            database.query_count(),
+            6,
+            "families without current-item tables must not add extra queries"
+        );
+        assert_eq!(activities.len(), 3);
+        assert_eq!(activities[0].id(), "strm-run");
+        assert_eq!(activities[0].status(), "RUNNING");
+        assert_eq!(activities[1].id(), "cover-pend");
+        assert_eq!(activities[1].status(), "PENDING");
+        assert_eq!(activities[2].id(), "strm-pend");
+        assert_eq!(activities[2].status(), "PENDING");
+
+        database.close().await;
+        Ok(())
     }
 }

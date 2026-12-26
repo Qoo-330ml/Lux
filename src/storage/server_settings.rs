@@ -1,8 +1,129 @@
+use std::sync::{
+    RwLock,
+    atomic::{AtomicU64, Ordering},
+};
+
 use super::*;
 
 const MAX_LOGIN_BACKGROUND_CACHE_BYTES: usize = 256 * 1024;
 
+#[derive(Clone)]
+struct CachedServerSetting {
+    epoch: u64,
+    value: Option<String>,
+}
+
+/// Per-`Database` epoch-invalidated cache for hot read-only `server_settings` keys.
+///
+/// Owned by [`Database`] (never a process-global static) so concurrent test databases stay
+/// completely isolated. Every write path invalidates after commit by bumping `epoch` and dropping
+/// cached entries; concurrent readers that started under an older epoch never overwrite newer state.
+#[derive(Default)]
+pub(super) struct ServerSettingsCache {
+    epoch: AtomicU64,
+    entries: RwLock<HashMap<&'static str, CachedServerSetting>>,
+}
+
+impl ServerSettingsCache {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.clear();
+    }
+
+    fn invalidate_key(&self, key: &'static str) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.remove(key);
+    }
+
+    fn get(&self, key: &'static str, expected_epoch: u64) -> Option<Option<String>> {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = entries.get(key)?;
+        (cached.epoch == expected_epoch).then(|| cached.value.clone())
+    }
+
+    fn insert_if_epoch(&self, key: &'static str, expected_epoch: u64, value: Option<String>) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.epoch() != expected_epoch {
+            return;
+        }
+        entries.insert(
+            key,
+            CachedServerSetting {
+                epoch: expected_epoch,
+                value,
+            },
+        );
+    }
+}
+
 impl Database {
+    async fn cached_hot_server_setting(
+        &self,
+        key: &'static str,
+    ) -> Result<Option<String>, StorageError> {
+        let epoch = self.server_settings_cache.epoch();
+        if let Some(cached) = self.server_settings_cache.get(key, epoch) {
+            return Ok(cached);
+        }
+        let value: Option<String> = self
+            .query_scalar("SELECT value FROM server_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        self.server_settings_cache
+            .insert_if_epoch(key, epoch, value.clone());
+        Ok(value)
+    }
+
+    /// Fetches multiple `server_settings` keys in a single `IN (...)` query on the read pool.
+    pub(crate) async fn list_server_settings(
+        &self,
+        keys: &[&str],
+    ) -> Result<HashMap<String, String>, StorageError> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = sql_placeholders(keys.len());
+        let query = format!("SELECT key, value FROM server_settings WHERE key IN ({placeholders})");
+        let mut statement = self.query_as_dynamic::<(String, String)>(sqlx::AssertSqlSafe(query));
+        for key in keys {
+            statement = statement.bind(*key);
+        }
+        let rows = statement
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Cached read of `force_admin_library_order` for hot Emby/Web library ordering paths.
+    pub(crate) async fn cached_force_admin_library_order(&self) -> Result<bool, StorageError> {
+        Ok(self
+            .cached_hot_server_setting("force_admin_library_order")
+            .await?
+            .as_deref()
+            == Some("1"))
+    }
+
     pub(crate) async fn trusted_proxy_cidrs_json(&self) -> Result<Option<String>, StorageError> {
         self.query_scalar(
             "SELECT value FROM server_settings
@@ -39,6 +160,8 @@ impl Database {
         // The access-IP resolver caches the parsed list; bump after the commit so the first read
         // that starts once this returned refills from the new value.
         self.access_changes.invalidate_trusted_proxy_cidrs();
+        self.server_settings_cache
+            .invalidate_key("trusted_proxy_cidrs");
         Ok(())
     }
 
@@ -66,6 +189,8 @@ impl Database {
         .execute(&self.pool)
         .await
         .map_err(self.sqlx_err())?;
+        self.server_settings_cache
+            .invalidate_key("new_user_permissions");
         Ok(())
     }
 
@@ -108,7 +233,13 @@ impl Database {
         }
         .map_err(self.sqlx_err())?;
 
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() == 1 {
+            self.server_settings_cache
+                .invalidate_key("user_permission_presets");
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub(crate) async fn set_server_settings(
@@ -148,17 +279,13 @@ impl Database {
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
-        transaction.commit().await.map_err(self.sqlx_err())
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.server_settings_cache.invalidate();
+        Ok(())
     }
 
     pub(crate) async fn server_name(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'server_name'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        self.cached_hot_server_setting("server_name").await
     }
 
     pub(crate) async fn set_server_name(&self, name: &str) -> Result<(), StorageError> {
@@ -170,18 +297,13 @@ impl Database {
         .bind(name)
         .execute(&self.pool)
         .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
+        .map_err(self.sqlx_err())?;
+        self.server_settings_cache.invalidate_key("server_name");
+        Ok(())
     }
 
     pub(crate) async fn media_strategy_settings(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'media_strategy'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        self.cached_hot_server_setting("media_strategy").await
     }
 
     pub(crate) async fn transcoding_settings(&self) -> Result<Option<String>, StorageError> {
@@ -203,18 +325,14 @@ impl Database {
         .bind(value)
         .execute(&self.pool)
         .await
-        .map(|_| ())
-        .map_err(self.sqlx_err())
+        .map_err(self.sqlx_err())?;
+        self.server_settings_cache.invalidate_key("transcoding");
+        Ok(())
     }
 
     pub(crate) async fn login_background_source(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'login_background_source'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        self.cached_hot_server_setting("login_background_source")
+            .await
     }
 
     pub(crate) async fn upsert_login_background_plugin_cache(
@@ -269,5 +387,109 @@ impl Database {
             .await
             .map(|_| ())
             .map_err(self.sqlx_err())
+    }
+}
+
+#[cfg(test)]
+mod server_settings_cache_tests {
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn hot_server_settings_cache_hits_with_zero_queries_and_invalidates_on_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        let peer = database.clone();
+
+        // Cold reads populate the cache, including missing keys (`None`).
+        assert_eq!(database.server_name().await?, None);
+        assert_eq!(database.media_strategy_settings().await?, None);
+        assert_eq!(database.login_background_source().await?, None);
+        assert!(!database.cached_force_admin_library_order().await?);
+
+        // Warm reads execute zero SQL queries.
+        database.reset_query_count();
+        assert_eq!(database.server_name().await?, None);
+        assert_eq!(database.media_strategy_settings().await?, None);
+        assert_eq!(database.login_background_source().await?, None);
+        assert!(!database.cached_force_admin_library_order().await?);
+        assert_eq!(
+            database.query_count(),
+            0,
+            "warm hot server_settings reads must hit in-memory cache with zero SQL queries"
+        );
+
+        // Writing via `set_server_name` invalidates immediately across Database clones.
+        peer.set_server_name("Living Room Lux").await?;
+        assert_eq!(
+            database.server_name().await?.as_deref(),
+            Some("Living Room Lux")
+        );
+        database.reset_query_count();
+        assert_eq!(
+            database.server_name().await?.as_deref(),
+            Some("Living Room Lux")
+        );
+        assert_eq!(database.query_count(), 0);
+
+        // Writing via `set_server_settings` invalidates media_strategy, force_admin_library_order,
+        // and login_background_source immediately.
+        peer.set_server_settings(
+            85,
+            600_000_000,
+            "{\"region\":\"US\"}",
+            true,
+            "RECENTLY_ADDED",
+        )
+        .await?;
+        assert_eq!(
+            database.media_strategy_settings().await?.as_deref(),
+            Some("{\"region\":\"US\"}")
+        );
+        assert!(database.cached_force_admin_library_order().await?);
+        assert_eq!(
+            database.login_background_source().await?.as_deref(),
+            Some("RECENTLY_ADDED")
+        );
+
+        // Batched `list_server_settings` reads all requested keys in a single SQL query.
+        database.reset_query_count();
+        let batched = database
+            .list_server_settings(&[
+                "server_name",
+                "resume_played_percent",
+                "resume_min_ticks",
+                "media_strategy",
+                "force_admin_library_order",
+                "login_background_source",
+                "nonexistent_key",
+            ])
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(
+            batched.get("server_name").map(String::as_str),
+            Some("Living Room Lux")
+        );
+        assert_eq!(
+            batched.get("resume_played_percent").map(String::as_str),
+            Some("85")
+        );
+        assert_eq!(
+            batched.get("force_admin_library_order").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            batched.get("login_background_source").map(String::as_str),
+            Some("RECENTLY_ADDED")
+        );
+        assert!(!batched.contains_key("nonexistent_key"));
+
+        // Separate test databases must not share cached settings.
+        let (_other_temp, other_database) = test_database().await?;
+        assert_eq!(other_database.server_name().await?, None);
+        assert!(!other_database.cached_force_admin_library_order().await?);
+
+        database.close().await;
+        other_database.close().await;
+        Ok(())
     }
 }

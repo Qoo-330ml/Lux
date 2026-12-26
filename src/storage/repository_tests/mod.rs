@@ -228,6 +228,8 @@ async fn metadata_job_page_candidates(pool: &AnyPool) {
 
 fn metadata_job_page_database(pool: AnyPool) -> Database {
     Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-metadata-summary-test")),
         pool_max_connections: 1,
@@ -246,6 +248,8 @@ fn metadata_job_page_database(pool: AnyPool) -> Database {
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),

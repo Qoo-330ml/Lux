@@ -983,7 +983,7 @@ async fn load_emby_item_extras(
         return extras;
     }
 
-    let (nfo_details, actor_entries) = tokio::join!(
+    let (nfo_details, actors_by_item) = tokio::join!(
         async {
             if !include_nfo {
                 return None;
@@ -1002,48 +1002,22 @@ async fn load_emby_item_extras(
             }
         },
         async {
-            let mut results = Vec::new();
             if !include_people {
-                return results;
+                return None;
             }
-            let Some(people) = people else {
-                return results;
-            };
-            // Actor relations are file-backed, so they stay per item but remain concurrency-bounded.
-            let semaphore = Arc::new(Semaphore::new(EMBY_ITEM_EXTRA_CONCURRENCY));
-            let mut tasks = JoinSet::new();
-            for (index, item) in items.iter().enumerate() {
-                let permit = match Arc::clone(&semaphore).acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
-                let item_id = item.id.clone();
-                let people = people.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let actors = match people.list_item_actors(&item_id).await {
-                        Ok(actors) => actors,
-                        Err(error) => {
-                            tracing::warn!(
-                                item_id = %item_id,
-                                %error,
-                                "derived actor relation is unavailable for Emby list response"
-                            );
-                            Vec::new()
-                        }
-                    };
-                    (index, actors)
-                });
-            }
-            while let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok(entry) => results.push(entry),
-                    Err(error) => {
-                        tracing::error!(%error, "Emby item extras task failed");
-                    }
+            let people = people?;
+            // Read all `people.json` files for the page in one blocking pass and resolve the
+            // deduplicated actor profile images in one batch.
+            match people.list_items_actors(item_ids).await {
+                Ok(actors) => Some(actors),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "derived actor relations are unavailable for Emby list response"
+                    );
+                    None
                 }
             }
-            results
         },
     );
 
@@ -1052,9 +1026,11 @@ async fn load_emby_item_extras(
             extras[index].0 = details.remove(&item.id);
         }
     }
-    for (index, actors) in actor_entries {
-        if index < extras.len() {
-            extras[index].1 = actors;
+    if let Some(mut actors_by_item) = actors_by_item {
+        for (index, item) in items.iter().enumerate() {
+            if let Some(actors) = actors_by_item.remove(&item.id) {
+                extras[index].1 = actors;
+            }
         }
     }
     extras

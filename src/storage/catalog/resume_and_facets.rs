@@ -247,7 +247,7 @@ impl Database {
             statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         }
         statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -429,7 +429,7 @@ impl Database {
             statement = statement.bind(series_id);
         }
         statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -524,7 +524,7 @@ impl Database {
                 self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
             count_statement = bind_catalog_values(count_statement, candidate_binds.iter().copied());
             total = count_statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?;
         }
@@ -644,7 +644,7 @@ impl Database {
         count_statement = bind_catalog_values(count_statement, filter_binds.iter().copied());
         let total_future = async {
             count_statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };
@@ -691,7 +691,7 @@ impl Database {
             list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
         };
@@ -701,7 +701,10 @@ impl Database {
             let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
             let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
             count = bind_catalog_values(count, filter_binds.iter().copied());
-            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+            count
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
         } else {
             0
         };
@@ -770,7 +773,7 @@ impl Database {
             list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
         };
@@ -780,7 +783,10 @@ impl Database {
             let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
             let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
             count = bind_catalog_values(count, filter_binds.iter().copied());
-            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+            count
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
         } else {
             0
         };
@@ -829,7 +835,7 @@ impl Database {
             list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
         };
@@ -839,7 +845,10 @@ impl Database {
             let count_query = format!("SELECT COUNT(DISTINCT mi.production_year) {from}");
             let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
             count = bind_catalog_values(count, filter_binds.iter().copied());
-            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+            count
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
         } else {
             0
         };
@@ -895,7 +904,7 @@ impl Database {
             list = bind_catalog_values(list, filter_binds.iter().copied());
             list.bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
         };
@@ -905,7 +914,10 @@ impl Database {
             let count_query = format!("SELECT COUNT(DISTINCT rating.certification_code) {from}");
             let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
             count = bind_catalog_values(count, filter_binds.iter().copied());
-            count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?
+            count
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
         } else {
             0
         };
@@ -966,7 +978,7 @@ impl Database {
             let mut statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
             statement = bind_catalog_values(statement, count_binds.iter().copied());
             total = statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?;
         }
@@ -984,7 +996,7 @@ impl Database {
         let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
         statement = bind_catalog_values(statement, binds.iter().copied());
         statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -1267,7 +1279,7 @@ impl Database {
         self.query_as(sqlx::AssertSqlSafe(query))
             .bind(media_source_id)
             .bind(item_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -1358,7 +1370,7 @@ impl Database {
                  ORDER BY depth ASC",
             )
             .bind(item_id)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(rows.into_iter().map(|row| row.get("id")).collect())
@@ -1568,7 +1580,7 @@ impl Database {
         let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         statement = bind_catalog_values(statement, binds);
         let raw_rows = statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         // Decode in one pass and keep exactly one `StoredCatalogRow` per row: the struct fields

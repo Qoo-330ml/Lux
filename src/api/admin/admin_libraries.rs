@@ -340,7 +340,7 @@ pub(crate) async fn validate_chapter_source_selection(
 }
 
 pub(crate) async fn admin_create_library(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateLibraryRequest>,
@@ -377,9 +377,9 @@ pub(crate) async fn admin_create_library(
         ) => ApiError::from(plugin_error(&headers, error)),
     })?;
     let library_id = library.id.to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_CREATED",
         Some("library"),
         Some(&library_id),
@@ -396,7 +396,7 @@ pub(crate) async fn admin_create_library(
 }
 
 pub(crate) async fn admin_update_library(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -484,9 +484,9 @@ pub(crate) async fn admin_update_library(
         ) => ApiError::from(plugin_error(&headers, error)),
     })?;
     let target_id = library_id.to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_UPDATED",
         Some("library"),
         Some(&target_id),
@@ -499,7 +499,7 @@ pub(crate) async fn admin_update_library(
 }
 
 pub(crate) async fn admin_update_library_cover(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -518,11 +518,12 @@ pub(crate) async fn admin_update_library_cover(
         .store(library_id, content_type, &body)
         .await
         .api_err(&headers)?;
+    state.libraries().notify_library_changed();
     let target_id = library_id.to_string();
     let cover_url = library_cover_url_for_tag(&target_id, Some(cover.etag.trim_matches('"')));
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_COVER_UPDATED",
         Some("library"),
         Some(&target_id),
@@ -583,7 +584,7 @@ pub(crate) async fn admin_get_library_cover_job(
 }
 
 pub(crate) async fn admin_run_auto_library_cover(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -609,9 +610,9 @@ pub(crate) async fn admin_run_auto_library_cover(
                 ManualLibraryCoverDispatchError::Job(error) => error.into_api_error(&headers),
             }
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_COVER_GENERATION_STARTED",
         Some("library"),
         Some(&library_id_text),
@@ -629,7 +630,7 @@ pub(crate) async fn admin_run_auto_library_cover(
 }
 
 pub(crate) async fn admin_delete_library_root(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((library_id, root_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -651,9 +652,9 @@ pub(crate) async fn admin_delete_library_root(
     .await
     .api_err(&headers)?;
     let target_id = root_id.to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_ROOT_DELETED",
         Some("library_root"),
         Some(&target_id),
@@ -664,7 +665,7 @@ pub(crate) async fn admin_delete_library_root(
 }
 
 pub(crate) async fn admin_delete_library(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -708,9 +709,9 @@ pub(crate) async fn admin_delete_library(
     let target_id = library_id.to_string();
     libraries.notify_library_changed();
     state.home().invalidate_directory();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_DELETION_REQUESTED",
         Some("library"),
         Some(&target_id),
@@ -764,7 +765,7 @@ pub(crate) async fn admin_list_library_deletion_jobs(
 }
 
 pub(crate) async fn admin_retry_library_deletion(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -795,9 +796,9 @@ pub(crate) async fn admin_retry_library_deletion(
                 }
             }
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_DELETION_RETRIED",
         Some("library_deletion_job"),
         Some(&job.id),
@@ -827,7 +828,7 @@ fn library_deletion_job_json(job: &crate::storage::StoredLibraryDeletionJob) -> 
 }
 
 pub(crate) async fn admin_add_library_root(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -846,9 +847,9 @@ pub(crate) async fn admin_add_library_root(
     .await
     .api_err(&headers)?;
     let target_id = library_id.to_string();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "LIBRARY_ROOT_ADDED",
         Some("library"),
         Some(&target_id),

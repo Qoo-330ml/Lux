@@ -61,7 +61,7 @@ async fn admin_get_registration_settings(
 }
 
 async fn admin_update_registration_settings(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
@@ -106,9 +106,9 @@ async fn admin_update_registration_settings(
             ),
             RegistrationModeError::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into(),
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SETTINGS_UPDATED",
         Some("registration_settings"),
         None,
@@ -417,8 +417,7 @@ pub(crate) async fn admin_get_api_key(
 }
 
 pub(crate) async fn admin_rotate_api_key(
-    _admin: AdminWebSessionCsrf,
-    headers: HeaderMap,
+    AdminWebSessionCsrf(actor): AdminWebSessionCsrf,
     State(state): State<ReadyAppState>,
 ) -> JsonResult {
     let api_key = state
@@ -426,9 +425,9 @@ pub(crate) async fn admin_rotate_api_key(
         .rotate()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "ADMIN_API_KEY_ROTATED",
         Some("admin_api_key"),
         None,
@@ -442,8 +441,7 @@ pub(crate) async fn admin_rotate_api_key(
 }
 
 pub(crate) async fn admin_revoke_api_key(
-    _admin: AdminWebSessionCsrf,
-    headers: HeaderMap,
+    AdminWebSessionCsrf(actor): AdminWebSessionCsrf,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
     state
@@ -451,9 +449,9 @@ pub(crate) async fn admin_revoke_api_key(
         .revoke()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "ADMIN_API_KEY_REVOKED",
         Some("admin_api_key"),
         None,
@@ -464,7 +462,7 @@ pub(crate) async fn admin_revoke_api_key(
 }
 
 pub(crate) async fn admin_update_settings(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<UpdatePlaybackSettingsRequest>,
@@ -547,9 +545,9 @@ pub(crate) async fn admin_update_settings(
         // Re-run the self-test so the response and the capability flags agree immediately.
         Some(web_playback.refresh_hardware_status().await)
     };
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SETTINGS_UPDATED",
         Some("settings"),
         None,

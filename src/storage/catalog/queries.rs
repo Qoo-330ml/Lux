@@ -88,7 +88,7 @@ impl Database {
              FROM thumbnail_scraper_retries WHERE item_id = ?",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|row| row.map(StoredThumbnailScraperRetry::from))
         .map_err(self.sqlx_err())
@@ -227,7 +227,7 @@ impl Database {
              LIMIT 1",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -255,7 +255,7 @@ impl Database {
             statement = statement.bind(library_id);
         }
         statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -288,7 +288,7 @@ impl Database {
             statement = statement.bind(library_id);
         }
         statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map(|rows| {
                 rows.into_iter()
@@ -411,7 +411,7 @@ impl Database {
             statement = statement.bind(user_id).bind(1_i64);
         }
         statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map(StoredCatalogItemCounts::from)
             .map_err(self.sqlx_err())
@@ -487,7 +487,7 @@ impl Database {
             statement = statement.bind(user_id).bind(1_i64);
         }
         statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -516,7 +516,7 @@ impl Database {
                  WHERE mi.removed_at IS NULL
                    AND mi.item_type IN ('MOVIE', 'SERIES')",
             )
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         *self.dashboard_stats_cache.lock().await = Some(CachedDashboardStats {
@@ -782,7 +782,7 @@ impl Database {
         let rows = statement
             .bind(clamped_search_page_limit(bindings.limit))
             .bind(bindings.offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         if !bindings.include_total {
@@ -900,7 +900,7 @@ impl Database {
             bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         let count_future = async {
             count_statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };
@@ -908,7 +908,7 @@ impl Database {
             list_statement
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };
@@ -1319,7 +1319,7 @@ impl Database {
         }
         statement = bind_catalog_values(statement, content_restriction_binds);
         statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -1389,7 +1389,7 @@ impl Database {
             statement = statement.bind(item_id);
         }
         statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map(|rows| rows.into_iter().collect())
             .map_err(self.sqlx_err())
@@ -1416,7 +1416,7 @@ impl Database {
             statement = statement.bind(item_id);
         }
         statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map(|rows| rows.into_iter().collect())
             .map_err(self.sqlx_err())
@@ -1580,7 +1580,7 @@ impl Database {
             bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
         let count_future = async {
             count_statement
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };
@@ -1588,7 +1588,7 @@ impl Database {
             list_statement
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
         };

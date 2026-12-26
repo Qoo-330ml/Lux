@@ -66,7 +66,7 @@ async fn admin_approve_user_registration(
     State(state): State<ReadyAppState>,
     Json(request): Json<ApproveUserRegistrationRequest>,
 ) -> JsonResult {
-    let reviewer_user_id = registration_reviewer_user_id(&headers, &state).await?;
+    let (actor, reviewer_user_id) = registration_reviewer_actor(&headers, &state).await?;
     let database = state.database();
     let user_id = approve_pending_user_registration(
         database,
@@ -77,9 +77,9 @@ async fn admin_approve_user_registration(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_REGISTRATION_APPROVED",
         Some("user_registration_request"),
         Some(&request_id),
@@ -94,7 +94,7 @@ async fn admin_reject_user_registration(
     Path(request_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> JsonResult {
-    let reviewer_user_id = registration_reviewer_user_id(&headers, &state).await?;
+    let (actor, reviewer_user_id) = registration_reviewer_actor(&headers, &state).await?;
     let database = state.database();
     reject_pending_user_registration(
         database,
@@ -104,9 +104,9 @@ async fn admin_reject_user_registration(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_REGISTRATION_REJECTED",
         Some("user_registration_request"),
         Some(&request_id),
@@ -116,10 +116,10 @@ async fn admin_reject_user_registration(
     Ok(Json(json!({ "rejected": true })))
 }
 
-async fn registration_reviewer_user_id(
+async fn registration_reviewer_actor(
     headers: &HeaderMap,
     state: &ReadyAppState,
-) -> Result<String, Box<Response>> {
+) -> Result<(AuditActor, String), Box<Response>> {
     if lux_api_key_from_headers(headers).is_some() {
         return Err(Box::new(
             api_error(
@@ -131,8 +131,8 @@ async fn registration_reviewer_user_id(
             .into_response(),
         ));
     }
-    require_admin_web_session(headers, state, true).await?;
-    let Some(session_token) = request_cookie(headers, "lux_session") else {
+    let actor = require_admin_web_session(headers, state, true).await?;
+    let Some(reviewer_user_id) = actor.user_id_string() else {
         return Err(Box::new(
             api_error(
                 headers,
@@ -143,37 +143,7 @@ async fn registration_reviewer_user_id(
             .into_response(),
         ));
     };
-    let auth = state.auth();
-    match auth.resolve(&session_token).await {
-        Ok(Some(session)) if session.user.can_manage_server => Ok(session.user.id.to_string()),
-        Ok(Some(_)) => Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::PermissionDenied,
-                "没有服务器管理权限",
-            )
-            .into_response(),
-        )),
-        Ok(None) => Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::UNAUTHORIZED,
-                lux::ApiErrorCode::AuthenticationRequired,
-                "需要登录",
-            )
-            .into_response(),
-        )),
-        Err(_) => Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                lux::ApiErrorCode::DatabaseUnavailable,
-                "认证暂时不可用",
-            )
-            .into_response(),
-        )),
-    }
+    Ok((actor, reviewer_user_id))
 }
 
 fn registration_request_json(

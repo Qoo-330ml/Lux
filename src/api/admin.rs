@@ -3,8 +3,8 @@ use super::*;
 #[path = "admin/admin_common.rs"]
 mod admin_common;
 pub(super) use admin_common::{
-    api_error, build_cookie, lux_api_key_from_headers, normalize_lux_api_key_query, request_cookie,
-    require_admin, require_admin_web_session, resolve_shared_admin_api_key,
+    AuditActor, api_error, build_cookie, lux_api_key_from_headers, normalize_lux_api_key_query,
+    request_cookie, require_admin, require_admin_web_session, resolve_shared_admin_api_key,
     secure_cookie_for_request, user_avatar_error,
 };
 #[path = "admin/admin_users/mod.rs"]
@@ -72,8 +72,9 @@ pub(super) use admin_jobs::{
     AdminJobsQuery, queue_all_library_scans, scan_job_json, spawn_library_scan, strm_probe_error,
 };
 pub(super) use admin_logs_events::{
-    log_authentication_failure, playback_activity_event_type, record_activity_event,
-    record_audit_event, record_failed_authentication_event,
+    PendingAuditEvent, log_authentication_failure, playback_activity_event_type,
+    record_activity_event, record_audit_event, record_audit_event_for_actor,
+    record_audit_events_batch, record_failed_authentication_event,
 };
 
 pub(super) fn api_routes() -> Router<ReadyAppState> {

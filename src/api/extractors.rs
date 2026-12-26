@@ -6,7 +6,7 @@ use super::*;
 ///
 /// Accepts an administrator Web session, an administrator client token, or the shared admin API
 /// key, returning the exact rejection response produced by `require_admin(&headers, &state, false)`.
-pub(crate) struct AdminUser;
+pub(crate) struct AdminUser(#[allow(dead_code)] pub(crate) AuditActor);
 
 impl FromRequestParts<ReadyAppState> for AdminUser {
     type Rejection = Response;
@@ -17,7 +17,7 @@ impl FromRequestParts<ReadyAppState> for AdminUser {
     ) -> Result<Self, Self::Rejection> {
         require_admin(&parts.headers, state, false)
             .await
-            .map(|()| Self)
+            .map(Self)
             .map_err(|response| *response)
     }
 }
@@ -26,7 +26,7 @@ impl FromRequestParts<ReadyAppState> for AdminUser {
 ///
 /// Shared admin API keys and client tokens remain exempt from CSRF, matching
 /// `require_admin(&headers, &state, true)` byte-for-byte.
-pub(crate) struct AdminCsrfUser;
+pub(crate) struct AdminCsrfUser(pub(crate) AuditActor);
 
 impl FromRequestParts<ReadyAppState> for AdminCsrfUser {
     type Rejection = Response;
@@ -37,13 +37,13 @@ impl FromRequestParts<ReadyAppState> for AdminCsrfUser {
     ) -> Result<Self, Self::Rejection> {
         require_admin(&parts.headers, state, true)
             .await
-            .map(|()| Self)
+            .map(Self)
             .map_err(|response| *response)
     }
 }
 
 /// Extractor enforcing an administrator Web session without CSRF (rejects client tokens).
-pub(crate) struct AdminWebSession;
+pub(crate) struct AdminWebSession(#[allow(dead_code)] pub(crate) AuditActor);
 
 impl FromRequestParts<ReadyAppState> for AdminWebSession {
     type Rejection = Response;
@@ -54,13 +54,13 @@ impl FromRequestParts<ReadyAppState> for AdminWebSession {
     ) -> Result<Self, Self::Rejection> {
         require_admin_web_session(&parts.headers, state, false)
             .await
-            .map(|()| Self)
+            .map(Self)
             .map_err(|response| *response)
     }
 }
 
 /// Extractor enforcing an administrator Web session with CSRF (rejects client tokens).
-pub(crate) struct AdminWebSessionCsrf;
+pub(crate) struct AdminWebSessionCsrf(pub(crate) AuditActor);
 
 impl FromRequestParts<ReadyAppState> for AdminWebSessionCsrf {
     type Rejection = Response;
@@ -71,7 +71,7 @@ impl FromRequestParts<ReadyAppState> for AdminWebSessionCsrf {
     ) -> Result<Self, Self::Rejection> {
         require_admin_web_session(&parts.headers, state, true)
             .await
-            .map(|()| Self)
+            .map(Self)
             .map_err(|response| *response)
     }
 }

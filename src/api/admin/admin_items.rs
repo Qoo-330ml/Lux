@@ -45,7 +45,7 @@ pub(crate) struct UpdateExternalSubtitleRequest {
 }
 
 pub(crate) async fn admin_start_item_scan(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -71,9 +71,9 @@ pub(crate) async fn admin_start_item_scan(
         _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     })?;
     let target_id = job.id.clone();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCAN_STARTED",
         Some("scan_job"),
         Some(&target_id),
@@ -87,7 +87,7 @@ pub(crate) async fn admin_start_item_scan(
 }
 
 pub(crate) async fn admin_update_item_subtitle(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((item_id, stream_index)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -139,9 +139,9 @@ pub(crate) async fn admin_update_item_subtitle(
     if !updated {
         return Err(ApiError::not_found(&headers, "外挂字幕不存在"));
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SUBTITLE_UPDATED",
         Some("media_stream"),
         Some(&format!("{}:{}", request.source_id.trim(), stream_index)),
@@ -159,13 +159,20 @@ pub(crate) async fn admin_update_item_subtitle(
 }
 
 pub(crate) async fn admin_delete_item(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    delete_media_item(&headers, &state, &item_id, query.source_id.as_deref()).await
+    delete_media_item_with_actor(
+        &headers,
+        &state,
+        &item_id,
+        query.source_id.as_deref(),
+        Some(&actor),
+    )
+    .await
 }
 
 pub(crate) async fn delete_media_item(
@@ -173,6 +180,16 @@ pub(crate) async fn delete_media_item(
     state: &ReadyAppState,
     item_id: &str,
     source_id: Option<&str>,
+) -> Response {
+    delete_media_item_with_actor(headers, state, item_id, source_id, None).await
+}
+
+async fn delete_media_item_with_actor(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+    item_id: &str,
+    source_id: Option<&str>,
+    actor: Option<&AuditActor>,
 ) -> Response {
     if item_id.parse::<crate::domain::ids::ItemId>().is_err() {
         return api_error(
@@ -229,25 +246,38 @@ pub(crate) async fn delete_media_item(
     } else {
         ("media_item", report.item_id.as_str())
     };
-    record_audit_event(
-        state,
-        headers,
-        "MEDIA_DELETED",
-        Some(audit_target.0),
-        Some(audit_target.1),
-        &format!(
-            r#"{{"itemId":"{}","fileCount":{},"sourceCount":{}}}"#,
-            report.item_id,
-            report.deleted_file_count,
-            report.source_ids.len()
-        ),
-    )
-    .await;
+    let metadata_json = format!(
+        r#"{{"itemId":"{}","fileCount":{},"sourceCount":{}}}"#,
+        report.item_id,
+        report.deleted_file_count,
+        report.source_ids.len()
+    );
+    if let Some(actor) = actor {
+        record_audit_event_for_actor(
+            state,
+            actor,
+            "MEDIA_DELETED",
+            Some(audit_target.0),
+            Some(audit_target.1),
+            &metadata_json,
+        )
+        .await;
+    } else {
+        record_audit_event(
+            state,
+            headers,
+            "MEDIA_DELETED",
+            Some(audit_target.0),
+            Some(audit_target.1),
+            &metadata_json,
+        )
+        .await;
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
 pub(crate) async fn admin_refresh_collection(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -269,9 +299,9 @@ pub(crate) async fn admin_refresh_collection(
                 ApiError::service_unavailable(&headers, "刮削器合集刷新失败，可重试")
             }
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "COLLECTION_REFRESHED",
         Some("item"),
         Some(&item_id),
@@ -338,7 +368,7 @@ pub(crate) async fn admin_list_item_merge_records(
 }
 
 pub(crate) async fn admin_unmerge_items(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<UnmergeItemsRequest>,
@@ -366,9 +396,9 @@ pub(crate) async fn admin_unmerge_items(
         StorageError::Conflict(message) => ApiError::conflict(&headers, &message),
         _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "MEDIA_ITEM_UNMERGED",
         Some("media_items"),
         Some(&result.primary_item_id),
@@ -595,7 +625,7 @@ pub(crate) async fn admin_search_item_subtitles(
 }
 
 pub(crate) async fn admin_download_item_subtitle(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -707,9 +737,9 @@ pub(crate) async fn admin_download_item_subtitle(
             }
         })?;
 
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SUBTITLE_DOWNLOADED",
         Some("media_stream"),
         Some(&format!(

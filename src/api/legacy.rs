@@ -113,7 +113,7 @@ use crate::{
     library::{LibraryKind, LibraryRecord, LibraryRootRecord, LibraryScraper, LibraryScraperRole},
     network::RemoteAccessPolicy,
     observability::{
-        logs::{LogDateRange, LogExport, LogExportError, LogStore, export_logs},
+        logs::{LogDateRange, LogExport, LogExportError, LogStore},
         request_metrics::RequestMetrics,
         resources::ResourceMetrics,
     },

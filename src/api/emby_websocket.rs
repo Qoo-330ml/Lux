@@ -325,9 +325,32 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
         } else {
             None
         };
-        if sessions_due {
-            if let Some(principal) = validated_principal.as_ref() {
-                match emby_session_entries(&state, principal, None).await {
+        if let Some(principal) = validated_principal.as_ref() {
+            let fetch_sessions = sessions_due;
+            let fetch_tasks = tasks_due && principal.can_manage_server();
+            if tasks_due && !principal.can_manage_server() {
+                // A demoted administrator stops observing the scan state; the stream is dropped
+                // instead of failing the whole connection.
+                tasks.stop();
+            }
+            let (sessions_result, tasks_result) = tokio::join!(
+                async {
+                    if fetch_sessions {
+                        Some(emby_session_entries(&state, principal, None).await)
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if fetch_tasks {
+                        Some(emby_scheduled_task_entries(&state).await)
+                    } else {
+                        None
+                    }
+                },
+            );
+            if let Some(result) = sessions_result {
+                match result {
                     Ok(entries) => {
                         let payload =
                             json!({"MessageType": "Sessions", "Data": entries}).to_string();
@@ -356,48 +379,44 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
                     ),
                 }
             }
+            if let Some(result) = tasks_result {
+                match result {
+                    Ok(entries) => {
+                        let payload = json!({
+                            "MessageType": "ScheduledTasksInfo",
+                            "Data": entries,
+                        })
+                        .to_string();
+                        if payload_fits(&payload, &limits) {
+                            if !send_bounded(
+                                &mut socket,
+                                Message::Text(payload.into()),
+                                limits.send_timeout,
+                            )
+                            .await
+                            {
+                                break None;
+                            }
+                        } else {
+                            warn_document_too_large(
+                                &mut last_document_warning,
+                                now,
+                                &limits,
+                                payload.len(),
+                            );
+                        }
+                    }
+                    Err(status) => tracing::debug!(
+                        status = status.as_u16(),
+                        "skipped an emby websocket scheduled-task push"
+                    ),
+                }
+            }
+        }
+        if sessions_due {
             sessions.record_attempt(Instant::now());
         }
         if tasks_due {
-            if let Some(principal) = validated_principal.as_ref() {
-                if principal.can_manage_server() {
-                    match emby_scheduled_task_entries(&state).await {
-                        Ok(entries) => {
-                            let payload = json!({
-                                "MessageType": "ScheduledTasksInfo",
-                                "Data": entries,
-                            })
-                            .to_string();
-                            if payload_fits(&payload, &limits) {
-                                if !send_bounded(
-                                    &mut socket,
-                                    Message::Text(payload.into()),
-                                    limits.send_timeout,
-                                )
-                                .await
-                                {
-                                    break None;
-                                }
-                            } else {
-                                warn_document_too_large(
-                                    &mut last_document_warning,
-                                    now,
-                                    &limits,
-                                    payload.len(),
-                                );
-                            }
-                        }
-                        Err(status) => tracing::debug!(
-                            status = status.as_u16(),
-                            "skipped an emby websocket scheduled-task push"
-                        ),
-                    }
-                } else {
-                    // A demoted administrator stops observing the scan state; the stream is dropped
-                    // instead of failing the whole connection.
-                    tasks.stop();
-                }
-            }
             tasks.record_attempt(Instant::now());
         }
         let next_wake = next_wake(

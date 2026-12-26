@@ -478,7 +478,7 @@ pub(super) fn user_access_blacklist_rule_json(
 }
 
 pub(super) async fn admin_revoke_user_session(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((user_id, session_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -517,9 +517,9 @@ pub(super) async fn admin_revoke_user_session(
     {
         return Err(ApiError::not_found(&headers, "活动会话不存在"));
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_SESSION_REVOKED",
         Some("web_session"),
         Some(&session_id_string),
@@ -765,6 +765,7 @@ pub(super) async fn admin_list_user_playback_sessions(
 pub(super) async fn stop_admin_playback_session(
     headers: &HeaderMap,
     state: &ReadyAppState,
+    actor: &AuditActor,
     playback_id: &str,
     expected_user_id: Option<&str>,
 ) -> ApiResult<StatusCode> {
@@ -807,9 +808,9 @@ pub(super) async fn stop_admin_playback_session(
         .stop(&web_session.id, &target_user_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         state,
-        headers,
+        actor,
         "USER_PLAYBACK_STOPPED",
         Some("playback_session"),
         Some(&playback_id),
@@ -820,16 +821,16 @@ pub(super) async fn stop_admin_playback_session(
 }
 
 pub(super) async fn admin_stop_playback_session(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(playback_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
-    stop_admin_playback_session(&headers, &state, &playback_id, None).await
+    stop_admin_playback_session(&headers, &state, &actor, &playback_id, None).await
 }
 
 pub(super) async fn admin_stop_user_playback_session(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((user_id, playback_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -837,11 +838,11 @@ pub(super) async fn admin_stop_user_playback_session(
     let user_id = require_existing_user_id(&headers, &state, &user_id)
         .await?
         .to_string();
-    stop_admin_playback_session(&headers, &state, &playback_id, Some(&user_id)).await
+    stop_admin_playback_session(&headers, &state, &actor, &playback_id, Some(&user_id)).await
 }
 
 pub(super) async fn admin_revoke_user_emby_login_session(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((user_id, session_id)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -868,9 +869,9 @@ pub(super) async fn admin_revoke_user_emby_login_session(
     {
         return Err(ApiError::not_found(&headers, "Emby 登录凭证不存在或已撤销"));
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_EMBY_LOGIN_SESSION_REVOKED",
         Some("emby_login_session"),
         Some(&session_id),
@@ -881,7 +882,7 @@ pub(super) async fn admin_revoke_user_emby_login_session(
 }
 
 pub(super) async fn admin_revoke_all_user_emby_login_sessions(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -895,9 +896,9 @@ pub(super) async fn admin_revoke_all_user_emby_login_sessions(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if revoked_count > 0 {
-        record_audit_event(
+        record_audit_event_for_actor(
             &state,
-            &headers,
+            &actor,
             "USER_EMBY_LOGIN_SESSIONS_REVOKED",
             Some("user"),
             Some(&user_id),

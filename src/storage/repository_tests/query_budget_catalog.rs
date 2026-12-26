@@ -3605,6 +3605,8 @@ async fn metadata_attempt_state_loads_both_attempt_tables_with_one_query() {
     .await
     .expect("insert image attempt");
     let database = Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-metadata-attempt-test")),
         pool_max_connections: 1,
@@ -3623,6 +3625,8 @@ async fn metadata_attempt_state_loads_both_attempt_tables_with_one_query() {
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),
@@ -3701,6 +3705,8 @@ async fn item_media_strategy_settings_use_one_query_and_require_an_active_item()
     .await
     .expect("insert global strategy");
     let database = Database {
+        read_pool: pool.clone(),
+        has_dedicated_read_pool: false,
         pool,
         log_store: LogStore::new(Path::new("unused-media-strategy-test")),
         pool_max_connections: 1,
@@ -3719,6 +3725,8 @@ async fn item_media_strategy_settings_use_one_query_and_require_an_active_item()
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),
         auth_cache: Arc::new(AuthCacheEpochs::default()),
+        server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+        library_version: Arc::new(AtomicU64::new(0)),
         outbox_signals: Arc::new(OutboxSignals::default()),
         mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
         query_count: Arc::new(AtomicUsize::new(0)),

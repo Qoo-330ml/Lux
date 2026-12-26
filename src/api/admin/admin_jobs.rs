@@ -165,22 +165,30 @@ fn parse_job_status_filter(headers: &HeaderMap, status: Option<&str>) -> ApiResu
 }
 
 pub(crate) async fn admin_start_all_scans(
-    _admin: AdminCsrfUser,
-    headers: HeaderMap,
+    AdminCsrfUser(actor): AdminCsrfUser,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let queued = queue_all_library_scans(&state).await?;
-    for entry in queued.iter().filter(|entry| entry.newly_created) {
-        record_audit_event(
-            &state,
-            &headers,
-            "SCAN_STARTED",
-            Some("scan_job"),
-            Some(&entry.job_id),
-            &json!({"libraryId": entry.library_id, "jobType": entry.job_type}).to_string(),
-        )
-        .await;
-    }
+    let audit_entries = queued
+        .iter()
+        .filter(|entry| entry.newly_created)
+        .map(|entry| {
+            (
+                entry.job_id.as_str(),
+                json!({"libraryId": entry.library_id, "jobType": entry.job_type}).to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let audit_events = audit_entries
+        .iter()
+        .map(|(job_id, metadata_json)| PendingAuditEvent {
+            event_type: "SCAN_STARTED",
+            target_type: Some("scan_job"),
+            target_id: Some(job_id),
+            metadata_json: metadata_json.as_str(),
+        })
+        .collect::<Vec<_>>();
+    record_audit_events_batch(&state, &actor, &audit_events).await;
     let jobs = queued
         .into_iter()
         .map(|entry| entry.job_json)
@@ -195,7 +203,7 @@ pub(crate) async fn admin_start_all_scans(
 }
 
 pub(crate) async fn admin_start_scan(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -215,9 +223,9 @@ pub(crate) async fn admin_start_scan(
         _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     })?;
     let target_id = job.id.clone();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCAN_STARTED",
         Some("scan_job"),
         Some(&target_id),
@@ -231,7 +239,7 @@ pub(crate) async fn admin_start_scan(
 }
 
 pub(crate) async fn admin_start_library_path_scan(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -269,9 +277,9 @@ pub(crate) async fn admin_start_library_path_scan(
         _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     })?;
     let target_id = job.id.clone();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCAN_PATH_STARTED",
         Some("scan_job"),
         Some(&target_id),
@@ -304,8 +312,7 @@ pub(crate) async fn spawn_library_scan(
 }
 
 pub(crate) async fn admin_cancel_scan(
-    _admin: AdminCsrfUser,
-    headers: HeaderMap,
+    AdminCsrfUser(actor): AdminCsrfUser,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
@@ -323,9 +330,9 @@ pub(crate) async fn admin_cancel_scan(
             ScanJobError::JobNotFound => StatusCode::NOT_FOUND,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCAN_CANCELLED",
         Some("scan_job"),
         Some(&job_id),
@@ -336,7 +343,7 @@ pub(crate) async fn admin_cancel_scan(
 }
 
 pub(crate) async fn admin_start_strm_probe(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
@@ -348,9 +355,9 @@ pub(crate) async fn admin_start_strm_probe(
         .first()
         .map(|job| job.operation_id.clone())
         .unwrap_or_default();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "STRM_PROBE_STARTED",
         Some("strm_probe_operation"),
         Some(&operation_id),
@@ -397,7 +404,7 @@ pub(crate) async fn admin_get_strm_probe_job(
 }
 
 pub(crate) async fn admin_cancel_strm_probe(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -410,9 +417,9 @@ pub(crate) async fn admin_cancel_strm_probe(
     })
     .to_string();
     service.cancel(&job_id).await.api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "STRM_PROBE_CANCEL_REQUESTED",
         Some("strm_probe_job"),
         Some(&job_id),
@@ -423,7 +430,7 @@ pub(crate) async fn admin_cancel_strm_probe(
 }
 
 pub(crate) async fn admin_retry_strm_probe(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -432,9 +439,9 @@ pub(crate) async fn admin_retry_strm_probe(
         crate::application::admin_job_workers::retry_strm_probe_job(state.strm_probe(), &job_id)
             .await
             .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "STRM_PROBE_RETRIED",
         Some("strm_probe_job"),
         Some(&job_id),
@@ -462,7 +469,7 @@ pub(crate) struct ChapterDetectionRequest {
 }
 
 pub(crate) async fn admin_start_chapter_detection(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -495,9 +502,9 @@ pub(crate) async fn admin_start_chapter_detection(
             error.into_api_error(&headers)
         }
     })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "CHAPTER_DETECTION_STARTED",
         Some("chapter_detection_job"),
         Some(&job.id),
@@ -545,7 +552,7 @@ pub(crate) async fn admin_get_chapter_detection_job(
 }
 
 pub(crate) async fn admin_cancel_chapter_detection(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -558,9 +565,9 @@ pub(crate) async fn admin_cancel_chapter_detection(
     })
     .to_string();
     service.cancel(&job_id).await.api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "CHAPTER_DETECTION_CANCEL_REQUESTED",
         Some("chapter_detection_job"),
         Some(&job_id),
@@ -571,7 +578,7 @@ pub(crate) async fn admin_cancel_chapter_detection(
 }
 
 pub(crate) async fn admin_retry_chapter_detection(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -582,9 +589,9 @@ pub(crate) async fn admin_retry_chapter_detection(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "CHAPTER_DETECTION_RETRIED",
         Some("chapter_detection_job"),
         Some(&job_id),
@@ -663,7 +670,7 @@ const fn default_danmaku_concurrency() -> i64 {
 }
 
 pub(crate) async fn admin_start_danmaku_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(library_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -680,9 +687,9 @@ pub(crate) async fn admin_start_danmaku_match(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "DANMAKU_MATCH_STARTED",
         Some("danmaku_match_job"),
         Some(&job.id),
@@ -723,15 +730,15 @@ pub(crate) async fn admin_get_danmaku_match_job(
 }
 
 pub(crate) async fn admin_cancel_danmaku_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
     state.danmaku().cancel(&job_id).await.api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "DANMAKU_MATCH_CANCEL_REQUESTED",
         Some("danmaku_match_job"),
         Some(&job_id),
@@ -742,7 +749,7 @@ pub(crate) async fn admin_cancel_danmaku_match(
 }
 
 pub(crate) async fn admin_retry_danmaku_match(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -751,9 +758,9 @@ pub(crate) async fn admin_retry_danmaku_match(
         crate::application::admin_job_workers::retry_danmaku_match_job(state.danmaku(), &job_id)
             .await
             .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "DANMAKU_MATCH_RETRIED",
         Some("danmaku_match_job"),
         Some(&job_id),
@@ -879,7 +886,7 @@ pub(crate) async fn admin_list_job_events(
 }
 
 pub(crate) async fn admin_retry_scan(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(job_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -895,9 +902,9 @@ pub(crate) async fn admin_retry_scan(
         ScanJobError::AlreadyActive(_) => ApiError::conflict(&headers, "任务仍在运行或不可重试"),
         _ => StatusCode::SERVICE_UNAVAILABLE.into(),
     })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCAN_RETRIED",
         Some("scan_job"),
         Some(&job_id),

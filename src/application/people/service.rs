@@ -1020,8 +1020,8 @@ impl PeopleService {
         ))
     }
 
-    // Consumed by Wave 3 API-8 emby listing batch.
-    #[allow(dead_code)]
+    /// Reads actor relations for a page of items in a single blocking pass, deduplicates the union
+    /// of actor identities across the page, and resolves their profile images in one batch.
     pub(crate) async fn list_items_actors(
         &self,
         item_ids: &[String],
@@ -1069,6 +1069,7 @@ impl PeopleService {
 
         let mut per_item_actors = Vec::with_capacity(loaded_relations.len());
         let mut all_actor_identities = Vec::new();
+        let mut seen_identities = HashSet::new();
         for (item_id, relation) in loaded_relations {
             let actors = relation
                 .map(|relation| {
@@ -1088,7 +1089,11 @@ impl PeopleService {
                     (provider, id)
                 })
                 .collect::<Vec<_>>();
-            all_actor_identities.extend(identities.iter().cloned());
+            for identity in &identities {
+                if seen_identities.insert(identity.clone()) {
+                    all_actor_identities.push(identity.clone());
+                }
+            }
             per_item_actors.push((item_id, actors, identities));
         }
         let resolved_images = self

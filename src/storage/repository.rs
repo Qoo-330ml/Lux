@@ -3,12 +3,15 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::AtomicUsize;
 
 use super::sql_templates::SqlTemplateCache;
 use super::{
@@ -352,7 +355,7 @@ const SCAN_MANIFEST_DELTA_BATCH_SIZE: usize = 100;
 const RECOMMENDATION_RATING_CACHE_TTL_SECONDS: i64 = 30 * 86_400;
 const DATABASE_POOL_MAX_CONNECTIONS_ENV: &str = "LUX_DB_MAX_CONNECTIONS";
 const SQLITE_DATABASE_POOL_MAX_CONNECTIONS: u32 = 8;
-const POSTGRES_DATABASE_POOL_MAX_CONNECTIONS: u32 = 8;
+const POSTGRES_DATABASE_POOL_MAX_CONNECTIONS: u32 = 20;
 const MIN_DATABASE_POOL_MAX_CONNECTIONS: u32 = 1;
 const MAX_DATABASE_POOL_MAX_CONNECTIONS: u32 = 100;
 
@@ -462,10 +465,18 @@ fn sqlite_after_connect_sql(synchronous: SqliteSynchronous) -> String {
         "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
          PRAGMA synchronous = {}; PRAGMA busy_timeout = 5000;
          PRAGMA journal_size_limit = 67108864;
-         PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;
+         PRAGMA wal_autocheckpoint = 2000;
+         PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 268435456; PRAGMA analysis_limit = 1000;",
         synchronous.pragma_name()
     )
+}
+
+fn sqlite_read_after_connect_sql() -> &'static str {
+    "PRAGMA query_only = ON; PRAGMA foreign_keys = ON;
+     PRAGMA busy_timeout = 5000; PRAGMA cache_size = -8192;
+     PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;
+     PRAGMA analysis_limit = 1000;"
 }
 
 fn postgres_after_connect_sql() -> &'static str {
@@ -476,6 +487,40 @@ fn postgres_after_connect_sql() -> &'static str {
      SET jit = off;
      SET max_parallel_workers_per_gather = 1;
      SET statement_timeout = '1800s'"
+}
+
+fn postgres_read_after_connect_sql() -> &'static str {
+    "SET TIME ZONE 'UTC';
+     SET application_name = 'lux-read';
+     SET idle_in_transaction_session_timeout = '30s';
+     SET work_mem = '16MB';
+     SET jit = off;
+     SET max_parallel_workers_per_gather = 1;
+     SET statement_timeout = '30s';
+     SET default_transaction_read_only = on"
+}
+
+/// Splits the configured total connection budget between the RW pool and an isolated RO pool.
+///
+/// The sum of RW and RO connections never exceeds `total_max`. When `total_max` is too small to
+/// split safely, `None` signals that `read_pool` shares the primary RW pool.
+fn resolve_database_pool_connection_split(
+    backend: DatabaseBackend,
+    total_max: u32,
+) -> (u32, Option<u32>) {
+    if is_sqlite_backend(backend) {
+        if total_max <= 1 {
+            return (1, None);
+        }
+        let rw = if total_max >= 4 { 2 } else { 1 };
+        (rw, Some(total_max - rw))
+    } else {
+        if total_max < 4 {
+            return (total_max.max(1), None);
+        }
+        let ro = total_max / 2;
+        (total_max - ro, Some(ro))
+    }
 }
 
 /// SQLite only honors `auto_vacuum` when it is set before the first table exists, so
@@ -727,6 +772,8 @@ pub(crate) fn playback_reached_played_threshold(
 #[derive(Clone)]
 pub struct Database {
     pool: AnyPool,
+    read_pool: AnyPool,
+    has_dedicated_read_pool: bool,
     log_store: LogStore,
     pool_max_connections: u32,
     path: PathBuf,
@@ -744,6 +791,10 @@ pub struct Database {
     access_changes: Arc<AccessChangeEpochs>,
     /// Invalidation epochs for the cached request principals (credentials, access rules, users).
     auth_cache: Arc<AuthCacheEpochs>,
+    /// Epoch-invalidated in-memory cache for hot read-only `server_settings` keys.
+    server_settings_cache: Arc<server_settings::ServerSettingsCache>,
+    /// Monotonic counter bumped when library metadata/roots/scrapers are mutated.
+    library_version: Arc<AtomicU64>,
     /// Wake-up handles for the background outbox consumers of derived data.
     outbox_signals: Arc<OutboxSignals>,
     /// "A mail outbox row was committed" signal, owned by this database instance.
@@ -869,7 +920,9 @@ impl Database {
         } else {
             postgres_after_connect_sql().to_owned()
         };
-        let pool = database_pool_options_for_backend(backend, pool_max_connections)
+        let (rw_max_connections, read_max_connections) =
+            resolve_database_pool_connection_split(backend, pool_max_connections);
+        let pool = database_pool_options_for_backend(backend, rw_max_connections)
             .after_connect(move |connection, _| {
                 // The only interpolated value is the pragma keyword from `SqliteSynchronous`.
                 let after_connect_sql = after_connect_sql.clone();
@@ -941,8 +994,53 @@ impl Database {
             migration::record_server_state(&config.config_dir, &server_id).await?;
         }
 
+        // Open the dedicated read-only pool only after the primary pool switched SQLite to WAL
+        // mode and completed all schema migrations.
+        let (read_pool, has_dedicated_read_pool) =
+            if let Some(ro_max_connections) = read_max_connections {
+                let read_database_url = if is_sqlite_backend(backend) {
+                    format!("sqlite://{}?mode=ro", path.display())
+                } else {
+                    database_url
+                };
+                let read_options = match AnyConnectOptions::from_str(&read_database_url) {
+                    Ok(options) => options,
+                    Err(source) => {
+                        pool.close().await;
+                        return Err(StorageError::Sqlx { path, source });
+                    }
+                };
+                let read_after_connect_sql = if is_sqlite_backend(backend) {
+                    sqlite_read_after_connect_sql()
+                } else {
+                    postgres_read_after_connect_sql()
+                };
+                match database_pool_options_for_backend(backend, ro_max_connections)
+                    .after_connect(move |connection, _| {
+                        Box::pin(async move {
+                            connection
+                                .execute(sqlx::raw_sql(read_after_connect_sql))
+                                .await?;
+                            Ok(())
+                        })
+                    })
+                    .connect_with(read_options)
+                    .await
+                {
+                    Ok(read_pool) => (read_pool, true),
+                    Err(source) => {
+                        pool.close().await;
+                        return Err(StorageError::Sqlx { path, source });
+                    }
+                }
+            } else {
+                (pool.clone(), false)
+            };
+
         Ok(Self {
             pool,
+            read_pool,
+            has_dedicated_read_pool,
             log_store: LogStore::new(&config.config_dir),
             pool_max_connections,
             path,
@@ -960,6 +1058,8 @@ impl Database {
             filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
             access_changes: Arc::new(AccessChangeEpochs::default()),
             auth_cache: Arc::new(AuthCacheEpochs::default()),
+            server_settings_cache: Arc::new(server_settings::ServerSettingsCache::default()),
+            library_version: Arc::new(AtomicU64::new(0)),
             outbox_signals: Arc::new(OutboxSignals::default()),
             mail_outbox_appended: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
@@ -1226,13 +1326,39 @@ impl Database {
         &self.pool
     }
 
+    /// Returns the dedicated read-only pool (or the shared pool when `max_connections` is too
+    /// small to split) for pure `SELECT` queries outside write transactions.
+    pub(crate) fn read_pool(&self) -> &AnyPool {
+        &self.read_pool
+    }
+
+    pub(crate) fn library_version(&self) -> u64 {
+        self.library_version.load(AtomicOrdering::Acquire)
+    }
+
+    pub(crate) fn bump_library_version(&self) {
+        self.library_version.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
     pub(crate) fn log_store(&self) -> LogStore {
         self.log_store.clone()
     }
 
     pub(crate) fn pool_snapshot(&self) -> DatabasePoolSnapshot {
-        let size = self.pool.size();
-        let idle = self.pool.num_idle().min(size as usize) as u32;
+        let (size, idle) = if self.has_dedicated_read_pool {
+            let rw_size = self.pool.size();
+            let rw_idle = self.pool.num_idle().min(rw_size as usize) as u32;
+            let ro_size = self.read_pool.size();
+            let ro_idle = self.read_pool.num_idle().min(ro_size as usize) as u32;
+            (
+                rw_size.saturating_add(ro_size),
+                rw_idle.saturating_add(ro_idle),
+            )
+        } else {
+            let size = self.pool.size();
+            let idle = self.pool.num_idle().min(size as usize) as u32;
+            (size, idle)
+        };
         let in_use = size.saturating_sub(idle);
         DatabasePoolSnapshot {
             max_connections: self.pool_max_connections,
@@ -1409,6 +1535,11 @@ impl Database {
     /// an ungraceful stop. Nothing may be reading while the truncation runs -- a reader pins the
     /// log open and makes it fail -- so this belongs at shutdown, after the workers stopped.
     pub async fn close(self) {
+        // Retire read-only connections first so no reader pins the SQLite WAL open during
+        // `PRAGMA wal_checkpoint(TRUNCATE)` and final pool close leaves a single `lux.db` file.
+        if self.has_dedicated_read_pool {
+            self.read_pool.close().await;
+        }
         if self.is_sqlite() {
             match tokio::time::timeout(
                 WAL_TRUNCATE_TIMEOUT,
@@ -1599,6 +1730,102 @@ impl Database {
         ))
     }
 
+    /// Returns `(id, library_id, status, processed_count, total_count, cancel_requested)` for
+    /// active (`PENDING` or `RUNNING`) STRM probe jobs in a single query on the read pool.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn list_strm_probe_jobs_for_activity(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, i64, i64, bool)>, StorageError> {
+        self.list_active_activity_jobs(
+            "SELECT id, library_id, status, processed_count, total_count, cancel_requested
+             FROM strm_probe_jobs
+             WHERE status IN ('PENDING', 'RUNNING')
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+            limit,
+        )
+        .await
+    }
+
+    /// Returns `(id, library_id, status, processed_count, total_count, cancel_requested)` for
+    /// active (`PENDING` or `RUNNING`) chapter detection jobs in a single query on the read pool.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn list_chapter_detection_jobs_for_activity(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, i64, i64, bool)>, StorageError> {
+        self.list_active_activity_jobs(
+            "SELECT id, library_id, status, processed_count, total_count, cancel_requested
+             FROM chapter_detection_jobs
+             WHERE status IN ('PENDING', 'RUNNING')
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+            limit,
+        )
+        .await
+    }
+
+    /// Returns `(id, library_id, status, processed_count, total_count, cancel_requested)` for
+    /// active (`PENDING` or `RUNNING`) danmaku match jobs in a single query on the read pool.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn list_danmaku_match_jobs_for_activity(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, i64, i64, bool)>, StorageError> {
+        self.list_active_activity_jobs(
+            "SELECT id, library_id, status, processed_count, total_count, cancel_requested
+             FROM danmaku_match_jobs
+             WHERE status IN ('PENDING', 'RUNNING')
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+            limit,
+        )
+        .await
+    }
+
+    /// Returns `(id, library_id, status, processed_count, total_count, cancel_requested)` for
+    /// active (`PENDING` or `RUNNING`) library cover jobs in a single query on the read pool.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn list_library_cover_jobs_for_activity(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, i64, i64, bool)>, StorageError> {
+        self.list_active_activity_jobs(
+            "SELECT id, library_id, status, processed_count, total_count,
+                    CAST(0 AS BIGINT) AS cancel_requested
+             FROM library_cover_jobs
+             WHERE status IN ('PENDING', 'RUNNING')
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+            limit,
+        )
+        .await
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn list_active_activity_jobs(
+        &self,
+        sql: &'static str,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, i64, i64, bool)>, StorageError> {
+        let rows: Vec<ActivityJobSummaryRow> = self
+            .query_as(sql)
+            .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.library_id,
+                    row.status,
+                    row.processed_count,
+                    row.total_count,
+                    row.cancel_requested != 0,
+                )
+            })
+            .collect())
+    }
+
     pub(in crate::storage) fn query(
         &self,
         sql: impl AdaptSqlText,
@@ -1607,6 +1834,11 @@ impl Database {
         self.query_count.fetch_add(1, AtomicOrdering::Relaxed);
         let adapted = adapt_sql_for_backend(self.backend, sql);
         maybe_notify_scheduled_tasks_for_sql(&self.outbox_signals, adapted.as_str());
+        maybe_invalidate_caches_for_sql(
+            &self.library_version,
+            &self.server_settings_cache,
+            adapted.as_str(),
+        );
         sqlx::query(adapted)
     }
 
@@ -1717,6 +1949,44 @@ struct ScheduledWorkWakeupRow {
     next_thumbnail_retry_at: Option<i64>,
     next_automatic_metadata_retry_at: Option<i64>,
     has_pending_library_deletion: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct ActivityJobSummaryRow {
+    id: String,
+    library_id: String,
+    status: String,
+    processed_count: i64,
+    total_count: i64,
+    cancel_requested: i64,
+}
+
+/// Invalidates instance-local metadata caches when write statements touch `libraries`,
+/// `library_roots`, `library_scrapers`, or `server_settings`. Read queries exit on the first
+/// keyword check with zero allocation.
+fn maybe_invalidate_caches_for_sql(
+    library_version: &AtomicU64,
+    server_settings_cache: &server_settings::ServerSettingsCache,
+    sql: &str,
+) {
+    let trimmed = sql.trim_start();
+    let is_write = trimmed.starts_with("INSERT")
+        || trimmed.starts_with("UPDATE")
+        || trimmed.starts_with("DELETE");
+    if !is_write {
+        return;
+    }
+    if trimmed.contains("INTO libraries")
+        || trimmed.contains("UPDATE libraries")
+        || trimmed.contains("FROM libraries")
+        || trimmed.contains("library_roots")
+        || trimmed.contains("library_scrapers")
+    {
+        library_version.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+    if trimmed.contains("server_settings") {
+        server_settings_cache.invalidate();
+    }
 }
 
 /// Wakes `ScheduledTaskService` after writes that enqueue pending library deletions, retryable
@@ -1913,19 +2183,142 @@ mod pool_and_session_config_tests {
         }
     }
 
-    #[tokio::test]
-    async fn sqlite_after_connect_applies_bounded_analysis_limit()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let sql = sqlite_after_connect_sql(SqliteSynchronous::Full);
-        assert!(
-            sql.contains("PRAGMA analysis_limit = 1000;"),
-            "sqlite_after_connect_sql missing analysis_limit pragma: {sql}"
+    #[test]
+    fn postgres_read_after_connect_sql_enforces_interactive_read_only_timeout() {
+        let sql = postgres_read_after_connect_sql();
+        for expected in [
+            "SET TIME ZONE 'UTC';",
+            "SET application_name = 'lux-read';",
+            "SET idle_in_transaction_session_timeout = '30s';",
+            "SET work_mem = '16MB';",
+            "SET jit = off;",
+            "SET max_parallel_workers_per_gather = 1;",
+            "SET statement_timeout = '30s';",
+            "SET default_transaction_read_only = on",
+        ] {
+            assert!(
+                sql.contains(expected),
+                "postgres_read_after_connect_sql missing {expected:?}: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_connection_split_stays_within_total_budget_for_both_backends() {
+        let sqlite = DatabaseConfiguration::Sqlite.backend();
+        assert_eq!(resolve_database_pool_connection_split(sqlite, 1), (1, None));
+        assert_eq!(
+            resolve_database_pool_connection_split(sqlite, 2),
+            (1, Some(1))
         );
-        let (_temp, database) = test_database().await?;
-        let analysis_limit: i64 = sqlx::query_scalar("PRAGMA analysis_limit")
+        assert_eq!(
+            resolve_database_pool_connection_split(sqlite, 3),
+            (1, Some(2))
+        );
+        assert_eq!(
+            resolve_database_pool_connection_split(sqlite, 4),
+            (2, Some(2))
+        );
+        assert_eq!(
+            resolve_database_pool_connection_split(sqlite, 8),
+            (2, Some(6))
+        );
+
+        let postgres = DatabaseConfiguration::Postgres(PostgresConnection {
+            host: "127.0.0.1".to_owned(),
+            port: 5432,
+            database: "lux".to_owned(),
+            username: "lux".to_owned(),
+            password: "secret".to_owned(),
+            ssl_mode: "disable".to_owned(),
+        })
+        .backend();
+        assert_eq!(
+            resolve_database_pool_connection_split(postgres, 1),
+            (1, None)
+        );
+        assert_eq!(
+            resolve_database_pool_connection_split(postgres, 3),
+            (3, None)
+        );
+        assert_eq!(
+            resolve_database_pool_connection_split(postgres, 4),
+            (2, Some(2))
+        );
+        assert_eq!(
+            resolve_database_pool_connection_split(postgres, 5),
+            (3, Some(2))
+        );
+        assert_eq!(
+            resolve_database_pool_connection_split(postgres, 20),
+            (10, Some(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_rw_and_ro_pools_apply_distinct_pragmas_and_close_wal_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rw_sql = sqlite_after_connect_sql(SqliteSynchronous::Full);
+        assert!(rw_sql.contains("PRAGMA analysis_limit = 1000;"));
+        assert!(rw_sql.contains("PRAGMA cache_size = -32768;"));
+        assert!(rw_sql.contains("PRAGMA wal_autocheckpoint = 2000;"));
+
+        let ro_sql = sqlite_read_after_connect_sql();
+        assert!(ro_sql.contains("PRAGMA query_only = ON;"));
+        assert!(ro_sql.contains("PRAGMA cache_size = -8192;"));
+        assert!(ro_sql.contains("PRAGMA analysis_limit = 1000;"));
+        assert!(!ro_sql.contains("journal_mode"));
+        assert!(!ro_sql.contains("journal_size_limit"));
+        assert!(!ro_sql.contains("wal_autocheckpoint"));
+
+        let (temp, database) = test_database().await?;
+        assert!(database.has_dedicated_read_pool);
+
+        let rw_analysis_limit: i64 = sqlx::query_scalar("PRAGMA analysis_limit")
             .fetch_one(database.pool())
             .await?;
-        assert_eq!(analysis_limit, 1000);
+        let rw_cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(database.pool())
+            .await?;
+        let rw_autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(database.pool())
+            .await?;
+        assert_eq!(rw_analysis_limit, 1000);
+        assert_eq!(rw_cache_size, -32768);
+        assert_eq!(rw_autocheckpoint, 2000);
+
+        let ro_query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+            .fetch_one(database.read_pool())
+            .await?;
+        let ro_cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(database.read_pool())
+            .await?;
+        assert_eq!(ro_query_only, 1);
+        assert_eq!(ro_cache_size, -8192);
+
+        // Writes against the read-only pool must be rejected by SQLite.
+        let write_attempt = sqlx::query(
+            "INSERT INTO server_settings (key, value) VALUES ('ro_pool_probe', 'blocked')",
+        )
+        .execute(database.read_pool())
+        .await;
+        assert!(
+            write_attempt.is_err(),
+            "read_pool must reject write statements"
+        );
+
+        let config_dir = temp.path().join("config");
+        let wal_file = config_dir.join("lux.db-wal");
+        let shm_file = config_dir.join("lux.db-shm");
+        database.close().await;
+        assert!(
+            !wal_file.exists(),
+            "closing database must retire read_pool before truncating WAL"
+        );
+        assert!(
+            !shm_file.exists(),
+            "closing database must leave no -shm sidecar file"
+        );
         Ok(())
     }
 }

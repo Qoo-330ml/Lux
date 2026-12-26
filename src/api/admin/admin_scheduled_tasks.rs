@@ -590,7 +590,7 @@ pub(crate) async fn admin_update_scheduled_task_plan(
 }
 
 pub(crate) async fn admin_delete_scheduled_task_plan(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plan_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -606,9 +606,9 @@ pub(crate) async fn admin_delete_scheduled_task_plan(
     if !deleted {
         return Err(ApiError::not_found(&headers, "执行计划不存在"));
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCHEDULE_PLAN_DELETED",
         Some("scheduled_task_plan"),
         Some(&plan_id),
@@ -665,7 +665,7 @@ pub(crate) async fn admin_run_scheduled_task_plan(
 }
 
 pub(crate) async fn admin_upsert_scheduled_task(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<AdminScheduledTaskRequest>,
@@ -771,9 +771,9 @@ pub(crate) async fn admin_upsert_scheduled_task(
             }
         })?;
     let target_id = format!("{target_owner}:{task_type}");
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "SCHEDULE_UPDATED",
         Some("scheduled_task"),
         Some(&target_id),

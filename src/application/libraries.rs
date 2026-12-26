@@ -40,8 +40,10 @@ static GLOBAL_COLLECTION_LIBRARY_UUID: LazyLock<Option<LibraryId>> =
 struct CachedLibraries {
     local_generation: u64,
     access_global_epoch: u64,
+    library_version: u64,
     loaded_at: Instant,
     by_id: HashMap<LibraryId, LibraryRecord>,
+    views: Option<Vec<LibraryView>>,
 }
 
 #[derive(Default)]
@@ -68,6 +70,7 @@ impl LibraryCache {
         &self,
         library_id: LibraryId,
         access_global_epoch: u64,
+        library_version: u64,
         now: Instant,
     ) -> Option<Option<LibraryRecord>> {
         let local_generation = self.current_generation();
@@ -78,6 +81,7 @@ impl LibraryCache {
         let cached = snapshot.as_ref()?;
         if cached.local_generation != local_generation
             || cached.access_global_epoch != access_global_epoch
+            || cached.library_version != library_version
             || now.saturating_duration_since(cached.loaded_at) >= LIBRARY_CACHE_TTL
         {
             return None;
@@ -85,10 +89,33 @@ impl LibraryCache {
         Some(cached.by_id.get(&library_id).cloned())
     }
 
+    fn lookup_views(
+        &self,
+        access_global_epoch: u64,
+        library_version: u64,
+        now: Instant,
+    ) -> Option<Vec<LibraryView>> {
+        let local_generation = self.current_generation();
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = snapshot.as_ref()?;
+        if cached.local_generation != local_generation
+            || cached.access_global_epoch != access_global_epoch
+            || cached.library_version != library_version
+            || now.saturating_duration_since(cached.loaded_at) >= LIBRARY_CACHE_TTL
+        {
+            return None;
+        }
+        cached.views.clone()
+    }
+
     fn store_if_current(
         &self,
         expected_local_generation: u64,
         access_global_epoch: u64,
+        library_version: u64,
         loaded_at: Instant,
         by_id: HashMap<LibraryId, LibraryRecord>,
     ) {
@@ -99,11 +126,52 @@ impl LibraryCache {
         if self.current_generation() != expected_local_generation {
             return;
         }
+        // Keep an already-populated full `views` snapshot for the exact same version instead of
+        // downgrading it to a record-only snapshot.
+        if snapshot.as_ref().is_some_and(|cached| {
+            cached.local_generation == expected_local_generation
+                && cached.access_global_epoch == access_global_epoch
+                && cached.library_version == library_version
+                && cached.views.is_some()
+        }) {
+            return;
+        }
         *snapshot = Some(CachedLibraries {
             local_generation: expected_local_generation,
             access_global_epoch,
+            library_version,
             loaded_at,
             by_id,
+            views: None,
+        });
+    }
+
+    fn store_views_if_current(
+        &self,
+        expected_local_generation: u64,
+        access_global_epoch: u64,
+        library_version: u64,
+        loaded_at: Instant,
+        views: Vec<LibraryView>,
+    ) {
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.current_generation() != expected_local_generation {
+            return;
+        }
+        let by_id = views
+            .iter()
+            .map(|view| (view.library.id, view.library.clone()))
+            .collect();
+        *snapshot = Some(CachedLibraries {
+            local_generation: expected_local_generation,
+            access_global_epoch,
+            library_version,
+            loaded_at,
+            by_id,
+            views: Some(views),
         });
     }
 }
@@ -172,6 +240,7 @@ impl LibraryService {
 
     fn invalidate_library_cache(&self) {
         self.library_cache.invalidate();
+        self.database.bump_library_version();
         self.database.access_changes().invalidate_all();
     }
 
@@ -301,6 +370,19 @@ impl LibraryService {
     }
 
     pub async fn list_libraries(&self) -> Result<Vec<LibraryView>, LibraryServiceError> {
+        let access_global_epoch = self.database.access_changes().snapshot("").global;
+        let library_version = self.database.library_version();
+        let now = Instant::now();
+        if let Some(views) =
+            self.library_cache
+                .lookup_views(access_global_epoch, library_version, now)
+        {
+            return Ok(views);
+        }
+
+        let local_generation = self.library_cache.current_generation();
+        let read_access_epoch = self.database.access_changes().snapshot("").global;
+        let read_library_version = self.database.library_version();
         let libraries = self.database.list_libraries().await?;
         let library_ids = libraries
             .iter()
@@ -322,6 +404,17 @@ impl LibraryService {
                 .collect::<Result<Vec<_>, _>>()?;
             views.push(LibraryView { library, roots });
         }
+        if self.database.access_changes().snapshot("").global == read_access_epoch
+            && self.database.library_version() == read_library_version
+        {
+            self.library_cache.store_views_if_current(
+                local_generation,
+                read_access_epoch,
+                read_library_version,
+                Instant::now(),
+                views.clone(),
+            );
+        }
         Ok(views)
     }
 
@@ -334,6 +427,30 @@ impl LibraryService {
         let views = self.list_libraries().await?;
         self.order_views_for_user(user_id, is_admin, accessible_library_ids, views)
             .await
+    }
+
+    /// Loads visible libraries and their filtered saved order for `user_id` while resolving
+    /// [`Self::effective_library_order`] only once.
+    pub async fn list_libraries_and_order_for_user(
+        &self,
+        user_id: &str,
+        is_admin: bool,
+        accessible_library_ids: &[String],
+    ) -> Result<(Vec<LibraryView>, Vec<String>), LibraryServiceError> {
+        let (mut views, effective_order) = tokio::try_join!(
+            self.list_libraries(),
+            self.effective_library_order(user_id, is_admin),
+        )?;
+        order_library_views(&mut views, &effective_order);
+        let accessible = accessible_library_ids.iter().collect::<HashSet<_>>();
+        views.retain(|view| {
+            view.library.is_enabled && accessible.contains(&view.library.id.to_string())
+        });
+        let order = effective_order
+            .into_iter()
+            .filter(|library_id| accessible.contains(library_id))
+            .collect();
+        Ok((views, order))
     }
 
     pub(crate) async fn order_views_for_user(
@@ -386,7 +503,7 @@ impl LibraryService {
         if users.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let forced = self.database.force_admin_library_order().await?;
+        let forced = self.database.cached_force_admin_library_order().await?;
         let admin_user_id = self.database.admin_user_id().await?;
         let mut lookup_ids = users
             .iter()
@@ -430,7 +547,7 @@ impl LibraryService {
         user_id: &str,
         is_admin: bool,
     ) -> Result<(bool, bool), LibraryServiceError> {
-        let forced = !is_admin && self.database.force_admin_library_order().await?;
+        let forced = !is_admin && self.database.cached_force_admin_library_order().await?;
         let personal = self.database.user_uses_admin_library_order(user_id).await?;
         Ok((forced || personal, forced))
     }
@@ -516,16 +633,18 @@ impl LibraryService {
             return stored_library(stored);
         }
         let access_global_epoch = self.database.access_changes().snapshot("").global;
+        let library_version = self.database.library_version();
         let now = Instant::now();
-        if let Some(cached) = self
-            .library_cache
-            .lookup(library_id, access_global_epoch, now)
+        if let Some(cached) =
+            self.library_cache
+                .lookup(library_id, access_global_epoch, library_version, now)
         {
             return cached.ok_or(LibraryServiceError::LibraryNotFound);
         }
 
         let local_generation = self.library_cache.current_generation();
         let read_access_epoch = self.database.access_changes().snapshot("").global;
+        let read_library_version = self.database.library_version();
         let stored_libraries = self.database.list_libraries().await?;
         let target_id = library_id.to_string();
         let mut by_id = HashMap::with_capacity(stored_libraries.len());
@@ -540,10 +659,13 @@ impl LibraryService {
             }
         }
         let result = by_id.get(&library_id).cloned();
-        if self.database.access_changes().snapshot("").global == read_access_epoch {
+        if self.database.access_changes().snapshot("").global == read_access_epoch
+            && self.database.library_version() == read_library_version
+        {
             self.library_cache.store_if_current(
                 local_generation,
                 read_access_epoch,
+                read_library_version,
                 Instant::now(),
                 by_id,
             );
@@ -722,6 +844,7 @@ impl LibraryService {
             .ok_or(LibraryServiceError::RootNotFoundAfterInsert)
             .and_then(stored_library_root)?;
         self.library_cache.invalidate();
+        self.database.bump_library_version();
         self.change_notifier.notify();
         Ok(AddRootResult { root, warnings })
     }
@@ -739,6 +862,7 @@ impl LibraryService {
             return Err(LibraryServiceError::RootNotFound);
         }
         self.library_cache.invalidate();
+        self.database.bump_library_version();
         self.change_notifier.notify();
         Ok(())
     }
@@ -1301,12 +1425,9 @@ mod tests {
             ]),
             "a plain user following the administrator order sees the administrator's order"
         );
-        sqlx::query(
-            "INSERT INTO server_settings (key, value) VALUES ('force_admin_library_order', '1')
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        )
-        .execute(database.pool())
-        .await?;
+        database
+            .set_server_settings(90, 1_200_000_000, "{}", true, "STATIC")
+            .await?;
         let forced = service
             .saved_library_orders_for_users(&[(
                 order_user_id.to_owned(),
@@ -1435,6 +1556,129 @@ mod tests {
         let global_id: LibraryId = GLOBAL_COLLECTION_LIBRARY_ID.parse()?;
         let global_library = service.get_library(global_id).await?;
         assert_eq!(global_library.id, global_id);
+
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_libraries_caches_full_views_and_merges_user_views_and_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::LibrarySettingsPatch;
+
+        let temp_dir = tempfile::tempdir()?;
+        let root_a = temp_dir.path().join("root-a");
+        let root_b = temp_dir.path().join("root-b");
+        tokio::fs::create_dir_all(&root_a).await?;
+        tokio::fs::create_dir_all(&root_b).await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = LibraryService::new(database.clone());
+        let peer = LibraryService::new(database.clone());
+
+        let movies = service
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let shows = service
+            .create_library("Shows", LibraryKind::Series, false)
+            .await?;
+        let added_root = service
+            .add_root(movies.id, root_a.to_str().ok_or("utf8 path")?)
+            .await?;
+
+        // First call populates the full LibraryView cache and also serves `get_library` hits.
+        let initial = service.list_libraries().await?;
+        assert_eq!(initial.len(), 2);
+        database.reset_query_count();
+        let cached = service.list_libraries().await?;
+        assert_eq!(cached, initial);
+        assert_eq!(service.get_library(movies.id).await?.name, "Movies");
+        assert_eq!(
+            database.query_count(),
+            0,
+            "warm list_libraries() and get_library() must execute zero SQL queries"
+        );
+
+        // Root add/delete invalidates immediately across sibling service instances.
+        peer.add_root(shows.id, root_b.to_str().ok_or("utf8 path")?)
+            .await?;
+        let after_root_add = service.list_libraries().await?;
+        assert_eq!(
+            after_root_add
+                .iter()
+                .find(|view| view.library.id == shows.id)
+                .map(|view| view.roots.len()),
+            Some(1)
+        );
+        service.delete_root(movies.id, added_root.root.id).await?;
+        let after_root_del = service.list_libraries().await?;
+        assert_eq!(
+            after_root_del
+                .iter()
+                .find(|view| view.library.id == movies.id)
+                .map(|view| view.roots.len()),
+            Some(0)
+        );
+
+        // Library settings update invalidates immediately.
+        service
+            .update_settings(
+                movies.id,
+                LibrarySettingsPatch {
+                    name: Some("Cinema".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(
+            service
+                .list_libraries()
+                .await?
+                .iter()
+                .find(|view| view.library.id == movies.id)
+                .map(|view| view.library.name.as_str()),
+            Some("Cinema")
+        );
+
+        // Merged `list_libraries_and_order_for_user` matches the separate calls while executing
+        // `effective_library_order` once.
+        let user_id = "views-order-user";
+        database
+            .insert_user(user_id, user_id, user_id, "hash", true, true)
+            .await?;
+        let scope = vec![shows.id.to_string(), movies.id.to_string()];
+        database.replace_user_library_order(user_id, &scope).await?;
+        // Warm cache first so only the order lookup touches the DB.
+        let _ = service.list_libraries().await?;
+        database.reset_query_count();
+        let (merged_views, merged_order) = service
+            .list_libraries_and_order_for_user(user_id, true, &scope)
+            .await?;
+        let merged_queries = database.query_count();
+
+        let expected_views = service
+            .list_libraries_for_user(user_id, true, &scope)
+            .await?;
+        let expected_order = service
+            .saved_library_order_for_user(user_id, true, &scope)
+            .await?;
+        assert_eq!(merged_views, expected_views);
+        assert_eq!(merged_order, expected_order);
+        assert_eq!(
+            merged_views
+                .iter()
+                .map(|view| view.library.id)
+                .collect::<Vec<_>>(),
+            vec![shows.id, movies.id]
+        );
+        assert_eq!(
+            merged_queries, 2,
+            "merged lookup should only read user_uses_admin_library_order + user_library_order once"
+        );
 
         database.close().await;
         Ok(())

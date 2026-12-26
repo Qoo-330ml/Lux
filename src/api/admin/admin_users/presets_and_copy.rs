@@ -141,7 +141,7 @@ pub(super) async fn admin_list_user_permission_presets(
 }
 
 pub(super) async fn admin_create_user_permission_preset(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<crate::application::user_presets::NewUserPermissionPresetInput>,
@@ -150,9 +150,9 @@ pub(super) async fn admin_create_user_permission_preset(
         crate::application::user_presets::create_user_permission_preset(state.database(), request)
             .await
             .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_PERMISSION_PRESET_CREATED",
         Some("user_permission_preset"),
         Some(&preset.id),
@@ -163,7 +163,7 @@ pub(super) async fn admin_create_user_permission_preset(
 }
 
 pub(super) async fn admin_update_user_permission_preset(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(preset_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -180,9 +180,9 @@ pub(super) async fn admin_update_user_permission_preset(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_PERMISSION_PRESET_UPDATED",
         Some("user_permission_preset"),
         Some(&preset.id),
@@ -193,7 +193,7 @@ pub(super) async fn admin_update_user_permission_preset(
 }
 
 pub(super) async fn admin_delete_user_permission_preset(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(preset_id): Path<String>,
     Query(query): Query<DeleteUserPermissionPresetQuery>,
@@ -210,9 +210,9 @@ pub(super) async fn admin_delete_user_permission_preset(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_PERMISSION_PRESET_DELETED",
         Some("user_permission_preset"),
         Some(&preset_id),
@@ -223,7 +223,7 @@ pub(super) async fn admin_delete_user_permission_preset(
 }
 
 pub(super) async fn admin_apply_user_permission_preset(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -240,9 +240,9 @@ pub(super) async fn admin_apply_user_permission_preset(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_PERMISSION_PRESET_APPLIED",
         Some("user"),
         Some(&user_id),
@@ -253,7 +253,7 @@ pub(super) async fn admin_apply_user_permission_preset(
 }
 
 pub(super) async fn admin_batch_apply_user_permission_preset(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<BatchApplyUserPermissionPresetRequest>,
@@ -272,27 +272,29 @@ pub(super) async fn admin_batch_apply_user_permission_preset(
     )
     .await
     .api_err(&headers)?;
-    for item in result.results.iter().filter(|item| item.success) {
-        record_audit_event(
-            &state,
-            &headers,
-            "USER_PERMISSION_PRESET_APPLIED",
-            Some("user"),
-            Some(&item.user_id),
-            &json!({
-                "presetId": result.preset.id,
-                "version": result.preset.version,
-                "batch": true
-            })
-            .to_string(),
-        )
-        .await;
-    }
+    let metadata_json = json!({
+        "presetId": result.preset.id,
+        "version": result.preset.version,
+        "batch": true
+    })
+    .to_string();
+    let audit_events = result
+        .results
+        .iter()
+        .filter(|item| item.success)
+        .map(|item| PendingAuditEvent {
+            event_type: "USER_PERMISSION_PRESET_APPLIED",
+            target_type: Some("user"),
+            target_id: Some(item.user_id.as_str()),
+            metadata_json: metadata_json.as_str(),
+        })
+        .collect::<Vec<_>>();
+    record_audit_events_batch(&state, &actor, &audit_events).await;
     Ok(Json(result).into_response())
 }
 
 pub(super) async fn admin_batch_update_user_status(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<BatchUserStatusRequest>,
@@ -310,6 +312,13 @@ pub(super) async fn admin_batch_update_user_status(
         request.is_disabled,
     )
     .await;
+    let event_type = if request.is_disabled {
+        "USER_DISABLED"
+    } else {
+        "USER_ENABLED"
+    };
+    let metadata_json = json!({ "batch": true, "isDisabled": request.is_disabled }).to_string();
+    let mut audit_events = Vec::new();
     for item in result.results.iter().filter(|item| item.success) {
         if request.is_disabled {
             state
@@ -317,21 +326,14 @@ pub(super) async fn admin_batch_update_user_status(
                 .stop_server_hls_sessions(&item.hls_session_ids)
                 .await;
         }
-        let event_type = if request.is_disabled {
-            "USER_DISABLED"
-        } else {
-            "USER_ENABLED"
-        };
-        record_audit_event(
-            &state,
-            &headers,
+        audit_events.push(PendingAuditEvent {
             event_type,
-            Some("user"),
-            Some(&item.user_id),
-            &json!({ "batch": true, "isDisabled": request.is_disabled }).to_string(),
-        )
-        .await;
+            target_type: Some("user"),
+            target_id: Some(item.user_id.as_str()),
+            metadata_json: metadata_json.as_str(),
+        });
     }
+    record_audit_events_batch(&state, &actor, &audit_events).await;
     Ok(Json(result).into_response())
 }
 
@@ -361,7 +363,7 @@ pub(super) async fn admin_preview_account_preferences_copy(
 }
 
 pub(super) async fn admin_copy_account_preferences(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(mut request): Json<
@@ -390,28 +392,28 @@ pub(super) async fn admin_copy_account_preferences(
     )
     .await
     .api_err(&headers)?;
+    let metadata_json = json!({
+        "sourceUserId": result.source_user_id,
+        "groups": {
+            "appearance": groups.appearance,
+            "home": groups.home,
+            "playback": groups.playback,
+            "libraryOrder": groups.library_order
+        }
+    })
+    .to_string();
+    let mut audit_events = Vec::new();
     for item in result.results.iter().filter(|item| item.success) {
         // Copied preferences and library order change only the target user's home.
         state.home().invalidate_user(&item.user_id);
-        record_audit_event(
-            &state,
-            &headers,
-            "USER_ACCOUNT_PREFERENCES_COPIED",
-            Some("user"),
-            Some(&item.user_id),
-            &json!({
-                "sourceUserId": result.source_user_id,
-                "groups": {
-                    "appearance": groups.appearance,
-                    "home": groups.home,
-                    "playback": groups.playback,
-                    "libraryOrder": groups.library_order
-                }
-            })
-            .to_string(),
-        )
-        .await;
+        audit_events.push(PendingAuditEvent {
+            event_type: "USER_ACCOUNT_PREFERENCES_COPIED",
+            target_type: Some("user"),
+            target_id: Some(item.user_id.as_str()),
+            metadata_json: metadata_json.as_str(),
+        });
     }
+    record_audit_events_batch(&state, &actor, &audit_events).await;
     Ok(Json(result).into_response())
 }
 
@@ -434,7 +436,7 @@ pub(super) async fn admin_preview_user_permission_copy(
 }
 
 pub(super) async fn admin_apply_user_permission_copy(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     body: Bytes,
@@ -449,25 +451,27 @@ pub(super) async fn admin_apply_user_permission_copy(
     )
     .await
     .api_err(&headers)?;
-    for item in result.results.iter().filter(|item| item.success) {
-        record_audit_event(
-            &state,
-            &headers,
-            "USER_PERMISSION_GROUPS_COPIED",
-            Some("user"),
-            Some(&item.user_id),
-            &json!({
-                "sourceUserId": result.source_user_id,
-                "groups": {
-                    "library": groups.library,
-                    "content": groups.content,
-                    "playback": groups.playback
-                }
-            })
-            .to_string(),
-        )
-        .await;
-    }
+    let metadata_json = json!({
+        "sourceUserId": result.source_user_id,
+        "groups": {
+            "library": groups.library,
+            "content": groups.content,
+            "playback": groups.playback
+        }
+    })
+    .to_string();
+    let audit_events = result
+        .results
+        .iter()
+        .filter(|item| item.success)
+        .map(|item| PendingAuditEvent {
+            event_type: "USER_PERMISSION_GROUPS_COPIED",
+            target_type: Some("user"),
+            target_id: Some(item.user_id.as_str()),
+            metadata_json: metadata_json.as_str(),
+        })
+        .collect::<Vec<_>>();
+    record_audit_events_batch(&state, &actor, &audit_events).await;
     Ok(Json(result).into_response())
 }
 

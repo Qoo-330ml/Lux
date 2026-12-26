@@ -136,7 +136,7 @@ pub(crate) struct PluginStoreUpdateRequest {
 }
 
 pub(crate) async fn admin_update_plugin_store(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<PluginStoreUpdateRequest>,
@@ -159,9 +159,9 @@ pub(crate) async fn admin_update_plugin_store(
             ) => ApiError::bad_request(&headers, "最多可保存 10 个插件商店地址"),
             error => ApiError::from(plugin_error(&headers, error)),
         })?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PLUGIN_STORE_UPDATED",
         Some("plugin_store"),
         None,
@@ -203,7 +203,7 @@ pub(crate) async fn admin_list_plugins_with_scope(
 }
 
 pub(crate) async fn admin_install_plugin(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plugin_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -213,9 +213,9 @@ pub(crate) async fn admin_install_plugin(
         .install(&plugin_id)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PLUGIN_INSTALLED",
         Some("plugin"),
         Some(&plugin_id),
@@ -234,7 +234,7 @@ pub(crate) async fn admin_install_plugin(
 }
 
 pub(crate) async fn admin_update_plugin(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plugin_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -244,9 +244,9 @@ pub(crate) async fn admin_update_plugin(
         .update(&plugin_id)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PLUGIN_UPDATED",
         Some("plugin"),
         Some(&plugin_id),
@@ -257,7 +257,7 @@ pub(crate) async fn admin_update_plugin(
 }
 
 pub(crate) async fn admin_uninstall_plugin(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plugin_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -272,9 +272,9 @@ pub(crate) async fn admin_uninstall_plugin(
         .uninstall(&plugin_id)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PLUGIN_UNINSTALLED",
         Some("plugin"),
         Some(&plugin_id),
@@ -293,7 +293,7 @@ pub(crate) struct PluginEnabledRequest {
 }
 
 pub(crate) async fn admin_update_plugin_enabled(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plugin_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -318,9 +318,9 @@ pub(crate) async fn admin_update_plugin_enabled(
     if is_media_probe && request.enabled {
         state.strm_probe().schedule_configured_jobs_when_available();
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         if request.enabled {
             "PLUGIN_ENABLED"
         } else {
@@ -342,7 +342,7 @@ pub(crate) struct PluginConfigRequest {
 }
 
 pub(crate) async fn admin_update_plugin_config(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plugin_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -373,9 +373,9 @@ pub(crate) async fn admin_update_plugin_config(
     {
         state.strm_probe().schedule_configured_jobs_when_available();
     }
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PLUGIN_CONFIG_UPDATED",
         Some("plugin"),
         Some(&plugin_id),
@@ -399,7 +399,7 @@ async fn configured_media_info_library_ids(plugins: &PluginService) -> Option<Ve
 }
 
 pub(crate) async fn admin_upload_plugin_config_image(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path((plugin_id, field_key)): Path<(String, String)>,
     State(state): State<ReadyAppState>,
@@ -410,9 +410,9 @@ pub(crate) async fn admin_upload_plugin_config_image(
         .upload_login_background_image(&plugin_id, &field_key, &body)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "PLUGIN_CONFIG_UPDATED",
         Some("plugin"),
         Some(&plugin_id),
@@ -566,7 +566,7 @@ pub(crate) fn plugin_page_json(page: &PluginPage) -> Value {
 }
 
 pub(crate) async fn admin_run_plugin(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(plugin_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -582,9 +582,9 @@ pub(crate) async fn admin_run_plugin(
         .first()
         .map(|job| job.operation_id.clone())
         .unwrap_or_default();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "STRM_PROBE_STARTED",
         Some("strm_probe_operation"),
         Some(&operation_id),

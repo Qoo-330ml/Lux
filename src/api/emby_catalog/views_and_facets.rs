@@ -660,22 +660,16 @@ pub(in super::super) async fn emby_visible_library_items(
         .cloned()
         .collect::<Vec<_>>();
     let user_id = principal.user_id_string();
-    let (views, child_counts, order) = tokio::try_join!(
+    let ((views, order), child_counts) = tokio::try_join!(
         async {
             libraries
-                .list_libraries_for_user(&user_id, principal.is_admin, &order_scope)
+                .list_libraries_and_order_for_user(&user_id, principal.is_admin, &order_scope)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         },
         async {
             catalog
                 .count_library_root_items(&accessible_library_ids)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-        },
-        async {
-            libraries
-                .saved_library_order_for_user(&user_id, principal.is_admin, &order_scope)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         },

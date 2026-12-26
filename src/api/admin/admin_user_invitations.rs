@@ -72,7 +72,7 @@ async fn admin_list_user_invitations(
 }
 
 async fn admin_create_user_invitation(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateAdminUserInvitationRequest>,
@@ -82,7 +82,7 @@ async fn admin_create_user_invitation(
         .config_dir
         .as_deref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let created_by_user_id = admin_invitation_creator(&headers, &state).await;
+    let created_by_user_id = actor.user_id_string();
     let created = create_user_invitation(
         database,
         config_dir,
@@ -96,9 +96,9 @@ async fn admin_create_user_invitation(
     .await
     .api_err(&headers)?;
     let invitation_id = created.invitation.id.clone();
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_INVITATION_CREATED",
         Some("user_invitation"),
         Some(&invitation_id),
@@ -116,7 +116,7 @@ async fn admin_create_user_invitation(
 }
 
 async fn admin_revoke_user_invitation(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(invitation_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -125,9 +125,9 @@ async fn admin_revoke_user_invitation(
     revoke_user_invitation(database, &invitation_id, current_unix_time())
         .await
         .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_INVITATION_REVOKED",
         Some("user_invitation"),
         Some(&invitation_id),
@@ -138,7 +138,7 @@ async fn admin_revoke_user_invitation(
 }
 
 async fn admin_resend_user_invitation(
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     Path(invitation_id): Path<String>,
     State(state): State<ReadyAppState>,
@@ -156,9 +156,9 @@ async fn admin_resend_user_invitation(
     )
     .await
     .api_err(&headers)?;
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "USER_INVITATION_RESEND_QUEUED",
         Some("user_invitation"),
         Some(&invitation_id),
@@ -166,20 +166,6 @@ async fn admin_resend_user_invitation(
     )
     .await;
     Ok((StatusCode::ACCEPTED, Json(json!({ "emailQueued": true }))))
-}
-
-async fn admin_invitation_creator(headers: &HeaderMap, state: &ReadyAppState) -> Option<String> {
-    if lux_api_key_from_headers(headers).is_some() {
-        return None;
-    }
-    let session_token = request_cookie(headers, "lux_session")?;
-    state
-        .auth()
-        .resolve(&session_token)
-        .await
-        .ok()
-        .flatten()
-        .map(|session| session.user.id.to_string())
 }
 
 fn invitation_json(invitation: &crate::storage::StoredUserInvitation) -> Value {

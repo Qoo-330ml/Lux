@@ -1,10 +1,52 @@
 use super::*;
 
+/// Authenticated administrator identity captured during request extraction so handlers can record
+/// audit events and check access scopes without re-running session/token authentication against the
+/// database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuditActor {
+    pub(crate) user_id: Option<crate::domain::ids::UserId>,
+    pub(crate) username_normalized: Option<String>,
+    pub(crate) is_admin: bool,
+    pub(crate) is_shared_admin_api_key: bool,
+}
+
+impl AuditActor {
+    pub(crate) fn from_user(user: &UserRecord) -> Self {
+        Self {
+            user_id: Some(user.id),
+            username_normalized: Some(user.username_normalized.clone()),
+            is_admin: user.is_admin,
+            is_shared_admin_api_key: false,
+        }
+    }
+
+    pub(crate) fn shared_admin_api_key() -> Self {
+        Self {
+            user_id: None,
+            username_normalized: None,
+            is_admin: true,
+            is_shared_admin_api_key: true,
+        }
+    }
+
+    pub(crate) fn user_id_string(&self) -> Option<String> {
+        self.user_id.map(|id| id.to_string())
+    }
+
+    pub(crate) fn access_principal(&self) -> AccessPrincipal {
+        match self.user_id {
+            Some(user_id) => AccessPrincipal::new(user_id, self.is_admin),
+            None => AccessPrincipal::server_admin(None),
+        }
+    }
+}
+
 pub(crate) async fn require_admin(
     headers: &HeaderMap,
     state: &ReadyAppState,
     require_csrf: bool,
-) -> Result<(), Box<Response>> {
+) -> Result<AuditActor, Box<Response>> {
     match users::resolve_web_principal_for_request(headers, state).await? {
         users::ResolvedWebPrincipal::SharedAdminApiKey(principal) => {
             if !principal.can_manage_server() {
@@ -18,7 +60,7 @@ pub(crate) async fn require_admin(
                     .into_response(),
                 ));
             }
-            Ok(())
+            Ok(AuditActor::shared_admin_api_key())
         }
         users::ResolvedWebPrincipal::ClientTokenUser { user, .. } => {
             if !user.can_manage_server {
@@ -32,7 +74,7 @@ pub(crate) async fn require_admin(
                     .into_response(),
                 ));
             }
-            Ok(())
+            Ok(AuditActor::from_user(&user))
         }
         users::ResolvedWebPrincipal::CookieSession { session, .. } => {
             if !session.user.can_manage_server {
@@ -49,7 +91,7 @@ pub(crate) async fn require_admin(
             if require_csrf {
                 users::verify_web_csrf_header(headers, state.auth(), &session)?;
             }
-            Ok(())
+            Ok(AuditActor::from_user(&session.user))
         }
     }
 }
@@ -58,7 +100,7 @@ pub(crate) async fn require_admin_web_session(
     headers: &HeaderMap,
     state: &ReadyAppState,
     require_csrf: bool,
-) -> Result<(), Box<Response>> {
+) -> Result<AuditActor, Box<Response>> {
     if users::has_client_token(headers) {
         return Err(Box::new(
             api_error(

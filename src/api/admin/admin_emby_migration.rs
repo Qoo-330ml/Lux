@@ -75,15 +75,22 @@ pub(crate) async fn admin_list_emby_migration_source_users(
 }
 
 pub(crate) async fn admin_create_emby_migration(
-    WebUser(actor): WebUser,
-    _admin: AdminCsrfUser,
+    AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateMigrationRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let actor_user_id = actor.user_id_string().ok_or_else(|| {
+        ApiError::new(
+            &headers,
+            StatusCode::UNAUTHORIZED,
+            lux::ApiErrorCode::AuthenticationRequired,
+            "需要用户身份",
+        )
+    })?;
     let service = state.emby_migration().clone();
     let job = service
-        .create_job(&actor.id.to_string(), request)
+        .create_job(&actor_user_id, request)
         .await
         .api_err(&headers)?;
     let job_id = job.id.clone();
@@ -91,9 +98,9 @@ pub(crate) async fn admin_create_emby_migration(
         service.clone(),
         job_id.clone(),
     );
-    record_audit_event(
+    record_audit_event_for_actor(
         &state,
-        &headers,
+        &actor,
         "EMBY_MIGRATION_CREATED",
         Some("emby_migration_job"),
         Some(&job_id),

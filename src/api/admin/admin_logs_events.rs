@@ -12,69 +12,43 @@ pub(crate) struct AdminLogExportQuery {
     pub(crate) from: Option<String>,
     pub(crate) to: Option<String>,
 }
-pub(crate) async fn record_audit_event(
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingAuditEvent<'a> {
+    pub(crate) event_type: &'a str,
+    pub(crate) target_type: Option<&'a str>,
+    pub(crate) target_id: Option<&'a str>,
+    pub(crate) metadata_json: &'a str,
+}
+
+/// Persists one admin audit event using the already-authenticated [`AuditActor`], avoiding any
+/// redundant session/token/blacklist database lookup after extractor authentication.
+pub(crate) async fn record_audit_event_for_actor(
     state: &ReadyAppState,
-    headers: &HeaderMap,
+    actor: &AuditActor,
     event_type: &str,
     target_type: Option<&str>,
     target_id: Option<&str>,
     metadata_json: &str,
 ) {
-    let (actor_user_id, actor_username, metadata_json) = if let Some(candidate) =
-        lux_api_key_from_headers(headers)
-        && state
-            .admin_api_key()
-            .resolve_principal(&candidate)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        (None, None, audit_metadata_for_shared_api_key(metadata_json))
-    } else if let Some(token) = users::lux_user_token_from_headers(headers) {
-        let client_ip = crate::api::legacy::request_access_ip(headers, state)
-            .await
-            .ok()
-            .flatten();
-        let Ok(Some(user)) = state
-            .emby_auth()
-            .resolve_token_with_ip(&token, client_ip)
-            .await
-        else {
-            return;
-        };
-        (
-            Some(user.id.to_string()),
-            Some(user.username_normalized),
-            metadata_json.to_owned(),
-        )
-    } else {
-        let auth = state.auth();
-        let Some(session_token) = request_cookie(headers, "lux_session") else {
-            return;
-        };
-        let Ok(Some(session)) = auth.resolve(&session_token).await else {
-            return;
-        };
-        (
-            Some(session.user.id.to_string()),
-            Some(session.user.username_normalized.clone()),
-            metadata_json.to_owned(),
-        )
-    };
     let Some(config_dir) = state.config_dir.as_deref() else {
         return;
+    };
+    let actor_user_id = actor.user_id_string();
+    let metadata_json = if actor.is_shared_admin_api_key {
+        std::borrow::Cow::Owned(audit_metadata_for_shared_api_key(metadata_json))
+    } else {
+        std::borrow::Cow::Borrowed(metadata_json)
     };
     let event_id = Uuid::now_v7().to_string();
     match crate::observability::logs::LogStore::new(config_dir)
         .append_audit_event(crate::observability::logs::NewAuditLogEvent {
             id: &event_id,
             actor_user_id: actor_user_id.as_deref(),
-            actor_username: actor_username.as_deref(),
+            actor_username: actor.username_normalized.as_deref(),
             event_type,
             target_type,
             target_id,
-            metadata_json: &metadata_json,
+            metadata_json: metadata_json.as_ref(),
         })
         .await
     {
@@ -87,6 +61,181 @@ pub(crate) async fn record_audit_event(
             "failed to persist admin audit event"
         ),
     }
+}
+
+/// Persists a batch of admin audit events for an already-authenticated [`AuditActor`] in a single
+/// blocking log append and publishes one [`AdminEventScope`] notification per affected scope.
+pub(crate) async fn record_audit_events_batch(
+    state: &ReadyAppState,
+    actor: &AuditActor,
+    events: &[PendingAuditEvent<'_>],
+) {
+    if events.is_empty() {
+        return;
+    }
+    if events.len() == 1 {
+        let event = events[0];
+        record_audit_event_for_actor(
+            state,
+            actor,
+            event.event_type,
+            event.target_type,
+            event.target_id,
+            event.metadata_json,
+        )
+        .await;
+        return;
+    }
+    let Some(config_dir) = state.config_dir.as_deref() else {
+        return;
+    };
+    let actor_user_id = actor.user_id_string();
+    let actor_username = actor.username_normalized.as_deref();
+    let created_at = time::OffsetDateTime::now_utc();
+    let timestamp = created_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| created_at.unix_timestamp().to_string());
+    let created_at_unix = created_at.unix_timestamp();
+
+    let mut payload = Vec::with_capacity(events.len().saturating_mul(256));
+    let mut scopes = Vec::with_capacity(4);
+    for event in events {
+        let metadata_raw = if actor.is_shared_admin_api_key {
+            std::borrow::Cow::Owned(audit_metadata_for_shared_api_key(event.metadata_json))
+        } else {
+            std::borrow::Cow::Borrowed(event.metadata_json)
+        };
+        let metadata = serde_json::from_str::<Value>(metadata_raw.as_ref())
+            .map(crate::observability::logs::redact_sensitive_log_values)
+            .unwrap_or_else(|_| json!({ "invalid": true }));
+        let event_id = Uuid::now_v7().to_string();
+        let record = crate::observability::logs::redact_sensitive_log_values(json!({
+            "recordType": "admin_audit_event",
+            "id": event_id,
+            "actorUserId": actor_user_id.as_deref(),
+            "actorUsername": actor_username,
+            "eventType": event.event_type,
+            "targetType": event.target_type,
+            "targetId": event.target_id,
+            "metadata": metadata,
+            "timestamp": timestamp,
+            "createdAt": created_at_unix,
+        }));
+        match serde_json::to_writer(&mut payload, &record) {
+            Ok(()) => payload.push(b'\n'),
+            Err(error) => {
+                tracing::error!(
+                    event_type = event.event_type,
+                    %error,
+                    "failed to serialize admin audit event batch entry"
+                );
+                return;
+            }
+        }
+        let scope = admin_event_scope_for_audit(event.event_type);
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+
+    let store = crate::observability::logs::LogStore::new(config_dir);
+    let mut writer = store.writer();
+    let first_attempt = tokio::task::spawn_blocking(move || {
+        match std::io::Write::write_all(&mut writer, &payload) {
+            Ok(()) => Ok(()),
+            Err(error) => Err((error, payload)),
+        }
+    })
+    .await;
+
+    let result = match first_attempt {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err((error, payload))) if error.kind() == std::io::ErrorKind::NotConnected => {
+            match crate::observability::logs::LogStore::open(config_dir).await {
+                Ok(opened) => {
+                    let mut writer = opened.writer();
+                    tokio::task::spawn_blocking(move || {
+                        std::io::Write::write_all(&mut writer, &payload)
+                    })
+                    .await
+                    .map_err(|error| {
+                        std::io::Error::other(format!("审计日志批量写入任务失败: {error}"))
+                    })
+                    .and_then(|inner| inner)
+                }
+                Err(open_error) => Err(open_error),
+            }
+        }
+        Ok(Err((error, _))) => Err(error),
+        Err(error) => Err(std::io::Error::other(format!(
+            "审计日志批量写入任务失败: {error}"
+        ))),
+    };
+
+    match result {
+        Ok(()) => {
+            for scope in scopes {
+                state.admin_events.publish(scope);
+            }
+        }
+        Err(error) => tracing::error!(
+            batch_size = events.len(),
+            error_kind = ?error.kind(),
+            "failed to persist admin audit event batch"
+        ),
+    }
+}
+
+pub(crate) async fn record_audit_event(
+    state: &ReadyAppState,
+    headers: &HeaderMap,
+    event_type: &str,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    metadata_json: &str,
+) {
+    let actor = if let Some(candidate) = lux_api_key_from_headers(headers)
+        && state
+            .admin_api_key()
+            .resolve_principal(&candidate)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        AuditActor::shared_admin_api_key()
+    } else if let Some(token) = users::lux_user_token_from_headers(headers) {
+        let client_ip = crate::api::legacy::request_access_ip(headers, state)
+            .await
+            .ok()
+            .flatten();
+        let Ok(Some(user)) = state
+            .emby_auth()
+            .resolve_token_with_ip(&token, client_ip)
+            .await
+        else {
+            return;
+        };
+        AuditActor::from_user(&user)
+    } else {
+        let auth = state.auth();
+        let Some(session_token) = request_cookie(headers, "lux_session") else {
+            return;
+        };
+        let Ok(Some(session)) = auth.resolve(&session_token).await else {
+            return;
+        };
+        AuditActor::from_user(&session.user)
+    };
+    record_audit_event_for_actor(
+        state,
+        &actor,
+        event_type,
+        target_type,
+        target_id,
+        metadata_json,
+    )
+    .await;
 }
 
 pub(crate) fn audit_metadata_for_shared_api_key(metadata_json: &str) -> String {
@@ -353,20 +502,24 @@ pub(crate) async fn admin_export_logs(
         .config_dir
         .as_deref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let export = export_logs(config_dir, range).await.api_err(&headers)?;
-    let (content_type, filename, contents) = match export {
-        LogExport::Daily { contents, filename } => ("application/x-ndjson", filename, contents),
-        LogExport::Archive { contents, filename } => ("application/zip", filename, contents),
-    };
+    let (content_type, filename, content_length, reader) =
+        LogExport::open_stream(config_dir, range)
+            .await
+            .api_err(&headers)?;
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", content_type)
+        .header("Content-Length", content_length)
         .header(
             "Content-Disposition",
             format!("attachment; filename=\"{filename}\""),
         )
         .header("Cache-Control", "no-store")
-        .body(Body::from(contents))
+        .body(crate::api::buffered_reader_body(
+            reader,
+            content_length,
+            crate::api::MEDIA_STREAM_BUFFER_BYTES,
+        ))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
@@ -670,5 +823,109 @@ mod playback_item_title_tests {
             playback_item_display_title("SERIES", "Show", None, None, None),
             "Show"
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_actor_batch_tests {
+    use super::*;
+
+    use crate::{
+        api::AppState,
+        application::setup::SetupService,
+        auth::{emby::EmbyAuthService, sessions::WebAuthService},
+        config::Config,
+        storage::Database,
+    };
+
+    #[tokio::test]
+    async fn audit_actor_and_batch_persist_events_with_single_scope_notification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let setup = SetupService::new(database.clone())?;
+        let admin = setup
+            .complete("AuditAdmin", "Audit Admin", "audit-password")
+            .await?;
+        let auth = WebAuthService::new(database.clone())?;
+        let emby_auth = EmbyAuthService::new(database.clone())?;
+        let state = AppState::ready(config, database, setup, auth, emby_auth)
+            .as_ready()
+            .ok_or("expected ready app state")?;
+        let mut receiver = state.admin_events.subscribe();
+
+        // Single user-actor audit event (no header re-auth needed).
+        let user_actor = AuditActor::from_user(&admin);
+        record_audit_event_for_actor(
+            &state,
+            &user_actor,
+            "SETTINGS_UPDATED",
+            Some("settings"),
+            None,
+            "{}",
+        )
+        .await;
+        assert!(matches!(receiver.try_recv(), Ok(AdminEventScope::Settings)));
+
+        // Batch of 3 user events + shared API key metadata tagging writes in one pass and emits
+        // only ONE Users scope notification.
+        let api_key_actor = AuditActor::shared_admin_api_key();
+        let batch = [
+            PendingAuditEvent {
+                event_type: "USER_DISABLED",
+                target_type: Some("user"),
+                target_id: Some("u-1"),
+                metadata_json: r#"{"batch":true}"#,
+            },
+            PendingAuditEvent {
+                event_type: "USER_DISABLED",
+                target_type: Some("user"),
+                target_id: Some("u-2"),
+                metadata_json: r#"{"batch":true,"token":"must-redact"}"#,
+            },
+            PendingAuditEvent {
+                event_type: "USER_DISABLED",
+                target_type: Some("user"),
+                target_id: Some("u-3"),
+                metadata_json: r#"{"batch":true}"#,
+            },
+        ];
+        record_audit_events_batch(&state, &api_key_actor, &batch).await;
+        assert!(matches!(receiver.try_recv(), Ok(AdminEventScope::Users)));
+        assert!(
+            receiver.try_recv().is_err(),
+            "batch audit write should emit only one broadcast per distinct AdminEventScope"
+        );
+
+        let (total, events) = crate::observability::logs::LogStore::new(&config_dir)
+            .list_audit_events(0, 10)
+            .await?;
+        assert_eq!(total, 4);
+        assert_eq!(events.len(), 4);
+        let settings_event = events
+            .iter()
+            .find(|event| event.event_type == "SETTINGS_UPDATED")
+            .ok_or("missing SETTINGS_UPDATED event")?;
+        assert_eq!(
+            settings_event.actor_user_id.as_deref(),
+            Some(admin.id.to_string().as_str())
+        );
+        assert_eq!(settings_event.actor_username.as_deref(), Some("auditadmin"));
+
+        let redacted_event = events
+            .iter()
+            .find(|event| event.target_id.as_deref() == Some("u-2"))
+            .ok_or("missing u-2 batch audit event")?;
+        assert_eq!(redacted_event.actor_user_id, None);
+        let metadata: Value = serde_json::from_str(&redacted_event.metadata_json)?;
+        assert_eq!(metadata["auth"], "admin_api_key");
+        assert_eq!(metadata["token"], "[REDACTED]");
+        assert!(!redacted_event.metadata_json.contains("must-redact"));
+        Ok(())
     }
 }
