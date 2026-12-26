@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ContinueWatchingRail, MediaCard, MediaRail, posterUrlWithFallback, recentPlaybackLabel } from "../src/features/home/media";
+import { ContinueWatchingRail, LibraryCard, MediaCard, MediaRail, posterUrlWithFallback, recentPlaybackLabel } from "../src/features/home/media";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -407,5 +407,44 @@ describe("ContinueWatchingRail", () => {
 
     expect(container.querySelector("section")).toBeNull();
     expect(container.textContent).toBe("");
+  });
+
+  it("renders a single tile title on the homepage global collection card without duplicating the mosaic title", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const collectionLibrary = {
+      id: GLOBAL_COLLECTION_LIBRARY_ID,
+      name: "合集",
+      kind: "MIXED" as const,
+      itemCount: 12,
+    };
+
+    act(() => {
+      root.render(
+        <TestQueryProvider>
+          <MemoryRouter>
+            <LibraryCard library={collectionLibrary} />
+          </MemoryRouter>
+        </TestQueryProvider>,
+      );
+    });
+
+    expect(container.querySelector(".lux-library-tile-overlay strong")?.textContent).toBe("合集");
+    expect(container.querySelector(".lux-global-collection-library-cover")).not.toBeNull();
+    expect(container.querySelector(".lux-global-collection-library-cover-title")).toBeNull();
+
+    act(() => {
+      root.render(
+        <TestQueryProvider>
+          <MemoryRouter>
+            <LibraryCard library={collectionLibrary} variant="gallery" />
+          </MemoryRouter>
+        </TestQueryProvider>,
+      );
+    });
+
+    expect(container.querySelector(".lux-library-tile-overlay")).toBeNull();
+    expect(container.querySelector(".lux-global-collection-library-cover-title strong")?.textContent).toBe("合集");
   });
 });

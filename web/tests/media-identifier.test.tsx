@@ -99,4 +99,31 @@ describe("MediaIdentifier", () => {
     await act(async () => replaceButton?.click());
     expect(select).toHaveBeenCalledWith("item-1", "candidate-1", "refreshUnlocked");
   });
+
+  it("validates integer year bounds before searching candidates", async () => {
+    vi.spyOn(api, "adminItemCandidates").mockResolvedValue({ items: [], total: 0 });
+    const search = vi.spyOn(api, "searchAdminItemCandidates");
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaIdentifier item={{ id: "item-1", title: "示例电影" }} onClose={vi.fn()} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    await act(async () => {
+      const year = container.querySelector<HTMLInputElement>("#identify-year");
+      if (year) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setValue?.call(year, "2020.5");
+        year.dispatchEvent(new Event("input", { bubbles: true }));
+        year.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      container.querySelector<HTMLFormElement>(".lux-identifier-search")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(search).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("1800 到 2200 之间的整数");
+  });
 });

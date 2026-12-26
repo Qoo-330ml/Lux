@@ -137,6 +137,46 @@ describe("MediaDanmakuDialog", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
     expect(search).toHaveBeenCalledWith("movie-1", { query: "示例电影", sourceId: undefined });
-    expect(container.querySelector("[role=dialog]")).not.toBeNull();
+    expect(document.body.querySelector("[role=dialog]")).not.toBeNull();
+  });
+
+  it("ignores out-of-order search responses when a newer query resolves first", async () => {
+    let resolveFirst!: (value: { supported: boolean; items: Array<{ animeId: string; animeTitle: string; episodes: Array<{ episodeId: string; title: string }> }> }) => void;
+    let resolveSecond!: (value: { supported: boolean; items: Array<{ animeId: string; animeTitle: string; episodes: Array<{ episodeId: string; title: string }> }> }) => void;
+    vi.spyOn(api, "manualDanmakuSearch")
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaDanmakuDialog item={{ id: "movie-1", itemType: "MOVIE", title: "旧关键词" }} onClose={() => undefined} />);
+    });
+
+    await act(async () => {
+      const input = container.querySelector<HTMLInputElement>("#danmaku-query-movie-1");
+      if (input) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setValue?.call(input, "新关键词");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      container.querySelector<HTMLFormElement>(".lux-danmaku-search")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    await act(async () => {
+      resolveSecond({ supported: true, items: [{ animeId: "new", animeTitle: "新结果", episodes: [] }] });
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("新结果");
+
+    await act(async () => {
+      resolveFirst({ supported: true, items: [{ animeId: "old", animeTitle: "旧结果", episodes: [] }] });
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("新结果");
+    expect(container.textContent).not.toContain("旧结果");
   });
 });

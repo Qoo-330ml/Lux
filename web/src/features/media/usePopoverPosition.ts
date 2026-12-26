@@ -6,6 +6,7 @@ export type PopoverViewport = { width: number; height: number };
 
 type UsePopoverPositionOptions = {
   open: boolean;
+  repositionKey?: unknown;
   onClose: () => void;
   isInside?: (target: Node) => boolean;
   closeOnResize?: boolean;
@@ -53,7 +54,7 @@ export function usePopoverPosition(options: UsePopoverPositionOptions) {
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [options.open, updatePosition]);
+  }, [options.open, options.repositionKey, updatePosition]);
 
   useEffect(() => {
     if (!options.open) return undefined;

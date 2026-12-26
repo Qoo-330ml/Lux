@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { MediaItem, MediaSource, MediaStream } from "../../lib/api/types";
 import { LuxSelect } from "../../components/ui";
 import { defaultStreamIndex, streamsOfType, versionSelectableSources, sourceLabel, streamLabel } from "./media-source";
@@ -24,11 +24,26 @@ export function MediaSourceProvider({ item, requestedSourceId, children }: { ite
     ?? sources[0];
   const [selectedAudioStreamIndex, setSelectedAudioStreamIndex] = useState(() => defaultStreamIndex(source, "AUDIO"));
   const [selectedSubtitleStreamIndex, setSelectedSubtitleStreamIndex] = useState(() => defaultStreamIndex(source, "SUBTITLE"));
+  const prevSourceIdRef = useRef(source?.id);
   useEffect(() => { setSelectedSourceId(requestedSourceId); }, [requestedSourceId]);
   useEffect(() => {
-    setSelectedAudioStreamIndex(defaultStreamIndex(source, "AUDIO"));
-    setSelectedSubtitleStreamIndex(defaultStreamIndex(source, "SUBTITLE"));
-  }, [source?.id]);
+    const sourceChanged = prevSourceIdRef.current !== source?.id;
+    prevSourceIdRef.current = source?.id;
+    const audioStreams = streamsOfType(source, "AUDIO");
+    const subtitleStreams = streamsOfType(source, "SUBTITLE");
+    setSelectedAudioStreamIndex((current) => {
+      if (sourceChanged || !current || !audioStreams.some((stream) => String(stream.index) === current)) {
+        return defaultStreamIndex(source, "AUDIO");
+      }
+      return current;
+    });
+    setSelectedSubtitleStreamIndex((current) => {
+      if (sourceChanged || !current || !subtitleStreams.some((stream) => String(stream.index) === current)) {
+        return defaultStreamIndex(source, "SUBTITLE");
+      }
+      return current;
+    });
+  }, [source?.id, source?.streams]);
   const value = useMemo(() => ({
     sources, source, selectedAudioStreamIndex, selectedSubtitleStreamIndex,
     onSelect: setSelectedSourceId, onAudioSelect: setSelectedAudioStreamIndex, onSubtitleSelect: setSelectedSubtitleStreamIndex,

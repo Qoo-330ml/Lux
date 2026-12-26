@@ -64,7 +64,8 @@ describe("MediaActionMenu", () => {
 
     const actions = [...document.body.querySelectorAll<HTMLElement>("[role=menuitem]")]
       .map((element) => element.textContent?.replace(/\s+/g, " ").trim());
-    expect(actions).toEqual(["下载", "下载到…", "编辑元数据", "编辑图像", "编辑字幕", "删除", "元数据匹配", "刷新元数据", "扫描所在文件夹", "锁定元数据", "解锁元数据"]);
+    expect(actions).toEqual(["下载", "编辑元数据", "编辑图像", "编辑字幕", "删除", "元数据匹配", "刷新元数据", "扫描所在文件夹", "锁定元数据", "解锁元数据"]);
+    expect(document.body.querySelector("[data-action=download-to]")).toBeNull();
     expect(document.body.querySelector<HTMLAnchorElement>("[data-action=download]")?.getAttribute("href"))
       .toBe("/api/v1/items/item-1/download?sourceId=source-4k");
 
@@ -406,5 +407,36 @@ describe("MediaActionMenu", () => {
 
     await act(async () => item?.click());
     expect(onManageMergeSources).toHaveBeenCalledOnce();
+  });
+
+  it("hides download for container items and when canDownload is false, and hides the trigger when no actions remain", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <MediaActionMenu
+            item={{ id: "series-1", title: "示例剧集", itemType: "SERIES" }}
+            onEditMetadata={() => undefined}
+          />
+        </MemoryRouter>,
+      );
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-media-actions-trigger")?.click());
+    expect(document.body.querySelector("[data-action=download]")).toBeNull();
+
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <MediaActionMenu
+            item={{ id: "movie-1", title: "示例电影", itemType: "MOVIE" }}
+            canDownload={false}
+          />
+        </MemoryRouter>,
+      );
+    });
+    expect(container.querySelector(".lux-media-actions-trigger")).toBeNull();
   });
 });

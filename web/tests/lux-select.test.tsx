@@ -128,4 +128,36 @@ describe("LuxSelect", () => {
     expect(onChange).toHaveBeenCalledWith(["first", "second"]);
     expect(trigger?.getAttribute("aria-expanded")).toBe("true");
   });
+
+  it("stops Escape propagation, closes when disabled, and toggles cleanly from a wrapping label", async () => {
+    const parentKeyDown = vi.fn();
+    const renderSelect = (disabled = false) => root.render(
+      <div onKeyDown={parentKeyDown}>
+        <label>
+          <span>语言</span>
+          <LuxSelect
+            disabled={disabled}
+            value="zh-CN"
+            options={[{ value: "zh-CN", label: "简体中文" }, { value: "en-US", label: "English" }]}
+            onChange={vi.fn()}
+            aria-label="语言"
+          />
+        </label>
+      </div>,
+    );
+
+    await act(async () => renderSelect(false));
+    const trigger = container.querySelector<HTMLButtonElement>("[role='combobox']")!;
+    await act(async () => trigger.click());
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+
+    await act(async () => trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(parentKeyDown).not.toHaveBeenCalled();
+
+    await act(async () => trigger.click());
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => renderSelect(true));
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  });
 });

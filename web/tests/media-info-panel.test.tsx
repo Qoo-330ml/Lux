@@ -63,6 +63,88 @@ describe("MediaInfoPanel stream details", () => {
     expect(text).toContain("帧率24 fps");
     expect(text).toContain("码率36.92 Mbps");
     expect(text).toContain("布局7.1");
+    expect(text).toContain("音质无损高清");
     expect(text).toContain("PGSSUB");
+    expect(text).toContain("中文 (简体)");
+  });
+
+  it("accurately labels lossy audio, plain DTS, Traditional/generic Chinese subtitles, and handles clipboard failures safely", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MediaInfoPanel
+          source={{
+            id: "source-2",
+            sourceKind: "STRM_URL",
+            externalUrl: "https://media.example.invalid/video.mkv",
+            streams: [
+              {
+                index: 0,
+                type: "AUDIO",
+                codec: "aac",
+                language: "eng",
+                details: { Channels: 2, SampleRate: "48000", BitRate: 192_000 },
+              },
+              {
+                index: 1,
+                type: "AUDIO",
+                codec: "dts",
+                language: "eng",
+                title: "DTS 5.1",
+                details: { Channels: 6, SampleRate: "48000", BitRate: 1_536_000 },
+              },
+              {
+                index: 2,
+                type: "SUBTITLE",
+                codec: "subrip",
+                language: "zh-TW",
+                title: "繁體字幕",
+              },
+              {
+                index: 3,
+                type: "SUBTITLE",
+                codec: "subrip",
+                language: "chi",
+              },
+            ],
+          }}
+        />,
+      );
+    });
+
+    const cards = Array.from(container.querySelectorAll(".lux-media-stream-card"));
+    expect(cards[0]?.textContent).not.toContain("无损高清");
+    expect(cards[1]?.textContent).toContain("DTS");
+    expect(cards[1]?.textContent).not.toContain("DTS-HD MA");
+    expect(cards[1]?.textContent).not.toContain("无损高清");
+    expect(cards[2]?.textContent).toContain("中文 (繁体)");
+    expect(cards[3]?.textContent).toContain("语言中文");
+    expect(cards[3]?.textContent).not.toContain("中文 (简体)");
+
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new Error("insecure origin")) },
+    });
+    const originalExecCommand = document.execCommand;
+    document.execCommand = () => false;
+
+    try {
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>(".lux-media-details-toggle")?.click();
+      });
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>(".lux-media-address-copy")?.click();
+        await Promise.resolve();
+      });
+      expect(container.querySelector(".lux-media-address-copy")?.textContent).toBe("复制失败");
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      document.execCommand = originalExecCommand;
+    }
   });
 });

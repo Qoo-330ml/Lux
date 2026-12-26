@@ -25,6 +25,8 @@ export type MediaMergeSourcesDialogProps = {
 
 export function MediaMergeSourcesDialog({ item, onClose }: MediaMergeSourcesDialogProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const queryClient = useQueryClient();
   const [confirmingId, setConfirmingId] = useState<string>();
   const [notice, setNotice] = useState<string>();
@@ -45,24 +47,33 @@ export function MediaMergeSourcesDialog({ item, onClose }: MediaMergeSourcesDial
         queryClient.invalidateQueries({ queryKey: queryKeys.adminItemMerges(item.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.libraries }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.libraryRoot }),
         queryClient.invalidateQueries({ queryKey: queryKeys.home }),
       ]);
     },
   });
 
+  const pendingRef = useRef(unmerge.isPending);
+  pendingRef.current = unmerge.isPending;
+
   useEffect(() => {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (!unmerge.isPending && event.key === "Escape") onClose();
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!pendingRef.current) onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => {
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     };
-  }, [onClose, unmerge.isPending]);
+  }, []);
 
   const activeRecords = (records.data?.records ?? []).filter((record) => record.undoneAt == null);
 

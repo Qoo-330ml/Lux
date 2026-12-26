@@ -197,13 +197,29 @@ describe("usePlayerPlaybackControls", () => {
     expect(video.muted).toBe(true);
   });
 
-  it("applies the playback rate to the element", () => {
+  it("applies the playback rate to the element and reapplies speed/volume/mute on media reload", () => {
     const video = fakeVideo();
     const { state } = mountHarness({ video });
 
-    act(() => state.controls?.changePlaybackRate(1.5));
+    act(() => {
+      state.controls?.changePlaybackRate(1.5);
+      state.controls?.changeVolume(0.4);
+      state.controls?.toggleMute();
+    });
     expect(video.playbackRate).toBe(1.5);
-    expect(state.controls?.playbackRate).toBe(1.5);
+    expect(video.volume).toBe(0.4);
+    expect(video.muted).toBe(true);
+
+    // Simulate the browser resetting element playbackRate on a new media source load.
+    video.playbackRate = 1;
+    video.volume = 1;
+    video.muted = false;
+    act(() => {
+      video.dispatchEvent(new Event("loadedmetadata"));
+    });
+    expect(video.playbackRate).toBe(1.5);
+    expect(video.volume).toBe(0.4);
+    expect(video.muted).toBe(true);
   });
 
   it("toggles fullscreen and picture-in-picture", async () => {
@@ -302,6 +318,33 @@ describe("usePlayerKeyboardShortcuts", () => {
     const { state } = mountHarness({ video, showInfo: false, showSettings: true });
     keydown("Escape");
     expect(state.setShowSettings).toHaveBeenCalledWith(false);
+  });
+
+  it("ignores modifier-key shortcuts, respects Space on focused buttons, and lets Escape close overlays from inputs", () => {
+    const video = fakeVideo({ paused: true });
+    const { state } = mountHarness({ video, showSettings: true });
+
+    keydown("f", { metaKey: true });
+    keydown("k", { ctrlKey: true });
+    keydown("m", { altKey: true });
+    expect(video.play).not.toHaveBeenCalled();
+    expect(state.controls?.isMuted).toBe(false);
+
+    const btn = document.createElement("button");
+    document.body.append(btn);
+    act(() => {
+      btn.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
+    });
+    expect(video.play).not.toHaveBeenCalled();
+    btn.remove();
+
+    const input = document.createElement("input");
+    document.body.append(input);
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(state.setShowSettings).toHaveBeenCalledWith(false);
+    input.remove();
   });
 });
 
@@ -462,15 +505,17 @@ describe("usePlayerTimelineScrubber", () => {
     expect(state.scrubber?.hoverTime).toBeNull();
   });
 
-  it("handles timeline keyboard seeks", () => {
+  it("handles timeline keyboard seeks and stops propagation so window shortcuts do not double-seek", () => {
     const video = fakeVideo({ currentTime: 20 });
     const seek = vi.fn();
     const { state } = mountHarness({ video, runtime: { seek } });
     const scrubber = state.scrubber;
     if (!scrubber) throw new Error("scrubber was not mounted");
 
-    act(() => scrubber.handleTimelineKeyDown({ key: "ArrowRight", preventDefault: vi.fn() } as never));
+    const stopPropagation = vi.fn();
+    act(() => scrubber.handleTimelineKeyDown({ key: "ArrowRight", preventDefault: vi.fn(), stopPropagation } as never));
     expect(seek).toHaveBeenLastCalledWith(25);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
     act(() => scrubber.handleTimelineKeyDown({ key: "Home", preventDefault: vi.fn() } as never));
     expect(seek).toHaveBeenLastCalledWith(0);
     act(() => scrubber.handleTimelineKeyDown({ key: "End", preventDefault: vi.fn() } as never));

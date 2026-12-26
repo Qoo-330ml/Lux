@@ -134,9 +134,10 @@ export const MediaStillsSection = memo(function MediaStillsSection({ itemId, tit
   return <MediaStills images={images.data?.images ?? []} title={title} />;
 });
 
-export const MediaNfoSection = memo(function MediaNfoSection({ item, source }: {
+export const MediaNfoSection = memo(function MediaNfoSection({ item, source, collectionId }: {
   item: MediaItem;
   source?: MediaSource;
+  collectionId?: string;
 }) {
   const originalTitle = item.originalTitle?.trim();
   const series = useSeriesContext();
@@ -144,6 +145,8 @@ export const MediaNfoSection = memo(function MediaNfoSection({ item, source }: {
   const { addedAtLabel } = detailAddedAt(item);
   return <MediaNfoPanel
     details={item.nfo}
+    itemType={item.itemType}
+    collectionId={collectionId}
     originalTitle={originalTitle !== detailTitle ? originalTitle : undefined}
     productionYear={item.productionYear}
     addedAtLabel={addedAtLabel}

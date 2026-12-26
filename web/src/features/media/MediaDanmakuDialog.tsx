@@ -40,12 +40,15 @@ export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: Med
   submittingRef.current = Boolean(submitting);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const searchRequestIdRef = useRef(0);
   const matchable = MATCHABLE_ITEM_TYPES.has(item.itemType ?? "");
   const initialQuery = defaultDanmakuQuery(item);
 
   const runSearch = useCallback(async (value: string) => {
+    const requestId = ++searchRequestIdRef.current;
     const trimmed = value.trim();
     if (!trimmed) {
+      setSearching(false);
       setLoading(false);
       setError("请输入影视名称。");
       return;
@@ -54,14 +57,18 @@ export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: Med
     setError(undefined);
     try {
       const response = await api.manualDanmakuSearch(item.id, { query: trimmed, sourceId });
+      if (requestId !== searchRequestIdRef.current) return;
       setCandidates(response.items ?? []);
       if (!response.supported) setError("当前弹幕插件不支持手动搜索。");
     } catch (cause) {
+      if (requestId !== searchRequestIdRef.current) return;
       setCandidates([]);
       setError(cause instanceof Error ? cause.message : "弹幕候选搜索失败，请重试。");
     } finally {
-      setSearching(false);
-      setLoading(false);
+      if (requestId === searchRequestIdRef.current) {
+        setSearching(false);
+        setLoading(false);
+      }
     }
   }, [item.id, sourceId]);
 
@@ -80,6 +87,7 @@ export function MediaDanmakuDialog({ item, sourceId, onClose, onSubmitted }: Med
       setError("弹幕刮削仅支持电影和分集。");
     }
     return () => {
+      searchRequestIdRef.current += 1;
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
     };

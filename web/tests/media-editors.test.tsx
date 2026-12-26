@@ -54,24 +54,33 @@ describe("media editors", () => {
     expect(update).toHaveBeenCalledWith("item-1", expect.objectContaining({ lockedFields: [] }));
   });
 
-  it("shows seven image types and sends the selected language/source filters to search", async () => {
+  it("shows eight image types including fanart and notifies onSaved when selecting an image", async () => {
     vi.spyOn(api, "itemImages").mockResolvedValue({ images: [] });
     const search = vi.spyOn(api, "searchItemImages").mockResolvedValue({
       images: [{ id: "poster-1", imageType: "POSTER", imageIndex: 0, source: "TMDB", url: "https://image.tmdb.org/poster.jpg" }],
     });
+    const select = vi.spyOn(api, "selectItemImage").mockResolvedValue({
+      image: { id: "img-1", itemId: "item-1", imageType: "POSTER", imageIndex: 0, url: "/api/v1/items/item-1/images/poster" },
+    });
+    const onSaved = vi.fn();
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
 
     await act(async () => {
-      root.render(<MediaImageEditor item={{ id: "item-1", title: "示例电影" }} onClose={() => undefined} />);
+      root.render(<MediaImageEditor item={{ id: "item-1", title: "示例电影" }} onClose={() => undefined} onSaved={onSaved} />);
     });
     await act(async () => await Promise.resolve());
 
-    expect(container.querySelectorAll(".lux-image-type-tabs [role=tab]")).toHaveLength(7);
+    expect(container.querySelectorAll(".lux-image-type-tabs [role=tab]")).toHaveLength(8);
+    expect(container.querySelector("[aria-label='图片来源']")).toBeNull();
     await act(async () => container.querySelector<HTMLButtonElement>(".lux-image-editor-toolbar .lux-button")?.click());
     expect(search).toHaveBeenCalledWith("item-1", { imageType: "POSTER", language: "zh-CN", source: "" });
     expect(container.querySelector<HTMLElement>(".lux-image-result")?.dataset.imageType).toBe("POSTER");
+
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-image-result")?.click());
+    expect(select).toHaveBeenCalledOnce();
+    expect(onSaved).toHaveBeenCalledOnce();
 
     await act(async () => container.querySelectorAll<HTMLButtonElement>(".lux-select-trigger")[0]?.click());
     await act(async () => document.querySelector<HTMLButtonElement>("[role=option][data-value='en-US']")?.click());
@@ -159,7 +168,7 @@ describe("media editors", () => {
     const currentCard = () => container.querySelector<HTMLElement>(".lux-image-current-card");
     expect(currentCard()?.dataset.imageType).toBe("POSTER");
 
-    for (const [label, imageType] of [["徽标", "LOGO"], ["缩略图", "THUMB"], ["横幅图", "BANNER"], ["光盘封面", "DISC"], ["艺术图", "ART"], ["壁纸", "WALLPAPER"]]) {
+    for (const [label, imageType] of [["背景图", "FANART"], ["徽标", "LOGO"], ["缩略图", "THUMB"], ["横幅图", "BANNER"], ["光盘封面", "DISC"], ["艺术图", "ART"], ["壁纸", "WALLPAPER"]]) {
       await act(async () => {
         const tab = [...container.querySelectorAll<HTMLButtonElement>(".lux-image-type-tabs [role=tab]")]
           .find((button) => button.textContent?.includes(label));
@@ -387,5 +396,118 @@ describe("media editors", () => {
     await act(async () => await Promise.resolve());
 
     expect(container.textContent).toContain("当前没有已启用的字幕插件");
+  });
+
+  it("blocks saving metadata when initial load fails and validates integer production years", async () => {
+    const fetchMeta = vi.spyOn(api, "itemMetadata")
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValueOnce({
+        title: "原始标题",
+        originalTitle: "Original Title",
+        overview: "简介",
+        productionYear: 2020,
+        lockedFields: ["originalTitle"],
+      });
+    const update = vi.spyOn(api, "updateItemMetadata").mockResolvedValue({
+      title: "原始标题",
+      lockedFields: ["originalTitle"],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaMetadataEditor item={{ id: "item-1", title: "原始标题" }} onClose={() => undefined} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    const submit = () => container.querySelector<HTMLButtonElement>(".lux-metadata-editor-form button[type='submit']");
+    expect(submit()?.disabled).toBe(true);
+    const retryBtn = [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((btn) => btn.textContent?.includes("重试读取"));
+    expect(retryBtn).not.toBeUndefined();
+
+    await act(async () => retryBtn?.click());
+    await act(async () => await Promise.resolve());
+    expect(fetchMeta).toHaveBeenCalledTimes(2);
+    expect(submit()?.disabled).toBe(false);
+
+    await act(async () => {
+      const year = container.querySelector<HTMLInputElement>("#metadata-productionYear");
+      if (year) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setValue?.call(year, "2020.5");
+        year.dispatchEvent(new Event("input", { bubbles: true }));
+        year.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      container.querySelector<HTMLFormElement>(".lux-metadata-editor-form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(update).not.toHaveBeenCalled();
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("1800 到 2200 之间的整数");
+  });
+
+  it("preserves unsaved subtitle edits across item refreshes and clears candidates when switching plugins", async () => {
+    vi.spyOn(api, "itemSubtitlePlugins").mockResolvedValue({
+      plugins: [
+        { id: "plugin-a", name: "字幕源 A", version: "1.0.0" },
+        { id: "plugin-b", name: "字幕源 B", version: "1.0.0" },
+      ],
+    });
+    vi.spyOn(api, "searchItemSubtitles").mockResolvedValue({
+      pluginId: "plugin-a",
+      candidates: [
+        { id: "cand-1", title: "来自 A 的字幕", language: "zh-CN", format: "srt" },
+      ],
+    });
+    const makeItem = (title: string) => ({
+      id: "item-1",
+      title,
+      mediaSources: [{
+        id: "source-1",
+        isDefault: true,
+        streams: [{ index: 2, type: "SUBTITLE", language: "zho", title: "原字幕", isExternal: true }],
+      }],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MediaSubtitleEditor item={makeItem("电影")} onClose={() => undefined} />);
+    });
+    await act(async () => await Promise.resolve());
+
+    const titleInput = container.querySelector<HTMLInputElement>("#subtitle-title");
+    await act(async () => {
+      if (titleInput) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setValue?.call(titleInput, "未保存字幕名");
+        titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+        titleInput.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+
+    await act(async () => {
+      root.render(<MediaSubtitleEditor item={makeItem("电影（已刷新）")} onClose={() => undefined} />);
+    });
+    expect(container.querySelector<HTMLInputElement>("#subtitle-title")?.value).toBe("未保存字幕名");
+
+    const searchTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      .find((button) => button.textContent?.includes("在线搜索字幕"));
+    await act(async () => searchTab?.click());
+    await act(async () => await Promise.resolve());
+    await act(async () => {
+      container.querySelector<HTMLFormElement>("#subtitle-search-form")?.requestSubmit();
+    });
+    await act(async () => await Promise.resolve());
+    expect(container.textContent).toContain("来自 A 的字幕");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("#subtitle-plugin-select")?.click();
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>("[role=option][data-value='plugin-b']")?.click();
+    });
+    expect(container.textContent).not.toContain("来自 A 的字幕");
   });
 });

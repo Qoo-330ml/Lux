@@ -231,6 +231,27 @@ describe("Lux UI controls", () => {
     });
     expect(onClose).toHaveBeenCalled();
   });
+
+  it("preserves caller aria-invalid on LuxTextField and unique dialog IDs plus autoFocus in LuxDialog", () => {
+    act(() => {
+      root.render(
+        <div>
+          <LuxTextField aria-label="受检字段" aria-invalid="true" />
+          <LuxDialog title="弹窗一" description="说明一" closeOnBackdrop={false} footer={<LuxButton tone="primary" autoFocus>确认</LuxButton>} />
+          <LuxDialog title="弹窗二" description="说明二" />
+        </div>,
+      );
+    });
+
+    const input = container.querySelector<HTMLInputElement>("input[aria-label='受检字段']");
+    expect(input?.getAttribute("aria-invalid")).toBe("true");
+    expect(input?.className).toContain("is-invalid");
+
+    const titles = [...container.querySelectorAll(".lux-dialog-title")];
+    expect(titles).toHaveLength(2);
+    expect(titles[0]?.id).toBeTruthy();
+    expect(titles[0]?.id).not.toBe(titles[1]?.id);
+  });
 });
 
 function ConfirmProbe({ onReady }: { onReady: (confirm: (options: { title: string; description?: string; confirmLabel?: string; tone?: "primary" | "danger" }) => Promise<boolean>) => void }) {

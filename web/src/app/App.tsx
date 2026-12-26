@@ -86,12 +86,24 @@ function ServerApp() {
     retry: false,
   });
 
+  const prevSetupInitializedRef = useRef<boolean | undefined>(undefined);
+  const retriedAfterSetupInitRef = useRef(false);
+
   useEffect(() => {
+    const initialized = setup.data?.initialized;
+    const becameInitialized = initialized === true && prevSetupInitializedRef.current !== true;
+    prevSetupInitializedRef.current = initialized;
+    if (initialized !== true) {
+      retriedAfterSetupInitRef.current = false;
+      return;
+    }
     if (
-      setup.data?.initialized
+      becameInitialized
+      && !retriedAfterSetupInitRef.current
       && me.isError
       && !(me.error instanceof ApiError && me.error.status === 401)
     ) {
+      retriedAfterSetupInitRef.current = true;
       void me.refetch();
     }
   }, [me.error, me.isError, me.refetch, setup.data?.initialized]);

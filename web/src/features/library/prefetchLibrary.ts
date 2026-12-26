@@ -1,13 +1,13 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { api, type LibrarySortBy, type LibrarySortOrder } from "../../lib/api/client";
+import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { Library, MediaItem, PageResponse } from "../../lib/api/types";
+import { readLibrarySortPreference } from "./librarySort";
 
 export function prefetchLibraryPage(queryClient: QueryClient, library: Library) {
   const itemTypes = library.kind === "HOMEVIDEOS" ? undefined : "MOVIE,SERIES";
   const parentId = library.kind === "HOMEVIDEOS" ? "root" : undefined;
-  const sortBy: LibrarySortBy = "Name";
-  const sortOrder: LibrarySortOrder = "Ascending";
+  const { sortBy, sortOrder } = readLibrarySortPreference(library.id);
   const libraryQueryKey = queryKeys.library(library.id, 1, itemTypes, sortBy, sortOrder, "all");
   return queryClient.prefetchInfiniteQuery({
     queryKey: parentId ? [...libraryQueryKey, parentId] : libraryQueryKey,
@@ -19,7 +19,6 @@ export function prefetchLibraryPage(queryClient: QueryClient, library: Library) 
       ...(parentId ? { parentId } : {}),
     }),
     initialPageParam: 1,
-    maxPages: 5,
     getNextPageParam: (lastPage: PageResponse<MediaItem>) => {
       const page = lastPage.page ?? 1;
       if (typeof lastPage.hasNext === "boolean") return lastPage.hasNext ? page + 1 : undefined;

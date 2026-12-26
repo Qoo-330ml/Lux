@@ -98,6 +98,13 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
   };
   const { sortBy, sortOrder } = sortPreference;
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
+  const session = useQuery({
+    queryKey: queryKeys.me,
+    queryFn: () => api.me(),
+    enabled: false,
+  });
+  const currentUser = session.data?.user;
+  const canManageServer = currentUser ? currentUser.canManageServer === true : true;
   const library = libraries.data?.libraries?.find((entry) => entry.id === libraryId);
   const isHomeVideos = library?.kind === "HOMEVIDEOS";
   // 有意决定：文件夹浏览（其他视频）不是电影/剧集目录，筛选 UNSET 的 FOLDER
@@ -133,6 +140,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       }
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
     },
   });
   const mergeItems = useMutation({
@@ -148,6 +156,10 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       setSelectionMode(false);
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(libraryId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+      for (const itemId of [result.primaryItemId, ...result.mergedItemIds]) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.item(itemId) });
+      }
     },
   });
 
@@ -187,7 +199,6 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
       ...(parentId ? { parentId } : {}),
     }),
     initialPageParam: 1,
-    maxPages: 5,
     // 库记录就绪后再请求，避免用未校验的 type 发出一次错误请求。
     enabled: Boolean(libraryId) && Boolean(library),
     // 切换筛选/排序时保留上一份结果，工具条和年份草稿不会被骨架屏卸载。
@@ -224,7 +235,12 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
     ? collectActiveLibraryFilterChips(filters, metadataStatus)
     : collectActiveLibraryFilterChips(EMPTY_LIBRARY_FILTERS, metadataStatus);
   const selectedItems = loadedItems.filter((item) => selectedIds.has(item.id));
-  const canMergeSelectedItems = selectedItems.length >= 2 && selectedItems.length === selectedIds.size;
+  const firstSelectedType = selectedItems[0]?.itemType;
+  const canMergeSelectedItems = !isHomeVideos
+    && selectedItems.length >= 2
+    && selectedItems.length === selectedIds.size
+    && (firstSelectedType === "MOVIE" || firstSelectedType === "SERIES")
+    && selectedItems.every((item) => item.itemType === firstSelectedType);
   const allSelectedPending = selectedIds.size > 0
     && selectedItems.length === selectedIds.size
     && selectedItems.every((item) => item.metadataPending === true);
@@ -336,6 +352,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
         ? `共 ${itemCount.toLocaleString("zh-CN")} 项`
         : undefined;
   const showSelectionBar = !isGlobalCollectionLibrary
+    && canManageServer
     && (selectionMode || Boolean(confirmNotice) || Boolean(confirmMetadata.error));
   const isAllQuickFilter = !filtersActive && metadataStatus !== "PENDING";
 
@@ -383,6 +400,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
             {showFilters ? (
               <LibraryFilterPopover
                 showTypeFilter={filterTypes.length > 1}
+                showMetadataPending={showMetadataPending}
                 filters={filters}
                 metadataStatus={metadataStatus}
                 yearDraft={yearDraft}
@@ -395,7 +413,7 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
                 onChangeMetadataStatus={changeMetadataStatus}
                 onClearAll={clearLibraryFilters}
               />
-            ) : (
+            ) : showMetadataPending ? (
               <button
                 type="button"
                 className={`lux-browse-pill${metadataStatus === "PENDING" ? " is-active" : ""}`}
@@ -405,17 +423,19 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
               >
                 <span>待确认</span>
               </button>
-            )}
-            <button
-              type="button"
-              className={`lux-browse-pill${selectionMode ? " is-active" : ""}`}
-              aria-label={selectionMode ? "退出媒体库多选" : "开启媒体库多选"}
-              aria-pressed={selectionMode}
-              onClick={toggleSelectionMode}
-            >
-              <ListChecks size={15} aria-hidden="true" />
-              <span>{selectionMode ? "退出多选" : "多选"}</span>
-            </button>
+            ) : null}
+            {canManageServer ? (
+              <button
+                type="button"
+                className={`lux-browse-pill${selectionMode ? " is-active" : ""}`}
+                aria-label={selectionMode ? "退出媒体库多选" : "开启媒体库多选"}
+                aria-pressed={selectionMode}
+                onClick={toggleSelectionMode}
+              >
+                <ListChecks size={15} aria-hidden="true" />
+                <span>{selectionMode ? "退出多选" : "多选"}</span>
+              </button>
+            ) : null}
           </>
         ) : undefined}
       >
@@ -523,13 +543,13 @@ export function LibraryPage({ serverName }: { serverName?: string | null } = {})
             folderHref={isHomeVideos && item.itemType === "FOLDER" ? folderHref(item) : undefined}
             metadataAttention={!isGlobalCollectionLibrary && showMetadataPending && Boolean(item.metadataPending)}
             detailSearch={metadataStatus === "PENDING" ? "?metadataStatus=pending" : undefined}
-            selectionMode={!isGlobalCollectionLibrary && selectionMode}
+            selectionMode={!isGlobalCollectionLibrary && canManageServer && selectionMode}
             selected={selectedIds.has(item.id)}
             onSelectionChange={handleSelectionChange}
           />
         )}
       />
-      {mergeOpen ? (
+      {mergeOpen && canManageServer ? (
         <LibraryMergeDialog
           items={selectedItems}
           primaryId={mergePrimaryId}

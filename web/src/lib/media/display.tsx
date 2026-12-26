@@ -107,6 +107,7 @@ export function playbackPositionTicks(item: MediaItem) {
 
 function runtimeTicks(item: MediaItem) {
   return item.runtimeTicks
+    ?? item.defaultDurationTicks
     ?? item.mediaSources?.find((source) => source.isDefault)?.durationTicks
     ?? item.mediaSources?.[0]?.durationTicks
     ?? 0;

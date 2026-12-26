@@ -9,10 +9,12 @@ import { LuxButton } from "../../components/ui";
 type MediaImageEditorProps = {
   item: MediaItem;
   onClose: () => void;
+  onSaved?: () => void;
 };
 
 const imageTypes = [
   { value: "POSTER", label: "海报" },
+  { value: "FANART", label: "背景图" },
   { value: "LOGO", label: "徽标" },
   { value: "THUMB", label: "缩略图" },
   { value: "BANNER", label: "横幅图" },
@@ -37,7 +39,7 @@ function currentImageUrl(image: ItemImage): string {
   return `${image.url}${separator}tag=${encodeURIComponent(tag)}`;
 }
 
-export function MediaImageEditor({ item, onClose }: MediaImageEditorProps) {
+export function MediaImageEditor({ item, onClose, onSaved }: MediaImageEditorProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const [imageType, setImageType] = useState("POSTER");
   const [language, setLanguage] = useState("zh-CN");
@@ -112,6 +114,7 @@ export function MediaImageEditor({ item, onClose }: MediaImageEditorProps) {
         ...current.filter((image) => image.imageType !== selectedImageType || image.imageIndex !== 0),
         response.image,
       ]);
+      onSaved?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "图片保存失败，请重试。");
     } finally {
@@ -142,7 +145,9 @@ export function MediaImageEditor({ item, onClose }: MediaImageEditorProps) {
           </div>
           <div className="lux-image-editor-toolbar">
             <label><span>语言</span><LuxSelect value={language} options={languageOptions} onChange={(value) => { setLanguage(value); if (searched?.imageType === imageType) void searchWithFilters(value, source); }} aria-label="图片语言" /></label>
-            <label><span>来源</span><LuxSelect value={source} options={sourceOptions} onChange={(value) => { setSource(value); if (searched?.imageType === imageType) void searchWithFilters(language, value); }} aria-label="图片来源" /></label>
+            {sourceOptions.length > 1 ? (
+              <label><span>来源</span><LuxSelect value={source} options={sourceOptions} onChange={(value) => { setSource(value); if (searched?.imageType === imageType) void searchWithFilters(language, value); }} aria-label="图片来源" /></label>
+            ) : null}
             <LuxButton tone="primary" type="button" disabled={searching} onClick={() => void search()}><Search size={16} /> {searching ? "搜索中…" : "搜索"}</LuxButton>
           </div>
           {error ? <p className="lux-editor-error" role="alert">{error}</p> : null}
@@ -158,7 +163,7 @@ export function MediaImageEditor({ item, onClose }: MediaImageEditorProps) {
             {!searching && !results.length ? (
               searched?.imageType === imageType
                 ? <div className="lux-image-result-state" role="status">{emptySearchMessage({ imageType, label: selectedLabel, language: searched.language, availableLanguages, filteredByLanguage, availableImageTypes, source: searchedSource })}</div>
-                : <div className="lux-image-result-state">选择语言和来源后搜索{selectedLabel}。</div>
+                : <div className="lux-image-result-state">{sourceOptions.length > 1 ? `选择语言和来源后搜索${selectedLabel}。` : `选择语言后搜索${selectedLabel}。`}</div>
             ) : null}
             <div className="lux-image-result-grid">
               {results.map((result) => (

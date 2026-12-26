@@ -54,7 +54,6 @@ export function CollectionDetailPage() {
     queryKey: queryKeys.collection(collectionId),
     queryFn: ({ pageParam }) => api.collection(collectionId, pageParam, COLLECTION_PAGE_SIZE),
     initialPageParam: 1,
-    maxPages: 5,
     enabled: Boolean(collectionId),
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;
@@ -85,7 +84,7 @@ export function CollectionDetailPage() {
   if (collectionQuery.isPending) {
     return <CollectionLoadingSkeleton />;
   }
-  if (collectionQuery.error) {
+  if (collectionQuery.error && !collectionQuery.data) {
     return <section className="lux-page-state" role="alert"><h1>合集加载失败</h1><p>{collectionQuery.error.message}</p><Link to={`/libraries/${GLOBAL_COLLECTION_LIBRARY_ID}`}>返回合集库</Link></section>;
   }
   if (!firstPage) return null;
@@ -101,7 +100,7 @@ export function CollectionDetailPage() {
   const progressTotal = Math.max(firstPage.total, members.length);
   const progressPercent = progressTotal > 0 ? Math.min(100, Math.round((watchedCount / progressTotal) * 100)) : 0;
 
-  const playableMembers = members.filter((member) => member.sources.length > 0);
+  const playableMembers = members.filter((member) => (member.sources ?? []).length > 0);
   const nextMember = playableMembers.find((member) => !member.userData?.isPlayed) ?? playableMembers[0];
   const nextSelected = nextMember ? preferredSourceChoice(nextMember) : undefined;
   const nextHref = nextMember && nextSelected ? collectionMovieHref(collectionId, nextSelected) : undefined;
@@ -148,7 +147,7 @@ export function CollectionDetailPage() {
             {nextMember || watchedCount > 0 ? (
               <div className="lux-collection-actions-bar">
                 {nextMember && nextLabel ? (
-                  nextMember.sources.length > 1 ? (
+                  (nextMember.sources ?? []).length > 1 ? (
                     <button
                       type="button"
                       className="lux-button lux-button-primary lux-collection-play-cta"
@@ -281,6 +280,7 @@ function CollectionWorkCard({
   orderNumber: number;
   onChooseSource: () => void;
 }) {
+  const sources = member.sources ?? [];
   const selected = preferredSourceChoice(member);
   const sourceItem = selected ? {
     ...member,
@@ -290,7 +290,7 @@ function CollectionWorkCard({
     imageTags: { poster: selected.source.posterImageTag ?? undefined },
   } : undefined;
   const detailHref = selected ? collectionMovieHref(collectionId, selected) : undefined;
-  const onActivate = member.sources.length > 1 ? onChooseSource : undefined;
+  const onActivate = sources.length > 1 ? onChooseSource : undefined;
   const isWatched = Boolean(member.userData?.isPlayed);
 
   return (
@@ -304,9 +304,9 @@ function CollectionWorkCard({
               <Check size={11} strokeWidth={2.6} aria-hidden="true" /> 已看
             </span>
           ) : null}
-          {member.sources.length > 1 ? (
+          {sources.length > 1 ? (
             <span className="lux-collection-source-pill">
-              <Layers size={11} aria-hidden="true" /> {member.sources.length} 来源
+              <Layers size={11} aria-hidden="true" /> {sources.length} 来源
             </span>
           ) : null}
         </div>
@@ -355,7 +355,7 @@ function CollectionSourceDialog({ collectionId, member, onClose }: { collectionI
     };
   }, []);
 
-  const choices = sourceChoices(member.sources);
+  const choices = sourceChoices(member.sources ?? []);
 
   return (
     <dialog ref={dialogRef} className="lux-collection-source-dialog" aria-labelledby="collection-source-heading" aria-describedby="collection-source-description" onCancel={onClose} onClick={(event) => {
@@ -410,7 +410,7 @@ function CollectionSourceDialog({ collectionId, member, onClose }: { collectionI
 }
 
 function preferredSourceChoice(member: CollectionMember): CollectionSourceChoice | undefined {
-  const choices = sourceChoices(member.sources);
+  const choices = sourceChoices(member.sources ?? []);
   const preferred = choices.find((choice) =>
     choice.source.itemId === member.preferredSourceItemId
     && (!member.preferredMediaSourceId || choice.version?.id === member.preferredMediaSourceId),
@@ -443,9 +443,10 @@ function collectionMovieHref(collectionId: string, choice: CollectionSourceChoic
   return `/items/${encodeURIComponent(choice.source.itemId)}?${query.toString()}`;
 }
 
-function sourceChoices(sources: CollectionSourceCopy[]): CollectionSourceChoice[] {
-  return sources.flatMap((source) => {
-    const versions = source.versions.length ? source.versions : [undefined];
+function sourceChoices(sources: CollectionSourceCopy[] | null | undefined): CollectionSourceChoice[] {
+  return (sources ?? []).flatMap((source) => {
+    const rawVersions = source.versions ?? [];
+    const versions = rawVersions.length ? rawVersions : [undefined];
     return versions.map((version) => ({
       value: JSON.stringify([source.itemId, version?.id ?? null]),
       source,

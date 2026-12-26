@@ -77,12 +77,14 @@
   --lux-canvas-grouped: #000000;
   --lux-canvas-card: #1c1c1e;
   --lux-canvas-card-elevated: #2c2c2e;
+  --lux-surface-raised: #2c2c2e;
   --lux-sidebar-width: 248px;
   --lux-sidebar-bg: rgba(20, 20, 22, 0.88);
   --lux-glass-surface: rgba(24, 24, 28, 0.76);
   --lux-glass-surface-strong: rgba(28, 28, 32, 0.9);
   --lux-glass-border: rgba(255, 255, 255, 0.12);
   --lux-hairline: rgba(255, 255, 255, 0.095);
+  --lux-border: var(--lux-hairline);
   --lux-radius-sm: 8px;
   --lux-radius-md: 12px;
   --lux-radius-group: 14px;
@@ -133,11 +135,13 @@ html[data-lux-theme="light"] {
   --lux-canvas-grouped: #f2f2f7;
   --lux-canvas-card: #ffffff;
   --lux-canvas-card-elevated: #ffffff;
+  --lux-surface-raised: #ffffff;
   --lux-sidebar-bg: rgba(247, 247, 249, 0.88);
   --lux-glass-surface: rgba(255, 255, 255, 0.8);
   --lux-glass-surface-strong: rgba(255, 255, 255, 0.92);
   --lux-glass-border: rgba(0, 0, 0, 0.09);
   --lux-hairline: rgba(0, 0, 0, 0.08);
+  --lux-border: var(--lux-hairline);
 }
 
 html[data-lux-accent="silver"] { --lux-accent: var(--lux-silver-accent); --lux-accent-foreground: var(--lux-silver-foreground); }

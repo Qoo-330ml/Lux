@@ -144,4 +144,36 @@ describe("usePopoverPosition", () => {
     expect(document.body.querySelector("[role=menu]")).toBeNull();
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("repositions while open when repositionKey changes", () => {
+    function DynamicAnchorHarness() {
+      const [point, setPoint] = useState({ left: 20, top: 30 });
+      const { menuRef, position } = usePopoverPosition({
+        open: true,
+        repositionKey: `${point.left},${point.top}`,
+        onClose: () => undefined,
+        fallbackMenuSize: { width: 80, height: 40 },
+        getPosition: () => point,
+      });
+      return (
+        <>
+          <button data-move-anchor type="button" onClick={() => setPoint({ left: 140, top: 90 })}>Move</button>
+          {createPortal(<div ref={menuRef} role="menu" style={{ left: position.left, top: position.top }} />, document.body)}
+        </>
+      );
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    act(() => root.render(<DynamicAnchorHarness />));
+
+    const menu = document.body.querySelector<HTMLElement>("[role=menu]");
+    expect(menu?.style.left).toBe("20px");
+    expect(menu?.style.top).toBe("30px");
+
+    act(() => container.querySelector<HTMLButtonElement>("[data-move-anchor]")?.click());
+    expect(menu?.style.left).toBe("140px");
+    expect(menu?.style.top).toBe("90px");
+  });
 });

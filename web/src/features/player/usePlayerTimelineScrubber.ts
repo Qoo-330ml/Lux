@@ -107,15 +107,19 @@ export function usePlayerTimelineScrubber({
   const handleTimelineKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "ArrowLeft") {
       event.preventDefault();
+      event.stopPropagation?.();
       seekRelative(-5);
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
+      event.stopPropagation?.();
       seekRelative(5);
     } else if (event.key === "Home") {
       event.preventDefault();
+      event.stopPropagation?.();
       seekTo(0);
     } else if (event.key === "End") {
       event.preventDefault();
+      event.stopPropagation?.();
       seekTo(duration);
     }
   };

@@ -10,29 +10,50 @@ type MediaDeleteDialogProps = {
   onClose: () => void;
   onConfirm: () => Promise<void>;
   onDeleted?: () => void;
+  loading?: boolean;
+  loadError?: string;
+  sourceLabel?: string;
 };
 
-export function MediaDeleteDialog({ item, onClose, onConfirm, onDeleted }: MediaDeleteDialogProps) {
+export function MediaDeleteDialog({
+  item,
+  onClose,
+  onConfirm,
+  onDeleted,
+  loading = false,
+  loadError,
+  sourceLabel,
+}: MediaDeleteDialogProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(deleting);
+  deletingRef.current = deleting;
   const [error, setError] = useState<string>();
   const isSeries = item.itemType === "SERIES";
 
   useEffect(() => {
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
     closeRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (!deleting && event.key === "Escape") onClose();
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!deletingRef.current) onCloseRef.current();
     };
     document.addEventListener("keydown", closeOnEscape);
     return () => {
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     };
-  }, [deleting, onClose]);
+  }, []);
 
   async function confirm() {
+    if (deleting || loading || loadError) return;
     setDeleting(true);
     setError(undefined);
     try {
@@ -45,6 +66,8 @@ export function MediaDeleteDialog({ item, onClose, onConfirm, onDeleted }: Media
       setDeleting(false);
     }
   }
+
+  const displayError = error ?? loadError;
 
   return (
     <div className="lux-media-editor-backdrop" role="presentation" onMouseDown={(event) => { if (!deleting && event.target === event.currentTarget) onClose(); }}>
@@ -60,11 +83,13 @@ export function MediaDeleteDialog({ item, onClose, onConfirm, onDeleted }: Media
           <p id="lux-delete-description">
             {isSeries ? `确定要删除“${mediaTitle(item)}”整部剧及所有分集吗？` : `确定要删除“${mediaTitle(item)}”的当前视频版本吗？`}
           </p>
+          {!isSeries && sourceLabel ? <p className="lux-muted-copy">将删除版本：{sourceLabel}</p> : null}
           <small>{isSeries ? "整部剧下所有季度和分集的视频文件，以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。" : "视频文件以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。"}</small>
-          {error ? <p className="lux-editor-error" role="alert">{error}</p> : null}
+          {loading ? <p className="lux-muted-copy" role="status">正在读取视频版本信息…</p> : null}
+          {displayError ? <p className="lux-editor-error" role="alert">{displayError}</p> : null}
           <div className="lux-delete-dialog-actions">
             <LuxButton tone="secondary" type="button" disabled={deleting} onClick={onClose}>取消</LuxButton>
-            <LuxButton tone="danger" data-action="delete-confirm" type="button" disabled={deleting} onClick={() => void confirm()}>
+            <LuxButton tone="danger" data-action="delete-confirm" type="button" disabled={deleting || loading || Boolean(loadError)} onClick={() => void confirm()}>
               {deleting ? <LoaderCircle className="lux-spin" size={16} /> : <Trash2 size={16} />}
               {deleting ? "删除中…" : "确认删除"}
             </LuxButton>

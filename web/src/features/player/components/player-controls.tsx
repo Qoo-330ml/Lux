@@ -179,6 +179,13 @@ export function PlayerControls({
   const openMenu = trackMenu !== undefined ? trackMenu : localMenu;
   const setOpenMenu = onTrackMenuChange ?? setLocalMenu;
   const wrapRef = useRef<HTMLDivElement>(null);
+  const controlsRowRef = useRef<HTMLDivElement>(null);
+  const controlsRightRef = useRef<HTMLDivElement>(null);
+  const subtitleBtnRef = useRef<HTMLButtonElement>(null);
+  const audioBtnRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [popoverLeft, setPopoverLeft] = useState<number | null>(null);
+
   useEffect(() => {
     if (openMenu === null) return undefined;
     const closeOnOutside = (event: PointerEvent) => {
@@ -189,7 +196,10 @@ export function PlayerControls({
       setOpenMenu(null);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpenMenu(null);
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpenMenu(null);
     };
     document.addEventListener("pointerdown", closeOnOutside);
     document.addEventListener("keydown", closeOnEscape);
@@ -198,6 +208,43 @@ export function PlayerControls({
       document.removeEventListener("keydown", closeOnEscape);
     };
   }, [openMenu, setOpenMenu]);
+
+  useEffect(() => {
+    if (openMenu === null) {
+      setPopoverLeft(null);
+      return undefined;
+    }
+    const anchor = openMenu === "subtitle" ? subtitleBtnRef.current : audioBtnRef.current;
+    const row = controlsRowRef.current;
+    const popover = popoverRef.current;
+    if (!anchor || !row || !popover) {
+      setPopoverLeft(null);
+      return undefined;
+    }
+    const updatePosition = () => {
+      const rowRect = row.getBoundingClientRect();
+      const anchorRect = anchor.getBoundingClientRect();
+      if (rowRect.width <= 0) {
+        setPopoverLeft(null);
+        return;
+      }
+      const popoverWidth = popover.offsetWidth || Math.min(320, rowRect.width);
+      const rawLeft = openMenu === "audio"
+        ? anchorRect.right - rowRect.left - popoverWidth
+        : anchorRect.left - rowRect.left;
+      const clamped = Math.max(0, Math.min(rawLeft, Math.max(0, rowRect.width - popoverWidth)));
+      setPopoverLeft(Math.round(clamped));
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    const scrollParent = controlsRightRef.current;
+    scrollParent?.addEventListener("scroll", updatePosition, { passive: true });
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      scrollParent?.removeEventListener("scroll", updatePosition);
+    };
+  }, [openMenu]);
+
   const toggleMenu = (menu: TrackMenu) => setOpenMenu(openMenu === menu ? null : menu);
 
   const cycleRate = () => {
@@ -207,8 +254,15 @@ export function PlayerControls({
     if (next !== undefined) onChangeRate(next);
   };
 
+  const activePopoverContent = openMenu === "subtitle"
+    ? subtitleMenu
+    : openMenu === "audio"
+      ? audioMenu
+      : null;
+  const activePopoverLabel = openMenu === "subtitle" ? "字幕" : "音轨";
+
   return (
-    <div className="lux-player-controls-wrap" ref={wrapRef}>
+    <>
       <PlayerIntroSkip currentTime={currentTime} introSkip={introSkip} onSkip={onSkipIntro} />
       <PlayerSkipCredits
         currentTime={currentTime}
@@ -218,6 +272,7 @@ export function PlayerControls({
         hasNextEpisode={hasNextEpisode}
         onSkip={onSkipCredits}
       />
+      <div className={`lux-player-controls-wrap${openMenu ? " has-open-menu" : ""}`} ref={wrapRef}>
       <div className="lux-player-timeline-row">
         <div className="lux-player-timeline-times">
           <span className="lux-player-time-current">{formatTime(currentTime)}</span>
@@ -267,7 +322,7 @@ export function PlayerControls({
         </div>
       </div>
 
-      <div className="lux-player-controls">
+      <div className="lux-player-controls" ref={controlsRowRef}>
         <div className="lux-player-controls-left">
           <button
             type="button"
@@ -359,6 +414,7 @@ export function PlayerControls({
           {subtitleMenu ? (
             <div className="lux-player-track-anchor">
               <button
+                ref={subtitleBtnRef}
                 type="button"
                 className={`lux-player-action-btn lux-player-subtitle-btn ${subtitleActive ? "is-active" : ""} ${openMenu === "subtitle" ? "is-active" : ""}`}
                 aria-label="字幕"
@@ -369,21 +425,17 @@ export function PlayerControls({
               >
                 <Subtitles size={20} aria-hidden="true" />
               </button>
-              {openMenu === "subtitle" ? (
-                <div className="lux-player-track-popover" role="dialog" aria-label="字幕">
-                  {subtitleMenu}
-                </div>
-              ) : null}
             </div>
           ) : null}
         </div>
 
         <div className="lux-player-controls-middle" />
 
-        <div className="lux-player-controls-right">
+        <div className="lux-player-controls-right" ref={controlsRightRef}>
           {audioMenu ? (
             <div className="lux-player-track-anchor">
               <button
+                ref={audioBtnRef}
                 type="button"
                 className={`lux-player-action-btn lux-player-audio-btn ${openMenu === "audio" ? "is-active" : ""}`}
                 aria-label="音轨"
@@ -394,11 +446,6 @@ export function PlayerControls({
               >
                 <AudioLines size={20} aria-hidden="true" />
               </button>
-              {openMenu === "audio" ? (
-                <div className="lux-player-track-popover" role="dialog" aria-label="音轨">
-                  {audioMenu}
-                </div>
-              ) : null}
             </div>
           ) : null}
           <button
@@ -440,7 +487,20 @@ export function PlayerControls({
             {fullscreen ? <Minimize size={20} aria-hidden="true" /> : <Maximize size={20} aria-hidden="true" />}
           </button>
         </div>
+
+        {openMenu && activePopoverContent ? (
+          <div
+            ref={popoverRef}
+            className={`lux-player-track-popover is-${openMenu}`}
+            role="dialog"
+            aria-label={activePopoverLabel}
+            style={popoverLeft !== null ? { left: `${popoverLeft}px`, right: "auto" } : undefined}
+          >
+            {activePopoverContent}
+          </div>
+        ) : null}
       </div>
-    </div>
+      </div>
+    </>
   );
 }

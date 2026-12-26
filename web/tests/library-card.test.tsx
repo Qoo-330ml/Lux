@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LibraryCard } from "../src/features/home/media";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../src/lib/api/types";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -218,5 +220,67 @@ describe("LibraryCard", () => {
 
     expect(document.body.querySelector("[role=menu]")).toBeNull();
     outside.remove();
+  });
+
+  it("hides admin library operations for non-admin users and invalidates task activity for admins", async () => {
+    const scan = vi.spyOn(api, "startAdminScan").mockResolvedValue({
+      job: { id: "scan-job", libraryId: "library-1", jobType: "SCAN", status: "QUEUED" },
+    });
+    const viewerClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    viewerClient.setQueryData(queryKeys.me, {
+      user: { id: "viewer-1", usernameNormalized: "viewer", canManageServer: false },
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={viewerClient}>
+          <MemoryRouter>
+            <LibraryCard library={{ id: "library-1", name: "电影", kind: "MOVIE" }} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector(".lux-library-card-menu-trigger")).toBeNull();
+    const viewerCtx = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 80, clientY: 90 });
+    await act(async () => {
+      container.querySelector<HTMLElement>(".lux-library-card")?.dispatchEvent(viewerCtx);
+    });
+    expect(viewerCtx.defaultPrevented).toBe(false);
+    expect(document.body.querySelector("[role=menu]")).toBeNull();
+
+    const adminClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    adminClient.setQueryData(queryKeys.me, {
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true },
+    });
+    const invalidateSpy = vi.spyOn(adminClient, "invalidateQueries");
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={adminClient}>
+          <MemoryRouter>
+            <LibraryCard library={{ id: "library-1", name: "电影", kind: "MOVIE" }} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".lux-library-card-menu-trigger")?.click();
+    });
+    const menu = document.body.querySelector<HTMLElement>("[role=menu]");
+    expect(menu).not.toBeNull();
+    expect(menu?.style.top).toBe("");
+    expect(menu?.style.getPropertyValue("--lux-menu-top")).toMatch(/px$/);
+
+    await act(async () => {
+      menu?.querySelector<HTMLButtonElement>("[data-library-action=scan]")?.click();
+    });
+    expect(scan).toHaveBeenCalledWith("library-1");
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.adminTaskActivity });
   });
 });

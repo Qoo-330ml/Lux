@@ -291,10 +291,10 @@ describe("PlayerPage quality switching", () => {
 
   it("keeps the audio selection when the quality changes and vice versa", async () => {
     await renderPlayer("/watch/movie-quality?audioStreamIndex=2");
-    await openSettings();
     await act(async () => trackMenuButton(container!, "音轨").click());
     expect(luxSelectValue(container!, "选择音轨")).toBe("2");
 
+    await openSettings();
     await chooseLuxOptionByValue(container!, "选择画质", "1080");
     await settleSwitch();
 
@@ -302,10 +302,12 @@ describe("PlayerPage quality switching", () => {
       .toContain("audioStreamIndex=2");
     expect(container?.querySelector('[data-testid="current-location"]')?.textContent)
       .toContain("maxHeight=1080");
-    expect(bootstrapSelections.at(-1)).toEqual({ audio: 2, subtitle: undefined, maxHeight: 1080 });
     const cappedVideo = await settleReplacement("web-2-1080");
-    expect(luxSelectValue(container!, "选择音轨")).toBe("2");
+    expect(bootstrapSelections.at(-1)).toEqual({ audio: 2, subtitle: undefined, maxHeight: 1080 });
     expect(luxSelectValue(container!, "选择画质")).toBe("1080");
+
+    await act(async () => trackMenuButton(container!, "音轨").click());
+    expect(luxSelectValue(container!, "选择音轨")).toBe("2");
 
     cappedVideo.currentTime = 12;
     await act(async () => chooseLuxOptionByValue(container!, "选择音轨", "1"));
@@ -317,6 +319,7 @@ describe("PlayerPage quality switching", () => {
     expect(bootstrapSelections.at(-1)).toEqual({ audio: undefined, subtitle: undefined, maxHeight: 1080 });
     const audioVideo = await settleReplacement("web-default-1080");
     expect(audioVideo.currentTime).toBe(12);
+    await openSettings();
     expect(luxSelectValue(container!, "选择画质")).toBe("1080");
   });
 

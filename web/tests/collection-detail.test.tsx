@@ -314,4 +314,47 @@ describe("CollectionDetailPage", () => {
     expect(rendered.textContent).toContain("这个系列目前没有可见影片。");
     expect(rendered.querySelector("a[href='/libraries/00000000-0000-7000-8000-000000000538']")).not.toBeNull();
   });
+
+  it("keeps loaded collection pages visible when loading the next page fails and tolerates missing sources", async () => {
+    vi.spyOn(api, "collection")
+      .mockResolvedValueOnce({
+        collection: { id: "collection-1", title: "飞驰人生", itemType: "BOX_SET" },
+        items: [{ id: "work-1", title: "飞驰人生 1", sources: undefined as unknown as [] }],
+        page: 1,
+        pageSize: 1,
+        total: 2,
+      })
+      .mockRejectedValueOnce(new Error("分页加载超时"));
+
+    const rendered = document.createElement("div");
+    container = rendered;
+    document.body.append(rendered);
+    root = createRoot(rendered);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/collections/collection-1"]}>
+            <Routes>
+              <Route path="/collections/:collectionId" element={<CollectionDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.querySelector(".lux-collection-load-more")).not.toBeNull());
+    });
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>(".lux-collection-load-more")?.click();
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.querySelector('[role="alert"]')?.textContent).toContain("加载更多影片失败"));
+    });
+
+    expect(rendered.querySelector(".lux-collection-detail")).not.toBeNull();
+    expect(rendered.textContent).toContain("飞驰人生 1");
+  });
 });

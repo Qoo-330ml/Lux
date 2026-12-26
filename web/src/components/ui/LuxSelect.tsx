@@ -112,11 +112,18 @@ export function LuxSelect(props: LuxSelectProps) {
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && (triggerRef.current?.contains(target) || menuRef.current?.contains(target))) return;
+      if (target instanceof Element && target.closest("label")?.control === triggerRef.current) return;
       setOpen(false);
     };
     document.addEventListener("pointerdown", handlePointerDown);
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [open]);
+
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
 
   useEffect(() => {
     if (!open || !options[activeIndex]?.disabled) {
@@ -133,7 +140,7 @@ export function LuxSelect(props: LuxSelectProps) {
 
   const selectOption = (index: number) => {
     const option = options[index];
-    if (!option || option.disabled) return;
+    if (disabled || !option || option.disabled) return;
     if (multiple) {
       const nextValues = selectedValues.includes(option.value)
         ? selectedValues.filter((selectedValue) => selectedValue !== option.value)
@@ -157,6 +164,9 @@ export function LuxSelect(props: LuxSelectProps) {
 
     if (event.key === "Escape" || event.key === "Tab") {
       event.preventDefault();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+      }
       setOpen(false);
       return;
     }

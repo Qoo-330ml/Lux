@@ -1,4 +1,5 @@
 import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ArrowLeft, Sparkles, Star, X } from "lucide-react";
@@ -336,7 +337,7 @@ function ExpandableOverview({ overview }: { overview: string }) {
           </span>
         ) : null}
       </div>
-      {isOpen ? (
+      {isOpen ? createPortal(
         <div
           className="lux-detail-overview-dialog-backdrop"
           onMouseDown={(event) => {
@@ -356,7 +357,8 @@ function ExpandableOverview({ overview }: { overview: string }) {
               <p>{overview}</p>
             </div>
           </section>
-        </div>
+        </div>,
+        document.body,
       ) : null}
     </>
   );

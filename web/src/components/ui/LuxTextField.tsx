@@ -8,13 +8,14 @@ export type LuxTextFieldProps = ComponentPropsWithRef<"input"> & {
 };
 
 /** 单行文本输入；保留原生 input 语义，叠加 Lux 皮肤。 */
-export function LuxTextField({ invalid = false, block = true, className, ref, ...rest }: LuxTextFieldProps) {
+export function LuxTextField({ invalid = false, block = true, className, ref, "aria-invalid": ariaInvalid, ...rest }: LuxTextFieldProps) {
+  const isInvalid = invalid || (ariaInvalid !== undefined && ariaInvalid !== false && ariaInvalid !== "false");
   return (
     <input
       {...rest}
       ref={ref as Ref<HTMLInputElement>}
-      aria-invalid={invalid || undefined}
-      className={cx("lux-input", block && "lux-input-block", invalid && "is-invalid", className)}
+      aria-invalid={ariaInvalid ?? (invalid || undefined)}
+      className={cx("lux-input", block && "lux-input-block", isInvalid && "is-invalid", className)}
       data-lux-control="input"
     />
   );
@@ -25,13 +26,14 @@ export type LuxTextareaProps = ComponentPropsWithRef<"textarea"> & {
 };
 
 /** 多行文本输入；保留原生 textarea 语义，叠加 Lux 皮肤。 */
-export function LuxTextarea({ invalid = false, className, ref, ...rest }: LuxTextareaProps) {
+export function LuxTextarea({ invalid = false, className, ref, "aria-invalid": ariaInvalid, ...rest }: LuxTextareaProps) {
+  const isInvalid = invalid || (ariaInvalid !== undefined && ariaInvalid !== false && ariaInvalid !== "false");
   return (
     <textarea
       {...rest}
       ref={ref as Ref<HTMLTextAreaElement>}
-      aria-invalid={invalid || undefined}
-      className={cx("lux-input", "lux-textarea", invalid && "is-invalid", className)}
+      aria-invalid={ariaInvalid ?? (invalid || undefined)}
+      className={cx("lux-input", "lux-textarea", isInvalid && "is-invalid", className)}
       data-lux-control="textarea"
     />
   );

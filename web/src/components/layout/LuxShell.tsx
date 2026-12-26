@@ -26,7 +26,7 @@ import { adminNav } from "../../features/admin/admin-nav-items";
 import { adminEntryPath, prefetchAdminPage } from "../../features/admin/admin-navigation";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import { GLOBAL_COLLECTION_LIBRARY_ID, type Library as LuxLibrary, type LuxUser } from "../../lib/api/types";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type AccountPreferences, type Library as LuxLibrary, type LuxUser } from "../../lib/api/types";
 import {
   applyAccountAccent,
   applyAccountTheme,
@@ -62,6 +62,8 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const location = useLocation();
   const queryClient = useQueryClient();
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingSearchFocusRef = useRef(false);
+  const themeSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const preload = (to: string) => {
     preloadShellRoute(to);
@@ -89,23 +91,16 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   );
 
   useEffect(() => {
-    const syncFromCache = () => {
-      const cached = queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries);
-      if (cached && Array.isArray(cached.libraries)) {
-        setLibraries(cached.libraries);
-      } else if (cached === undefined) {
-        setLibraries((current) => (current.length ? [] : current));
-      }
-    };
-    syncFromCache();
-    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-      if (!event.query || event.query.queryKey[0] === queryKeys.libraries[0]) {
-        syncFromCache();
-      }
-    });
     let active = true;
-    const controller = new AbortController();
-    if (!queryClient.getQueryData(queryKeys.libraries) && typeof api.homeLibraries === "function") {
+    let activeController: AbortController | null = null;
+
+    const refreshSidebarLibraries = () => {
+      if (typeof api.homeLibraries !== "function") return;
+      const existing = queryClient.getQueryCache().find({ queryKey: queryKeys.libraries });
+      if (existing && (existing.isActive() || existing.state.fetchStatus === "fetching")) return;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
       void api.homeLibraries(controller.signal)
         .then((data) => {
           if (active && Array.isArray(data?.libraries)) {
@@ -113,10 +108,60 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
           }
         })
         .catch(() => {});
+    };
+
+    const syncFromCache = () => {
+      const cached = queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries);
+      if (cached && Array.isArray(cached.libraries)) {
+        setLibraries(cached.libraries);
+      }
+    };
+
+    const initialCached = queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries);
+    if (initialCached && Array.isArray(initialCached.libraries)) {
+      setLibraries(initialCached.libraries);
+    } else {
+      setLibraries([]);
     }
+
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (!event.query) return;
+      const key0 = event.query.queryKey[0];
+      const key1 = event.query.queryKey[1];
+      if (key0 === queryKeys.libraries[0]) {
+        if (event.type === "removed") {
+          setLibraries([]);
+          return;
+        }
+        syncFromCache();
+        if (
+          event.type === "updated"
+          && event.action.type === "invalidate"
+          && !event.query.isActive()
+        ) {
+          refreshSidebarLibraries();
+        }
+      } else if (
+        key0 === "admin"
+        && key1 === "libraries"
+        && event.type === "updated"
+        && event.action.type === "success"
+      ) {
+        refreshSidebarLibraries();
+      }
+    });
+
+    const initialFetch = Promise.resolve().then(() => {
+      if (!active) return;
+      if (!queryClient.getQueryData(queryKeys.libraries)) {
+        refreshSidebarLibraries();
+      }
+    });
+    void initialFetch;
+
     return () => {
       active = false;
-      controller.abort();
+      activeController?.abort();
       unsubscribe();
     };
   }, [queryClient, user.id]);
@@ -166,17 +211,33 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     if (typeof window === "undefined") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        if (!searchInputRef.current) return;
         event.preventDefault();
-        setSidebarCollapsed(false);
         preloadShellRoute("/search");
-        searchInputRef.current.focus();
-        searchInputRef.current.select();
+        const isNarrow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 900px)").matches;
+        if (isNarrow) {
+          navigate("/search");
+          return;
+        }
+        if (sidebarCollapsed) {
+          pendingSearchFocusRef.current = true;
+          setSidebarCollapsed(false);
+          return;
+        }
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [navigate, sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!sidebarCollapsed && pendingSearchFocusRef.current) {
+      pendingSearchFocusRef.current = false;
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }
+  }, [sidebarCollapsed]);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -220,6 +281,42 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     setTheme(nextTheme);
     applyAccountTheme(nextTheme);
     saveAccountSettings(updated, user.id);
+
+    if (typeof api.accountPreferences !== "function" || typeof api.updateAccountPreferences !== "function") {
+      return;
+    }
+
+    themeSyncQueueRef.current = themeSyncQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        const prefKey = queryKeys.accountPreferences(user.id);
+        const cached = queryClient.getQueryData<AccountPreferences>(prefKey);
+        const base = cached ?? await api.accountPreferences();
+        const saved = await api.updateAccountPreferences({
+          expectedVersion: base.version,
+          theme: nextTheme,
+          accentColor: base.accentColor,
+          showMediaLibraries: base.showMediaLibraries,
+          showContinueWatching: base.showContinueWatching,
+          audioLanguage: base.audioLanguage,
+          subtitleLanguage: base.subtitleLanguage,
+          autoPlayNextEpisode: base.autoPlayNextEpisode,
+          libraryOrder: base.libraryOrder,
+          playedPercent: base.playedPercent,
+        });
+        queryClient.setQueryData(prefKey, saved);
+        saveAccountSettings(
+          {
+            ...readAccountSettings(user.id),
+            theme: saved.theme,
+            accentColor: saved.accentColor,
+          },
+          user.id,
+        );
+      })
+      .catch(() => {
+        // Keep the local theme applied if offline or version-conflicted.
+      });
   };
 
   const collapsedTitle = useMemo(
@@ -245,7 +342,12 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     <ShellContext.Provider value={shellContextValue}>
     <AvatarContext.Provider value={avatarContextValue}>
       <div className={appClasses}>
-        <aside className="lux-sidebar" aria-label="侧边栏导航">
+        <aside
+          className="lux-sidebar"
+          aria-label="侧边栏导航"
+          aria-hidden={sidebarCollapsed || undefined}
+          inert={sidebarCollapsed || undefined}
+        >
           <div className="lux-sidebar-brand">
             <NavLink className="lux-brand" to="/" aria-label="Lux 首页">
               <LuxLogo className="lux-brand-logo" />
@@ -355,7 +457,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
 
           <div className="lux-sidebar-footer">
             <div className="lux-sidebar-status-pill" aria-live="polite">
-              <span className={isRealtimeConnected ? "lux-pulse-dot" : "lux-pulse-dot"} aria-hidden="true" />
+              <span className={isRealtimeConnected ? "lux-pulse-dot" : "lux-pulse-dot is-warn"} aria-hidden="true" />
               <span>{isRealtimeConnected ? "实时同步 · 在线" : "服务端在线"}</span>
             </div>
             <NavLink

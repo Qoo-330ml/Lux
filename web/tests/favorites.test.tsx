@@ -179,4 +179,75 @@ describe("FavoritesPage", () => {
     expect(container.textContent).toContain("还没有收藏内容");
     expect(container.querySelector('.lux-browse-empty-stage a[href="/libraries"]')).not.toBeNull();
   });
+
+  it("keeps loaded favorites visible with an inline retry alert when fetchNextPage fails", async () => {
+    vi.spyOn(api, "favorites")
+      .mockResolvedValueOnce({
+        items: [{ id: "movie-1", title: "第一页收藏", itemType: "MOVIE" }],
+        page: 1,
+        pageSize: 1,
+        total: 2,
+        hasNext: true,
+      })
+      .mockRejectedValueOnce(new Error("网络中断"));
+
+    const { container } = renderFavorites();
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("第一页收藏"));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("[data-favorites-load-more]")?.click();
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelector("[role='alert']")?.textContent).toContain("网络中断"));
+    });
+    expect(container.querySelector(".lux-media-copy strong")?.textContent).toBe("第一页收藏");
+  });
+
+  it("does not double-subtract total after unfavorite invalidation returns fresh server data", async () => {
+    let calls = 0;
+    vi.spyOn(api, "favorites").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          items: [
+            { id: "movie-1", title: "收藏一", itemType: "MOVIE" },
+            { id: "movie-2", title: "收藏二", itemType: "MOVIE" },
+          ],
+          page: 1,
+          pageSize: 2,
+          total: 5,
+          hasNext: true,
+        };
+      }
+      return {
+        items: [
+          { id: "movie-2", title: "收藏二", itemType: "MOVIE" },
+        ],
+        page: 1,
+        pageSize: 2,
+        total: 4,
+        hasNext: true,
+      };
+    });
+    vi.spyOn(api, "setFavorite").mockResolvedValue({ isFavorite: false });
+
+    const { container } = renderFavorites();
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("共 5 项"));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-unfavorite-item="movie-1"]')?.click();
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(calls).toBeGreaterThanOrEqual(2);
+        expect(container.textContent).toContain("共 4 项");
+      });
+    });
+  });
 });

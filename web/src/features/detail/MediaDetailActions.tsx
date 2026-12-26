@@ -1,4 +1,5 @@
-import { createContext, lazy, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, lazy, memo, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, Heart, MessageSquareText, Play } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
@@ -24,10 +25,13 @@ const LazyDeleteDialog = lazy(() => import("../media/MediaDeleteDialog").then((m
 const LazyMergeSourcesDialog = lazy(() => import("../media/MediaMergeSourcesDialog").then((module) => ({ default: module.MediaMergeSourcesDialog })));
 
 const MERGEABLE_ITEM_TYPES = new Set(["MOVIE", "SERIES"]);
+const SUBTITLE_EDITABLE_ITEM_TYPES = new Set(["MOVIE", "EPISODE", "VIDEO"]);
 
 type EditorKind = "metadata" | "images" | "subtitles" | "danmaku" | "identify" | "merges";
 type ActionContextValue = {
   item: MediaItem;
+  canManageMedia: boolean;
+  canDownloadMedia: boolean;
   sourceId?: string;
   watchHref?: string;
   pendingReview: boolean;
@@ -81,7 +85,10 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     retry: false,
     staleTime: 5 * 60 * 1000,
   });
-  const canManageMerges = session.data?.user?.canManageServer === true
+  const currentUser = session.data?.user;
+  const canManageMedia = currentUser ? currentUser.canManageServer === true : true;
+  const canDownloadMedia = currentUser ? currentUser.canDownload !== false : true;
+  const canManageMerges = currentUser?.canManageServer === true
     && MERGEABLE_ITEM_TYPES.has(item.itemType ?? "");
   const mergeRecords = useQuery({
     queryKey: queryKeys.adminItemMerges(item.id),
@@ -212,6 +219,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
 
   const value = useMemo<ActionContextValue>(() => ({
     item,
+    canManageMedia,
+    canDownloadMedia,
     sourceId,
     watchHref,
     pendingReview,
@@ -236,6 +245,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     activeMergeCount,
   }), [
     item,
+    canManageMedia,
+    canDownloadMedia,
     sourceId,
     watchHref,
     pendingReview,
@@ -252,27 +263,76 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     activeMergeCount,
   ]);
 
+  const invalidateItemCaches = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.itemImages(item.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+    if (item.libraryId) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraryPrefix(item.libraryId) });
+    }
+  }, [item.id, item.libraryId, queryClient]);
+
+  const invalidateDeleteCaches = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.itemImages(item.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.playback(item.id) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.favorites });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.watchHistory });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+    void queryClient.invalidateQueries({
+      queryKey: item.libraryId ? queryKeys.libraryPrefix(item.libraryId) : queryKeys.libraryRoot,
+    });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.collectionRoot });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.personRoot });
+    if (item.seriesId || item.parentId) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.childrenRoot });
+    }
+  }, [item.id, item.libraryId, item.parentId, item.seriesId, queryClient]);
+
   function closeEditor() {
     setEditor(undefined);
   }
 
+  const itemSources = item.mediaSources ?? [];
+  const deleteTargetSource = item.itemType === "SERIES"
+    ? undefined
+    : (source ?? itemSources.find((entry) => entry.isDefault) ?? itemSources[0]);
+  const deleteKeepsRemainingVersions = item.itemType !== "SERIES"
+    && itemSources.length > 1
+    && Boolean(deleteTargetSource?.id);
+
   return <ActionContext value={value}>
     {children}
-    {editor || deleteOpen ? <MediaEditorBoundary key={editor ?? "delete"} onClose={() => { closeEditor(); setDeleteOpen(false); }}>
-      {editor === "metadata" ? <LazyMetadataEditor item={item} onClose={closeEditor} /> : null}
-      {editor === "images" ? <LazyImageEditor item={item} onClose={() => {
-        closeEditor();
-        void queryClient.invalidateQueries({ queryKey: queryKeys.itemImages(item.id) });
-      }} /> : null}
-      {editor === "subtitles" ? <LazySubtitleEditor item={item} sourceId={source?.id} onClose={closeEditor} onSaved={() => void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) })} /> : null}
-      {editor === "danmaku" ? <LazyDanmakuDialog item={item} sourceId={source?.id} onClose={closeEditor} onSubmitted={(job) => setNotice(`弹幕匹配任务已提交 · ${job.totalCount} 项`)} /> : null}
-      {deleteOpen ? <LazyDeleteDialog item={item} onClose={() => setDeleteOpen(false)} onConfirm={() => api.deleteItem(item.id, source?.id)} onDeleted={() => navigate("/libraries")} /> : null}
-      {editor === "identify" ? <LazyIdentifier item={item} onClose={closeEditor} onSaved={() => {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.item(item.id) });
-        void queryClient.invalidateQueries({ queryKey: pendingItemsQueryKey });
-      }} /> : null}
-      {editor === "merges" ? <LazyMergeSourcesDialog item={item} onClose={closeEditor} /> : null}
-    </MediaEditorBoundary> : null}
+    {editor || deleteOpen ? createPortal(
+      <MediaEditorBoundary key={editor ?? "delete"} onClose={() => { closeEditor(); setDeleteOpen(false); }}>
+        {editor === "metadata" ? <LazyMetadataEditor item={item} onClose={closeEditor} onSaved={invalidateItemCaches} /> : null}
+        {editor === "images" ? <LazyImageEditor item={item} onClose={closeEditor} onSaved={invalidateItemCaches} /> : null}
+        {editor === "subtitles" ? <LazySubtitleEditor item={item} sourceId={source?.id} onClose={closeEditor} onSaved={invalidateItemCaches} /> : null}
+        {editor === "danmaku" ? <LazyDanmakuDialog item={item} sourceId={source?.id} onClose={closeEditor} onSubmitted={(job) => setNotice(`弹幕匹配任务已提交 · ${job.totalCount} 项`)} /> : null}
+        {deleteOpen ? (
+          <LazyDeleteDialog
+            item={item}
+            onClose={() => setDeleteOpen(false)}
+            onConfirm={() => api.deleteItem(item.id, deleteTargetSource?.id)}
+            onDeleted={() => {
+              invalidateDeleteCaches();
+              if (deleteKeepsRemainingVersions) {
+                setNotice("已删除当前视频版本。");
+              } else {
+                navigate("/libraries");
+              }
+            }}
+          />
+        ) : null}
+        {editor === "identify" ? <LazyIdentifier item={item} onClose={closeEditor} onSaved={() => {
+          invalidateItemCaches();
+          void queryClient.invalidateQueries({ queryKey: pendingItemsQueryKey });
+        }} /> : null}
+        {editor === "merges" ? <LazyMergeSourcesDialog item={item} onClose={closeEditor} /> : null}
+      </MediaEditorBoundary>,
+      document.body,
+    ) : null}
   </ActionContext>;
 }
 
@@ -301,23 +361,25 @@ export const MediaDetailActionMenu = memo(function MediaDetailActionMenu({ class
   showLabel?: boolean;
 }) {
   const actions = useDetailActions();
-  const { item } = actions;
+  const { item, canManageMedia, canDownloadMedia } = actions;
+  const canEditSubtitles = canManageMedia && SUBTITLE_EDITABLE_ITEM_TYPES.has(item.itemType ?? "");
   return <MediaActionMenu
     item={item}
     className={className}
     showLabel={showLabel}
     sourceId={actions.sourceId}
-    onEditMetadata={() => actions.setEditor("metadata")}
-    onEditImages={() => actions.setEditor("images")}
-    onEditSubtitles={() => actions.setEditor("subtitles")}
-    onScrapeDanmaku={() => actions.setEditor("danmaku")}
-    onDelete={actions.openDelete}
-    onIdentify={() => actions.setEditor("identify")}
-    onRefreshMetadata={actions.refreshMetadata}
+    canDownload={canDownloadMedia}
+    onEditMetadata={canManageMedia ? () => actions.setEditor("metadata") : undefined}
+    onEditImages={canManageMedia ? () => actions.setEditor("images") : undefined}
+    onEditSubtitles={canEditSubtitles ? () => actions.setEditor("subtitles") : undefined}
+    onScrapeDanmaku={canManageMedia ? () => actions.setEditor("danmaku") : undefined}
+    onDelete={canManageMedia ? actions.openDelete : undefined}
+    onIdentify={canManageMedia ? () => actions.setEditor("identify") : undefined}
+    onRefreshMetadata={canManageMedia ? actions.refreshMetadata : undefined}
     refreshMode={actions.metadataRefreshMode}
-    onScanFolder={actions.scanLibrary}
-    onLockMetadata={() => actions.setMetadataLock(true)}
-    onUnlockMetadata={() => actions.setMetadataLock(false)}
+    onScanFolder={canManageMedia ? actions.scanLibrary : undefined}
+    onLockMetadata={canManageMedia ? () => actions.setMetadataLock(true) : undefined}
+    onUnlockMetadata={canManageMedia ? () => actions.setMetadataLock(false) : undefined}
     onManageMergeSources={actions.showMergeSourcesAction ? () => actions.setEditor("merges") : undefined}
     mergeSourceCount={actions.activeMergeCount}
   />;
@@ -325,7 +387,8 @@ export const MediaDetailActionMenu = memo(function MediaDetailActionMenu({ class
 
 export const MediaDetailActionControls = memo(function MediaDetailActionControls() {
   const actions = useDetailActions();
-  const showDanmakuAction = actions.item.itemType !== "BOX_SET";
+  const showDanmakuAction = actions.canManageMedia
+    && (actions.item.itemType === "MOVIE" || actions.item.itemType === "EPISODE");
   return <>
     <div className="lux-hero-actions">
       {actions.watchHref ? (
@@ -337,7 +400,7 @@ export const MediaDetailActionControls = memo(function MediaDetailActionControls
         <span className="lux-detail-action-icon"><Heart size={17} fill={actions.favorite ? "currentColor" : "none"} /></span>
         <span className="lux-detail-action-label">{actions.favorite ? "已收藏" : "收藏"}</span>
       </LuxButton>
-      {actions.item.metadataPending || actions.pendingReview ? <LuxButton tone="glass" size="large" type="button" data-action="confirm-metadata" disabled={actions.confirmingMetadata} onClick={actions.confirmMetadata}>
+      {actions.canManageMedia && (actions.item.metadataPending || actions.pendingReview) ? <LuxButton tone="glass" size="large" type="button" data-action="confirm-metadata" disabled={actions.confirmingMetadata} onClick={actions.confirmMetadata}>
         <Check size={17} /> {actions.confirmingMetadata ? "确认中…" : "确认元数据"}
       </LuxButton> : null}
       <button className={`lux-detail-watched-status${actions.played ? " is-played" : ""}`} type="button" data-action="toggle-played" aria-pressed={actions.played} aria-label={actions.played ? "已看" : "标记为已看"} title={actions.played ? "取消已看" : "标记为已看"} disabled={actions.pending} onClick={() => actions.updatePlaybackFlag("played")}>

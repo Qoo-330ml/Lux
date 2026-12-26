@@ -45,3 +45,12 @@ test("LuxPlayer loading and error states center their content across the full vi
   assert.match(stateRule, /align-items:\s*center/);
   assert.match(stateRule, /justify-content:\s*center/);
 });
+
+test("LuxPlayer isolates dark-stage tokens, keeps blocking layers un-trapped, and scrolls long track popovers", () => {
+  assert.match(styles, /\.lux-player-page, \.lux-player-page-error, \.lux-player-page-loading \{[^}]*color-scheme:\s*dark/s);
+  const frameRule = styles.match(/\.lux-player-frame \{([^}]*)\}/)?.[1] ?? "";
+  assert.doesNotMatch(frameRule, /\bz-index:/);
+  const popoverRule = styles.match(/\.lux-player-track-popover \{([^}]*)\}/)?.[1] ?? "";
+  assert.match(popoverRule, /overflow-y:\s*auto/);
+  assert.match(styles, /\.lux-player-page\.controls-hidden \.lux-player-skip-intro/);
+});

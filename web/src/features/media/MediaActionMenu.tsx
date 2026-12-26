@@ -1,4 +1,4 @@
-import { Download, Ellipsis, FileDown, Image as ImageIcon, Lock, MessageSquareText, Pencil, RefreshCw, ScanLine, ScanSearch, Split, Subtitles, Trash2, Unlock, X } from "lucide-react";
+import { Download, Ellipsis, Image as ImageIcon, Lock, MessageSquareText, Pencil, RefreshCw, ScanLine, ScanSearch, Split, Subtitles, Trash2, Unlock, X } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
@@ -6,8 +6,9 @@ import { usePopoverPosition } from "./usePopoverPosition";
 
 type MediaActionMenuProps = {
   item: MediaItem;
-  onEditMetadata: () => void;
-  onEditImages: () => void;
+  canDownload?: boolean;
+  onEditMetadata?: () => void;
+  onEditImages?: () => void;
   onEditSubtitles?: () => void;
   onScrapeDanmaku?: () => void;
   onDelete?: () => void;
@@ -30,6 +31,7 @@ type MediaActionSize = Pick<DOMRect, "width" | "height">;
 type MediaViewport = Pick<DOMRect, "width" | "height">;
 
 const NON_MEDIA_ITEM_TYPES = new Set(["SEASON", "BOX_SET", "FOLDER"]);
+const NON_DOWNLOADABLE_ITEM_TYPES = new Set(["SERIES", "SEASON", "BOX_SET", "FOLDER"]);
 
 export function positionMediaActionMenu(
   trigger: MediaActionRect,
@@ -78,13 +80,14 @@ function canDeleteMediaSource(item: MediaItem) {
   return !NON_MEDIA_ITEM_TYPES.has(item.itemType ?? "");
 }
 
-export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubtitles, onScrapeDanmaku, onDelete, onIdentify, onLockMetadata, onUnlockMetadata, onRefreshMetadata, refreshMode, onScanFolder, onManageMergeSources, mergeSourceCount, className = "", sourceId, showLabel = false, contextPoint = null }: MediaActionMenuProps) {
+export function MediaActionMenu({ item, canDownload = true, onEditMetadata, onEditImages, onEditSubtitles, onScrapeDanmaku, onDelete, onIdentify, onLockMetadata, onUnlockMetadata, onRefreshMetadata, refreshMode, onScanFolder, onManageMergeSources, mergeSourceCount, className = "", sourceId, showLabel = false, contextPoint = null }: MediaActionMenuProps) {
   const [open, setOpen] = useState(false);
   const [anchorPoint, setAnchorPoint] = useState<{ x: number; y: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const { menuRef, position: menuPosition } = usePopoverPosition({
     open,
+    repositionKey: anchorPoint ? `${anchorPoint.x},${anchorPoint.y}` : "trigger",
     onClose: () => {
       setOpen(false);
       setAnchorPoint(null);
@@ -102,6 +105,23 @@ export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubt
   const title = item.title || item.name || "媒体";
   const isFolder = item.itemType === "FOLDER";
   const isVideo = item.itemType === "VIDEO";
+  const showDownload = canDownload && !NON_DOWNLOADABLE_ITEM_TYPES.has(item.itemType ?? "");
+  const showScrapeDanmaku = Boolean(onScrapeDanmaku && (item.itemType === "MOVIE" || item.itemType === "EPISODE"));
+  const showDelete = Boolean(onDelete && canDeleteMediaSource(item));
+  const showIdentify = Boolean(onIdentify && !isVideo);
+  const showRefreshMetadata = Boolean(onRefreshMetadata && !isVideo);
+  const hasAnyAction = showDownload
+    || Boolean(onEditMetadata)
+    || Boolean(onEditImages)
+    || Boolean(onEditSubtitles)
+    || showScrapeDanmaku
+    || showDelete
+    || showIdentify
+    || showRefreshMetadata
+    || Boolean(onScanFolder)
+    || Boolean(onLockMetadata)
+    || Boolean(onUnlockMetadata)
+    || Boolean(onManageMergeSources);
   const posterUrl = item.imageTags?.poster
     ? `/api/v1/items/${encodeURIComponent(item.id)}/images/poster`
     : undefined;
@@ -118,12 +138,12 @@ export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubt
       : undefined;
 
   useEffect(() => {
-    if (!contextPoint) return;
+    if (!contextPoint || isFolder || !hasAnyAction) return;
     setAnchorPoint(contextPoint);
     setOpen(true);
-  }, [contextPoint]);
+  }, [contextPoint, hasAnyAction, isFolder]);
 
-  if (isFolder) return null;
+  if (isFolder || !hasAnyAction) return null;
 
   return (
     <div ref={rootRef} className={`lux-media-actions ${className}`.trim()}>
@@ -153,40 +173,42 @@ export function MediaActionMenu({ item, onEditMetadata, onEditImages, onEditSubt
               {item.productionYear ? <small>{item.productionYear}</small> : null}
             </div>
           </div>
-          <a className="lux-media-action" data-action="download" role="menuitem" href={downloadUrl} download onClick={() => setOpen(false)}>
-            <Download size={17} aria-hidden="true" />
-            <span>下载</span>
-          </a>
-          <a className="lux-media-action" data-action="download-to" role="menuitem" href={downloadUrl} download onClick={() => setOpen(false)}>
-            <FileDown size={17} aria-hidden="true" />
-            <span>下载到…</span>
-          </a>
-          <button
-            className="lux-media-action"
-            data-action="edit-metadata"
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setOpen(false);
-              onEditMetadata();
-            }}
-          >
-            <Pencil size={17} aria-hidden="true" />
-            <span>编辑元数据</span>
-          </button>
-          <button
-            className="lux-media-action"
-            data-action="edit-images"
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setOpen(false);
-              onEditImages();
-            }}
-          >
-            <ImageIcon size={17} aria-hidden="true" />
-            <span>编辑图像</span>
-          </button>
+          {showDownload ? (
+            <a className="lux-media-action" data-action="download" role="menuitem" href={downloadUrl} download onClick={() => setOpen(false)}>
+              <Download size={17} aria-hidden="true" />
+              <span>下载</span>
+            </a>
+          ) : null}
+          {onEditMetadata ? (
+            <button
+              className="lux-media-action"
+              data-action="edit-metadata"
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onEditMetadata();
+              }}
+            >
+              <Pencil size={17} aria-hidden="true" />
+              <span>编辑元数据</span>
+            </button>
+          ) : null}
+          {onEditImages ? (
+            <button
+              className="lux-media-action"
+              data-action="edit-images"
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onEditImages();
+              }}
+            >
+              <ImageIcon size={17} aria-hidden="true" />
+              <span>编辑图像</span>
+            </button>
+          ) : null}
           {onEditSubtitles ? (
             <button
               className="lux-media-action"

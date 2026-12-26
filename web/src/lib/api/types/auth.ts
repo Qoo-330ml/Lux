@@ -2,7 +2,7 @@ export type SetupStatus = {
   initialized: boolean;
 };
 
-export type SetupDatabaseBackend = "SQLITE" | "POSTGRESQL";
+export type SetupDatabaseBackend = "SQLITE" | "POSTGRES" | "POSTGRESQL";
 
 export type SetupDatabaseStatus = {
   configured: boolean;

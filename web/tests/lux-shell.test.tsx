@@ -705,4 +705,58 @@ describe("LuxShell user control", () => {
     expect(container.textContent).not.toContain("/media/");
     expect(container.textContent).not.toContain("token=");
   });
+
+  it("persists topbar theme toggle to account preferences and marks collapsed sidebar inert", async () => {
+    const serverPrefs = {
+      theme: "dark" as const,
+      accentColor: "silver" as const,
+      showMediaLibraries: true,
+      showContinueWatching: true,
+      audioLanguage: "原始音轨",
+      subtitleLanguage: "简体中文",
+      autoPlayNextEpisode: true,
+      libraryOrder: [],
+      playedPercent: 95,
+      version: 2,
+      updatedAt: 1_792_382_400,
+    };
+    const fetchPrefs = vi.spyOn(api, "accountPreferences").mockResolvedValue(serverPrefs);
+    const updatePrefs = vi.spyOn(api, "updateAccountPreferences").mockResolvedValue({
+      ...serverPrefs,
+      theme: "light",
+      version: 3,
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    let queryClient: QueryClient;
+    act(() => {
+      queryClient = renderWithProviders(root,
+        <MemoryRouter>
+          <LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />
+        </MemoryRouter>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="切换到浅色外观"]')?.click();
+    });
+    await vi.waitFor(() => expect(updatePrefs).toHaveBeenCalledWith(expect.objectContaining({
+      expectedVersion: 2,
+      theme: "light",
+    })));
+    expect(fetchPrefs).toHaveBeenCalledOnce();
+    expect(queryClient!.getQueryData(queryKeys.accountPreferences("user-1"))).toMatchObject({
+      theme: "light",
+      version: 3,
+    });
+
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[aria-label="收起侧边栏"]')?.click();
+    });
+    const sidebar = container.querySelector<HTMLElement>(".lux-sidebar");
+    expect(sidebar?.getAttribute("aria-hidden")).toBe("true");
+    expect(sidebar?.hasAttribute("inert")).toBe(true);
+  });
 });

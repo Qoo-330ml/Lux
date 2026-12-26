@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { cx } from "./cx";
 
 export type LuxDialogProps = {
@@ -34,17 +34,24 @@ export function LuxDialog({
   className,
 }: LuxDialogProps) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const titleId = "lux-dialog-title";
-  const descriptionId = description === undefined ? undefined : "lux-dialog-description";
+  const previousFocusRef = useRef<Element | null>(typeof document === "undefined" ? null : document.activeElement);
+  const baseId = useId();
+  const titleId = `${baseId}-title`;
+  const descriptionId = description === undefined ? undefined : `${baseId}-description`;
 
   useEffect(() => {
-    const previous = typeof document === "undefined" ? null : document.activeElement;
-    panelRef.current?.focus();
+    const panel = panelRef.current;
+    const previous = previousFocusRef.current;
+    if (panel && !panel.contains(document.activeElement)) {
+      panel.focus();
+    }
     const { overflow } = document.body.style;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = overflow;
-      if (previous instanceof HTMLElement) previous.focus();
+      if (previous instanceof HTMLElement && previous.isConnected && !panel?.contains(previous)) {
+        previous.focus();
+      }
     };
   }, []);
 
@@ -55,16 +62,22 @@ export function LuxDialog({
       return;
     }
     if (event.key !== "Tab") return;
-    const focusable = panelRef.current?.querySelectorAll<HTMLElement>(
+    const panel = panelRef.current;
+    const focusable = panel?.querySelectorAll<HTMLElement>(
       "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
     );
-    if (!focusable || focusable.length === 0) return;
+    if (!focusable || focusable.length === 0) {
+      event.preventDefault();
+      panel?.focus();
+      return;
+    }
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || active === panel)) {
       event.preventDefault();
       last?.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && active === last) {
       event.preventDefault();
       first?.focus();
     }
@@ -75,7 +88,11 @@ export function LuxDialog({
       className="lux-dialog-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (!closeOnBackdrop || event.target !== event.currentTarget) return;
+        if (event.target !== event.currentTarget) return;
+        if (!closeOnBackdrop) {
+          event.preventDefault();
+          return;
+        }
         onClose?.();
       }}
     >

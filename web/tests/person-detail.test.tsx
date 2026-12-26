@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { MediaCast } from "../src/features/detail/MediaCast";
 import { PersonDetailPage } from "../src/features/detail/PersonDetailPage";
 import { api } from "../src/lib/api/client";
@@ -315,5 +315,62 @@ describe("person detail", () => {
 
     expect(container?.querySelector(".lux-person-skeleton[aria-busy='true']")).not.toBeNull();
     expect(personItems).toHaveBeenCalledWith("person-loading", 1);
+  });
+
+  it("preserves favorite state when saving edits and resets edit mode when personId changes", async () => {
+    vi.spyOn(api, "person").mockImplementation(async (id) => ({
+      id,
+      name: id === "person-a" ? "演员甲" : "演员乙",
+      biography: "简介",
+      isFavorite: id === "person-a",
+    }));
+    vi.spyOn(api, "personItems").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 24 });
+    vi.spyOn(api, "updatePerson").mockResolvedValue({
+      id: "person-a",
+      name: "演员甲（已改）",
+      biography: "简介",
+    });
+    root = createRoot(container!);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/people/person-a"]}>
+            <Link data-switch-person="" to="/people/person-b">切换人物</Link>
+            <Routes>
+              <Route path="people/:personId" element={<PersonDetailPage user={{ id: "admin", canManageServer: true }} />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='编辑人物资料']")?.click();
+    });
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='保存人物资料']")?.click();
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(container?.querySelector<HTMLButtonElement>("[aria-label='取消收藏演员']")?.getAttribute("aria-pressed")).toBe("true");
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["people-search"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["item"] });
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("[aria-label='编辑人物资料']")?.click();
+    });
+    expect(container?.querySelector("#person-name")).not.toBeNull();
+
+    await act(async () => {
+      container?.querySelector<HTMLAnchorElement>("[data-switch-person]")?.click();
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(container?.querySelector("#person-name")).toBeNull();
+    expect(container?.querySelector("h1")?.textContent).toBe("演员乙");
   });
 });

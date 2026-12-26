@@ -197,7 +197,13 @@ export function usePlayerController() {
     setControlsVisible,
     setControlActivity,
     resetControlsTimeout,
-  } = usePlayerControlsVisibility({ playing, showSettings, isPointerInteracting });
+  } = usePlayerControlsVisibility({
+    playing,
+    showSettings,
+    trackMenuOpen: trackMenu !== null,
+    showShortcutHelp,
+    isPointerInteracting,
+  });
   const {
     captionOptions,
     selectedCaptionOption,
@@ -249,6 +255,15 @@ export function usePlayerController() {
   );
   const airPlay = usePlayerAirPlay(airPlayVideo, playbackKey);
 
+  const { setVideoRef, videoElement } = usePlayerVideoElement({
+    videoRef,
+    lastVideoRef,
+    engineRef,
+    runtimeRef,
+    setAirPlayVideo,
+    setNativeCaptionTracks,
+  });
+
   const {
     volume,
     isMuted,
@@ -264,6 +279,9 @@ export function usePlayerController() {
     togglePictureInPicture,
   } = usePlayerPlaybackControls({
     videoRef,
+    videoElement,
+    playbackKey,
+    streamUrl,
     runtimeRef,
     playerContainerRef,
     duration,
@@ -351,6 +369,8 @@ export function usePlayerController() {
     itemId,
     navigate: navigatePlayer,
     setShowSettings,
+    setTrackMenu,
+    setShowShortcutHelp,
   });
   const {
     countdown: autoPlayNextCountdown,
@@ -397,6 +417,8 @@ export function usePlayerController() {
     playing,
   });
 
+  const closeTrackMenu = useCallback(() => setTrackMenu(null), [setTrackMenu]);
+
   usePlayerKeyboardShortcuts({
     itemId,
     volume,
@@ -408,20 +430,13 @@ export function usePlayerController() {
     resetControlsTimeout,
     showInfo,
     showSettings,
+    trackMenuOpen: trackMenu !== null,
     setShowInfo,
     setShowSettings,
+    closeTrackMenu,
     navigate: navigatePlayer,
     shortcutHelpOpen: showShortcutHelp,
     setShortcutHelpOpen: setShowShortcutHelp,
-  });
-
-  const { setVideoRef, videoElement } = usePlayerVideoElement({
-    videoRef,
-    lastVideoRef,
-    engineRef,
-    runtimeRef,
-    setAirPlayVideo,
-    setNativeCaptionTracks,
   });
 
   usePlaybackSessionGate({

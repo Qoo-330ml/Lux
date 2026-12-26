@@ -35,6 +35,8 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
   const [tab, setTab] = useState<EditorTab>("manage");
   const [selectedIndex, setSelectedIndex] = useState<number>();
   const [draft, setDraft] = useState<SubtitleDraft>();
+  const dirtyRef = useRef(false);
+  const syncedIndexRef = useRef<number | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -71,7 +73,15 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
     const nextIndex = subtitles.some((stream) => stream.index === selectedIndex)
       ? selectedIndex
       : subtitles[0]?.index;
-    setSelectedIndex(nextIndex);
+    const indexChanged = syncedIndexRef.current !== nextIndex;
+    if (nextIndex !== selectedIndex) {
+      setSelectedIndex(nextIndex);
+    }
+    if (!indexChanged && dirtyRef.current) {
+      return;
+    }
+    syncedIndexRef.current = nextIndex;
+    dirtyRef.current = false;
     const stream = subtitles.find((candidate) => candidate.index === nextIndex);
     setDraft(stream ? draftFromStream(stream) : undefined);
   }, [selectedIndex, subtitles]);
@@ -103,6 +113,7 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
   const activeStream = subtitles.find((stream) => stream.index === selectedIndex);
 
   function updateDraft(field: keyof SubtitleDraft, value: string | boolean) {
+    dirtyRef.current = true;
     setDraft((current) => current ? { ...current, [field]: value } : current);
   }
 
@@ -119,6 +130,7 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
         isDefault: draft.isDefault,
         isForced: draft.isForced,
       });
+      dirtyRef.current = false;
       onSaved?.();
       onClose();
     } catch (cause) {
@@ -223,7 +235,10 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
                       data-subtitle-index={stream.index}
                       key={stream.index}
                       type="button"
-                      onClick={() => setSelectedIndex(stream.index)}
+                      onClick={() => {
+                        dirtyRef.current = false;
+                        setSelectedIndex(stream.index);
+                      }}
                     >
                       <Subtitles size={16} />
                       <span>{subtitleLabel(stream)}</span>
@@ -275,7 +290,13 @@ export function MediaSubtitleEditor({ item, sourceId, onClose, onSaved }: MediaS
                         <LuxSelectField
                           id="subtitle-plugin-select"
                           value={selectedPluginId}
-                          onChange={(event) => setSelectedPluginId(event.target.value)}
+                          onChange={(event) => {
+                            setSelectedPluginId(event.target.value);
+                            setCandidates([]);
+                            setHasSearched(false);
+                            setSearchError(undefined);
+                            setDownloadNotice(undefined);
+                          }}
                         >
                           {subtitlePlugins.map((plugin) => (
                             <option key={plugin.id} value={plugin.id}>{plugin.name} ({plugin.version})</option>

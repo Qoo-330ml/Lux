@@ -80,7 +80,6 @@ export function SearchPage() {
     queryKey: queryKeys.search(initial),
     queryFn: ({ pageParam }) => api.search(initial, pageParam),
     initialPageParam: 1,
-    maxPages: 5,
     enabled: trimmedInitial.length > 0,
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;

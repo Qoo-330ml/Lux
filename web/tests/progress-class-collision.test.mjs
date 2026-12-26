@@ -22,10 +22,20 @@ function selectorsWithProgress(css) {
 
 test("UI 进度条使用独立类名，不再复用首页卡片的 .lux-progress", () => {
   assert.match(uiCss, /\.lux-progress-bar\s*\{/, "UI 进度条根节点应有独立类名 .lux-progress-bar");
+  assert.match(
+    uiCss,
+    /\.lux-progress-bar\.is-indeterminate\s+\.lux-progress-fill\s*\{/,
+    "不确定态进度条动画应绑定在 .lux-progress-bar.is-indeterminate 上",
+  );
   assert.doesNotMatch(
     uiCss,
-    /(^|\n)\.lux-progress\s*\{/,
+    /(^|\n)\.lux-progress(?:\.is-indeterminate)?\s*\{/,
     "ui.css 不得再定义裸 .lux-progress：react.css 把它当作绝对定位的 4px 卡片进度条，两者会互相污染",
+  );
+  assert.doesNotMatch(
+    uiCss,
+    /\.lux-progress\.is-indeterminate\b/,
+    "ui.css 不得使用悬空的 .lux-progress.is-indeterminate 选择器",
   );
   assert.match(component, /cx\("lux-progress-bar"/, "LuxProgress 根节点必须输出 .lux-progress-bar");
 });

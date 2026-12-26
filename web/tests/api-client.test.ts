@@ -946,22 +946,24 @@ describe("LuxApiClient", () => {
     }));
   });
 
-  it("checks and selects the configured database backend without changing the setup API contract", async () => {
+  it("checks and selects the configured database backend with backend snake_case ssl_mode", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const path = String(input);
       expect(path).toMatch(/\/api\/v1\/setup\/database/);
       expect(init?.method).toBe("POST");
-      expect(JSON.parse(String(init?.body))).toMatchObject({
+      const body = JSON.parse(String(init?.body));
+      expect(body).toMatchObject({
         backend: "POSTGRESQL",
         host: "127.0.0.1",
         port: 5432,
         database: "lux",
         username: "lux",
-        sslMode: "disable",
+        ssl_mode: "disable",
       });
+      expect(body.sslMode).toBeUndefined();
       return path.endsWith("/test")
-        ? new Response(JSON.stringify({ ok: true, backend: "POSTGRESQL" }), { status: 200 })
-        : new Response(JSON.stringify({ selected: true, backend: "POSTGRESQL", restartRequired: true }), { status: 200 });
+        ? new Response(JSON.stringify({ ok: true, backend: "POSTGRES" }), { status: 200 })
+        : new Response(JSON.stringify({ selected: true, backend: "POSTGRES", restartRequired: true }), { status: 200 });
     });
 
     const input = {
@@ -976,6 +978,43 @@ describe("LuxApiClient", () => {
     await expect(new LuxApiClient().testDatabase(input)).resolves.toMatchObject({ ok: true });
     await expect(new LuxApiClient().selectDatabase(input)).resolves.toMatchObject({ restartRequired: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("serializes firstLibrary as nested object on setup complete and omits it when blank", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => (
+      new Response(JSON.stringify({ user: { id: "admin", usernameNormalized: "admin" } }), { status: 201 })
+    ));
+
+    await new LuxApiClient().setup({
+      username: "admin",
+      displayName: "Admin",
+      password: "correct password",
+      libraryName: "电影库",
+      libraryKind: "MOVIE",
+      libraryRoot: "/media/movies",
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      username: "admin",
+      displayName: "Admin",
+      password: "correct password",
+      firstLibrary: {
+        name: "电影库",
+        kind: "MOVIE",
+        rootPath: "/media/movies",
+      },
+    });
+
+    await new LuxApiClient().setup({
+      username: "admin",
+      password: "correct password",
+      libraryName: "   ",
+      libraryKind: "MIXED",
+      libraryRoot: "",
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      username: "admin",
+      password: "correct password",
+    });
   });
 
   it("requests a Lux process restart after database setup", async () => {

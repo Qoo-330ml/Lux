@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { LuxButton } from "../../components/ui";
 import type { MediaItem } from "../../lib/api/types";
 import { mediaTitle } from "../home/media";
@@ -23,21 +24,47 @@ export function LibraryMergeDialog({
   onConfirm,
 }: LibraryMergeDialogProps) {
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const pendingRef = useRef(pending);
+  onCloseRef.current = onClose;
+  pendingRef.current = pending;
 
   useEffect(() => {
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     closeButtonRef.current?.focus();
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!pendingRef.current) onCloseRef.current();
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = previousOverflow;
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
   }, []);
 
-  return (
-    <div className="lux-library-dialog-backdrop" role="presentation">
+  const dialog = (
+    <div
+      className="lux-library-dialog-backdrop"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !pending) onClose();
+      }}
+    >
       <section
         className="lux-library-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="lux-merge-items-title"
-        onKeyDown={(event) => {
-          if (event.key === "Escape") onClose();
-        }}
       >
         <div className="lux-library-dialog-header">
           <div><span className="lux-eyebrow">媒体库操作</span><h2 id="lux-merge-items-title">选择主条目</h2></div>
@@ -46,6 +73,7 @@ export function LibraryMergeDialog({
             className="lux-library-dialog-close"
             type="button"
             aria-label="关闭合并对话框"
+            disabled={pending}
             onClick={onClose}
           >
             ×
@@ -64,6 +92,7 @@ export function LibraryMergeDialog({
                     value={item.id}
                     aria-label={`将 ${mediaTitle(item)} 设为主条目`}
                     checked={primaryId === item.id}
+                    disabled={pending}
                     onChange={() => onSelectPrimary(item.id)}
                   />
                 </label>
@@ -72,7 +101,7 @@ export function LibraryMergeDialog({
           </div>
           {errorMessage ? <p className="lux-error-copy" role="alert">合并失败：{errorMessage}</p> : null}
           <div className="lux-library-dialog-actions">
-            <LuxButton tone="secondary" type="button" onClick={onClose}>取消</LuxButton>
+            <LuxButton tone="secondary" type="button" disabled={pending} onClick={onClose}>取消</LuxButton>
             <LuxButton
               tone="primary"
               type="button"
@@ -87,4 +116,6 @@ export function LibraryMergeDialog({
       </section>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }

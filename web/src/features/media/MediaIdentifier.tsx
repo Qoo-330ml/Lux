@@ -47,13 +47,23 @@ export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps
       setError("请输入影视名称。");
       return;
     }
+    let parsedYear: number | undefined;
+    const trimmedYear = year.trim();
+    if (trimmedYear) {
+      const candidateYear = Number(trimmedYear);
+      if (!Number.isInteger(candidateYear) || candidateYear < 1800 || candidateYear > 2200) {
+        setError("年份必须是 1800 到 2200 之间的整数。");
+        return;
+      }
+      parsedYear = candidateYear;
+    }
     setSearching(true);
     setError(undefined);
     try {
       const response = await api.searchAdminItemCandidates(
         item.id,
         trimmedQuery,
-        year.trim() ? Number(year) : undefined,
+        parsedYear,
       );
       setCandidates(response.items ?? []);
     } catch (cause) {
@@ -97,7 +107,7 @@ export function MediaIdentifier({ item, onClose, onSaved }: MediaIdentifierProps
         </header>
         <form className="lux-identifier-search" onSubmit={search}>
           <label htmlFor="identify-query">名称<LuxTextField id="identify-query" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-          <label htmlFor="identify-year">年份<LuxTextField id="identify-year" type="number" min="1800" max="2200" value={year} onChange={(event) => setYear(event.target.value)} /></label>
+          <label htmlFor="identify-year">年份<LuxTextField id="identify-year" type="number" min="1800" max="2200" step="1" value={year} onChange={(event) => setYear(event.target.value)} /></label>
           <LuxButton tone="primary" data-action="identify-search" type="submit" disabled={searching}><Search size={16} /> {searching ? "搜索中…" : "搜索候选"}</LuxButton>
         </form>
         {error ? <p className="lux-editor-error" role="alert">{error}</p> : null}

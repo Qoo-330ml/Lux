@@ -123,7 +123,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 
 .lux-select-chevron.is-open { color: var(--lux-text); transform: rotate(180deg); }
 
-.lux-select-menu { position: fixed; z-index: 1000; display: grid; gap: 2px; overflow-y: auto; padding: 6px; border: 1px solid var(--lux-glass-border); border-radius: 14px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); animation: lux-select-pop .16s var(--lux-ease); }
+.lux-select-menu { position: fixed; z-index: 1300; display: grid; gap: 2px; overflow-y: auto; padding: 6px; border: 1px solid var(--lux-glass-border); border-radius: 14px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); animation: lux-select-pop .16s var(--lux-ease); }
 
 .lux-select-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-width: 0; min-height: 34px; padding: 0 var(--lux-control-padding-x); border: 0; border-radius: 8px; color: var(--lux-text); background: transparent; font-size: .82rem; font-weight: 480; text-align: left; transition: color .14s ease, background .14s ease; }
 

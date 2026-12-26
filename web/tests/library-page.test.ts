@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LibraryPage, libraryItemTypeFilter } from "../src/features/library/LibraryPage";
 import { useUserEvents } from "../src/features/activity/useUserEvents";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
+import { playbackProgress } from "../src/lib/media/display";
 import type { LibrariesResponse } from "../src/lib/api/types";
 import { FakeWebSocket, installFakeWebSocket } from "./support/fake-websocket";
 
@@ -1002,18 +1004,131 @@ describe("LibraryPage infinite scroll", () => {
     await act(async () => {
       container?.querySelector<HTMLButtonElement>("button[data-action='merge-items']")?.click();
     });
-    expect(container?.textContent).toContain("选择主条目");
-    const primaryRadio = container?.querySelector<HTMLInputElement>("input[aria-label='将 电影 4K 设为主条目']");
+    const mergeDialog = document.body.querySelector<HTMLElement>("[role='dialog'][aria-labelledby='lux-merge-items-title']");
+    expect(mergeDialog?.textContent).toContain("选择主条目");
+    const primaryRadio = mergeDialog?.querySelector<HTMLInputElement>("input[aria-label='将 电影 4K 设为主条目']");
     expect(primaryRadio).not.toBeNull();
     await act(async () => primaryRadio?.click());
     await act(async () => {
-      container?.querySelector<HTMLButtonElement>("button[data-action='confirm-merge-items']")?.click();
+      mergeDialog?.querySelector<HTMLButtonElement>("button[data-action='confirm-merge-items']")?.click();
     });
     await vi.waitFor(() => expect(merge).toHaveBeenCalledWith({
       itemIds: ["movie-1", "movie-2"],
       primaryItemId: "movie-2",
     }));
     expect(container?.textContent).toContain("已合并 1 个其他版本");
+  });
+
+  it("hides multi-select and merge controls for non-admin users", async () => {
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [{ id: "library-1", name: "电影", kind: "MOVIE" }],
+    });
+    vi.spyOn(api, "libraryItems").mockResolvedValue({
+      items: [{ id: "movie-1", title: "电影 A", itemType: "MOVIE" }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.me, {
+      user: { id: "user-2", usernameNormalized: "viewer", canManageServer: false },
+    });
+
+    await act(async () => {
+      root?.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/libraries/library-1"] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+          ),
+        ),
+      ));
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.querySelectorAll(".lux-media-card")).toHaveLength(1));
+    });
+
+    expect(container.querySelector("button[aria-label='开启媒体库多选']")).toBeNull();
+  });
+
+  it("disables version merging when selected items mix movies and series or come from HomeVideos", async () => {
+    vi.spyOn(api, "libraries").mockResolvedValue({
+      libraries: [
+        { id: "mixed-1", name: "影视合集", kind: "MIXED" },
+        { id: "home-1", name: "家庭视频", kind: "HOMEVIDEOS" },
+      ],
+      showMetadataPending: false,
+    });
+    vi.spyOn(api, "libraryItems").mockImplementation(async (id) => ({
+      items: id === "mixed-1"
+        ? [
+          { id: "movie-1", title: "电影 A", itemType: "MOVIE" },
+          { id: "series-1", title: "剧集 B", itemType: "SERIES" },
+        ]
+        : [
+          { id: "video-1", title: "视频 1", itemType: "VIDEO" },
+          { id: "video-2", title: "视频 2", itemType: "VIDEO" },
+        ],
+      page: 1,
+      pageSize: 24,
+      total: 2,
+    }));
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root?.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(
+          MemoryRouter,
+          { initialEntries: ["/libraries/mixed-1"] },
+          createElement(
+            Routes,
+            null,
+            createElement(Route, { path: "/libraries/:libraryId", element: createElement(LibraryPage) }),
+          ),
+        ),
+      ));
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.querySelectorAll(".lux-media-card")).toHaveLength(2));
+    });
+    // showMetadataPending=false hides metadata status in filter popover too.
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("button[data-action='toggle-library-filters']")?.click();
+    });
+    expect(container.querySelector("[role='group'][aria-label='元数据状态']")).toBeNull();
+
+    await act(async () => {
+      container?.querySelector<HTMLButtonElement>("button[aria-label='开启媒体库多选']")?.click();
+    });
+    await act(async () => {
+      container?.querySelectorAll<HTMLInputElement>(".lux-media-selection-checkbox").forEach((cb) => cb.click());
+    });
+    expect(container.querySelector("button[data-action='merge-items']")).toBeNull();
+  });
+
+  it("computes playback progress from card defaultDurationTicks when runtimeTicks is omitted", () => {
+    expect(playbackProgress({
+      id: "movie-card-1",
+      title: "卡片电影",
+      itemType: "MOVIE",
+      defaultDurationTicks: 20_000_000_000,
+      userData: { positionTicks: 5_000_000_000 },
+    })).toBe(25);
   });
 
   it("opens the virtual collection library with safe posters and read-only cards", async () => {

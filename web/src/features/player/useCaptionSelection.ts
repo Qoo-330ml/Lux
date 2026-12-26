@@ -95,6 +95,7 @@ export function useCaptionSelection({
   useEffect(() => {
     captionSelectionTouchedRef.current = false;
     setNativeCaptionTracks([]);
+    setCaptionOffset(0);
     const initialCaptionOptions = playerCaptionOptions(source, nativeCaptionTracksSupported, []);
     const initialCaption = (requestedSubtitleStreamIndex
       ? initialCaptionOptions.find((caption) => (
@@ -107,7 +108,11 @@ export function useCaptionSelection({
     setRuntimeCaptionCues([]);
   }, [nativeCaptionTracksSupported, requestedSubtitleStreamIndex, source?.id]);
 
-  const defaultCaptionId = defaultCaptionSelection(captionOptions)?.id ?? null;
+  const preferredCaptionId = (requestedSubtitleStreamIndex
+    ? captionOptions.find((caption) => (
+      String(caption.streamIndex) === requestedSubtitleStreamIndex && caption.available
+    ))?.id
+    : undefined) ?? defaultCaptionSelection(captionOptions)?.id ?? null;
   useEffect(() => {
     if (
       captionSelectionTouchedRef.current
@@ -117,9 +122,9 @@ export function useCaptionSelection({
       return;
     }
     setSelectedCaptionId((previous) => (
-      previous === defaultCaptionId ? previous : defaultCaptionId
+      previous === preferredCaptionId ? previous : preferredCaptionId
     ));
-  }, [captionSourceId, defaultCaptionId, source?.id]);
+  }, [captionSourceId, preferredCaptionId, source?.id]);
 
   useEffect(() => {
     const controller = engineRef.current?.captionController;
@@ -132,6 +137,7 @@ export function useCaptionSelection({
     if (id === null) {
       setCaptionSourceId(source?.id ?? null);
       setSelectedCaptionId(null);
+      setCaptionOffset(0);
       setCaptionStatus(null);
       resetControlsTimeout();
       return;
@@ -140,6 +146,7 @@ export function useCaptionSelection({
     if (!option?.available) return;
     setCaptionSourceId(source?.id ?? null);
     setSelectedCaptionId(option.id);
+    setCaptionOffset(0);
     setCaptionStatus(option.renderMode === "native-inband" ? null : "字幕加载中…");
     resetControlsTimeout();
   }, [captionOptions, resetControlsTimeout, source]);

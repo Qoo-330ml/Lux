@@ -208,7 +208,7 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(document.body.querySelector("[data-action=edit-metadata]")).not.toBeNull();
     await act(async () => document.body.querySelector<HTMLElement>("[data-action=edit-metadata]")?.click());
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect(container.querySelector(".lux-metadata-editor[role=dialog]")).not.toBeNull();
+    expect(document.body.querySelector(".lux-metadata-editor[role=dialog]")).not.toBeNull();
   });
 
   it("lists the parts of one version as a single selectable version", async () => {
@@ -1220,12 +1220,13 @@ describe("MediaDetailPage series hierarchy", () => {
 
     await act(async () => more?.click());
 
-    expect(container.querySelector('[role="dialog"]')?.textContent).toContain(overview);
-    const close = container.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="关闭详细信息"]');
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(overview);
+    const close = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="关闭详细信息"]');
     expect(close).toBeDefined();
 
     await act(async () => close?.click());
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it("lets a movie or episode detail choose the source passed to the player", async () => {
@@ -1822,5 +1823,54 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(badges?.textContent).toContain("H.264");
     expect(badges?.textContent).toContain("SDR");
     expect(badges?.textContent).toContain("DTS-HD MA 5.1");
+  });
+
+  it("hides admin-only actions for viewers and hides danmaku scraping on series items", async () => {
+    vi.spyOn(api, "me").mockResolvedValue({
+      user: { id: "viewer-1", usernameNormalized: "viewer", canManageServer: false, canDownload: false },
+    });
+    const rendered = await renderDetail(detailItem("movie-viewer", "MOVIE"));
+    expect(rendered.querySelector("[data-action='scrape-danmaku']")).toBeNull();
+    expect(rendered.querySelector(".lux-detail-inline-menu .lux-media-actions-trigger")).toBeNull();
+
+    vi.mocked(api.me).mockResolvedValue({
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
+    const seriesRendered = await renderDetail(detailItem("series-admin", "SERIES"));
+    expect(seriesRendered.querySelector("[data-action='scrape-danmaku']")).toBeNull();
+    await act(async () => seriesRendered.querySelector<HTMLButtonElement>(".lux-detail-inline-menu .lux-media-actions-trigger")?.click());
+    expect(document.body.querySelector("[data-action='edit-subtitles']")).toBeNull();
+    expect(document.body.querySelector("[data-action='download']")).toBeNull();
+    expect(document.body.querySelector("[data-action='edit-metadata']")).not.toBeNull();
+  });
+
+  it("links NFO collection banner cleanly, maps series TMDB links to /tv/, and renders unknown providers as plain badges", async () => {
+    const seriesWithNfo: MediaItem = {
+      id: "series-nfo",
+      title: "示例剧集",
+      itemType: "SERIES",
+      nfo: {
+        setName: "示例合集",
+        setId: "77",
+        providerIds: {
+          tmdb: "12345",
+          customdb: "abc-99",
+        },
+      },
+    };
+    const rendered = await renderDetail(seriesWithNfo, []);
+    const collectionLink = rendered.querySelector<HTMLAnchorElement>("a.lux-media-nfo-collection-card");
+    expect(collectionLink?.getAttribute("href")).toBe("/libraries/00000000-0000-7000-8000-000000000538");
+
+    const providerLinks = Array.from(rendered.querySelectorAll<HTMLAnchorElement>(".lux-media-nfo-providers a"));
+    expect(providerLinks.map((a) => a.getAttribute("href"))).toEqual(["https://www.themoviedb.org/tv/12345"]);
+    const unknownBadge = rendered.querySelector("span.lux-media-nfo-provider-badge");
+    expect(unknownBadge?.textContent).toContain("CUSTOMDB");
+    expect(unknownBadge?.textContent).toContain("abc-99");
+
+    const renderedWithCollection = await renderDetail(seriesWithNfo, [], "/items/series-nfo?collectionId=col-uuid-1");
+    expect(
+      renderedWithCollection.querySelector<HTMLAnchorElement>("a.lux-media-nfo-collection-card")?.getAttribute("href"),
+    ).toBe("/collections/col-uuid-1");
   });
 });

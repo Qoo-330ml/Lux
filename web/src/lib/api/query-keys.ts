@@ -15,6 +15,7 @@ export const queryKeys = {
   favorites: ["favorites"] as const,
   watchHistory: ["watch-history"] as const,
   search: (query: string) => ["search", query] as const,
+  peopleSearchRoot: ["people-search"] as const,
   peopleSearch: (query: string) => ["people-search", query] as const,
   libraries: ["libraries"] as const,
   libraryRoot: ["library"] as const,
@@ -112,6 +113,7 @@ export const queryKeys = {
   adminGlobalAccessBlacklist: (page: number) => ["admin", "global-access-blacklist", page] as const,
   adminUserPermissionCopySource: (search: string) => ["admin", "users", "permission-copy-source", search] as const,
   adminUserPreferenceCopySource: (search: string) => ["admin", "users", "preference-copy-source", search] as const,
+  adminUserRoot: ["admin", "user"] as const,
   adminUser: (userId: string) => ["admin", "user", userId] as const,
   adminUserPlaybackPolicy: (userId: string) => ["admin", "user", userId, "playback-policy"] as const,
   adminUserContentRestrictions: (userId: string) => ["admin", "user", userId, "content-restrictions"] as const,
@@ -126,6 +128,7 @@ export const queryKeys = {
   adminUserWebSessions: (userId: string, page: number) => ["admin", "user", userId, "web-sessions", page] as const,
   adminUserEmbySessionsRoot: (userId: string) => ["admin", "user", userId, "emby-sessions"] as const,
   adminUserEmbySessions: (userId: string, page: number) => ["admin", "user", userId, "emby-sessions", page] as const,
+  adminUserDevicesRoot: (userId: string) => ["admin", "user", userId, "devices"] as const,
   adminUserDevices: (userId: string, page: number) => ["admin", "user", userId, "devices", page] as const,
   adminUserActivity: (userId: string, page: number, filters: unknown) =>
     ["admin", "user", userId, "activity", page, filters] as const,

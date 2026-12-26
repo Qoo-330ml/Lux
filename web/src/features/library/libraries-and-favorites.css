@@ -517,6 +517,7 @@ html[data-lux-theme="light"] .lux-skel-block {
 
 @media (max-width: 560px) {
   .lux-browse-filter-pill,
+  .lux-library-quick-pills .lux-browse-filter-pill,
   .lux-favorites-sort-select,
   .lux-favorites-load-more {
     min-height: var(--lux-button-height-touch);

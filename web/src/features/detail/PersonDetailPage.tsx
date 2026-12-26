@@ -57,7 +57,6 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
     queryKey: queryKeys.personItems(personId),
     queryFn: ({ pageParam }) => api.personItems(personId, pageParam),
     initialPageParam: 1,
-    maxPages: 5,
     enabled: Boolean(personId),
     getNextPageParam: (lastPage) => {
       const page = lastPage.page ?? 1;
@@ -95,10 +94,19 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
 
   useEffect(() => {
     setImageFailed(false);
+    setEditing(false);
+    setDraft(undefined);
+    setSaving(false);
+    setSaveError(undefined);
+    setFavoriteSaving(false);
+    setFavoriteError(undefined);
     setBioExpanded(false);
     setWorksFilter("all");
     setWorksView("grid");
     setWorksSort("year");
+    if (dossierDialogRef.current?.open) {
+      dossierDialogRef.current.close();
+    }
   }, [personId]);
 
   const portraitUrl = person.data?.imageUrl;
@@ -250,7 +258,12 @@ export function PersonDetailPage({ user }: PersonDetailPageProps) {
         productionYear: productionYear ? Number(productionYear) : undefined,
         taglines: parseLines(draft.taglines),
       });
-      queryClient.setQueryData(queryKeys.person(personId), updated);
+      queryClient.setQueryData<PersonDetail>(queryKeys.person(personId), (current) => ({
+        ...updated,
+        isFavorite: updated.isFavorite ?? current?.isFavorite,
+      }));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.peopleSearchRoot });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.itemRoot });
       setEditing(false);
       setDraft(undefined);
     } catch (cause) {

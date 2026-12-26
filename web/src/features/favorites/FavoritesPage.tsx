@@ -1,5 +1,5 @@
 import "../library/libraries-and-favorites.css";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Heart, Loader2 } from "lucide-react";
@@ -43,6 +43,32 @@ export function FavoritesPage() {
     },
   });
 
+  const loadedServerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const page of favorites.data?.pages ?? []) {
+      for (const item of page.items ?? []) {
+        ids.add(item.id);
+      }
+    }
+    return ids;
+  }, [favorites.data?.pages]);
+
+  useEffect(() => {
+    setRemovedIds((current) => {
+      if (current.size === 0) return current;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of current) {
+        if (pendingUnfavIds.has(id) || loadedServerIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [loadedServerIds, pendingUnfavIds]);
+
   const allLoadedItems = useMemo(() => {
     const seen = new Set<string>();
     const items: MediaItem[] = [];
@@ -56,8 +82,16 @@ export function FavoritesPage() {
     return items;
   }, [favorites.data?.pages, removedIds]);
 
+  const removedPresentCount = useMemo(() => {
+    let count = 0;
+    for (const id of removedIds) {
+      if (loadedServerIds.has(id)) count += 1;
+    }
+    return count;
+  }, [loadedServerIds, removedIds]);
+
   const rawTotal = favorites.data?.pages[0]?.total ?? allLoadedItems.length;
-  const effectiveTotal = Math.max(allLoadedItems.length, rawTotal - removedIds.size);
+  const effectiveTotal = Math.max(allLoadedItems.length, rawTotal - removedPresentCount);
 
   const filterTabs = useMemo(() => {
     const counts: Record<Exclude<FavoriteTypeFilter, "ALL">, number> = {
@@ -135,7 +169,7 @@ export function FavoritesPage() {
   }, [queryClient]);
 
   if (favorites.isPending) return <FavoritesLoadingSkeleton />;
-  if (favorites.error) {
+  if (favorites.error && !favorites.data) {
     return (
       <section className="lux-page lux-page-narrow">
         <BrowsePageHeader title="我的收藏" />
@@ -252,6 +286,14 @@ export function FavoritesPage() {
           />
 
           <div className="lux-favorites-footer">
+            {favorites.isFetchNextPageError ? (
+              <p className="lux-favorites-feedback is-error" role="alert">
+                加载更多收藏失败：{favorites.error?.message || "请稍后重试"}{" "}
+                <LuxButton tone="secondary" size="compact" type="button" onClick={() => void favorites.fetchNextPage()}>
+                  重试
+                </LuxButton>
+              </p>
+            ) : null}
             {favorites.hasNextPage ? (
               <>
                 <button

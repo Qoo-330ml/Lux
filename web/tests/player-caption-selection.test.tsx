@@ -97,15 +97,27 @@ describe("useCaptionSelection", () => {
     expect(selection?.captionOffset).toBe(0);
   });
 
-  it("preserves the pre-refactor rule that an untouched URL index settles on the source default", () => {
-    // The URL index seeds the first selection, then the "follow the default while
-    // untouched" effect re-applies the source default on the next effect flush.
-    // This is the current player behavior and must not change during refactors.
+  it("honors a requested subtitle stream index from the URL instead of clobbering it with the source default", () => {
     const harness = mountHarness({ source: VTT_SOURCE, requestedSubtitleStreamIndex: "3" });
+    expect(harness.selection?.selectedCaptionId).toBe("3");
+
+    // Falls back to the source default when the requested stream index does not exist.
+    act(() => harness.rerender({ source: VTT_SOURCE, requestedSubtitleStreamIndex: "99" }));
     expect(harness.selection?.selectedCaptionId).toBe("2");
+  });
+
+  it("resets caption offset when switching caption tracks or sources", () => {
+    const harness = mountHarness({ source: VTT_SOURCE });
+    act(() => harness.selection?.changeCaptionOffset(1.5));
+    expect(harness.selection?.captionOffset).toBe(1.5);
 
     act(() => harness.selection?.selectCaption("3"));
-    expect(harness.selection?.selectedCaptionId).toBe("3");
+    expect(harness.selection?.captionOffset).toBe(0);
+
+    act(() => harness.selection?.changeCaptionOffset(-0.5));
+    expect(harness.selection?.captionOffset).toBe(-0.5);
+    act(() => harness.rerender({ source: OTHER_SOURCE }));
+    expect(harness.selection?.captionOffset).toBe(0);
   });
 
   it("keeps a manual choice when defaults are recomputed", () => {

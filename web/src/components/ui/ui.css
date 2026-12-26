@@ -28,15 +28,15 @@
 [data-lux-control$="button"].lux-button-danger {
   border-color: transparent;
   color: #ffffff;
-  background: var(--lux-status-danger);
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--lux-status-danger) 28%, transparent);
+  background: #c9342c;
+  box-shadow: 0 4px 14px color-mix(in srgb, #c9342c 30%, transparent);
 }
 
 [data-lux-control$="button"].lux-button-danger:hover:not(:disabled),
 [data-lux-control$="button"].lux-button-danger:focus-visible {
   border-color: transparent;
   color: #ffffff;
-  background: color-mix(in srgb, var(--lux-status-danger) 88%, #000000);
+  background: #b12a22;
 }
 
 [data-lux-control="icon-button"] {
@@ -220,7 +220,7 @@
 }
 
 .lux-switch-input:checked + .lux-switch-track .lux-switch-thumb {
-  background: #ffffff;
+  background: var(--lux-accent-foreground);
   transform: translateX(18px);
 }
 
@@ -258,7 +258,7 @@
   transition: width .32s var(--lux-ease);
 }
 
-.lux-progress.is-indeterminate .lux-progress-fill {
+.lux-progress-bar.is-indeterminate .lux-progress-fill {
   width: 38%;
   animation: lux-progress-sweep 1.15s var(--lux-ease) infinite;
 }

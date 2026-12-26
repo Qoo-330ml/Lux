@@ -45,7 +45,7 @@ export class AuthApiClient extends LuxApiTransport {
   testDatabase(input: DatabaseSetupInput) {
     return this.request<{ ok: boolean; backend: SetupDatabaseBackend }>(
       "/api/v1/setup/database/test",
-      { method: "POST", body: JSON.stringify(input) },
+      { method: "POST", body: JSON.stringify(serializeDatabaseSetupInput(input)) },
     );
   }
 
@@ -56,7 +56,7 @@ export class AuthApiClient extends LuxApiTransport {
       restartRequired: boolean;
     }>("/api/v1/setup/database/select", {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify(serializeDatabaseSetupInput(input)),
     });
   }
 
@@ -70,13 +70,37 @@ export class AuthApiClient extends LuxApiTransport {
     username: string;
     displayName?: string;
     password: string;
+    firstLibrary?: {
+      name: string;
+      kind?: LibraryKind;
+      realtimeWatchEnabled?: boolean;
+      rootPath?: string;
+    };
     libraryName?: string;
     libraryKind?: LibraryKind;
     libraryRoot?: string;
   }) {
+    const trimmedLibraryName = input.firstLibrary?.name.trim() ?? input.libraryName?.trim() ?? "";
+    const trimmedLibraryRoot = (input.firstLibrary?.rootPath ?? input.libraryRoot)?.trim() || undefined;
+    const firstLibrary = trimmedLibraryName
+      ? {
+          name: trimmedLibraryName,
+          kind: input.firstLibrary?.kind ?? input.libraryKind ?? "MIXED",
+          ...(input.firstLibrary?.realtimeWatchEnabled !== undefined
+            ? { realtimeWatchEnabled: input.firstLibrary.realtimeWatchEnabled }
+            : {}),
+          ...(trimmedLibraryRoot ? { rootPath: trimmedLibraryRoot } : {}),
+        }
+      : undefined;
+    const payload = {
+      username: input.username,
+      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+      password: input.password,
+      ...(firstLibrary ? { firstLibrary } : {}),
+    };
     return this.request<SetupCompleteResult>("/api/v1/setup/complete", {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     });
   }
 
@@ -174,7 +198,7 @@ export class AuthApiClient extends LuxApiTransport {
     });
   }
 
-  updateAccountProfile(input: { displayName: string; email: string }) {
+  updateAccountProfile(input: { displayName: string; email?: string }) {
     return this.request<{ user: AccountProfile }>("/api/v1/auth/profile", {
       method: "PATCH",
       body: JSON.stringify(input),
@@ -247,4 +271,15 @@ export class AuthApiClient extends LuxApiTransport {
       body: file,
     });
   }
+}
+
+function serializeDatabaseSetupInput(input: DatabaseSetupInput) {
+  if (input.backend === "SQLITE") {
+    return { backend: "SQLITE" as const };
+  }
+  const { sslMode, ...rest } = input;
+  return {
+    ...rest,
+    ssl_mode: sslMode,
+  };
 }

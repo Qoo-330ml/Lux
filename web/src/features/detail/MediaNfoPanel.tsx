@@ -1,17 +1,22 @@
 import { useState } from "react";
 import { Layers } from "lucide-react";
-import type { MediaNfoDetails } from "../../lib/api/types";
+import { Link } from "react-router-dom";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type MediaNfoDetails } from "../../lib/api/types";
 import { MediaInfoContent, languageLabel, type MediaInfoPanelProps } from "./MediaInfoPanel";
 
 export function MediaNfoPanel({
   details,
   mediaInfo,
+  itemType,
+  collectionId,
   originalTitle,
   productionYear,
   addedAtLabel,
 }: {
   details?: MediaNfoDetails | null;
   mediaInfo?: MediaInfoPanelProps;
+  itemType?: string | null;
+  collectionId?: string | null;
   originalTitle?: string | null;
   productionYear?: number | null;
   addedAtLabel?: string | null;
@@ -19,6 +24,8 @@ export function MediaNfoPanel({
   const [showAllStudios, setShowAllStudios] = useState(false);
   const hasNfoDetails = Boolean(details && hasDetails(details));
   if (!hasNfoDetails && !mediaInfo) return null;
+
+  const resolvedItemType = itemType ?? mediaInfo?.itemType;
 
   const genreTags = details?.genres ?? [];
   const collection = [
@@ -247,7 +254,10 @@ export function MediaNfoPanel({
 
           {/* Collection Banner */}
           {details?.setName || details?.setId ? (
-            <div className="lux-media-nfo-collection-card">
+            <Link
+              to={collectionId ? `/collections/${encodeURIComponent(collectionId)}` : `/libraries/${GLOBAL_COLLECTION_LIBRARY_ID}`}
+              className="lux-media-nfo-collection-card"
+            >
               <div className="lux-media-nfo-collection-lead">
                 <div className="lux-collection-icon-badge" aria-hidden="true">
                   <Layers size={20} strokeWidth={1.8} />
@@ -261,10 +271,10 @@ export function MediaNfoPanel({
                 </div>
               </div>
               <div className="lux-media-nfo-collection-cta">
-                <span>浏览系列全部作品</span>
+                <span>{collectionId ? "浏览系列全部作品" : "前往合集库查看"}</span>
                 <span aria-hidden="true">→</span>
               </div>
-            </div>
+            </Link>
           ) : null}
 
           {/* External Database IDs & Links */}
@@ -272,18 +282,29 @@ export function MediaNfoPanel({
             <div className="lux-media-nfo-external-row">
               <div className="lux-media-nfo-providers">
                 <span className="lux-media-nfo-providers-label">外部条目:</span>
-                {providerIds.map(([provider, id]) => (
-                  <a
-                    key={`${provider}-${id}`}
-                    href={providerExternalUrl(provider, id)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="lux-badge-pill lux-media-nfo-provider-badge"
-                  >
-                    <strong>{provider.toUpperCase()}</strong>
-                    <span>{id}</span>
-                  </a>
-                ))}
+                {providerIds.map(([provider, id]) => {
+                  const externalUrl = providerExternalUrl(provider, id, resolvedItemType);
+                  return externalUrl ? (
+                    <a
+                      key={`${provider}-${id}`}
+                      href={externalUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="lux-badge-pill lux-media-nfo-provider-badge"
+                    >
+                      <strong>{provider.toUpperCase()}</strong>
+                      <span>{id}</span>
+                    </a>
+                  ) : (
+                    <span
+                      key={`${provider}-${id}`}
+                      className="lux-badge-pill lux-media-nfo-provider-badge"
+                    >
+                      <strong>{provider.toUpperCase()}</strong>
+                      <span>{id}</span>
+                    </span>
+                  );
+                })}
               </div>
 
               {details?.website || details?.trailers?.length ? (
@@ -393,18 +414,22 @@ function languageSubLabel(lang?: string | null) {
   return undefined;
 }
 
-function providerExternalUrl(provider: string, id: string) {
+function providerExternalUrl(provider: string, id: string, itemType?: string | null): string | undefined {
+  const encodedId = encodeURIComponent(id.trim());
+  if (!encodedId) return undefined;
+  const normalizedType = itemType?.toUpperCase();
+  const isTv = normalizedType === "SERIES" || normalizedType === "SEASON" || normalizedType === "EPISODE";
   switch (provider.toLowerCase()) {
     case "imdb":
-      return `https://www.imdb.com/title/${id}/`;
+      return `https://www.imdb.com/title/${encodedId}/`;
     case "tmdb":
-      return `https://www.themoviedb.org/movie/${id}`;
+      return `https://www.themoviedb.org/${isTv ? "tv" : "movie"}/${encodedId}`;
     case "tvdb":
-      return `https://thetvdb.com/dereferrer/series/${id}`;
+      return `https://thetvdb.com/dereferrer/${normalizedType === "MOVIE" ? "movie" : "series"}/${encodedId}`;
     case "wikidata":
-      return `https://www.wikidata.org/wiki/${id}`;
+      return `https://www.wikidata.org/wiki/${encodedId}`;
     default:
-      return `#${provider}:${id}`;
+      return undefined;
   }
 }
 

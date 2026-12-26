@@ -10,9 +10,24 @@
 
 .lux-player-page-loading, .lux-player-page-error { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #000; z-index: 100; color: var(--lux-muted); text-align: center; }
 
+/* Player chrome always renders on a dark stage, even when the global shell uses light theme. */
+.lux-player-page, .lux-player-page-error, .lux-player-page-loading {
+  color-scheme: dark;
+  --lux-text: #f5f5f7;
+  --lux-muted: rgba(255,255,255,.72);
+  --lux-subtle: rgba(255,255,255,.52);
+  --lux-line: rgba(255,255,255,.2);
+  --lux-line-soft: rgba(255,255,255,.12);
+  --lux-hairline: rgba(255,255,255,.1);
+  --lux-focus-ring: rgba(255,255,255,.82);
+  --lux-bg-pill: rgba(255,255,255,.08);
+  --lux-bg-pill-hover: rgba(255,255,255,.14);
+  --lux-podcast-accent: #a855f7;
+}
+
 .lux-player-page-loading p { margin-top: 16px; font-size: .95rem; color: #fff; }
 
-.lux-player-frame { position: absolute; top: env(safe-area-inset-top); right: env(safe-area-inset-right); bottom: env(safe-area-inset-bottom); left: env(safe-area-inset-left); display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden; z-index: 1; }
+.lux-player-frame { position: absolute; top: env(safe-area-inset-top); right: env(safe-area-inset-right); bottom: env(safe-area-inset-bottom); left: env(safe-area-inset-left); display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden; }
 
 .lux-player-vignette-top { position: absolute; top: 0; left: 0; right: 0; height: 160px; background: linear-gradient(180deg, rgba(0,0,0,.85) 0%, rgba(0,0,0,.45) 45%, transparent 100%); pointer-events: none; z-index: 4; transition: opacity .3s var(--lux-ease), transform .3s var(--lux-ease); }
 
@@ -62,6 +77,8 @@
 
 .lux-player-controls-wrap { position: absolute; right: calc(2% + env(safe-area-inset-right)); bottom: calc(10px + env(safe-area-inset-bottom)); left: calc(2% + env(safe-area-inset-left)); display: flex; flex-direction: column; z-index: 10; pointer-events: auto; transition: opacity .3s var(--lux-ease), transform .3s var(--lux-ease); }
 
+.lux-player-controls-wrap.has-open-menu { z-index: 25; }
+
 .lux-player-page.controls-hidden .lux-player-vignette-top,
 .lux-player-page.controls-hidden .lux-player-topbar { opacity: 0; pointer-events: none; transform: translateY(-12px); }
 
@@ -84,18 +101,21 @@
 
 .lux-player-chapter-segment:focus-visible { outline: 2px solid var(--lux-accent); outline-offset: -2px; }
 
-.lux-player-skip-intro { position: absolute; right: 0; bottom: calc(73px + env(safe-area-inset-bottom)); z-index: 3; padding: 7px 12px; border: 1px solid rgba(255,255,255,.24); border-radius: 7px; color: #fff; background: rgba(18,18,24,.8); backdrop-filter: blur(12px); font-size: .76rem; font-weight: 600; cursor: pointer; }
+.lux-player-skip-intro { position: absolute; right: calc(2% + env(safe-area-inset-right)); bottom: calc(110px + env(safe-area-inset-bottom)); z-index: 12; padding: 7px 12px; border: 1px solid rgba(255,255,255,.24); border-radius: 7px; color: #fff; background: rgba(18,18,24,.8); backdrop-filter: blur(12px); font-size: .76rem; font-weight: 600; cursor: pointer; transition: bottom .3s var(--lux-ease), border-color .16s ease, background .16s ease; }
 
 .lux-player-skip-intro:hover, .lux-player-skip-intro:focus-visible { border-color: var(--lux-accent); background: rgba(30,30,40,.94); }
 
 .lux-player-skip-intro:focus-visible { outline: 2px solid rgba(255,255,255,.82); outline-offset: 2px; }
 
 /* 跳过片尾复用跳过片头的锚点位置：片头区间与片尾章节在时间上互斥，不会同时出现。 */
-.lux-player-skip-credits { position: absolute; right: 0; bottom: calc(73px + env(safe-area-inset-bottom)); z-index: 3; padding: 7px 12px; border: 1px solid rgba(255,255,255,.24); border-radius: 7px; color: #fff; background: rgba(18,18,24,.8); backdrop-filter: blur(12px); font-size: .76rem; font-weight: 600; cursor: pointer; }
+.lux-player-skip-credits { position: absolute; right: calc(2% + env(safe-area-inset-right)); bottom: calc(110px + env(safe-area-inset-bottom)); z-index: 12; padding: 7px 12px; border: 1px solid rgba(255,255,255,.24); border-radius: 7px; color: #fff; background: rgba(18,18,24,.8); backdrop-filter: blur(12px); font-size: .76rem; font-weight: 600; cursor: pointer; transition: bottom .3s var(--lux-ease), border-color .16s ease, background .16s ease; }
 
 .lux-player-skip-credits:hover, .lux-player-skip-credits:focus-visible { border-color: var(--lux-accent); background: rgba(30,30,40,.94); }
 
 .lux-player-skip-credits:focus-visible { outline: 2px solid rgba(255,255,255,.82); outline-offset: 2px; }
+
+.lux-player-page.controls-hidden .lux-player-skip-intro,
+.lux-player-page.controls-hidden .lux-player-skip-credits { bottom: calc(28px + env(safe-area-inset-bottom)); }
 
 .lux-player-auto-next { position: absolute; right: calc(2% + env(safe-area-inset-right)); bottom: calc(96px + env(safe-area-inset-bottom)); z-index: 16; display: flex; flex-direction: column; gap: 12px; width: min(320px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right))); padding: 14px 16px; border: 1px solid rgba(255,255,255,.16); border-radius: 14px; color: #fff; background: rgba(18,18,26,.88); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); box-shadow: 0 18px 40px rgba(0,0,0,.5); }
 
@@ -322,11 +342,11 @@
 
 .lux-player-speed-pill.is-active { background: color-mix(in srgb, var(--lux-accent) 25%, transparent); border-color: var(--lux-accent); color: #fff; font-weight: 600; }
 
-.lux-player-status-badge, .lux-player-speed-alert { position: absolute; top: calc(90px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 10; max-width: 90%; pointer-events: none; }
+.lux-player-status-badge, .lux-player-speed-alert { position: absolute; top: 90px; left: 50%; transform: translateX(-50%); z-index: 12; max-width: 90%; pointer-events: none; }
 
 .lux-player-status { display: inline-block; padding: 8px 16px; border-radius: 9999px; color: rgba(255,255,255,.92); background: rgba(18,18,24,.82); border: 1px solid rgba(255,255,255,.15); backdrop-filter: blur(16px); font-size: .82rem; line-height: 1.4; box-shadow: 0 8px 24px rgba(0,0,0,.4); text-align: center; margin: 0; }
 
-.lux-player-error-modal { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.85); backdrop-filter: blur(20px); z-index: 30; padding: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left)); }
+.lux-player-error-modal { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.85); backdrop-filter: blur(20px); z-index: 32; padding: 24px; }
 
 .lux-player-error-card { max-width: 460px; padding: 32px; border: 1px solid rgba(255,255,255,.14); border-radius: 20px; background: rgba(20,20,28,.88); box-shadow: 0 24px 60px rgba(0,0,0,.6); text-align: center; display: flex; flex-direction: column; align-items: center; gap: 12px; color: #fff; }
 
@@ -374,10 +394,10 @@
 }
 
 /* Keyboard shortcut reference ("?" or the control-bar entry). It is modal, so it sits above
-   the settings popover and the info panel. */
-.lux-player-shortcut-help-layer { position: absolute; inset: 0; z-index: 27; display: grid; place-items: center; padding: calc(72px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(88px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left)); }
+   the settings drawer, track popovers and blocking playback layers. */
+.lux-player-shortcut-help-layer { position: absolute; inset: 0; z-index: 35; display: grid; place-items: center; padding: calc(72px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(88px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left)); }
 
-.lux-player-shortcut-help { position: relative; z-index: 28; display: flex; flex-direction: column; width: min(460px, 100%); max-height: 100%; overflow: hidden; border: 1px solid rgba(255,255,255,.15); border-radius: 16px; background: rgba(12,14,18,.94); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); box-shadow: 0 24px 60px rgba(0,0,0,.6); color: #fff; font-size: .8rem; animation: lux-popover-in .16s var(--lux-ease); }
+.lux-player-shortcut-help { position: relative; z-index: 36; display: flex; flex-direction: column; width: min(460px, 100%); max-height: 100%; overflow: hidden; border: 1px solid rgba(255,255,255,.15); border-radius: 16px; background: rgba(12,14,18,.94); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); box-shadow: 0 24px 60px rgba(0,0,0,.6); color: #fff; font-size: .8rem; animation: lux-popover-in .16s var(--lux-ease); }
 
 .lux-player-shortcut-help:focus-visible { outline: 2px solid rgba(255,255,255,.72); outline-offset: 3px; }
 
@@ -422,6 +442,7 @@
 @media (max-width: 560px) {
   .lux-player-topbar { top: calc(14px + env(safe-area-inset-top)); }
   .lux-player-controls-wrap { right: calc(10px + env(safe-area-inset-right)); bottom: calc(6px + env(safe-area-inset-bottom)); left: calc(10px + env(safe-area-inset-left)); }
+  .lux-player-skip-intro, .lux-player-skip-credits { right: calc(10px + env(safe-area-inset-right)); }
   .lux-player-mini-progress { right: calc(10px + env(safe-area-inset-right)); bottom: calc(2px + env(safe-area-inset-bottom)); left: calc(10px + env(safe-area-inset-left)); }
   .lux-player-controls-middle { flex: 0 0 auto; }
   .lux-player-controls-right { flex: 1 1 auto; width: auto; max-width: none; overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: none; }
@@ -447,6 +468,6 @@ html[data-lux-accent="silver"] .lux-player-page { --lux-accent: #cbd5e1; --lux-a
 
 /* Control-bar track popovers (subtitles, audio) and speed toggle. */
 .lux-player-track-anchor { position: relative; display: flex; align-items: center; }
-.lux-player-track-popover { position: absolute; bottom: calc(100% + 12px); left: 0; z-index: 30; width: min(320px, calc(100vw - 32px)); padding: 14px; border: 1px solid rgba(255,255,255,.12); border-radius: 12px; background: rgba(18,18,24,.95); box-shadow: 0 14px 40px rgba(0,0,0,.5); backdrop-filter: blur(18px); }
-.lux-player-controls-right .lux-player-track-popover { left: auto; right: 0; }
+.lux-player-track-popover { position: absolute; bottom: calc(100% + 12px); left: 0; z-index: 30; width: min(320px, 100%); max-height: min(60vh, 60dvh, 360px); overflow-y: auto; overscroll-behavior: contain; padding: 14px; border: 1px solid rgba(255,255,255,.12); border-radius: 12px; background: rgba(18,18,24,.95); box-shadow: 0 14px 40px rgba(0,0,0,.5); backdrop-filter: blur(18px); }
+.lux-player-track-popover.is-audio, .lux-player-controls-right .lux-player-track-popover { left: auto; right: 0; }
 .lux-player-subtitle-btn.is-active, .lux-player-audio-btn.is-active { color: var(--lux-accent); }

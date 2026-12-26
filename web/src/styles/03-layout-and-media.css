@@ -87,7 +87,7 @@
 
 .lux-hero-overlay { position: absolute; z-index: -1; inset: 0; pointer-events: none; background: transparent; }
 
-.lux-hero-card-link { position: absolute; z-index: 2; inset: 0; display: block; cursor: pointer; }
+.lux-hero-card-link { position: absolute; z-index: 2; inset: 0; display: block; cursor: pointer; -webkit-user-drag: none; user-drag: none; }
 
 .lux-hero.is-dragging .lux-hero-card-link { cursor: grabbing; }
 
@@ -159,7 +159,7 @@
 
 .lux-hero-dot.is-active.is-paused .lux-hero-dot-circle { box-shadow: 0 0 0 2px rgba(255,255,255,.38); }
 
-.lux-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--lux-button-height); padding: 0 var(--lux-button-padding-x); border: 1px solid transparent; border-radius: 999px; color: var(--lux-cta-fg); font-size: .84rem; font-weight: 620; letter-spacing: -.01em; transition: transform .18s var(--lux-ease), border-color .18s ease, background .18s ease, box-shadow .18s ease, opacity .18s ease; }
+.lux-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--lux-button-height); padding: 0 var(--lux-button-padding-x); border: 1px solid var(--lux-glass-border); border-radius: 999px; color: var(--lux-text); background: var(--lux-glass-surface); font-size: .84rem; font-weight: 620; letter-spacing: -.01em; transition: transform .18s var(--lux-ease), border-color .18s ease, background .18s ease, box-shadow .18s ease, opacity .18s ease; }
 
 .lux-button-large { min-height: var(--lux-button-height-large); font-size: .92rem; }
 
@@ -171,7 +171,7 @@
 
 .lux-button:active:not(:disabled) { transform: scale(.97); }
 
-.lux-button-primary { color: var(--lux-cta-fg); background: var(--lux-cta-bg); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+.lux-button-primary { border-color: transparent; color: var(--lux-cta-fg); background: var(--lux-cta-bg); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
 
 .lux-button-primary:hover:not(:disabled) { opacity: .92; box-shadow: 0 10px 26px rgba(0,0,0,.24); }
 
@@ -303,7 +303,7 @@
 
 .lux-library-card-kind-meta { display: block; overflow: hidden; color: var(--lux-subtle); font-size: .74rem; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-library-card-menu-trigger { position: absolute; z-index: 2; right: 8px; bottom: 8px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; color: #fff; background: transparent; box-shadow: none; opacity: 0; pointer-events: none; transform: translateY(3px); transition: opacity .2s ease, transform .2s var(--lux-ease); }
+.lux-library-card-menu-trigger { position: absolute; z-index: 5; right: 8px; bottom: 8px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; color: #fff; background: transparent; box-shadow: none; opacity: 0; pointer-events: none; transform: translateY(3px); transition: opacity .2s ease, transform .2s var(--lux-ease); }
 
 .lux-library-card-menu-trigger::before { position: absolute; inset: 0; width: 32px; height: 32px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; background: rgba(16,16,20,.68); box-shadow: 0 6px 16px rgba(0,0,0,.3); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease; }
 
@@ -473,7 +473,7 @@
 
 .lux-media-actions-trigger-label { display: none; }
 
-.lux-media-action-menu { position: absolute; top: 42px; right: 0; z-index: 20; width: min(246px, calc(100vw - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); padding: 6px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; border: 1px solid var(--lux-glass-border); border-radius: 14px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
+.lux-media-action-menu { position: absolute; top: 42px; right: 0; z-index: 1100; width: min(246px, calc(100vw - 32px)); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); padding: 6px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; border: 1px solid var(--lux-glass-border); border-radius: 14px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
 
 .lux-media-action-menu-heading { display: flex; align-items: center; gap: 10px; min-height: 60px; margin-bottom: 4px; padding: 8px 10px 11px; border-bottom: 1px solid var(--lux-hairline); }
 
@@ -493,7 +493,7 @@
 
 .lux-media-action svg { flex: 0 0 auto; color: var(--lux-muted); }
 
-.lux-media-editor-backdrop { position: fixed; z-index: 80; inset: 0; display: grid; place-items: center; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); overflow-y: auto; background: rgba(0,0,0,.52); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.lux-media-editor-backdrop { position: fixed; z-index: 1200; inset: 0; display: grid; place-items: center; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); overflow-y: auto; background: rgba(0,0,0,.52); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 
 .lux-media-editor { min-width: 0; width: min(760px, 100%); max-height: min(820px, calc(100vh - 48px)); max-height: min(820px, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 48px)); overflow: hidden; border: 1px solid var(--lux-glass-border); border-radius: 22px; color: var(--lux-text); background: var(--lux-surface-elevated); box-shadow: var(--lux-shadow-dialog); backdrop-filter: blur(32px) saturate(185%); -webkit-backdrop-filter: blur(32px) saturate(185%); }
 

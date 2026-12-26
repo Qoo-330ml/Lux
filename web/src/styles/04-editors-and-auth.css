@@ -6,7 +6,7 @@
 
 .lux-image-editor-body { max-height: min(740px, calc(100vh - 150px)); max-height: min(740px, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 150px)); overflow-y: auto; padding: var(--lux-dialog-content-padding); }
 
-.lux-image-type-tabs { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.lux-image-type-tabs { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 6px; }
 
 .lux-image-type-tabs button { display: grid; justify-items: center; gap: 6px; min-height: 64px; padding: 8px 4px; border: 1px solid transparent; border-radius: 12px; color: var(--lux-muted); background: var(--lux-bg-pill); font-size: .72rem; font-weight: 540; transition: background .16s ease, color .16s ease, border-color .16s ease; }
 
@@ -29,6 +29,7 @@
 .lux-image-current-card[data-image-type="LOGO"], .lux-image-result[data-image-type="LOGO"] img,
 .lux-image-current-card[data-image-type="BANNER"], .lux-image-result[data-image-type="BANNER"] img { aspect-ratio: 3 / 1; }
 
+.lux-image-current-card[data-image-type="FANART"], .lux-image-result[data-image-type="FANART"] img,
 .lux-image-current-card[data-image-type="THUMB"], .lux-image-result[data-image-type="THUMB"] img,
 .lux-image-current-card[data-image-type="ART"], .lux-image-result[data-image-type="ART"] img,
 .lux-image-current-card[data-image-type="WALLPAPER"], .lux-image-result[data-image-type="WALLPAPER"] img { aspect-ratio: 16 / 9; }
@@ -100,6 +101,8 @@
 .lux-sort-combo { display: inline-flex; align-items: center; min-height: 34px; border: 0; border-radius: 999px; background: var(--lux-bg-pill); transition: background .16s ease; }
 
 .lux-sort-combo:hover { background: var(--lux-bg-pill-hover); }
+
+.lux-sort-combo:focus-within { box-shadow: 0 0 0 2px var(--lux-focus-ring); }
 
 .lux-sort-combo-select { min-width: 0; }
 
@@ -253,7 +256,7 @@
 
 .lux-media-info-extra { max-width: none; }
 
-.lux-media-info-heading h2 { margin: 0; color: #fff; font-size: 1rem; font-weight: 650; }
+.lux-media-info-heading h2 { margin: 0; color: var(--lux-text); font-size: 1rem; font-weight: 650; }
 
 .lux-media-info-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; }
 
@@ -319,7 +322,7 @@
 
 .lux-media-nfo-identity-item > span svg { width: 13px; height: 13px; opacity: .75; flex: 0 0 auto; }
 
-.lux-media-nfo-identity-item > strong { min-width: 0; color: #fff; font-size: .95rem; font-weight: 600; overflow-wrap: anywhere; }
+.lux-media-nfo-identity-item > strong { min-width: 0; color: var(--lux-text); font-size: .95rem; font-weight: 600; overflow-wrap: anywhere; }
 
 .lux-media-nfo-secondary-item { display: flex; align-items: baseline; gap: 14px; padding: 4px 0; font-size: .88rem; }
 
@@ -327,11 +330,11 @@
 
 .lux-media-nfo-secondary-item > span svg { width: 13px; height: 13px; opacity: .75; flex: 0 0 auto; }
 
-.lux-media-nfo-secondary-item > strong { min-width: 0; color: rgba(255,255,255,.88); font-size: .88rem; font-weight: 500; line-height: 1.5; overflow-wrap: anywhere; }
+.lux-media-nfo-secondary-item > strong { min-width: 0; color: var(--lux-text); font-size: .88rem; font-weight: 500; line-height: 1.5; overflow-wrap: anywhere; }
 
 .lux-media-nfo-provider-ids { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
-.lux-provider-name { color: #fff; font-weight: 600; }
+.lux-provider-name { color: var(--lux-text); font-weight: 600; }
 
 .lux-provider-val { color: var(--lux-subtle); }
 
@@ -505,15 +508,20 @@
 
 .lux-setup-database-options legend { font-size: .82rem; font-weight: 660; color: var(--lux-muted); margin-bottom: 6px; }
 
-.lux-setup-database-options label { display: grid; grid-template-columns: auto 1fr; gap: 6px 11px; align-items: start; padding: 14px 16px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-surface-tint); cursor: pointer; transition: border-color .16s ease, background .16s ease; }
+.lux-setup-database-options label { display: flex; flex-wrap: wrap; gap: 4px 11px; align-items: center; padding: 14px 16px; border: 1px solid var(--lux-hairline); border-radius: 14px; background: var(--lux-surface-tint); cursor: pointer; transition: border-color .16s ease, background .16s ease; }
 
 .lux-setup-database-options label:hover { border-color: var(--lux-line); background: var(--lux-surface-tint-strong); }
 
 .lux-setup-database-options label:has(input:checked) { border-color: color-mix(in srgb, var(--lux-accent) 55%, var(--lux-line)); background: color-mix(in srgb, var(--lux-accent) 10%, var(--lux-surface-tint)); }
 
-.lux-setup-database-options small { grid-column: 2; color: var(--lux-subtle); font-size: .76rem; line-height: 1.45; }
+.lux-setup-database-options .lux-choice-description,
+.lux-setup-database-options small { flex: 1 0 100%; padding-left: 29px; color: var(--lux-subtle); font-size: .76rem; line-height: 1.45; }
 
 .lux-setup-postgres-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+@media (max-width: 560px) {
+  .lux-setup-postgres-fields { grid-template-columns: 1fr; }
+}
 
 .lux-setup-database-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
 
@@ -523,7 +531,10 @@
 
 .lux-auth-card h1 { margin: 10px 0 8px; color: var(--lux-text); font-size: 1.82rem; font-weight: 740; letter-spacing: -.034em; line-height: 1.16; }
 
-.lux-auth-card > p { margin: 0; color: var(--lux-muted); font-size: .88rem; line-height: 1.6; }
+.lux-auth-card > p:not(.lux-error-copy):not(.lux-success-copy) { margin: 0; color: var(--lux-muted); font-size: .88rem; line-height: 1.6; }
+
+.lux-auth-card > .lux-error-copy,
+.lux-auth-card > .lux-success-copy { margin: 14px 0 0; font-size: .84rem; line-height: 1.55; }
 
 .lux-auth-form { display: grid; gap: 16px; margin-top: 26px; }
 
@@ -611,7 +622,7 @@
 
 .lux-emby-advanced-options > .lux-button { margin-top: 12px; }
 
-.lux-emby-migration-success, .lux-emby-inline-status { display: flex; align-items: center; gap: 7px; margin: 13px 0 0; color: #9bdcb3; font-size: .72rem; }
+.lux-emby-migration-success, .lux-emby-inline-status { display: flex; align-items: center; gap: 7px; margin: 13px 0 0; color: var(--lux-status-success); font-size: .72rem; }
 
 .lux-emby-reports { margin-top: 17px; padding-top: 13px; border-top: 1px solid var(--lux-line-soft); }
 

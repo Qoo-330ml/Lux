@@ -516,6 +516,7 @@
   flex: 0 0 52px;
   width: 52px;
   height: 52px;
+  min-height: 0;
   border-radius: 50%;
 }
 
@@ -539,6 +540,7 @@
 
 .lux-search-skeleton-poster {
   width: 100%;
+  min-height: 0;
   aspect-ratio: 2 / 3;
   border-radius: 10px;
 }

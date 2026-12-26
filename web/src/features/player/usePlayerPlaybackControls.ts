@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { LuxPlayerRuntime } from "./core/player-runtime";
 
 type VideoRef = { current: HTMLVideoElement | null };
@@ -20,6 +20,9 @@ export type PlayerPlaybackControls = {
 
 type PlayerPlaybackControlsOptions = {
   videoRef: VideoRef;
+  videoElement?: HTMLVideoElement | null;
+  playbackKey?: string;
+  streamUrl?: string;
   runtimeRef: { current: LuxPlayerRuntime | null };
   playerContainerRef: { current: HTMLDivElement | null };
   duration: number;
@@ -33,6 +36,9 @@ type PlayerPlaybackControlsOptions = {
  */
 export function usePlayerPlaybackControls({
   videoRef,
+  videoElement,
+  playbackKey,
+  streamUrl,
   runtimeRef,
   playerContainerRef,
   duration,
@@ -42,6 +48,32 @@ export function usePlayerPlaybackControls({
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1.0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
+  const isMutedRef = useRef(isMuted);
+  isMutedRef.current = isMuted;
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+
+  useEffect(() => {
+    const video = videoElement ?? videoRef.current;
+    if (!video) return undefined;
+    const syncMediaSettings = () => {
+      if (video.volume !== volumeRef.current) video.volume = volumeRef.current;
+      if (video.muted !== isMutedRef.current) video.muted = isMutedRef.current;
+      if (video.playbackRate !== playbackRateRef.current) {
+        video.playbackRate = playbackRateRef.current;
+      }
+    };
+    syncMediaSettings();
+    video.addEventListener("loadedmetadata", syncMediaSettings);
+    video.addEventListener("canplay", syncMediaSettings);
+    return () => {
+      video.removeEventListener("loadedmetadata", syncMediaSettings);
+      video.removeEventListener("canplay", syncMediaSettings);
+    };
+  }, [playbackKey, streamUrl, videoElement, videoRef]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {

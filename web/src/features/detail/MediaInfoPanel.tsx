@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { MediaSource, MediaStream } from "../../lib/api/types";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { mediaTypeLabel, runtimeLabel } from "../../lib/media/display";
@@ -11,15 +11,32 @@ const LANGUAGE_NAMES: Record<string, string> = {
   jpn: "日语",
   kor: "韩语",
   zh: "中文",
-  "zh-cn": "中文",
-  "zh-hk": "中文",
-  "zh-sg": "中文",
-  "zh-tw": "中文",
+  "zh-cn": "简体中文",
+  "zh-sg": "简体中文",
+  "zh-hans": "简体中文",
+  "zh-hk": "繁体中文",
+  "zh-mo": "繁体中文",
+  "zh-tw": "繁体中文",
+  "zh-hant": "繁体中文",
   fre: "法语",
   fra: "法语",
   spa: "西班牙语",
   und: "未知语言",
 };
+
+const LOSSLESS_AUDIO_CODECS = new Set([
+  "truehd",
+  "mlp",
+  "flac",
+  "alac",
+  "wav",
+  "ape",
+  "tta",
+  "wv",
+  "wavpack",
+  "tak",
+  "lpcm",
+]);
 
 export type MediaInfoPanelProps = {
   source: MediaSource;
@@ -58,7 +75,33 @@ export function MediaInfoContent({
   showHeader = true,
 }: MediaInfoPanelProps) {
   const [showAddress, setShowAddress] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copyResetTimerRef = useRef<number | null>(null);
+
+  const scheduleCopyReset = useCallback(() => {
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+    }
+    copyResetTimerRef.current = window.setTimeout(() => {
+      copyResetTimerRef.current = null;
+      setCopyState("idle");
+    }, 2000);
+  }, []);
+
+  useEffect(() => () => {
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    setCopyState("idle");
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+  }, [source.externalUrl]);
 
   const streams = source.streams ?? [];
   const compactSummaryValues = [
@@ -68,12 +111,22 @@ export function MediaInfoContent({
     addedAtLabel,
   ].filter((value): value is string => Boolean(value));
 
-  const handleCopyUrl = () => {
+  const handleCopyUrl = async () => {
     if (!source.externalUrl) return;
-    navigator.clipboard.writeText(source.externalUrl).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
+    let ok = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(source.externalUrl);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) {
+      ok = fallbackCopyText(source.externalUrl);
+    }
+    setCopyState(ok ? "copied" : "failed");
+    scheduleCopyReset();
   };
 
   return (
@@ -167,10 +220,10 @@ export function MediaInfoContent({
             </code>
             <button
               type="button"
-              onClick={handleCopyUrl}
+              onClick={() => void handleCopyUrl()}
               className="lux-media-address-copy"
             >
-              {copied ? "已复制" : "复制地址"}
+              {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制地址"}
             </button>
           </div>
         ) : null}
@@ -219,7 +272,7 @@ function MediaStreamCard({
   const title = stream.title || streamLabel(stream, kind);
   const rows = streamDetailRows(stream, kind, sourceBitrate, index);
   const language = stream.language ? languageLabel(stream.language) : undefined;
-  const codec = stream.codec ? codecLabel(stream.codec) : undefined;
+  const codec = stream.codec ? codecLabel(stream.codec, stream) : undefined;
 
   const badges: Array<{ label: string; accent?: boolean }> = [];
   if (codec) badges.push({ label: codec });
@@ -306,25 +359,18 @@ function streamDetailRows(
     add("配置", textValue(details.Profile));
     add("码率", formatBitrate(details.BitRate));
     const audioLang = stream.language ? (
-      stream.language.toLowerCase().startsWith("zh") || stream.language === "chi" || stream.language === "zho"
+      isChineseLanguage(stream.language)
         ? "中文 (Chinese)"
         : languageLabel(stream.language)
     ) : undefined;
     add("语言", audioLang);
-    const isHighQuality = (numberValue(details.BitRate) ?? 0) >= 1_500_000 || (numberValue(details.SampleRate) ?? 0) >= 48_000;
-    if (isHighQuality) {
+    if (isLosslessAudio(stream)) {
       add("音质", "无损高清");
     }
   }
   if (kind === "SUBTITLE") {
-    add("格式", stream.codec ? (codecLabel(stream.codec) === "PGSSUB" ? "图形位图 (PGS)" : codecLabel(stream.codec)) : undefined);
-    const subLang = stream.language ? (
-      stream.language.toLowerCase().startsWith("zh") || stream.language === "chi" || stream.language === "zho"
-        ? "中文 (简体)"
-        : stream.language.toLowerCase().startsWith("en")
-        ? "英语 (English)"
-        : languageLabel(stream.language)
-    ) : undefined;
+    add("格式", stream.codec ? (codecLabel(stream.codec, stream) === "PGSSUB" ? "图形位图 (PGS)" : codecLabel(stream.codec, stream)) : undefined);
+    const subLang = stream.language ? subtitleLanguageLabel(stream) : undefined;
     add("语言", subLang);
     if (stream.language) {
       add("语言代码", stream.language === "chi" ? "chi / zho" : stream.language);
@@ -353,18 +399,97 @@ function streamTypeLabel(type: string) {
 }
 
 export function languageLabel(language: string) {
-  return LANGUAGE_NAMES[language.toLowerCase()] ?? language;
+  const normalized = language.trim().toLowerCase().replace(/_/g, "-");
+  return LANGUAGE_NAMES[normalized] ?? language;
 }
 
-function codecLabel(codec: string) {
-  const normalized = codec.toLowerCase();
+function isChineseLanguage(language: string) {
+  const normalized = language.trim().toLowerCase().replace(/_/g, "-");
+  return normalized === "zh" || normalized.startsWith("zh-") || normalized === "chi" || normalized === "zho";
+}
+
+function chineseScriptVariant(language?: string | null, title?: string | null): "simplified" | "traditional" | undefined {
+  const normalized = language?.trim().toLowerCase().replace(/_/g, "-") ?? "";
+  if (normalized === "zh-tw" || normalized === "zh-hk" || normalized === "zh-mo" || normalized.includes("hant")) {
+    return "traditional";
+  }
+  if (normalized === "zh-cn" || normalized === "zh-sg" || normalized.includes("hans")) {
+    return "simplified";
+  }
+  const hint = title?.toLowerCase() ?? "";
+  if (/繁体|繁體|正體|\btraditional\b|\bcht\b|\bhant\b/.test(hint)) {
+    return "traditional";
+  }
+  if (/简体|簡體|\bsimplified\b|\bchs\b|\bhans\b/.test(hint)) {
+    return "simplified";
+  }
+  return undefined;
+}
+
+function subtitleLanguageLabel(stream: MediaStream): string {
+  const lang = stream.language ?? "";
+  if (isChineseLanguage(lang)) {
+    const variant = chineseScriptVariant(lang, stream.title);
+    if (variant === "traditional") return "中文 (繁体)";
+    if (variant === "simplified") return "中文 (简体)";
+    return "中文";
+  }
+  if (lang.trim().toLowerCase().startsWith("en")) {
+    return "英语 (English)";
+  }
+  return languageLabel(lang);
+}
+
+function isLosslessAudio(stream: MediaStream): boolean {
+  const codec = stream.codec?.trim().toLowerCase() ?? "";
+  if (LOSSLESS_AUDIO_CODECS.has(codec) || codec.startsWith("pcm")) return true;
+  const profile = textValue(stream.details?.Profile)?.toLowerCase() ?? "";
+  const title = stream.title?.toLowerCase() ?? "";
+  const combined = `${codec} ${profile} ${title}`;
+  if (codec === "dts" || codec === "dca" || codec.includes("dts")) {
+    return /dts[\s_-]*hd[\s_-]*(?:ma|master)|master\s+audio|dts\s*:\s*x|\bdtsx\b/.test(combined);
+  }
+  return false;
+}
+
+function codecLabel(codec: string, stream?: MediaStream) {
+  const normalized = codec.trim().toLowerCase();
   if (normalized === "h264" || normalized === "avc") return "H264";
   if (normalized === "hevc" || normalized === "h265") return "HEVC";
   if (normalized === "subrip") return "SubRip";
   if (normalized === "hdmv_pgs_subtitle" || normalized === "pgssub") return "PGSSUB";
-  if (normalized.includes("dts")) return "DTS-HD MA";
   if (normalized === "truehd") return "TrueHD";
+  if (normalized === "dts" || normalized === "dca" || normalized.includes("dts")) {
+    const profile = textValue(stream?.details?.Profile)?.toLowerCase() ?? "";
+    const title = stream?.title?.toLowerCase() ?? "";
+    const combined = `${normalized} ${profile} ${title}`;
+    if (/dts\s*:\s*x|\bdtsx\b/.test(combined)) return "DTS:X";
+    if (/dts[\s_-]*hd[\s_-]*(?:ma|master)|master\s+audio/.test(combined)) return "DTS-HD MA";
+    if (/dts[\s_-]*hd[\s_-]*hra|high\s+resolution/.test(combined)) return "DTS-HD HRA";
+    if (/dts[\s_-]*hd|dtshd/.test(combined)) return "DTS-HD";
+    return "DTS";
+  }
   return codec.toUpperCase();
+}
+
+function fallbackCopyText(text: string): boolean {
+  if (typeof document === "undefined" || typeof document.execCommand !== "function") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
 }
 
 function textValue(value: unknown) {

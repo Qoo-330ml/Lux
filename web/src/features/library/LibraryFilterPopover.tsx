@@ -47,6 +47,7 @@ export function collectActiveLibraryFilterChips(
 
 export type LibraryFilterPopoverProps = {
   showTypeFilter: boolean;
+  showMetadataPending?: boolean;
   filters: LibraryFilterState;
   metadataStatus?: "PENDING";
   yearDraft: string;
@@ -62,6 +63,7 @@ export type LibraryFilterPopoverProps = {
 
 export function LibraryFilterPopover({
   showTypeFilter,
+  showMetadataPending = true,
   filters,
   metadataStatus,
   yearDraft,
@@ -222,27 +224,29 @@ export function LibraryFilterPopover({
             </div>
           </div>
 
-          <div className="lux-filter-group">
-            <span className="lux-filter-group-label">元数据状态</span>
-            <div className="lux-filter-chips" role="group" aria-label="元数据状态">
-              {METADATA_OPTIONS.map((option) => {
-                const active = (metadataStatus ?? "ALL") === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    className={`lux-filter-chip${active ? " is-active" : ""}`}
-                    data-filter-group="metadata"
-                    data-value={option.value}
-                    aria-pressed={active}
-                    onClick={() => onChangeMetadataStatus(option.value)}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
+          {showMetadataPending ? (
+            <div className="lux-filter-group">
+              <span className="lux-filter-group-label">元数据状态</span>
+              <div className="lux-filter-chips" role="group" aria-label="元数据状态">
+                {METADATA_OPTIONS.map((option) => {
+                  const active = (metadataStatus ?? "ALL") === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={`lux-filter-chip${active ? " is-active" : ""}`}
+                      data-filter-group="metadata"
+                      data-value={option.value}
+                      aria-pressed={active}
+                      onClick={() => onChangeMetadataStatus(option.value)}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           <div className="lux-filter-popover-footer">
             {activeCount > 0 ? (

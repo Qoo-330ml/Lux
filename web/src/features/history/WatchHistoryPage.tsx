@@ -10,6 +10,7 @@ import type { MediaItem } from "../../lib/api/types";
 import { BrowsePageHeader } from "../../components/layout/BrowsePageHeader";
 import { LuxButton } from "../../components/ui";
 import { MediaPlaceholder, imageUrl, playbackProgress, remainingRuntimeLabel } from "../../lib/media/display";
+import { useImageVariants } from "../../lib/media/image-variants";
 import {
   groupWatchHistoryByDay,
   watchHistoryClockLabel,
@@ -143,7 +144,10 @@ export function WatchHistoryPage() {
 }
 
 function WatchHistoryCard({ item }: { item: MediaItem }) {
-  const image = imageUrl(item, "fanart", 480) ?? imageUrl(item, "thumb", 480) ?? imageUrl(item, "poster", 360);
+  const { enabled } = useImageVariants();
+  const image = imageUrl(item, "fanart", enabled ? 720 : undefined)
+    ?? imageUrl(item, "thumb", enabled ? 720 : undefined)
+    ?? imageUrl(item, "poster", enabled ? 360 : undefined);
   const detailHref = `/items/${item.id}`;
   const title = watchHistoryTitle(item);
   const subtitle = watchHistorySubtitle(item);
@@ -212,8 +216,10 @@ function WatchHistoryLoadingState() {
             {Array.from({ length: SKELETON_CARD_COUNT }, (_, index) => (
               <div className="lux-history-skeleton-card" key={index}>
                 <div className="lux-skeleton-block lux-history-skeleton-poster" />
-                <div className="lux-skeleton-line lux-history-skeleton-title" />
-                <div className="lux-skeleton-line lux-history-skeleton-sub" />
+                <div className="lux-history-skeleton-copy">
+                  <div className="lux-skeleton-line lux-history-skeleton-title" />
+                  <div className="lux-skeleton-line lux-history-skeleton-sub" />
+                </div>
               </div>
             ))}
           </div>

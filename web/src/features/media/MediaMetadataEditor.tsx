@@ -1,5 +1,5 @@
 import { Lock, Save, Unlock, X } from "lucide-react";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import type { ItemMetadata, MediaItem, MetadataFieldName } from "../../lib/api/types";
 import { mediaTitle } from "../../lib/media/display";
@@ -30,8 +30,31 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
   const [draft, setDraft] = useState<MetadataDraft>(() => draftFromItem(item));
   const [lockedFields, setLockedFields] = useState<MetadataFieldName[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const loadRequestIdRef = useRef(0);
+
+  const loadMetadata = useCallback(() => {
+    const requestId = ++loadRequestIdRef.current;
+    setLoading(true);
+    setLoadFailed(false);
+    setError(undefined);
+    void api.itemMetadata(item.id)
+      .then((metadata) => {
+        if (requestId !== loadRequestIdRef.current) return;
+        setDraft(draftFromMetadata(metadata));
+        setLockedFields(metadata.lockedFields ?? []);
+      })
+      .catch(() => {
+        if (requestId !== loadRequestIdRef.current) return;
+        setLoadFailed(true);
+        setError("元数据读取失败，请重试读取后再保存，以免覆盖已有原标题或字段锁定状态。");
+      })
+      .finally(() => {
+        if (requestId === loadRequestIdRef.current) setLoading(false);
+      });
+  }, [item.id]);
 
   useEffect(() => {
     closeRef.current?.focus();
@@ -41,20 +64,13 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
       if (event.key === "Escape") onClose();
     };
     document.addEventListener("keydown", closeOnEscape);
-    void api.itemMetadata(item.id)
-      .then((metadata) => {
-        setDraft(draftFromMetadata(metadata));
-        setLockedFields(metadata.lockedFields ?? []);
-      })
-      .catch(() => {
-        setError("元数据读取失败，将使用当前详情继续编辑。");
-      })
-      .finally(() => setLoading(false));
+    loadMetadata();
     return () => {
+      loadRequestIdRef.current += 1;
       document.removeEventListener("keydown", closeOnEscape);
       document.body.style.overflow = previousOverflow;
     };
-  }, [item.id]);
+  }, [loadMetadata, onClose]);
 
   function updateField(key: keyof MetadataDraft, value: string) {
     setDraft((current) => ({ ...current, [key]: value }));
@@ -68,6 +84,17 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (loading || loadFailed) return;
+    let productionYear: number | undefined;
+    const trimmedYear = draft.productionYear.trim();
+    if (trimmedYear) {
+      const parsedYear = Number(trimmedYear);
+      if (!Number.isInteger(parsedYear) || parsedYear < 1800 || parsedYear > 2200) {
+        setError("年份必须是 1800 到 2200 之间的整数。");
+        return;
+      }
+      productionYear = parsedYear;
+    }
     setSaving(true);
     setError(undefined);
     try {
@@ -75,7 +102,7 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
         title: draft.title,
         originalTitle: draft.originalTitle || undefined,
         overview: draft.overview || undefined,
-        productionYear: draft.productionYear ? Number(draft.productionYear) : undefined,
+        productionYear,
         lockedFields,
       });
       onSaved?.(metadata);
@@ -112,11 +139,20 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
                 <label htmlFor={inputId}>{label}</label>
                 <div className="lux-metadata-field-control">
                   {key === "overview" ? (
-                    <LuxTextarea id={inputId} value={draft.overview} disabled={locked} onChange={(event) => updateField(key, event.target.value)} rows={6} />
+                    <LuxTextarea id={inputId} value={draft.overview} disabled={locked || loadFailed} onChange={(event) => updateField(key, event.target.value)} rows={6} />
                   ) : (
-                    <LuxTextField id={inputId} type={key === "productionYear" ? "number" : "text"} value={draft[key]} disabled={locked} onChange={(event) => updateField(key, event.target.value)} />
+                    <LuxTextField
+                      id={inputId}
+                      type={key === "productionYear" ? "number" : "text"}
+                      min={key === "productionYear" ? 1800 : undefined}
+                      max={key === "productionYear" ? 2200 : undefined}
+                      step={key === "productionYear" ? 1 : undefined}
+                      value={draft[key]}
+                      disabled={locked || loadFailed}
+                      onChange={(event) => updateField(key, event.target.value)}
+                    />
                   )}
-                  <button className="lux-metadata-lock" type="button" aria-label={`${locked ? "解锁" : "锁定"}${label}`} aria-pressed={locked} onClick={() => toggleLock(key)}>
+                  <button className="lux-metadata-lock" type="button" disabled={loadFailed} aria-label={`${locked ? "解锁" : "锁定"}${label}`} aria-pressed={locked} onClick={() => toggleLock(key)}>
                     {locked ? <Lock size={16} /> : <Unlock size={16} />}
                   </button>
                 </div>
@@ -126,10 +162,13 @@ export function MediaMetadataEditor({ item, onClose, onSaved }: MediaMetadataEdi
           })}
           {error ? <p className="lux-editor-error" role="alert">{error}</p> : null}
           <footer className="lux-media-editor-footer">
-            <span>{loading ? "正在读取已有元数据…" : "每个字段都可以单独锁定"}</span>
+            <span>{loading ? "正在读取已有元数据…" : loadFailed ? "读取失败，请重试" : "每个字段都可以单独锁定"}</span>
             <div>
+              {loadFailed ? (
+                <LuxButton tone="secondary" size="touch" type="button" onClick={loadMetadata}>重试读取</LuxButton>
+              ) : null}
               <LuxButton tone="secondary" size="touch" type="button" onClick={onClose}>取消</LuxButton>
-              <LuxButton tone="primary" size="touch" type="submit" disabled={saving || loading}><Save size={16} /> {saving ? "保存中…" : "保存"}</LuxButton>
+              <LuxButton tone="primary" size="touch" type="submit" disabled={saving || loading || loadFailed}><Save size={16} /> {saving ? "保存中…" : "保存"}</LuxButton>
             </div>
           </footer>
         </form>

@@ -63,6 +63,12 @@ html[data-lux-theme="light"] .lux-image-type-tabs button.is-active { color: var(
 
 html[data-lux-theme="light"] .lux-image-result:hover { color: var(--lux-text); background: var(--lux-bg-pill-hover); }
 
+html[data-lux-theme="light"] .lux-error-copy { color: var(--lux-status-danger); }
+
+html[data-lux-theme="light"] .lux-success-copy { color: var(--lux-status-success); }
+
+html[data-lux-theme="light"] .lux-media-copy .lux-metadata-attention-badge { color: var(--lux-status-warning); background: color-mix(in srgb, var(--lux-status-warning) 14%, transparent); }
+
 html[data-lux-theme="light"] .lux-state-screen h1,
 html[data-lux-theme="light"] .lux-page-state h1 { color: var(--lux-text); }
 
@@ -173,7 +179,7 @@ html[data-lux-theme="light"] .lux-media-info-row > strong { color: var(--lux-tex
 
 html[data-lux-theme="light"] .lux-media-info-row > code { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-media-info-address code { color: var(--lux-muted); }
+html[data-lux-theme="light"] .lux-media-info-address code { color: var(--lux-text); background: var(--lux-canvas-card); border-color: var(--lux-hairline); }
 
 html[data-lux-theme="light"] .lux-media-nfo-rating { background: transparent; border-color: transparent; }
 
@@ -265,6 +271,11 @@ html[data-lux-theme="light"] .lux-auth-card { box-shadow: 0 24px 64px rgba(0, 0,
   html[data-lux-theme="light"] .lux-auth-brand-badge { border-color: var(--lux-hairline); background: rgba(255, 255, 255, .86); box-shadow: 0 6px 20px rgba(0, 0, 0, .07); }
   html[data-lux-theme="light"] .lux-auth-brand-text { color: var(--lux-text); text-shadow: none; }
   html[data-lux-theme="light"] .lux-auth-brand-icon { filter: invert(1) brightness(.16); }
+  html[data-lux-theme="light"] .lux-auth-credits { color: var(--lux-muted); }
+  html[data-lux-theme="light"] .lux-auth-credits summary:hover { color: var(--lux-text); }
+  html[data-lux-theme="light"] .lux-auth-credits summary:focus-visible { outline-color: var(--lux-focus-ring); }
+  html[data-lux-theme="light"] .lux-auth-credits-panel { border-color: var(--lux-hairline); color: var(--lux-muted); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); }
+  html[data-lux-theme="light"] .lux-auth-credits-panel a { color: var(--lux-text); }
 }
 
 html[data-lux-theme="light"] .lux-status-pill.is-ok { color: #247b4b; background: rgba(36,123,75,.12); }
@@ -347,5 +358,3 @@ html[data-lux-theme="light"] .lux-library-dialog-section h3 { color: var(--lux-t
 }
 
 .lux-load-more-row { display: flex; justify-content: center; padding: 18px 0 6px; }
-
-html[data-lux-theme="light"] .lux-hero-backdrop-portrait + .lux-hero-overlay { background: transparent; }

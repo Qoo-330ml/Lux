@@ -215,7 +215,7 @@ describe("item metadata refresh menu", () => {
     expect(container?.querySelector('[role="status"]')?.textContent).toBe("刷新任务已提交");
   });
 
-  it("labels and runs a fill-missing refresh for a non-admin without admin queries", async () => {
+  it("hides metadata refresh for a non-admin without querying admin endpoints", async () => {
     const libraries = vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [adminLibrary("FULL_REFRESH")] } as never);
     const settingsQuery = vi.spyOn(api, "adminSettings").mockResolvedValue(settings("FULL_REFRESH"));
     const refresh = vi.spyOn(api, "startItemMetadataRefresh").mockResolvedValue({} as never);
@@ -228,11 +228,8 @@ describe("item metadata refresh menu", () => {
     );
     await openFirstMenu();
 
-    expect(refreshAction()?.textContent?.trim()).toBe("刷新元数据");
-    expect(refreshAction()?.getAttribute("title")).toBeNull();
-    await clickRefresh();
-
-    expect(refresh).toHaveBeenCalledWith("item-1", "FILL_MISSING");
+    expect(refreshAction()).toBeUndefined();
+    expect(refresh).not.toHaveBeenCalled();
     expect(libraries).not.toHaveBeenCalled();
     expect(settingsQuery).not.toHaveBeenCalled();
   });

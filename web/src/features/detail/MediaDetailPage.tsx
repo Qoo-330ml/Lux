@@ -172,7 +172,7 @@ function MediaDetailContent({ media }: { media: MediaItem }) {
           <MediaSimilarSection item={media} />
           {showStills ? <MediaStillsSection itemId={media.id} title={mediaTitle(media)} /> : null}
           <div className="lux-detail-nfo">
-            <MediaNfoSection item={media} source={source} />
+            <MediaNfoSection item={media} source={source} collectionId={collectionId} />
           </div>
         </div>
       </div>

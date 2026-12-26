@@ -134,13 +134,46 @@ type PlayerKeyboardShortcutOptions = {
   resetControlsTimeout: () => void;
   showInfo: boolean;
   showSettings: boolean;
+  trackMenuOpen?: boolean;
   setShowInfo: (value: boolean | ((visible: boolean) => boolean)) => void;
   setShowSettings: (value: boolean | ((visible: boolean) => boolean)) => void;
+  closeTrackMenu?: () => void;
   navigate: (to: number | string) => void;
   /** 帮助浮层打开时其余快捷键让位，避免在浮层后面误触发播放。 */
   shortcutHelpOpen?: boolean;
   setShortcutHelpOpen?: (value: boolean | ((open: boolean) => boolean)) => void;
 };
+
+const INTERACTIVE_SPACE_TARGET_SELECTOR = [
+  "button",
+  "a[href]",
+  "summary",
+  "select",
+  '[role="button"]',
+  '[role="link"]',
+  '[role="switch"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="radio"]',
+  '[role="slider"]',
+  '[role="combobox"]',
+  '[role="option"]',
+].join(", ");
+
+function isTypingTarget(target: HTMLElement | null): boolean {
+  if (!target) return false;
+  return (
+    target.tagName === "INPUT"
+    || target.tagName === "TEXTAREA"
+    || target.tagName === "SELECT"
+    || target.isContentEditable
+  );
+}
+
+function isInteractiveSpaceTarget(target: EventTarget | null): boolean {
+  if (typeof Element === "undefined" || !(target instanceof Element)) return false;
+  return target.closest(INTERACTIVE_SPACE_TARGET_SELECTOR) !== null;
+}
 
 /**
  * Global player shortcuts. Typing targets keep their own key handling, and
@@ -157,26 +190,21 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
 
+      const target = e.target as HTMLElement | null;
       const {
         itemId,
         navigate,
         resetControlsTimeout,
         setShowInfo,
         setShowSettings,
+        closeTrackMenu,
         setShortcutHelpOpen,
         shortcutHelpOpen,
         showInfo,
         showSettings,
+        trackMenuOpen,
         volume,
         changeVolume,
         seekRelative,
@@ -184,6 +212,25 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
         toggleMute,
         togglePlayPause,
       } = optionsRef.current;
+
+      if (isTypingTarget(target)) {
+        if (e.key === "Escape") {
+          if (shortcutHelpOpen) {
+            e.preventDefault();
+            setShortcutHelpOpen?.(false);
+          } else if (trackMenuOpen) {
+            e.preventDefault();
+            closeTrackMenu?.();
+          } else if (showInfo) {
+            e.preventDefault();
+            setShowInfo(false);
+          } else if (showSettings) {
+            e.preventDefault();
+            setShowSettings(false);
+          }
+        }
+        return;
+      }
 
       resetControlsTimeout();
 
@@ -205,6 +252,12 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
         } else if (action === "closeOverlay") {
           setShortcutHelpOpen?.(false);
         }
+        return;
+      }
+
+      // Let focused buttons/tabs/switches/sliders handle Space natively instead
+      // of hijacking it for play/pause.
+      if (e.key === " " && isInteractiveSpaceTarget(target)) {
         return;
       }
 
@@ -246,7 +299,10 @@ export function usePlayerKeyboardShortcuts(options: PlayerKeyboardShortcutOption
           setShortcutHelpOpen?.((open) => !open);
           break;
         case "closeOverlay":
-          if (showInfo) {
+          if (trackMenuOpen) {
+            e.preventDefault();
+            closeTrackMenu?.();
+          } else if (showInfo) {
             e.preventDefault();
             setShowInfo(false);
           } else if (showSettings) {

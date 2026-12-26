@@ -17,6 +17,7 @@ import {
 } from "../src/features/history/watch-history-format";
 import { api } from "../src/lib/api/client";
 import type { MediaItem } from "../src/lib/api/types";
+import { ImageVariantsContext } from "../src/lib/media/image-variants";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -206,7 +207,9 @@ describe("WatchHistoryPage", () => {
     expect(headerNext?.textContent).toBe("下一页");
     expect(headerNext?.disabled).toBe(false);
     act(() => headerNext?.click());
-    await settle();
+    await act(async () => {
+      await vi.waitFor(() => expect(view.querySelector<HTMLButtonElement>("[aria-label='观看历史分页'] button:first-of-type")?.disabled).toBe(false));
+    });
 
     expect(api.watchHistory).toHaveBeenLastCalledWith(2);
 
@@ -214,9 +217,9 @@ describe("WatchHistoryPage", () => {
     expect(bottomPrev?.textContent).toBe("上一页");
     expect(bottomPrev?.disabled).toBe(false);
     act(() => bottomPrev?.click());
-    await settle();
-
-    expect(api.watchHistory).toHaveBeenLastCalledWith(1);
+    await act(async () => {
+      await vi.waitFor(() => expect(api.watchHistory).toHaveBeenLastCalledWith(1));
+    });
   });
 
   it("shows a poster wall skeleton while loading", async () => {
@@ -225,6 +228,10 @@ describe("WatchHistoryPage", () => {
 
     expect(view.querySelector("h1")?.textContent).toBe("观看历史");
     expect(view.querySelector(".lux-history-skeleton-grid")).not.toBeNull();
+    const firstSkeletonCard = view.querySelector(".lux-history-skeleton-card");
+    expect(firstSkeletonCard?.children).toHaveLength(2);
+    expect(firstSkeletonCard?.querySelector(".lux-history-skeleton-copy .lux-history-skeleton-title")).not.toBeNull();
+    expect(firstSkeletonCard?.querySelector(".lux-history-skeleton-copy .lux-history-skeleton-sub")).not.toBeNull();
     expect(view.textContent).toContain("正在加载观看历史…");
   });
 
@@ -236,5 +243,39 @@ describe("WatchHistoryPage", () => {
     expect(view.querySelector(".lux-history-card")).toBeNull();
     expect(view.querySelector(".lux-history-group")).toBeNull();
     expect(view.querySelector(".lux-history-pagination")).toBeNull();
+  });
+
+  it("never requests unsupported w=480 image variants for history artwork", async () => {
+    vi.mocked(api.watchHistory).mockResolvedValue({
+      items: [{
+        ...movie,
+        imageTags: { fanart: "fanart-tag", poster: "poster-tag" },
+      }],
+      page: 1,
+      pageSize: 24,
+      total: 1,
+      hasNext: false,
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root?.render(
+        <ImageVariantsContext.Provider value={{ enabled: true }}>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <WatchHistoryPage />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </ImageVariantsContext.Provider>,
+      );
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(container?.querySelector<HTMLImageElement>(".lux-history-art img")).not.toBeNull());
+    });
+    const imgSrc = container.querySelector<HTMLImageElement>(".lux-history-art img")?.getAttribute("src") ?? "";
+    expect(imgSrc).not.toContain("w=480");
+    expect(imgSrc).toContain("w=720");
   });
 });

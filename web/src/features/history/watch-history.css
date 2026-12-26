@@ -253,8 +253,16 @@
 
 .lux-history-skeleton-poster {
   width: 152px;
+  min-height: 0;
   aspect-ratio: 16 / 9;
   border-radius: 10px;
+}
+
+.lux-history-skeleton-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
 }
 
 .lux-history-skeleton-title {
@@ -266,7 +274,6 @@
 .lux-history-skeleton-sub {
   width: 38%;
   height: 12px;
-  margin-top: 8px;
   border-radius: 6px;
 }
 
@@ -275,13 +282,15 @@
     gap: 24px;
   }
 
-  .lux-history-card {
+  .lux-history-card,
+  .lux-history-skeleton-card {
     grid-template-columns: 112px minmax(0, 1fr);
     gap: 12px;
     padding: 12px 0;
   }
 
-  .lux-history-poster-shell {
+  .lux-history-poster-shell,
+  .lux-history-skeleton-poster {
     width: 112px;
   }
 

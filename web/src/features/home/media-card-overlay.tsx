@@ -4,11 +4,15 @@ import { MediaActionMenu } from "../media/MediaActionMenu";
 import type { MediaCardEditor } from "./media-card-editors";
 import { mediaTitle } from "../../lib/media/display";
 
+const SUBTITLE_EDITABLE_ITEM_TYPES = new Set(["MOVIE", "EPISODE", "VIDEO"]);
+
 type MediaCardOverlayProps = {
   item: MediaItem;
   selectionMode: boolean;
   selected: boolean;
   readOnly: boolean;
+  canManageMedia?: boolean;
+  canDownload?: boolean;
   children: ReactNode;
   artOverlay?: ReactNode;
   onSelectionChange?: (itemId: string, selected: boolean) => void;
@@ -23,8 +27,28 @@ type MediaCardOverlayProps = {
   onUnlockMetadata: () => void;
 };
 
-export const MediaCardOverlay = memo(function MediaCardOverlay({ item, selectionMode, selected, readOnly, children, artOverlay, onSelectionChange, onEditorChange, onScrapeDanmaku, contextPoint, ...actions }: MediaCardOverlayProps) {
+export const MediaCardOverlay = memo(function MediaCardOverlay({
+  item,
+  selectionMode,
+  selected,
+  readOnly,
+  canManageMedia = true,
+  canDownload = true,
+  children,
+  artOverlay,
+  onSelectionChange,
+  onEditorChange,
+  onScrapeDanmaku,
+  contextPoint,
+  onDelete,
+  onRefreshMetadata,
+  refreshMode,
+  onScanFolder,
+  onLockMetadata,
+  onUnlockMetadata,
+}: MediaCardOverlayProps) {
   const canInteract = !readOnly && item.itemType !== "FOLDER";
+  const canEditSubtitles = canManageMedia && SUBTITLE_EDITABLE_ITEM_TYPES.has(item.itemType ?? "");
   return (
     <div className="lux-media-art-shell">
       {selectionMode && canInteract ? (
@@ -35,7 +59,24 @@ export const MediaCardOverlay = memo(function MediaCardOverlay({ item, selection
       ) : null}
       {children}
       {artOverlay}
-      {canInteract ? <MediaActionMenu item={item} contextPoint={contextPoint} onEditMetadata={() => onEditorChange("metadata")} onEditImages={() => onEditorChange("images")} onEditSubtitles={() => onEditorChange("subtitles")} onScrapeDanmaku={onScrapeDanmaku} onIdentify={() => onEditorChange("identify")} {...actions} /> : null}
+      {canInteract ? (
+        <MediaActionMenu
+          item={item}
+          canDownload={canDownload}
+          contextPoint={contextPoint}
+          onEditMetadata={canManageMedia ? () => onEditorChange("metadata") : undefined}
+          onEditImages={canManageMedia ? () => onEditorChange("images") : undefined}
+          onEditSubtitles={canEditSubtitles ? () => onEditorChange("subtitles") : undefined}
+          onScrapeDanmaku={canManageMedia ? onScrapeDanmaku : undefined}
+          onIdentify={canManageMedia ? () => onEditorChange("identify") : undefined}
+          onDelete={canManageMedia ? onDelete : undefined}
+          onRefreshMetadata={canManageMedia ? onRefreshMetadata : undefined}
+          refreshMode={refreshMode}
+          onScanFolder={canManageMedia ? onScanFolder : undefined}
+          onLockMetadata={canManageMedia ? onLockMetadata : undefined}
+          onUnlockMetadata={canManageMedia ? onUnlockMetadata : undefined}
+        />
+      ) : null}
     </div>
   );
 });

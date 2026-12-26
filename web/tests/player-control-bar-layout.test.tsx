@@ -173,13 +173,28 @@ describe("control bar popovers and speed (DOM)", () => {
     expect(host.querySelector('[data-testid="audio"]')).not.toBeNull();
   });
 
-  it("closes an open popover on Escape", async () => {
+  it("closes an open popover on Escape without bubbling to window-level player exit handlers", async () => {
     const host = await mount();
-    await act(async () => button(host, "字幕").click());
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
-    expect(host.querySelector('[data-testid="subs"]')).toBeNull();
+    const windowEscape = vi.fn();
+    window.addEventListener("keydown", windowEscape);
+    try {
+      await act(async () => button(host, "字幕").click());
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      expect(host.querySelector('[data-testid="subs"]')).toBeNull();
+      expect(windowEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", windowEscape);
+    }
+  });
+
+  it("renders audio popover outside the horizontally scrollable right strip so mobile overflow does not clip it", async () => {
+    const host = await mount();
+    await act(async () => button(host, "音轨").click());
+    const popover = host.querySelector<HTMLElement>('.lux-player-track-popover[aria-label="音轨"]');
+    expect(popover).not.toBeNull();
+    expect(popover?.closest(".lux-player-controls-right")).toBeNull();
   });
 
   it("cycles the speed control through the supplied rates", async () => {

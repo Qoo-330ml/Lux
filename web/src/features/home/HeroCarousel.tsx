@@ -483,6 +483,7 @@ export const HeroCarousel = memo(function HeroCarousel({
         <Link
           className="lux-hero-card-link"
           to={detailHref}
+          draggable={false}
           aria-label={item ? `查看 ${title} 详情` : "浏览媒体库"}
           onClick={handleCardLinkClick}
         />
