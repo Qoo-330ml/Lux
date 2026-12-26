@@ -1,3 +1,4 @@
+use super::super::names::DirectoryRegularFilesCache;
 use super::*;
 use crate::application::job_runner::BoundedTaskPool;
 
@@ -34,25 +35,20 @@ async fn observed_file_as_manifest_entry(
 }
 
 impl LibraryScanner {
-    pub(in crate::application::scanner) async fn prepare_new_movie_file(
-        &self,
-        root_path: &Path,
-        path: &Path,
-    ) -> Result<Option<NewMovieFile>, ScannerError> {
-        self.prepare_new_movie_file_with_folder_provider_ids(root_path, path, None)
-            .await
-    }
-
-    pub(in crate::application::scanner) async fn prepare_new_movie_file_with_folder_provider_ids(
+    pub(in crate::application::scanner) async fn prepare_new_movie_file_with_cache(
         &self,
         root_path: &Path,
         path: &Path,
         folder_provider_ids: Option<&BTreeMap<String, String>>,
+        regular_files_cache: Option<&DirectoryRegularFilesCache>,
     ) -> Result<Option<NewMovieFile>, ScannerError> {
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             return Ok(None);
         };
-        let inferred_suffix = infer_sibling_movie_variant_suffix(path).await;
+        let inferred_suffix = match regular_files_cache {
+            Some(cache) => cache.infer_sibling_movie_variant_suffix(path).await,
+            None => infer_sibling_movie_variant_suffix(path).await,
+        };
         let parsed_name = inferred_suffix
             .as_deref()
             .and_then(|suffix| parse_movie_filename_with_variant_suffix(file_name, suffix))
@@ -354,24 +350,27 @@ impl LibraryScanner {
         Ok(results)
     }
 
-    pub(in crate::application::scanner) async fn prepare_new_movie_files(
-        &self,
-        root_path: &Path,
-        paths: &[PathBuf],
-    ) -> Result<Vec<Option<NewMovieFile>>, ScannerError> {
-        self.prepare_new_movie_files_with_concurrency(root_path, paths, self.scan_concurrency)
-            .await
-    }
-
     pub(in crate::application::scanner) async fn prepare_new_movie_files_with_concurrency(
         &self,
         root_path: &Path,
         paths: &[PathBuf],
         configured_concurrency: usize,
     ) -> Result<Vec<Option<NewMovieFile>>, ScannerError> {
+        self.prepare_new_movie_files_with_cache(root_path, paths, configured_concurrency, None)
+            .await
+    }
+
+    pub(in crate::application::scanner) async fn prepare_new_movie_files_with_cache(
+        &self,
+        root_path: &Path,
+        paths: &[PathBuf],
+        configured_concurrency: usize,
+        regular_files_cache: Option<&DirectoryRegularFilesCache>,
+    ) -> Result<Vec<Option<NewMovieFile>>, ScannerError> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
+        let regular_files_cache = regular_files_cache.cloned().unwrap_or_default();
         let mut folder_provider_ids = HashMap::<PathBuf, BTreeMap<String, String>>::new();
         for path in paths {
             let directory = path.parent().unwrap_or(root_path).to_owned();
@@ -392,12 +391,14 @@ impl LibraryScanner {
                 .get(path.parent().unwrap_or(root_path.as_path()))
                 .cloned()
                 .unwrap_or_default();
+            let regular_files_cache = regular_files_cache.clone();
             tasks.spawn(async move {
                 let prepared = scanner
-                    .prepare_new_movie_file_with_folder_provider_ids(
+                    .prepare_new_movie_file_with_cache(
                         &root_path,
                         &path,
                         Some(&folder_provider_ids),
+                        Some(&regular_files_cache),
                     )
                     .await?;
                 Ok((index, prepared))

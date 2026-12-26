@@ -1,3 +1,5 @@
+use std::ffi::{OsStr, OsString};
+
 use super::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -527,6 +529,174 @@ pub(super) async fn infer_sibling_movie_variant_suffix(path: &Path) -> Option<St
     .await
 }
 
+pub(in crate::application::scanner) fn infer_sibling_movie_variant_suffix_from_file_names(
+    path: &Path,
+    sibling_regular_files: &HashSet<OsString>,
+) -> Option<String> {
+    let filename = path.file_name()?.to_str()?;
+    let candidates = trailing_hyphen_variant_candidates(filename)?;
+    let _directory = path.parent()?;
+    let extensions = movie_variant_extensions(path);
+    let mut matched_suffixes = HashSet::new();
+    let mut sibling_name = String::new();
+    for (base, suffix) in candidates.iter().rev() {
+        for extension in &extensions {
+            sibling_name.clear();
+            sibling_name.push_str(base);
+            sibling_name.push('.');
+            sibling_name.push_str(extension);
+            if sibling_regular_files.contains(OsStr::new(&sibling_name)) {
+                matched_suffixes.insert(*suffix);
+                break;
+            }
+        }
+        if matched_suffixes.len() > 1 {
+            return None;
+        }
+    }
+    if matched_suffixes.len() == 1 {
+        matched_suffixes.into_iter().next().map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+/// Builds an in-memory regular movie file-name set from a complete single-batch manifest
+/// directory observation.
+///
+/// Returns `None` when the batch contains any file symlink (since link deduplication can drop
+/// a shadowed regular file from the observation list) or when no movie entry in the directory
+/// has trailing-hyphen variant candidates (avoiding any allocation for ordinary folders).
+pub(in crate::application::scanner) fn manifest_entries_regular_movie_files(
+    entries: &[NewScanManifestEntry],
+) -> Option<Arc<HashSet<OsString>>> {
+    let has_file_symlink = entries
+        .iter()
+        .any(|entry| entry.entry_kind == "FILE" && entry.is_symlink);
+    if has_file_symlink {
+        return None;
+    }
+    let has_hyphen_movie = entries.iter().any(|entry| {
+        entry.entry_kind == "FILE"
+            && is_supported_movie_file(Path::new(&entry.relative_path))
+            && Path::new(&entry.relative_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| trailing_hyphen_variant_candidates(name).is_some())
+    });
+    if !has_hyphen_movie {
+        return None;
+    }
+    let files = entries
+        .iter()
+        .filter(|entry| {
+            entry.entry_kind == "FILE"
+                && !entry.is_symlink
+                && is_supported_movie_file(Path::new(&entry.relative_path))
+        })
+        .filter_map(|entry| {
+            Path::new(&entry.relative_path)
+                .file_name()
+                .map(OsStr::to_os_string)
+        })
+        .collect::<HashSet<_>>();
+    Some(Arc::new(files))
+}
+
+async fn read_directory_regular_file_names(directory: &Path) -> HashSet<OsString> {
+    let directory = if directory.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        directory.to_owned()
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut files = HashSet::new();
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return files;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+                files.insert(entry.file_name());
+            }
+        }
+        files
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Per-parent-directory cache of regular (non-symlink) file names for O(1) sibling movie variant
+/// suffix inference.
+///
+/// Uses a `OnceCell` per directory so concurrent tasks processing files in the same folder share
+/// a single `read_dir` pass instead of issuing `22 × H` sequential `symlink_metadata` syscalls
+/// per hyphenated movie file.
+type RegularFilesCell = Arc<tokio::sync::OnceCell<Arc<HashSet<OsString>>>>;
+type DirectoryRegularFilesMap = HashMap<PathBuf, RegularFilesCell>;
+
+#[derive(Clone, Default)]
+pub(in crate::application::scanner) struct DirectoryRegularFilesCache {
+    entries: Arc<tokio::sync::Mutex<DirectoryRegularFilesMap>>,
+}
+
+impl DirectoryRegularFilesCache {
+    pub(in crate::application::scanner) async fn regular_files_for(
+        &self,
+        directory: &Path,
+    ) -> Arc<HashSet<OsString>> {
+        let cell = {
+            let mut entries = self.entries.lock().await;
+            Arc::clone(
+                entries
+                    .entry(directory.to_owned())
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
+        Arc::clone(
+            cell.get_or_init(|| async {
+                Arc::new(read_directory_regular_file_names(directory).await)
+            })
+            .await,
+        )
+    }
+
+    pub(in crate::application::scanner) async fn infer_sibling_movie_variant_suffix(
+        &self,
+        path: &Path,
+    ) -> Option<String> {
+        let filename = path.file_name()?.to_str()?;
+        trailing_hyphen_variant_candidates(filename)?;
+        let directory = path.parent()?;
+        let regular_files = self.regular_files_for(directory).await;
+        infer_sibling_movie_variant_suffix_from_file_names(path, &regular_files)
+    }
+
+    #[cfg(test)]
+    async fn cached_directory_count(&self) -> usize {
+        self.entries.lock().await.len()
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::application::scanner) enum MovieVariantSiblingLookup {
+    FileNames(Arc<HashSet<OsString>>),
+    DirectoryCache(DirectoryRegularFilesCache),
+}
+
+impl MovieVariantSiblingLookup {
+    pub(in crate::application::scanner) async fn infer_suffix(
+        &self,
+        path: &Path,
+    ) -> Option<String> {
+        match self {
+            Self::FileNames(files) => {
+                infer_sibling_movie_variant_suffix_from_file_names(path, files)
+            }
+            Self::DirectoryCache(cache) => cache.infer_sibling_movie_variant_suffix(path).await,
+        }
+    }
+}
+
 pub(super) async fn infer_sibling_movie_variant_suffix_with_probe<F, Fut>(
     path: &Path,
     mut is_regular_file: F,
@@ -572,4 +742,137 @@ pub(super) fn movie_variant_extensions(path: &Path) -> Vec<String> {
         }
     }
     extensions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sibling_variant_file_name_lookup_matches_filesystem_probe_semantics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let movie_dir = temp_dir.path().join("Movies");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+
+        let solo_hyphen = movie_dir.join("Spider-Man (2002).mkv");
+        let base_upper = movie_dir.join("ADN-610.MKV");
+        let variant = movie_dir.join("ADN-610-Alternate-Cut.mp4");
+        let ambiguous_base = movie_dir.join("DUP.mkv");
+        let ambiguous_mid = movie_dir.join("DUP-100.mp4");
+        let ambiguous_variant = movie_dir.join("DUP-100-Director.mp4");
+        let tagged = movie_dir.join("ADN-610-C [tmdbid=123].mp4");
+        let no_hyphen = movie_dir.join("Inception (2010).mkv");
+
+        for path in [
+            &solo_hyphen,
+            &base_upper,
+            &variant,
+            &ambiguous_base,
+            &ambiguous_mid,
+            &ambiguous_variant,
+            &tagged,
+            &no_hyphen,
+        ] {
+            tokio::fs::write(path, b"video").await?;
+        }
+
+        // A symlink with a matching base name must NOT count as a regular sibling file.
+        #[cfg(unix)]
+        let symlink_variant = {
+            let link_target = temp_dir.path().join("target.mp4");
+            tokio::fs::write(&link_target, b"target").await?;
+            std::os::unix::fs::symlink(&link_target, movie_dir.join("LINK-100.mp4"))?;
+            let path = movie_dir.join("LINK-100-C.mp4");
+            tokio::fs::write(&path, b"variant").await?;
+            path
+        };
+
+        let cache = DirectoryRegularFilesCache::default();
+        // A filename without hyphen candidates must not even read its parent directory.
+        assert_eq!(
+            cache.infer_sibling_movie_variant_suffix(&no_hyphen).await,
+            None
+        );
+        assert_eq!(cache.cached_directory_count().await, 0);
+
+        let files = cache.regular_files_for(&movie_dir).await;
+        assert_eq!(cache.cached_directory_count().await, 1);
+
+        let mut cases: Vec<(&Path, Option<&str>)> = vec![
+            (&solo_hyphen, None),
+            (&variant, Some("Alternate-Cut")),
+            (&ambiguous_variant, None),
+            (&tagged, None),
+            (&no_hyphen, None),
+        ];
+        #[cfg(unix)]
+        cases.push((&symlink_variant, None));
+
+        for (path, expected) in cases {
+            let from_probe = infer_sibling_movie_variant_suffix(path).await;
+            let from_names = infer_sibling_movie_variant_suffix_from_file_names(path, &files);
+            let from_cache = cache.infer_sibling_movie_variant_suffix(path).await;
+            assert_eq!(
+                from_probe.as_deref(),
+                expected,
+                "probe for {}",
+                path.display()
+            );
+            assert_eq!(from_names, from_probe, "file names for {}", path.display());
+            assert_eq!(from_cache, from_probe, "cache for {}", path.display());
+        }
+        assert_eq!(cache.cached_directory_count().await, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_entries_regular_movie_files_skips_symlinks_and_non_hyphen_dirs() {
+        let make_entry =
+            |relative_path: &str, entry_kind: &str, is_symlink: bool| NewScanManifestEntry {
+                relative_path: relative_path.to_owned(),
+                entry_kind: entry_kind.to_owned(),
+                size: 1,
+                modified_at: 1,
+                device: Some(1),
+                inode: Some(1),
+                fingerprint: vec![1],
+                fingerprint_pending: false,
+                is_symlink,
+                resolved_path: None,
+            };
+
+        let plain = vec![
+            make_entry("Movies/Inception (2010).mkv", "FILE", false),
+            make_entry("Movies/Inception (2010).nfo", "FILE", false),
+        ];
+        assert!(manifest_entries_regular_movie_files(&plain).is_none());
+
+        let with_symlink = vec![
+            make_entry("Movies/ADN-610-C.mp4", "FILE", false),
+            make_entry("Movies/ADN-610.mp4", "FILE", true),
+        ];
+        assert!(manifest_entries_regular_movie_files(&with_symlink).is_none());
+
+        let with_variant = vec![
+            make_entry("Movies/ADN-610.MKV", "FILE", false),
+            make_entry("Movies/ADN-610-C.mp4", "FILE", false),
+            make_entry("Movies/ADN-610.nfo", "FILE", false),
+            make_entry("Movies/Subdir", "DIRECTORY", false),
+        ];
+        let files = manifest_entries_regular_movie_files(&with_variant)
+            .expect("hyphenated regular movie files should build set");
+        assert!(files.contains(OsStr::new("ADN-610.MKV")));
+        assert!(files.contains(OsStr::new("ADN-610-C.mp4")));
+        assert!(!files.contains(OsStr::new("ADN-610.nfo")));
+        assert!(!files.contains(OsStr::new("Subdir")));
+        assert_eq!(
+            infer_sibling_movie_variant_suffix_from_file_names(
+                Path::new("/root/Movies/ADN-610-C.mp4"),
+                &files,
+            )
+            .as_deref(),
+            Some("C")
+        );
+    }
 }

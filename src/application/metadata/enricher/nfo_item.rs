@@ -1,7 +1,43 @@
 use super::super::*;
 
+pub(super) type PreloadedCachedNfoEntry = (
+    crate::application::nfo::LocalNfoDetails,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+pub(super) type PreloadedPersonIndexState = (Option<String>, i64, Option<String>);
+
+#[derive(Default)]
+pub(super) struct PreloadedNfoItemCheck {
+    pub(super) cached_nfo: Option<Option<PreloadedCachedNfoEntry>>,
+    pub(super) person_index_state: Option<Option<PreloadedPersonIndexState>>,
+}
+
+#[derive(Default)]
+pub(super) struct PreloadedNfoBatchChecks {
+    pub(super) cached_nfo_by_item: Option<HashMap<String, PreloadedCachedNfoEntry>>,
+    pub(super) person_index_states_by_item: Option<HashMap<String, PreloadedPersonIndexState>>,
+}
+
+impl PreloadedNfoBatchChecks {
+    pub(super) fn take_for_item(&mut self, item_id: &str) -> PreloadedNfoItemCheck {
+        PreloadedNfoItemCheck {
+            cached_nfo: self
+                .cached_nfo_by_item
+                .as_mut()
+                .map(|map| map.remove(item_id)),
+            person_index_state: self
+                .person_index_states_by_item
+                .as_mut()
+                .map(|map| map.remove(item_id)),
+        }
+    }
+}
+
 impl MetadataEnricher {
-    pub(in crate::application::metadata) async fn enrich_nfo_item_best_effort_with_metadata(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn enrich_nfo_item_best_effort_with_metadata(
         &self,
         report: &mut MetadataReport,
         item_id: &str,
@@ -9,8 +45,9 @@ impl MetadataEnricher {
         metadata: NfoMetadataLookup<'_>,
         deferred_actor_credits: Option<DeferredNfoActorCredits>,
         background_cpu_budgeted: bool,
+        preloaded: Option<PreloadedNfoItemCheck>,
     ) {
-        self.enrich_nfo_item_best_effort_with_metadata_and_media_path(
+        self.enrich_nfo_item_best_effort_with_metadata_media_path_and_prefetch(
             report,
             item_id,
             nfo_path,
@@ -18,6 +55,7 @@ impl MetadataEnricher {
             metadata,
             deferred_actor_credits,
             background_cpu_budgeted,
+            preloaded,
         )
         .await;
     }
@@ -32,6 +70,31 @@ impl MetadataEnricher {
         metadata: NfoMetadataLookup<'_>,
         deferred_actor_credits: Option<DeferredNfoActorCredits>,
         background_cpu_budgeted: bool,
+    ) {
+        self.enrich_nfo_item_best_effort_with_metadata_media_path_and_prefetch(
+            report,
+            item_id,
+            nfo_path,
+            media_path,
+            metadata,
+            deferred_actor_credits,
+            background_cpu_budgeted,
+            None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn enrich_nfo_item_best_effort_with_metadata_media_path_and_prefetch(
+        &self,
+        report: &mut MetadataReport,
+        item_id: &str,
+        nfo_path: &Path,
+        media_path: Option<&Path>,
+        metadata: NfoMetadataLookup<'_>,
+        deferred_actor_credits: Option<DeferredNfoActorCredits>,
+        background_cpu_budgeted: bool,
+        preloaded: Option<PreloadedNfoItemCheck>,
     ) {
         let enriched = match metadata {
             NfoMetadataLookup::OnDemand => {
@@ -49,7 +112,7 @@ impl MetadataEnricher {
                         return;
                     }
                 };
-                self.enrich_nfo_item_with_metadata_and_media_path(
+                self.enrich_nfo_item_with_metadata_media_path_and_prefetch(
                     item_id,
                     nfo_path,
                     media_path,
@@ -57,6 +120,7 @@ impl MetadataEnricher {
                     deferred_actor_credits,
                     None,
                     background_cpu_budgeted,
+                    preloaded,
                 )
                 .await
             }
@@ -64,7 +128,7 @@ impl MetadataEnricher {
                 metadata_by_item,
                 deferred_metadata_updates,
             } => {
-                self.enrich_nfo_item_with_metadata_and_media_path(
+                self.enrich_nfo_item_with_metadata_media_path_and_prefetch(
                     item_id,
                     nfo_path,
                     media_path,
@@ -72,6 +136,7 @@ impl MetadataEnricher {
                     deferred_actor_credits,
                     deferred_metadata_updates,
                     background_cpu_budgeted,
+                    preloaded,
                 )
                 .await
             }
@@ -79,7 +144,7 @@ impl MetadataEnricher {
                 metadata,
                 deferred_metadata_updates,
             } => {
-                self.enrich_nfo_item_with_metadata_and_media_path(
+                self.enrich_nfo_item_with_metadata_media_path_and_prefetch(
                     item_id,
                     nfo_path,
                     media_path,
@@ -87,6 +152,7 @@ impl MetadataEnricher {
                     deferred_actor_credits,
                     Some(deferred_metadata_updates),
                     background_cpu_budgeted,
+                    preloaded,
                 )
                 .await
             }
@@ -207,6 +273,9 @@ impl MetadataEnricher {
                 source_fingerprint: Some(source_fingerprint),
             }])
             .await?;
+        if let Some(local_nfo) = &self.local_nfo {
+            local_nfo.forget_item(item_id);
+        }
         Ok(())
     }
 
@@ -276,7 +345,36 @@ impl MetadataEnricher {
         deferred_metadata_updates: Option<DeferredLocalNfoMetadataUpdates>,
         background_cpu_budgeted: bool,
     ) -> Result<MetadataReport, MetadataError> {
+        self.enrich_nfo_item_with_metadata_media_path_and_prefetch(
+            item_id,
+            nfo_path,
+            media_path,
+            metadata,
+            deferred_actor_credits,
+            deferred_metadata_updates,
+            background_cpu_budgeted,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn enrich_nfo_item_with_metadata_media_path_and_prefetch(
+        &self,
+        item_id: &str,
+        nfo_path: &Path,
+        media_path: Option<&Path>,
+        metadata: Option<StoredMediaMetadata>,
+        deferred_actor_credits: Option<DeferredNfoActorCredits>,
+        deferred_metadata_updates: Option<DeferredLocalNfoMetadataUpdates>,
+        background_cpu_budgeted: bool,
+        preloaded: Option<PreloadedNfoItemCheck>,
+    ) -> Result<MetadataReport, MetadataError> {
         let mut report = MetadataReport::default();
+        let (preloaded_cached_nfo, preloaded_person_state) = match preloaded {
+            Some(preloaded) => (preloaded.cached_nfo, preloaded.person_index_state),
+            None => (None, None),
+        };
         let complementary_nfo_path =
             movie_complementary_nfo_path(nfo_path, metadata.as_ref()).await;
         let fingerprint =
@@ -287,7 +385,9 @@ impl MetadataEnricher {
                 .and_then(|metadata| metadata.metadata_fingerprint.as_deref())
                 == Some(fingerprint)
         });
-        let cached_nfo = if let Some(local_nfo) = &self.local_nfo {
+        let cached_nfo = if let Some(cached) = preloaded_cached_nfo {
+            cached
+        } else if let Some(local_nfo) = &self.local_nfo {
             local_nfo
                 .read_item_if_usable_with_fingerprint(item_id)
                 .await
@@ -315,7 +415,15 @@ impl MetadataEnricher {
             false
         };
         let actor_relation_missing = if let Some(people) = &self.people {
-            match people.nfo_relation_snapshot_is_current(item_id).await {
+            let check = match preloaded_person_state.as_ref() {
+                Some(state) => {
+                    people
+                        .nfo_relation_snapshot_is_current_with_state(item_id, Some(state.as_ref()))
+                        .await
+                }
+                None => people.nfo_relation_snapshot_is_current(item_id).await,
+            };
+            match check {
                 Ok(exists) => !exists,
                 Err(error) => {
                     tracing::warn!(
@@ -352,8 +460,24 @@ impl MetadataEnricher {
                     report.nfo_skipped = 1;
                     return Ok(report);
                 }
-                self.refresh_cached_movie_collection_reference(item_id, metadata, details)
-                    .await?;
+                if metadata.item_type == "MOVIE" {
+                    let expected_reference =
+                        nfo_movie_collection_reference(metadata, details, None);
+                    let expected_key = expected_reference
+                        .as_ref()
+                        .map(GlobalMovieCollectionReference::identity_key);
+                    if metadata.collection_reference_identity_key.as_deref()
+                        != expected_key.as_deref()
+                    {
+                        self.database
+                            .update_movie_collection_reference(
+                                item_id,
+                                expected_reference.as_ref(),
+                                unqualified_nfo_set_id_from_details(details).as_deref(),
+                            )
+                            .await?;
+                    }
+                }
                 if local_nfo_defaults_missing(metadata, details) {
                     if let Some(deferred_updates) = deferred_metadata_updates.as_ref() {
                         deferred_updates
@@ -596,7 +720,7 @@ impl MetadataEnricher {
                     Some(&semantic_fingerprint),
                     relation_fingerprint,
                     details,
-                    deferred_metadata_updates.as_ref(),
+                    None,
                 )
                 .await?;
             }
@@ -841,5 +965,135 @@ impl MetadataEnricher {
         }
         report.nfo_loaded = 1;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        application::{libraries::LibraryService, scanner::LibraryScanner},
+        config::Config,
+        library::LibraryKind,
+    };
+
+    #[tokio::test]
+    async fn unchanged_nfo_skips_redundant_collection_ref_query_and_batches_page_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config_dir = directory.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let media_root = directory.path().join("Movies");
+        for (folder, file, title, tmdb_id, set_xml) in [
+            (
+                "Movie One (2024)",
+                "Movie.One.2024.mkv",
+                "Movie One",
+                "1001",
+                "<set>Saga</set><setid>tmdb:9001</setid>",
+            ),
+            (
+                "Movie Two (2024)",
+                "Movie.Two.2024.mkv",
+                "Movie Two",
+                "1002",
+                "",
+            ),
+            (
+                "Movie Three (2024)",
+                "Movie.Three.2024.mkv",
+                "Movie Three",
+                "1003",
+                "<set>Saga</set><setid>tmdb:9001</setid>",
+            ),
+        ] {
+            let movie_dir = media_root.join(folder);
+            tokio::fs::create_dir_all(&movie_dir).await?;
+            tokio::fs::write(movie_dir.join(file), b"video").await?;
+            tokio::fs::write(
+                movie_dir.join("movie.nfo"),
+                format!(
+                    "<movie><title>{title}</title><year>2024</year><tmdbid>{tmdb_id}</tmdbid>{set_xml}<actor><name>Actor {tmdb_id}</name><tmdbid>{tmdb_id}</tmdbid></actor></movie>"
+                ),
+            )
+            .await?;
+        }
+
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        libraries
+            .add_root(
+                library.id,
+                media_root.to_str().ok_or("non-UTF8 media root")?,
+            )
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+
+        let entry_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM filesystem_entries WHERE relative_path LIKE 'Movie %' ORDER BY relative_path",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(entry_ids.len(), 3);
+
+        let local_nfo = LocalNfoMetadataStore::new(database.clone());
+        let people = PeopleService::new(config_dir).with_database(database.clone());
+        let enricher = MetadataEnricher::new(database.clone())
+            .with_nfo_store(local_nfo)
+            .with_people(people);
+
+        let image_batch = enricher
+            .index_scan_local_metadata_batch_images(&entry_ids)
+            .await?;
+        let first_nfo = enricher
+            .enrich_scan_local_metadata_batch_nfo(image_batch.sources, &[])
+            .await?;
+        assert_eq!(first_nfo.report.nfo_loaded, 3);
+        assert_eq!(first_nfo.report.nfo_skipped, 0);
+
+        // Second pass on all 3 unchanged movies (cold decode cache after flush):
+        // 1 (current source ids) + 1 (metadata batch) + 1 (NFO snapshots batch)
+        // + 1 (person index states batch) = 4 queries total (zero per-item collection ref queries).
+        let second_sources = database
+            .list_scan_local_metadata_sources(&entry_ids)
+            .await?;
+        database.reset_query_count();
+        let second_nfo = enricher
+            .enrich_scan_local_metadata_batch_nfo(second_sources, &[])
+            .await?;
+        assert_eq!(second_nfo.report.nfo_loaded, 0);
+        assert_eq!(second_nfo.report.nfo_skipped, 3);
+        assert_eq!(
+            database.query_count(),
+            4,
+            "unchanged NFO page must batch metadata, NFO cache, and person index state checks without per-item collection reference queries"
+        );
+
+        // Third pass with warm decode cache: still 4 queries, validating via column-only validity batch.
+        let third_sources = database
+            .list_scan_local_metadata_sources(&entry_ids)
+            .await?;
+        database.reset_query_count();
+        let third_nfo = enricher
+            .enrich_scan_local_metadata_batch_nfo(third_sources, &[])
+            .await?;
+        assert_eq!(third_nfo.report.nfo_loaded, 0);
+        assert_eq!(third_nfo.report.nfo_skipped, 3);
+        assert_eq!(database.query_count(), 4);
+
+        let collection_ref_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM collection_item_references")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(collection_ref_count, 2);
+        Ok(())
     }
 }

@@ -1,3 +1,9 @@
+use std::ffi::OsString;
+
+use super::super::names::{
+    DirectoryRegularFilesCache, MovieVariantSiblingLookup,
+    infer_sibling_movie_variant_suffix_from_file_names, manifest_entries_regular_movie_files,
+};
 use super::*;
 use crate::application::{
     background_work::{
@@ -372,6 +378,7 @@ impl ScanJobService {
             DISCOVERY_ENTRY_BATCH_SIZE
         };
         log_manifest_directory_read_budget(preparation_concurrency, 1, reader_batch_size);
+        let mut is_first_batch = true;
         loop {
             let Some((next_reader, batch, _)) = read_next_manifest_directory_batch(
                 &root_path,
@@ -385,6 +392,8 @@ impl ScanJobService {
             };
             reader = next_reader;
             let completed = batch.completed;
+            let batch_is_first = is_first_batch;
+            is_first_batch = false;
             let mut child_directories = batch.child_directories;
             let mut observations = batch.entries;
             self.record_symlink_observations(context.job_id, &observations);
@@ -421,6 +430,16 @@ impl ScanJobService {
                 u64::try_from(file_paths.len()).unwrap_or(u64::MAX),
                 0,
             );
+            let sibling_regular_files = if stream_files_during_discovery
+                && batch_is_first
+                && completed
+                && library_kind != "SERIES"
+                && library_kind != "HOMEVIDEOS"
+            {
+                manifest_entries_regular_movie_files(&observations)
+            } else {
+                None
+            };
             let (positive_indexes, unchanged_paths, seen_filesystem_entries) =
                 if stream_files_during_discovery {
                     let Some((positive_indexes, unchanged_paths, seen_filesystem_entries)) = self
@@ -435,6 +454,7 @@ impl ScanJobService {
                                 expected_root_observation: &root_observation,
                                 expected_directory_observation: &directory_observation,
                                 entries: &observations,
+                                sibling_regular_files: sibling_regular_files.as_ref(),
                                 cancellation,
                             },
                         )
@@ -498,6 +518,7 @@ impl ScanJobService {
             expected_root_observation,
             expected_directory_observation,
             entries,
+            sibling_regular_files,
             cancellation,
         } = context;
         let preparation_started = Instant::now();
@@ -531,6 +552,12 @@ impl ScanJobService {
         // are re-statted through the secured directory handle below before they are committed,
         // so a second standalone stat(root) here only duplicates filesystem I/O.
         let mut classification_cache = MixedClassificationCache::default();
+        let sibling_lookup = match sibling_regular_files {
+            Some(files) => MovieVariantSiblingLookup::FileNames(Arc::clone(files)),
+            None => {
+                MovieVariantSiblingLookup::DirectoryCache(DirectoryRegularFilesCache::default())
+            }
+        };
         let mut directory_folder_provider_ids: Option<Arc<OnceLock<BTreeMap<String, String>>>> =
             None;
         let mut unchanged_paths = Vec::new();
@@ -563,7 +590,7 @@ impl ScanJobService {
                     && baseline.fingerprint.as_deref() == Some(observation.fingerprint.as_slice())
                 {
                     let inferred_suffix = if is_media && library_kind == "MOVIE" {
-                        infer_sibling_movie_variant_suffix(&path).await
+                        sibling_lookup.infer_suffix(&path).await
                     } else {
                         None
                     };
@@ -649,9 +676,11 @@ impl ScanJobService {
             let task_root_path = root_path.clone();
             let observed = observation.clone();
             let is_add = delta_kind == "ADD";
+            let task_sibling_lookup =
+                (is_media && filename_input.is_movie()).then(|| sibling_lookup.clone());
             preparation_tasks.spawn(async move {
                 let preparation_started = measure_preparation.then(Instant::now);
-                let preparation = prepare_manifest_observation(
+                let preparation = prepare_manifest_observation_with_sibling_lookup(
                     ManifestFilePreparationContext {
                         scanner,
                         root,
@@ -665,6 +694,7 @@ impl ScanJobService {
                     is_add,
                     None,
                     filename_input,
+                    task_sibling_lookup,
                 )
                 .await;
                 let duration = preparation_started
@@ -817,6 +847,7 @@ impl ScanJobService {
 
         let mut result = ManifestDiscoveryDirectoryResult::default();
         let mut pending_chunks = Vec::new();
+        let mut complete_directory_regular_files = HashMap::<String, Arc<HashSet<OsString>>>::new();
         let mut pending_entry_count = 0_usize;
         let mut pending_file_count = 0_usize;
         let mut pending_child_count = 0_usize;
@@ -832,6 +863,7 @@ impl ScanJobService {
             };
             let root_observation = reader.root_observation.clone();
             let directory_observation = reader.directory_observation.clone();
+            let mut is_first_batch = true;
 
             loop {
                 if cancellation.load(Ordering::Acquire) {
@@ -849,6 +881,8 @@ impl ScanJobService {
                     return Ok(None);
                 };
                 reader = next_reader;
+                let batch_is_first = is_first_batch;
+                is_first_batch = false;
                 if !batch.completed
                     && batch.child_directories.is_empty()
                     && batch.entries.is_empty()
@@ -876,8 +910,13 @@ impl ScanJobService {
                         || next_child_count > DISCOVERY_CHILD_DIRECTORY_BATCH_SIZE)
                 {
                     let chunks = std::mem::take(&mut pending_chunks);
+                    let sibling_files = std::mem::take(&mut complete_directory_regular_files);
                     let Some(commit_result) = self
-                        .commit_pending_manifest_directory_chunks(context, chunks)
+                        .commit_pending_manifest_directory_chunks_with_sibling_files(
+                            context,
+                            chunks,
+                            &sibling_files,
+                        )
                         .await?
                     else {
                         return Ok(None);
@@ -886,6 +925,16 @@ impl ScanJobService {
                     pending_entry_count = 0;
                     pending_file_count = 0;
                     pending_child_count = 0;
+                }
+
+                if stream_files_during_discovery
+                    && batch_is_first
+                    && batch.completed
+                    && context.library_kind != "SERIES"
+                    && context.library_kind != "HOMEVIDEOS"
+                    && let Some(files) = manifest_entries_regular_movie_files(&entries)
+                {
+                    complete_directory_regular_files.insert(relative_directory.clone(), files);
                 }
 
                 pending_entry_count = pending_entry_count.saturating_add(entries.len());
@@ -905,8 +954,13 @@ impl ScanJobService {
                     || pending_child_count >= DISCOVERY_CHILD_DIRECTORY_BATCH_SIZE
                 {
                     let chunks = std::mem::take(&mut pending_chunks);
+                    let sibling_files = std::mem::take(&mut complete_directory_regular_files);
                     let Some(commit_result) = self
-                        .commit_pending_manifest_directory_chunks(context, chunks)
+                        .commit_pending_manifest_directory_chunks_with_sibling_files(
+                            context,
+                            chunks,
+                            &sibling_files,
+                        )
                         .await?
                     else {
                         return Ok(None);
@@ -923,8 +977,13 @@ impl ScanJobService {
         }
         if !pending_chunks.is_empty() {
             let chunks = std::mem::take(&mut pending_chunks);
+            let sibling_files = std::mem::take(&mut complete_directory_regular_files);
             let Some(commit_result) = self
-                .commit_pending_manifest_directory_chunks(context, chunks)
+                .commit_pending_manifest_directory_chunks_with_sibling_files(
+                    context,
+                    chunks,
+                    &sibling_files,
+                )
                 .await?
             else {
                 return Ok(None);
@@ -934,10 +993,26 @@ impl ScanJobService {
         Ok(Some(result))
     }
 
+    #[cfg(test)]
     pub(in crate::application::scanner) async fn commit_pending_manifest_directory_chunks(
         &self,
         context: ManifestRootDiscoveryContext<'_>,
         chunks: Vec<PendingManifestDirectoryChunk>,
+    ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
+        let empty_sibling_files = HashMap::new();
+        self.commit_pending_manifest_directory_chunks_with_sibling_files(
+            context,
+            chunks,
+            &empty_sibling_files,
+        )
+        .await
+    }
+
+    async fn commit_pending_manifest_directory_chunks_with_sibling_files(
+        &self,
+        context: ManifestRootDiscoveryContext<'_>,
+        chunks: Vec<PendingManifestDirectoryChunk>,
+        complete_directory_regular_files: &HashMap<String, Arc<HashSet<OsString>>>,
     ) -> Result<Option<ManifestDiscoveryCommitResult>, ScannerError> {
         let batches = if !self.database.supports_concurrent_writers() {
             let budget = ManifestDiscoveryTransactionBudget::sqlite(
@@ -964,6 +1039,7 @@ impl ScanJobService {
                         context,
                         &committed_result,
                         &legacy_variant_paths,
+                        complete_directory_regular_files,
                     )
                     .await?;
                 }
@@ -971,7 +1047,11 @@ impl ScanJobService {
             }
 
             match self
-                .commit_pending_manifest_directory_chunk_slice(context, batch)
+                .commit_pending_manifest_directory_chunk_slice(
+                    context,
+                    batch,
+                    complete_directory_regular_files,
+                )
                 .await
             {
                 Ok(Some((slice_result, slice_legacy_variant_paths))) => {
@@ -994,6 +1074,7 @@ impl ScanJobService {
                             context,
                             &committed_result,
                             &legacy_variant_paths,
+                            complete_directory_regular_files,
                         )
                         .await?;
                     }
@@ -1005,6 +1086,7 @@ impl ScanJobService {
                             context,
                             &committed_result,
                             &legacy_variant_paths,
+                            complete_directory_regular_files,
                         )
                         .await?;
                     }
@@ -1018,6 +1100,7 @@ impl ScanJobService {
                 context,
                 &committed_result,
                 &legacy_variant_paths,
+                complete_directory_regular_files,
             )
             .await?;
         }
@@ -1044,13 +1127,15 @@ impl ScanJobService {
         context: ManifestRootDiscoveryContext<'_>,
         result: &ManifestDiscoveryCommitResult,
         legacy_variant_paths: &[String],
+        complete_directory_regular_files: &HashMap<String, Arc<HashSet<OsString>>>,
     ) -> Result<(), ScannerError> {
         let movie_identity_reassigned = self
-            .reconcile_legacy_movie_variant_paths(
+            .reconcile_legacy_movie_variant_paths_with_sibling_files(
                 context.job_id,
                 &context.root.id,
                 Path::new(&context.root.canonical_path),
                 legacy_variant_paths,
+                Some(complete_directory_regular_files),
             )
             .await?;
         self.publish_home_after_manifest_commit(result, movie_identity_reassigned)
@@ -1062,6 +1147,7 @@ impl ScanJobService {
         &self,
         context: ManifestRootDiscoveryContext<'_>,
         mut chunks: Vec<PendingManifestDirectoryChunk>,
+        complete_directory_regular_files: &HashMap<String, Arc<HashSet<OsString>>>,
     ) -> Result<Option<(ManifestDiscoveryCommitResult, Vec<String>)>, ScannerError> {
         let ManifestRootDiscoveryContext {
             job_id,
@@ -1106,6 +1192,8 @@ impl ScanJobService {
             chunk.entries =
                 complete_pending_manifest_fingerprints(entries, Arc::clone(&baselines)).await?;
             if stream_files_during_discovery {
+                let sibling_regular_files =
+                    complete_directory_regular_files.get(&chunk.relative_directory);
                 let Some((positive_indexes, unchanged_paths, seen_filesystem_entries)) = self
                     .prepare_manifest_discovery_positive_indexes(
                         ManifestPositiveIndexPreparationContext {
@@ -1118,6 +1206,7 @@ impl ScanJobService {
                             expected_root_observation: &chunk.root_observation,
                             expected_directory_observation: &chunk.directory_observation,
                             entries: &chunk.entries,
+                            sibling_regular_files,
                             cancellation,
                         },
                     )
@@ -1233,6 +1322,24 @@ impl ScanJobService {
         root_path: &Path,
         relative_paths: &[String],
     ) -> Result<bool, ScannerError> {
+        self.reconcile_legacy_movie_variant_paths_with_sibling_files(
+            job_id,
+            library_root_id,
+            root_path,
+            relative_paths,
+            None,
+        )
+        .await
+    }
+
+    async fn reconcile_legacy_movie_variant_paths_with_sibling_files(
+        &self,
+        job_id: &str,
+        library_root_id: &str,
+        root_path: &Path,
+        relative_paths: &[String],
+        complete_directory_regular_files: Option<&HashMap<String, Arc<HashSet<OsString>>>>,
+    ) -> Result<bool, ScannerError> {
         if relative_paths.is_empty() {
             return Ok(false);
         }
@@ -1242,10 +1349,23 @@ impl ScanJobService {
         let Some(root) = self.database.find_library_root(library_root_id).await? else {
             return Ok(false);
         };
+        let regular_files_cache = DirectoryRegularFilesCache::default();
         let mut movie_identity_reassigned = false;
         for relative_path in relative_paths {
             let path = root_path.join(relative_path);
-            let inferred_suffix = infer_sibling_movie_variant_suffix(&path).await;
+            let parent_directory = Path::new(relative_path)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or_default();
+            let inferred_suffix =
+                match complete_directory_regular_files.and_then(|map| map.get(parent_directory)) {
+                    Some(files) => infer_sibling_movie_variant_suffix_from_file_names(&path, files),
+                    None => {
+                        regular_files_cache
+                            .infer_sibling_movie_variant_suffix(&path)
+                            .await
+                    }
+                };
             if inferred_suffix.is_none() {
                 continue;
             }

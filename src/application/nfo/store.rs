@@ -1,9 +1,127 @@
+use std::collections::HashSet;
+
 use super::*;
 
 #[derive(Clone)]
 pub struct LocalNfoMetadataStore {
     pub(super) database: Database,
     pub(super) decoded: Arc<StdMutex<LocalNfoDecodeCache>>,
+    envelopes: Arc<StdMutex<LocalNfoEnvelopeDecodeCache>>,
+}
+
+struct NfoEnvelopeValidity {
+    source_fingerprint: Vec<u8>,
+    bytes: i64,
+    cache_stamp: Option<(Option<Vec<u8>>, i64)>,
+}
+
+impl NfoEnvelopeValidity {
+    fn matches_db(
+        &self,
+        db_source_fingerprint: Option<&[u8]>,
+        db_cache_fingerprint: Option<&[u8]>,
+        db_bytes: i64,
+        db_updated_at: i64,
+    ) -> bool {
+        if db_source_fingerprint != Some(self.source_fingerprint.as_slice())
+            || db_bytes != self.bytes
+        {
+            return false;
+        }
+        match self.cache_stamp.as_ref() {
+            Some((expected_cache_fp, expected_updated_at)) => {
+                db_cache_fingerprint == expected_cache_fp.as_deref()
+                    && db_updated_at == *expected_updated_at
+            }
+            None => db_cache_fingerprint == Some(self.source_fingerprint.as_slice()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct LocalNfoEnvelopeDecodeCache {
+    entries: HashMap<String, CachedNfoEnvelope>,
+    order: VecDeque<String>,
+}
+
+struct CachedNfoEnvelope {
+    validity: NfoEnvelopeValidity,
+    details: LocalNfoDetails,
+    semantic_fingerprint: Option<Vec<u8>>,
+    relation_fingerprint: Option<Vec<u8>>,
+}
+
+impl LocalNfoEnvelopeDecodeCache {
+    fn contains(&self, item_id: &str) -> bool {
+        self.entries.contains_key(item_id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_if_matching(
+        &mut self,
+        item_id: &str,
+        db_source_fingerprint: Option<&[u8]>,
+        db_cache_fingerprint: Option<&[u8]>,
+        db_bytes: i64,
+        db_updated_at: i64,
+    ) -> Option<(LocalNfoDetails, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+        let entry = self.entries.get_mut(item_id)?;
+        if !entry.validity.matches_db(
+            db_source_fingerprint,
+            db_cache_fingerprint,
+            db_bytes,
+            db_updated_at,
+        ) {
+            return None;
+        }
+        if entry.validity.cache_stamp.is_none() {
+            entry.validity.cache_stamp =
+                Some((db_cache_fingerprint.map(<[u8]>::to_vec), db_updated_at));
+        }
+        let result = (
+            entry.details.clone(),
+            entry.validity.source_fingerprint.clone(),
+            entry.semantic_fingerprint.clone(),
+            entry.relation_fingerprint.clone(),
+        );
+        self.touch(item_id);
+        Some(result)
+    }
+
+    fn insert(
+        &mut self,
+        item_id: &str,
+        validity: NfoEnvelopeValidity,
+        decoded: &DecodedLocalNfoCache,
+    ) {
+        self.entries.insert(
+            item_id.to_owned(),
+            CachedNfoEnvelope {
+                validity,
+                details: decoded.details.clone(),
+                semantic_fingerprint: decoded.semantic_fingerprint.clone(),
+                relation_fingerprint: decoded.relation_fingerprint.clone(),
+            },
+        );
+        self.touch(item_id);
+        while self.entries.len() > NFO_DECODE_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn forget(&mut self, item_id: &str) {
+        if self.entries.remove(item_id).is_some() {
+            self.order.retain(|cached| cached != item_id);
+        }
+    }
+
+    fn touch(&mut self, item_id: &str) {
+        self.order.retain(|cached| cached != item_id);
+        self.order.push_back(item_id.to_owned());
+    }
 }
 
 mod compact_fingerprint_serde {
@@ -87,23 +205,190 @@ mod compact_fingerprint_serde {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LocalNfoCacheEnvelope {
     pub(super) schema_version: u8,
     #[serde(
-        default,
         skip_serializing_if = "Option::is_none",
-        with = "compact_fingerprint_serde"
+        serialize_with = "compact_fingerprint_serde::serialize"
     )]
     pub(super) semantic_fingerprint: Option<Vec<u8>>,
     #[serde(
-        default,
         skip_serializing_if = "Option::is_none",
-        with = "compact_fingerprint_serde"
+        serialize_with = "compact_fingerprint_serde::serialize"
     )]
     pub(super) relation_fingerprint: Option<Vec<u8>>,
     pub(super) details: LocalNfoDetails,
+}
+
+struct CompactFingerprintField(Option<Vec<u8>>);
+
+impl<'de> serde::Deserialize<'de> for CompactFingerprintField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        compact_fingerprint_serde::deserialize(deserializer).map(Self)
+    }
+}
+
+enum EnvelopeField {
+    SchemaVersion,
+    SemanticFingerprint,
+    RelationFingerprint,
+    Details,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for EnvelopeField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FieldVisitor;
+
+        impl serde::de::Visitor<'_> for FieldVisitor {
+            type Value = EnvelopeField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a local NFO cache field name")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value {
+                    "schemaVersion" => EnvelopeField::SchemaVersion,
+                    "semanticFingerprint" => EnvelopeField::SemanticFingerprint,
+                    "relationFingerprint" => EnvelopeField::RelationFingerprint,
+                    "details" => EnvelopeField::Details,
+                    _ => EnvelopeField::Other,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+enum SinglePassLocalNfoCache {
+    Envelope(Box<DecodedLocalNfoCache>),
+    UnsupportedSchemaVersion,
+    LegacyFlat,
+}
+
+impl<'de> serde::Deserialize<'de> for SinglePassLocalNfoCache {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CacheVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CacheVisitor {
+            type Value = SinglePassLocalNfoCache;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a local NFO cache JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut schema_version: Option<u8> = None;
+                let mut semantic_fingerprint: Option<Option<Vec<u8>>> = None;
+                let mut relation_fingerprint: Option<Option<Vec<u8>>> = None;
+                let mut details: Option<LocalNfoDetails> = None;
+                let mut saw_other = false;
+
+                while let Some(key) = map.next_key::<EnvelopeField>()? {
+                    match key {
+                        EnvelopeField::SchemaVersion => {
+                            if schema_version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("schemaVersion"));
+                            }
+                            schema_version = Some(map.next_value::<u8>()?);
+                        }
+                        EnvelopeField::SemanticFingerprint => {
+                            if semantic_fingerprint.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "semanticFingerprint",
+                                ));
+                            }
+                            semantic_fingerprint =
+                                Some(map.next_value::<CompactFingerprintField>()?.0);
+                        }
+                        EnvelopeField::RelationFingerprint => {
+                            if relation_fingerprint.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "relationFingerprint",
+                                ));
+                            }
+                            relation_fingerprint =
+                                Some(map.next_value::<CompactFingerprintField>()?.0);
+                        }
+                        EnvelopeField::Details => {
+                            if details.is_some() {
+                                return Err(serde::de::Error::duplicate_field("details"));
+                            }
+                            if schema_version
+                                .is_some_and(|version| version != LOCAL_NFO_CACHE_SCHEMA_VERSION)
+                            {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            } else {
+                                details = Some(map.next_value::<LocalNfoDetails>()?);
+                            }
+                        }
+                        EnvelopeField::Other => {
+                            saw_other = true;
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                match schema_version {
+                    Some(version) if version != LOCAL_NFO_CACHE_SCHEMA_VERSION => {
+                        Ok(SinglePassLocalNfoCache::UnsupportedSchemaVersion)
+                    }
+                    Some(_) => {
+                        let details =
+                            details.ok_or_else(|| serde::de::Error::missing_field("details"))?;
+                        let semantic_fingerprint = semantic_fingerprint
+                            .flatten()
+                            .filter(|fingerprint| valid_nfo_content_fingerprint(fingerprint));
+                        let relation_fingerprint = relation_fingerprint
+                            .flatten()
+                            .filter(|fingerprint| valid_nfo_content_fingerprint(fingerprint));
+                        Ok(SinglePassLocalNfoCache::Envelope(Box::new(
+                            DecodedLocalNfoCache {
+                                details,
+                                semantic_fingerprint,
+                                relation_fingerprint,
+                            },
+                        )))
+                    }
+                    None if !saw_other
+                        && semantic_fingerprint.is_none()
+                        && relation_fingerprint.is_none()
+                        && details.is_none() =>
+                    {
+                        Ok(SinglePassLocalNfoCache::Envelope(Box::new(
+                            DecodedLocalNfoCache {
+                                details: LocalNfoDetails::default(),
+                                semantic_fingerprint: None,
+                                relation_fingerprint: None,
+                            },
+                        )))
+                    }
+                    None => Ok(SinglePassLocalNfoCache::LegacyFlat),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(CacheVisitor)
+    }
 }
 
 pub(super) struct DecodedLocalNfoCache {
@@ -121,33 +406,21 @@ pub(super) enum DecodeLocalNfoCacheError {
 pub(super) fn decode_local_nfo_cache(
     json: &str,
 ) -> Result<DecodedLocalNfoCache, DecodeLocalNfoCacheError> {
-    let value = serde_json::from_str::<serde_json::Value>(json)
-        .map_err(|error| DecodeLocalNfoCacheError::Malformed(error.to_string()))?;
-    if value.get("schemaVersion").is_some() {
-        let envelope = serde_json::from_value::<LocalNfoCacheEnvelope>(value)
-            .map_err(|error| DecodeLocalNfoCacheError::Malformed(error.to_string()))?;
-        if envelope.schema_version != LOCAL_NFO_CACHE_SCHEMA_VERSION {
-            return Err(DecodeLocalNfoCacheError::UnsupportedSchemaVersion);
+    match serde_json::from_str::<SinglePassLocalNfoCache>(json)
+        .map_err(|error| DecodeLocalNfoCacheError::Malformed(error.to_string()))?
+    {
+        SinglePassLocalNfoCache::Envelope(decoded) => Ok(*decoded),
+        SinglePassLocalNfoCache::UnsupportedSchemaVersion => {
+            Err(DecodeLocalNfoCacheError::UnsupportedSchemaVersion)
         }
-        let semantic_fingerprint = envelope
-            .semantic_fingerprint
-            .filter(|fingerprint| valid_nfo_content_fingerprint(fingerprint));
-        let relation_fingerprint = envelope
-            .relation_fingerprint
-            .filter(|fingerprint| valid_nfo_content_fingerprint(fingerprint));
-        return Ok(DecodedLocalNfoCache {
-            details: envelope.details,
-            semantic_fingerprint,
-            relation_fingerprint,
-        });
+        SinglePassLocalNfoCache::LegacyFlat => serde_json::from_str::<LocalNfoDetails>(json)
+            .map(|details| DecodedLocalNfoCache {
+                details,
+                semantic_fingerprint: None,
+                relation_fingerprint: None,
+            })
+            .map_err(|error| DecodeLocalNfoCacheError::Malformed(error.to_string())),
     }
-    serde_json::from_value(value)
-        .map(|details| DecodedLocalNfoCache {
-            details,
-            semantic_fingerprint: None,
-            relation_fingerprint: None,
-        })
-        .map_err(|error| DecodeLocalNfoCacheError::Malformed(error.to_string()))
 }
 
 pub(crate) fn local_nfo_details_from_cache_json(json: &str) -> Option<LocalNfoDetails> {
@@ -184,11 +457,18 @@ impl LocalNfoMetadataStore {
         Self {
             database,
             decoded: Arc::new(StdMutex::new(LocalNfoDecodeCache::default())),
+            envelopes: Arc::new(StdMutex::new(LocalNfoEnvelopeDecodeCache::default())),
         }
     }
 
     pub(super) fn lock_decoded(&self) -> std::sync::MutexGuard<'_, LocalNfoDecodeCache> {
         self.decoded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_envelopes(&self) -> std::sync::MutexGuard<'_, LocalNfoEnvelopeDecodeCache> {
+        self.envelopes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -217,8 +497,46 @@ impl LocalNfoMetadataStore {
         }
     }
 
+    fn has_cached_envelope(&self, item_id: &str) -> bool {
+        self.lock_envelopes().contains(item_id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn cached_envelope_if_matching(
+        &self,
+        item_id: &str,
+        db_source_fingerprint: Option<&[u8]>,
+        db_cache_fingerprint: Option<&[u8]>,
+        db_bytes: i64,
+        db_updated_at: i64,
+    ) -> Option<(LocalNfoDetails, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> {
+        self.lock_envelopes().get_if_matching(
+            item_id,
+            db_source_fingerprint,
+            db_cache_fingerprint,
+            db_bytes,
+            db_updated_at,
+        )
+    }
+
+    fn remember_envelope(
+        &self,
+        item_id: &str,
+        validity: NfoEnvelopeValidity,
+        decoded: &DecodedLocalNfoCache,
+    ) {
+        if valid_nfo_content_fingerprint(&validity.source_fingerprint) {
+            self.lock_envelopes().insert(item_id, validity, decoded);
+        }
+    }
+
     pub(super) fn forget_details(&self, item_id: &str) {
         self.lock_decoded().forget(item_id);
+        self.lock_envelopes().forget(item_id);
+    }
+
+    pub(crate) fn forget_item(&self, item_id: &str) {
+        self.forget_details(item_id);
     }
 
     pub async fn write_item(
@@ -460,6 +778,7 @@ impl LocalNfoMetadataStore {
         self.read_item(item_id).await
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) async fn read_item_if_usable_with_fingerprint(
         &self,
         item_id: &str,
@@ -467,21 +786,150 @@ impl LocalNfoMetadataStore {
         Option<(LocalNfoDetails, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>,
         LocalNfoMetadataStoreError,
     > {
+        if self.has_cached_envelope(item_id) {
+            let current = self
+                .database
+                .media_item_nfo_metadata_validity(item_id)
+                .await
+                .map_err(LocalNfoMetadataStoreError::Storage)?;
+            let Some((db_source_fingerprint, db_cache_fingerprint, db_bytes, db_updated_at)) =
+                current
+            else {
+                self.forget_details(item_id);
+                return Ok(None);
+            };
+            if let Some(cached) = self.cached_envelope_if_matching(
+                item_id,
+                db_source_fingerprint.as_deref(),
+                db_cache_fingerprint.as_deref(),
+                db_bytes,
+                db_updated_at,
+            ) {
+                if let Some(cache_fp) = db_cache_fingerprint {
+                    self.remember_details(item_id, (cache_fp, db_bytes, db_updated_at), &cached.0);
+                }
+                return Ok(Some(cached));
+            }
+            self.forget_details(item_id);
+        }
         let Some((json, source_fingerprint)) = self
             .database
             .media_item_nfo_metadata_snapshot(item_id)
             .await
             .map_err(LocalNfoMetadataStoreError::Storage)?
         else {
+            self.forget_details(item_id);
             return Ok(None);
         };
+        let bytes = i64::try_from(json.len()).unwrap_or(i64::MAX);
+        self.decode_and_cache_usable_snapshot(item_id, &json, source_fingerprint, bytes, None)
+            .await
+    }
+
+    /// Batch variant of [`Self::read_item_if_usable_with_fingerprint`] for NFO scan pages.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn read_items_if_usable_with_fingerprint(
+        &self,
+        item_ids: &[String],
+    ) -> Result<
+        HashMap<String, (LocalNfoDetails, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>,
+        LocalNfoMetadataStoreError,
+    > {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut results = HashMap::with_capacity(item_ids.len());
+        let cached_ids = item_ids
+            .iter()
+            .filter(|item_id| self.has_cached_envelope(item_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut missing_in_db = HashSet::new();
+        if !cached_ids.is_empty() {
+            let current = self
+                .database
+                .media_item_nfo_metadata_validities_by_ids(&cached_ids)
+                .await
+                .map_err(LocalNfoMetadataStoreError::Storage)?;
+            for item_id in cached_ids {
+                let Some((db_source_fingerprint, db_cache_fingerprint, db_bytes, db_updated_at)) =
+                    current.get(&item_id)
+                else {
+                    self.forget_details(&item_id);
+                    missing_in_db.insert(item_id);
+                    continue;
+                };
+                if let Some(cached) = self.cached_envelope_if_matching(
+                    &item_id,
+                    db_source_fingerprint.as_deref(),
+                    db_cache_fingerprint.as_deref(),
+                    *db_bytes,
+                    *db_updated_at,
+                ) {
+                    if let Some(cache_fp) = db_cache_fingerprint {
+                        self.remember_details(
+                            &item_id,
+                            (cache_fp.clone(), *db_bytes, *db_updated_at),
+                            &cached.0,
+                        );
+                    }
+                    results.insert(item_id, cached);
+                } else {
+                    self.forget_details(&item_id);
+                }
+            }
+        }
+        let pending = item_ids
+            .iter()
+            .filter(|item_id| !results.contains_key(*item_id) && !missing_in_db.contains(*item_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(results);
+        }
+        let snapshots = self
+            .database
+            .media_item_nfo_metadata_snapshots_by_ids(&pending)
+            .await
+            .map_err(LocalNfoMetadataStoreError::Storage)?;
+        for (item_id, (json, source_fingerprint, cache_fingerprint, bytes, updated_at)) in snapshots
+        {
+            if let Some(decoded) = self
+                .decode_and_cache_usable_snapshot(
+                    &item_id,
+                    &json,
+                    source_fingerprint,
+                    bytes,
+                    Some((cache_fingerprint, updated_at)),
+                )
+                .await?
+            {
+                results.insert(item_id, decoded);
+            }
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn decode_and_cache_usable_snapshot(
+        &self,
+        item_id: &str,
+        json: &str,
+        source_fingerprint: Option<Vec<u8>>,
+        bytes: i64,
+        cache_stamp: Option<(Option<Vec<u8>>, i64)>,
+    ) -> Result<
+        Option<(LocalNfoDetails, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)>,
+        LocalNfoMetadataStoreError,
+    > {
         if json.len() > MAX_LOCAL_NFO_BYTES {
             tracing::warn!(
                 item_id,
                 "derived local NFO cache is too large; clearing it for rebuild"
             );
+            self.forget_details(item_id);
             self.database
-                .clear_media_item_nfo_metadata_if_json(item_id, &json)
+                .clear_media_item_nfo_metadata_if_json(item_id, json)
                 .await
                 .map_err(LocalNfoMetadataStoreError::Storage)?;
             return Ok(None);
@@ -489,18 +937,37 @@ impl LocalNfoMetadataStore {
         let Some(source_fingerprint) =
             source_fingerprint.filter(|value| valid_nfo_content_fingerprint(value))
         else {
+            self.forget_details(item_id);
             return Ok(None);
         };
-        match decode_local_nfo_cache(&json) {
-            Ok(decoded) => Ok(Some((
-                decoded.details,
-                source_fingerprint,
-                decoded.semantic_fingerprint,
-                decoded.relation_fingerprint,
-            ))),
+        match decode_local_nfo_cache(json) {
+            Ok(decoded) => {
+                if let Some((Some(cache_fp), updated_at)) = cache_stamp.as_ref() {
+                    self.remember_details(
+                        item_id,
+                        (cache_fp.clone(), bytes, *updated_at),
+                        &decoded.details,
+                    );
+                }
+                self.remember_envelope(
+                    item_id,
+                    NfoEnvelopeValidity {
+                        source_fingerprint: source_fingerprint.clone(),
+                        bytes,
+                        cache_stamp,
+                    },
+                    &decoded,
+                );
+                Ok(Some((
+                    decoded.details,
+                    source_fingerprint,
+                    decoded.semantic_fingerprint,
+                    decoded.relation_fingerprint,
+                )))
+            }
             Err(error) => {
                 self.forget_details(item_id);
-                self.clear_stale_or_malformed_cache(item_id, &json, error)
+                self.clear_stale_or_malformed_cache(item_id, json, error)
                     .await?;
                 Ok(None)
             }
@@ -519,7 +986,9 @@ impl LocalNfoMetadataStore {
         self.database
             .update_media_item_nfo_metadata(item_id, None, None)
             .await
-            .map_err(LocalNfoMetadataStoreError::Storage)
+            .map_err(LocalNfoMetadataStoreError::Storage)?;
+        self.forget_details(item_id);
+        Ok(())
     }
 }
 
@@ -2027,4 +2496,208 @@ pub async fn write_series_nfo_atomically(
     write_nfo_atomically_with_rewriter(target, |original| rewrite_series_nfo(original, patch), None)
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn single_pass_decode_handles_v2_reordered_legacy_and_error_cases() {
+        let semantic_fp = [0x11_u8; 32];
+        let relation_fp = [0x22_u8; 32];
+        let details = LocalNfoDetails {
+            rating: Some(7.8),
+            tagline: Some("Single pass".to_owned()),
+            genres: vec!["Sci-Fi".to_owned(), "Drama".to_owned()],
+            provider_ids: BTreeMap::from([("tmdb".to_owned(), "603".to_owned())]),
+            ..LocalNfoDetails::default()
+        };
+
+        // Standard compact v2 envelope.
+        let encoded = encode_local_nfo_cache(&details, Some(&semantic_fp), Some(&relation_fp))
+            .expect("encode v2 envelope");
+        let decoded = decode_local_nfo_cache(&encoded).expect("decode v2 envelope");
+        assert_eq!(decoded.details, details);
+        assert_eq!(
+            decoded.semantic_fingerprint.as_deref(),
+            Some(semantic_fp.as_slice())
+        );
+        assert_eq!(
+            decoded.relation_fingerprint.as_deref(),
+            Some(relation_fp.as_slice())
+        );
+
+        // Reordered keys (details before schemaVersion) and byte-array fingerprint.
+        let reordered = serde_json::json!({
+            "details": {
+                "rating": 7.8,
+                "tagline": "Single pass",
+                "genres": ["Sci-Fi", "Drama"],
+                "providerIds": { "tmdb": "603" }
+            },
+            "relationFingerprint": relation_fp.to_vec(),
+            "schemaVersion": 2,
+            "semanticFingerprint": "11".repeat(32),
+        })
+        .to_string();
+        let decoded_reordered =
+            decode_local_nfo_cache(&reordered).expect("decode reordered envelope");
+        assert_eq!(decoded_reordered.details, details);
+        assert_eq!(
+            decoded_reordered.semantic_fingerprint.as_deref(),
+            Some(semantic_fp.as_slice())
+        );
+        assert_eq!(
+            decoded_reordered.relation_fingerprint.as_deref(),
+            Some(relation_fp.as_slice())
+        );
+
+        // Legacy unwrapped flat details object.
+        let legacy_flat = serde_json::to_string(&details).expect("encode legacy flat");
+        let decoded_flat = decode_local_nfo_cache(&legacy_flat).expect("decode legacy flat");
+        assert_eq!(decoded_flat.details, details);
+        assert_eq!(decoded_flat.semantic_fingerprint, None);
+        assert_eq!(decoded_flat.relation_fingerprint, None);
+
+        // Empty JSON object.
+        let decoded_empty = decode_local_nfo_cache("{}").expect("decode empty object");
+        assert_eq!(decoded_empty.details, LocalNfoDetails::default());
+
+        // Unsupported schema version returns UnsupportedSchemaVersion even with incompatible details.
+        let unsupported = r#"{"schemaVersion":99,"details":{"unknownFutureShape":123}}"#;
+        assert!(matches!(
+            decode_local_nfo_cache(unsupported),
+            Err(DecodeLocalNfoCacheError::UnsupportedSchemaVersion)
+        ));
+
+        // Missing details in v2 envelope returns Malformed.
+        assert!(matches!(
+            decode_local_nfo_cache(r#"{"schemaVersion":2}"#),
+            Err(DecodeLocalNfoCacheError::Malformed(_))
+        ));
+
+        // Non-object root or null schemaVersion returns Malformed.
+        assert!(matches!(
+            decode_local_nfo_cache("[]"),
+            Err(DecodeLocalNfoCacheError::Malformed(_))
+        ));
+        assert!(matches!(
+            decode_local_nfo_cache(r#"{"schemaVersion":null,"details":{}}"#),
+            Err(DecodeLocalNfoCacheError::Malformed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn usable_with_fingerprint_hits_decode_cache_for_single_and_batch_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-1', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        for item_id in ["item-a", "item-b"] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES (?, 'lib-1', 'MOVIE', 'Movie', 'movie', 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(item_id)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let store = LocalNfoMetadataStore::new(database.clone());
+        let source_a = [0xaa_u8; 32];
+        let semantic_a = [0xbb_u8; 32];
+        let source_b = [0xcc_u8; 32];
+        let details_a = LocalNfoDetails {
+            rating: Some(8.4),
+            ..LocalNfoDetails::default()
+        };
+        let details_b = LocalNfoDetails {
+            rating: Some(9.1),
+            ..LocalNfoDetails::default()
+        };
+        store
+            .write_item_with_semantic_fingerprint(
+                "item-a",
+                &source_a,
+                Some(&semantic_a),
+                Some(&source_a),
+                &details_a,
+            )
+            .await?;
+        store
+            .write_item_with_semantic_fingerprint(
+                "item-b",
+                &source_b,
+                Some(&source_b),
+                Some(&source_b),
+                &details_b,
+            )
+            .await?;
+
+        // First single-item read populates the envelope decode cache.
+        let first = store
+            .read_item_if_usable_with_fingerprint("item-a")
+            .await?
+            .expect("item-a cached");
+        assert_eq!(first.0.rating, Some(8.4));
+        assert_eq!(first.1, source_a);
+        assert_eq!(first.2.as_deref(), Some(semantic_a.as_slice()));
+
+        // Corrupt JSON in place without altering fingerprint/bytes/updated_at: a cache hit
+        // returns the in-memory decoded envelope without touching the JSON column.
+        sqlx::query("UPDATE media_item_nfo_cache SET json = 'not json' WHERE item_id = 'item-a'")
+            .execute(database.pool())
+            .await?;
+        let cached = store
+            .read_item_if_usable_with_fingerprint("item-a")
+            .await?
+            .expect("item-a should serve from decode cache");
+        assert_eq!(cached.0.rating, Some(8.4));
+        assert_eq!(cached.2.as_deref(), Some(semantic_a.as_slice()));
+
+        // Batch read serves item-a from decode cache and fetches item-b from DB.
+        let ids = vec!["item-a".to_owned(), "item-b".to_owned()];
+        let batch = store.read_items_if_usable_with_fingerprint(&ids).await?;
+        assert_eq!(batch.get("item-a").and_then(|v| v.0.rating), Some(8.4));
+        assert_eq!(batch.get("item-b").and_then(|v| v.0.rating), Some(9.1));
+
+        // Corrupt item-b JSON as well; second batch read serves both purely from memory.
+        sqlx::query("UPDATE media_item_nfo_cache SET json = 'not json' WHERE item_id = 'item-b'")
+            .execute(database.pool())
+            .await?;
+        database.reset_query_count();
+        let batch_cached = store.read_items_if_usable_with_fingerprint(&ids).await?;
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(
+            batch_cached.get("item-a").and_then(|v| v.0.rating),
+            Some(8.4)
+        );
+        assert_eq!(
+            batch_cached.get("item-b").and_then(|v| v.0.rating),
+            Some(9.1)
+        );
+
+        // Changing media_items.nfo_metadata_fingerprint invalidates the cache.
+        sqlx::query("UPDATE media_items SET nfo_metadata_fingerprint = ? WHERE id = 'item-a'")
+            .bind(vec![0xdd_u8; 32])
+            .execute(database.pool())
+            .await?;
+        assert!(
+            store
+                .read_item_if_usable_with_fingerprint("item-a")
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
 }

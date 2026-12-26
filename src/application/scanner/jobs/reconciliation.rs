@@ -2,6 +2,7 @@ use super::super::library::{
     ReconciliationRegularWork, ReconciliationScanWork, reconciliation_regular_group_key,
     unwrap_scanner_task,
 };
+use super::super::names::DirectoryRegularFilesCache;
 use super::*;
 use crate::application::job_runner::BoundedTaskPool;
 
@@ -864,6 +865,7 @@ impl ScanJobService {
         cancellation: &AtomicBool,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
         let mut tasks = BoundedTaskPool::new(concurrency);
+        let regular_files_cache = DirectoryRegularFilesCache::default();
         let mut results = (0..regular_works.len()).map(|_| None).collect::<Vec<_>>();
         for (index, work) in regular_works.iter().enumerate() {
             if cancellation.load(Ordering::Acquire) {
@@ -897,6 +899,7 @@ impl ScanJobService {
             let path = work.path.clone();
             let classification = work.classification;
             let is_home_videos = library_kind == "HOMEVIDEOS";
+            let regular_files_cache = regular_files_cache.clone();
             tasks.spawn(async move {
                 let report = if is_home_videos {
                     scanner
@@ -911,13 +914,17 @@ impl ScanJobService {
                 } else {
                     match classification {
                         MixedClassification::Movie => {
+                            let inferred_suffix = regular_files_cache
+                                .infer_sibling_movie_variant_suffix(&path)
+                                .await;
                             scanner
-                                .scan_movie_file(
+                                .scan_movie_file_with_inferred_suffix(
                                     &library_id,
                                     &root,
                                     Path::new(&root.canonical_path),
                                     &path,
                                     &generation,
+                                    inferred_suffix.as_deref(),
                                 )
                                 .await?
                         }
@@ -1381,14 +1388,27 @@ impl ScanJobService {
                 return Ok(report);
             }
         }
+        let regular_files_cache = DirectoryRegularFilesCache::default();
         if let Some(report) = self
-            .scan_movie_reconciliation_regular_groups(job, &mut state, concurrency, cancellation)
+            .scan_movie_reconciliation_regular_groups(
+                job,
+                &mut state,
+                concurrency,
+                &regular_files_cache,
+                cancellation,
+            )
             .await?
         {
             return Ok(report);
         }
         if let Some(report) = self
-            .prepare_movie_reconciliation_new_files(job, &mut state, concurrency, cancellation)
+            .prepare_movie_reconciliation_new_files(
+                job,
+                &mut state,
+                concurrency,
+                &regular_files_cache,
+                cancellation,
+            )
             .await?
         {
             return Ok(report);
@@ -1577,6 +1597,7 @@ impl ScanJobService {
         job: &StoredScanJob,
         state: &mut MovieReconciliationFileBatchState,
         concurrency: usize,
+        regular_files_cache: &DirectoryRegularFilesCache,
         cancellation: &AtomicBool,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
         let mut grouped_works =
@@ -1584,7 +1605,9 @@ impl ScanJobService {
         let mut group_indexes = HashMap::<String, usize>::new();
         for (regular_index, work) in state.regular_works.iter().cloned().enumerate() {
             let inferred_suffix = if matches!(work.classification, MixedClassification::Movie) {
-                infer_sibling_movie_variant_suffix(&work.path).await
+                regular_files_cache
+                    .infer_sibling_movie_variant_suffix(&work.path)
+                    .await
             } else {
                 None
             };
@@ -1700,6 +1723,7 @@ impl ScanJobService {
         job: &StoredScanJob,
         state: &mut MovieReconciliationFileBatchState,
         concurrency: usize,
+        regular_files_cache: &DirectoryRegularFilesCache,
         cancellation: &AtomicBool,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
         let mut tasks = BoundedTaskPool::new(concurrency);
@@ -1717,8 +1741,16 @@ impl ScanJobService {
                 return Ok(Some(report));
             }
             let scanner = self.scanner.clone();
+            let regular_files_cache = regular_files_cache.clone();
             tasks.spawn(async move {
-                let prepared = scanner.prepare_new_movie_file(&root_path, &path).await?;
+                let prepared = scanner
+                    .prepare_new_movie_file_with_cache(
+                        &root_path,
+                        &path,
+                        None,
+                        Some(&regular_files_cache),
+                    )
+                    .await?;
                 Ok((index, root_id, entry, prepared))
             });
         }

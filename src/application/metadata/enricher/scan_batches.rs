@@ -1,4 +1,5 @@
 use super::super::*;
+use super::nfo_item::{PreloadedNfoBatchChecks, PreloadedNfoItemCheck};
 
 impl MetadataEnricher {
     pub(crate) async fn index_scan_local_metadata_batch_images(
@@ -396,6 +397,39 @@ impl MetadataEnricher {
             .database
             .list_media_item_metadata_by_ids(&metadata_item_ids)
             .await?;
+        let mut preloaded_batch = PreloadedNfoBatchChecks::default();
+        if let Some(local_nfo) = &self.local_nfo
+            && !metadata_item_ids.is_empty()
+        {
+            match local_nfo
+                .read_items_if_usable_with_fingerprint(&metadata_item_ids)
+                .await
+            {
+                Ok(cached) => preloaded_batch.cached_nfo_by_item = Some(cached),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "batch local NFO cache lookup failed; falling back to per-item reads"
+                    );
+                }
+            }
+        }
+        if let Some(people) = &self.people
+            && !metadata_item_ids.is_empty()
+        {
+            match people
+                .load_person_index_item_states_by_ids(&metadata_item_ids)
+                .await
+            {
+                Ok(states) => preloaded_batch.person_index_states_by_item = states,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "batch person index state lookup failed; falling back to per-item checks"
+                    );
+                }
+            }
+        }
         let source_identities = sources
             .iter()
             .map(|source| (source.item_id.clone(), source.source_id.clone()))
@@ -406,28 +440,33 @@ impl MetadataEnricher {
             .people
             .as_ref()
             .map(|_| DeferredNfoActorCredits::default());
-        let mut movie_nfo_requests = Vec::with_capacity(movies.len());
+        let mut movie_nfo_requests: Vec<(ScanLocalMovieNfoRequest, PreloadedNfoItemCheck)> =
+            Vec::with_capacity(movies.len());
         for source in movies {
             report.items_processed += 1;
             if let Some(nfo_path) = nfo_snapshot.nfo_paths_by_item.remove(&source.item_id) {
-                movie_nfo_requests.push(ScanLocalMovieNfoRequest {
-                    item_id: source.item_id.clone(),
-                    nfo_path,
-                    media_path: PathBuf::from(&source.root_path).join(&source.relative_path),
-                    metadata: nfo_snapshot.metadata_by_item.remove(&source.item_id),
-                    deferred_metadata_updates: nfo_snapshot.deferred_metadata_updates.clone(),
-                });
+                let preloaded = preloaded_batch.take_for_item(&source.item_id);
+                movie_nfo_requests.push((
+                    ScanLocalMovieNfoRequest {
+                        item_id: source.item_id.clone(),
+                        nfo_path,
+                        media_path: PathBuf::from(&source.root_path).join(&source.relative_path),
+                        metadata: nfo_snapshot.metadata_by_item.remove(&source.item_id),
+                        deferred_metadata_updates: nfo_snapshot.deferred_metadata_updates.clone(),
+                    },
+                    preloaded,
+                ));
             }
         }
         let movie_nfo_item_ids = movie_nfo_requests
             .iter()
-            .map(|request| request.item_id.clone())
+            .map(|(request, _)| request.item_id.clone())
             .collect::<Vec<_>>();
         let movie_nfo_results =
             run_bounded_tasks_in_order(movie_nfo_requests, LOCAL_MOVIE_NFO_ENRICH_CONCURRENCY, {
                 let enricher = self.clone();
                 let deferred_actor_credits = deferred_actor_credits.clone();
-                move |request| {
+                move |(request, preloaded)| {
                     let enricher = enricher.clone();
                     let deferred_actor_credits = deferred_actor_credits.clone();
                     async move {
@@ -439,7 +478,7 @@ impl MetadataEnricher {
                             };
                         let mut item_report = MetadataReport::default();
                         enricher
-                            .enrich_nfo_item_best_effort_with_metadata_and_media_path(
+                            .enrich_nfo_item_best_effort_with_metadata_media_path_and_prefetch(
                                 &mut item_report,
                                 &request.item_id,
                                 &request.nfo_path,
@@ -450,6 +489,7 @@ impl MetadataEnricher {
                                 },
                                 deferred_actor_credits,
                                 true,
+                                Some(preloaded),
                             )
                             .await;
                         item_report
@@ -476,16 +516,18 @@ impl MetadataEnricher {
             &mut report,
             &mut nfo_snapshot,
             deferred_actor_credits.clone(),
+            Some(&mut preloaded_batch),
         )
         .await;
         let mut series_context = SeriesEnrichmentContext::tracking_hierarchy();
-        self.enrich_series_scan_job_sources(
+        self.enrich_series_scan_job_sources_with_prefetch(
             episodes,
             &mut report,
             &mut series_context,
             SeriesEnrichmentOptions::new(SeriesEnrichmentMode::NfoOnly, true)
                 .with_nfo_snapshot(&mut nfo_snapshot)
                 .with_deferred_actor_credits(deferred_actor_credits.clone()),
+            Some(&mut preloaded_batch),
         )
         .await;
         let deferred_metadata_updates = &nfo_snapshot.deferred_metadata_updates;
@@ -538,6 +580,54 @@ impl MetadataEnricher {
         &self,
         deferred_updates: &DeferredLocalNfoMetadataUpdates,
     ) {
+        // Flush parsed NFO snapshots BEFORE metadata + collection-reference updates:
+        // `update_media_item_nfo_metadata_in_transaction` clears `nfo_collection_reference_key`
+        // whenever a new NFO cache JSON is stored, so the metadata batch below must run after
+        // it to stamp the freshly derived `nfo_collection_reference_key`.
+        let nfo_writes = deferred_updates.take_nfo_writes().await;
+        for chunk in nfo_writes.chunks(LOCAL_NFO_METADATA_UPDATE_BATCH_SIZE) {
+            let updates = chunk
+                .iter()
+                .map(|write| crate::storage::MediaItemNfoMetadataUpdate {
+                    item_id: &write.item_id,
+                    json: Some(&write.json),
+                    source_fingerprint: Some(&write.source_fingerprint),
+                })
+                .collect::<Vec<_>>();
+            if let Err(error) = self
+                .database
+                .update_media_item_nfo_metadata_batch(&updates)
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    "local NFO cache page transaction failed; retrying items individually"
+                );
+                for write in chunk {
+                    if let Err(error) = self
+                        .database
+                        .update_media_item_nfo_metadata(
+                            &write.item_id,
+                            Some(&write.json),
+                            Some(&write.source_fingerprint),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            item_id = %write.item_id,
+                            %error,
+                            "local NFO cache write failed"
+                        );
+                    }
+                }
+            }
+            if let Some(local_nfo) = &self.local_nfo {
+                for write in chunk {
+                    local_nfo.forget_item(&write.item_id);
+                }
+            }
+        }
+
         let updates = deferred_updates.take_pending().await;
         let repairs = deferred_updates.take_default_repairs().await;
         let mut update_offset = 0;
@@ -673,47 +763,6 @@ impl MetadataEnricher {
             }
             update_offset = update_end;
             repair_offset = repair_end;
-        }
-
-        // Parsed NFO snapshots deferred by the page are written in one transaction per chunk,
-        // instead of one commit per item.
-        let nfo_writes = deferred_updates.take_nfo_writes().await;
-        for chunk in nfo_writes.chunks(LOCAL_NFO_METADATA_UPDATE_BATCH_SIZE) {
-            let updates = chunk
-                .iter()
-                .map(|write| crate::storage::MediaItemNfoMetadataUpdate {
-                    item_id: &write.item_id,
-                    json: Some(&write.json),
-                    source_fingerprint: Some(&write.source_fingerprint),
-                })
-                .collect::<Vec<_>>();
-            if let Err(error) = self
-                .database
-                .update_media_item_nfo_metadata_batch(&updates)
-                .await
-            {
-                tracing::warn!(
-                    %error,
-                    "local NFO cache page transaction failed; retrying items individually"
-                );
-                for write in chunk {
-                    if let Err(error) = self
-                        .database
-                        .update_media_item_nfo_metadata(
-                            &write.item_id,
-                            Some(&write.json),
-                            Some(&write.source_fingerprint),
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            item_id = %write.item_id,
-                            %error,
-                            "local NFO cache write failed"
-                        );
-                    }
-                }
-            }
         }
     }
 }

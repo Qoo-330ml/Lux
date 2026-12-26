@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ffi::OsString,
     io::Read,
     path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock, atomic::AtomicBool},
@@ -29,6 +30,7 @@ use std::os::{
     unix::{ffi::OsStrExt, fs::OpenOptionsExt},
 };
 
+use super::names::MovieVariantSiblingLookup;
 use super::symlink::SymlinkPolicy;
 use super::{
     LibraryScanner, MANIFEST_STREAMED_ENTRY_BATCH_SIZE, MAX_STRM_TARGET_BYTES,
@@ -184,6 +186,7 @@ pub(super) struct ManifestPositiveIndexPreparationContext<'a> {
     pub(super) expected_root_observation: &'a NewScanManifestEntry,
     pub(super) expected_directory_observation: &'a NewScanManifestEntry,
     pub(super) entries: &'a [NewScanManifestEntry],
+    pub(super) sibling_regular_files: Option<&'a Arc<HashSet<OsString>>>,
     pub(super) cancellation: &'a AtomicBool,
 }
 
@@ -1770,6 +1773,25 @@ pub(super) async fn prepare_manifest_observation(
     delta_id: Option<String>,
     filename_input: ManifestFilenameInput,
 ) -> ManifestDeltaPreparation {
+    prepare_manifest_observation_with_sibling_lookup(
+        context,
+        observed,
+        is_add,
+        delta_id,
+        filename_input,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn prepare_manifest_observation_with_sibling_lookup(
+    context: ManifestFilePreparationContext,
+    observed: NewScanManifestEntry,
+    is_add: bool,
+    delta_id: Option<String>,
+    filename_input: ManifestFilenameInput,
+    sibling_lookup: Option<MovieVariantSiblingLookup>,
+) -> ManifestDeltaPreparation {
     let ManifestFilePreparationContext {
         scanner,
         root,
@@ -1794,7 +1816,10 @@ pub(super) async fn prepare_manifest_observation(
             return ManifestDeltaPreparation::Unstable { delta_id };
         };
         let inferred_suffix = if filename_input.is_movie() {
-            infer_sibling_movie_variant_suffix(&path).await
+            match sibling_lookup.as_ref() {
+                Some(lookup) => lookup.infer_suffix(&path).await,
+                None => infer_sibling_movie_variant_suffix(&path).await,
+            }
         } else {
             None
         };

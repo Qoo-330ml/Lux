@@ -1797,8 +1797,8 @@ mod tests {
         assert_eq!(report.nfo_skipped, 1);
         assert_eq!(
             database.query_count(),
-            2,
-            "the unchanged NFO should read its rich cache and reconcile movie collection state"
+            1,
+            "the unchanged NFO should read its rich cache and skip redundant movie collection reconciliation"
         );
         let defaults_before_flush: (Option<String>, Option<String>) =
             sqlx::query_as("SELECT provider_ids_json, premiere_date FROM media_items WHERE id = ?")
@@ -1939,8 +1939,8 @@ mod tests {
         assert_eq!(report.nfo_skipped, 1);
         assert_eq!(
             database.query_count(),
-            3,
-            "unchanged NFO should read metadata and cache, then reconcile movie collection state"
+            2,
+            "unchanged NFO should read metadata and cache, skipping redundant movie collection reconciliation"
         );
         let retained_provider_ids: String =
             sqlx::query_scalar("SELECT provider_ids_json FROM media_items WHERE id = ?")

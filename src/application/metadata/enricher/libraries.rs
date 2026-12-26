@@ -1,4 +1,5 @@
 use super::super::*;
+use super::nfo_item::{PreloadedNfoBatchChecks, PreloadedNfoItemCheck};
 
 impl MetadataEnricher {
     pub(in crate::application::metadata) async fn enrich_scan_job_batch(
@@ -122,8 +123,20 @@ impl MetadataEnricher {
         context: &mut SeriesEnrichmentContext,
         options: SeriesEnrichmentOptions<'_>,
     ) {
+        self.enrich_series_scan_job_sources_with_prefetch(sources, report, context, options, None)
+            .await;
+    }
+
+    pub(super) async fn enrich_series_scan_job_sources_with_prefetch(
+        &self,
+        sources: Vec<StoredSeriesMetadataSource>,
+        report: &mut MetadataReport,
+        context: &mut SeriesEnrichmentContext,
+        options: SeriesEnrichmentOptions<'_>,
+        preloaded_batch: Option<&mut PreloadedNfoBatchChecks>,
+    ) {
         if let Err(error) = self
-            .enrich_series_sources(sources, report, context, options)
+            .enrich_series_sources_with_prefetch(sources, report, context, options, preloaded_batch)
             .await
         {
             tracing::warn!(%error, "local series metadata batch failed");
@@ -344,12 +357,13 @@ impl MetadataEnricher {
         }
     }
 
-    pub(in crate::application::metadata) async fn enrich_home_video_sources_with_snapshot(
+    pub(super) async fn enrich_home_video_sources_with_snapshot(
         &self,
         sources: Vec<StoredMediaSourcePath>,
         report: &mut MetadataReport,
         snapshot: &mut ScanLocalMetadataNfoSnapshot,
         deferred_actor_credits: Option<DeferredNfoActorCredits>,
+        mut preloaded_batch: Option<&mut PreloadedNfoBatchChecks>,
     ) {
         for source in sources {
             report.items_processed += 1;
@@ -365,6 +379,9 @@ impl MetadataEnricher {
             }
             if let Some(nfo_path) = snapshot.nfo_paths_by_item.remove(&source.item_id) {
                 let deferred_metadata_updates = Some(snapshot.deferred_metadata_updates.clone());
+                let preloaded = preloaded_batch
+                    .as_deref_mut()
+                    .map(|batch| batch.take_for_item(&source.item_id));
                 self.enrich_nfo_item_best_effort_with_metadata(
                     report,
                     &source.item_id,
@@ -375,6 +392,7 @@ impl MetadataEnricher {
                     },
                     deferred_actor_credits.clone(),
                     true,
+                    preloaded,
                 )
                 .await;
             }
@@ -452,6 +470,18 @@ impl MetadataEnricher {
         context: &mut SeriesEnrichmentContext,
         options: SeriesEnrichmentOptions<'_>,
     ) -> Result<(), MetadataError> {
+        self.enrich_series_sources_with_prefetch(sources, report, context, options, None)
+            .await
+    }
+
+    async fn enrich_series_sources_with_prefetch(
+        &self,
+        sources: Vec<StoredSeriesMetadataSource>,
+        report: &mut MetadataReport,
+        context: &mut SeriesEnrichmentContext,
+        options: SeriesEnrichmentOptions<'_>,
+        mut preloaded_batch: Option<&mut PreloadedNfoBatchChecks>,
+    ) -> Result<(), MetadataError> {
         let SeriesEnrichmentOptions {
             mode,
             mut nfo_snapshot,
@@ -462,7 +492,7 @@ impl MetadataEnricher {
         let process_nfo = mode.process_nfo();
         let mut image_candidates = Vec::new();
         let mut queued_image_items = HashSet::new();
-        let mut nfo_requests = Vec::new();
+        let mut nfo_requests: Vec<(SeriesNfoRequest, Option<PreloadedNfoItemCheck>)> = Vec::new();
         for source in sources {
             report.items_processed += 1;
             let root = PathBuf::from(&source.root_path);
@@ -520,6 +550,7 @@ impl MetadataEnricher {
                         &source.series_id,
                         nfo_path,
                         nfo_snapshot.as_deref_mut(),
+                        preloaded_batch.as_deref_mut(),
                         background_cpu_budgeted,
                     );
                 }
@@ -590,6 +621,7 @@ impl MetadataEnricher {
                         &source.season_id,
                         nfo_path,
                         nfo_snapshot.as_deref_mut(),
+                        preloaded_batch.as_deref_mut(),
                         background_cpu_budgeted,
                     );
                 }
@@ -626,6 +658,7 @@ impl MetadataEnricher {
                         &source.episode_id,
                         nfo_path,
                         nfo_snapshot.as_deref_mut(),
+                        preloaded_batch.as_deref_mut(),
                         background_cpu_budgeted,
                     );
                 }
@@ -642,13 +675,13 @@ impl MetadataEnricher {
         }
         let nfo_item_ids = nfo_requests
             .iter()
-            .map(|request| request.item_id.clone())
+            .map(|(request, _)| request.item_id.clone())
             .collect::<Vec<_>>();
         let nfo_results =
             run_bounded_tasks_in_order(nfo_requests, LOCAL_MOVIE_NFO_ENRICH_CONCURRENCY, {
                 let enricher = self.clone();
                 let deferred_actor_credits = deferred_actor_credits.clone();
-                move |request| {
+                move |(request, preloaded)| {
                     let enricher = enricher.clone();
                     let deferred_actor_credits = deferred_actor_credits.clone();
                     async move {
@@ -664,13 +697,15 @@ impl MetadataEnricher {
                                 .await
                         } else {
                             enricher
-                                .enrich_nfo_item_with_metadata(
+                                .enrich_nfo_item_with_metadata_media_path_and_prefetch(
                                     &request.item_id,
                                     &request.nfo_path,
+                                    None,
                                     request.metadata,
                                     deferred_actor_credits,
                                     request.deferred_metadata_updates,
                                     request.background_cpu_budgeted,
+                                    preloaded,
                                 )
                                 .await
                         };
@@ -707,10 +742,11 @@ impl MetadataEnricher {
 }
 
 fn push_series_nfo_request(
-    requests: &mut Vec<SeriesNfoRequest>,
+    requests: &mut Vec<(SeriesNfoRequest, Option<PreloadedNfoItemCheck>)>,
     item_id: &str,
     nfo_path: PathBuf,
     nfo_snapshot: Option<&mut ScanLocalMetadataNfoSnapshot>,
+    preloaded_batch: Option<&mut PreloadedNfoBatchChecks>,
     background_cpu_budgeted: bool,
 ) {
     let on_demand = nfo_snapshot.is_none();
@@ -721,12 +757,16 @@ fn push_series_nfo_request(
         ),
         None => (None, None),
     };
-    requests.push(SeriesNfoRequest {
-        item_id: item_id.to_owned(),
-        nfo_path,
-        metadata,
-        on_demand,
-        background_cpu_budgeted,
-        deferred_metadata_updates,
-    });
+    let preloaded = preloaded_batch.map(|batch| batch.take_for_item(item_id));
+    requests.push((
+        SeriesNfoRequest {
+            item_id: item_id.to_owned(),
+            nfo_path,
+            metadata,
+            on_demand,
+            background_cpu_budgeted,
+            deferred_metadata_updates,
+        },
+        preloaded,
+    ));
 }

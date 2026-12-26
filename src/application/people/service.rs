@@ -346,7 +346,7 @@ impl PeopleService {
         let new_path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
-        if let Some(relation) = read_relation(&new_path).await? {
+        if let Some(relation) = read_people_relation_blocking(new_path).await? {
             return Ok(item_actor_relation_state_from_relation(Some(relation)));
         }
         let legacy_path = self
@@ -354,7 +354,7 @@ impl PeopleService {
             .join(LEGACY_ITEMS_DIR)
             .join(format!("{item_id}.json"));
         Ok(item_actor_relation_state_from_relation(
-            read_relation(&legacy_path).await?,
+            read_people_relation_blocking(legacy_path).await?,
         ))
     }
 
@@ -378,7 +378,7 @@ impl PeopleService {
         let new_path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
-        if let Some(relation) = read_relation(&new_path).await? {
+        if let Some(relation) = read_people_relation_blocking(new_path).await? {
             return Ok((
                 item_actor_relation_state_from_relation(Some(relation)),
                 false,
@@ -400,11 +400,11 @@ impl PeopleService {
             .join(format!("{item_id}.json"));
         let relation = match legacy_item_ids {
             Ok(snapshot) if snapshot.item_ids.contains(item_id) => {
-                read_relation(&legacy_path).await?
+                read_people_relation_blocking(legacy_path).await?
             }
             Ok(snapshot) if snapshot.complete => None,
-            Ok(_) => read_relation(&legacy_path).await?,
-            Err(_directory_error) => read_relation(&legacy_path).await?,
+            Ok(_) => read_people_relation_blocking(legacy_path).await?,
+            Err(_directory_error) => read_people_relation_blocking(legacy_path).await?,
         };
         Ok((item_actor_relation_state_from_relation(relation), loaded))
     }
@@ -462,11 +462,10 @@ impl PeopleService {
         let path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
-        let Some(relation_bytes) = read_people_file(&path).await? else {
+        let Some((relation, relation_checksum)) = read_people_relation_with_checksum(path).await?
+        else {
             return Ok(false);
         };
-        let relation_checksum = relation_snapshot_checksum(&relation_bytes);
-        let relation = parse_relation(&relation_bytes)?;
         if relation.schema_version < PEOPLE_RELATION_SCHEMA_VERSION {
             return Ok(false);
         }
@@ -549,18 +548,49 @@ impl PeopleService {
         Ok(true)
     }
 
+    /// Batch-loads `person_index_item_state` markers for a page of items when a database is
+    /// configured, returning `Ok(None)` when this service has no attached database.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn load_person_index_item_states_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<Option<HashMap<String, (Option<String>, i64, Option<String>)>>, PeopleError> {
+        let Some(database) = &self.database else {
+            return Ok(None);
+        };
+        database
+            .list_person_index_item_states_by_ids(item_ids)
+            .await
+            .map(Some)
+            .map_err(|error| PeopleError::Storage(error.to_string()))
+    }
+
     pub async fn nfo_relation_snapshot_is_current(
         &self,
         item_id: &str,
     ) -> Result<bool, PeopleError> {
+        self.nfo_relation_snapshot_is_current_with_state(item_id, None)
+            .await
+    }
+
+    /// Checks whether an item's local `people.json` relation snapshot is current, offloading disk
+    /// read, SHA-256 checksum, and JSON parse onto a blocking thread.
+    ///
+    /// When `preloaded_state` is `Some(...)`, compares against the batch-loaded
+    /// `person_index_item_state` row instead of issuing a per-item database query.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn nfo_relation_snapshot_is_current_with_state(
+        &self,
+        item_id: &str,
+        preloaded_state: Option<Option<&(Option<String>, i64, Option<String>)>>,
+    ) -> Result<bool, PeopleError> {
         let path = library_item_directory(&self.config_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
-        let Some(relation_bytes) = read_people_file(&path).await? else {
+        let Some((relation, relation_checksum)) = read_people_relation_with_checksum(path).await?
+        else {
             return Ok(false);
         };
-        let relation_checksum = relation_snapshot_checksum(&relation_bytes);
-        let relation = parse_relation(&relation_bytes)?;
         if relation.schema_version < PEOPLE_RELATION_SCHEMA_VERSION {
             return Ok(false);
         }
@@ -575,6 +605,19 @@ impl PeopleService {
             return Ok(false);
         };
         if let Some(database) = &self.database {
+            if let Some(preloaded) = preloaded_state {
+                let Some(expected_source_fingerprint) = relation.source_fingerprint.as_deref()
+                else {
+                    return Ok(false);
+                };
+                return Ok(preloaded.is_some_and(
+                    |(stored_source_fingerprint, stored_schema_version, stored_checksum)| {
+                        stored_source_fingerprint.as_deref() == Some(expected_source_fingerprint)
+                            && stored_checksum.as_deref() == Some(relation_checksum.as_str())
+                            && *stored_schema_version == 2
+                    },
+                ));
+            }
             return database
                 .person_index_item_state_matches_snapshot(
                     item_id,
@@ -597,14 +640,25 @@ impl PeopleService {
             .legacy_people_dir()
             .join(LEGACY_ITEMS_DIR)
             .join(format!("{item_id}.json"));
-        let bytes = match read_people_file(&new_path).await? {
-            Some(bytes) => bytes,
-            None => match read_people_file(&legacy_path).await? {
+        let error_path = new_path.clone();
+        let Some(relation) = tokio::task::spawn_blocking(move || {
+            let bytes = match read_people_file_sync(&new_path)? {
                 Some(bytes) => bytes,
-                None => return Ok(Vec::new()),
-            },
+                None => match read_people_file_sync(&legacy_path)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(None),
+                },
+            };
+            parse_relation(&bytes).map(Some)
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: error_path,
+            source: std::io::Error::other(source.to_string()),
+        })??
+        else {
+            return Ok(Vec::new());
         };
-        let relation = parse_relation(&bytes)?;
         let actors = relation
             .actors
             .into_iter()
@@ -771,6 +825,74 @@ impl From<MetadataPathError> for PeopleError {
     }
 }
 
+fn read_people_file_sync(path: &Path) -> Result<Option<Vec<u8>>, PeopleError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(PeopleError::Symlink(path.to_owned()));
+        }
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PeopleError::Io {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    if !metadata.is_file() {
+        return Err(PeopleError::Serialization(
+            "people data path is not a file".to_owned(),
+        ));
+    }
+    if metadata.len() > MAX_PEOPLE_FILE_BYTES {
+        return Err(PeopleError::Serialization(
+            "people data is too large".to_owned(),
+        ));
+    }
+    std::fs::read(path)
+        .map(Some)
+        .map_err(|source| PeopleError::Io {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+async fn read_people_relation_blocking(
+    path: PathBuf,
+) -> Result<Option<StoredPeopleRelation>, PeopleError> {
+    let error_path = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(bytes) = read_people_file_sync(&path)? else {
+            return Ok(None);
+        };
+        parse_relation(&bytes).map(Some)
+    })
+    .await
+    .map_err(|source| PeopleError::Io {
+        path: error_path,
+        source: std::io::Error::other(source.to_string()),
+    })?
+}
+
+async fn read_people_relation_with_checksum(
+    path: PathBuf,
+) -> Result<Option<(StoredPeopleRelation, String)>, PeopleError> {
+    let error_path = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(relation_bytes) = read_people_file_sync(&path)? else {
+            return Ok(None);
+        };
+        let relation_checksum = relation_snapshot_checksum(&relation_bytes);
+        let relation = parse_relation(&relation_bytes)?;
+        Ok(Some((relation, relation_checksum)))
+    })
+    .await
+    .map_err(|source| PeopleError::Io {
+        path: error_path,
+        source: std::io::Error::other(source.to_string()),
+    })?
+}
+
 fn profile_image_format(
     content_type: Option<&str>,
     bytes: &[u8],
@@ -803,3 +925,144 @@ fn detected_profile_image_format(bytes: &[u8]) -> Option<(&'static str, &'static
 #[cfg(all(test, unix))]
 #[path = "service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod relation_snapshot_tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn nfo_relation_snapshot_is_current_offloads_read_and_matches_preloaded_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('lib-p', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        for item_id in ["item-current", "item-missing"] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES (?, 'lib-p', 'MOVIE', 'Movie', 'movie', 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(item_id)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let service = PeopleService::new(config_dir.clone()).with_database(database.clone());
+        let no_db_service = PeopleService::new(config_dir.clone());
+
+        // Missing file returns Ok(false).
+        assert!(
+            !service
+                .nfo_relation_snapshot_is_current("item-missing")
+                .await?
+        );
+        assert!(
+            !no_db_service
+                .nfo_relation_snapshot_is_current("item-missing")
+                .await?
+        );
+
+        let source_fingerprint = [0x42_u8; 32];
+        service
+            .persist_nfo_item_actors(
+                "item-current",
+                "tmdb",
+                &[ActorCredit {
+                    id: "101".to_owned(),
+                    provider: Some("tmdb".to_owned()),
+                    identities: Vec::new(),
+                    name: "Alice".to_owned(),
+                    character: Some("Lead".to_owned()),
+                    order: Some(0),
+                    profile_url: None,
+                    person: None,
+                }],
+                &source_fingerprint,
+            )
+            .await?;
+
+        assert!(
+            service
+                .nfo_relation_snapshot_is_current("item-current")
+                .await?
+        );
+        assert!(
+            no_db_service
+                .nfo_relation_snapshot_is_current("item-current")
+                .await?
+        );
+
+        // Preloaded batch state avoids per-item DB queries and matches identical results.
+        let ids = vec!["item-current".to_owned(), "item-missing".to_owned()];
+        let states = service
+            .load_person_index_item_states_by_ids(&ids)
+            .await?
+            .expect("database attached");
+        assert!(states.contains_key("item-current"));
+        assert!(!states.contains_key("item-missing"));
+
+        database.reset_query_count();
+        assert!(
+            service
+                .nfo_relation_snapshot_is_current_with_state(
+                    "item-current",
+                    Some(states.get("item-current")),
+                )
+                .await?
+        );
+        assert!(
+            !service
+                .nfo_relation_snapshot_is_current_with_state(
+                    "item-missing",
+                    Some(states.get("item-missing")),
+                )
+                .await?
+        );
+        assert_eq!(
+            database.query_count(),
+            0,
+            "preloaded person index states must not issue per-item DB queries"
+        );
+
+        // Stale checksum in preloaded state returns false without querying DB.
+        let stale_state = (
+            Some(encode_fingerprint(&source_fingerprint)),
+            2_i64,
+            Some("wrong".to_owned()),
+        );
+        assert!(
+            !service
+                .nfo_relation_snapshot_is_current_with_state(
+                    "item-current",
+                    Some(Some(&stale_state))
+                )
+                .await?
+        );
+
+        // Symlink people.json is still rejected.
+        #[cfg(unix)]
+        {
+            let link_dir = library_item_directory(&config_dir, "item-symlink")?;
+            tokio::fs::create_dir_all(&link_dir).await?;
+            let real_file = temp_dir.path().join("other.json");
+            tokio::fs::write(&real_file, b"{}").await?;
+            std::os::unix::fs::symlink(&real_file, link_dir.join("people.json"))?;
+            let error = service
+                .nfo_relation_snapshot_is_current("item-symlink")
+                .await
+                .expect_err("symlink people.json must be rejected");
+            assert!(matches!(error, PeopleError::Symlink(_)));
+        }
+
+        Ok(())
+    }
+}

@@ -904,6 +904,41 @@ impl Database {
         .await
         .map_err(self.sqlx_err())
     }
+
+    /// Batch lookup of `person_index_item_state` snapshot markers for a page of items.
+    ///
+    /// Returns `(source_fingerprint, relation_schema_version, relation_checksum)` keyed by `item_id`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn list_person_index_item_states_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, (Option<String>, i64, Option<String>)>, StorageError> {
+        let mut states = HashMap::with_capacity(item_ids.len());
+        for (item_id, source_fingerprint, relation_schema_version, relation_checksum) in self
+            .fetch_all_by_chunked_ids::<(String, Option<String>, i64, Option<String>), _>(
+                item_ids,
+                crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT item_id, source_fingerprint, relation_schema_version, relation_checksum
+                         FROM person_index_item_state
+                         WHERE item_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            states.insert(
+                item_id,
+                (
+                    source_fingerprint,
+                    relation_schema_version,
+                    relation_checksum,
+                ),
+            );
+        }
+        Ok(states)
+    }
 }
 
 #[cfg(test)]

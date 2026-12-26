@@ -1,3 +1,4 @@
+use super::super::names::DirectoryRegularFilesCache;
 use super::*;
 use crate::application::job_runner::BoundedTaskPool;
 
@@ -76,6 +77,7 @@ impl LibraryScanner {
             .database
             .list_filesystem_entries_for_paths(&root.id, &relative_paths)
             .await?;
+        let regular_files_cache = DirectoryRegularFilesCache::default();
         let quick_results = self
             .scan_movie_files_if_unchanged(
                 &root.id,
@@ -83,6 +85,7 @@ impl LibraryScanner {
                 files,
                 &existing_entries,
                 self.scan_concurrency,
+                &regular_files_cache,
             )
             .await?;
         let mut report = ScanReport::default();
@@ -121,6 +124,7 @@ impl LibraryScanner {
                 &changed_paths,
                 generation,
                 self.scan_concurrency,
+                &regular_files_cache,
             )
             .await?
         {
@@ -129,7 +133,12 @@ impl LibraryScanner {
 
         let mut pending_new_files = Vec::with_capacity(new_paths.len());
         for file in self
-            .prepare_new_movie_files(root_path, &new_paths)
+            .prepare_new_movie_files_with_cache(
+                root_path,
+                &new_paths,
+                self.scan_concurrency,
+                Some(&regular_files_cache),
+            )
             .await?
             .into_iter()
             .flatten()
@@ -160,6 +169,7 @@ impl LibraryScanner {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_movie_files_with_concurrency(
         &self,
         library_id_text: &str,
@@ -168,6 +178,7 @@ impl LibraryScanner {
         paths: &[(PathBuf, Option<String>)],
         generation: &str,
         configured_concurrency: usize,
+        regular_files_cache: &DirectoryRegularFilesCache,
     ) -> Result<Vec<ScanReport>, ScannerError> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -183,7 +194,11 @@ impl LibraryScanner {
         for (index, (path, cached_suffix)) in paths.iter().cloned().enumerate() {
             let inferred_suffix = match cached_suffix {
                 Some(suffix) => Some(suffix),
-                None => infer_sibling_movie_variant_suffix(&path).await,
+                None => {
+                    regular_files_cache
+                        .infer_sibling_movie_variant_suffix(&path)
+                        .await
+                }
             };
             let group_key = reconciliation_regular_group_key(
                 &root.id,
@@ -252,6 +267,24 @@ impl LibraryScanner {
         path: &Path,
         existing_entry: &StoredFilesystemEntry,
     ) -> Result<MovieQuickScanResult, ScannerError> {
+        self.scan_movie_file_if_unchanged_with_cache(
+            library_root_id,
+            root_path,
+            path,
+            existing_entry,
+            None,
+        )
+        .await
+    }
+
+    async fn scan_movie_file_if_unchanged_with_cache(
+        &self,
+        library_root_id: &str,
+        root_path: &Path,
+        path: &Path,
+        existing_entry: &StoredFilesystemEntry,
+        regular_files_cache: Option<&DirectoryRegularFilesCache>,
+    ) -> Result<MovieQuickScanResult, ScannerError> {
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             return Ok(MovieQuickScanResult::Rescan);
         };
@@ -274,7 +307,11 @@ impl LibraryScanner {
         if has_multi_part_marker(file_name) || has_source_variant_marker(file_name) {
             return Ok(MovieQuickScanResult::Rescan);
         }
-        if let Some(inferred_variant_suffix) = infer_sibling_movie_variant_suffix(path).await {
+        let inferred_variant_suffix = match regular_files_cache {
+            Some(cache) => cache.infer_sibling_movie_variant_suffix(path).await,
+            None => infer_sibling_movie_variant_suffix(path).await,
+        };
+        if let Some(inferred_variant_suffix) = inferred_variant_suffix {
             return Ok(MovieQuickScanResult::RescanWithVariantSuffix(
                 inferred_variant_suffix,
             ));
@@ -296,6 +333,7 @@ impl LibraryScanner {
         paths: &[PathBuf],
         existing_entries: &HashMap<String, StoredFilesystemEntry>,
         configured_concurrency: usize,
+        regular_files_cache: &DirectoryRegularFilesCache,
     ) -> Result<Vec<MovieQuickScanResult>, ScannerError> {
         let mut results = (0..paths.len())
             .map(|_| MovieQuickScanResult::Rescan)
@@ -322,13 +360,15 @@ impl LibraryScanner {
             let root_path = root_path.to_owned();
             let path = path.clone();
             let library_root_id = library_root_id.to_owned();
+            let regular_files_cache = regular_files_cache.clone();
             tasks.spawn(async move {
                 let result = scanner
-                    .scan_movie_file_if_unchanged(
+                    .scan_movie_file_if_unchanged_with_cache(
                         &library_root_id,
                         &root_path,
                         &path,
                         &existing_entry,
+                        Some(&regular_files_cache),
                     )
                     .await?;
                 Ok((index, result))

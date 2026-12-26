@@ -2405,6 +2405,94 @@ impl Database {
         .map_err(self.sqlx_err())?;
         Ok(())
     }
+
+    /// Cheap validity stamp for `LocalNfoMetadataStore::read_item_if_usable_with_fingerprint`:
+    /// combines `media_items.nfo_metadata_fingerprint` with the side-cache validity stamp
+    /// `(cache.fingerprint, cache.bytes, cache.updated_at)` without fetching the JSON payload.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn media_item_nfo_metadata_validity(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>, i64, i64)>, StorageError> {
+        self.query_as::<(Option<Vec<u8>>, Option<Vec<u8>>, i64, i64)>(
+            "SELECT item.nfo_metadata_fingerprint, cache.fingerprint, cache.bytes, cache.updated_at
+             FROM media_items item
+             JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+             WHERE item.id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
+    }
+
+    /// Batch validity lookup for `LocalNfoMetadataStore::read_items_if_usable_with_fingerprint`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn media_item_nfo_metadata_validities_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, (Option<Vec<u8>>, Option<Vec<u8>>, i64, i64)>, StorageError> {
+        let mut validities = HashMap::with_capacity(item_ids.len());
+        for (item_id, source_fingerprint, cache_fingerprint, bytes, updated_at) in self
+            .fetch_all_by_chunked_ids::<(String, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64), _>(
+                item_ids,
+                DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT item.id, item.nfo_metadata_fingerprint,
+                                cache.fingerprint, cache.bytes, cache.updated_at
+                         FROM media_items item
+                         JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+                         WHERE item.id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            validities.insert(
+                item_id,
+                (source_fingerprint, cache_fingerprint, bytes, updated_at),
+            );
+        }
+        Ok(validities)
+    }
+
+    /// Batch snapshot lookup for `LocalNfoMetadataStore::read_items_if_usable_with_fingerprint`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn media_item_nfo_metadata_snapshots_by_ids(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, (String, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64)>, StorageError>
+    {
+        let mut snapshots = HashMap::with_capacity(item_ids.len());
+        for (item_id, json, source_fingerprint, cache_fingerprint, bytes, updated_at) in self
+            .fetch_all_by_chunked_ids::<
+                (String, String, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64),
+                _,
+            >(item_ids, DEFAULT_SQL_IN_CHUNK_SIZE, |placeholders| {
+                format!(
+                    "SELECT item.id, cache.json, item.nfo_metadata_fingerprint,
+                            cache.fingerprint, cache.bytes, cache.updated_at
+                     FROM media_items item
+                     JOIN media_item_nfo_cache cache ON cache.item_id = item.id
+                     WHERE item.id IN ({placeholders})"
+                )
+            })
+            .await?
+        {
+            snapshots.insert(
+                item_id,
+                (
+                    json,
+                    source_fingerprint,
+                    cache_fingerprint,
+                    bytes,
+                    updated_at,
+                ),
+            );
+        }
+        Ok(snapshots)
+    }
 }
 
 #[cfg(test)]
