@@ -1,23 +1,37 @@
 use super::*;
 
-const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = "
-             SELECT mi.id AS item_id, mi.library_id, mi.item_type,
-                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
-                    mi.title, mi.sort_title, mi.original_title, mi.overview,
-                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
-                    mi.added_at, mi.updated_at,
-                    ranked.recent_playback_score,
-                    ranked.recent_arrival_rank,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
-                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
-                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
-                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
-                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
-                    (SELECT fe.relative_path FROM filesystem_entries fe
-                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = ",
+             selected_items AS MATERIALIZED (
+                 SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                        mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                        mi.title, mi.sort_title, mi.original_title, mi.overview,
+                        mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                        mi.added_at, mi.updated_at,
+                        ranked.recommendation_score,
+                        ranked.effective_added_at,
+                        ranked.recent_playback_score,
+                        ranked.recent_arrival_rank,
+                        (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
+                         ORDER BY image_index LIMIT 1) AS poster_image_tag,
+                        (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
+                         ORDER BY image_index LIMIT 1) AS fanart_image_tag,
+                        (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
+                         ORDER BY image_index LIMIT 1) AS thumb_image_tag,
+                        (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
+                         ORDER BY image_index LIMIT 1) AS logo_image_tag
+                 FROM ranked
+                 JOIN media_items mi ON mi.id = ranked.id
+             )
+             SELECT si.item_id, si.library_id, si.item_type,
+                    si.parent_id, si.series_id, si.season_number, si.episode_number,
+                    si.title, si.sort_title, si.original_title, si.overview,
+                    si.production_year, si.rating, si.rating_source, si.runtime_ticks,
+                    si.added_at, si.updated_at,
+                    si.recent_playback_score,
+                    si.recent_arrival_rank,
+                    si.poster_image_tag, si.fanart_image_tag,
+                    si.thumb_image_tag, si.logo_image_tag,
+                    fe.relative_path AS source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -27,17 +41,17 @@ const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = "
                     mt.is_external AS stream_is_external,
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
-             FROM ranked
-             JOIN media_items mi ON mi.id = ranked.id
+             FROM selected_items si
              LEFT JOIN media_sources ms
-               ON ms.item_id = mi.id
+               ON ms.item_id = si.item_id
               AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe
-                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+                  SELECT 1 FROM filesystem_entries fe_check
+                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
               )
+             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
-             ORDER BY ranked.recommendation_score DESC, ranked.effective_added_at DESC,
-                      mi.sort_title, mi.id, ms.id, mt.stream_index";
+             ORDER BY si.recommendation_score DESC, si.effective_added_at DESC,
+                      si.sort_title, si.item_id, ms.id, mt.stream_index";
 
 impl Database {
     pub(crate) async fn ensure_thumbnail_scraper_retry(
@@ -801,26 +815,7 @@ impl Database {
                    AND {unavailable_item_types}
                    AND mi.has_available_source = 0
                    AND mi.library_id IN ({placeholders}){content_restriction_predicate}
-                   AND (
-                       EXISTS (
-                           SELECT 1
-                           FROM media_items visible_child
-                           WHERE visible_child.removed_at IS NULL
-                             AND visible_child.has_available_source = 1
-                             AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
-                       )
-                       OR EXISTS (
-                           SELECT 1
-                           FROM collection_items visible_collection_item
-                           JOIN collections visible_collection
-                             ON visible_collection.id = visible_collection_item.collection_id
-                           JOIN media_items visible_child
-                             ON visible_child.id = visible_collection_item.item_id
-                           WHERE visible_collection.item_id = mi.id
-                             AND visible_child.removed_at IS NULL
-                             AND visible_child.has_available_source = 1
-                       )
-                   )
+                   AND {MEDIA_ITEM_VISIBLE_CHILD_EXISTS_SQL}
              ) visible_catalog"
         );
         let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
@@ -851,26 +846,7 @@ impl Database {
                    AND {unavailable_item_types}
                    AND mi.has_available_source = 0
                    AND mi.library_id IN ({placeholders}){content_restriction_predicate}
-                   AND (
-                       EXISTS (
-                           SELECT 1
-                           FROM media_items visible_child
-                           WHERE visible_child.removed_at IS NULL
-                             AND visible_child.has_available_source = 1
-                             AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
-                       )
-                       OR EXISTS (
-                           SELECT 1
-                           FROM collection_items visible_collection_item
-                           JOIN collections visible_collection
-                             ON visible_collection.id = visible_collection_item.collection_id
-                           JOIN media_items visible_child
-                             ON visible_child.id = visible_collection_item.item_id
-                           WHERE visible_collection.item_id = mi.id
-                             AND visible_child.removed_at IS NULL
-                             AND visible_child.has_available_source = 1
-                       )
-                   )
+                   AND {MEDIA_ITEM_VISIBLE_CHILD_EXISTS_SQL}
              )
              SELECT id
              FROM visible_catalog
@@ -967,22 +943,27 @@ impl Database {
                 (query, binds)
             };
             let query = format!(
-                "{selection_query}
-             SELECT mi.id AS item_id, mi.library_id, mi.item_type,
-                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
-                    mi.title, mi.sort_title, mi.original_title, mi.overview,
-                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
-                    mi.added_at, mi.updated_at,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
-                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
-                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
-                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
-                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
-                    (SELECT fe.relative_path FROM filesystem_entries fe
-                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+                "{selection_query},
+             selected_items AS MATERIALIZED (
+                 SELECT mi.id AS item_id, mi.library_id, mi.item_type,
+                        mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                        mi.title, mi.sort_title, mi.original_title, mi.overview,
+                        mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                        mi.added_at, mi.updated_at,
+                        selected.library_id AS selected_library_id,
+                        selected.latest_added_at,
+                        {CATALOG_ITEM_IMAGE_TAG_SUBQUERIES}
+                 FROM selected
+                 JOIN media_items mi ON mi.id = selected.id
+             )
+             SELECT si.item_id, si.library_id, si.item_type,
+                    si.parent_id, si.series_id, si.season_number, si.episode_number,
+                    si.title, si.sort_title, si.original_title, si.overview,
+                    si.production_year, si.rating, si.rating_source, si.runtime_ticks,
+                    si.added_at, si.updated_at,
+                    si.poster_image_tag, si.fanart_image_tag,
+                    si.thumb_image_tag, si.logo_image_tag,
+                    fe.relative_path AS source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -992,17 +973,17 @@ impl Database {
                     mt.is_external AS stream_is_external,
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
-             FROM selected
-             JOIN media_items mi ON mi.id = selected.id
+             FROM selected_items si
              LEFT JOIN media_sources ms
-               ON ms.item_id = mi.id
+               ON ms.item_id = si.item_id
               AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe
-                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-             )
+                  SELECT 1 FROM filesystem_entries fe_check
+                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
+              )
+             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
-             ORDER BY selected.library_id, selected.latest_added_at DESC, mi.sort_title ASC,
-                      mi.id ASC, ms.id, mt.stream_index"
+             ORDER BY si.selected_library_id, si.latest_added_at DESC, si.sort_title ASC,
+                      si.item_id ASC, ms.id, mt.stream_index"
             );
             rows.extend(self.fetch_catalog_rows(&query, &binds).await?);
         }
@@ -1326,28 +1307,50 @@ impl Database {
             "child",
         );
         let placeholders = sql_placeholders(item_ids.len());
+        // Split SERIES (`child.series_id = parent.id`) and SEASON (`child.parent_id = parent.id`)
+        // into disjoint `UNION ALL` branches so both SQLite and PostgreSQL probe
+        // `idx_media_items_series_available` and `idx_media_items_parent_available` instead of
+        // scanning `media_items` to evaluate an `OR` inside `LEFT JOIN ON`.
         let query = format!(
             "SELECT parent.id,
                     COUNT(DISTINCT CASE
-                        WHEN parent.item_type = 'SERIES' THEN
+                        WHEN child.id IS NOT NULL THEN
                             COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
                             COALESCE(CAST(child.episode_number AS TEXT), child.id)
-                        ELSE COALESCE(CAST(child.episode_number AS TEXT), child.id)
                     END) AS episode_count
              FROM media_items parent
              JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
              LEFT JOIN media_items child
-               ON child.item_type = 'EPISODE' AND child.removed_at IS NULL
-              AND ((parent.item_type = 'SERIES' AND child.series_id = parent.id)
-                OR (parent.item_type = 'SEASON' AND child.parent_id = parent.id))
+               ON child.series_id = parent.id
+              AND child.item_type = 'EPISODE'
+              AND child.removed_at IS NULL
               AND child.has_available_source = 1{content_restriction_predicate}
              WHERE parent.id IN ({placeholders})
-               AND parent.item_type IN ('SERIES', 'SEASON')
+               AND parent.item_type = 'SERIES'
+               AND parent.removed_at IS NULL
+             GROUP BY parent.id
+             UNION ALL
+             SELECT parent.id,
+                    COUNT(DISTINCT COALESCE(CAST(child.episode_number AS TEXT), child.id))
+                        AS episode_count
+             FROM media_items parent
+             JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
+             LEFT JOIN media_items child
+               ON child.parent_id = parent.id
+              AND child.item_type = 'EPISODE'
+              AND child.removed_at IS NULL
+              AND child.has_available_source = 1{content_restriction_predicate}
+             WHERE parent.id IN ({placeholders})
+               AND parent.item_type = 'SEASON'
                AND parent.removed_at IS NULL
              GROUP BY parent.id"
         );
         let mut statement = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(query));
-        statement = bind_catalog_values(statement, content_restriction_binds);
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
+        for item_id in item_ids {
+            statement = statement.bind(item_id);
+        }
+        statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -1370,20 +1373,16 @@ impl Database {
         let query = format!(
             "SELECT parent.id,
                     COUNT(DISTINCT CASE
-                        WHEN COALESCE(user_state.is_played, 0) = 0 THEN
-                            CASE
-                                WHEN parent.item_type = 'SERIES' THEN
-                                    COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
-                                    COALESCE(CAST(child.episode_number AS TEXT), child.id)
-                                ELSE COALESCE(CAST(child.episode_number AS TEXT), child.id)
-                            END
+                        WHEN child.id IS NOT NULL AND COALESCE(user_state.is_played, 0) = 0 THEN
+                            COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
+                            COALESCE(CAST(child.episode_number AS TEXT), child.id)
                     END) AS unplayed_episode_count
              FROM media_items parent
              JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
              LEFT JOIN media_items child
-               ON child.item_type = 'EPISODE' AND child.removed_at IS NULL
-              AND ((parent.item_type = 'SERIES' AND child.series_id = parent.id)
-                OR (parent.item_type = 'SEASON' AND child.parent_id = parent.id))
+               ON child.series_id = parent.id
+              AND child.item_type = 'EPISODE'
+              AND child.removed_at IS NULL
               AND EXISTS (
                   SELECT 1
                   FROM media_sources child_source
@@ -1395,13 +1394,43 @@ impl Database {
              LEFT JOIN user_item_state user_state
                ON user_state.item_id = child.id AND user_state.user_id = ?
              WHERE parent.id IN ({placeholders})
-               AND parent.item_type IN ('SERIES', 'SEASON')
+               AND parent.item_type = 'SERIES'
+               AND parent.removed_at IS NULL
+             GROUP BY parent.id
+             UNION ALL
+             SELECT parent.id,
+                    COUNT(DISTINCT CASE
+                        WHEN child.id IS NOT NULL AND COALESCE(user_state.is_played, 0) = 0 THEN
+                            COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                    END) AS unplayed_episode_count
+             FROM media_items parent
+             JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
+             LEFT JOIN media_items child
+               ON child.parent_id = parent.id
+              AND child.item_type = 'EPISODE'
+              AND child.removed_at IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM media_sources child_source
+                  JOIN filesystem_entries child_entry
+                    ON child_entry.id = child_source.filesystem_entry_id
+                  WHERE child_source.item_id = child.id
+                    AND child_entry.is_missing = 0
+              )
+             LEFT JOIN user_item_state user_state
+               ON user_state.item_id = child.id AND user_state.user_id = ?
+             WHERE parent.id IN ({placeholders})
+               AND parent.item_type = 'SEASON'
                AND parent.removed_at IS NULL
              GROUP BY parent.id"
         );
         let mut statement = self
             .query_as::<(String, i64)>(sqlx::AssertSqlSafe(query))
             .bind(user_id);
+        for item_id in item_ids {
+            statement = statement.bind(item_id);
+        }
+        statement = statement.bind(user_id);
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -1435,6 +1464,16 @@ impl Database {
             .unwrap_or_else(|| {
                 "mi.season_number, mi.episode_number, mi.sort_title, mi.id".to_owned()
             });
+        let outer_order = sort
+            .map(|(sort_by, descending)| catalog_outer_item_order(sort_by, descending))
+            .unwrap_or(
+                "selected.season_number, selected.episode_number, selected.sort_title, selected.id",
+            );
+        let extra_selected_columns = if matches!(sort, Some((CatalogSort::DateCreated, _))) {
+            format!(",\n                    {CATALOG_SERIES_ADDED_AT} AS series_added_at")
+        } else {
+            String::new()
+        };
         let mut content_restriction_predicate = String::new();
         let mut content_restriction_binds = Vec::new();
         append_content_restriction_predicate(
@@ -1443,21 +1482,38 @@ impl Database {
             content_restrictions,
         );
         let query = format!(
-            "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
-                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
-                    mi.title, mi.sort_title, mi.original_title, mi.overview,
-                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
-                    mi.added_at, mi.updated_at,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
-                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
-                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
-                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
-                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
-                     ORDER BY image_index LIMIT 1) AS logo_image_tag,
-                    (SELECT fe.relative_path FROM filesystem_entries fe
-                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+            "WITH selected AS MATERIALIZED (
+                 SELECT mi.id, mi.library_id, mi.item_type,
+                        mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                        mi.title, mi.sort_title, mi.original_title, mi.overview,
+                        mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                        mi.added_at, mi.updated_at, mi.premiere_date{extra_selected_columns},
+                        {CATALOG_ITEM_IMAGE_TAG_SUBQUERIES}
+                 FROM (
+                     -- Page over items first: joining sources and streams before LIMIT would
+                     -- paginate the joined rows, so a multi-source item could push other items
+                     -- off the page and appear again on the next one.
+                     SELECT mi.id AS item_id
+                     FROM media_items mi
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     WHERE mi.parent_id = ? AND mi.item_type IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}
+                     ORDER BY {item_order}
+                     LIMIT ? OFFSET ?
+                 ) page
+                 JOIN media_items mi ON mi.id = page.item_id
+             )
+             SELECT selected.id AS item_id, selected.library_id, selected.item_type,
+                    selected.parent_id, selected.series_id, selected.season_number,
+                    selected.episode_number,
+                    selected.title, selected.sort_title, selected.original_title, selected.overview,
+                    selected.production_year, selected.rating, selected.rating_source,
+                    selected.runtime_ticks,
+                    selected.added_at, selected.updated_at,
+                    selected.poster_image_tag, selected.fanart_image_tag,
+                    selected.thumb_image_tag, selected.logo_image_tag,
+                    fe.relative_path AS source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -1467,29 +1523,16 @@ impl Database {
                     mt.is_external AS stream_is_external,
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
-             FROM (
-                 -- Page over items first: joining sources and streams before LIMIT would
-                 -- paginate the joined rows, so a multi-source item could push other items
-                 -- off the page and appear again on the next one.
-                 SELECT mi.id AS item_id
-                 FROM media_items mi
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 WHERE mi.parent_id = ? AND mi.item_type IN ({placeholders})
-                   AND mi.removed_at IS NULL
-                   {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}
-                 ORDER BY {item_order}
-                 LIMIT ? OFFSET ?
-             ) page
-             JOIN media_items mi ON mi.id = page.item_id
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             FROM selected
              LEFT JOIN media_sources ms
-               ON ms.item_id = mi.id
+               ON ms.item_id = selected.id
               AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe
-                  WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+                  SELECT 1 FROM filesystem_entries fe_check
+                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
               )
+             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
-             ORDER BY {item_order}, ms.id, mt.stream_index"
+             ORDER BY {outer_order}, ms.id, mt.stream_index"
         );
         let mut binds = Vec::with_capacity(item_types.len() + content_restriction_binds.len() + 3);
         binds.push(CatalogBind::Text(parent_id));
@@ -1536,10 +1579,6 @@ impl Database {
         }
         count_statement =
             bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
-        let total = count_statement
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
         let list_sql = format!(
             "SELECT mi.id
              FROM media_items mi
@@ -1558,12 +1597,21 @@ impl Database {
         }
         list_statement =
             bind_catalog_values(list_statement, content_restriction_binds.iter().copied());
-        let rows = list_statement
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
+        let count_future = async {
+            count_statement
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let list_future = async {
+            list_statement
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let (total, rows) = tokio::try_join!(count_future, list_future)?;
         Ok((rows, total))
     }
 

@@ -3850,6 +3850,8 @@ mod web_session_row_decoding_tests {
 /// Decoding tests for the single-column ID pages and the per-parent episode counts.
 #[cfg(test)]
 mod catalog_id_projection_decoding_tests {
+    use crate::storage::{CatalogFilterQuery, CatalogRowProjection, CatalogSort};
+
     #[tokio::test]
     async fn id_pages_and_episode_counts_decode_their_scalar_projections()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -4131,6 +4133,169 @@ mod catalog_id_projection_decoding_tests {
             "LOCAL_FILE episodes must never resolve container paths"
         );
         assert!(!resolved.contains_key("series-empty"));
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_media_search_trgm_migrations_cover_all_ilike_columns() {
+        let base_trgm =
+            include_str!("../../../migrations-postgres/0214_media_search_trigram_indexes.sql");
+        let sort_title_trgm = include_str!(
+            "../../../migrations-postgres/0266_media_search_sort_title_trgm_index.sql"
+        );
+        let combined = format!("{base_trgm}\n{sort_title_trgm}");
+
+        for expected in [
+            "ON media_search USING gin (title gin_trgm_ops)",
+            "ON media_search USING gin (original_title gin_trgm_ops)",
+            "ON media_search USING gin (sort_title gin_trgm_ops)",
+            "ON media_search USING gin (aliases gin_trgm_ops)",
+        ] {
+            assert!(
+                combined.contains(expected),
+                "PostgreSQL search ILIKE branch must be backed by a trigram GIN index: {expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_list_evaluates_item_images_before_media_streams_fanout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('fanout-lib', 'Movies', 'MOVIE')",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let library_ids = vec!["fanout-lib".to_owned()];
+        let item_types = vec!["MOVIE".to_owned()];
+        let filter = CatalogFilterQuery {
+            library_ids: &library_ids,
+            user_id: "fanout-user",
+            item_types: &item_types,
+            excluded_item_types: &[],
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: &[],
+            genre_keys: &[],
+            studio_keys: &[],
+            is_played: None,
+            is_favorite: None,
+            is_resumable: None,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            parent_id_scope: None,
+            content_restrictions: None,
+            sort_by: CatalogSort::SortName,
+            descending: false,
+            offset: 0,
+            limit: 24,
+            include_total: false,
+        };
+        let plan = database
+            .explain_filtered_catalog_rows(&filter, CatalogRowProjection::Full)
+            .await?;
+        let scan_selected = plan
+            .iter()
+            .position(|line| line.contains("SCAN selected"))
+            .expect("plan must materialize and scan selected");
+        assert!(
+            plan[..scan_selected]
+                .iter()
+                .any(|line| line.contains("MATERIALIZE selected")),
+            "per-item CTE must be materialized before joining streams: {plan:?}"
+        );
+        let item_image_lines_before = plan[..scan_selected]
+            .iter()
+            .filter(|line| line.contains("item_images"))
+            .count();
+        let item_image_lines_after = plan[scan_selected..]
+            .iter()
+            .filter(|line| line.contains("item_images"))
+            .count();
+        assert_eq!(
+            item_image_lines_before, 4,
+            "all four item_images subqueries must run inside MATERIALIZE selected: {plan:?}"
+        );
+        assert_eq!(
+            item_image_lines_after, 0,
+            "no item_images subquery may run after media_streams fanout: {plan:?}"
+        );
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_episode_and_unplayed_counts_split_series_and_season_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('ep-lib', 'Shows', 'SERIES');
+                 INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('ep-root', 'ep-lib', '/media/shows', '/media/shows', 1, 1);
+                 INSERT INTO users (id, username_normalized, display_name, password_hash)
+                 VALUES ('ep-user', 'epuser', 'Ep User', 'hash');
+                 INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing
+                 ) VALUES
+                     ('ep-fe-1', 'ep-root', 's1e1.mkv', 'FILE', 1, 1, 'gen-1', 0),
+                     ('ep-fe-2', 'ep-root', 's1e2.mkv', 'FILE', 1, 1, 'gen-1', 0),
+                     ('ep-fe-3', 'ep-root', 's2e1.mkv', 'FILE', 1, 1, 'gen-1', 0);
+                 INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id,
+                     season_number, episode_number, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES
+                     ('ep-series', 'ep-lib', 'SERIES', NULL, NULL, NULL, NULL, 'Show', 'show', 'LOCAL_CONFIRMED', 0),
+                     ('ep-series-empty', 'ep-lib', 'SERIES', NULL, NULL, NULL, NULL, 'Empty Show', 'empty show', 'LOCAL_CONFIRMED', 0),
+                     ('ep-s1', 'ep-lib', 'SEASON', 'ep-series', 'ep-series', 1, NULL, 'S1', 's1', 'LOCAL_CONFIRMED', 0),
+                     ('ep-s2', 'ep-lib', 'SEASON', 'ep-series', 'ep-series', 2, NULL, 'S2', 's2', 'LOCAL_CONFIRMED', 0),
+                     ('ep-s3-empty', 'ep-lib', 'SEASON', 'ep-series', 'ep-series', 3, NULL, 'S3', 's3', 'LOCAL_CONFIRMED', 0),
+                     ('ep-1', 'ep-lib', 'EPISODE', 'ep-s1', 'ep-series', 1, 1, 'E1', 'e1', 'LOCAL_CONFIRMED', 1),
+                     ('ep-2', 'ep-lib', 'EPISODE', 'ep-s1', 'ep-series', 1, 2, 'E2', 'e2', 'LOCAL_CONFIRMED', 1),
+                     ('ep-3', 'ep-lib', 'EPISODE', 'ep-s2', 'ep-series', 2, 1, 'E3', 'e3', 'LOCAL_CONFIRMED', 1);
+                 INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id, is_default, probe_status)
+                 VALUES
+                     ('ep-ms-1', 'ep-1', 'LOCAL_FILE', 'ep-fe-1', 1, 'READY'),
+                     ('ep-ms-2', 'ep-2', 'LOCAL_FILE', 'ep-fe-2', 1, 'READY'),
+                     ('ep-ms-3', 'ep-3', 'LOCAL_FILE', 'ep-fe-3', 1, 'READY');
+                 INSERT INTO user_item_state (user_id, item_id, is_played, position_ticks)
+                 VALUES ('ep-user', 'ep-1', 1, 0);",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let ids = vec![
+            "ep-series".to_owned(),
+            "ep-series-empty".to_owned(),
+            "ep-s1".to_owned(),
+            "ep-s2".to_owned(),
+            "ep-s3-empty".to_owned(),
+        ];
+        let counts = database.list_episode_counts(&ids, None).await?;
+        assert_eq!(counts.get("ep-series"), Some(&3));
+        assert_eq!(counts.get("ep-series-empty"), Some(&0));
+        assert_eq!(counts.get("ep-s1"), Some(&2));
+        assert_eq!(counts.get("ep-s2"), Some(&1));
+        assert_eq!(counts.get("ep-s3-empty"), Some(&0));
+
+        let unplayed = database
+            .list_unplayed_episode_counts("ep-user", &ids)
+            .await?;
+        assert_eq!(unplayed.get("ep-series"), Some(&2));
+        assert_eq!(unplayed.get("ep-series-empty"), Some(&0));
+        assert_eq!(unplayed.get("ep-s1"), Some(&1));
+        assert_eq!(unplayed.get("ep-s2"), Some(&1));
+        assert_eq!(unplayed.get("ep-s3-empty"), Some(&0));
+
+        database.close().await;
         Ok(())
     }
 }

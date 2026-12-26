@@ -1328,6 +1328,11 @@
       "name": "media_streams_and_item_images_fillfactor",
       "postgres": 262,
       "reason": "PostgreSQL-only: table storage parameters (fillfactor and autovacuum)"
+    },
+    {
+      "name": "media_search_sort_title_trgm_index",
+      "postgres": 266,
+      "reason": "PostgreSQL-only: extension, statement-level trigger function or index"
     }
   ],
   "ordering": {

@@ -549,11 +549,21 @@ const SEARCH_PARENT_SCOPE_BINDS: usize = 3;
 
 /// Portable SQLite/PostgreSQL recursive CTE that collects all active descendants of one container
 /// item (or collection members when the parent is a `BOX_SET`) without backend-specific syntax.
-const SCOPED_SEARCH_CTE: &str = "WITH RECURSIVE scoped_descendants(id) AS (
+///
+/// The root lookup is split into `parent_id = ? UNION series_id = ?` so both SQLite and
+/// PostgreSQL probe `idx_media_items_parent_removed` and `idx_media_items_series_removed` directly
+/// instead of combining an `OR` predicate.
+const SCOPED_SEARCH_CTE: &str = "WITH RECURSIVE scoped_roots(id) AS (
      SELECT child.id
      FROM media_items child
-     WHERE child.removed_at IS NULL
-       AND (child.parent_id = ? OR child.series_id = ?)
+     WHERE child.parent_id = ? AND child.removed_at IS NULL
+     UNION
+     SELECT child.id
+     FROM media_items child
+     WHERE child.series_id = ? AND child.removed_at IS NULL
+ ),
+ scoped_descendants(id) AS (
+     SELECT id FROM scoped_roots
      UNION
      SELECT child.id
      FROM media_items child
@@ -570,6 +580,51 @@ const SCOPED_SEARCH_CTE: &str = "WITH RECURSIVE scoped_descendants(id) AS (
  ) ";
 
 const SCOPED_SEARCH_PREDICATE: &str = " AND mi.id IN (SELECT id FROM scoped_items)";
+
+/// Split `EXISTS` child-visibility predicate on `media_items mi` for source-less containers.
+///
+/// Splitting `parent_id = mi.id` and `series_id = mi.id` into separate `EXISTS` probes lets both
+/// SQLite and PostgreSQL use `idx_media_items_parent_available` and
+/// `idx_media_items_series_available` directly instead of scanning or bitmap-ORing.
+pub(super) const MEDIA_ITEM_VISIBLE_CHILD_EXISTS_SQL: &str = "(
+    EXISTS (
+        SELECT 1
+        FROM media_items visible_child
+        WHERE visible_child.parent_id = mi.id
+          AND visible_child.removed_at IS NULL
+          AND visible_child.has_available_source = 1
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM media_items visible_child
+        WHERE visible_child.series_id = mi.id
+          AND visible_child.removed_at IS NULL
+          AND visible_child.has_available_source = 1
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM collection_items visible_collection_item
+        JOIN collections visible_collection
+          ON visible_collection.id = visible_collection_item.collection_id
+        JOIN media_items visible_child
+          ON visible_child.id = visible_collection_item.item_id
+        WHERE visible_collection.item_id = mi.id
+          AND visible_child.removed_at IS NULL
+          AND visible_child.has_available_source = 1
+    )
+)";
+
+/// Per-item image tag lookups, evaluated once per selected item inside a `MATERIALIZED` CTE before
+/// joining `media_sources` / `media_streams` so multi-stream items do not re-run them per stream.
+pub(super) const CATALOG_ITEM_IMAGE_TAG_SUBQUERIES: &str =
+    "(SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
+                     ORDER BY image_index LIMIT 1) AS poster_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
+                     ORDER BY image_index LIMIT 1) AS fanart_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
+                     ORDER BY image_index LIMIT 1) AS thumb_image_tag,
+                    (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
+                     ORDER BY image_index LIMIT 1) AS logo_image_tag";
 
 /// Server-side upper bound for one search page. Both HTTP front ends validate their own, smaller
 /// bounds (100 for the Lux API, `EMBY_MAX_PAGE_LIMIT` for Emby), so this cap never changes a
@@ -626,24 +681,7 @@ fn postgres_recent_catalog_rows_by_library_query(
                    OR (
                        mi.item_type = 'SERIES'
                        AND mi.has_available_source = 0
-                       AND (
-                           EXISTS (
-                               SELECT 1 FROM media_items visible_child
-                               WHERE visible_child.removed_at IS NULL
-                                 AND visible_child.has_available_source = 1
-                                 AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
-                           )
-                           OR EXISTS (
-                               SELECT 1 FROM collection_items visible_collection_item
-                               JOIN collections visible_collection
-                                 ON visible_collection.id = visible_collection_item.collection_id
-                               JOIN media_items visible_child
-                                 ON visible_child.id = visible_collection_item.item_id
-                               WHERE visible_collection.item_id = mi.id
-                                 AND visible_child.removed_at IS NULL
-                                 AND visible_child.has_available_source = 1
-                           )
-                       )
+                       AND {MEDIA_ITEM_VISIBLE_CHILD_EXISTS_SQL}
                    )
                )
          ), selected AS (
@@ -684,7 +722,18 @@ fn sqlite_recent_catalog_rows_by_library_query(
                                      WHERE child.item_type = 'EPISODE'
                                        AND child.removed_at IS NULL
                                        AND child.has_available_source = 1
-                                       AND (child.series_id = mi.id OR child.parent_id = mi.id)),
+                                       AND child.series_id IS NOT NULL
+                                       AND child.series_id = mi.id
+                                     UNION
+                                     SELECT MAX(child.added_at)
+                                     FROM media_items child
+                                     WHERE child.item_type = 'EPISODE'
+                                       AND child.removed_at IS NULL
+                                       AND child.has_available_source = 1
+                                       AND child.parent_id IS NOT NULL
+                                       AND child.parent_id = mi.id
+                                     ORDER BY 1 DESC NULLS LAST
+                                     LIMIT 1),
                                     mi.added_at
                                 ) ELSE mi.added_at END AS latest_added_at
                          FROM media_items mi
@@ -709,7 +758,18 @@ fn sqlite_recent_catalog_rows_by_library_query(
                                      WHERE child.item_type = 'EPISODE'
                                        AND child.removed_at IS NULL
                                        AND child.has_available_source = 1
-                                       AND (child.series_id = mi.id OR child.parent_id = mi.id)),
+                                       AND child.series_id IS NOT NULL
+                                       AND child.series_id = mi.id
+                                     UNION
+                                     SELECT MAX(child.added_at)
+                                     FROM media_items child
+                                     WHERE child.item_type = 'EPISODE'
+                                       AND child.removed_at IS NULL
+                                       AND child.has_available_source = 1
+                                       AND child.parent_id IS NOT NULL
+                                       AND child.parent_id = mi.id
+                                     ORDER BY 1 DESC NULLS LAST
+                                     LIMIT 1),
                                     mi.added_at
                                 ) AS latest_added_at
                          FROM media_items mi
@@ -718,27 +778,7 @@ fn sqlite_recent_catalog_rows_by_library_query(
                            AND mi.item_type = 'SERIES'
                            AND mi.removed_at IS NULL
                            AND mi.has_available_source = 0{content_restriction_predicate}
-                           AND (
-                               EXISTS (
-                                   SELECT 1
-                                   FROM media_items visible_child
-                                   WHERE visible_child.removed_at IS NULL
-                                     AND visible_child.has_available_source = 1
-                                     AND (visible_child.parent_id = mi.id
-                                          OR visible_child.series_id = mi.id)
-                               )
-                               OR EXISTS (
-                                   SELECT 1
-                                   FROM collection_items visible_collection_item
-                                   JOIN collections visible_collection
-                                     ON visible_collection.id = visible_collection_item.collection_id
-                                   JOIN media_items visible_child
-                                     ON visible_child.id = visible_collection_item.item_id
-                                   WHERE visible_collection.item_id = mi.id
-                                     AND visible_child.removed_at IS NULL
-                                     AND visible_child.has_available_source = 1
-                               )
-                           )
+                           AND {MEDIA_ITEM_VISIBLE_CHILD_EXISTS_SQL}
                          ORDER BY latest_added_at DESC, mi.sort_title, mi.id
                          LIMIT ?
                      ) AS unavailable_series
@@ -757,14 +797,30 @@ fn sqlite_recent_catalog_rows_by_library_query(
 /// Series ordering key of the "recently added" sort: the newest `added_at` of the series'
 /// available episodes, or the series' own `added_at` before any episode is indexed. A series that
 /// receives a new episode therefore moves back to the top of the library list.
-const CATALOG_SERIES_ADDED_AT: &str = "CASE WHEN mi.item_type = 'SERIES' THEN COALESCE(
+///
+/// The `series_id` and `parent_id` lookups are split with `UNION` (instead of an `OR`) so both
+/// SQLite and PostgreSQL probe `idx_media_items_series_episode_latest` and
+/// `idx_media_items_parent_episode_latest` directly.
+pub(super) const CATALOG_SERIES_ADDED_AT: &str = "CASE WHEN mi.item_type = 'SERIES' THEN COALESCE(
     (SELECT MAX(latest_episode.added_at)
      FROM media_items latest_episode
      WHERE latest_episode.item_type = 'EPISODE'
        AND latest_episode.removed_at IS NULL
        AND latest_episode.has_available_source = 1
        AND latest_episode.merged_into_item_id IS NULL
-       AND (latest_episode.series_id = mi.id OR latest_episode.parent_id = mi.id)),
+       AND latest_episode.series_id IS NOT NULL
+       AND latest_episode.series_id = mi.id
+     UNION
+     SELECT MAX(latest_episode.added_at)
+     FROM media_items latest_episode
+     WHERE latest_episode.item_type = 'EPISODE'
+       AND latest_episode.removed_at IS NULL
+       AND latest_episode.has_available_source = 1
+       AND latest_episode.merged_into_item_id IS NULL
+       AND latest_episode.parent_id IS NOT NULL
+       AND latest_episode.parent_id = mi.id
+     ORDER BY 1 DESC NULLS LAST
+     LIMIT 1),
     mi.added_at) ELSE mi.added_at END";
 
 fn catalog_item_order(sort_by: CatalogSort, descending: bool) -> String {
@@ -805,6 +861,49 @@ fn catalog_item_order(sort_by: CatalogSort, descending: bool) -> String {
         (CatalogSort::SortName, false) => "LOWER(mi.sort_title) ASC, mi.id ASC".to_owned(),
         (CatalogSort::Name, true) => "LOWER(mi.title) DESC, mi.id DESC".to_owned(),
         (CatalogSort::Name, false) => "LOWER(mi.title) ASC, mi.id ASC".to_owned(),
+    }
+}
+
+/// Outer ordering clause over a materialized `selected` per-item CTE, avoiding re-evaluating
+/// [`CATALOG_SERIES_ADDED_AT`] on every post-`media_streams` joined row.
+pub(super) fn catalog_outer_item_order(sort_by: CatalogSort, descending: bool) -> &'static str {
+    match (sort_by, descending) {
+        (CatalogSort::DateCreated, true) => {
+            "selected.series_added_at DESC, LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::DateCreated, false) => {
+            "selected.series_added_at ASC, LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::PremiereDate, true) => {
+            "CASE WHEN NULLIF(selected.premiere_date, '') IS NULL AND selected.production_year IS NULL THEN 1 ELSE 0 END ASC,
+             COALESCE(NULLIF(selected.premiere_date, ''), CAST(selected.production_year AS TEXT) || '-01-01') DESC,
+             LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::PremiereDate, false) => {
+            "CASE WHEN NULLIF(selected.premiere_date, '') IS NULL AND selected.production_year IS NULL THEN 1 ELSE 0 END ASC,
+             COALESCE(NULLIF(selected.premiere_date, ''), CAST(selected.production_year AS TEXT) || '-01-01') ASC,
+             LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::ProductionYear, true) => {
+            "CASE WHEN selected.production_year IS NULL THEN 1 ELSE 0 END ASC,
+             selected.production_year DESC, LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::ProductionYear, false) => {
+            "CASE WHEN selected.production_year IS NULL THEN 1 ELSE 0 END ASC,
+             selected.production_year ASC, LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::Rating, true) => {
+            "CASE WHEN selected.rating IS NULL THEN 1 ELSE 0 END ASC,
+             selected.rating DESC, LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::Rating, false) => {
+            "CASE WHEN selected.rating IS NULL THEN 1 ELSE 0 END ASC,
+             selected.rating ASC, LOWER(selected.title) ASC, selected.id ASC"
+        }
+        (CatalogSort::SortName, true) => "LOWER(selected.sort_title) DESC, selected.id DESC",
+        (CatalogSort::SortName, false) => "LOWER(selected.sort_title) ASC, selected.id ASC",
+        (CatalogSort::Name, true) => "LOWER(selected.title) DESC, selected.id DESC",
+        (CatalogSort::Name, false) => "LOWER(selected.title) ASC, selected.id ASC",
     }
 }
 
@@ -886,6 +985,7 @@ fn filtered_catalog_list_query<'a>(
 ) -> (String, Vec<CatalogBind<'a>>) {
     let (where_clause, binds) = catalog_filter_where_clause(filter);
     let item_order = catalog_item_order(filter.sort_by, filter.descending);
+    let outer_order = catalog_outer_item_order(filter.sort_by, filter.descending);
 
     let fetch_limit = if filter.include_total {
         filter.limit
@@ -896,7 +996,7 @@ fn filtered_catalog_list_query<'a>(
         catalog_list_union_selected_sql(filter, &where_clause, &binds, &item_order, fetch_limit)
     {
         return (
-            catalog_list_query_from_selected(&selected_sql, &item_order, projection),
+            catalog_list_query_from_selected(&selected_sql, "", outer_order, projection),
             union_binds,
         );
     }
@@ -908,57 +1008,71 @@ fn filtered_catalog_list_query<'a>(
          ORDER BY {item_order}
          LIMIT ? OFFSET ?"
     );
+    let extra_selected_columns = if filter.sort_by == CatalogSort::DateCreated {
+        format!(",\n                {CATALOG_SERIES_ADDED_AT} AS series_added_at")
+    } else {
+        String::new()
+    };
     let mut binds = binds;
     binds.push(CatalogBind::Integer(fetch_limit));
     binds.push(CatalogBind::Integer(filter.offset));
     (
-        catalog_list_query_from_selected(&selected_sql, &item_order, projection),
+        catalog_list_query_from_selected(
+            &selected_sql,
+            &extra_selected_columns,
+            outer_order,
+            projection,
+        ),
         binds,
     )
 }
 
 fn catalog_list_query_from_selected(
     selected_sql: &str,
-    item_order: &str,
+    extra_selected_columns: &str,
+    outer_order: &str,
     projection: CatalogRowProjection,
 ) -> String {
     let stream_columns = catalog_stream_columns(projection);
     let stream_join = catalog_stream_join(projection);
     let stream_order = catalog_stream_order(projection);
-    // Applied to the joined row this would evaluate every term against the outer `media_items` row,
-    // so a per-item term such as the series rollup would read the wrong item. The page is already
-    // limited by `selected_sql`; ordering the projection only keeps its rows in that page order.
-    let wrapper_order = item_order;
+    // Evaluate item-level columns, image tags, and any per-item sort rollup once per selected item
+    // inside `selected AS MATERIALIZED` before joining `media_sources` / `media_streams`, so a
+    // multi-stream item does not re-run correlated `item_images` subqueries for every stream row.
     format!(
-        "SELECT mi.id AS item_id, mi.library_id, mi.item_type,
-                mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
-                mi.title, mi.sort_title, mi.original_title, mi.overview,
-                mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
-                mi.added_at, mi.updated_at,
-                (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'POSTER'
-                 ORDER BY image_index LIMIT 1) AS poster_image_tag,
-                (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'FANART'
-                 ORDER BY image_index LIMIT 1) AS fanart_image_tag,
-                (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'THUMB'
-                 ORDER BY image_index LIMIT 1) AS thumb_image_tag,
-                (SELECT id FROM item_images WHERE item_id = mi.id AND image_type = 'LOGO'
-                 ORDER BY image_index LIMIT 1) AS logo_image_tag,
-                (SELECT fe.relative_path FROM filesystem_entries fe
-                 WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+        "WITH selected AS MATERIALIZED (
+             SELECT page.*,
+                    mi.library_id, mi.item_type,
+                    mi.parent_id, mi.series_id, mi.season_number, mi.episode_number,
+                    mi.title, mi.sort_title, mi.original_title, mi.overview,
+                    mi.production_year, mi.rating, mi.rating_source, mi.runtime_ticks,
+                    mi.added_at, mi.updated_at, mi.premiere_date{extra_selected_columns},
+                    {CATALOG_ITEM_IMAGE_TAG_SUBQUERIES}
+             FROM ({selected_sql}) page
+             JOIN media_items mi ON mi.id = page.id
+         )
+         SELECT selected.id AS item_id, selected.library_id, selected.item_type,
+                selected.parent_id, selected.series_id, selected.season_number, selected.episode_number,
+                selected.title, selected.sort_title, selected.original_title, selected.overview,
+                selected.production_year, selected.rating, selected.rating_source, selected.runtime_ticks,
+                selected.added_at, selected.updated_at,
+                selected.poster_image_tag, selected.fanart_image_tag,
+                selected.thumb_image_tag, selected.logo_image_tag,
+                fe.relative_path AS source_relative_path,
                 ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                 ms.edition_name, ms.quality_label,
                 ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
                 {stream_columns}
-         FROM ({selected_sql}) selected
-         JOIN media_items mi ON mi.id = selected.id
+         FROM selected
          LEFT JOIN media_sources ms
-           ON ms.item_id = mi.id
+           ON ms.item_id = selected.id
           AND EXISTS (
-              SELECT 1 FROM filesystem_entries fe
-              WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+              SELECT 1 FROM filesystem_entries fe_check
+              WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
           )
+         LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
          {stream_join}
-         ORDER BY {wrapper_order}, ms.id{stream_order}"
+         ORDER BY {outer_order}, ms.id{stream_order}"
     )
 }
 
@@ -1160,7 +1274,7 @@ fn catalog_list_union_selected_sql<'a>(
     // joined media_source/media_stream rows: one item can expand into several detail rows, so the
     // row-level LIMIT would drop items from a full page.
     let paged_sql = format!(
-        "SELECT paged.id
+        "SELECT paged.id, paged.series_added_at
          FROM (
              {}
          ) paged

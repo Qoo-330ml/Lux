@@ -628,32 +628,86 @@ impl Database {
     }
 
     /// Stable hash of the read model's user-visible columns, used by rebuild validation.
+    ///
+    /// Streams `catalog_items` in bounded keyset-paged batches ordered by `item_id` so memory
+    /// stays O(1) even on 200k+ item libraries while producing the exact same SHA-256 digest and
+    /// count on both SQLite and PostgreSQL.
     pub(crate) async fn catalog_items_checksum(
         &self,
     ) -> Result<CatalogReadModelSummary, StorageError> {
-        use sha2::{Digest, Sha256};
-
-        let rows: Vec<(String, String, i64, i64)> = self
-            .query_as(
-                "SELECT item_id, sort_title, effective_added_at, has_available_source
-                 FROM catalog_items ORDER BY item_id",
-            )
-            .fetch_all(&self.pool)
+        const CATALOG_ITEMS_CHECKSUM_BATCH_SIZE: i64 = 4_096;
+        self.catalog_items_checksum_with_batch_size(CATALOG_ITEMS_CHECKSUM_BATCH_SIZE)
             .await
-            .map_err(self.sqlx_err())?;
+    }
+
+    async fn catalog_items_checksum_with_batch_size(
+        &self,
+        batch_size: i64,
+    ) -> Result<CatalogReadModelSummary, StorageError> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let batch_size = batch_size.max(1);
+        let batch_size_usize = usize::try_from(batch_size).unwrap_or(usize::MAX);
         let mut hasher = Sha256::new();
-        for (item_id, sort_title, added, available) in &rows {
-            hasher.update(item_id.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(sort_title.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(added.to_string().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(available.to_string().as_bytes());
-            hasher.update(b"\n");
+        let mut item_count: i64 = 0;
+        let mut after_item_id: Option<String> = None;
+        let mut int_buf = String::with_capacity(32);
+
+        loop {
+            let rows: Vec<(String, String, i64, i64)> = match after_item_id.as_deref() {
+                None => self
+                    .query_as(
+                        "SELECT item_id, sort_title, effective_added_at, has_available_source
+                         FROM catalog_items
+                         ORDER BY item_id
+                         LIMIT ?",
+                    )
+                    .bind(batch_size)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())?,
+                Some(after) => self
+                    .query_as(
+                        "SELECT item_id, sort_title, effective_added_at, has_available_source
+                         FROM catalog_items
+                         WHERE item_id > ?
+                         ORDER BY item_id
+                         LIMIT ?",
+                    )
+                    .bind(after)
+                    .bind(batch_size)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())?,
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            item_count = item_count.saturating_add(i64::try_from(batch_len).unwrap_or(i64::MAX));
+            for (item_id, sort_title, added, available) in &rows {
+                hasher.update(item_id.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(sort_title.as_bytes());
+                hasher.update(b"\0");
+                int_buf.clear();
+                let _ = write!(&mut int_buf, "{added}");
+                hasher.update(int_buf.as_bytes());
+                hasher.update(b"\0");
+                int_buf.clear();
+                let _ = write!(&mut int_buf, "{available}");
+                hasher.update(int_buf.as_bytes());
+                hasher.update(b"\n");
+            }
+            if batch_len < batch_size_usize {
+                break;
+            }
+            after_item_id = rows.into_iter().last().map(|(item_id, _, _, _)| item_id);
         }
+
         Ok(CatalogReadModelSummary {
-            item_count: i64::try_from(rows.len()).unwrap_or(i64::MAX),
+            item_count,
             content_sha256: format!("{:x}", hasher.finalize()),
         })
     }
@@ -787,70 +841,69 @@ impl Database {
              ORDER BY {order_clause}
              LIMIT ? OFFSET ?"
         );
-        let mut statement = self
-            .query_as::<(String,)>(sqlx::AssertSqlSafe(list_query))
-            .bind(library_id);
-        for item_type in item_types {
-            statement = statement.bind(item_type);
-        }
-        for item_type in excluded_item_types {
-            statement = statement.bind(item_type);
-        }
-        let ids = statement
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?
-            .into_iter()
-            .map(|(id,)| id)
-            .collect::<Vec<_>>();
-        let total = if include_total {
-            // Split the count into two disjoint, index-backed branches (available items vs
-            // source-less containers with visible children) so neither SQLite nor PostgreSQL falls
-            // back to scanning every item in the library to evaluate the top-level `OR`.
-            let available_count_query = format!(
-                "SELECT COUNT(*) FROM catalog_items ci
-                 WHERE {base_where} AND ci.has_available_source = 1"
-            );
-            let container_count_query = format!(
-                "SELECT COUNT(*) FROM catalog_items ci
-                 WHERE {base_where}
-                   AND ci.has_available_source = 0
-                   AND ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
-                   AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
-            );
-            let count_branch = |sql: String| {
-                let mut count_statement = self
-                    .query_scalar::<i64>(sqlx::AssertSqlSafe(sql))
-                    .bind(library_id);
-                for item_type in item_types {
-                    count_statement = count_statement.bind(item_type);
-                }
-                for item_type in excluded_item_types {
-                    count_statement = count_statement.bind(item_type);
-                }
-                count_statement
-            };
-            let (available_total, container_total) = tokio::try_join!(
-                async {
-                    count_branch(available_count_query)
-                        .fetch_one(&self.pool)
-                        .await
-                        .map_err(self.sqlx_err())
-                },
-                async {
-                    count_branch(container_count_query)
-                        .fetch_one(&self.pool)
-                        .await
-                        .map_err(self.sqlx_err())
-                },
-            )?;
-            available_total.saturating_add(container_total)
-        } else {
-            0
+        let list_future = async {
+            let mut statement = self
+                .query_as::<(String,)>(sqlx::AssertSqlSafe(list_query))
+                .bind(library_id);
+            for item_type in item_types {
+                statement = statement.bind(item_type);
+            }
+            for item_type in excluded_item_types {
+                statement = statement.bind(item_type);
+            }
+            statement
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+                .map(|rows| rows.into_iter().map(|(id,)| id).collect::<Vec<_>>())
         };
-        Ok((ids, total))
+        if !include_total {
+            return Ok((list_future.await?, 0));
+        }
+        // Split the count into two disjoint, index-backed branches (available items vs
+        // source-less containers with visible children) so neither SQLite nor PostgreSQL falls
+        // back to scanning every item in the library to evaluate the top-level `OR`.
+        let available_count_query = format!(
+            "SELECT COUNT(*) FROM catalog_items ci
+             WHERE {base_where} AND ci.has_available_source = 1"
+        );
+        let container_count_query = format!(
+            "SELECT COUNT(*) FROM catalog_items ci
+             WHERE {base_where}
+               AND ci.has_available_source = 0
+               AND ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+               AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
+        );
+        let count_branch = |sql: String| {
+            let mut count_statement = self
+                .query_scalar::<i64>(sqlx::AssertSqlSafe(sql))
+                .bind(library_id);
+            for item_type in item_types {
+                count_statement = count_statement.bind(item_type);
+            }
+            for item_type in excluded_item_types {
+                count_statement = count_statement.bind(item_type);
+            }
+            count_statement
+        };
+        let (ids, available_total, container_total) = tokio::try_join!(
+            list_future,
+            async {
+                count_branch(available_count_query)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())
+            },
+            async {
+                count_branch(container_count_query)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())
+            },
+        )?;
+        Ok((ids, available_total.saturating_add(container_total)))
     }
 }
 
@@ -1151,79 +1204,142 @@ impl Database {
              JOIN media_items mi ON mi.id = ci.item_id
              WHERE ci.item_id IN ({placeholders})"
         );
-        let mut statement = self.query_as::<ReadModelCoreRow>(sqlx::AssertSqlSafe(core_query));
-        for id in ids {
-            statement = statement.bind(id);
-        }
-        let cores = statement
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
+        let core_future = async {
+            let mut statement = self.query_as::<ReadModelCoreRow>(sqlx::AssertSqlSafe(core_query));
+            for id in ids {
+                statement = statement.bind(id);
+            }
+            statement
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
         // Same stream columns, join and tie-breaker as the authoritative list queries: the summary
         // projection binds them to NULL, so this statement never touches `media_streams` and never
-        // reads `details_json`.
+        // reads `details_json`. Joining `filesystem_entries` directly before `media_streams`
+        // replaces both the `EXISTS` probe and the post-stream correlated subquery with one PK
+        // join per source.
         let stream_columns = catalog_stream_columns(projection);
         let stream_join = catalog_stream_join(projection);
         let stream_order = catalog_stream_order(projection);
         let source_query = format!(
             "SELECT ms.item_id,
-                    (SELECT fe.relative_path FROM filesystem_entries fe
-                     WHERE fe.id = ms.filesystem_entry_id) AS source_relative_path,
+                    fe.relative_path AS source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size,
                     ms.external_url, ms.edition_name, ms.quality_label, ms.bitrate,
                     ms.duration_ticks, ms.is_default, ms.probe_status,
                     {stream_columns}
              FROM media_sources ms
+             JOIN filesystem_entries fe
+               ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
              {stream_join}
              WHERE ms.item_id IN ({placeholders})
-               AND EXISTS (
-                   SELECT 1 FROM filesystem_entries fe
-                   WHERE fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-               )
              ORDER BY ms.item_id, ms.id{stream_order}"
         );
-        let mut statement = self.query_as::<ReadModelSourceRow>(sqlx::AssertSqlSafe(source_query));
-        for id in ids {
-            statement = statement.bind(id);
-        }
-        let sources = statement
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
+        let source_future = async {
+            let mut statement =
+                self.query_as::<ReadModelSourceRow>(sqlx::AssertSqlSafe(source_query));
+            for id in ids {
+                statement = statement.bind(id);
+            }
+            statement
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let (cores, sources) = tokio::try_join!(core_future, source_future)?;
+        let total_sources = sources.len();
         let mut by_item: std::collections::HashMap<String, Vec<ReadModelSourceRow>> =
-            std::collections::HashMap::new();
-        for source in sources {
-            by_item
-                .entry(source.item_id.clone())
-                .or_default()
-                .push(source);
+            std::collections::HashMap::with_capacity(cores.len());
+        for mut source in sources {
+            let item_id = std::mem::take(&mut source.item_id);
+            by_item.entry(item_id).or_default().push(source);
         }
         // `WHERE ci.item_id IN (...)` has no ordering guarantee (typically returning rows by
         // primary key); rebuild the rows in the caller's exact `ids` order so sorted pages keep
         // their page order.
-        let mut cores_by_id: std::collections::HashMap<String, ReadModelCoreRow> = cores
-            .into_iter()
-            .map(|core| (core.item_id.clone(), core))
-            .collect();
-        let mut rows = Vec::new();
+        let mut cores_by_id: std::collections::HashMap<String, ReadModelCoreRow> =
+            std::collections::HashMap::with_capacity(cores.len());
+        for mut core in cores {
+            let item_id = std::mem::take(&mut core.item_id);
+            cores_by_id.insert(item_id, core);
+        }
+        let mut rows = Vec::with_capacity(ids.len().max(total_sources));
         for id in ids {
-            let Some(core) = cores_by_id.remove(id) else {
+            let Some((item_id, mut core)) = cores_by_id.remove_entry(id) else {
                 continue;
             };
-            let item_sources = by_item.remove(&core.item_id).unwrap_or_default();
+            let item_sources = by_item.remove(&item_id).unwrap_or_default();
+            core.item_id = item_id;
             if item_sources.is_empty() {
-                rows.push(core_row_without_source(&core));
+                rows.push(core_row_without_source_owned(core));
                 continue;
             }
-            for source in item_sources {
-                rows.push(core_row_with_source(&core, &source));
+            let mut source_iter = item_sources.into_iter().peekable();
+            while let Some(source) = source_iter.next() {
+                if source_iter.peek().is_none() {
+                    rows.push(core_row_with_source_owned(core, source));
+                    break;
+                }
+                rows.push(core_row_with_source_cloned(&core, source));
             }
         }
         Ok(rows)
     }
 }
 
-fn core_row_without_source(core: &ReadModelCoreRow) -> StoredCatalogRow {
+fn core_row_without_source_owned(core: ReadModelCoreRow) -> StoredCatalogRow {
+    StoredCatalogRow {
+        item_id: core.item_id,
+        library_id: core.library_id,
+        item_type: core.item_type,
+        parent_id: core.parent_id,
+        series_id: core.series_id,
+        series_name: core.series_name,
+        season_number: core.season_number,
+        episode_number: core.episode_number,
+        title: core.title,
+        sort_title: core.sort_title,
+        original_title: core.original_title,
+        overview: core.overview,
+        production_year: core.production_year,
+        rating: core.rating,
+        rating_source: core.rating_source,
+        runtime_ticks: core.runtime_ticks,
+        added_at: core.added_at,
+        updated_at: core.updated_at,
+        poster_image_tag: core.poster_tag,
+        fanart_image_tag: core.backdrop_tag,
+        thumb_image_tag: core.thumb_tag,
+        logo_image_tag: core.logo_tag,
+        source_id: None,
+        source_relative_path: None,
+        source_kind: None,
+        container: None,
+        size: None,
+        external_url: None,
+        edition_name: None,
+        quality_label: None,
+        bitrate: None,
+        duration_ticks: None,
+        is_default: None,
+        probe_status: None,
+        stream_id: None,
+        stream_index: None,
+        stream_type: None,
+        codec: None,
+        language: None,
+        stream_title: None,
+        stream_details_json: None,
+        stream_is_external: None,
+        stream_is_default: None,
+        stream_is_forced: None,
+        has_recent_playback: false,
+        recent_arrival_rank: None,
+    }
+}
+
+fn core_row_without_source_cloned(core: &ReadModelCoreRow) -> StoredCatalogRow {
     StoredCatalogRow {
         item_id: core.item_id.clone(),
         library_id: core.library_id.clone(),
@@ -1274,31 +1390,44 @@ fn core_row_without_source(core: &ReadModelCoreRow) -> StoredCatalogRow {
     }
 }
 
-fn core_row_with_source(core: &ReadModelCoreRow, source: &ReadModelSourceRow) -> StoredCatalogRow {
-    let mut row = core_row_without_source(core);
-    row.source_id = source.source_id.clone();
-    row.source_relative_path = source.source_relative_path.clone();
-    row.source_kind = source.source_kind.clone();
-    row.container = source.container.clone();
+fn attach_source(mut row: StoredCatalogRow, source: ReadModelSourceRow) -> StoredCatalogRow {
+    row.source_id = source.source_id;
+    row.source_relative_path = source.source_relative_path;
+    row.source_kind = source.source_kind;
+    row.container = source.container;
     row.size = source.size;
-    row.external_url = source.external_url.clone();
-    row.edition_name = source.edition_name.clone();
-    row.quality_label = source.quality_label.clone();
+    row.external_url = source.external_url;
+    row.edition_name = source.edition_name;
+    row.quality_label = source.quality_label;
     row.bitrate = source.bitrate;
     row.duration_ticks = source.duration_ticks;
     row.is_default = source.is_default.map(|value| value != 0);
-    row.probe_status = source.probe_status.clone();
-    row.stream_id = source.stream_id.clone();
+    row.probe_status = source.probe_status;
+    row.stream_id = source.stream_id;
     row.stream_index = source.stream_index;
-    row.stream_type = source.stream_type.clone();
-    row.codec = source.codec.clone();
-    row.language = source.language.clone();
-    row.stream_title = source.stream_title.clone();
-    row.stream_details_json = source.stream_details_json.clone();
+    row.stream_type = source.stream_type;
+    row.codec = source.codec;
+    row.language = source.language;
+    row.stream_title = source.stream_title;
+    row.stream_details_json = source.stream_details_json;
     row.stream_is_external = source.stream_is_external.map(|value| value != 0);
     row.stream_is_default = source.stream_is_default.map(|value| value != 0);
     row.stream_is_forced = source.stream_is_forced.map(|value| value != 0);
     row
+}
+
+fn core_row_with_source_owned(
+    core: ReadModelCoreRow,
+    source: ReadModelSourceRow,
+) -> StoredCatalogRow {
+    attach_source(core_row_without_source_owned(core), source)
+}
+
+fn core_row_with_source_cloned(
+    core: &ReadModelCoreRow,
+    source: ReadModelSourceRow,
+) -> StoredCatalogRow {
+    attach_source(core_row_without_source_cloned(core), source)
 }
 
 /// Shared `catalog_items` upsert body; callers append their own `WHERE` clause so the full rebuild
@@ -1334,7 +1463,17 @@ const CATALOG_ITEM_UPSERT_SELECT: &str = "INSERT INTO catalog_items (
                           WHERE child.item_type = 'EPISODE'
                             AND child.removed_at IS NULL
                             AND child.has_available_source = 1
-                            AND (child.series_id = mi.id OR child.parent_id = mi.id)),
+                            AND child.series_id IS NOT NULL
+                            AND child.series_id = mi.id
+                          UNION
+                          SELECT MAX(child.added_at) FROM media_items child
+                          WHERE child.item_type = 'EPISODE'
+                            AND child.removed_at IS NULL
+                            AND child.has_available_source = 1
+                            AND child.parent_id IS NOT NULL
+                            AND child.parent_id = mi.id
+                          ORDER BY 1 DESC NULLS LAST
+                          LIMIT 1),
                          mi.added_at)
                      ELSE mi.added_at END,
                      CASE WHEN mi.item_type = 'SERIES' THEN COALESCE(
@@ -1344,8 +1483,19 @@ const CATALOG_ITEM_UPSERT_SELECT: &str = "INSERT INTO catalog_items (
                             AND recent_episode.removed_at IS NULL
                             AND recent_episode.has_available_source = 1
                             AND recent_episode.merged_into_item_id IS NULL
-                            AND (recent_episode.series_id = mi.id
-                                 OR recent_episode.parent_id = mi.id)),
+                            AND recent_episode.series_id IS NOT NULL
+                            AND recent_episode.series_id = mi.id
+                          UNION
+                          SELECT MAX(recent_episode.added_at)
+                          FROM media_items recent_episode
+                          WHERE recent_episode.item_type = 'EPISODE'
+                            AND recent_episode.removed_at IS NULL
+                            AND recent_episode.has_available_source = 1
+                            AND recent_episode.merged_into_item_id IS NULL
+                            AND recent_episode.parent_id IS NOT NULL
+                            AND recent_episode.parent_id = mi.id
+                          ORDER BY 1 DESC NULLS LAST
+                          LIMIT 1),
                          mi.added_at)
                      ELSE mi.added_at END
                  FROM media_items mi
@@ -1592,5 +1742,158 @@ mod tests {
             .expect("consumer")
             .expect("consumer row");
         assert!(consumer.applied_seq >= kept_seq);
+    }
+
+    #[tokio::test]
+    async fn streaming_catalog_items_checksum_matches_reference_across_batch_sizes() {
+        use sha2::{Digest, Sha256};
+
+        let (_temp, database) = test_database().await.expect("test database");
+
+        // Empty catalog produces the SHA-256 of the empty byte stream and count 0.
+        let empty = database
+            .catalog_items_checksum()
+            .await
+            .expect("empty checksum");
+        assert_eq!(empty.item_count, 0);
+        assert_eq!(
+            empty.content_sha256,
+            format!("{:x}", Sha256::new().finalize())
+        );
+
+        // Populate 10 items with varied sort titles and timestamps, then materialize catalog_items.
+        for index in 0..10 {
+            let item_id = format!("checksum-item-{index:02}");
+            let title = format!("Movie {:02}", 9 - index);
+            insert_movie_fixture(&database, &item_id, &title).await;
+            sqlx::query(
+                "UPDATE media_items SET added_at = ?, has_available_source = ? WHERE id = ?",
+            )
+            .bind(1_700_000_000_i64 + i64::from(index) * 17)
+            .bind(i64::from(index % 2))
+            .bind(&item_id)
+            .execute(database.pool())
+            .await
+            .expect("update fixture metadata");
+        }
+        while database
+            .drain_catalog_items_incremental(100)
+            .await
+            .expect("drain read model")
+            > 0
+        {}
+
+        // Independent reference digest matching the original full-fetch definition.
+        let all_rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+            "SELECT item_id, sort_title, effective_added_at, has_available_source
+             FROM catalog_items ORDER BY item_id",
+        )
+        .fetch_all(database.pool())
+        .await
+        .expect("reference rows");
+        assert_eq!(all_rows.len(), 10);
+        let mut expected_hasher = Sha256::new();
+        for (item_id, sort_title, added, available) in &all_rows {
+            expected_hasher.update(item_id.as_bytes());
+            expected_hasher.update(b"\0");
+            expected_hasher.update(sort_title.as_bytes());
+            expected_hasher.update(b"\0");
+            expected_hasher.update(added.to_string().as_bytes());
+            expected_hasher.update(b"\0");
+            expected_hasher.update(available.to_string().as_bytes());
+            expected_hasher.update(b"\n");
+        }
+        let expected = CatalogReadModelSummary {
+            item_count: 10,
+            content_sha256: format!("{:x}", expected_hasher.finalize()),
+        };
+
+        // Exercise single-row, partial-tail, exact-multiple, exact-page, and default batch sizes.
+        for batch_size in [1, 2, 3, 5, 10, 4_096] {
+            let streamed = database
+                .catalog_items_checksum_with_batch_size(batch_size)
+                .await
+                .expect("streamed checksum");
+            assert_eq!(
+                streamed, expected,
+                "checksum diverged for batch_size={batch_size}"
+            );
+        }
+
+        // Default production entrypoint matches too, and executes a single query for <4096 items.
+        database.reset_query_count();
+        let default_summary = database
+            .catalog_items_checksum()
+            .await
+            .expect("default checksum");
+        assert_eq!(default_summary, expected);
+        assert_eq!(database.query_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_model_rows_for_ids_preserves_order_and_fields_across_zero_one_and_multi_stream_items()
+     {
+        let (_temp, database) = test_database().await.expect("test database");
+        insert_movie_fixture(&database, "rm-zero", "Zero Source").await;
+        insert_movie_fixture(&database, "rm-one", "One Stream").await;
+        insert_movie_fixture(&database, "rm-multi", "Multi Stream").await;
+        sqlx::query(
+            "INSERT INTO library_roots (
+                 id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES ('rm-root', 'outbox-lib', '/media/rm', '/media/rm', 1, 1);
+             INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 last_seen_generation, is_missing
+             ) VALUES
+                 ('rm-fe-1', 'rm-root', 'one.mkv', 'FILE', 1, 1, 'gen-1', 0),
+                 ('rm-fe-2', 'rm-root', 'multi.mkv', 'FILE', 1, 1, 'gen-1', 0),
+                 ('rm-fe-missing', 'rm-root', 'missing.mkv', 'FILE', 1, 1, 'gen-1', 1);
+             INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id, container, is_default, probe_status)
+             VALUES
+                 ('rm-ms-1', 'rm-one', 'LOCAL_FILE', 'rm-fe-1', 'mkv', 1, 'READY'),
+                 ('rm-ms-2', 'rm-multi', 'LOCAL_FILE', 'rm-fe-2', 'mkv', 1, 'READY'),
+                 ('rm-ms-missing', 'rm-zero', 'LOCAL_FILE', 'rm-fe-missing', 'mkv', 1, 'READY');
+             INSERT INTO media_streams (id, media_source_id, stream_index, stream_type, codec, is_external, is_default, is_forced)
+             VALUES
+                 ('rm-st-1', 'rm-ms-1', 0, 'VIDEO', 'h264', 0, 1, 0),
+                 ('rm-st-2a', 'rm-ms-2', 0, 'VIDEO', 'hevc', 0, 1, 0),
+                 ('rm-st-2b', 'rm-ms-2', 1, 'AUDIO', 'aac', 0, 1, 0),
+                 ('rm-st-2c', 'rm-ms-2', 2, 'SUBTITLE', 'subrip', 1, 0, 1);",
+        )
+        .execute(database.pool())
+        .await
+        .expect("media fixtures");
+        while database
+            .drain_catalog_items_incremental(100)
+            .await
+            .expect("drain")
+            > 0
+        {}
+
+        let ordered_ids = vec![
+            "rm-multi".to_owned(),
+            "rm-zero".to_owned(),
+            "rm-one".to_owned(),
+        ];
+        let rows = database
+            .read_model_rows_in_id_order(&ordered_ids)
+            .await
+            .expect("read model rows");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].item_id, "rm-multi");
+        assert_eq!(rows[0].source_relative_path.as_deref(), Some("multi.mkv"));
+        assert_eq!(rows[0].stream_id.as_deref(), Some("rm-st-2a"));
+        assert_eq!(rows[1].item_id, "rm-multi");
+        assert_eq!(rows[1].stream_id.as_deref(), Some("rm-st-2b"));
+        assert_eq!(rows[2].item_id, "rm-multi");
+        assert_eq!(rows[2].stream_id.as_deref(), Some("rm-st-2c"));
+        assert_eq!(rows[2].stream_is_external, Some(true));
+        assert_eq!(rows[2].stream_is_forced, Some(true));
+        assert_eq!(rows[3].item_id, "rm-zero");
+        assert_eq!(rows[3].source_id, None);
+        assert_eq!(rows[3].source_relative_path, None);
+        assert_eq!(rows[4].item_id, "rm-one");
+        assert_eq!(rows[4].source_relative_path.as_deref(), Some("one.mkv"));
+        assert_eq!(rows[4].stream_id.as_deref(), Some("rm-st-1"));
     }
 }
