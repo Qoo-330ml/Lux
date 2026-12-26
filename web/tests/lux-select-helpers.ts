@@ -1,7 +1,12 @@
 import { act } from "react";
 
 /** 只取最新打开的 listbox，避免其他测试残留的 portal 菜单干扰。 */
-function currentOptions(): HTMLElement[] {
+function currentOptions(trigger?: HTMLElement): HTMLElement[] {
+  const controlsId = trigger?.getAttribute("aria-controls");
+  const controlled = controlsId ? document.getElementById(controlsId) : null;
+  if (controlled) {
+    return [...controlled.querySelectorAll<HTMLElement>('[role="option"]')];
+  }
   const lists = [...document.querySelectorAll<HTMLElement>('[role="listbox"]')];
   const list = lists[lists.length - 1];
   if (!list) return [];
@@ -54,11 +59,13 @@ export async function chooseLuxOption(container: ParentNode, label: LuxSelectTar
   }
   const trigger = resolveTrigger(container, label);
   if (!trigger) throw new Error(`未找到 LuxSelect：${typeof label === "string" ? label : label.id}`);
-  await act(async () => {
-    trigger.click();
-    await Promise.resolve();
-  });
-  const options = currentOptions();
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+  }
+  const options = currentOptions(trigger);
   const exact = options.find((option) => option.textContent?.trim() === optionLabel);
   const target = exact ?? options.find((option) => option.textContent?.includes(optionLabel));
   if (!target) throw new Error(`未找到选项：${optionLabel}`);
@@ -74,15 +81,21 @@ export async function luxOptionValues(container: ParentNode, label: LuxSelectTar
   if (group) return radios(group).map((row) => row.dataset.value ?? "");
   const trigger = resolveTrigger(container, label);
   if (!trigger) throw new Error(`未找到 LuxSelect：${typeof label === "string" ? label : label.id}`);
-  await act(async () => {
-    trigger.click();
-    await Promise.resolve();
-  });
-  const values = currentOptions().map((option) => option.dataset.value ?? "");
-  await act(async () => {
-    trigger.click();
-    await Promise.resolve();
-  });
+  const wasOpen = trigger.getAttribute("aria-expanded") === "true";
+  if (!wasOpen) {
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+  }
+  const isNowOpen = trigger.getAttribute("aria-expanded") === "true";
+  const values = isNowOpen ? currentOptions(trigger).map((option) => option.dataset.value ?? "") : [];
+  if (!wasOpen && isNowOpen) {
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+  }
   return values;
 }
 
@@ -100,11 +113,13 @@ export async function chooseLuxOptionByValue(container: ParentNode, label: LuxSe
   }
   const trigger = resolveTrigger(container, label);
   if (!trigger) throw new Error(`未找到 LuxSelect：${typeof label === "string" ? label : label.id}`);
-  await act(async () => {
-    trigger.click();
-    await Promise.resolve();
-  });
-  const option = currentOptions().find((candidate) => candidate.dataset.value === value);
+  if (trigger.getAttribute("aria-expanded") !== "true") {
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+  }
+  const option = currentOptions(trigger).find((candidate) => candidate.dataset.value === value);
   if (!option) throw new Error(`未找到选项值：${value}`);
   await act(async () => {
     option.click();
@@ -126,18 +141,26 @@ export async function luxOptions(container: ParentNode, label: LuxSelectTarget):
   }
   const trigger = resolveTrigger(container, label);
   if (!trigger) throw new Error(`未找到 LuxSelect：${typeof label === "string" ? label : label.id}`);
-  await act(async () => {
-    trigger.click();
-    await Promise.resolve();
-  });
-  const items = currentOptions().map((option) => ({
-    value: option.dataset.value ?? "",
-    label: option.textContent?.trim() ?? "",
-    disabled: option.getAttribute("aria-disabled") === "true",
-  }));
-  await act(async () => {
-    trigger.click();
-    await Promise.resolve();
-  });
+  const wasOpen = trigger.getAttribute("aria-expanded") === "true";
+  if (!wasOpen) {
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+  }
+  const isNowOpen = trigger.getAttribute("aria-expanded") === "true";
+  const items = isNowOpen
+    ? currentOptions(trigger).map((option) => ({
+        value: option.dataset.value ?? "",
+        label: option.textContent?.trim() ?? "",
+        disabled: option.getAttribute("aria-disabled") === "true",
+      }))
+    : [];
+  if (!wasOpen && isNowOpen) {
+    await act(async () => {
+      trigger.click();
+      await Promise.resolve();
+    });
+  }
   return items;
 }

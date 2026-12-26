@@ -380,4 +380,102 @@ describe("HorizontalScrollRail", () => {
     expect(rail?.scrollLeft).toBe(400);
     expect(container.querySelector("[aria-label=\"向右滚动最近播放\"]")).toBeNull();
   });
+
+  it("observes dynamically added children with ResizeObserver and updates scroll edges for wide single items", async () => {
+    class ControlledResizeObserver implements ResizeObserver {
+      static instances: ControlledResizeObserver[] = [];
+      readonly targets = new Set<Element>();
+
+      constructor(private readonly callback: ResizeObserverCallback) {
+        ControlledResizeObserver.instances.push(this);
+      }
+
+      observe(target: Element) {
+        this.targets.add(target);
+      }
+
+      unobserve(target: Element) {
+        this.targets.delete(target);
+      }
+
+      disconnect() {
+        this.targets.clear();
+      }
+
+      trigger() {
+        this.callback([], this);
+      }
+    }
+
+    vi.stubGlobal("IntersectionObserver", ControlledIntersectionObserver);
+    vi.stubGlobal("ResizeObserver", ControlledResizeObserver);
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <HorizontalScrollRail ariaLabel="宽卡列表">
+          <div className="rail-content" key="v1">
+            <div className="wide-item">单项宽卡</div>
+          </div>
+        </HorizontalScrollRail>,
+      );
+    });
+
+    const rail = container.querySelector<HTMLDivElement>(".lux-horizontal-scroll-viewport")!;
+    const resizeObserver = ControlledResizeObserver.instances[0];
+    const intersectionObserver = ControlledIntersectionObserver.instances[0];
+    const wideItem = rail.querySelector(".wide-item")!;
+    expect(resizeObserver.targets.has(wideItem)).toBe(true);
+
+    // Replace children dynamically; MutationObserver must attach ResizeObserver to the new child.
+    await act(async () => {
+      root?.render(
+        <HorizontalScrollRail ariaLabel="宽卡列表">
+          <div className="rail-content" key="v2">
+            <div className="wide-item-v2">动态宽卡</div>
+          </div>
+        </HorizontalScrollRail>,
+      );
+    });
+    const dynamicItem = rail.querySelector(".wide-item-v2")!;
+    expect(resizeObserver.targets.has(wideItem)).toBe(false);
+    expect(resizeObserver.targets.has(dynamicItem)).toBe(true);
+
+    // Wide single item (width 600 inside 320 viewport): IO emits once at start, then scroll updates edges.
+    Object.defineProperty(rail, "clientWidth", { configurable: true, value: 320 });
+    Object.defineProperty(rail, "scrollWidth", { configurable: true, value: 600 });
+    Object.defineProperty(rail, "scrollLeft", { configurable: true, writable: true, value: 0 });
+
+    await act(async () => {
+      intersectionObserver.emit([
+        {
+          target: dynamicItem,
+          bounds: { left: 0, right: 600, top: 0, bottom: 100, width: 600, height: 100 },
+          rootBounds: { left: 0, right: 320, top: 0, bottom: 100, width: 320, height: 100 },
+        },
+      ]);
+    });
+    expect(container.querySelector('[aria-label="向右滚动宽卡列表"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="向左滚动宽卡列表"]')).toBeNull();
+
+    // Scroll into middle: IO would not cross threshold 0 or 1, so the wide-item scroll fallback updates arrows.
+    rail.scrollLeft = 140;
+    await act(async () => {
+      rail.dispatchEvent(new Event("scroll"));
+      await nextFrame();
+    });
+    expect(container.querySelector('[aria-label="向左滚动宽卡列表"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="向右滚动宽卡列表"]')).not.toBeNull();
+
+    // Scroll to the end: right arrow disappears.
+    rail.scrollLeft = 280;
+    await act(async () => {
+      rail.dispatchEvent(new Event("scroll"));
+      await nextFrame();
+    });
+    expect(container.querySelector('[aria-label="向左滚动宽卡列表"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="向右滚动宽卡列表"]')).toBeNull();
+  });
 });

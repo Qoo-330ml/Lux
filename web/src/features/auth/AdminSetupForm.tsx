@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api } from "../../lib/api/client";
+import { ApiError, api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { LuxLogo } from "../../components/LuxLogo";
 import type { LibraryKind } from "../../lib/api/types";
@@ -34,6 +34,22 @@ export function AdminSetupForm({ onRestarting }: { onRestarting?: () => void } =
       queryClient.setQueryData(queryKeys.setup, { initialized: true });
       queryClient.removeQueries({ queryKey: queryKeys.me });
       navigate("/login", { replace: true });
+    },
+    onError: (error) => {
+      if (!(error instanceof ApiError)) return;
+      if (error.code === "SETUP_ALREADY_COMPLETED" || (error.status === 409 && error.code === "UNKNOWN")) {
+        queryClient.setQueryData(queryKeys.setup, { initialized: true });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.setup });
+        queryClient.removeQueries({ queryKey: queryKeys.me });
+        navigate("/login", { replace: true });
+        return;
+      }
+      if (
+        error.code === "DATABASE_CONFIGURATION_REQUIRED"
+        || error.code === "DATABASE_RESTART_REQUIRED"
+      ) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.setupDatabase });
+      }
     },
   });
 

@@ -25,6 +25,7 @@
   color: inherit;
 }
 
+.lux-button-danger,
 [data-lux-control$="button"].lux-button-danger {
   border-color: transparent;
   color: #ffffff;
@@ -32,8 +33,24 @@
   box-shadow: 0 4px 14px color-mix(in srgb, #c9342c 30%, transparent);
 }
 
+.lux-button-danger:hover:not(:disabled),
+.lux-button-danger:focus-visible,
 [data-lux-control$="button"].lux-button-danger:hover:not(:disabled),
 [data-lux-control$="button"].lux-button-danger:focus-visible {
+  border-color: transparent;
+  color: #ffffff;
+  background: #b12a22;
+}
+
+html[data-lux-theme="light"] .lux-button-danger {
+  border-color: transparent;
+  color: #ffffff;
+  background: #c9342c;
+  box-shadow: 0 4px 14px color-mix(in srgb, #c9342c 24%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-button-danger:hover:not(:disabled),
+html[data-lux-theme="light"] .lux-button-danger:focus-visible {
   border-color: transparent;
   color: #ffffff;
   background: #b12a22;

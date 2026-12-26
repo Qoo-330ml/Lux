@@ -379,6 +379,58 @@ describe("realtime visibility and network", () => {
     harness.socket.stop();
   });
 
+  it("respects remaining exponential backoff when the tab resumes before nextRetryAt", () => {
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    const harness = createHarness();
+    harness.socket.start();
+    // Grow backoff: attempt 0 -> 500ms, attempt 1 -> 1000ms, attempt 2 -> 2000ms.
+    connect(harness).close(1006);
+    act(() => vi.advanceTimersByTime(500));
+    FakeWebSocket.last()?.serverClose(1006);
+    act(() => vi.advanceTimersByTime(1000));
+    FakeWebSocket.last()?.serverClose(1006);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+
+    // Hide 400ms into the 2000ms wait and resume 300ms later (1300ms remaining).
+    act(() => vi.advanceTimersByTime(400));
+    restoreVisibility = setDocumentHidden(true);
+    act(() => dispatchVisibilityChange());
+    act(() => vi.advanceTimersByTime(300));
+    restoreVisibility();
+    restoreVisibility = null;
+    act(() => dispatchVisibilityChange());
+
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    act(() => vi.advanceTimersByTime(1299));
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    act(() => vi.advanceTimersByTime(1));
+    expect(FakeWebSocket.instances).toHaveLength(4);
+    harness.socket.stop();
+  });
+
+  it("respects the 5s restart grace window across visibility toggles after 1001", () => {
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    const harness = createHarness();
+    harness.socket.start();
+    connect(harness).close(1001);
+
+    // Rapid hide/show 1s after a server restart close must still wait the remaining 4s.
+    act(() => vi.advanceTimersByTime(500));
+    restoreVisibility = setDocumentHidden(true);
+    act(() => dispatchVisibilityChange());
+    act(() => vi.advanceTimersByTime(500));
+    restoreVisibility();
+    restoreVisibility = null;
+    act(() => dispatchVisibilityChange());
+
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    act(() => vi.advanceTimersByTime(3999));
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    act(() => vi.advanceTimersByTime(1));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    harness.socket.stop();
+  });
+
   it("keeps an open connection while hidden and does not duplicate the retry", () => {
     const harness = createHarness();
     harness.socket.start();

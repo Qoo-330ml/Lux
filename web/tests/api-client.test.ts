@@ -2286,6 +2286,39 @@ describe("LuxApiClient", () => {
     }
   });
 
+  it("prefers a fresh lux_csrf cookie over a stale in-memory token when storage is empty or blocked", async () => {
+    const headers: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === "/api/v1/auth/login") {
+        return new Response(JSON.stringify({ user: { id: "user-1" }, csrfToken: "stale-memory-token" }), { status: 200 });
+      }
+      headers.push((init?.headers as Headers).get("X-CSRF-Token") ?? "");
+      return new Response(null, { status: 204 });
+    });
+    const cookieDocument = installCookieDocument("");
+    const storage = installLocalStorage(null);
+    try {
+      const client = new LuxApiClient();
+      await client.login("user", "password");
+      // Simulate localStorage cleared/unavailable while another tab refreshed the shared cookie.
+      storage.restore();
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem() { throw new Error("storage blocked"); },
+          setItem() { throw new Error("storage blocked"); },
+          removeItem() { throw new Error("storage blocked"); },
+        },
+      });
+      document.cookie = "lux_csrf=fresh-cookie-token";
+      await client.setFavorite("item-1", true);
+      expect(headers).toEqual(["fresh-cookie-token"]);
+    } finally {
+      storage.restore();
+      cookieDocument.restore();
+    }
+  });
+
   it("uses the stored CSRF token when a proxy leaves only the session cookie", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const path = String(input);

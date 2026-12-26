@@ -89,7 +89,7 @@ describe("account settings", () => {
       audioLanguage: input.audioLanguage,
       subtitleLanguage: input.subtitleLanguage,
       autoPlayNextEpisode: input.autoPlayNextEpisode,
-      libraryOrder: input.libraryOrder,
+      libraryOrder: input.libraryOrder ?? [],
       playedPercent: input.playedPercent,
       version: input.expectedVersion + 1,
       updatedAt: 1_792_382_400,
@@ -1328,5 +1328,38 @@ describe("account settings", () => {
       expectedVersion: 5,
       accentColor: "mint",
     });
+  });
+
+  it("omits libraryOrder from non-order account preference updates so stale/deleted library IDs do not cause 400 errors", async () => {
+    vi.mocked(api.accountPreferences).mockResolvedValueOnce({
+      ...defaultServerPreferences,
+      libraryOrder: ["deleted-library-id", "movies"],
+      version: 4,
+      updatedAt: 1_792_382_400,
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AccountPage user={user} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await waitForPreferencesLoaded();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="切换到浅色模式"]')?.click();
+    });
+    await waitForPreferenceUpdateCalls(1);
+
+    const payload = vi.mocked(api.updateAccountPreferences).mock.calls[0]?.[0];
+    expect(payload).toMatchObject({
+      expectedVersion: 4,
+      theme: "light",
+    });
+    expect(payload).not.toHaveProperty("libraryOrder");
   });
 });

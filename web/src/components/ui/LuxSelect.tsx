@@ -67,6 +67,7 @@ export function LuxSelect(props: LuxSelectProps) {
   const [menuPosition, setMenuPosition] = useState<CSSProperties>();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const resolvedActiveIndex = open ? resolveActiveIndex(options, activeIndex, initialActiveIndex) : -1;
 
   const updateMenuPosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -77,23 +78,46 @@ export function LuxSelect(props: LuxSelectProps) {
     const viewportHeight = visualViewport?.height ?? window.innerHeight;
     const viewportOffsetLeft = visualViewport?.offsetLeft ?? 0;
     const viewportOffsetTop = visualViewport?.offsetTop ?? 0;
-    const menuHeight = Math.min(260, Math.max(42, options.length * 40 + 10), Math.max(42, viewportHeight - 16));
+    const maxAllowedHeight = Math.min(260, Math.max(42, viewportHeight - 16));
+    const estimatedHeight = Math.min(maxAllowedHeight, Math.max(46, options.length * 36 + 14));
+    const menuEl = menuRef.current;
+    let measuredHeight = 0;
+    if (menuEl) {
+      const rectHeight = menuEl.getBoundingClientRect().height;
+      const borderY = menuEl.offsetHeight > 0 ? Math.max(0, menuEl.offsetHeight - menuEl.clientHeight) : 2;
+      const naturalHeight = menuEl.scrollHeight > 0 ? menuEl.scrollHeight + borderY : rectHeight;
+      measuredHeight = Math.ceil(naturalHeight);
+    }
+    const desiredHeight = Math.min(maxAllowedHeight, measuredHeight > 0 ? measuredHeight : estimatedHeight);
     const visibleTop = viewportOffsetTop + 8;
     const visibleBottom = viewportOffsetTop + viewportHeight - 8;
-    const openUpwards = visibleBottom - rect.bottom < menuHeight + 12 && rect.top - visibleTop > menuHeight + 12;
+    const spaceBelow = Math.max(0, visibleBottom - rect.bottom - 6);
+    const spaceAbove = Math.max(0, rect.top - visibleTop - 6);
+    const openUpwards = spaceBelow < desiredHeight && spaceAbove > spaceBelow;
+    const availableHeight = openUpwards ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(42, Math.min(maxAllowedHeight, availableHeight));
+    const effectiveHeight = Math.min(desiredHeight, maxHeight);
     const width = Math.min(Math.max(rect.width, 160), Math.max(160, viewportWidth - 16));
     const minLeft = viewportOffsetLeft + 8;
     const maxLeft = viewportOffsetLeft + Math.max(8, viewportWidth - width - 8);
     const left = Math.min(Math.max(minLeft, rect.left), maxLeft);
     const top = openUpwards
-      ? Math.max(visibleTop, rect.top - menuHeight - 6)
-      : Math.min(rect.bottom + 6, Math.max(visibleTop, visibleBottom - menuHeight));
-    setMenuPosition({
-      top,
-      left,
-      width,
-      maxHeight: menuHeight,
-    });
+      ? Math.max(visibleTop, rect.top - effectiveHeight - 6)
+      : Math.min(rect.bottom + 6, Math.max(visibleTop, visibleBottom - effectiveHeight));
+    setMenuPosition((prev) => (
+      prev
+      && prev.top === top
+      && prev.left === left
+      && prev.width === width
+      && prev.maxHeight === maxHeight
+        ? prev
+        : {
+            top,
+            left,
+            width,
+            maxHeight,
+          }
+    ));
   }, [options.length]);
 
   useLayoutEffect(() => {
@@ -111,7 +135,7 @@ export function LuxSelect(props: LuxSelectProps) {
       visualViewport?.removeEventListener("resize", handleViewportChange);
       visualViewport?.removeEventListener("scroll", handleViewportChange);
     };
-  }, [open, updateMenuPosition]);
+  }, [open, options, updateMenuPosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -138,11 +162,17 @@ export function LuxSelect(props: LuxSelectProps) {
   }, [isMissingRequired, touchedInvalid]);
 
   useEffect(() => {
-    if (!open || !options[activeIndex]?.disabled) {
-      return;
+    if (!open) return;
+    if (resolvedActiveIndex !== activeIndex) {
+      setActiveIndex(resolvedActiveIndex);
     }
-    setActiveIndex(findEnabledIndex(options, activeIndex, 1));
-  }, [activeIndex, open, options]);
+  }, [activeIndex, open, resolvedActiveIndex]);
+
+  useEffect(() => {
+    if (!open || resolvedActiveIndex < 0) return;
+    const option = menuRef.current?.children[resolvedActiveIndex] as HTMLElement | undefined;
+    option?.scrollIntoView?.({ block: "nearest" });
+  }, [open, resolvedActiveIndex]);
 
   const openMenu = () => {
     if (disabled) return;
@@ -174,18 +204,23 @@ export function LuxSelect(props: LuxSelectProps) {
     }
     if (!open) return;
 
-    if (event.key === "Escape" || event.key === "Tab") {
+    if (event.key === "Escape") {
       event.preventDefault();
-      if (event.key === "Escape") {
-        event.stopPropagation();
-      }
+      event.stopPropagation();
+      setOpen(false);
+      return;
+    }
+    if (event.key === "Tab") {
       setOpen(false);
       return;
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const direction = event.key === "ArrowDown" ? 1 : -1;
-      setActiveIndex(findEnabledIndex(options, activeIndex + direction, direction));
+      const start = resolvedActiveIndex < 0
+        ? (direction === 1 ? 0 : options.length - 1)
+        : resolvedActiveIndex + direction;
+      setActiveIndex(findEnabledIndex(options, start, direction));
       return;
     }
     if (event.key === "Home" || event.key === "End") {
@@ -195,7 +230,7 @@ export function LuxSelect(props: LuxSelectProps) {
     }
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      selectOption(activeIndex);
+      selectOption(resolvedActiveIndex);
     }
   };
 
@@ -217,11 +252,12 @@ export function LuxSelect(props: LuxSelectProps) {
       role="listbox"
       aria-multiselectable={multiple || undefined}
       aria-label={ariaLabelledBy ? undefined : ariaLabel}
+      aria-labelledby={ariaLabelledBy}
       style={menuPosition}
     >
       {options.map((option, index) => {
         const selected = selectedValues.includes(option.value);
-        const active = index === activeIndex;
+        const active = index === resolvedActiveIndex;
         return (
           <button
             className={active ? "lux-select-option is-active" : "lux-select-option"}
@@ -229,6 +265,7 @@ export function LuxSelect(props: LuxSelectProps) {
             id={`${listboxId}-option-${index}`}
             type="button"
             role="option"
+            tabIndex={-1}
             aria-selected={selected}
             aria-disabled={option.disabled || undefined}
             data-value={option.value}
@@ -256,8 +293,8 @@ export function LuxSelect(props: LuxSelectProps) {
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listboxId}
-        aria-activedescendant={open && activeIndex >= 0 ? `${listboxId}-option-${activeIndex}` : undefined}
+        aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={open && resolvedActiveIndex >= 0 ? `${listboxId}-option-${resolvedActiveIndex}` : undefined}
         aria-required={required || undefined}
         aria-invalid={showInvalid ? "true" : undefined}
         aria-label={ariaLabel}
@@ -290,6 +327,24 @@ export function LuxSelect(props: LuxSelectProps) {
       {typeof document === "undefined" || !menu ? null : createPortal(menu, document.body)}
     </div>
   );
+}
+
+function resolveActiveIndex(
+  options: readonly LuxSelectOption[],
+  activeIndex: number,
+  fallbackIndex: number,
+) {
+  if (!options.length) return -1;
+  if (activeIndex >= 0 && activeIndex < options.length && !options[activeIndex]?.disabled) {
+    return activeIndex;
+  }
+  if (activeIndex >= options.length) {
+    return findEnabledIndex(options, options.length - 1, -1);
+  }
+  if (activeIndex >= 0) {
+    return findEnabledIndex(options, activeIndex, 1);
+  }
+  return fallbackIndex;
 }
 
 function findEnabledIndex(options: readonly LuxSelectOption[], start: number, direction: 1 | -1) {

@@ -18,8 +18,12 @@ import {
   setKnownAccountPreferencesVersion,
 } from "../preferences-coordinator";
 
-function accountPreferencesUpdateFor(settings: AccountSettings, expectedVersion: number): AccountPreferencesUpdate {
-  return {
+function accountPreferencesUpdateFor(
+  settings: AccountSettings,
+  expectedVersion: number,
+  includeLibraryOrder: boolean,
+): AccountPreferencesUpdate {
+  const update: Omit<AccountPreferencesUpdate, "libraryOrder"> & { libraryOrder?: string[] } = {
     expectedVersion,
     theme: settings.theme,
     accentColor: settings.accentColor,
@@ -28,16 +32,19 @@ function accountPreferencesUpdateFor(settings: AccountSettings, expectedVersion:
     audioLanguage: settings.audioLanguage,
     subtitleLanguage: settings.subtitleLanguage,
     autoPlayNextEpisode: settings.autoPlayNextEpisode,
-    libraryOrder: settings.libraryOrder,
     playedPercent: settings.playedPercent,
   };
+  if (includeLibraryOrder) {
+    update.libraryOrder = settings.libraryOrder;
+  }
+  return update as AccountPreferencesUpdate;
 }
 
 function accountSettingsFromPreferences(preferences: AccountPreferences): AccountSettings {
   return {
     theme: preferences.theme,
     accentColor: preferences.accentColor,
-    libraryOrder: preferences.libraryOrder,
+    libraryOrder: Array.isArray(preferences.libraryOrder) ? preferences.libraryOrder : [],
     showMediaLibraries: preferences.showMediaLibraries,
     showContinueWatching: preferences.showContinueWatching,
     audioLanguage: preferences.audioLanguage,
@@ -104,7 +111,10 @@ export function useAccountPreferencesSync(
       const cached = queryClient.getQueryData<AccountPreferences>(queryKeys.accountPreferences(userId));
       const base = cached ? accountSettingsFromPreferences(cached) : settingsRef.current;
       const snapshot = { ...base, ...patch };
-      const saved = await api.updateAccountPreferences(accountPreferencesUpdateFor(snapshot, expectedVersion));
+      const includeLibraryOrder = Object.prototype.hasOwnProperty.call(patch, "libraryOrder");
+      const saved = await api.updateAccountPreferences(
+        accountPreferencesUpdateFor(snapshot, expectedVersion, includeLibraryOrder),
+      );
       setPreferencesVersion(saved.version);
       queryClient.setQueryData(queryKeys.accountPreferences(userId), saved);
       const syncedSettings = accountSettingsFromPreferences(saved);

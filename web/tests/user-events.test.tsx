@@ -359,3 +359,41 @@ it("checks the session once after five consecutive abnormal closes", async () =>
   await advance(5 * 60_000);
   expect(FakeWebSocket.instances).toHaveLength(5);
 });
+
+it("cancels delayed pendingRefreshes follow-up invalidations after unmount", async () => {
+  let resolveInFlight!: (value: { items: string[] }) => void;
+  const fetchSpy = vi.fn(() => new Promise<{ items: string[] }>((resolve) => {
+    resolveInFlight = resolve;
+  }));
+  const queryKey = queryKeys.homeContinueWatching;
+  client.setQueryData(queryKey, { items: ["initial"] });
+  const inFlightPromise = client.fetchQuery({ queryKey, queryFn: fetchSpy });
+
+  renderShell();
+  markReady();
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+
+  // Trigger a progress invalidation while `homeContinueWatching` is actively fetching.
+  act(() => socket().message({ type: "invalidate", channel: "user", scope: "progress" }));
+  const callsBeforeUnmount = invalidateSpy.mock.calls.filter(
+    ([options]) => JSON.stringify((options as { queryKey: unknown }).queryKey) === JSON.stringify(queryKey),
+  ).length;
+  expect(callsBeforeUnmount).toBe(1);
+
+  // Unmount before the in-flight fetch finishes (simulating logout or account switch).
+  act(() => root.unmount());
+
+  // Resolve the in-flight fetch; the queued `.finally()` follow-up invalidation must NOT fire.
+  await act(async () => {
+    resolveInFlight({ items: ["updated"] });
+    await inFlightPromise;
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  const callsAfterUnmount = invalidateSpy.mock.calls.filter(
+    ([options]) => JSON.stringify((options as { queryKey: unknown }).queryKey) === JSON.stringify(queryKey),
+  ).length;
+  expect(callsAfterUnmount).toBe(1);
+  expect(fetchSpy).toHaveBeenCalledTimes(1);
+});

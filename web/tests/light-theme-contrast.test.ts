@@ -158,9 +158,12 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-operations-log-row.is-warn .lux-operations-log-level")).toContain("color: var(--lux-status-warning)");
     expect(lightThemeRule(".lux-operations-log-row.is-error .lux-operations-log-level")).toContain("color: var(--lux-status-danger)");
     expect(lightThemeRule(".status-running")).toContain("color: var(--lux-status-active)");
+    expect(lightThemeRule(".status-queued")).toContain("color: var(--lux-status-active)");
     expect(lightThemeRule(".status-completed")).toContain("color: var(--lux-status-success)");
     expect(lightThemeRule(".status-completed-with-issues")).toContain("color: var(--lux-status-warning)");
     expect(lightThemeRule(".status-failed")).toContain("color: var(--lux-status-danger)");
+    expect(lightThemeRule(".status-cancelled")).toContain("color: var(--lux-muted)");
+    expect(lightThemeRule(".status-cancelled")).toContain("background: rgba(28,28,34,.07)");
     expect(lightThemeRule(".lux-user-badge.is-ok")).toContain("color: var(--lux-status-success)");
     expect(lightThemeRule(".lux-user-badge.is-warn")).toContain("color: var(--lux-status-warning)");
     expect(lightThemeRule(".lux-notification-result")).toContain("color: var(--lux-status-success)");
@@ -174,7 +177,9 @@ describe("light theme contrast", () => {
     expect(cssRule(":root")).toContain("--lux-success: var(--lux-status-success)");
 
     expect(cssRule(".lux-delete-dialog-body p")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-button-danger")).toContain("background: #a13d53");
+    expect(lightThemeRule(".lux-button-danger")).toContain("background: #c9342c");
+    expect(contrastRatio("#ffffff", "#c9342c")).toBeGreaterThanOrEqual(4.5);
+    expect(stylesheet).not.toContain("#a13d53");
     expect(cssRule(".lux-subtitle-option:hover")).toContain("color: var(--lux-text)");
     expect(cssRule(".lux-subtitle-option.is-active")).toContain("color: var(--lux-text)");
     expect(cssRule('.lux-subtitle-form input[type="text"], .lux-subtitle-form input:not([type])')).toContain(
@@ -216,14 +221,24 @@ describe("light theme contrast", () => {
     expect(usersPage).not.toContain("var(--lux-danger, #ee9eaa)");
   });
 
-  it("uses light gradients for loading skeletons", () => {
+  it("uses light gradients with preserved shimmer sizing for loading skeletons", () => {
     const skeleton = lightThemeRule(".lux-skeleton-block");
     expect(skeleton).toContain("background: linear-gradient(");
+    expect(skeleton).toContain("background-size: 200% 100%");
     expect(skeleton).not.toContain("#101014");
     expect(lightThemeRule(".lux-skeleton-row")).toContain("background: linear-gradient(");
+    expect(lightThemeRule(".lux-skeleton-row")).toContain("background-size: 200% 100%");
     expect(lightThemeRule(".lux-skeleton-line")).toContain("background: linear-gradient(");
     expect(lightThemeRule(".lux-library-page-skeleton-card")).toContain("background: linear-gradient(");
+    expect(lightThemeRule(".lux-library-page-skeleton-card")).toContain("background-size: 200% 100%");
     expect(lightThemeRule(".lux-library-page-skeleton-card")).not.toContain("#101014");
+  });
+
+  it("provides global fallbacks for page-scoped tokens and excludes checkboxes/radios from light setting-field inputs", () => {
+    expect(cssRule(".lux-setting-divider")).toContain("var(--lux-settings-line, var(--lux-hairline))");
+    expect(cssRule(".lux-library-advanced-panel")).toContain("var(--lux-library-muted, var(--lux-muted))");
+    expect(lightThemeRule('.lux-setting-field input:not([type="checkbox"]):not([type="radio"])')).toContain("background: rgba(28,28,34,.035)");
+    expect(stylesheet).not.toMatch(/html\[data-lux-theme="light"\] \.lux-setting-field input(?::focus)?\s*[,{]/);
   });
 
   it("uses light surfaces for missing media and library covers", () => {

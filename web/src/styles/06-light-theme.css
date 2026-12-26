@@ -74,6 +74,7 @@ html[data-lux-theme="light"] .lux-page-state h1 { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .status-running,
 html[data-lux-theme="light"] .status-pending,
+html[data-lux-theme="light"] .status-queued,
 html[data-lux-theme="light"] .status-postprocessing,
 html[data-lux-theme="light"] .status-deferred { color: var(--lux-status-active); background: rgba(91,69,143,.09); }
 
@@ -83,10 +84,12 @@ html[data-lux-theme="light"] .status-completed-with-issues { color: var(--lux-st
 
 html[data-lux-theme="light"] .status-failed { color: var(--lux-status-danger); background: rgba(161,61,83,.08); }
 
+html[data-lux-theme="light"] .status-cancelled { color: var(--lux-muted); background: rgba(28,28,34,.07); }
+
 html[data-lux-theme="light"] .lux-skeleton-block,
 html[data-lux-theme="light"] .lux-skeleton-row,
 html[data-lux-theme="light"] .lux-skeleton-line,
-html[data-lux-theme="light"] .lux-library-page-skeleton-card { background: linear-gradient(100deg, rgba(28,28,34,.045) 25%, rgba(28,28,34,.09) 50%, rgba(28,28,34,.045) 75%); }
+html[data-lux-theme="light"] .lux-library-page-skeleton-card { background: linear-gradient(100deg, rgba(28,28,34,.045) 25%, rgba(28,28,34,.09) 50%, rgba(28,28,34,.045) 75%); background-size: 200% 100%; }
 
 html[data-lux-theme="light"] .lux-media-placeholder { color: var(--lux-muted); background: radial-gradient(circle at 50% 22%, rgba(28,28,34,.07), transparent 44%), linear-gradient(145deg, #f1f0ee, #e5e4e2); }
 
@@ -118,9 +121,9 @@ html[data-lux-theme="light"] .lux-app.is-immersive-route .lux-header:not(.is-scr
 html[data-lux-theme="light"] .lux-app.is-immersive-route .lux-header:not(.is-scrolled) .lux-icon-button:hover,
 html[data-lux-theme="light"] .lux-app.is-immersive-route .lux-header:not(.is-scrolled) .lux-user-button:hover { background: rgba(14,14,18,.52); }
 
-html[data-lux-theme="light"] .lux-setting-field input, html[data-lux-theme="light"] .lux-setting-field select { background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-setting-field input:not([type="checkbox"]):not([type="radio"]), html[data-lux-theme="light"] .lux-setting-field select { background: rgba(28,28,34,.035); }
 
-html[data-lux-theme="light"] .lux-setting-field input:focus, html[data-lux-theme="light"] .lux-setting-field select:focus { border-color: rgba(28,28,34,.38); box-shadow: 0 0 0 3px rgba(28,28,34,.06); }
+html[data-lux-theme="light"] .lux-setting-field input:not([type="checkbox"]):not([type="radio"]):focus, html[data-lux-theme="light"] .lux-setting-field select:focus { border-color: rgba(28,28,34,.38); box-shadow: 0 0 0 3px rgba(28,28,34,.06); }
 
 
 /* Light mode keeps the artwork visible with a pale tinted reading layer instead of black fades. */

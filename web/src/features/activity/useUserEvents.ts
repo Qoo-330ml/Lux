@@ -17,7 +17,10 @@ export function useUserEvents() {
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>(realtimeConnectionState);
   const pendingRefreshes = useRef(new Set<string>());
   const hadConnectionError = useRef(false);
+  const mountedRef = useRef(true);
+  const mountGenerationRef = useRef(0);
   const refreshQueries = useCallback((queryKey: QueryKey) => {
+    if (!mountedRef.current) return;
     const queries = queryClient.getQueryCache().findAll({ queryKey });
     if (!queries.length) {
       void queryClient.invalidateQueries({
@@ -33,9 +36,11 @@ export function useUserEvents() {
       } else if (query.state.fetchStatus === "fetching") {
         if (pendingRefreshes.current.has(query.queryHash)) continue;
         pendingRefreshes.current.add(query.queryHash);
+        const generation = mountGenerationRef.current;
         void queryClient
           .invalidateQueries(filters, { cancelRefetch: false })
           .finally(() => {
+            if (!mountedRef.current || mountGenerationRef.current !== generation) return;
             pendingRefreshes.current.delete(query.queryHash);
             const current = queryClient.getQueryCache().find({
               queryKey: query.queryKey,
@@ -52,7 +57,12 @@ export function useUserEvents() {
   }, [queryClient]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const generation = ++mountGenerationRef.current;
+    const pending = pendingRefreshes.current;
+
     const invalidate = (event: UserEvent) => {
+      if (!mountedRef.current || mountGenerationRef.current !== generation) return;
       // Progress ticks only move the user's resume pointer and the playing
       // item's playback state; refreshing the whole media surface for every
       // 10s report is what the server-side per-user filtering exists to avoid.
@@ -101,11 +111,22 @@ export function useUserEvents() {
       onConnectionFailure: () => {
         hadConnectionError.current = true;
       },
-      onStateChange: setConnectionState,
+      onStateChange: (state) => {
+        if (mountedRef.current && mountGenerationRef.current === generation) {
+          setConnectionState(state);
+        }
+      },
     });
     // A sibling subscriber may already own a connected socket when this hook mounts.
     setConnectionState(realtimeConnectionState());
-    return unsubscribe;
+    return () => {
+      if (mountGenerationRef.current === generation) {
+        mountedRef.current = false;
+        mountGenerationRef.current += 1;
+        pending.clear();
+      }
+      unsubscribe();
+    };
   }, [refreshQueries, queryClient]);
 
   return connectionState;

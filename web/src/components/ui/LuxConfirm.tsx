@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { LuxButton } from "./LuxButton";
 import { LuxDialog } from "./LuxDialog";
 
@@ -16,6 +16,7 @@ export type LuxConfirmOptions = {
 export type LuxConfirmInput = string | LuxConfirmOptions;
 
 type LuxConfirmRequest = {
+  id: number;
   title: string;
   description?: string;
   confirmLabel: string;
@@ -39,10 +40,17 @@ function normalize(input: LuxConfirmInput): LuxConfirmOptions {
 export function LuxConfirmProvider({ children }: { children: ReactNode }) {
   const [request, setRequest] = useState<LuxConfirmRequest | null>(null);
   const requestRef = useRef<LuxConfirmRequest | null>(null);
+  const nextRequestIdRef = useRef(0);
+  const openerFocusRef = useRef<Element | null>(null);
 
   const confirm = useCallback<LuxConfirmFn>((input) => new Promise<boolean>((resolve) => {
     const options = normalize(input);
+    const pending = requestRef.current;
+    if (!pending && typeof document !== "undefined") {
+      openerFocusRef.current = document.activeElement;
+    }
     const next: LuxConfirmRequest = {
+      id: ++nextRequestIdRef.current,
       title: options.title,
       description: options.description,
       confirmLabel: options.confirmLabel ?? "确定",
@@ -50,7 +58,6 @@ export function LuxConfirmProvider({ children }: { children: ReactNode }) {
       tone: options.tone ?? "primary",
       resolve,
     };
-    const pending = requestRef.current;
     requestRef.current = next;
     setRequest(next);
     if (pending) {
@@ -65,6 +72,20 @@ export function LuxConfirmProvider({ children }: { children: ReactNode }) {
     current?.resolve(accepted);
   }, []);
 
+  useEffect(() => {
+    if (request !== null) return;
+    const opener = openerFocusRef.current;
+    openerFocusRef.current = null;
+    if (
+      opener instanceof HTMLElement
+      && opener.isConnected
+      && typeof document !== "undefined"
+      && (!document.activeElement || document.activeElement === document.body)
+    ) {
+      opener.focus();
+    }
+  }, [request]);
+
   const value = useMemo(() => confirm, [confirm]);
 
   return (
@@ -72,6 +93,7 @@ export function LuxConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       {request ? (
         <LuxDialog
+          key={request.id}
           role="alertdialog"
           title={request.title}
           description={request.description}
@@ -80,8 +102,18 @@ export function LuxConfirmProvider({ children }: { children: ReactNode }) {
           className="lux-confirm"
           footer={
             <>
-              <LuxButton tone="secondary" onClick={() => settle(false)}>{request.cancelLabel}</LuxButton>
-              <LuxButton tone={request.tone === "danger" ? "danger" : "primary"} onClick={() => settle(true)} autoFocus>
+              <LuxButton
+                tone="secondary"
+                onClick={() => settle(false)}
+                autoFocus={request.tone === "danger"}
+              >
+                {request.cancelLabel}
+              </LuxButton>
+              <LuxButton
+                tone={request.tone === "danger" ? "danger" : "primary"}
+                onClick={() => settle(true)}
+                autoFocus={request.tone !== "danger"}
+              >
                 {request.confirmLabel}
               </LuxButton>
             </>

@@ -114,7 +114,8 @@ function readCookie(name: string): string {
   if (typeof document === "undefined") return "";
   try {
     const value = document.cookie
-      .split("; ")
+      .split(";")
+      .map((part) => part.trim())
       .find((part) => part.startsWith(`${name}=`));
     return value ? decodeURIComponent(value.slice(name.length + 1)) : "";
   } catch {
@@ -159,7 +160,7 @@ export function writeStoredCsrfToken(value: string | null) {
 }
 
 function readCsrfToken(): string {
-  return readStoredCsrfToken() || inMemoryCsrfToken || readCookie(csrfCookie);
+  return readStoredCsrfToken() || readCookie(csrfCookie) || inMemoryCsrfToken;
 }
 
 async function readJson<T>(response: Response): Promise<T | undefined> {

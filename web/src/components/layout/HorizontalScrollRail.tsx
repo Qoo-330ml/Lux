@@ -59,6 +59,10 @@ export function HorizontalScrollRail({ ariaLabel, children, className }: Horizon
     let animationFrame = 0;
     let firstTarget: Element | null = null;
     let lastTarget: Element | null = null;
+    let firstIsWide = false;
+    let lastIsWide = false;
+    let scrollListenerAttached = false;
+    const resizeTargets = new Set<Element>();
     let intersectionObserver: IntersectionObserver | undefined;
     let resizeObserver: ResizeObserver | undefined;
     let mutationObserver: MutationObserver | undefined;
@@ -71,8 +75,44 @@ export function HorizontalScrollRail({ ariaLabel, children, className }: Horizon
       if (animationFrame) return;
       animationFrame = requestFrame(() => {
         animationFrame = 0;
+        if (intersectionObserver && rail.clientWidth === 0 && rail.scrollWidth === 0 && (firstTarget || lastTarget)) {
+          return;
+        }
         setScrollStateIfChanged(scrollStateFromMetrics(rail));
       });
+    };
+
+    const syncScrollListener = () => {
+      const needsScrollFallback = !intersectionObserver || firstIsWide || lastIsWide;
+      if (needsScrollFallback && !scrollListenerAttached) {
+        rail.addEventListener("scroll", scheduleMetricUpdate, { passive: true });
+        scrollListenerAttached = true;
+      } else if (!needsScrollFallback && scrollListenerAttached) {
+        rail.removeEventListener("scroll", scheduleMetricUpdate);
+        scrollListenerAttached = false;
+      }
+    };
+
+    const syncResizeTargets = () => {
+      if (!resizeObserver) return;
+      const desired = new Set<Element>([rail]);
+      for (const child of rail.children) desired.add(child);
+      const edges = edgeItemsFor(rail);
+      if (edges.first) desired.add(edges.first);
+      if (edges.last) desired.add(edges.last);
+
+      for (const existing of resizeTargets) {
+        if (!desired.has(existing)) {
+          resizeObserver.unobserve(existing);
+          resizeTargets.delete(existing);
+        }
+      }
+      for (const target of desired) {
+        if (!resizeTargets.has(target)) {
+          resizeObserver.observe(target);
+          resizeTargets.add(target);
+        }
+      }
     };
 
     const observeEdges = (refresh = false) => {
@@ -87,8 +127,11 @@ export function HorizontalScrollRail({ ariaLabel, children, className }: Horizon
 
         firstTarget = next.first;
         lastTarget = next.last;
+        if (firstTarget !== previousFirst) firstIsWide = false;
+        if (lastTarget !== previousLast) lastIsWide = false;
         if (firstTarget) intersectionObserver.observe(firstTarget);
         if (lastTarget && lastTarget !== firstTarget) intersectionObserver.observe(lastTarget);
+        syncScrollListener();
       }
 
       if (!firstTarget && !lastTarget) scheduleMetricUpdate();
@@ -106,31 +149,42 @@ export function HorizontalScrollRail({ ariaLabel, children, className }: Horizon
               continue;
             }
 
+            const isWide = entry.boundingClientRect.width >= entry.rootBounds.width - 1;
             if (entry.target === firstTarget) {
+              firstIsWide = isWide;
               next.canScrollLeft = entry.boundingClientRect.left < entry.rootBounds.left - 1;
             }
             if (entry.target === lastTarget) {
+              lastIsWide = isWide;
               next.canScrollRight = entry.boundingClientRect.right > entry.rootBounds.right + 1;
             }
           }
+          syncScrollListener();
           return sameScrollState(current, next) ? current : next;
         });
       }, { root: rail, threshold: [0, 1] });
     } else {
-      rail.addEventListener("scroll", scheduleMetricUpdate, { passive: true });
+      syncScrollListener();
     }
 
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
-        if (intersectionObserver) observeEdges(true);
-        else scheduleMetricUpdate();
+        syncResizeTargets();
+        if (intersectionObserver) {
+          observeEdges(true);
+          if (rail.clientWidth > 0 && (firstIsWide || lastIsWide || (firstTarget !== null && firstTarget === lastTarget))) {
+            scheduleMetricUpdate();
+          }
+        } else {
+          scheduleMetricUpdate();
+        }
       });
-      resizeObserver.observe(rail);
-      for (const child of rail.children) resizeObserver.observe(child);
+      syncResizeTargets();
     }
 
     if (typeof MutationObserver !== "undefined") {
       mutationObserver = new MutationObserver(() => {
+        syncResizeTargets();
         if (intersectionObserver) observeEdges(true);
         else scheduleMetricUpdate();
       });
@@ -142,10 +196,11 @@ export function HorizontalScrollRail({ ariaLabel, children, className }: Horizon
 
     return () => {
       if (animationFrame) cancelFrame(animationFrame);
-      rail.removeEventListener("scroll", scheduleMetricUpdate);
+      if (scrollListenerAttached) rail.removeEventListener("scroll", scheduleMetricUpdate);
       intersectionObserver?.disconnect();
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
+      resizeTargets.clear();
     };
   }, [setScrollStateIfChanged]);
 

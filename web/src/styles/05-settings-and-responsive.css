@@ -6,7 +6,7 @@
 
 .lux-root-state.is-warn { color: var(--lux-status-warning); }
 
-.status-running, .status-pending { color: #b8a4ec; background: rgba(154,126,232,.12); }
+.status-running, .status-pending, .status-queued { color: #b8a4ec; background: rgba(154,126,232,.12); }
 
 .status-postprocessing { color: #b8a4ec; background: rgba(154,126,232,.12); }
 
@@ -211,7 +211,7 @@
 
 .lux-library-action-menu button svg { flex: 0 0 auto; color: var(--lux-muted); }
 
-.lux-library-advanced-panel { max-width: 680px; margin: 72px auto 0; padding: 30px; border: 1px solid var(--lux-hairline); border-radius: 20px; color: var(--lux-library-muted); background: var(--lux-canvas-card); text-align: center; }
+.lux-library-advanced-panel { max-width: 680px; margin: 72px auto 0; padding: 30px; border: 1px solid var(--lux-hairline); border-radius: 20px; color: var(--lux-library-muted, var(--lux-muted)); background: var(--lux-canvas-card); text-align: center; }
 
 .lux-library-advanced-panel h2 { margin: 10px 0 7px; color: var(--lux-text); font-size: 1.25rem; }
 
@@ -254,6 +254,12 @@
 .lux-library-dialog-root-row { display: grid; grid-template-columns: minmax(0, 1fr) 34px 34px; align-items: center; gap: 8px; min-height: 48px; border-bottom: 1px solid var(--lux-hairline); font-size: .82rem; }
 
 .lux-library-dialog-root-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.lux-library-dialog-root-row > .lux-library-merge-item-copy { display: grid; gap: 2px; min-width: 0; padding: 8px 0; overflow: hidden; white-space: normal; }
+
+.lux-library-merge-item-copy strong { overflow: hidden; color: var(--lux-text); font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
+
+.lux-library-merge-item-copy small { overflow: hidden; color: var(--lux-subtle); font-size: .74rem; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-library-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; }
 
@@ -305,14 +311,15 @@
 }
 
 @media (hover: none) {
-  .lux-media-art-shell:not(.is-touch-hovered):not(:focus-within) > .lux-media-actions { opacity: 0; pointer-events: none; transform: translateY(3px); }
-  .lux-media-art-shell.is-touch-hovered > .lux-media-actions, .lux-media-art-shell:focus-within > .lux-media-actions { opacity: 1; pointer-events: auto; transform: none; }
-  .lux-library-card-cover-shell:not(.is-touch-hovered):not(:focus-within) .lux-library-card-menu-trigger:not(:focus-visible):not([aria-expanded="true"]) { opacity: 0; pointer-events: none; transform: translateY(3px); }
-  .lux-library-card-cover-shell.is-touch-hovered .lux-library-card-menu-trigger, .lux-library-card-menu-trigger:focus-visible, .lux-library-card-menu-trigger[aria-expanded="true"] { opacity: 1; pointer-events: auto; transform: none; }
+  .lux-media-art-shell > .lux-media-actions, .lux-media-art-shell.is-touch-hovered > .lux-media-actions, .lux-media-art-shell:focus-within > .lux-media-actions { opacity: 1; pointer-events: auto; transform: none; }
+  .lux-library-card-cover-shell .lux-library-card-menu-trigger, .lux-library-card-cover-shell.is-touch-hovered .lux-library-card-menu-trigger, .lux-library-card-menu-trigger:focus-visible, .lux-library-card-menu-trigger[aria-expanded="true"] { opacity: 1; pointer-events: auto; transform: none; }
   .lux-continue-remove { opacity: .92; pointer-events: auto; }
 }
 
 @media (pointer: coarse) {
+  .lux-media-art-shell > .lux-media-actions { opacity: 1; pointer-events: auto; transform: none; }
+  .lux-library-card-cover-shell .lux-library-card-menu-trigger { opacity: 1; pointer-events: auto; transform: none; }
+  .lux-continue-remove { opacity: .92; pointer-events: auto; }
   .lux-media-action { min-height: var(--lux-button-height-touch); }
   /* iOS zooms small text fields on focus; the floor must beat page-specific fonts. */
   :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]):not([type="range"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), textarea, select) { font-size: max(16px, var(--lux-input-font-size, 1em)) !important; }
@@ -368,7 +375,7 @@
 
 .lux-drag-handle { color: var(--lux-subtle); }
 
-.lux-setting-divider { height: 1px; margin: 4px 0; background: var(--lux-settings-line); }
+.lux-setting-divider { height: 1px; margin: 4px 0; background: var(--lux-settings-line, var(--lux-hairline)); }
 
 .lux-setting-toggle-row { position: relative; min-height: 64px; cursor: pointer; }
 
@@ -401,14 +408,6 @@
 .lux-setting-field input:not([type="checkbox"]):not([type="radio"]):focus, .lux-setting-field select:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 42%, transparent); }
 
 .lux-setting-field input:not([type="checkbox"]):not([type="radio"])[readonly] { color: var(--lux-subtle); cursor: not-allowed; }
-
-.lux-button-danger { border-color: rgba(243,170,184,.34); color: #fff; background: rgba(170,53,77,.78); }
-
-.lux-button-danger:hover:not(:disabled), .lux-button-danger:focus-visible { border-color: rgba(255,208,218,.58); background: rgba(185,62,87,.95); }
-
-html[data-lux-theme="light"] .lux-button-danger { border-color: rgba(161,61,83,.42); color: #fff; background: #a13d53; }
-
-html[data-lux-theme="light"] .lux-button-danger:hover:not(:disabled), html[data-lux-theme="light"] .lux-button-danger:focus-visible { border-color: rgba(161,61,83,.62); background: #8d3448; }
 
 .lux-settings-avatar-large { width: 72px; height: 72px; font-size: 1.45rem; }
 

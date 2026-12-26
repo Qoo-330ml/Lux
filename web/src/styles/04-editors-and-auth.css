@@ -133,7 +133,7 @@
 
 .lux-filter-anchor { position: relative; }
 
-.lux-library-filter-toolbar { position: absolute; z-index: 45; top: calc(100% + 10px); right: 0; display: grid; gap: 16px; width: min(448px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-xl); color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(26px) saturate(180%); -webkit-backdrop-filter: blur(26px) saturate(180%); }
+.lux-library-filter-toolbar { position: absolute; z-index: 45; top: calc(100% + 10px); right: 0; display: grid; gap: 16px; width: min(448px, calc(100vw - 32px)); max-height: min(560px, calc(100vh - 120px)); max-height: min(560px, calc(100dvh - 120px - env(safe-area-inset-bottom))); overflow-y: auto; overscroll-behavior: contain; padding: 20px; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-xl); color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(26px) saturate(180%); -webkit-backdrop-filter: blur(26px) saturate(180%); }
 
 .lux-filter-group { display: grid; gap: 8px; }
 

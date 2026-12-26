@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { SetupPage } from "../src/features/auth/SetupPage";
 import { AdminSetupForm } from "../src/features/auth/AdminSetupForm";
-import { api } from "../src/lib/api/client";
+import { ApiError, api } from "../src/lib/api/client";
 import { queryKeys } from "../src/lib/api/query-keys";
 import type { SetupStatus } from "../src/lib/api/types";
 import { chooseLuxOptionByValue, luxOptions } from "./lux-select-helpers";
@@ -66,6 +66,68 @@ describe("SetupPage database restart", () => {
     expect(restart).toHaveBeenCalledOnce();
     expect(container.textContent).toContain("正在重启 Lux");
     expect(container.querySelector("[aria-busy='true']")).not.toBeNull();
+  });
+
+  it("times out database restart waiting after 60s and allows retry or returning to the restart screen", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(api, "restartSetupDatabase").mockResolvedValue({ restarting: true });
+      const dbStatus = vi.spyOn(api, "setupDatabaseStatus")
+        .mockResolvedValueOnce({
+          configured: true,
+          backend: "POSTGRESQL",
+          currentBackend: "SQLITE",
+          restartRequired: true,
+        })
+        .mockRejectedValue(new TypeError("Failed to fetch"));
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <QueryClientProvider client={queryClient}>
+              <SetupPage />
+            </QueryClientProvider>
+          </MemoryRouter>,
+        );
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+      const restartBtn = [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((candidate) => candidate.textContent?.includes("重启 Lux"));
+      await act(async () => {
+        restartBtn?.click();
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(container.textContent).toContain("正在重启 Lux");
+
+      // Advance past the 60s database restart timeout.
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("数据库重启耗时超出预期");
+      expect(container.textContent).toContain("Failed to fetch");
+
+      // Polling stops while overdue; clicking "重新检查" resumes and transitions when DB is ready.
+      const callsAtTimeout = dbStatus.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(dbStatus.mock.calls.length).toBe(callsAtTimeout);
+
+      dbStatus.mockResolvedValue({
+        configured: true,
+        backend: "POSTGRESQL",
+        currentBackend: "POSTGRESQL",
+        restartRequired: false,
+      });
+      const retryBtn = [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((candidate) => candidate.textContent?.includes("重新检查"));
+      expect(retryBtn).toBeTruthy();
+      await act(async () => {
+        retryBtn?.click();
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(container.textContent).toContain("创建管理员");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps mixed as the default and submits HOMEVIDEOS when selected for the first library", async () => {
@@ -483,6 +545,20 @@ describe("SetupPage setup-complete restart", () => {
     expect(queryClient.getQueryData(queryKeys.setup)).toEqual({ initialized: true });
     expect(container.textContent).toContain("登录页占位");
     expect(container.textContent).not.toContain("正在重启 Lux");
+  });
+
+  it("handles 409 SETUP_ALREADY_COMPLETED in AdminSetupForm by updating setup state and navigating to login", async () => {
+    vi.spyOn(api, "setup").mockRejectedValue(
+      new ApiError("初始化已完成", { code: "SETUP_ALREADY_COMPLETED", status: 409 }),
+    );
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await renderSetupPage();
+    await submitAdminForm();
+
+    expect(queryClient.getQueryData(queryKeys.setup)).toEqual({ initialized: true });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.setup });
+    expect(container.textContent).toContain("登录页占位");
   });
 });
 

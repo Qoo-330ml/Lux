@@ -137,6 +137,7 @@ export class RealtimeSocket {
   private state: RealtimeConnectionState = "disconnected";
   private ready = false;
   private pendingRetry = false;
+  private nextRetryAt = 0;
   private offline = typeof navigator !== "undefined" && navigator.onLine === false;
   private started = false;
   private stopped = false;
@@ -162,6 +163,7 @@ export class RealtimeSocket {
   stop() {
     this.stopped = true;
     this.pendingRetry = false;
+    this.nextRetryAt = 0;
     this.clearReconnectTimer();
     this.teardownSocket(true);
     if (typeof document !== "undefined") {
@@ -187,6 +189,7 @@ export class RealtimeSocket {
       return;
     }
     this.pendingRetry = false;
+    this.nextRetryAt = 0;
 
     let socket: WebSocket;
     try {
@@ -244,6 +247,7 @@ export class RealtimeSocket {
     // deliberately untouched: "5 consecutive 1006" counts closes, and a tab that reconnects,
     // receives `ready` and is dropped again by a broken proxy is exactly the case it detects.
     this.attempt = 0;
+    this.nextRetryAt = 0;
     this.setState("connected");
     this.options.onReady();
   }
@@ -299,15 +303,19 @@ export class RealtimeSocket {
   private scheduleReconnect(delay: number) {
     this.clearReconnectTimer();
     if (this.stopped) return;
+    const waitMs = Math.max(0, delay);
+    this.nextRetryAt = Date.now() + waitMs;
     if (this.suspended()) {
-      // Hidden tab or offline network: remember the debt and retry on the next resume.
+      // Hidden tab or offline network: remember the debt and retry once the backoff elapses on resume.
       this.pendingRetry = true;
       return;
     }
+    this.pendingRetry = false;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      this.nextRetryAt = 0;
       this.connect();
-    }, delay);
+    }, waitMs);
   }
 
   private startPing() {
@@ -363,6 +371,12 @@ export class RealtimeSocket {
   private resume() {
     if (this.stopped || this.socket !== null || !this.pendingRetry || this.suspended()) return;
     this.pendingRetry = false;
+    const remaining = Math.max(0, this.nextRetryAt - Date.now());
+    if (remaining > 0) {
+      this.scheduleReconnect(remaining);
+      return;
+    }
+    this.nextRetryAt = 0;
     this.connect();
   }
 

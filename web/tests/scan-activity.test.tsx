@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -32,6 +33,10 @@ async function openPopover(container: HTMLDivElement) {
   act(() => container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")?.click());
 }
 
+function getDialog(): HTMLElement | null {
+  return document.body.querySelector<HTMLElement>('.lux-scan-activity-popover[role="dialog"]');
+}
+
 describe("ScanActivityPopover", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -39,6 +44,7 @@ describe("ScanActivityPopover", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    document.body.innerHTML = "";
     vi.restoreAllMocks();
   });
 
@@ -76,11 +82,12 @@ describe("ScanActivityPopover", () => {
       await vi.waitFor(() => expect(container.querySelector("button[aria-label*='后台任务活动']")).not.toBeNull());
     });
     act(() => container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")?.click());
-    expect(container.textContent).toContain("元数据刮削");
-    expect(container.textContent).toContain("电视剧库");
-    expect(container.textContent).toContain("3/10");
+    const dialog = getDialog();
+    expect(dialog?.textContent).toContain("元数据刮削");
+    expect(dialog?.textContent).toContain("电视剧库");
+    expect(dialog?.textContent).toContain("3/10");
 
-    act(() => container.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
+    act(() => dialog?.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
     await act(async () => {
       await vi.waitFor(() => expect(cancel).toHaveBeenCalledWith("metadata-job-1"));
     });
@@ -121,8 +128,9 @@ describe("ScanActivityPopover", () => {
     });
     act(() => container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")?.click());
 
-    expect(container.textContent).toContain("处理中 · 动漫 · S01E08 · 第八集");
-    expect(container.textContent).not.toContain("等待调度");
+    const dialog = getDialog();
+    expect(dialog?.textContent).toContain("处理中 · 动漫 · S01E08 · 第八集");
+    expect(dialog?.textContent).not.toContain("等待调度");
   });
 
   it("keeps a queued scan waiting and shows processed media without a provisional total", async () => {
@@ -162,10 +170,11 @@ describe("ScanActivityPopover", () => {
     });
     act(() => container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")?.click());
 
-    expect(container.textContent).toContain("等待调度");
-    expect(container.textContent).toContain("已处理 0 部电影");
-    expect(container.textContent).not.toContain("10/10");
-    expect(container.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBeNull();
+    const dialog = getDialog();
+    expect(dialog?.textContent).toContain("等待调度");
+    expect(dialog?.textContent).toContain("已处理 0 部电影");
+    expect(dialog?.textContent).not.toContain("10/10");
+    expect(dialog?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBeNull();
   });
 
   it("counts full scans by series while incremental scans keep file totals", async () => {
@@ -203,7 +212,7 @@ describe("ScanActivityPopover", () => {
 
     await openPopover(container);
 
-    const rows = [...container.querySelectorAll<HTMLElement>(".lux-scan-activity-row")];
+    const rows = [...(getDialog()?.querySelectorAll<HTMLElement>(".lux-scan-activity-row") ?? [])];
     const fullScanRow = rows.find((row) => row.textContent?.includes("已处理 4 部剧"));
     const incrementalRow = rows.find((row) => row.textContent?.includes("2/5"));
     expect(fullScanRow?.textContent).toContain("已处理 4 部剧");
@@ -213,7 +222,7 @@ describe("ScanActivityPopover", () => {
     expect(incrementalRow?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("40");
   });
 
-  it("closes when clicking outside the activity popover", async () => {
+  it("portals the popover to document.body to escape header stacking context and closes on outside click", async () => {
     vi.spyOn(api, "adminTaskActivity").mockResolvedValue({
       activities: [{
         id: "scan-job-1",
@@ -226,8 +235,10 @@ describe("ScanActivityPopover", () => {
       }],
     });
     vi.spyOn(api, "adminLibraries").mockResolvedValue({
-      libraries: [{ id: "library-1", name: "电视剧库" }],
+      libraries: [{ id: "library-1", name: "超长媒体库名称_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789" }],
     });
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -245,14 +256,34 @@ describe("ScanActivityPopover", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.querySelector("button[aria-label*='后台任务活动']")).not.toBeNull());
     });
-    act(() => container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")?.click());
-    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+    const trigger = container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")!;
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+      top: 10, bottom: 44, left: 1180, right: 1214, width: 34, height: 34, x: 1180, y: 10, toJSON: () => ({}),
+    } as DOMRect);
 
-    act(() => container.querySelector<HTMLElement>('[role="dialog"]')?.dispatchEvent(new Event("pointerdown", { bubbles: true })));
-    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
-
-    act(() => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    act(() => trigger.click());
+    // Must be portaled directly under document.body, NOT inside the header container.
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+    const dialog = getDialog();
+    expect(dialog).not.toBeNull();
+    expect(dialog?.parentElement).toBe(document.body);
+    expect(dialog?.style.top).toBe("54px");
+    expect(dialog?.style.right).toBe("66px");
+    expect(dialog?.querySelector(".lux-scan-activity-row-heading strong")?.getAttribute("title")).toContain("超长媒体库名称");
+
+    // Clicking inside the portaled popover must keep it open.
+    act(() => dialog?.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(getDialog()).not.toBeNull();
+
+    // Clicking outside closes it.
+    act(() => document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })));
+    expect(getDialog()).toBeNull();
+
+    // Verify scan-activity CSS protects stacking, desktop scrolling, and long library-name truncation.
+    const css = readFileSync("src/features/activity/scan-activity.css", "utf8");
+    expect(css).toMatch(/\.lux-scan-activity-popover\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*1100;[^}]*max-height:[^}]*overflow-y:\s*auto/s);
+    expect(css).toMatch(/\.lux-scan-activity-row\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);[^}]*min-width:\s*0/s);
+    expect(css).toMatch(/\.lux-scan-activity-row-heading strong\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis/s);
   });
 
   it("keeps completed-index postprocessing visible as active work", async () => {
@@ -291,10 +322,11 @@ describe("ScanActivityPopover", () => {
       await vi.waitFor(() => expect(container.querySelector("button[aria-label*='后台任务活动']")).not.toBeNull());
     });
     act(() => container.querySelector<HTMLButtonElement>("button[aria-label*='后台任务活动']")?.click());
-    expect(container.textContent).toContain("索引已完成，后处理进行中");
-    expect(container.textContent).toContain("媒体探测");
-    expect(container.textContent).not.toContain("100%");
-    expect(container.querySelector<HTMLButtonElement>("button[aria-label='取消全量校验']")).toBeNull();
+    const dialog = getDialog();
+    expect(dialog?.textContent).toContain("索引已完成，后处理进行中");
+    expect(dialog?.textContent).toContain("媒体探测");
+    expect(dialog?.textContent).not.toContain("100%");
+    expect(dialog?.querySelector<HTMLButtonElement>("button[aria-label='取消全量校验']")).toBeNull();
     expect(cancel).not.toHaveBeenCalled();
   });
 
@@ -319,11 +351,11 @@ describe("ScanActivityPopover", () => {
     root = mountPopover(container);
 
     await openPopover(container);
-    act(() => container.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
-    await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("取消请求被拒绝"));
+    act(() => getDialog()?.querySelector<HTMLButtonElement>("button[aria-label='取消元数据刮削']")?.click());
+    await vi.waitFor(() => expect(getDialog()?.querySelector('[role="alert"]')?.textContent).toContain("取消请求被拒绝"));
 
     act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(getDialog()).toBeNull();
   });
 
   it("polls adaptively while collapsed so active jobs clear and new background jobs appear", async () => {

@@ -1,7 +1,8 @@
 import "./scan-activity.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, FileClock, StopCircle } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
@@ -32,7 +33,9 @@ export function ScanActivityPopover() {
   const queryClient = useQueryClient();
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties>();
   const activity = useQuery({
     queryKey: queryKeys.adminTaskActivity,
     queryFn: () => api.adminTaskActivity(),
@@ -65,21 +68,66 @@ export function ScanActivityPopover() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminTaskActivity });
     },
   });
+  const resetCancelRef = useRef(cancel.reset);
+  resetCancelRef.current = cancel.reset;
+
+  const updatePopoverPosition = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const isNarrow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 560px)").matches;
+    if (isNarrow) {
+      setPopoverStyle(undefined);
+      return;
+    }
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.right === 0) {
+      setPopoverStyle(undefined);
+      return;
+    }
+    const visualViewport = window.visualViewport;
+    const viewportWidth = visualViewport?.width ?? window.innerWidth;
+    const viewportHeight = visualViewport?.height ?? window.innerHeight;
+    const top = Math.max(8, Math.min(rect.bottom + 10, Math.max(8, viewportHeight - 120)));
+    const right = Math.max(12, viewportWidth - rect.right);
+    setPopoverStyle({ top, right });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    updatePopoverPosition();
+    const handleViewportChange = () => updatePopoverPosition();
+    window.addEventListener("resize", handleViewportChange);
+    window.addEventListener("scroll", handleViewportChange, { passive: true });
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener("resize", handleViewportChange);
+    visualViewport?.addEventListener("scroll", handleViewportChange);
+    return () => {
+      window.removeEventListener("resize", handleViewportChange);
+      window.removeEventListener("scroll", handleViewportChange);
+      visualViewport?.removeEventListener("resize", handleViewportChange);
+      visualViewport?.removeEventListener("scroll", handleViewportChange);
+    };
+  }, [open, updatePopoverPosition]);
 
   useEffect(() => {
     if (!open) return undefined;
     const closeOnOutsidePointer = (event: PointerEvent) => {
       const target = event.target;
-      if (target instanceof Node && !rootRef.current?.contains(target)) {
+      if (
+        target instanceof Node
+        && !rootRef.current?.contains(target)
+        && !popoverRef.current?.contains(target)
+      ) {
         setOpen(false);
-        cancel.reset();
+        resetCancelRef.current();
       }
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.stopPropagation();
       setOpen(false);
-      cancel.reset();
+      resetCancelRef.current();
       triggerRef.current?.focus();
     };
     document.addEventListener("pointerdown", closeOnOutsidePointer);
@@ -88,16 +136,55 @@ export function ScanActivityPopover() {
       document.removeEventListener("pointerdown", closeOnOutsidePointer);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [cancel, open]);
+  }, [open]);
 
   useEffect(() => {
     if (!jobs.length && open) {
       setOpen(false);
-      cancel.reset();
+      resetCancelRef.current();
     }
-  }, [cancel, jobs.length, open]);
+  }, [jobs.length, open]);
 
   if (!primary) return null;
+
+  const popover = open ? (
+    <div
+      ref={popoverRef}
+      className="lux-scan-activity-popover"
+      role="dialog"
+      aria-label="后台任务活动"
+      style={popoverStyle}
+    >
+      <div className="lux-scan-activity-heading">
+        <span><FileClock size={16} /> 正在处理</span>
+        <strong>{jobs.length || 0}</strong>
+      </div>
+      {cancel.error ? <p className="lux-error-copy lux-scan-activity-error" role="alert">{cancel.error.message}</p> : null}
+      <div className="lux-scan-activity-list">
+        {jobs.slice(0, 3).map((job) => {
+          const libName = libraryLabel(job, libraries.data?.libraries);
+          return (
+            <article key={job.id} className="lux-scan-activity-row">
+              <div className="lux-scan-activity-row-heading">
+                <strong title={libName}>{libName}</strong>
+                <span>{activityLabel(job)} · {progressLabel(job, libraries.data?.libraries)}</span>
+              </div>
+              <p>{phaseLabel(job)}{job.currentItem ? ` · ${job.currentItem}` : ""}</p>
+              <div className="lux-scan-activity-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressValue(job) ?? undefined}>
+                <span style={progressValue(job) == null ? undefined : { width: `${progressValue(job)}%` }} />
+              </div>
+              <div className="lux-scan-activity-actions">
+                <Link to="/admin/jobs" onClick={() => setOpen(false)}>任务与日志</Link>
+                {!isPostprocessingActivityJob(job) && job.kind !== "cover" ? <button type="button" aria-label={`取消${activityLabel(job)}`} disabled={cancel.isPending || job.cancelRequested} onClick={() => cancel.mutate(job)}>
+                  <StopCircle size={14} /> {job.cancelRequested ? "停止中" : "取消"}
+                </button> : null}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div ref={rootRef} className="lux-scan-activity">
@@ -116,35 +203,7 @@ export function ScanActivityPopover() {
         <Activity size={18} />
         <span className="lux-scan-activity-dot" aria-hidden="true" />
       </button>
-      {open ? (
-        <div className="lux-scan-activity-popover" role="dialog" aria-label="后台任务活动">
-          <div className="lux-scan-activity-heading">
-            <span><FileClock size={16} /> 正在处理</span>
-            <strong>{jobs.length || 0}</strong>
-          </div>
-          {cancel.error ? <p className="lux-error-copy lux-scan-activity-error" role="alert">{cancel.error.message}</p> : null}
-          <div className="lux-scan-activity-list">
-            {jobs.slice(0, 3).map((job) => (
-              <article key={job.id} className="lux-scan-activity-row">
-                <div className="lux-scan-activity-row-heading">
-                  <strong>{libraryLabel(job, libraries.data?.libraries)}</strong>
-                  <span>{activityLabel(job)} · {progressLabel(job, libraries.data?.libraries)}</span>
-                </div>
-                <p>{phaseLabel(job)}{job.currentItem ? ` · ${job.currentItem}` : ""}</p>
-                <div className="lux-scan-activity-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressValue(job) ?? undefined}>
-                  <span style={progressValue(job) == null ? undefined : { width: `${progressValue(job)}%` }} />
-                </div>
-                <div className="lux-scan-activity-actions">
-                  <Link to="/admin/jobs" onClick={() => setOpen(false)}>任务与日志</Link>
-                  {!isPostprocessingActivityJob(job) && job.kind !== "cover" ? <button type="button" aria-label={`取消${activityLabel(job)}`} disabled={cancel.isPending || job.cancelRequested} onClick={() => cancel.mutate(job)}>
-                    <StopCircle size={14} /> {job.cancelRequested ? "停止中" : "取消"}
-                  </button> : null}
-                </div>
-              </article>
-            ))}
-          </div>
-        </div>
-      ) : null}
+      {typeof document === "undefined" || !popover ? null : createPortal(popover, document.body)}
     </div>
   );
 }

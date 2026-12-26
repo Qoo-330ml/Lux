@@ -232,6 +232,123 @@ describe("Lux UI controls", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("traps Tab and Escape at document level across lost focus, nested dialogs, and hidden controls", () => {
+    const closeOuter = vi.fn();
+    const closeInner = vi.fn();
+    const renderDialogs = (showInner: boolean) => {
+      act(() => {
+        root.render(
+          <>
+            <LuxDialog
+              title="外层弹窗"
+              onClose={closeOuter}
+              footer={
+                <>
+                  <button type="button" data-testid="first-visible">第一个</button>
+                  <button type="button" hidden data-testid="hidden-attr">隐藏</button>
+                  <button type="button" style={{ visibility: "hidden" }} data-testid="visibility-hidden">不可见</button>
+                  <button type="button" style={{ display: "none" }} data-testid="display-none">不显示</button>
+                  <div aria-hidden="true">
+                    <button type="button" data-testid="aria-hidden-child">辅助隐藏</button>
+                  </div>
+                  <div inert>
+                    <button type="button" data-testid="inert-child">惰性</button>
+                  </div>
+                  <button type="button" data-testid="last-visible">最后一个</button>
+                </>
+              }
+            >
+              <p>外层内容</p>
+            </LuxDialog>
+            {showInner ? (
+              <LuxDialog title="内层弹窗" onClose={closeInner}>
+                <button type="button" data-testid="inner-btn">内层按钮</button>
+              </LuxDialog>
+            ) : null}
+          </>,
+        );
+      });
+    };
+
+    renderDialogs(true);
+    // Focus escapes to document.body; Escape must close ONLY the topmost inner dialog.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(closeInner).toHaveBeenCalledTimes(1);
+    expect(closeOuter).not.toHaveBeenCalled();
+
+    renderDialogs(false);
+    // Focus escapes to document.body while outer dialog is open; Tab pulls focus back to first focusable.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    const firstCloseBtn = document.body.querySelector<HTMLButtonElement>(".lux-dialog-close")!;
+    const lastVisible = document.body.querySelector<HTMLButtonElement>('[data-testid="last-visible"]')!;
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(firstCloseBtn);
+
+    // Shift+Tab from first visible wraps to last visible (skipping hidden/inert/aria-hidden/visibility:hidden).
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(lastVisible);
+
+    // Tab from last visible wraps back to first visible.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(firstCloseBtn);
+
+    // Escape still closes outer dialog even when document.body has focus.
+    firstCloseBtn.blur();
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(closeOuter).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses Cancel by default for danger confirmations and resets focus on concurrent replacement", async () => {
+    let triggerConfirm: ((options: { title: string; confirmLabel?: string; cancelLabel?: string; tone?: "primary" | "danger" }) => Promise<boolean>) | undefined;
+    act(() => {
+      root.render(
+        <LuxConfirmProvider>
+          <button type="button" data-testid="opener">打开确认</button>
+          <ConfirmProbe onReady={(confirm) => { triggerConfirm = confirm; }} />
+        </LuxConfirmProvider>,
+      );
+    });
+
+    const opener = container.querySelector<HTMLButtonElement>('[data-testid="opener"]')!;
+    opener.focus();
+
+    let firstPending: Promise<boolean> | undefined;
+    await act(async () => {
+      firstPending = triggerConfirm?.({ title: "确认操作", confirmLabel: "继续", cancelLabel: "取消", tone: "primary" });
+      await Promise.resolve();
+    });
+    expect(document.activeElement?.textContent?.trim()).toBe("继续");
+
+    // Concurrently replace active primary confirmation with a danger confirmation.
+    let secondPending: Promise<boolean> | undefined;
+    await act(async () => {
+      secondPending = triggerConfirm?.({ title: "删除媒体库", confirmLabel: "彻底删除", cancelLabel: "保留", tone: "danger" });
+      await Promise.resolve();
+    });
+
+    await expect(firstPending).resolves.toBe(false);
+    expect(document.activeElement?.textContent?.trim()).toBe("保留");
+
+    await act(async () => {
+      (document.activeElement as HTMLButtonElement)?.click();
+      await secondPending;
+    });
+    await expect(secondPending).resolves.toBe(false);
+    expect(document.activeElement).toBe(opener);
+  });
+
   it("preserves caller aria-invalid on LuxTextField and unique dialog IDs plus autoFocus in LuxDialog", () => {
     act(() => {
       root.render(

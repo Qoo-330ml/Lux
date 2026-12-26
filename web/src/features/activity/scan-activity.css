@@ -13,7 +13,7 @@
 
 .lux-scan-activity-dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border: 1.5px solid var(--lux-bg); border-radius: 50%; background: var(--lux-status-success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-status-success) 20%, transparent); }
 
-.lux-scan-activity-popover { position: absolute; top: calc(100% + 10px); right: 0; width: min(360px, calc(100vw - 30px)); overflow: hidden; border: 1px solid var(--lux-glass-border); border-radius: 16px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
+.lux-scan-activity-popover { position: fixed; z-index: 1100; top: calc(var(--lux-header-height) + 10px); right: 22px; width: min(360px, calc(100vw - 30px)); max-height: min(460px, calc(100vh - var(--lux-header-height) - 24px)); max-height: min(460px, calc(100dvh - var(--lux-header-height) - 24px)); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--lux-glass-border); border-radius: 16px; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: var(--lux-shadow-floating); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
 
 .lux-scan-activity-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--lux-hairline); }
 
@@ -21,19 +21,19 @@
 
 .lux-scan-activity-heading strong { color: var(--lux-text); font-size: .92rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 
-.lux-scan-activity-list { display: grid; }
+.lux-scan-activity-list { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
 
-.lux-scan-activity-row { display: grid; gap: 8px; padding: 13px 16px 14px; border-bottom: 1px solid var(--lux-hairline); }
+.lux-scan-activity-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; padding: 13px 16px 14px; border-bottom: 1px solid var(--lux-hairline); }
 
 .lux-scan-activity-row:last-child { border-bottom: 0; }
 
-.lux-scan-activity-row-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.lux-scan-activity-row-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; }
 
-.lux-scan-activity-row-heading strong { color: var(--lux-text); font-size: .8rem; font-weight: 640; }
+.lux-scan-activity-row-heading strong { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--lux-text); font-size: .8rem; font-weight: 640; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-scan-activity-row-heading span { color: var(--lux-subtle); font-size: .68rem; font-variant-numeric: tabular-nums; }
+.lux-scan-activity-row-heading span { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--lux-subtle); font-size: .68rem; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 
-.lux-scan-activity-row p { margin: 0; overflow: hidden; color: var(--lux-muted); font-size: .72rem; text-overflow: ellipsis; white-space: nowrap; }
+.lux-scan-activity-row p { min-width: 0; margin: 0; overflow: hidden; color: var(--lux-muted); font-size: .72rem; text-overflow: ellipsis; white-space: nowrap; }
 
 .lux-scan-activity-progress { height: 5px; overflow: hidden; border-radius: 999px; background: var(--lux-bg-pill); }
 
@@ -41,7 +41,7 @@
 
 .lux-scan-activity-progress[aria-valuenow] span { animation: none; }
 
-.lux-scan-activity-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.lux-scan-activity-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 
 .lux-scan-activity-actions a, .lux-scan-activity-actions button { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 12px; border: 0; border-radius: 999px; color: var(--lux-text); background: var(--lux-bg-pill); font-size: .7rem; font-weight: 560; transition: color .16s ease, background .16s ease; }
 
@@ -57,7 +57,7 @@
   .lux-scan-activity-trigger { width: 40px; height: 40px; }
   .lux-scan-activity-popover {
     position: fixed;
-    z-index: 55;
+    z-index: 1100;
     top: calc(var(--lux-header-height) + 8px);
     right: 12px;
     left: 12px;
@@ -67,6 +67,8 @@
     overscroll-behavior: contain;
   }
   .lux-scan-activity-row-heading { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .lux-scan-activity-row-heading strong,
+  .lux-scan-activity-row-heading span { max-width: 100%; }
   .lux-scan-activity-row p { white-space: normal; overflow-wrap: anywhere; }
   .lux-scan-activity-actions { flex-wrap: wrap; }
   .lux-scan-activity-actions a, .lux-scan-activity-actions button { flex: 1 1 120px; justify-content: center; }
