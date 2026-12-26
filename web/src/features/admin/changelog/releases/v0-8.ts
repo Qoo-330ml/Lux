@@ -2,6 +2,25 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases08: ChangelogRelease[] = [
   {
+    version: "0.8.3",
+    date: "2026-12-26",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(webhooks): 扫描入库时为每个新条目发送 Emby 兼容的 library.new Webhook 事件，附带完整 Item 与 ProviderIds。",
+        "✨ feat(admin-users): 单用户管理接口（查看、修改资料、删除与恢复）与列表字段对齐，返回 createdAt、活跃度与播放次数。",
+      ] },
+      { kind: "changed", items: [
+        "⚡ perf(storage,catalog): 数据库索引与批处理写入全面优化（SQLite 0264、PostgreSQL 0266–0267） — 新增扫描/合集/最近入库与 PG sort_title GIN 索引，消除可空 OR 键集扫描，优化未播/可见/续播 SQL 计划与 O(N) 装配，批处理 manifest/演职员/章节/限制索引写入，195 条动态 SQL 改非持久执行，缩略图重试抢占收敛至 2 条无锁查询。",
+        "⚡ perf(api,emby,playback): 零拷贝 DTO 序列化与播放热路径提速 — Emby 与 Web 目录/详情/流改用零拷贝序列化并并行富化，合并签名播放鉴权、单次阻塞 Range I/O、内嵌字幕缓存与事件驱动 HLS 启动，消除 Emby 播放心跳冗余 SQL，缓存黑名单/权限/媒体库并短路零订阅 Webhook。",
+        "♻️ refactor(backend): 架构收口重构 — 内部宏消除大量手写错误与影子 Row 结构，双后端分支从 247 处收敛至 10 处，269 个 Axum Handler 统一迁移至鉴权提取器与 ApiResult，统一后台任务监督句柄与有序停机（无对外契约变更）。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(web): 全站多轮巡检修复 — 管理后台恢复 Webhook 配置项与校验、修复用户管理样式/插件诊断/Cron 预览/抽屉可访问性与媒体库对话框；播放器修复引擎/会话生命周期、音轨字幕切换、Matroska BlockGroup、弹幕与窄屏控件；浏览与外壳修复轮播 TTL、媒体库隔离、详情分集、媒体编辑器、焦点陷阱、浅色 Token 与认证/活动同步。",
+        "🐛 fix(api,storage): Emby 公开系统信息向导状态收口至 SetupService；媒体删除与扫描探测更新增加立即写锁保护。",
+      ] },
+    ],
+  },
+  {
     version: "0.8.2",
     date: "2026-12-25",
     sections: [
