@@ -46,37 +46,44 @@ pub(in super::super) async fn emby_library_virtual_folders(
     let libraries = state.libraries();
     let database = state.database();
     let access = state.access();
-    let media_strategy = match read_media_strategy_settings(database).await {
-        Ok(settings) => settings,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let (resume_played_percent, resume_min_ticks) = match database.resume_settings().await {
-        Ok(settings) => settings,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
+    let catalog = state.catalog();
     let principal = match emby_access_principal(&auth_principal, None) {
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
-    let accessible_library_ids = match access.accessible_library_ids(principal).await {
-        Ok(ids) => ids,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let (media_strategy, (resume_played_percent, resume_min_ticks), accessible_library_ids) = match tokio::try_join!(
+        async {
+            read_media_strategy_settings(database)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            database
+                .resume_settings()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            access
+                .accessible_library_ids(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    ) {
+        Ok(values) => values,
+        Err(status) => return status.into_response(),
     };
-    let views =
-        match emby_libraries_for_principal(libraries, &auth_principal, &accessible_library_ids)
-            .await
-        {
-            Ok(views) => views,
-            Err(status) => return status.into_response(),
-        };
-    let library_ids = views
-        .iter()
-        .map(|view| view.library.id.to_string())
-        .collect::<Vec<_>>();
-    let catalog = state.catalog();
-    let root_counts = match catalog.count_library_root_items(&library_ids).await {
-        Ok(counts) => counts,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let (views, root_counts) = match tokio::try_join!(
+        emby_libraries_for_principal(libraries, &auth_principal, &accessible_library_ids),
+        async {
+            catalog
+                .count_library_root_items(&accessible_library_ids)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    ) {
+        Ok(values) => values,
+        Err(status) => return status.into_response(),
     };
     {
         Json(
@@ -196,16 +203,21 @@ pub(in super::super) async fn emby_library_media_folders(
         }
         None => accessible_library_ids,
     };
-    let root_paths = match emby_library_root_paths(database, &library_ids).await {
-        Ok(root_paths) => root_paths,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let (folders, total) = match database
-        .list_folder_scan_paths_page(&library_ids, offset, limit)
-        .await
-    {
-        Ok(result) => result,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let (root_paths, (folders, total)) = match tokio::try_join!(
+        async {
+            emby_library_root_paths(database, &library_ids)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            database
+                .list_folder_scan_paths_page(&library_ids, offset, limit)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    ) {
+        Ok(values) => values,
+        Err(status) => return status.into_response(),
     };
     let items = folders
         .into_iter()
@@ -640,30 +652,76 @@ pub(in super::super) async fn emby_visible_library_items(
     principal: AccessPrincipal,
 ) -> Result<Vec<Value>, StatusCode> {
     let libraries = state.libraries();
+    let catalog = state.catalog();
     let (order_scope, collection_count) = emby_library_order_scope(state, principal).await?;
     let accessible_library_ids = order_scope
         .iter()
         .filter(|library_id| library_id.as_str() != GLOBAL_COLLECTION_LIBRARY_ID)
         .cloned()
         .collect::<Vec<_>>();
-    let views = libraries
-        .list_libraries_for_user(
-            &principal.user_id_string(),
-            principal.is_admin,
-            &order_scope,
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let catalog = state.catalog();
-    let child_counts = catalog
-        .count_library_root_items(&accessible_library_ids)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut items = Vec::new();
+    let user_id = principal.user_id_string();
+    let (views, child_counts, order) = tokio::try_join!(
+        async {
+            libraries
+                .list_libraries_for_user(&user_id, principal.is_admin, &order_scope)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            catalog
+                .count_library_root_items(&accessible_library_ids)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            libraries
+                .saved_library_order_for_user(&user_id, principal.is_admin, &order_scope)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    )?;
+    let home_video_library_ids = views
+        .iter()
+        .filter(|view| view.library.kind == LibraryKind::HomeVideos)
+        .map(|view| view.library.id.to_string())
+        .collect::<Vec<_>>();
+    let mut home_video_counts = HashMap::with_capacity(home_video_library_ids.len());
+    if home_video_library_ids.len() == 1 {
+        let library_id = &home_video_library_ids[0];
+        let count =
+            emby_library_root_count(state, principal, library_id, LibraryKind::HomeVideos).await?;
+        home_video_counts.insert(library_id.clone(), count);
+    } else if home_video_library_ids.len() > 1 {
+        let semaphore = Arc::new(Semaphore::new(EMBY_ITEM_EXTRA_CONCURRENCY));
+        let mut tasks = JoinSet::new();
+        for library_id in home_video_library_ids {
+            let permit = Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let state = state.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let count = emby_library_root_count(
+                    &state,
+                    principal,
+                    &library_id,
+                    LibraryKind::HomeVideos,
+                )
+                .await?;
+                Ok::<_, StatusCode>((library_id, count))
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            let (library_id, count) = result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+            home_video_counts.insert(library_id, count);
+        }
+    }
+    let mut items = Vec::with_capacity(views.len() + usize::from(collection_count > 0));
     for view in views {
         let library_id = view.library.id.to_string();
         let child_count = if view.library.kind == LibraryKind::HomeVideos {
-            emby_library_root_count(state, principal, &library_id, view.library.kind).await?
+            home_video_counts.get(&library_id).copied().unwrap_or(0)
         } else {
             library_root_count(child_counts.get(&library_id), view.library.kind)
         };
@@ -679,14 +737,6 @@ pub(in super::super) async fn emby_visible_library_items(
             collection_count,
         ));
     }
-    let order = libraries
-        .saved_library_order_for_user(
-            &principal.user_id_string(),
-            principal.is_admin,
-            &order_scope,
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let order_index = order
         .into_iter()
         .enumerate()
@@ -708,22 +758,25 @@ pub(in super::super) async fn emby_library_order_scope(
     principal: AccessPrincipal,
 ) -> Result<(Vec<String>, i64), StatusCode> {
     let access = state.access();
-    let library_ids = access
-        .accessible_library_ids(principal)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let catalog = state.catalog();
-    let content_restrictions = catalog
-        .content_restrictions_for_principal(principal)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    emby_library_order_scope_with_access(
-        state,
-        principal,
-        library_ids,
-        content_restrictions.as_ref(),
-    )
-    .await
+    let (mut library_ids, collection_count) = tokio::try_join!(
+        async {
+            access
+                .accessible_library_ids(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            catalog
+                .count_global_collection_cards(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    )?;
+    if collection_count > 0 {
+        library_ids.push(GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
+    }
+    Ok((library_ids, collection_count))
 }
 
 /// Resolves the Emby library scope when the caller already batched the accessible libraries and

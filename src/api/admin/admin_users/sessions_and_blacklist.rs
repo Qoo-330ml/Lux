@@ -642,9 +642,12 @@ pub(super) async fn admin_list_user_activity(
 pub(super) async fn build_admin_playback_sessions_json(
     state: &ReadyAppState,
     sessions: &[crate::storage::StoredPlaybackSession],
-    users: &[UserRecord],
+    users: Option<&[UserRecord]>,
     limit: usize,
 ) -> Result<Vec<Value>, StatusCode> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
     let database = state.database();
     let catalog = state.catalog();
     let playback_data = crate::application::admin_dashboard::dashboard_playback_data(
@@ -684,11 +687,6 @@ pub(super) async fn admin_list_playback_sessions(
     axum::extract::Query(query): axum::extract::Query<AdminUserSessionsQuery>,
     State(state): State<ReadyAppState>,
 ) -> JsonResult {
-    let users = state
-        .user_store()
-        .list_users()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let page = query.page.unwrap_or(1).max(1);
     let page_size = i64::from(query.page_size.unwrap_or(20).clamp(1, 100));
     let offset = i64::from(page.saturating_sub(1)).saturating_mul(page_size);
@@ -697,8 +695,16 @@ pub(super) async fn admin_list_playback_sessions(
         .list_current_playback_sessions_page(None, page_size, offset)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if sessions.is_empty() {
+        return Ok(Json(json!({
+            "sessions": [],
+            "page": page,
+            "pageSize": page_size,
+            "totalCount": total_count,
+        })));
+    }
     let sessions =
-        build_admin_playback_sessions_json(&state, &sessions, &users, page_size as usize).await?;
+        build_admin_playback_sessions_json(&state, &sessions, None, page_size as usize).await?;
     Ok(Json(json!({
         "sessions": sessions,
         "page": page,
@@ -733,10 +739,18 @@ pub(super) async fn admin_list_user_playback_sessions(
         .list_current_user_playback_sessions(&user_id, page_size, offset)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if sessions.is_empty() {
+        return Ok(Json(json!({
+            "sessions": [],
+            "page": page,
+            "pageSize": page_size,
+            "totalCount": total_count,
+        })));
+    }
     let sessions = build_admin_playback_sessions_json(
         &state,
         &sessions,
-        std::slice::from_ref(&user),
+        Some(std::slice::from_ref(&user)),
         page_size as usize,
     )
     .await?;

@@ -173,15 +173,24 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
                            credit_item.has_available_source = 1
                            OR (
                                credit_item.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
-                               AND EXISTS (
-                                   SELECT 1
-                                   FROM media_items visible_credit_child
-                                   WHERE visible_credit_child.removed_at IS NULL
-                                     AND visible_credit_child.has_available_source = 1
-                                     AND (
-                                         visible_credit_child.parent_id = credit_item.id
-                                         OR visible_credit_child.series_id = credit_item.id
-                                     )
+                               AND (
+                                   EXISTS (
+                                       SELECT 1
+                                       FROM media_items visible_credit_child
+                                       WHERE visible_credit_child.parent_id = credit_item.id
+                                         AND visible_credit_child.removed_at IS NULL
+                                         AND visible_credit_child.has_available_source = 1
+                                   )
+                                   OR (
+                                       credit_item.item_type = 'SERIES'
+                                       AND EXISTS (
+                                           SELECT 1
+                                           FROM media_items visible_credit_child
+                                           WHERE visible_credit_child.series_id = credit_item.id
+                                             AND visible_credit_child.removed_at IS NULL
+                                             AND visible_credit_child.has_available_source = 1
+                                       )
+                                   )
                                )
                            )
                        )
@@ -505,25 +514,41 @@ pub(in crate::storage::repository) const CATALOG_VISIBLE_PREDICATE: &str =
     mi.has_available_source = 1
     OR (
         mi.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
-        AND EXISTS (
-            SELECT 1
-            FROM media_items visible_child
-            WHERE visible_child.removed_at IS NULL
-              AND visible_child.merged_into_item_id IS NULL
-              AND visible_child.has_available_source = 1
-              AND (visible_child.parent_id = mi.id OR visible_child.series_id = mi.id)
-        )
-        OR EXISTS (
-            SELECT 1
-            FROM collection_items visible_collection_item
-            JOIN collections visible_collection
-              ON visible_collection.id = visible_collection_item.collection_id
-            JOIN media_items visible_child
-              ON visible_child.id = visible_collection_item.item_id
-            WHERE visible_collection.item_id = mi.id
-              AND visible_child.removed_at IS NULL
-              AND visible_child.merged_into_item_id IS NULL
-              AND visible_child.has_available_source = 1
+        AND (
+            EXISTS (
+                SELECT 1
+                FROM media_items visible_child
+                WHERE visible_child.parent_id = mi.id
+                  AND visible_child.removed_at IS NULL
+                  AND visible_child.merged_into_item_id IS NULL
+                  AND visible_child.has_available_source = 1
+            )
+            OR (
+                mi.item_type = 'SERIES'
+                AND EXISTS (
+                    SELECT 1
+                    FROM media_items visible_child
+                    WHERE visible_child.series_id = mi.id
+                      AND visible_child.removed_at IS NULL
+                      AND visible_child.merged_into_item_id IS NULL
+                      AND visible_child.has_available_source = 1
+                )
+            )
+            OR (
+                mi.item_type = 'BOX_SET'
+                AND EXISTS (
+                    SELECT 1
+                    FROM collection_items visible_collection_item
+                    JOIN collections visible_collection
+                      ON visible_collection.id = visible_collection_item.collection_id
+                    JOIN media_items visible_child
+                      ON visible_child.id = visible_collection_item.item_id
+                    WHERE visible_collection.item_id = mi.id
+                      AND visible_child.removed_at IS NULL
+                      AND visible_child.merged_into_item_id IS NULL
+                      AND visible_child.has_available_source = 1
+                )
+            )
         )
     )
 )";
@@ -682,4 +707,109 @@ pub(in crate::storage) fn sql_placeholders(count: usize) -> String {
         out.push('?');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CATALOG_VISIBLE_PREDICATE;
+    use crate::storage::test_database;
+
+    #[test]
+    fn catalog_visible_predicate_splits_child_exists_and_guards_collection_items() {
+        assert!(CATALOG_VISIBLE_PREDICATE.contains("visible_child.parent_id = mi.id"));
+        assert!(CATALOG_VISIBLE_PREDICATE.contains("visible_child.series_id = mi.id"));
+        assert!(!CATALOG_VISIBLE_PREDICATE.contains("OR visible_child.series_id"));
+        assert!(
+            CATALOG_VISIBLE_PREDICATE
+                .contains("mi.item_type = 'BOX_SET'\n                AND EXISTS")
+        );
+        assert!(
+            CATALOG_VISIBLE_PREDICATE.contains(
+                "mi.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')\n        AND ("
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_visible_predicate_evaluates_container_and_collection_visibility()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('vis-lib', 'Mixed', 'MIXED')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id,
+                     title, sort_title, identification_status,
+                     has_available_source, merged_into_item_id
+                 ) VALUES
+                     ('vis-movie-ok', 'vis-lib', 'MOVIE', NULL, NULL,
+                      'Movie Ok', 'movie ok', 'LOCAL_CONFIRMED', 1, NULL),
+                     ('vis-movie-missing', 'vis-lib', 'MOVIE', NULL, NULL,
+                      'Movie Missing', 'movie missing', 'LOCAL_CONFIRMED', 0, NULL),
+                     ('vis-movie-merged', 'vis-lib', 'MOVIE', NULL, NULL,
+                      'Movie Merged', 'movie merged', 'LOCAL_CONFIRMED', 1, 'vis-movie-ok'),
+                     ('vis-series-ok', 'vis-lib', 'SERIES', NULL, NULL,
+                      'Series Ok', 'series ok', 'LOCAL_CONFIRMED', 0, NULL),
+                     ('vis-season-ok', 'vis-lib', 'SEASON', 'vis-series-ok', 'vis-series-ok',
+                      'Season Ok', 'season ok', 'LOCAL_CONFIRMED', 0, NULL),
+                     ('vis-ep-ok', 'vis-lib', 'EPISODE', 'vis-season-ok', 'vis-series-ok',
+                      'Ep Ok', 'ep ok', 'LOCAL_CONFIRMED', 1, NULL),
+                     ('vis-series-empty', 'vis-lib', 'SERIES', NULL, NULL,
+                      'Series Empty', 'series empty', 'LOCAL_CONFIRMED', 0, NULL),
+                     ('vis-season-empty', 'vis-lib', 'SEASON', 'vis-series-empty', 'vis-series-empty',
+                      'Season Empty', 'season empty', 'LOCAL_CONFIRMED', 0, NULL),
+                     ('vis-ep-merged', 'vis-lib', 'EPISODE', 'vis-season-empty', 'vis-series-empty',
+                      'Ep Merged', 'ep merged', 'LOCAL_CONFIRMED', 1, 'vis-ep-ok'),
+                     ('vis-box-ok', 'vis-lib', 'BOX_SET', NULL, NULL,
+                      'Box Ok', 'box ok', 'LOCAL_CONFIRMED', 0, NULL),
+                     ('vis-box-empty', 'vis-lib', 'BOX_SET', NULL, NULL,
+                      'Box Empty', 'box empty', 'LOCAL_CONFIRMED', 0, NULL)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO collections (id, item_id, library_id, provider, provider_id, title)
+                 VALUES
+                     ('vis-coll-ok', 'vis-box-ok', 'vis-lib', 'tmdb', '1', 'Box Ok'),
+                     ('vis-coll-empty', 'vis-box-empty', 'vis-lib', 'tmdb', '2', 'Box Empty')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO collection_items (collection_id, item_id, sort_order)
+                 VALUES
+                     ('vis-coll-ok', 'vis-movie-ok', 0),
+                     ('vis-coll-empty', 'vis-movie-missing', 0),
+                     ('vis-coll-empty', 'vis-movie-merged', 1)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let sql = format!(
+            "SELECT mi.id FROM media_items mi
+             WHERE mi.library_id = 'vis-lib' AND mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}
+             ORDER BY mi.id"
+        );
+        let visible_ids = database
+            .query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(database.pool())
+            .await?;
+
+        assert_eq!(
+            visible_ids,
+            vec![
+                "vis-box-ok",
+                "vis-ep-ok",
+                "vis-movie-ok",
+                "vis-season-ok",
+                "vis-series-ok",
+            ]
+        );
+        Ok(())
+    }
 }

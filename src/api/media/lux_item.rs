@@ -20,15 +20,22 @@ pub(in super::super) async fn lux_get_item(
             }
         })?
         .ok_or_else(|| ApiError::not_found(&headers, "媒体条目不存在"))?;
-    let mut detail = load_lux_item_detail(&state, &item, &user.id.to_string())
-        .await
-        .map_err(|()| StatusCode::SERVICE_UNAVAILABLE)?;
+    let user_id = user.id.to_string();
     // The local path is authorized by the same item ACL that gated the lookup
     // above; it is never logged and is absent from list/search payloads.
-    let path = catalog
-        .item_local_file_path(&item)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (mut detail, path) = tokio::try_join!(
+        async {
+            load_lux_item_detail(&state, &item, &user_id)
+                .await
+                .map_err(|()| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            catalog
+                .item_local_file_path(&item)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    )?;
     if let Value::Object(object) = &mut detail.body {
         object.insert("path".to_owned(), json!(path));
     }
@@ -636,28 +643,37 @@ pub(in super::super) async fn lux_get_collection(
     let (offset, limit) = lux_page_params(&query).api_err(&headers)?;
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
+    let user_id = user.id.to_string();
     if let Some(card) = catalog
         .find_global_collection_card(principal, &collection_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        let collection_state = catalog
-            .find_user_item_state(&user.id.to_string(), &card.item.id)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let page = catalog
-            .list_global_collection_members(principal, &collection_id, offset, limit)
-            .await
-            .map_err(|error| match error {
-                CatalogError::AccessDenied | CatalogError::LibraryNotFound => StatusCode::NOT_FOUND,
-                CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
-            })?;
+        let (collection_state, page) = tokio::try_join!(
+            async {
+                catalog
+                    .find_user_item_state(&user_id, &card.item.id)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            },
+            async {
+                catalog
+                    .list_global_collection_members(principal, &collection_id, offset, limit)
+                    .await
+                    .map_err(|error| match error {
+                        CatalogError::AccessDenied | CatalogError::LibraryNotFound => {
+                            StatusCode::NOT_FOUND
+                        }
+                        CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+                    })
+            },
+        )?;
         let member_items = page
             .members
             .iter()
             .map(|member| member.item.clone())
             .collect::<Vec<_>>();
-        let values = lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &member_items)
+        let values = lux_catalog_items_json_for_user(catalog, &user_id, &member_items)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let items = values
@@ -710,18 +726,26 @@ pub(in super::super) async fn lux_get_collection(
     if collection.item_type != "BOX_SET" {
         return Err(StatusCode::NOT_FOUND.into());
     }
-    let collection_state = catalog
-        .find_user_item_state(&user.id.to_string(), &collection.id)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let page = catalog
-        .list_collection_items(principal, &collection_id, offset, limit)
-        .await
-        .map_err(|error| match error {
-            CatalogError::AccessDenied | CatalogError::LibraryNotFound => StatusCode::NOT_FOUND,
-            CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
-        })?;
-    let items = lux_catalog_items_json_for_user(catalog, &user.id.to_string(), &page.items)
+    let (collection_state, page) = tokio::try_join!(
+        async {
+            catalog
+                .find_user_item_state(&user_id, &collection.id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+        async {
+            catalog
+                .list_collection_items(principal, &collection_id, offset, limit)
+                .await
+                .map_err(|error| match error {
+                    CatalogError::AccessDenied | CatalogError::LibraryNotFound => {
+                        StatusCode::NOT_FOUND
+                    }
+                    CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+                })
+        },
+    )?;
+    let items = lux_catalog_items_json_for_user(catalog, &user_id, &page.items)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({

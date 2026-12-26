@@ -559,23 +559,30 @@ impl Database {
             binds.push(CatalogBind::Integer(query.played_percent));
         }
         let union = branches.join(" UNION ALL ");
+        let offset = query.offset.max(0);
         let list_sql = format!(
             "WITH resume AS ({union})
-             SELECT item_id FROM resume
+             SELECT item_id, COUNT(*) OVER() AS total_count
+             FROM resume
              ORDER BY resume_at DESC NULLS LAST, sort_title, item_id
              LIMIT ? OFFSET ?"
         );
-        let mut statement = self.query_as_dynamic::<(String,)>(sqlx::AssertSqlSafe(list_sql));
+        let mut statement = self.query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(list_sql));
         statement = bind_catalog_values(statement, binds.iter().copied());
-        let ids = statement
+        let rows = statement
             .bind(query.limit)
-            .bind(query.offset.max(0))
+            .bind(offset)
             .fetch_all(&self.pool)
             .await
-            .map_err(self.sqlx_err())?
-            .into_iter()
-            .map(|(item_id,)| item_id)
-            .collect::<Vec<_>>();
+            .map_err(self.sqlx_err())?;
+        if let Some((_, total)) = rows.first() {
+            let total = *total;
+            let ids = rows.into_iter().map(|(item_id, _)| item_id).collect();
+            return Ok((ids, total));
+        }
+        if offset == 0 && query.limit > 0 {
+            return Ok((Vec::new(), 0));
+        }
         let count_sql = format!("WITH resume AS ({union}) SELECT COUNT(*) FROM resume");
         let mut statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
         statement = bind_catalog_values(statement, binds.iter().copied());
@@ -583,7 +590,7 @@ impl Database {
             .fetch_one(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
-        Ok((ids, total))
+        Ok((Vec::new(), total))
     }
 }
 
@@ -767,5 +774,149 @@ mod tests {
     #[test]
     fn static_resume_runtime_ticks_matches_shared_predicate() {
         assert_eq!(resume_runtime_ticks_literal!(), resume_runtime_ticks_sql());
+    }
+
+    #[tokio::test]
+    async fn list_resume_pointer_ids_uses_single_pass_window_count_and_out_of_range_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = crate::storage::test_database().await?;
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('cw-lib', 'Mixed', 'MIXED')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO users (id, username_normalized, display_name, password_hash)
+                 VALUES
+                     ('cw-user', 'cwuser', 'CW User', 'hash'),
+                     ('cw-empty-user', 'cwempty', 'CW Empty', 'hash')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id,
+                     season_number, episode_number, title, sort_title,
+                     runtime_ticks, identification_status, has_available_source
+                 ) VALUES
+                     ('cw-series-1', 'cw-lib', 'SERIES', NULL, NULL, NULL, NULL,
+                      'Show 1', 'show 1', NULL, 'LOCAL_CONFIRMED', 0),
+                     ('cw-ep-1', 'cw-lib', 'EPISODE', 'cw-series-1', 'cw-series-1', 1, 1,
+                      'Show 1 E1', 'show 1 e1', 10000000000, 'LOCAL_CONFIRMED', 1),
+                     ('cw-series-2', 'cw-lib', 'SERIES', NULL, NULL, NULL, NULL,
+                      'Show 2', 'show 2', NULL, 'LOCAL_CONFIRMED', 0),
+                     ('cw-ep-2', 'cw-lib', 'EPISODE', 'cw-series-2', 'cw-series-2', 1, 1,
+                      'Show 2 E1', 'show 2 e1', 10000000000, 'LOCAL_CONFIRMED', 1),
+                     ('cw-movie-1', 'cw-lib', 'MOVIE', NULL, NULL, NULL, NULL,
+                      'Movie 1', 'movie 1', 10000000000, 'LOCAL_CONFIRMED', 1)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .upsert_user_series_next(
+                "cw-user",
+                "cw-series-1",
+                "cw-ep-1",
+                3_000_000_000,
+                false,
+                Some(300),
+            )
+            .await?;
+        database
+            .upsert_user_series_next(
+                "cw-user",
+                "cw-series-2",
+                "cw-ep-2",
+                2_000_000_000,
+                false,
+                Some(100),
+            )
+            .await?;
+        database
+            .query(
+                "INSERT INTO user_item_state (
+                     user_id, item_id, is_played, position_ticks, last_played_at
+                 ) VALUES ('cw-user', 'cw-movie-1', 0, 2000000000, 200)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let libraries = vec!["cw-lib".to_owned()];
+        let item_types = ["MOVIE", "EPISODE"];
+
+        // In-range first page: single SQL query returns both IDs and exact total.
+        database.reset_query_count();
+        let (page1, total1) = database
+            .list_resume_pointer_ids(&ResumePointerQuery {
+                user_id: "cw-user",
+                library_ids: &libraries,
+                item_types: &item_types,
+                content_restrictions: None,
+                played_percent: 95,
+                minimum_ticks: 1_200_000_000,
+                offset: 0,
+                limit: 2,
+            })
+            .await?;
+        assert_eq!(page1, vec!["cw-ep-1", "cw-movie-1"]);
+        assert_eq!(total1, 3);
+        assert_eq!(database.query_count(), 1);
+
+        // In-range second page: still a single SQL query.
+        database.reset_query_count();
+        let (page2, total2) = database
+            .list_resume_pointer_ids(&ResumePointerQuery {
+                user_id: "cw-user",
+                library_ids: &libraries,
+                item_types: &item_types,
+                content_restrictions: None,
+                played_percent: 95,
+                minimum_ticks: 1_200_000_000,
+                offset: 2,
+                limit: 2,
+            })
+            .await?;
+        assert_eq!(page2, vec!["cw-ep-2"]);
+        assert_eq!(total2, 3);
+        assert_eq!(database.query_count(), 1);
+
+        // Empty result at offset = 0: single SQL query, no count fallback.
+        database.reset_query_count();
+        let (empty_ids, empty_total) = database
+            .list_resume_pointer_ids(&ResumePointerQuery {
+                user_id: "cw-empty-user",
+                library_ids: &libraries,
+                item_types: &item_types,
+                content_restrictions: None,
+                played_percent: 95,
+                minimum_ticks: 1_200_000_000,
+                offset: 0,
+                limit: 10,
+            })
+            .await?;
+        assert!(empty_ids.is_empty());
+        assert_eq!(empty_total, 0);
+        assert_eq!(database.query_count(), 1);
+
+        // Out-of-range page (offset > 0): falls back to count query to preserve exact total.
+        database.reset_query_count();
+        let (oob_ids, oob_total) = database
+            .list_resume_pointer_ids(&ResumePointerQuery {
+                user_id: "cw-user",
+                library_ids: &libraries,
+                item_types: &item_types,
+                content_restrictions: None,
+                played_percent: 95,
+                minimum_ticks: 1_200_000_000,
+                offset: 10,
+                limit: 2,
+            })
+            .await?;
+        assert!(oob_ids.is_empty());
+        assert_eq!(oob_total, 3);
+        assert_eq!(database.query_count(), 2);
+
+        Ok(())
     }
 }

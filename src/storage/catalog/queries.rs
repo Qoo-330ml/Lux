@@ -296,7 +296,8 @@ impl Database {
                {CATALOG_VISIBLE_PREDICATE}
              GROUP BY mi.library_id"
         );
-        let mut statement = self.query_as::<LibraryCatalogCountRow>(sqlx::AssertSqlSafe(query));
+        let mut statement =
+            self.query_as_dynamic::<LibraryCatalogCountRow>(sqlx::AssertSqlSafe(query));
         for library_id in library_ids {
             statement = statement.bind(library_id);
         }
@@ -400,7 +401,8 @@ impl Database {
                {visible_collection_predicate}
                {favorite_filter}"
         );
-        let mut statement = self.query_as::<CatalogItemTypeCountRow>(sqlx::AssertSqlSafe(query));
+        let mut statement =
+            self.query_as_dynamic::<CatalogItemTypeCountRow>(sqlx::AssertSqlSafe(query));
         for library_id in library_ids {
             statement = statement.bind(library_id);
         }
@@ -470,7 +472,7 @@ impl Database {
                {favorite_filter}"
         );
         let mut statement = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(query))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(query))
             .bind(GLOBAL_COLLECTION_LIBRARY_ID)
             .bind(database_flag(is_admin))
             .bind(user_id);
@@ -736,7 +738,7 @@ impl Database {
         query: &str,
         bindings: CatalogSearchPageBindings<'_>,
     ) -> Result<(Vec<String>, i64), StorageError> {
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         if let Some(parent_item_id) = bindings.parent_item_id {
             for _ in 0..SEARCH_PARENT_SCOPE_BINDS {
                 statement = statement.bind(parent_item_id);
@@ -841,7 +843,8 @@ impl Database {
                    AND {MEDIA_ITEM_VISIBLE_CHILD_EXISTS_SQL}
              ) visible_catalog"
         );
-        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        let mut count_statement =
+            self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
         for library_id in library_ids {
             count_statement = count_statement.bind(library_id);
         }
@@ -876,7 +879,8 @@ impl Database {
              ORDER BY added_at DESC, sort_title, id
              LIMIT ? OFFSET ?"
         );
-        let mut list_statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(list_query));
+        let mut list_statement =
+            self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(list_query));
         for library_id in library_ids {
             list_statement = list_statement.bind(library_id);
         }
@@ -1301,7 +1305,7 @@ impl Database {
                {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}"
         );
         let mut statement = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(query))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(query))
             .bind(parent_id);
         for item_type in item_types {
             statement = statement.bind(item_type);
@@ -1368,7 +1372,7 @@ impl Database {
                AND parent.removed_at IS NULL
              GROUP BY parent.id"
         );
-        let mut statement = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(query));
         statement = bind_catalog_values(statement, content_restriction_binds.iter().copied());
         for item_id in item_ids {
             statement = statement.bind(item_id);
@@ -1393,62 +1397,9 @@ impl Database {
             return Ok(HashMap::new());
         }
         let placeholders = sql_placeholders(item_ids.len());
-        let query = format!(
-            "SELECT parent.id,
-                    COUNT(DISTINCT CASE
-                        WHEN child.id IS NOT NULL AND COALESCE(user_state.is_played, 0) = 0 THEN
-                            COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
-                            COALESCE(CAST(child.episode_number AS TEXT), child.id)
-                    END) AS unplayed_episode_count
-             FROM media_items parent
-             JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
-             LEFT JOIN media_items child
-               ON child.series_id = parent.id
-              AND child.item_type = 'EPISODE'
-              AND child.removed_at IS NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM media_sources child_source
-                  JOIN filesystem_entries child_entry
-                    ON child_entry.id = child_source.filesystem_entry_id
-                  WHERE child_source.item_id = child.id
-                    AND child_entry.is_missing = 0
-              )
-             LEFT JOIN user_item_state user_state
-               ON user_state.item_id = child.id AND user_state.user_id = ?
-             WHERE parent.id IN ({placeholders})
-               AND parent.item_type = 'SERIES'
-               AND parent.removed_at IS NULL
-             GROUP BY parent.id
-             UNION ALL
-             SELECT parent.id,
-                    COUNT(DISTINCT CASE
-                        WHEN child.id IS NOT NULL AND COALESCE(user_state.is_played, 0) = 0 THEN
-                            COALESCE(CAST(child.episode_number AS TEXT), child.id)
-                    END) AS unplayed_episode_count
-             FROM media_items parent
-             JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
-             LEFT JOIN media_items child
-               ON child.parent_id = parent.id
-              AND child.item_type = 'EPISODE'
-              AND child.removed_at IS NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM media_sources child_source
-                  JOIN filesystem_entries child_entry
-                    ON child_entry.id = child_source.filesystem_entry_id
-                  WHERE child_source.item_id = child.id
-                    AND child_entry.is_missing = 0
-              )
-             LEFT JOIN user_item_state user_state
-               ON user_state.item_id = child.id AND user_state.user_id = ?
-             WHERE parent.id IN ({placeholders})
-               AND parent.item_type = 'SEASON'
-               AND parent.removed_at IS NULL
-             GROUP BY parent.id"
-        );
+        let query = unplayed_episode_counts_sql(&placeholders);
         let mut statement = self
-            .query_as::<(String, i64)>(sqlx::AssertSqlSafe(query))
+            .query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(query))
             .bind(user_id);
         for item_id in item_ids {
             statement = statement.bind(item_id);
@@ -1595,7 +1546,7 @@ impl Database {
                {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}"
         );
         let mut count_statement = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql))
             .bind(series_id);
         if let Some(season_id) = season_id {
             count_statement = count_statement.bind(season_id);
@@ -1613,7 +1564,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut list_statement = self
-            .query_scalar::<String>(sqlx::AssertSqlSafe(list_sql))
+            .query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(list_sql))
             .bind(series_id);
         if let Some(season_id) = season_id {
             list_statement = list_statement.bind(season_id);
@@ -1645,6 +1596,176 @@ impl Database {
     ) -> Result<(Vec<StoredCatalogRow>, i64), StorageError> {
         self.list_resume_items_with_next_episode(query, latest_episode_per_series, false)
             .await
+    }
+}
+
+fn unplayed_episode_counts_sql(placeholders: &str) -> String {
+    // Match `list_episode_counts`: rely on trigger-maintained `child.has_available_source = 1`
+    // so both branches probe `idx_media_items_series_available` / `idx_media_items_parent_available`
+    // instead of running a correlated `media_sources`/`filesystem_entries` subquery per episode.
+    format!(
+        "SELECT parent.id,
+                COUNT(DISTINCT CASE
+                    WHEN child.id IS NOT NULL AND COALESCE(user_state.is_played, 0) = 0 THEN
+                        COALESCE(CAST(child.season_number AS TEXT), '') || ':' ||
+                        COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                END) AS unplayed_episode_count
+         FROM media_items parent
+         JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
+         LEFT JOIN media_items child
+           ON child.series_id = parent.id
+          AND child.item_type = 'EPISODE'
+          AND child.removed_at IS NULL
+          AND child.has_available_source = 1
+         LEFT JOIN user_item_state user_state
+           ON user_state.item_id = child.id AND user_state.user_id = ?
+         WHERE parent.id IN ({placeholders})
+           AND parent.item_type = 'SERIES'
+           AND parent.removed_at IS NULL
+         GROUP BY parent.id
+         UNION ALL
+         SELECT parent.id,
+                COUNT(DISTINCT CASE
+                    WHEN child.id IS NOT NULL AND COALESCE(user_state.is_played, 0) = 0 THEN
+                        COALESCE(CAST(child.episode_number AS TEXT), child.id)
+                END) AS unplayed_episode_count
+         FROM media_items parent
+         JOIN libraries l ON l.id = parent.library_id AND l.is_enabled = 1
+         LEFT JOIN media_items child
+           ON child.parent_id = parent.id
+          AND child.item_type = 'EPISODE'
+          AND child.removed_at IS NULL
+          AND child.has_available_source = 1
+         LEFT JOIN user_item_state user_state
+           ON user_state.item_id = child.id AND user_state.user_id = ?
+         WHERE parent.id IN ({placeholders})
+           AND parent.item_type = 'SEASON'
+           AND parent.removed_at IS NULL
+         GROUP BY parent.id"
+    )
+}
+
+#[cfg(test)]
+mod unplayed_episode_counts_tests {
+    use super::unplayed_episode_counts_sql;
+    use crate::storage::test_database;
+
+    #[test]
+    fn unplayed_episode_counts_sql_uses_has_available_source_without_media_sources_subquery() {
+        let sql = unplayed_episode_counts_sql("?, ?");
+        assert_eq!(sql.matches("child.has_available_source = 1").count(), 2);
+        assert!(!sql.contains("media_sources"));
+        assert!(!sql.contains("filesystem_entries"));
+    }
+
+    #[tokio::test]
+    async fn list_unplayed_episode_counts_reflects_source_availability_and_played_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('unplayed-lib', 'Shows', 'SERIES')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('unplayed-root', 'unplayed-lib', '/media/unplayed', '/media/unplayed', 1, 1)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO users (id, username_normalized, display_name, password_hash)
+                 VALUES ('unplayed-user', 'unplayeduser', 'Unplayed User', 'hash')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing
+                 ) VALUES
+                     ('unplayed-fe-1', 'unplayed-root', 's1e1.mkv', 'FILE', 1, 1, 'g1', 0),
+                     ('unplayed-fe-2', 'unplayed-root', 's1e2.mkv', 'FILE', 1, 1, 'g1', 0),
+                     ('unplayed-fe-3', 'unplayed-root', 's1e3.mkv', 'FILE', 1, 1, 'g1', 1),
+                     ('unplayed-fe-4', 'unplayed-root', 's2e1.mkv', 'FILE', 1, 1, 'g1', 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, parent_id, series_id,
+                     season_number, episode_number, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES
+                     ('unplayed-series', 'unplayed-lib', 'SERIES', NULL, NULL, NULL, NULL,
+                      'Show', 'show', 'LOCAL_CONFIRMED', 0),
+                     ('unplayed-s1', 'unplayed-lib', 'SEASON', 'unplayed-series', 'unplayed-series',
+                      1, NULL, 'S1', 's1', 'LOCAL_CONFIRMED', 0),
+                     ('unplayed-s2', 'unplayed-lib', 'SEASON', 'unplayed-series', 'unplayed-series',
+                      2, NULL, 'S2', 's2', 'LOCAL_CONFIRMED', 0),
+                     ('unplayed-e1', 'unplayed-lib', 'EPISODE', 'unplayed-s1', 'unplayed-series',
+                      1, 1, 'E1', 'e1', 'LOCAL_CONFIRMED', 0),
+                     ('unplayed-e2', 'unplayed-lib', 'EPISODE', 'unplayed-s1', 'unplayed-series',
+                      1, 2, 'E2', 'e2', 'LOCAL_CONFIRMED', 0),
+                     ('unplayed-e3-missing', 'unplayed-lib', 'EPISODE', 'unplayed-s1', 'unplayed-series',
+                      1, 3, 'E3', 'e3', 'LOCAL_CONFIRMED', 0),
+                     ('unplayed-e4', 'unplayed-lib', 'EPISODE', 'unplayed-s2', 'unplayed-series',
+                      2, 1, 'E4', 'e4', 'LOCAL_CONFIRMED', 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, is_default, probe_status
+                 ) VALUES
+                     ('unplayed-ms-1', 'unplayed-e1', 'LOCAL_FILE', 'unplayed-fe-1', 1, 'READY'),
+                     ('unplayed-ms-2', 'unplayed-e2', 'LOCAL_FILE', 'unplayed-fe-2', 1, 'READY'),
+                     ('unplayed-ms-3', 'unplayed-e3-missing', 'LOCAL_FILE', 'unplayed-fe-3', 1, 'READY'),
+                     ('unplayed-ms-4', 'unplayed-e4', 'LOCAL_FILE', 'unplayed-fe-4', 1, 'READY')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO user_item_state (user_id, item_id, is_played, position_ticks)
+                 VALUES ('unplayed-user', 'unplayed-e1', 1, 0)",
+            )
+            .execute(database.pool())
+            .await?;
+
+        let ids = vec![
+            "unplayed-series".to_owned(),
+            "unplayed-s1".to_owned(),
+            "unplayed-s2".to_owned(),
+        ];
+        // e1 is played, e3 is missing (has_available_source = 0), so only e2 and e4 count.
+        let counts = database
+            .list_unplayed_episode_counts("unplayed-user", &ids)
+            .await?;
+        assert_eq!(counts.get("unplayed-series"), Some(&2));
+        assert_eq!(counts.get("unplayed-s1"), Some(&1));
+        assert_eq!(counts.get("unplayed-s2"), Some(&1));
+
+        // Flip e2's file to missing; the trigger clears has_available_source and counts drop.
+        database
+            .query("UPDATE filesystem_entries SET is_missing = 1 WHERE id = 'unplayed-fe-2'")
+            .execute(database.pool())
+            .await?;
+        let updated_counts = database
+            .list_unplayed_episode_counts("unplayed-user", &ids)
+            .await?;
+        assert_eq!(updated_counts.get("unplayed-series"), Some(&1));
+        assert_eq!(updated_counts.get("unplayed-s1"), Some(&0));
+        assert_eq!(updated_counts.get("unplayed-s2"), Some(&1));
+
+        Ok(())
     }
 }
 

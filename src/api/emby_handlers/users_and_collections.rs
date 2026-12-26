@@ -8,8 +8,9 @@ pub(in super::super) async fn emby_ping(
 }
 
 pub(in super::super) async fn emby_public_users(State(state): State<ReadyAppState>) -> Json<Value> {
-    let server_name = current_emby_server_name(&state).await;
-    let users = state.emby_auth().public_users().await.unwrap_or_default();
+    let (server_name, users) = tokio::join!(current_emby_server_name(&state), async {
+        state.emby_auth().public_users().await.unwrap_or_default()
+    });
     let snapshots = emby_user_access_snapshots(&state, &users).await;
     Json(Value::Array(
         users
@@ -51,8 +52,10 @@ pub(in super::super) async fn emby_users(
         Ok(users) => users,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let server_name = current_emby_server_name(&state).await;
-    let snapshots = emby_user_access_snapshots(&state, &users).await;
+    let (server_name, snapshots) = tokio::join!(
+        current_emby_server_name(&state),
+        emby_user_access_snapshots(&state, &users),
+    );
     Json(Value::Array(
         users
             .iter()
@@ -168,8 +171,13 @@ pub(in super::super) async fn emby_query_users(
         Ok(result) => result,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let server_name = current_emby_server_name(&state).await;
-    let snapshots = emby_user_access_snapshots(&state, &users).await;
+    if users.is_empty() {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": total_count,
+        }))
+        .into_response();
+    }
     let user_ids = users
         .iter()
         .map(|user| user.id.to_string())
@@ -178,36 +186,73 @@ pub(in super::super) async fn emby_query_users(
     // queries per page entry. Resolve both for the whole page instead.
     let access_requests = users
         .iter()
-        .map(|user| (user.id.to_string(), user.is_admin))
+        .zip(&user_ids)
+        .map(|(user, user_id)| (user_id.clone(), user.is_admin))
         .collect::<Vec<_>>();
-    let accessible_libraries = {
-        let access = state.access();
-        access
-            .accessible_library_ids_for_users(&access_requests)
-            .await
-            .unwrap_or_default()
+    let database = state.database();
+    let access = state.access();
+    let (
+        server_name,
+        snapshots,
+        accessible_libraries,
+        stored_configurations,
+        force_admin_library_order,
+    ) = tokio::join!(
+        current_emby_server_name(&state),
+        emby_user_access_snapshots(&state, &users),
+        async {
+            access
+                .accessible_library_ids_for_users(&access_requests)
+                .await
+                .unwrap_or_default()
+        },
+        async {
+            database
+                .list_user_emby_configurations(&user_ids)
+                .await
+                .unwrap_or_default()
+        },
+        async { database.force_admin_library_order().await.unwrap_or(false) },
+    );
+    let order_requests = {
+        // Users sharing identical effective library access and content restrictions observe the
+        // exact same global collection count, so deduplicate across the page.
+        let mut collection_counts = HashMap::<GlobalCollectionVisibilityKey<'_>, i64>::new();
+        let mut order_requests = Vec::with_capacity(users.len());
+        for (user, user_id) in users.iter().zip(&user_ids) {
+            let snapshot = snapshots.get(user_id);
+            let accessible = accessible_libraries
+                .get(user_id)
+                .cloned()
+                .unwrap_or_default();
+            let visibility_key = global_collection_visibility_key(user, user_id, snapshot);
+            let order_scope =
+                if let Some(&collection_count) = collection_counts.get(&visibility_key) {
+                    let mut order_scope = accessible;
+                    if collection_count > 0 {
+                        order_scope.push(crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.to_owned());
+                    }
+                    order_scope
+                } else {
+                    let principal = AccessPrincipal::new(user.id, user.is_admin);
+                    let Ok((order_scope, collection_count)) =
+                        super::emby_catalog::emby_library_order_scope_with_access(
+                            &state,
+                            principal,
+                            accessible,
+                            snapshot.and_then(|snapshot| snapshot.restrictions.as_ref()),
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    collection_counts.insert(visibility_key, collection_count);
+                    order_scope
+                };
+            order_requests.push((user_id.clone(), user.is_admin, order_scope));
+        }
+        order_requests
     };
-    let mut order_requests = Vec::with_capacity(users.len());
-    for user in &users {
-        let user_id = user.id.to_string();
-        let principal = AccessPrincipal::new(user.id, user.is_admin);
-        let snapshot = snapshots.get(&user_id);
-        let accessible = accessible_libraries
-            .get(&user_id)
-            .cloned()
-            .unwrap_or_default();
-        let Ok((order_scope, _)) = super::emby_catalog::emby_library_order_scope_with_access(
-            &state,
-            principal,
-            accessible,
-            snapshot.and_then(|snapshot| snapshot.restrictions.as_ref()),
-        )
-        .await
-        else {
-            continue;
-        };
-        order_requests.push((user_id, user.is_admin, order_scope));
-    }
     let ordered_views = {
         let libraries = state.libraries();
         libraries
@@ -215,19 +260,8 @@ pub(in super::super) async fn emby_query_users(
             .await
             .unwrap_or_default()
     };
-    let stored_configurations = state
-        .database()
-        .list_user_emby_configurations(&user_ids)
-        .await
-        .unwrap_or_default();
-    let force_admin_library_order = state
-        .database()
-        .force_admin_library_order()
-        .await
-        .unwrap_or(false);
     let mut items = Vec::with_capacity(users.len());
-    for user in users {
-        let user_id = user.id.to_string();
+    for (user, user_id) in users.into_iter().zip(user_ids) {
         let views = ordered_views
             .get(&user_id)
             .cloned()
@@ -254,6 +288,61 @@ pub(in super::super) async fn emby_query_users(
         "TotalRecordCount": total_count,
     }))
     .into_response()
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum GlobalCollectionAccessScope<'a> {
+    AllLibraries,
+    SelectedLibraries(&'a [String]),
+    User(&'a str),
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct ContentRestrictionKey<'a> {
+    rating_system: &'a str,
+    maximum_rating: Option<&'a str>,
+    allow_unrated: bool,
+    allowed_tags: &'a [String],
+    blocked_tags: &'a [String],
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct GlobalCollectionVisibilityKey<'a> {
+    access_scope: GlobalCollectionAccessScope<'a>,
+    restrictions: Option<ContentRestrictionKey<'a>>,
+}
+
+fn global_collection_visibility_key<'a>(
+    user: &UserRecord,
+    user_id: &'a str,
+    snapshot: Option<&'a crate::storage::UserAccessSnapshot>,
+) -> GlobalCollectionVisibilityKey<'a> {
+    let access_scope = if user.is_admin {
+        GlobalCollectionAccessScope::AllLibraries
+    } else {
+        match snapshot {
+            Some(snapshot) if snapshot.library_access_mode == "ALL" => {
+                GlobalCollectionAccessScope::AllLibraries
+            }
+            Some(snapshot) if snapshot.library_access_mode == "SELECTED" => {
+                GlobalCollectionAccessScope::SelectedLibraries(&snapshot.library_ids)
+            }
+            _ => GlobalCollectionAccessScope::User(user_id),
+        }
+    };
+    let restrictions = snapshot
+        .and_then(|snapshot| snapshot.restrictions.as_ref())
+        .map(|restrictions| ContentRestrictionKey {
+            rating_system: restrictions.rating_system.as_str(),
+            maximum_rating: restrictions.maximum_rating.as_deref(),
+            allow_unrated: restrictions.allow_unrated,
+            allowed_tags: restrictions.allowed_tags.as_slice(),
+            blocked_tags: restrictions.blocked_tags.as_slice(),
+        });
+    GlobalCollectionVisibilityKey {
+        access_scope,
+        restrictions,
+    }
 }
 
 pub(super) fn emby_users_page_params(query: &EmbyUsersQuery) -> Result<(i64, i64), StatusCode> {
@@ -314,16 +403,39 @@ pub(in super::super) async fn emby_current_user(
 
 /// Builds the Emby user DTO shared by `/Users/{Id}` and `/Users/Me`.
 pub(super) async fn emby_user_response_json(state: &ReadyAppState, user: &UserRecord) -> Value {
-    let server_name = current_emby_server_name(state).await;
-    let ordered_views = emby_ordered_views(state, user).await;
-    let configuration = emby_user_configuration(state, user, &ordered_views).await;
-    let snapshots = emby_user_access_snapshots(state, std::slice::from_ref(user)).await;
+    let user_id = user.id.to_string();
+    let database = state.database();
+    let (server_name, ordered_views, stored_configuration, force_admin_library_order, snapshots) = tokio::join!(
+        current_emby_server_name(state),
+        emby_ordered_views(state, user),
+        async {
+            database
+                .find_user_emby_configuration(&user_id)
+                .await
+                .ok()
+                .flatten()
+        },
+        async {
+            if user.is_admin {
+                false
+            } else {
+                database.force_admin_library_order().await.unwrap_or(false)
+            }
+        },
+        emby_user_access_snapshots(state, std::slice::from_ref(user)),
+    );
+    let configuration = emby_user_configuration_from_stored(
+        stored_configuration.as_deref(),
+        user,
+        &ordered_views,
+        force_admin_library_order,
+    );
     emby_user_json(
         user,
         &state.server_id,
         &server_name,
         configuration,
-        snapshots.get(&user.id.to_string()),
+        snapshots.get(&user_id),
     )
 }
 
@@ -588,18 +700,7 @@ pub(in super::super) async fn emby_create_user(
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
     }
-    let server_name = current_emby_server_name(&state).await;
-    let ordered_views = emby_ordered_views(&state, &created).await;
-    let configuration = emby_user_configuration(&state, &created, &ordered_views).await;
-    let snapshots = emby_user_access_snapshots(&state, std::slice::from_ref(&created)).await;
-    Json(emby_user_json(
-        &created,
-        &state.server_id,
-        &server_name,
-        configuration,
-        snapshots.get(&created.id.to_string()),
-    ))
-    .into_response()
+    Json(emby_user_response_json(&state, &created).await).into_response()
 }
 
 pub(in super::super) async fn emby_delete_user(

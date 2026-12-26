@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::Path,
 };
 
@@ -11,7 +11,7 @@ use crate::{
         libraries::LibraryService,
         playback_progress::PlaybackProgressService,
     },
-    auth::users::{UserRecord, UserStore},
+    auth::users::UserRecord,
     domain::ids::UserId,
     observability::resources::ResourceMetrics,
     storage::{
@@ -82,43 +82,60 @@ pub(crate) async fn load_admin_dashboard(
     resources: &ResourceMetrics,
     services: AdminDashboardServices<'_>,
 ) -> Result<AdminDashboardSnapshot, AdminDashboardError> {
-    let health = admin_health_report(
-        database,
-        config_dir,
-        services.libraries,
-        resources,
-        services.health_probe_cache,
-    )
-    .await
-    .map_err(|_| AdminDashboardError::Health)?;
+    let (health, server_name, stats, sessions, events) = tokio::try_join!(
+        async {
+            admin_health_report(
+                database,
+                config_dir,
+                services.libraries,
+                resources,
+                services.health_probe_cache,
+            )
+            .await
+            .map_err(|_| AdminDashboardError::Health)
+        },
+        async {
+            let name = database
+                .server_name()
+                .await
+                .map_err(|_| AdminDashboardError::ServerName)?;
+            Ok(match name {
+                Some(name) if !name.trim().is_empty() => name,
+                _ => DEFAULT_SERVER_NAME.to_owned(),
+            })
+        },
+        async {
+            database
+                .dashboard_stats()
+                .await
+                .map_err(|_| AdminDashboardError::Statistics)
+        },
+        async {
+            match services.playback_progress {
+                Some(playback_progress) => playback_progress.list_sessions(None, None).await,
+                None => database.list_playback_sessions(None, None).await,
+            }
+            .map_err(|_| AdminDashboardError::PlaybackSessions)
+        },
+        async {
+            database
+                .list_activity_events(DASHBOARD_ACTIVITY_LIMIT)
+                .await
+                .map_err(|_| AdminDashboardError::Activity)
+        },
+    )?;
     let schema_version = health.schema_version();
-    let server_name = match database
-        .server_name()
-        .await
-        .map_err(|_| AdminDashboardError::ServerName)?
-    {
-        Some(name) if !name.trim().is_empty() => name,
-        _ => DEFAULT_SERVER_NAME.to_owned(),
-    };
-    let stats = database
-        .dashboard_stats()
-        .await
-        .map_err(|_| AdminDashboardError::Statistics)?;
-    let sessions = match services.playback_progress {
-        Some(playback_progress) => playback_progress.list_sessions(None, None).await,
-        None => database.list_playback_sessions(None, None).await,
-    }
-    .map_err(|_| AdminDashboardError::PlaybackSessions)?;
-    let users = UserStore::new(database.clone())
-        .map_err(|_| AdminDashboardError::Users)?
-        .list_users()
-        .await
-        .map_err(|_| AdminDashboardError::Users)?;
-    let events = database
-        .list_activity_events(DASHBOARD_ACTIVITY_LIMIT)
-        .await
-        .map_err(|_| AdminDashboardError::Activity)?;
-    let activity_series = dashboard_activity_series_metadata(services.catalog, &events).await?;
+    let (activity_series, now_playing) = tokio::try_join!(
+        dashboard_activity_series_metadata(services.catalog, &events),
+        dashboard_playback_data(
+            database,
+            services.catalog,
+            services.ip_location,
+            &sessions,
+            None,
+            DASHBOARD_PLAYBACK_LIMIT,
+        ),
+    )?;
     let activity = events
         .into_iter()
         .map(|event| {
@@ -139,15 +156,6 @@ pub(crate) async fn load_admin_dashboard(
             }
         })
         .collect();
-    let now_playing = dashboard_playback_data(
-        database,
-        services.catalog,
-        services.ip_location,
-        &sessions,
-        &users,
-        DASHBOARD_PLAYBACK_LIMIT,
-    )
-    .await?;
 
     Ok(AdminDashboardSnapshot {
         server_name,
@@ -164,18 +172,17 @@ pub(crate) async fn dashboard_playback_data(
     catalog: Option<&CatalogService>,
     ip_location: Option<&IpLocationService>,
     sessions: &[StoredPlaybackSession],
-    users: &[UserRecord],
+    users: Option<&[UserRecord]>,
     result_limit: usize,
 ) -> Result<Vec<DashboardPlayback>, AdminDashboardError> {
     let Some(catalog) = catalog else {
         return Ok(Vec::new());
     };
-    let user_names = users
-        .iter()
-        .map(|user| (user.id.to_string(), user.display_name.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let principal = crate::application::access::AccessPrincipal::new(UserId::new(), true);
     let sessions = sessions.iter().take(result_limit).collect::<Vec<_>>();
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let principal = crate::application::access::AccessPrincipal::new(UserId::new(), true);
     let web_play_session_ids = sessions
         .iter()
         .filter(|session| {
@@ -184,23 +191,53 @@ pub(crate) async fn dashboard_playback_data(
         })
         .map(|session| session.play_session_id.clone())
         .collect::<Vec<_>>();
-    let web_sessions = database
-        .find_web_playback_sessions_for_playbacks(&web_play_session_ids)
-        .await
-        .map_err(|_| AdminDashboardError::PlaybackSessions)?
-        .into_iter()
-        .map(|session| (session.play_session_id.clone(), session))
-        .collect::<HashMap<_, _>>();
     let item_ids = sessions
         .iter()
         .map(|session| session.item_id.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let items_by_id = catalog
-        .find_items(principal, &item_ids)
-        .await
-        .map_err(|_| AdminDashboardError::Catalog)?;
+    let user_ids = if users.is_some() {
+        Vec::new()
+    } else {
+        sessions
+            .iter()
+            .map(|session| session.user_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let (web_sessions, user_names, items_by_id) = tokio::try_join!(
+        async {
+            database
+                .find_web_playback_sessions_for_playbacks(&web_play_session_ids)
+                .await
+                .map_err(|_| AdminDashboardError::PlaybackSessions)
+        },
+        async {
+            if let Some(users) = users {
+                Ok(users
+                    .iter()
+                    .map(|user| (user.id.to_string(), user.display_name.clone()))
+                    .collect::<HashMap<_, _>>())
+            } else {
+                database
+                    .find_user_display_names(&user_ids)
+                    .await
+                    .map_err(|_| AdminDashboardError::Users)
+            }
+        },
+        async {
+            catalog
+                .find_items(principal, &item_ids)
+                .await
+                .map_err(|_| AdminDashboardError::Catalog)
+        },
+    )?;
+    let web_sessions = web_sessions
+        .into_iter()
+        .map(|session| (session.play_session_id.clone(), session))
+        .collect::<HashMap<_, _>>();
     let series_ids = items_by_id
         .values()
         .filter(|item| item.item_type == "EPISODE")
@@ -208,11 +245,15 @@ pub(crate) async fn dashboard_playback_data(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let series_by_id = catalog
-        .find_items(principal, &series_ids)
-        .await
-        .map_err(|_| AdminDashboardError::Catalog)?;
-    let mut values = Vec::new();
+    let series_by_id = if series_ids.is_empty() {
+        HashMap::new()
+    } else {
+        catalog
+            .find_items(principal, &series_ids)
+            .await
+            .map_err(|_| AdminDashboardError::Catalog)?
+    };
+    let mut values = Vec::with_capacity(sessions.len());
     for session in sessions {
         let Some(item) = items_by_id.get(&session.item_id) else {
             continue;
