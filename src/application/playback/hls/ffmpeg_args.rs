@@ -334,6 +334,26 @@ pub(super) fn ffmpeg_args_for_output(
     )
 }
 
+/// Upper bound on FFmpeg worker threads per video transcode session so concurrent streams do not
+/// oversubscribe the host CPU or starve HTTP workers.
+const MAX_VIDEO_TRANSCODE_THREADS: usize = 4;
+
+/// Bounded FFmpeg thread budget for one HLS tier.
+///
+/// Copy-video tiers (`Remux` and `AudioTranscode`) need at most one thread; video transcode tiers
+/// cap FFmpeg's thread pool to `1..=MAX_VIDEO_TRANSCODE_THREADS` derived from host parallelism.
+pub(super) fn ffmpeg_thread_count(tier: ServerTier) -> usize {
+    match tier {
+        ServerTier::Remux | ServerTier::AudioTranscode | ServerTier::Direct => 1,
+        ServerTier::HardwareTranscode | ServerTier::SoftwareTranscode => {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(MAX_VIDEO_TRANSCODE_THREADS)
+                .clamp(1, MAX_VIDEO_TRANSCODE_THREADS)
+        }
+    }
+}
+
 /// Hardware-specific options that must precede `-i` (device creation, optional hw decode).
 pub(super) fn hardware_input_options(
     encoding: &FfmpegEncodingOptions,
@@ -366,12 +386,16 @@ pub(super) fn hardware_input_options(
                 "vaapi".to_owned(),
                 "-hwaccel_device".to_owned(),
                 device,
+                "-hwaccel_output_format".to_owned(),
+                "vaapi".to_owned(),
             ]),
             "h264_qsv" => args.extend([
                 "-hwaccel".to_owned(),
                 "qsv".to_owned(),
                 "-hwaccel_device".to_owned(),
                 "hw".to_owned(),
+                "-hwaccel_output_format".to_owned(),
+                "qsv".to_owned(),
             ]),
             "h264_nvenc" => args.extend(["-hwaccel".to_owned(), "cuda".to_owned()]),
             "h264_videotoolbox" => {
@@ -383,11 +407,37 @@ pub(super) fn hardware_input_options(
     args
 }
 
-/// Filter chain for the encoder: scaling for every tier, plus the hardware upload VAAPI/QSV need.
+/// Filter chain for the encoder: scaling for every tier, plus the hardware upload or zero-copy
+/// GPU filter VAAPI/QSV need.
 pub(super) fn video_filter_chain(
     encoding: &FfmpegEncodingOptions,
     tier: ServerTier,
 ) -> Option<String> {
+    if tier == ServerTier::HardwareTranscode && encoding.hardware_decode {
+        match encoding.hardware_encoder.as_deref() {
+            Some("h264_vaapi") => {
+                return Some(if encoding.max_output_height > 0 {
+                    format!(
+                        "scale_vaapi=w=-2:h='min(ih,{})':format=nv12",
+                        encoding.max_output_height
+                    )
+                } else {
+                    "scale_vaapi=format=nv12".to_owned()
+                });
+            }
+            Some("h264_qsv") => {
+                return Some(if encoding.max_output_height > 0 {
+                    format!(
+                        "vpp_qsv=w=-2:h='min(ih,{})':format=nv12",
+                        encoding.max_output_height
+                    )
+                } else {
+                    "vpp_qsv=format=nv12".to_owned()
+                });
+            }
+            _ => {}
+        }
+    }
     let scale = (encoding.max_output_height > 0)
         .then(|| format!("scale=-2:min(ih\\,{})", encoding.max_output_height));
     if tier != ServerTier::HardwareTranscode {
@@ -409,6 +459,12 @@ pub(super) fn video_filter_chain(
 
 /// FFmpeg arguments for the hardware encoder self-test.
 pub(super) fn hardware_probe_args(encoding: &FfmpegEncodingOptions) -> Vec<String> {
+    // The synthetic `lavfi` test source lives in CPU memory, so self-tests must always upload
+    // frames rather than requesting hardware decode output surfaces.
+    let probe_encoding = FfmpegEncodingOptions {
+        hardware_decode: false,
+        ..encoding.clone()
+    };
     let mut args = vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
@@ -416,7 +472,7 @@ pub(super) fn hardware_probe_args(encoding: &FfmpegEncodingOptions) -> Vec<Strin
         "-nostdin".to_owned(),
     ];
     args.extend(hardware_input_options(
-        encoding,
+        &probe_encoding,
         ServerTier::HardwareTranscode,
     ));
     args.extend([
@@ -428,10 +484,10 @@ pub(super) fn hardware_probe_args(encoding: &FfmpegEncodingOptions) -> Vec<Strin
         "-frames:v".to_owned(),
         "1".to_owned(),
     ]);
-    if let Some(filter) = video_filter_chain(encoding, ServerTier::HardwareTranscode) {
+    if let Some(filter) = video_filter_chain(&probe_encoding, ServerTier::HardwareTranscode) {
         args.extend(["-vf".to_owned(), filter]);
     }
-    if let Some(encoder) = encoding.hardware_encoder.as_deref() {
+    if let Some(encoder) = probe_encoding.hardware_encoder.as_deref() {
         args.extend(["-c:v".to_owned(), encoder.to_owned()]);
     }
     args.extend(["-f".to_owned(), "null".to_owned(), "-".to_owned()]);
@@ -537,10 +593,11 @@ pub(super) fn ffmpeg_args_for_output_with_audio(
     if tier == ServerTier::HardwareTranscode && encoding.hardware_encoder.is_none() {
         return Err(HlsError::Limit);
     }
+    let threads = ffmpeg_thread_count(tier).to_string();
     let mut args = vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
-        "warning".to_owned(),
+        "error".to_owned(),
         "-nostdin".to_owned(),
         // Progress reports are the only stdout consumer: the media goes to segment files, and
         // the reader task turns these lines into the session's live statistics.
@@ -553,6 +610,8 @@ pub(super) fn ffmpeg_args_for_output_with_audio(
     }
     args.extend(hardware_input_options(encoding, tier));
     args.extend([
+        "-threads".to_owned(),
+        threads.clone(),
         "-i".to_owned(),
         input.to_string_lossy().into_owned(),
         "-map".to_owned(),
@@ -562,6 +621,8 @@ pub(super) fn ffmpeg_args_for_output_with_audio(
             .audio_stream_index
             .map(|index| format!("0:{index}?"))
             .unwrap_or_else(|| "0:a:0?".to_owned()),
+        "-threads".to_owned(),
+        threads,
     ]);
     let audio_bitrate = format!("{}k", (encoding.audio_bitrate / 1_000).max(32));
     match tier {
@@ -903,4 +964,177 @@ pub(super) fn available_free_bytes(path: &Path) -> Result<u64, std::io::Error> {
 #[cfg(not(unix))]
 pub(super) fn available_free_bytes(_path: &Path) -> Result<u64, std::io::Error> {
     Ok(u64::MAX)
+}
+
+#[cfg(test)]
+mod ffmpeg_args_tests {
+    use super::*;
+
+    fn test_output(manifest: &Path) -> HlsOutput<'_> {
+        HlsOutput {
+            init_file_name: "init.mp4",
+            manifest,
+            segment_file_name: "session/segment_%06d.m4s".to_owned(),
+            segment_container: HlsSegmentContainer::FragmentedMp4,
+            preserve_input_timestamps: false,
+            normalize_aac_channel_layout: true,
+        }
+    }
+
+    fn build_args(tier: ServerTier, encoding: &FfmpegEncodingOptions) -> Vec<String> {
+        ffmpeg_args_for_output_with_audio(
+            Path::new("movie.mkv"),
+            tier,
+            encoding,
+            None,
+            FfmpegTimelineOptions {
+                start_time_ticks: None,
+                audio_stream_index: None,
+            },
+            test_output(Path::new("session/index.m3u8")),
+        )
+        .expect("ffmpeg args")
+    }
+
+    #[test]
+    fn vaapi_hardware_decode_uses_zero_copy_gpu_pipeline() {
+        let base = FfmpegEncodingOptions {
+            hardware_encoder: Some("h264_vaapi".to_owned()),
+            hardware_device: "/dev/dri/renderD128".to_owned(),
+            hardware_decode: true,
+            ..FfmpegEncodingOptions::default()
+        };
+        let args = build_args(ServerTier::HardwareTranscode, &base);
+        let input_pos = args.iter().position(|arg| arg == "-i").expect("-i");
+        let output_fmt_pos = args
+            .windows(2)
+            .position(|pair| pair == ["-hwaccel_output_format", "vaapi"])
+            .expect("VAAPI zero-copy output format");
+        assert!(output_fmt_pos < input_pos);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-vf", "scale_vaapi=format=nv12"]),
+            "VAAPI hwdecode without scale must normalize on GPU: {args:?}"
+        );
+
+        let scaled = FfmpegEncodingOptions {
+            max_output_height: 1080,
+            ..base
+        };
+        let scaled_args = build_args(ServerTier::HardwareTranscode, &scaled);
+        assert!(
+            scaled_args
+                .windows(2)
+                .any(|pair| pair == ["-vf", "scale_vaapi=w=-2:h='min(ih,1080)':format=nv12"]),
+            "VAAPI hwdecode with scale must scale on GPU: {scaled_args:?}"
+        );
+    }
+
+    #[test]
+    fn qsv_hardware_decode_uses_zero_copy_vpp_pipeline() {
+        let base = FfmpegEncodingOptions {
+            hardware_encoder: Some("h264_qsv".to_owned()),
+            hardware_device: "/dev/dri/renderD128".to_owned(),
+            hardware_decode: true,
+            ..FfmpegEncodingOptions::default()
+        };
+        let args = build_args(ServerTier::HardwareTranscode, &base);
+        let input_pos = args.iter().position(|arg| arg == "-i").expect("-i");
+        let output_fmt_pos = args
+            .windows(2)
+            .position(|pair| pair == ["-hwaccel_output_format", "qsv"])
+            .expect("QSV zero-copy output format");
+        assert!(output_fmt_pos < input_pos);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-vf", "vpp_qsv=format=nv12"]),
+            "QSV hwdecode without scale must normalize on GPU: {args:?}"
+        );
+
+        let scaled = FfmpegEncodingOptions {
+            max_output_height: 720,
+            ..base
+        };
+        let scaled_args = build_args(ServerTier::HardwareTranscode, &scaled);
+        assert!(
+            scaled_args
+                .windows(2)
+                .any(|pair| pair == ["-vf", "vpp_qsv=w=-2:h='min(ih,720)':format=nv12"]),
+            "QSV hwdecode with scale must scale on GPU: {scaled_args:?}"
+        );
+    }
+
+    #[test]
+    fn hardware_probe_never_requests_hwaccel_output_format() {
+        for encoder in ["h264_vaapi", "h264_qsv"] {
+            let encoding = FfmpegEncodingOptions {
+                hardware_encoder: Some(encoder.to_owned()),
+                hardware_decode: true,
+                ..FfmpegEncodingOptions::default()
+            };
+            let args = hardware_probe_args(&encoding);
+            assert!(
+                !args.iter().any(|arg| arg == "-hwaccel_output_format"),
+                "{encoder} probe uses CPU lavfi source: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "-hwaccel"),
+                "{encoder} probe must not enable hwaccel: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ffmpeg_args_bound_threads_and_use_error_loglevel() {
+        for tier in [ServerTier::Remux, ServerTier::AudioTranscode] {
+            let args = build_args(tier, &FfmpegEncodingOptions::default());
+            assert!(args.windows(2).any(|pair| pair == ["-loglevel", "error"]));
+            let thread_flags: Vec<&str> = args
+                .windows(2)
+                .filter(|pair| pair[0] == "-threads")
+                .map(|pair| pair[1].as_str())
+                .collect();
+            assert_eq!(thread_flags, vec!["1", "1"], "{tier:?}: {args:?}");
+        }
+
+        let sw_args = build_args(
+            ServerTier::SoftwareTranscode,
+            &FfmpegEncodingOptions::default(),
+        );
+        assert!(
+            sw_args
+                .windows(2)
+                .any(|pair| pair == ["-loglevel", "error"])
+        );
+        let sw_threads: Vec<usize> = sw_args
+            .windows(2)
+            .filter(|pair| pair[0] == "-threads")
+            .map(|pair| pair[1].parse::<usize>().expect("numeric threads"))
+            .collect();
+        assert_eq!(sw_threads.len(), 2);
+        assert!(
+            sw_threads
+                .iter()
+                .all(|&n| (1..=MAX_VIDEO_TRANSCODE_THREADS).contains(&n))
+        );
+
+        let hw_args = build_args(
+            ServerTier::HardwareTranscode,
+            &FfmpegEncodingOptions {
+                hardware_encoder: Some("h264_vaapi".to_owned()),
+                ..FfmpegEncodingOptions::default()
+            },
+        );
+        let hw_threads: Vec<usize> = hw_args
+            .windows(2)
+            .filter(|pair| pair[0] == "-threads")
+            .map(|pair| pair[1].parse::<usize>().expect("numeric threads"))
+            .collect();
+        assert_eq!(hw_threads.len(), 2);
+        assert!(
+            hw_threads
+                .iter()
+                .all(|&n| (1..=MAX_VIDEO_TRANSCODE_THREADS).contains(&n))
+        );
+    }
 }

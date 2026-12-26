@@ -503,50 +503,52 @@ pub(super) async fn check_web_playback_admission(
     Ok(())
 }
 
+/// Admits an Emby direct-play request using the 30-second read-only admission lease.
+///
+/// Returns `Ok(false)` when a fresh active slot (with live `can_play != 0`) was verified with a
+/// single read, or `Ok(true)` when the full admission ran and reserved/refreshed the slot.
 pub(in super::super) async fn admit_emby_direct_playback(
     headers: &HeaderMap,
     state: &ReadyAppState,
     user_id: &str,
     play_session_id: &str,
-) -> Result<(), Box<Response>> {
+) -> Result<bool, Box<Response>> {
     let service = state.web_playback();
-    let result = service
-        .admit_playback_session(user_id, play_session_id, None)
+    match service
+        .admit_playback_asset_request(user_id, play_session_id, None)
         .await
         .map_err(|error| Box::new(web_playback_error(headers, error)))?
-        .ok_or_else(|| Box::new(StatusCode::NOT_FOUND.into_response()))?;
-    if let Some(response) = playback_admission_error(headers, &result) {
-        return Err(Box::new(response));
+    {
+        PlaybackAssetAdmission::Fresh => Ok(false),
+        PlaybackAssetAdmission::NotFound => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
+        PlaybackAssetAdmission::Evaluated(result) => {
+            if let Some(response) = playback_admission_error(headers, &result) {
+                return Err(Box::new(response));
+            }
+            Ok(true)
+        }
     }
-    Ok(())
 }
 
+/// Admits a Web direct-play or `.strm` range request using the 30-second read-only admission
+/// lease so rapid Range chunks skip write transactions while still enforcing live access rules,
+/// session state, and `can_play` revocations immediately.
 async fn admit_web_playback_request(
     headers: &HeaderMap,
     service: &crate::application::playback::session::WebPlaybackSessionService,
     session: &StoredWebPlaybackSession,
     policy: Option<&UserPlaybackPolicy>,
 ) -> Result<(), Box<Response>> {
-    let result = service
-        .admit_playback_session(&session.user_id, &session.play_session_id, policy)
-        .await
-        .map_err(|error| Box::new(web_playback_error(headers, error)))?
-        .ok_or_else(|| Box::new(StatusCode::NOT_FOUND.into_response()))?;
-    if let Some(response) = playback_admission_error(headers, &result) {
-        let _ = service.stop(&session.id, &session.user_id).await;
-        return Err(Box::new(response));
-    }
-    Ok(())
+    admit_web_playback_hls_request(headers, service, session, policy).await
 }
 
-/// Admits the segment or manifest request that is about to be served.
+/// Admits the streaming asset request (HLS segment/manifest or direct-play chunk) about to be
+/// served.
 ///
-/// Unlike [`admit_web_playback_request`], which always runs the full admission, this one only
-/// checks the slot the stream already holds: a live slot admitted less than the re-check interval
-/// ago is served after one read, and everything else (reclaimed slot, expired interval, revoked
-/// `can_play`) runs the full admission. HLS requests arrive every few seconds, so the full
-/// admission is the exception here — but it does still run every interval, which is what keeps the
-/// limits from freezing for the whole playback.
+/// A live slot admitted less than the re-check interval ago (with live `can_play != 0`) is served
+/// after one read, and everything else (initial request, reclaimed slot, expired interval, revoked
+/// `can_play`) runs the full admission. Streaming requests arrive every few seconds, so the full
+/// admission is the exception here — while still running every interval so limits never freeze.
 pub(super) async fn admit_web_playback_hls_request(
     headers: &HeaderMap,
     service: &crate::application::playback::session::WebPlaybackSessionService,

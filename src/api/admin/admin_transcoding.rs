@@ -26,7 +26,7 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 pub(crate) async fn admin_transcoding_sessions(
     _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let service = state.web_playback();
     let listing = service
         .live_transcoding_sessions(24)
@@ -38,10 +38,15 @@ pub(crate) async fn admin_transcoding_sessions(
         summary.record(session);
         sessions.push(transcoding_session_json(session));
     }
-    Ok(Json(json!({
+    let mut response = Json(json!({
         "sessions": sessions,
         "summary": summary.to_json(),
-    })))
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[derive(Default)]

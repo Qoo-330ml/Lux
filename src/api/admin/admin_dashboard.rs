@@ -7,7 +7,7 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 pub(crate) async fn admin_dashboard(
     _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let database = state.database();
     let snapshot = crate::application::admin_dashboard::load_admin_dashboard(
         database,
@@ -50,7 +50,7 @@ pub(crate) async fn admin_dashboard(
             )
         })
         .collect::<Vec<_>>();
-    Ok(Json(json!({
+    let mut response = Json(json!({
         "server": {
             "name": snapshot.server_name,
             "version": VERSION,
@@ -61,7 +61,12 @@ pub(crate) async fn admin_dashboard(
         "health": health,
         "nowPlaying": now_playing,
         "activity": activity,
-    })))
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 pub(crate) fn dashboard_stats_json(stats: &DashboardStats) -> Value {

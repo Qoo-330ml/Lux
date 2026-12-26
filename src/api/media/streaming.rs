@@ -1,3 +1,5 @@
+use std::sync::{Mutex, OnceLock};
+
 use super::*;
 
 pub(in super::super) async fn lux_subtitle(
@@ -933,6 +935,18 @@ async fn serve_media_file_internal(
                 .await;
             }
             StrmTargetKind::Path => {
+                let admitted_session = match admit_emby_direct_request_before_io(
+                    headers,
+                    state,
+                    principal,
+                    method,
+                    request.play_session_id,
+                )
+                .await
+                {
+                    Ok(admitted_session) => admitted_session,
+                    Err(response) => return *response,
+                };
                 let response = serve_local_strm_media_file(
                     headers,
                     method,
@@ -941,16 +955,25 @@ async fn serve_media_file_internal(
                     &external_url,
                 )
                 .await;
-                return admit_emby_media_response(
-                    headers,
-                    state,
-                    principal,
-                    method,
-                    request.play_session_id,
-                    response,
-                    playback_probe_source,
-                )
-                .await;
+                if !(response.status().is_success() || response.status().is_redirection()) {
+                    if matches!(
+                        response.status(),
+                        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::NOT_IMPLEMENTED
+                    ) {
+                        release_failed_emby_direct_admission(state, admitted_session).await;
+                    }
+                    return response;
+                }
+                if *method == Method::GET
+                    && let Some((item_id, source_id)) = playback_probe_source
+                {
+                    state.strm_probe().schedule_playback_probe(
+                        item_id,
+                        source_id,
+                        super::playback::client_user_agent(headers),
+                    );
+                }
+                return response;
             }
             StrmTargetKind::Smb | StrmTargetKind::Ftp => {}
             StrmTargetKind::Empty | StrmTargetKind::Unsupported => {
@@ -981,18 +1004,69 @@ async fn serve_media_file_internal(
     if source.source_kind != "LOCAL_FILE" {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     }
-    let response =
-        serve_local_media_file(headers, method, &source.root_path, &source.relative_path).await;
-    admit_emby_media_response(
+    let admitted_session = match admit_emby_direct_request_before_io(
         headers,
         state,
         principal,
         method,
         request.play_session_id,
-        response,
-        playback_probe_source,
     )
     .await
+    {
+        Ok(admitted_session) => admitted_session,
+        Err(response) => return *response,
+    };
+    let response =
+        serve_local_media_file(headers, method, &source.root_path, &source.relative_path).await;
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+    ) {
+        release_failed_emby_direct_admission(state, admitted_session).await;
+    }
+    response
+}
+
+/// Runs Emby direct-play admission before touching local disk so rejected or over-limit requests
+/// perform no filesystem I/O. Returns `Ok(Some((user_id, play_session_id)))` only when a full
+/// admission ran (so an immediate `404`/`403` from local file open can release a freshly reserved
+/// slot without touching already-active leased slots).
+async fn admit_emby_direct_request_before_io<'a>(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    method: &Method,
+    play_session_id: Option<&'a str>,
+) -> Result<Option<(String, &'a str)>, Box<Response>> {
+    if *method != Method::GET {
+        return Ok(None);
+    }
+    let Some(play_session_id) = play_session_id else {
+        return Ok(None);
+    };
+    let user_id = principal.user_id_string();
+    // The shared server-admin key has no user identity, and playback admission is per-user
+    // (concurrent stream limits and progress). It must not turn a trusted admin credential
+    // into a 401 for read-only media requests.
+    if user_id.is_empty() {
+        return Ok(None);
+    }
+    let evaluated =
+        super::playback::admit_emby_direct_playback(headers, state, &user_id, play_session_id)
+            .await?;
+    Ok(evaluated.then_some((user_id, play_session_id)))
+}
+
+async fn release_failed_emby_direct_admission(
+    state: &ReadyAppState,
+    admitted_session: Option<(String, &str)>,
+) {
+    if let Some((user_id, play_session_id)) = admitted_session {
+        let _ = state
+            .web_playback()
+            .release_playback_session_admission(&user_id, play_session_id)
+            .await;
+    }
 }
 
 async fn admit_emby_media_response(
@@ -1116,62 +1190,58 @@ fn media_last_modified(modified: Option<std::time::SystemTime>) -> Option<String
     })
 }
 
-fn prepare_media_path_blocking(
-    path: &FsPath,
+fn prepare_media_from_metadata_blocking(
+    metadata: &std::fs::Metadata,
+    extension: Option<String>,
     is_head: bool,
     range_header: Option<&str>,
     if_none_match: Option<&str>,
-) -> Result<PreparedMedia, PreparedMediaError> {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase());
-
-    if is_head || if_none_match.is_some() {
-        let metadata = std::fs::metadata(path).map_err(|_| PreparedMediaError::Missing)?;
-        if !metadata.is_file() {
-            return Err(PreparedMediaError::Missing);
-        }
-        let size = metadata.len();
-        let modified = metadata.modified().ok();
-        let etag = media_etag(size, modified);
-        let last_modified = media_last_modified(modified);
-        if if_none_match.is_some_and(|value| if_none_match_value_matches(value, &etag)) {
-            return Ok(PreparedMedia::NotModified {
+) -> Option<PreparedMedia> {
+    let size = metadata.len();
+    let modified = metadata.modified().ok();
+    let etag = media_etag(size, modified);
+    let last_modified = media_last_modified(modified);
+    if if_none_match.is_some_and(|value| if_none_match_value_matches(value, &etag)) {
+        return Some(PreparedMedia::NotModified {
+            etag,
+            last_modified,
+        });
+    }
+    if is_head {
+        return Some(match parse_single_range(range_header, size) {
+            Ok(ByteRange::Full) | Err(RangeError::Invalid) => PreparedMedia::Head {
+                status: StatusCode::OK,
+                length: size,
+                content_range: None,
                 etag,
                 last_modified,
-            });
-        }
-        if is_head {
-            return Ok(match parse_single_range(range_header, size) {
-                Ok(ByteRange::Full) | Err(RangeError::Invalid) => PreparedMedia::Head {
-                    status: StatusCode::OK,
-                    length: size,
-                    content_range: None,
-                    etag,
-                    last_modified,
-                    extension,
-                },
-                Ok(ByteRange::Partial { start, end }) => PreparedMedia::Head {
-                    status: StatusCode::PARTIAL_CONTENT,
-                    length: end - start + 1,
-                    content_range: Some(format!("bytes {start}-{end}/{size}")),
-                    etag,
-                    last_modified,
-                    extension,
-                },
-                Err(RangeError::Unsatisfiable) => PreparedMedia::Unsatisfiable {
-                    size,
-                    etag,
-                    last_modified,
-                    extension,
-                },
-            });
-        }
+                extension,
+            },
+            Ok(ByteRange::Partial { start, end }) => PreparedMedia::Head {
+                status: StatusCode::PARTIAL_CONTENT,
+                length: end - start + 1,
+                content_range: Some(format!("bytes {start}-{end}/{size}")),
+                etag,
+                last_modified,
+                extension,
+            },
+            Err(RangeError::Unsatisfiable) => PreparedMedia::Unsatisfiable {
+                size,
+                etag,
+                last_modified,
+                extension,
+            },
+        });
     }
+    None
+}
 
-    let mut file = std::fs::File::open(path).map_err(|_| PreparedMediaError::Missing)?;
-    let metadata = file.metadata().map_err(|_| PreparedMediaError::Missing)?;
+fn prepare_media_from_open_file_blocking(
+    mut file: std::fs::File,
+    metadata: &std::fs::Metadata,
+    extension: Option<String>,
+    range_header: Option<&str>,
+) -> Result<PreparedMedia, PreparedMediaError> {
     if !metadata.is_file() {
         return Err(PreparedMediaError::Missing);
     }
@@ -1214,6 +1284,38 @@ fn prepare_media_path_blocking(
         last_modified,
         extension,
     })
+}
+
+fn prepare_media_path_blocking(
+    path: &FsPath,
+    is_head: bool,
+    range_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<PreparedMedia, PreparedMediaError> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+
+    if is_head || if_none_match.is_some() {
+        let metadata = std::fs::metadata(path).map_err(|_| PreparedMediaError::Missing)?;
+        if !metadata.is_file() {
+            return Err(PreparedMediaError::Missing);
+        }
+        if let Some(prepared) = prepare_media_from_metadata_blocking(
+            &metadata,
+            extension.clone(),
+            is_head,
+            range_header,
+            if_none_match,
+        ) {
+            return Ok(prepared);
+        }
+    }
+
+    let file = std::fs::File::open(path).map_err(|_| PreparedMediaError::Missing)?;
+    let metadata = file.metadata().map_err(|_| PreparedMediaError::Missing)?;
+    prepare_media_from_open_file_blocking(file, &metadata, extension, range_header)
 }
 
 fn media_response_from_prepared(
@@ -1320,10 +1422,113 @@ fn media_response_from_prepared(
     }
 }
 
-fn canonical_local_media_path_blocking(
+const CANONICAL_MEDIA_PATH_CACHE_CAPACITY: usize = 256;
+const CANONICAL_MEDIA_PATH_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct CachedCanonicalMediaPath {
+    canonical_root: PathBuf,
+    canonical_file: PathBuf,
+    #[cfg(unix)]
+    file_identity: (u64, u64),
+    #[cfg(unix)]
+    link_identity: Option<(u64, u64)>,
+    cached_at: Instant,
+    last_used: u64,
+}
+
+struct CanonicalMediaPathCache {
+    capacity: usize,
+    ttl: Duration,
+    entries: HashMap<(String, String), CachedCanonicalMediaPath>,
+    order: BTreeMap<u64, (String, String)>,
+    clock: u64,
+}
+
+impl CanonicalMediaPathCache {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity,
+            ttl,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &(String, String), now: Instant) -> Option<CachedCanonicalMediaPath> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now.saturating_duration_since(entry.cached_at) >= self.ttl);
+        if expired {
+            self.invalidate(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.order.remove(&entry.last_used);
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        self.order.insert(self.clock, key.clone());
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: (String, String), mut entry: CachedCanonicalMediaPath) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.order.remove(&previous.last_used);
+        }
+        while self.entries.len() >= self.capacity {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        self.order.insert(self.clock, key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    fn invalidate(&mut self, key: &(String, String)) {
+        if let Some(previous) = self.entries.remove(key) {
+            self.order.remove(&previous.last_used);
+        }
+    }
+}
+
+static CANONICAL_MEDIA_PATH_CACHE: OnceLock<Mutex<CanonicalMediaPathCache>> = OnceLock::new();
+
+fn canonical_media_path_cache() -> &'static Mutex<CanonicalMediaPathCache> {
+    CANONICAL_MEDIA_PATH_CACHE.get_or_init(|| {
+        Mutex::new(CanonicalMediaPathCache::new(
+            CANONICAL_MEDIA_PATH_CACHE_CAPACITY,
+            CANONICAL_MEDIA_PATH_CACHE_TTL,
+        ))
+    })
+}
+
+#[cfg(unix)]
+fn file_identity_from_metadata(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn open_file_nofollow(path: &FsPath) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn canonical_local_media_path_with_root_blocking(
     root_path: &str,
     relative_path: &str,
-) -> Result<PathBuf, LocalPathError> {
+) -> Result<(PathBuf, PathBuf), LocalPathError> {
     let relative = FsPath::new(relative_path);
     if relative.is_absolute()
         || relative
@@ -1340,7 +1545,145 @@ fn canonical_local_media_path_blocking(
     {
         return Err(LocalPathError::Forbidden);
     }
-    Ok(path)
+    Ok((root, path))
+}
+
+fn canonical_local_media_path_blocking(
+    root_path: &str,
+    relative_path: &str,
+) -> Result<PathBuf, LocalPathError> {
+    canonical_local_media_path_with_root_blocking(root_path, relative_path).map(|(_, path)| path)
+}
+
+#[cfg(unix)]
+fn prepare_cached_local_media_blocking(
+    cached: &CachedCanonicalMediaPath,
+    relative_path: &str,
+    is_head: bool,
+    range_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Option<PreparedMedia> {
+    if cached.canonical_file == cached.canonical_root {
+        return None;
+    }
+    if let Some(expected_link) = cached.link_identity {
+        let link_meta =
+            std::fs::symlink_metadata(cached.canonical_root.join(relative_path)).ok()?;
+        if file_identity_from_metadata(&link_meta) != expected_link {
+            return None;
+        }
+    }
+    let extension = cached
+        .canonical_file
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+
+    if is_head || if_none_match.is_some() {
+        let metadata = if cached.link_identity.is_none() {
+            let meta = std::fs::symlink_metadata(&cached.canonical_file).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            meta
+        } else {
+            let meta = std::fs::metadata(&cached.canonical_file).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            meta
+        };
+        if file_identity_from_metadata(&metadata) != cached.file_identity {
+            return None;
+        }
+        if let Some(prepared) = prepare_media_from_metadata_blocking(
+            &metadata,
+            extension.clone(),
+            is_head,
+            range_header,
+            if_none_match,
+        ) {
+            return Some(prepared);
+        }
+    }
+
+    let file = if cached.link_identity.is_none() {
+        open_file_nofollow(&cached.canonical_file).ok()?
+    } else {
+        std::fs::File::open(&cached.canonical_file).ok()?
+    };
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || file_identity_from_metadata(&metadata) != cached.file_identity {
+        return None;
+    }
+    prepare_media_from_open_file_blocking(file, &metadata, extension, range_header).ok()
+}
+
+#[cfg(not(unix))]
+fn prepare_cached_local_media_blocking(
+    cached: &CachedCanonicalMediaPath,
+    _relative_path: &str,
+    is_head: bool,
+    range_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Option<PreparedMedia> {
+    if cached.canonical_file == cached.canonical_root {
+        return None;
+    }
+    let symlink_meta = std::fs::symlink_metadata(&cached.canonical_file).ok()?;
+    if !symlink_meta.file_type().is_file() {
+        return None;
+    }
+    prepare_media_path_blocking(&cached.canonical_file, is_head, range_header, if_none_match).ok()
+}
+
+fn cache_canonical_local_media_path(
+    key: (String, String),
+    canonical_root: PathBuf,
+    canonical_file: PathBuf,
+) {
+    #[cfg(unix)]
+    let entry = {
+        let joined = canonical_root.join(&key.1);
+        match std::fs::symlink_metadata(&joined) {
+            Ok(link_meta) if canonical_file == joined && link_meta.file_type().is_file() => {
+                Some(CachedCanonicalMediaPath {
+                    canonical_root,
+                    canonical_file,
+                    file_identity: file_identity_from_metadata(&link_meta),
+                    link_identity: None,
+                    cached_at: Instant::now(),
+                    last_used: 0,
+                })
+            }
+            Ok(link_meta) => std::fs::metadata(&canonical_file)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|target_meta| CachedCanonicalMediaPath {
+                    canonical_root,
+                    canonical_file,
+                    file_identity: file_identity_from_metadata(&target_meta),
+                    link_identity: Some(file_identity_from_metadata(&link_meta)),
+                    cached_at: Instant::now(),
+                    last_used: 0,
+                }),
+            Err(_) => None,
+        }
+    };
+    #[cfg(not(unix))]
+    let entry = Some(CachedCanonicalMediaPath {
+        canonical_root,
+        canonical_file,
+        cached_at: Instant::now(),
+        last_used: 0,
+    });
+
+    if let Some(entry) = entry {
+        canonical_media_path_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, entry);
+    }
 }
 
 fn canonical_local_strm_target_blocking(
@@ -1391,19 +1734,42 @@ async fn serve_local_media_file(
     let root_path = root_path.to_owned();
     let relative_path = relative_path.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        let path =
-            canonical_local_media_path_blocking(&root_path, &relative_path).map_err(|error| {
+        let key = (root_path, relative_path);
+        let cached = canonical_media_path_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key, Instant::now());
+        if let Some(cached) = cached {
+            if let Some(prepared) = prepare_cached_local_media_blocking(
+                &cached,
+                &key.1,
+                is_head,
+                range_header.as_deref(),
+                if_none_match.as_deref(),
+            ) {
+                return Ok(prepared);
+            }
+            canonical_media_path_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .invalidate(&key);
+        }
+
+        let (canonical_root, canonical_file) =
+            canonical_local_media_path_with_root_blocking(&key.0, &key.1).map_err(|error| {
                 match error {
                     LocalPathError::Missing => PreparedMediaError::Missing,
                     LocalPathError::Forbidden => PreparedMediaError::Forbidden,
                 }
             })?;
-        prepare_media_path_blocking(
-            &path,
+        let prepared = prepare_media_path_blocking(
+            &canonical_file,
             is_head,
             range_header.as_deref(),
             if_none_match.as_deref(),
-        )
+        )?;
+        cache_canonical_local_media_path(key, canonical_root, canonical_file);
+        Ok(prepared)
     })
     .await;
     media_response_from_prepared(prepared)
@@ -1721,18 +2087,14 @@ pub(in super::super) async fn serve_subtitle(
     {
         Ok(Some(subtitle)) => subtitle,
         Ok(None) => {
-            let streams = match state
+            let Some(stream) = (match state
                 .catalog()
-                .list_subtitle_streams(item_id, media_source_id, 0, 500)
+                .find_subtitle_stream_by_index(item_id, media_source_id, stream_index)
                 .await
             {
-                Ok(streams) => streams,
+                Ok(stream) => stream,
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-            let Some(stream) = streams
-                .into_iter()
-                .find(|stream| stream.stream_index == stream_index)
-            else {
+            }) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             if stream.is_external {
@@ -1921,7 +2283,87 @@ mod streaming_tests {
         assert_eq!(allowed.headers()["content-type"], "video/x-matroska");
         let body = to_bytes(allowed.into_body(), usize::MAX).await?;
         assert_eq!(body.as_ref(), b"inside-root".as_slice());
+
+        // Subsequent Range chunks reuse the cached canonical path.
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert("range", HeaderValue::from_static("bytes=0-5"));
+        let partial =
+            serve_local_media_file(&range_headers, &Method::GET, &root_str, "movie.mkv").await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            to_bytes(partial.into_body(), usize::MAX).await?.as_ref(),
+            b"inside".as_slice()
+        );
+
+        // Replacing a cached file with a symlink outside the root must invalidate the cache and
+        // fail closed with 403 for both HEAD and GET.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root.join("movie.mkv"))?;
+            std::os::unix::fs::symlink(outside.join("secret.mkv"), root.join("movie.mkv"))?;
+            let escaped_head =
+                serve_local_media_file(&HeaderMap::new(), &Method::HEAD, &root_str, "movie.mkv")
+                    .await;
+            assert_eq!(escaped_head.status(), StatusCode::FORBIDDEN);
+            let escaped_get =
+                serve_local_media_file(&HeaderMap::new(), &Method::GET, &root_str, "movie.mkv")
+                    .await;
+            assert_eq!(escaped_get.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Deleting a cached file must invalidate the cache and return 404.
+        std::fs::write(root.join("transient.mkv"), b"gone-soon")?;
+        let first_transient =
+            serve_local_media_file(&HeaderMap::new(), &Method::GET, &root_str, "transient.mkv")
+                .await;
+        assert_eq!(first_transient.status(), StatusCode::OK);
+        std::fs::remove_file(root.join("transient.mkv"))?;
+        let missing_transient =
+            serve_local_media_file(&HeaderMap::new(), &Method::GET, &root_str, "transient.mkv")
+                .await;
+        assert_eq!(missing_transient.status(), StatusCode::NOT_FOUND);
         Ok(())
+    }
+
+    #[test]
+    fn canonical_media_path_cache_enforces_lru_capacity_and_ttl() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        use super::{CachedCanonicalMediaPath, CanonicalMediaPathCache};
+
+        let now = Instant::now();
+        let make_entry = |name: &str, cached_at: Instant| CachedCanonicalMediaPath {
+            canonical_root: PathBuf::from("/root"),
+            canonical_file: PathBuf::from(format!("/root/{name}")),
+            #[cfg(unix)]
+            file_identity: (1, 1),
+            #[cfg(unix)]
+            link_identity: None,
+            cached_at,
+            last_used: 0,
+        };
+
+        let mut cache = CanonicalMediaPathCache::new(2, Duration::from_secs(30));
+        let k1 = ("/root".to_owned(), "a.mkv".to_owned());
+        let k2 = ("/root".to_owned(), "b.mkv".to_owned());
+        let k3 = ("/root".to_owned(), "c.mkv".to_owned());
+
+        cache.insert(k1.clone(), make_entry("a.mkv", now));
+        cache.insert(k2.clone(), make_entry("b.mkv", now));
+        // Touch k1 so k2 becomes least recently used.
+        assert!(cache.get(&k1, now + Duration::from_secs(5)).is_some());
+        cache.insert(
+            k3.clone(),
+            make_entry("c.mkv", now + Duration::from_secs(5)),
+        );
+
+        assert!(cache.get(&k1, now + Duration::from_secs(10)).is_some());
+        assert!(cache.get(&k2, now + Duration::from_secs(10)).is_none());
+        assert!(cache.get(&k3, now + Duration::from_secs(10)).is_some());
+
+        // Entries expire once TTL has elapsed.
+        assert!(cache.get(&k1, now + Duration::from_secs(30)).is_none());
     }
 
     #[tokio::test]

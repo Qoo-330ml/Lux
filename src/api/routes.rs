@@ -112,8 +112,33 @@ fn header_value(value: &str) -> axum::http::HeaderValue {
         .unwrap_or_else(|_| axum::http::HeaderValue::from_static(""))
 }
 
-/// Compresses JSON responses only: media streams, images, the SPA fallback and server-sent events
-/// must reach the client untouched, so the predicate is deliberately narrow.
+/// Smallest known body length eligible for gzip compression.
+///
+/// Tiny JSON ACKs (`/health/live`, playback event/heartbeat ACKs) expand or barely shrink under
+/// gzip header overhead, while empty-catalog JSON envelopes such as `/api/v1/home` (~123 bytes)
+/// and real text payloads still compress.
+const MIN_COMPRESSIBLE_BODY_BYTES: u64 = 100;
+
+fn is_compressible_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    media_type.eq_ignore_ascii_case("application/json")
+        || media_type.eq_ignore_ascii_case("text/vtt")
+        || media_type.eq_ignore_ascii_case("text/plain")
+        || media_type.eq_ignore_ascii_case("text/x-ssa")
+        || media_type.eq_ignore_ascii_case("text/x-ass")
+        || media_type.eq_ignore_ascii_case("application/x-subrip")
+        || media_type.eq_ignore_ascii_case("application/xml")
+        || media_type.eq_ignore_ascii_case("text/xml")
+        || media_type.eq_ignore_ascii_case("application/vnd.apple.mpegurl")
+}
+
+/// Compresses JSON and text media responses (subtitles, danmaku XML, HLS playlists) above the
+/// minimum size floor: binary media streams, range responses, images, the SPA fallback, and
+/// server-sent events reach the client untouched.
 #[derive(Clone, Copy)]
 struct CompressJsonResponses;
 
@@ -122,12 +147,27 @@ impl tower_http::compression::predicate::Predicate for CompressJsonResponses {
     where
         B: http_body::Body,
     {
-        response.status().is_success()
-            && response
+        if !response.status().is_success()
+            || response.status() == StatusCode::PARTIAL_CONTENT
+            || response.headers().contains_key(header::CONTENT_RANGE)
+        {
+            return false;
+        }
+        let known_length = response.body().size_hint().exact().or_else(|| {
+            response
                 .headers()
-                .get(header::CONTENT_TYPE)
+                .get(header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("application/json"))
+                .and_then(|value| value.parse::<u64>().ok())
+        });
+        if known_length.is_some_and(|len| len < MIN_COMPRESSIBLE_BODY_BYTES) {
+            return false;
+        }
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(is_compressible_content_type)
     }
 }
 
@@ -1988,5 +2028,84 @@ mod tests {
             Some("no-store")
         );
         assert_eq!(web_asset_cache_control("/logo.svg", "image/svg+xml"), None);
+    }
+
+    #[test]
+    fn compression_predicate_enforces_size_floor_range_exclusion_and_text_media_types() {
+        use tower_http::compression::predicate::Predicate;
+
+        let predicate = CompressJsonResponses;
+        let large_body = vec![b'a'; 256];
+        let tiny_body = b"{\"status\":\"ok\"}".to_vec();
+
+        // Tiny JSON bodies skip compression.
+        let tiny_json = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(tiny_body))
+            .expect("tiny json response");
+        assert!(!predicate.should_compress(&tiny_json));
+
+        // JSON and text media types above the floor compress.
+        for content_type in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "text/vtt; charset=utf-8",
+            "text/plain; charset=utf-8",
+            "text/x-ssa; charset=utf-8",
+            "text/x-ass; charset=utf-8",
+            "application/x-subrip",
+            "application/xml; charset=utf-8",
+            "text/xml",
+            "application/vnd.apple.mpegurl",
+        ] {
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(large_body.clone()))
+                .expect("text media response");
+            assert!(
+                predicate.should_compress(&response),
+                "{content_type} should be compressible"
+            );
+        }
+
+        // Binary, image, SVG, HTML, and SSE responses never compress through this predicate.
+        for content_type in [
+            "video/mp4",
+            "video/x-matroska",
+            "image/svg+xml",
+            "image/webp",
+            "text/html; charset=utf-8",
+            "text/event-stream",
+            "application/octet-stream",
+        ] {
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(large_body.clone()))
+                .expect("excluded response");
+            assert!(
+                !predicate.should_compress(&response),
+                "{content_type} must not be compressed"
+            );
+        }
+
+        // Range responses (206 or Content-Range) are always excluded.
+        let partial = Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CONTENT_RANGE, "bytes 0-255/1024")
+            .body(Body::from(large_body.clone()))
+            .expect("partial response");
+        assert!(!predicate.should_compress(&partial));
+
+        let with_content_range = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_RANGE, "bytes 0-255/1024")
+            .body(Body::from(large_body))
+            .expect("content-range response");
+        assert!(!predicate.should_compress(&with_content_range));
     }
 }

@@ -370,9 +370,28 @@ impl EmbeddedSubtitleService {
         let mut command = Command::new(&self.ffmpeg_executable);
         let map = format!("0:{stream_index}");
         command
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-threads",
+                "1",
+                "-i",
+            ])
             .arg(path)
-            .args(["-map", map.as_str(), "-c:s", "copy", "-f", muxer, "pipe:1"])
+            .args([
+                "-vn",
+                "-an",
+                "-dn",
+                "-map",
+                map.as_str(),
+                "-c:s",
+                "copy",
+                "-f",
+                muxer,
+                "pipe:1",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -690,7 +709,7 @@ mod tests {
         let ffmpeg = executable_script(
             directory.path(),
             &format!(
-                "echo call >> '{}'\nprintf 'sub-for-'\ncat \"$6\"",
+                "echo call >> '{}'\nprintf 'sub-for-'\ncat \"$8\"",
                 counter.display()
             ),
         );
@@ -873,5 +892,55 @@ mod tests {
             .expect("waiter must recover after leader cancellation");
         assert_eq!(recovered.bytes.as_ref(), b"recovered".as_slice());
         assert_eq!(service.inflight_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn passes_bounded_thread_and_stream_exclusion_flags_to_ffmpeg() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        fs::write(directory.path().join("movie.mkv"), b"fixture").expect("movie");
+        let argv_log = directory.path().join("argv.log");
+        let ffmpeg = executable_script(
+            directory.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '1\\n00:00:00,000 --> 00:00:01,000\\nOk\\n'",
+                argv_log.display()
+            ),
+        );
+        let service = EmbeddedSubtitleService::with_limits(ffmpeg, Duration::from_secs(2), 1024, 1);
+
+        let result = service
+            .extract(&local_stream(directory.path(), "subrip"))
+            .await
+            .expect("subtitle");
+        assert_eq!(result.format, "srt");
+
+        let logged = fs::read_to_string(&argv_log).expect("recorded argv");
+        let args: Vec<&str> = logged.lines().collect();
+        let threads_pos = args
+            .windows(2)
+            .position(|pair| pair == ["-threads", "1"])
+            .expect("must pass -threads 1");
+        let input_pos = args
+            .iter()
+            .position(|arg| *arg == "-i")
+            .expect("must pass -i");
+        let map_pos = args
+            .windows(2)
+            .position(|pair| pair == ["-map", "0:2"])
+            .expect("must map stream index");
+        assert!(
+            threads_pos < input_pos,
+            "-threads 1 must precede -i: {args:?}"
+        );
+        for flag in ["-vn", "-an", "-dn"] {
+            let pos = args
+                .iter()
+                .position(|arg| *arg == flag)
+                .unwrap_or_else(|| panic!("must pass {flag}: {args:?}"));
+            assert!(
+                pos > input_pos && pos < map_pos,
+                "{flag} must appear after -i and before -map: {args:?}"
+            );
+        }
     }
 }

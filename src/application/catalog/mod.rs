@@ -1668,15 +1668,14 @@ impl CatalogService {
             .await
     }
 
-    pub(crate) async fn list_subtitle_streams(
+    pub(crate) async fn find_subtitle_stream_by_index(
         &self,
         item_id: &str,
         media_source_id: Option<&str>,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<crate::storage::StoredSubtitleStream>, StorageError> {
+        stream_index: i64,
+    ) -> Result<Option<crate::storage::StoredSubtitleStream>, StorageError> {
         self.database
-            .list_subtitle_streams(item_id, media_source_id, offset, limit)
+            .find_subtitle_stream_by_index(item_id, media_source_id, stream_index)
             .await
     }
 

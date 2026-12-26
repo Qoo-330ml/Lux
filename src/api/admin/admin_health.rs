@@ -7,9 +7,13 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
 pub(crate) async fn admin_health(
     _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let payload = admin_health_payload(&state).await?;
-    Ok(Json(payload))
+    let mut response = Json(payload).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 pub(crate) async fn admin_health_payload(state: &ReadyAppState) -> Result<Value, StatusCode> {

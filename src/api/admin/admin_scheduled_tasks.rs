@@ -217,15 +217,20 @@ impl IntoApiError for ScheduledTaskError {
 pub(crate) async fn admin_list_task_activity(
     _admin: AdminUser,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let activities = state
         .scheduled_tasks()
         .list_admin_task_activity()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(json!({
+    let mut response = Json(json!({
         "activities": activities.iter().map(admin_task_activity_json).collect::<Vec<_>>()
-    })))
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 pub(crate) async fn admin_list_library_pipeline_activity(
@@ -233,7 +238,7 @@ pub(crate) async fn admin_list_library_pipeline_activity(
     headers: HeaderMap,
     Query(query): Query<AdminLibraryPipelineActivityQuery>,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> ApiResult {
     let page = query.page.unwrap_or(1);
     let page_size = query.page_size.unwrap_or(20);
     if !(1..=50).contains(&page_size) {
@@ -246,7 +251,11 @@ pub(crate) async fn admin_list_library_pipeline_activity(
         .list_admin_library_pipeline_activity(page, page_size)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(admin_library_pipeline_activity_json(&activity)))
+    let mut response = Json(admin_library_pipeline_activity_json(&activity)).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 fn admin_library_pipeline_activity_json(

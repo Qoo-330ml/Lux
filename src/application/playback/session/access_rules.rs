@@ -16,6 +16,7 @@ impl WebPlaybackSessionService {
     /// `known_policy` is the policy an earlier step of the same request already read; passing it
     /// keeps the admission from reading the same `users` row twice (see
     /// [`Database::reserve_playback_admission`]).
+    #[cfg(test)]
     pub(crate) async fn admit_playback_session(
         &self,
         user_id: &str,
@@ -230,42 +231,41 @@ impl WebPlaybackSessionService {
             }
         }
 
-        if let Some(device_id) = device_id.as_deref()
-            && self
-                .database
-                .user_access_blacklist_matches(UserAccessBlacklistRuleMatchQuery {
-                    user_id: &ticket.user_id,
-                    device_id: Some(device_id),
-                    client_name: None,
-                })
-                .await?
-        {
-            self.revoke_emby_direct_ticket_after_rule_hit(ticket, "DEVICE")
-                .await?;
-            return Err(WebPlaybackSessionError::NotActive);
-        }
-        if let Some(client_name) = client_name.as_deref()
-            && self
-                .database
-                .user_access_blacklist_matches(UserAccessBlacklistRuleMatchQuery {
-                    user_id: &ticket.user_id,
-                    device_id: None,
-                    client_name: Some(client_name),
-                })
-                .await?
-        {
-            self.revoke_emby_direct_ticket_after_rule_hit(ticket, "CLIENT")
+        let (ip_rules, device_or_client_matched) = self
+            .database
+            .evaluate_user_access_blacklist_snapshot(
+                &ticket.user_id,
+                device_id.as_deref(),
+                client_name.as_deref(),
+                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+            )
+            .await?;
+        if device_or_client_matched {
+            let reason = match (device_id.as_deref(), client_name.as_deref()) {
+                (Some(_), None) => "DEVICE",
+                (None, Some(_)) => "CLIENT",
+                (Some(device_id), Some(_)) => {
+                    if self
+                        .database
+                        .user_access_blacklist_matches(UserAccessBlacklistRuleMatchQuery {
+                            user_id: &ticket.user_id,
+                            device_id: Some(device_id),
+                            client_name: None,
+                        })
+                        .await?
+                    {
+                        "DEVICE"
+                    } else {
+                        "CLIENT"
+                    }
+                }
+                (None, None) => "DEVICE",
+            };
+            self.revoke_emby_direct_ticket_after_rule_hit(ticket, reason)
                 .await?;
             return Err(WebPlaybackSessionError::NotActive);
         }
 
-        let ip_rules = self
-            .database
-            .list_user_access_ip_blacklist_rule_values(UserAccessBlacklistIpRuleQuery {
-                user_id: &ticket.user_id,
-                limit: MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
-            })
-            .await?;
         if ip_rules.is_empty() {
             return Ok(());
         }

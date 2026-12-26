@@ -265,6 +265,62 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    pub(crate) async fn find_subtitle_stream_by_index(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        stream_index: i64,
+    ) -> Result<Option<StoredSubtitleStream>, StorageError> {
+        let row = if let Some(media_source_id) = media_source_id {
+            self.query(
+                "SELECT ms.id AS media_source_id, ms.item_id, ms.source_kind, ms.probe_status,
+                        lr.canonical_path AS root_path, fe.relative_path,
+                        mt.stream_index, mt.stream_type, mt.codec, mt.language, mt.title,
+                        mt.details_json, mt.external_path, mt.is_external,
+                        mt.is_default, mt.is_forced
+                 FROM media_streams mt
+                 JOIN media_sources ms ON ms.id = mt.media_source_id
+                 JOIN media_items mi ON mi.id = ms.item_id
+                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 JOIN library_roots lr ON lr.id = fe.library_root_id
+                 WHERE ms.id = ? AND mi.id = ? AND mi.removed_at IS NULL
+                   AND mt.stream_index = ? AND mt.stream_type = 'SUBTITLE'
+                   AND fe.is_missing = 0
+                 LIMIT 1",
+            )
+            .bind(media_source_id)
+            .bind(item_id)
+            .bind(stream_index)
+            .fetch_optional(&self.pool)
+            .await
+        } else {
+            self.query(
+                "SELECT ms.id AS media_source_id, ms.item_id, ms.source_kind, ms.probe_status,
+                        lr.canonical_path AS root_path, fe.relative_path,
+                        mt.stream_index, mt.stream_type, mt.codec, mt.language, mt.title,
+                        mt.details_json, mt.external_path, mt.is_external,
+                        mt.is_default, mt.is_forced
+                 FROM media_streams mt
+                 JOIN media_sources ms ON ms.id = mt.media_source_id
+                 JOIN media_items mi ON mi.id = ms.item_id
+                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 JOIN library_roots lr ON lr.id = fe.library_root_id
+                 WHERE mi.id = ? AND mi.removed_at IS NULL
+                   AND mt.stream_index = ? AND mt.stream_type = 'SUBTITLE'
+                   AND fe.is_missing = 0
+                 ORDER BY ms.is_default DESC, ms.id
+                 LIMIT 1",
+            )
+            .bind(item_id)
+            .bind(stream_index)
+            .fetch_optional(&self.pool)
+            .await
+        };
+        row.map(|row| row.map(stored_subtitle_stream))
+            .map_err(self.sqlx_err())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn list_subtitle_streams(
         &self,
         item_id: &str,
@@ -320,29 +376,8 @@ impl Database {
             .fetch_all(&self.pool)
             .await
         };
-        rows.map(|rows| {
-            rows.into_iter()
-                .map(|row| StoredSubtitleStream {
-                    media_source_id: row.get("media_source_id"),
-                    item_id: row.get("item_id"),
-                    source_kind: row.get("source_kind"),
-                    probe_status: row.get("probe_status"),
-                    root_path: row.get("root_path"),
-                    relative_path: row.get("relative_path"),
-                    stream_index: row.get("stream_index"),
-                    stream_type: row.get("stream_type"),
-                    codec: row.get("codec"),
-                    language: row.get("language"),
-                    title: row.get("title"),
-                    details_json: row.get("details_json"),
-                    external_path: row.get("external_path"),
-                    is_external: row.get::<i64, _>("is_external") != 0,
-                    is_default: row.get::<i64, _>("is_default") != 0,
-                    is_forced: row.get::<i64, _>("is_forced") != 0,
-                })
-                .collect()
-        })
-        .map_err(self.sqlx_err())
+        rows.map(|rows| rows.into_iter().map(stored_subtitle_stream).collect())
+            .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn update_external_subtitle(
@@ -398,5 +433,128 @@ impl Database {
         .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(true)
+    }
+}
+
+fn stored_subtitle_stream(row: sqlx::any::AnyRow) -> StoredSubtitleStream {
+    StoredSubtitleStream {
+        media_source_id: row.get("media_source_id"),
+        item_id: row.get("item_id"),
+        source_kind: row.get("source_kind"),
+        probe_status: row.get("probe_status"),
+        root_path: row.get("root_path"),
+        relative_path: row.get("relative_path"),
+        stream_index: row.get("stream_index"),
+        stream_type: row.get("stream_type"),
+        codec: row.get("codec"),
+        language: row.get("language"),
+        title: row.get("title"),
+        details_json: row.get("details_json"),
+        external_path: row.get("external_path"),
+        is_external: row.get::<i64, _>("is_external") != 0,
+        is_default: row.get::<i64, _>("is_default") != 0,
+        is_forced: row.get::<i64, _>("is_forced") != 0,
+    }
+}
+
+#[cfg(test)]
+mod subtitles_tests {
+    use uuid::Uuid;
+
+    use crate::{
+        application::{libraries::LibraryService, scanner::LibraryScanner},
+        library::LibraryKind,
+        storage::test_database,
+    };
+
+    #[tokio::test]
+    async fn find_subtitle_stream_by_index_fetches_matching_row_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (temp_dir, database) = test_database().await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        let root_path = temp_dir.path().join("media");
+        tokio::fs::create_dir_all(&root_path).await?;
+        tokio::fs::write(root_path.join("Subtitle.Single.2025.mkv"), b"fixture").await?;
+        libraries
+            .add_root(library.id, root_path.to_str().ok_or("utf-8 root")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+        let source_id: String =
+            sqlx::query_scalar("SELECT id FROM media_sources WHERE item_id = ?")
+                .bind(&item_id)
+                .fetch_one(database.pool())
+                .await?;
+        for (stream_index, stream_type, codec, language, title) in [
+            (0_i64, "VIDEO", "h264", None, None),
+            (2_i64, "SUBTITLE", "srt", Some("eng"), Some("English")),
+            (3_i64, "SUBTITLE", "ass", Some("zho"), Some("中文")),
+        ] {
+            sqlx::query(
+                "INSERT INTO media_streams
+                 (id, media_source_id, stream_index, stream_type, codec, language, title,
+                  is_external, is_default, is_forced)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0)",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(&source_id)
+            .bind(stream_index)
+            .bind(stream_type)
+            .bind(codec)
+            .bind(language)
+            .bind(title)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let found = database
+            .find_subtitle_stream_by_index(&item_id, Some(&source_id), 3)
+            .await?
+            .ok_or("expected subtitle stream 3")?;
+        assert_eq!(found.media_source_id, source_id);
+        assert_eq!(found.item_id, item_id);
+        assert_eq!(found.stream_index, 3);
+        assert_eq!(found.codec.as_deref(), Some("ass"));
+        assert_eq!(found.language.as_deref(), Some("zho"));
+        assert!(!found.is_external);
+
+        let found_without_source = database
+            .find_subtitle_stream_by_index(&item_id, None, 2)
+            .await?
+            .ok_or("expected default-source subtitle stream 2")?;
+        assert_eq!(found_without_source.stream_index, 2);
+        assert_eq!(found_without_source.codec.as_deref(), Some("srt"));
+
+        // Non-subtitle streams, unknown indexes, and wrong source IDs return None.
+        assert!(
+            database
+                .find_subtitle_stream_by_index(&item_id, Some(&source_id), 0)
+                .await?
+                .is_none()
+        );
+        assert!(
+            database
+                .find_subtitle_stream_by_index(&item_id, Some(&source_id), 99)
+                .await?
+                .is_none()
+        );
+        assert!(
+            database
+                .find_subtitle_stream_by_index(&item_id, Some("other-source"), 3)
+                .await?
+                .is_none()
+        );
+
+        database.close().await;
+        Ok(())
     }
 }

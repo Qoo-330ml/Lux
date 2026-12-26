@@ -337,11 +337,14 @@ impl Database {
             .await
     }
 
-    /// Whether a segment or manifest request may skip the full admission.
+    /// Whether a streaming request (HLS segment/manifest or direct-play Range chunk) may skip
+    /// the full admission.
     ///
-    /// One `SELECT`, no write: the slot counts as fresh only while it is active *and* was admitted
-    /// less than [`Self::PLAYBACK_ADMISSION_RECHECK_INTERVAL_SECONDS`] ago. `false` means the
-    /// caller has to run [`Self::reserve_playback_admission`], which also re-opens the interval.
+    /// One read-only `SELECT`, no write: the slot counts as fresh only while it is active, was
+    /// admitted less than [`Self::PLAYBACK_ADMISSION_RECHECK_INTERVAL_SECONDS`] ago, *and* the
+    /// user still has `can_play != 0`. `false` means the caller has to run
+    /// [`Self::reserve_playback_admission`], which enforces revocation/limits and re-opens the
+    /// interval.
     pub(crate) async fn has_fresh_playback_admission(
         &self,
         user_id: &str,
@@ -353,9 +356,11 @@ impl Database {
             .saturating_sub(Self::PLAYBACK_ADMISSION_RECHECK_INTERVAL_SECONDS);
         let fresh = self
             .query_scalar::<i64>(
-                "SELECT 1 FROM playback_admissions
-                 WHERE user_id = ? AND play_session_id = ? AND state = 'ACTIVE'
-                   AND last_seen_at > ?",
+                "SELECT 1 FROM playback_admissions pa
+                 JOIN users u ON u.id = pa.user_id
+                 WHERE pa.user_id = ? AND pa.play_session_id = ? AND pa.state = 'ACTIVE'
+                   AND pa.last_seen_at > ?
+                   AND u.can_play != 0",
             )
             .bind(user_id)
             .bind(play_session_id)
