@@ -32,7 +32,15 @@ pub(crate) async fn record_audit_event(
     {
         (None, None, audit_metadata_for_shared_api_key(metadata_json))
     } else if let Some(token) = users::lux_user_token_from_headers(headers) {
-        let Ok(Some(user)) = state.emby_auth().resolve_token(&token).await else {
+        let client_ip = crate::api::legacy::request_access_ip(headers, state)
+            .await
+            .ok()
+            .flatten();
+        let Ok(Some(user)) = state
+            .emby_auth()
+            .resolve_token_with_ip(&token, client_ip)
+            .await
+        else {
             return;
         };
         (

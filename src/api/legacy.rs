@@ -243,10 +243,6 @@ async fn require_web_principal(
     users::require_web_principal(headers, state).await
 }
 
-async fn require_web_csrf(headers: &HeaderMap, state: &ReadyAppState) -> Result<(), Box<Response>> {
-    users::require_web_csrf(headers, state).await
-}
-
 #[cfg(test)]
 fn emby_media_source_json(
     item_id: &str,

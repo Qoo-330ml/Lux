@@ -807,25 +807,7 @@ pub(in super::super) async fn auth_logout(
                 "需要登录",
             )
         })?;
-    let csrf_token = headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            ApiError::new(
-                &headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-        })?;
-    if !auth.verify_csrf(&session, csrf_token) {
-        return Err(ApiError::new(
-            &headers,
-            StatusCode::FORBIDDEN,
-            lux::ApiErrorCode::CsrfFailed,
-            "CSRF 校验失败",
-        ));
-    }
+    verify_web_csrf_header(&headers, auth, &session)?;
     auth.logout(&session_token)
         .await
         .map_err(|_| ApiError::service_unavailable(&headers, "退出登录暂时不可用"))?;
@@ -861,14 +843,67 @@ pub(in super::super) async fn require_web_user_read_only(
     require_web_user_observing_device(headers, state, false).await
 }
 
+pub(in super::super) enum ResolvedWebPrincipal {
+    SharedAdminApiKey(crate::auth::users::AuthenticationPrincipal),
+    ClientTokenUser {
+        user: UserRecord,
+        client_ip: Option<std::net::IpAddr>,
+    },
+    CookieSession {
+        session: AuthenticatedSession,
+        client_ip: Option<std::net::IpAddr>,
+    },
+}
+
+pub(crate) struct AuthenticatedWebRequest {
+    pub(crate) user: UserRecord,
+    pub(crate) session_device_id: Option<String>,
+    pub(crate) client_ip: Option<std::net::IpAddr>,
+    pub(crate) is_client_token: bool,
+}
+
+pub(in super::super) fn verify_web_csrf_header(
+    headers: &HeaderMap,
+    auth: &crate::auth::sessions::WebAuthService,
+    session: &AuthenticatedSession,
+) -> Result<(), Box<Response>> {
+    let Some(csrf_token) = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::CsrfFailed,
+                "CSRF 校验失败",
+            )
+            .into_response(),
+        ));
+    };
+    if !auth.verify_csrf(session, csrf_token) {
+        return Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::CsrfFailed,
+                "CSRF 校验失败",
+            )
+            .into_response(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn require_web_user_observing_device(
     headers: &HeaderMap,
     state: &ReadyAppState,
     record_device: bool,
 ) -> Result<UserRecord, Box<Response>> {
-    match require_web_principal_observing_device(headers, state, record_device).await? {
-        crate::auth::users::AuthenticationPrincipal::User(user) => Ok(user),
-        crate::auth::users::AuthenticationPrincipal::SharedAdminApiKey => Err(Box::new(
+    match resolve_web_principal_observing_device(headers, state, record_device).await? {
+        ResolvedWebPrincipal::ClientTokenUser { user, .. } => Ok(user),
+        ResolvedWebPrincipal::CookieSession { session, .. } => Ok(session.user),
+        ResolvedWebPrincipal::SharedAdminApiKey(_) => Err(Box::new(
             api_error(
                 headers,
                 StatusCode::UNAUTHORIZED,
@@ -878,6 +913,54 @@ pub(super) async fn require_web_user_observing_device(
             .into_response(),
         )),
     }
+}
+
+pub(in super::super) async fn require_web_request_with_csrf(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Result<AuthenticatedWebRequest, Box<Response>> {
+    match resolve_web_principal_observing_device(headers, state, true).await? {
+        ResolvedWebPrincipal::SharedAdminApiKey(_) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要用户身份",
+            )
+            .into_response(),
+        )),
+        ResolvedWebPrincipal::ClientTokenUser { user, client_ip } => Ok(AuthenticatedWebRequest {
+            user,
+            session_device_id: None,
+            client_ip,
+            is_client_token: true,
+        }),
+        ResolvedWebPrincipal::CookieSession { session, client_ip } => {
+            verify_web_csrf_header(headers, state.auth(), &session)?;
+            Ok(AuthenticatedWebRequest {
+                user: session.user,
+                session_device_id: session.device_id,
+                client_ip,
+                is_client_token: false,
+            })
+        }
+    }
+}
+
+pub(in super::super) async fn require_web_user_with_csrf(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Result<UserRecord, Box<Response>> {
+    require_web_request_with_csrf(headers, state)
+        .await
+        .map(|authenticated| authenticated.user)
+}
+
+pub(in super::super) async fn resolve_web_principal_for_request(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Result<ResolvedWebPrincipal, Box<Response>> {
+    resolve_web_principal_observing_device(headers, state, true).await
 }
 
 pub(super) async fn resolve_web_session_for_request(
@@ -913,16 +996,24 @@ pub(in super::super) async fn require_web_principal(
     headers: &HeaderMap,
     state: &ReadyAppState,
 ) -> Result<crate::auth::users::AuthenticationPrincipal, Box<Response>> {
-    require_web_principal_observing_device(headers, state, true).await
+    match resolve_web_principal_observing_device(headers, state, true).await? {
+        ResolvedWebPrincipal::SharedAdminApiKey(principal) => Ok(principal),
+        ResolvedWebPrincipal::ClientTokenUser { user, .. } => {
+            Ok(crate::auth::users::AuthenticationPrincipal::User(user))
+        }
+        ResolvedWebPrincipal::CookieSession { session, .. } => Ok(
+            crate::auth::users::AuthenticationPrincipal::User(session.user),
+        ),
+    }
 }
 
 /// The shared body of [`require_web_principal`]; `record_device` only controls whether the cookie
 /// branch upserts `user_devices`.
-pub(super) async fn require_web_principal_observing_device(
+pub(super) async fn resolve_web_principal_observing_device(
     headers: &HeaderMap,
     state: &ReadyAppState,
     record_device: bool,
-) -> Result<crate::auth::users::AuthenticationPrincipal, Box<Response>> {
+) -> Result<ResolvedWebPrincipal, Box<Response>> {
     if has_client_token(headers) {
         if let Some(principal) = resolve_shared_admin_api_key(headers, state).await? {
             let remote = match super::request_is_remote(headers, state).await {
@@ -950,7 +1041,7 @@ pub(super) async fn require_web_principal_observing_device(
                     .into_response(),
                 ));
             }
-            return Ok(principal);
+            return Ok(ResolvedWebPrincipal::SharedAdminApiKey(principal));
         }
         let Some(token) = lux_user_token_from_headers(headers) else {
             return Err(Box::new(
@@ -991,7 +1082,7 @@ pub(super) async fn require_web_principal_observing_device(
                         .into_response(),
                     ))
                 } else {
-                    Ok(crate::auth::users::AuthenticationPrincipal::User(user))
+                    Ok(ResolvedWebPrincipal::ClientTokenUser { user, client_ip })
                 }
             }
             Ok(None) => Err(Box::new(
@@ -1073,9 +1164,7 @@ pub(super) async fn require_web_principal_observing_device(
                 record_web_device_observation(state, &user_id, device_id.as_deref(), client_ip)
                     .await;
             }
-            Ok(crate::auth::users::AuthenticationPrincipal::User(
-                session.user,
-            ))
+            Ok(ResolvedWebPrincipal::CookieSession { session, client_ip })
         }
         Ok(crate::auth::sessions::PrincipalResolution::AccessDenied) => {
             if auth.logout(&session_token).await.is_err() {
@@ -1120,78 +1209,12 @@ pub(super) async fn require_web_principal_observing_device(
     }
 }
 
+#[allow(dead_code)]
 pub(in super::super) async fn require_web_csrf(
     headers: &HeaderMap,
     state: &ReadyAppState,
 ) -> Result<(), Box<Response>> {
-    if has_client_token(headers) {
-        require_web_user(headers, state).await.map(|_| ())?;
-        return Ok(());
-    }
-    let auth = state.auth();
-    let Some(session_token) = request_cookie(headers, "lux_session") else {
-        return Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::UNAUTHORIZED,
-                lux::ApiErrorCode::AuthenticationRequired,
-                "需要登录",
-            )
-            .into_response(),
-        ));
-    };
-    let session = match resolve_web_session_for_request(headers, state, auth, &session_token).await
-    {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            return Err(Box::new(
-                api_error(
-                    headers,
-                    StatusCode::UNAUTHORIZED,
-                    lux::ApiErrorCode::AuthenticationRequired,
-                    "需要登录",
-                )
-                .into_response(),
-            ));
-        }
-        Err(_) => {
-            return Err(Box::new(
-                api_error(
-                    headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    lux::ApiErrorCode::DatabaseUnavailable,
-                    "认证暂时不可用",
-                )
-                .into_response(),
-            ));
-        }
-    };
-    let Some(csrf_token) = headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-            .into_response(),
-        ));
-    };
-    if !auth.verify_csrf(&session, csrf_token) {
-        return Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::CsrfFailed,
-                "CSRF 校验失败",
-            )
-            .into_response(),
-        ));
-    }
-    Ok(())
+    require_web_user_with_csrf(headers, state).await.map(|_| ())
 }
 
 pub(in super::super) fn has_client_token(headers: &HeaderMap) -> bool {

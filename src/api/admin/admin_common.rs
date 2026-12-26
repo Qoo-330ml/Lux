@@ -5,50 +5,53 @@ pub(crate) async fn require_admin(
     state: &ReadyAppState,
     require_csrf: bool,
 ) -> Result<(), Box<Response>> {
-    if let Some(principal) = resolve_shared_admin_api_key(headers, state).await? {
-        let remote = match crate::api::legacy::request_is_remote(headers, state).await {
-            Ok(remote) => remote,
-            Err(_) => {
+    match users::resolve_web_principal_for_request(headers, state).await? {
+        users::ResolvedWebPrincipal::SharedAdminApiKey(principal) => {
+            if !principal.can_manage_server() {
                 return Err(Box::new(
                     api_error(
                         headers,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        lux::ApiErrorCode::DatabaseUnavailable,
-                        "认证暂时不可用",
+                        StatusCode::FORBIDDEN,
+                        lux::ApiErrorCode::PermissionDenied,
+                        "没有服务器管理权限",
                     )
                     .into_response(),
                 ));
             }
-        };
-        if !principal.can_manage_server() || (remote && !principal.can_remote_access()) {
-            return Err(Box::new(
-                api_error(
-                    headers,
-                    StatusCode::FORBIDDEN,
-                    lux::ApiErrorCode::PermissionDenied,
-                    "没有服务器管理权限",
-                )
-                .into_response(),
-            ));
+            Ok(())
         }
-        return Ok(());
+        users::ResolvedWebPrincipal::ClientTokenUser { user, .. } => {
+            if !user.can_manage_server {
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::FORBIDDEN,
+                        lux::ApiErrorCode::PermissionDenied,
+                        "没有服务器管理权限",
+                    )
+                    .into_response(),
+                ));
+            }
+            Ok(())
+        }
+        users::ResolvedWebPrincipal::CookieSession { session, .. } => {
+            if !session.user.can_manage_server {
+                return Err(Box::new(
+                    api_error(
+                        headers,
+                        StatusCode::FORBIDDEN,
+                        lux::ApiErrorCode::PermissionDenied,
+                        "没有服务器管理权限",
+                    )
+                    .into_response(),
+                ));
+            }
+            if require_csrf {
+                users::verify_web_csrf_header(headers, state.auth(), &session)?;
+            }
+            Ok(())
+        }
     }
-    let user = require_web_user(headers, state).await?;
-    if !user.can_manage_server {
-        return Err(Box::new(
-            api_error(
-                headers,
-                StatusCode::FORBIDDEN,
-                lux::ApiErrorCode::PermissionDenied,
-                "没有服务器管理权限",
-            )
-            .into_response(),
-        ));
-    }
-    if require_csrf && !users::has_client_token(headers) {
-        users::require_web_csrf(headers, state).await?;
-    }
-    Ok(())
 }
 
 pub(crate) async fn require_admin_web_session(
@@ -122,6 +125,21 @@ const QUERY_API_KEY_PATH_SUFFIXES: [&str; 8] = [
     "/subtitle",
 ];
 
+/// ASCII case-insensitive substring check without allocating a lowercased path copy.
+///
+/// Every entry in [`QUERY_API_KEY_PATH_SUFFIXES`] is pure ASCII, and in UTF-8 no multi-byte code
+/// point byte ever falls in `0x00..=0x7F`, so matching on raw bytes is exact.
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// A token in the URL leaks through history, `Referer` and proxy logs, so the query-string
 /// fallback is limited to read-only media requests.
 fn query_api_key_is_allowed(method: &Method, path: &str) -> bool {
@@ -137,20 +155,19 @@ fn query_api_key_is_allowed(method: &Method, path: &str) -> bool {
     if path.starts_with("/api/") && !path.starts_with("/api/v1") {
         return false;
     }
-    let path = path.to_ascii_lowercase();
     QUERY_API_KEY_PATH_SUFFIXES
         .iter()
-        .any(|suffix| path.ends_with(suffix) || path.contains(suffix))
+        .any(|suffix| contains_ascii_case_insensitive(path, suffix))
 }
 
 pub(crate) async fn normalize_lux_api_key_query(request: Request<Body>, next: Next) -> Response {
     let mut request = request;
-    if query_api_key_is_allowed(request.method(), request.uri().path())
+    if let Some(query) = request.uri().query()
         && !request.headers().contains_key("X-Lux-Api-Key")
         && !request.headers().contains_key("X-Emby-Token")
         && !request.headers().contains_key("X-MediaBrowser-Token")
         && !request.headers().contains_key("Authorization")
-        && let Some(query) = request.uri().query()
+        && query_api_key_is_allowed(request.method(), request.uri().path())
         && let Some(key) =
             url::form_urlencoded::parse(query.as_bytes()).find_map(|(name, value)| {
                 name.eq_ignore_ascii_case("api_key")
@@ -272,6 +289,11 @@ mod query_api_key_tests {
             (Method::GET, "/emby/Videos/abc/stream"),
             (Method::GET, "/Audio/abc/stream"),
             (Method::GET, "/Items/abc/Images/Primary"),
+            (Method::GET, "/Items/abc/IMAGES/Primary"),
+            (Method::GET, "/Videos/abc/STREAM.mkv"),
+            (Method::HEAD, "/api/v1/items/abc/HLS/index.m3u8"),
+            (Method::GET, "/api/v1/items/abc/Subtitle/1"),
+            (Method::GET, "/Videos/中文/Direct"),
         ] {
             assert!(query_api_key_is_allowed(&method, path), "{method} {path}");
         }
@@ -279,11 +301,14 @@ mod query_api_key_tests {
             (Method::POST, "/api/v1/items/abc/stream"),
             (Method::DELETE, "/api/v1/items/abc/download"),
             (Method::GET, "/api/v1/admin/users"),
+            (Method::GET, "/api/v1/admin/image"),
+            (Method::GET, "/api/v2/items/abc/stream"),
             (Method::GET, "/api/v1/items"),
             (Method::GET, "/api/v1/auth/me"),
             (Method::GET, "/Search/Hints"),
             (Method::GET, "/Items/abc"),
             (Method::POST, "/Videos/abc/stream"),
+            (Method::GET, "/"),
         ] {
             assert!(!query_api_key_is_allowed(&method, path), "{method} {path}");
         }

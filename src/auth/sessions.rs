@@ -11,9 +11,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    application::user_access_rules::{
-        MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST, ip_blacklist_rules_match_address,
-    },
+    application::user_access_rules::MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST,
     auth::{
         password::PasswordError,
         users::{UserRecord, UserStore, UserStoreError},
@@ -345,25 +343,19 @@ impl WebAuthService {
         client_ip: Option<IpAddr>,
         enforce_ip_rules: bool,
     ) -> Result<Option<AuthenticatedSession>, WebAuthError> {
-        let Some(stored) = self
-            .database
-            .find_web_session(&hash_token(session_token))
-            .await?
-        else {
+        let token_hash = hash_token(session_token);
+        let Some(principal) = self.web_principal(&token_hash).await? else {
             return Ok(None);
         };
-        if stored.is_disabled {
-            return Ok(None);
-        }
         if enforce_ip_rules
             && self
-                .is_user_ip_blacklisted(&stored.user_id, client_ip)
+                .is_user_ip_blacklisted(&principal.user_id, client_ip)
                 .await?
         {
             self.logout(session_token).await?;
             return Ok(None);
         }
-        Ok(Some(authenticated_session_from_stored(stored)?))
+        Ok(Some(principal.session.clone()))
     }
 
     /// Resolves a request principal and evaluates every access rule in a single rules query.
@@ -493,7 +485,8 @@ impl WebAuthService {
         let Some(client_ip) = client_ip else {
             return Ok(true);
         };
-        ip_blacklist_rules_match_address(client_ip, &rules)
+        self.ip_cidr_cache
+            .matches_address(client_ip, rules.iter().map(String::as_str))
             .map_err(|_| WebAuthError::AccessRulesUnavailable)
     }
 
@@ -1204,5 +1197,37 @@ mod principal_tests {
             cache.mark_observed("user-1", &format!("device-{index}"), None, now);
         }
         assert!(cache.total_entries <= DEVICE_ACTIVITY_CACHE_MAX_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn resolve_and_resolve_with_ip_reuse_principal_and_cidr_caches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (database, service, token, user_id) = fixture().await?;
+        let allowed_ip = Some("192.0.2.10".parse()?);
+        add_rule(&database, &user_id, "IP_CIDR", "198.51.100.0/24").await;
+
+        // Populate principal_cache and ip_cidr_cache through resolve_principal.
+        assert!(matches!(
+            service.resolve_principal(&token, allowed_ip).await?,
+            PrincipalResolution::Session(_)
+        ));
+        assert_eq!(service.ip_cidr_cache.len(), 1);
+
+        // `resolve` hits principal_cache without hitting the database.
+        database.reset_query_count();
+        assert!(service.resolve(&token).await?.is_some());
+        assert_eq!(database.query_count(), 0);
+
+        // `resolve_with_ip` hits principal_cache and ip_cidr_cache while still running the
+        // live IP blacklist rule query.
+        database.reset_query_count();
+        assert!(service.resolve_with_ip(&token, allowed_ip).await?.is_some());
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(service.ip_cidr_cache.len(), 1);
+
+        // Logout invalidates the cached credential immediately.
+        service.logout(&token).await?;
+        assert!(service.resolve(&token).await?.is_none());
+        Ok(())
     }
 }

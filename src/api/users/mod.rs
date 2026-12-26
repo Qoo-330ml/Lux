@@ -32,7 +32,7 @@ mod setup_and_auth;
 #[allow(unused_imports)]
 pub(super) use account_and_sessions::*;
 pub(super) use account_and_sessions::{
-    require_web_csrf, require_web_principal, require_web_user, require_web_user_read_only,
+    require_web_principal, require_web_user, require_web_user_read_only,
 };
 #[allow(unused_imports)]
 pub(super) use registration::*;

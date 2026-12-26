@@ -1,7 +1,10 @@
 use crate::application::library_deletion::LibraryDeletionService;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
@@ -68,6 +71,9 @@ pub struct ScheduledTaskService {
     danmaku: Option<DanmakuService>,
     ratings_sync: Option<RatingsSyncService>,
     cursors: Arc<Mutex<HashMap<String, TaskCursor>>>,
+    last_checked_recommendation_batch_key: Arc<AtomicI64>,
+    last_cron_minute: Arc<AtomicI64>,
+    plans_dirty: Arc<AtomicBool>,
     thumbnail_retry_semaphore: Arc<Semaphore>,
     worker: super::background_loop::BackgroundLoopHandle,
     library_deletion: Option<LibraryDeletionService>,
@@ -209,6 +215,9 @@ impl ScheduledTaskService {
             danmaku: None,
             ratings_sync: None,
             cursors: Arc::new(Mutex::new(HashMap::new())),
+            last_checked_recommendation_batch_key: Arc::new(AtomicI64::new(i64::MIN)),
+            last_cron_minute: Arc::new(AtomicI64::new(i64::MIN)),
+            plans_dirty: Arc::new(AtomicBool::new(true)),
             thumbnail_retry_semaphore: Arc::new(Semaphore::new(
                 THUMBNAIL_SCRAPER_RETRY_BATCH_SIZE as usize,
             )),
@@ -287,119 +296,151 @@ impl ScheduledTaskService {
         }
     }
 
+    fn mark_plans_dirty(&self) {
+        self.plans_dirty.store(true, Ordering::Release);
+    }
+
     pub async fn run_once(&self) {
-        if let Err(error) = self
-            .database
-            .refresh_recommendation_stats_if_needed(
-                crate::application::recommendations::RECOMMENDATION_COOLDOWN_BATCHES,
-            )
-            .await
-        {
-            tracing::warn!(%error, "failed to refresh recommendation statistics");
-        }
         let now = OffsetDateTime::now_utc();
-        let current_minute = now.unix_timestamp().div_euclid(60);
-        let mut offset = 0;
-        let mut active_keys = HashSet::new();
-        loop {
-            let (plans, total) = match self
+        let now_unix = now.unix_timestamp();
+        let current_batch_key = crate::storage::recommendation_batch_key_at(now_unix);
+        if self
+            .last_checked_recommendation_batch_key
+            .load(Ordering::Acquire)
+            != current_batch_key
+        {
+            match self
                 .database
-                .list_scheduled_task_plans(offset, SCHEDULER_PAGE_SIZE, None, None)
+                .refresh_recommendation_stats_if_needed(
+                    crate::application::recommendations::RECOMMENDATION_COOLDOWN_BATCHES,
+                )
                 .await
             {
-                Ok(result) => result,
+                Ok(_) => {
+                    self.last_checked_recommendation_batch_key
+                        .store(current_batch_key, Ordering::Release);
+                }
                 Err(error) => {
-                    tracing::error!(%error, "failed to read scheduled task plans");
-                    return;
+                    tracing::warn!(%error, "failed to refresh recommendation statistics");
                 }
-            };
-            let page_len = plans.len();
-            for plan in plans {
-                let Some(schedule) = scheduler_plan_schedule(&plan) else {
-                    continue;
-                };
-                let key = plan_key(&plan);
-                active_keys.insert(key.clone());
-                if !schedule.matches(now)
-                    || !self
-                        .claim_minute(
-                            &key,
-                            plan.cron_or_interval.as_deref().unwrap_or_default(),
-                            current_minute,
-                        )
-                        .await
-                {
-                    continue;
-                }
-                self.dispatch_plan(&plan, &key).await;
             }
-            let Some(next_offset) =
-                next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
-            else {
-                break;
-            };
-            offset = next_offset;
         }
-        let mut offset = 0;
-        loop {
-            let (tasks, total) = match self
-                .database
-                .list_scheduled_task_configs(offset, SCHEDULER_PAGE_SIZE)
-                .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    tracing::error!(%error, "failed to read scheduled tasks");
-                    return;
-                }
-            };
-            let page_len = tasks.len();
-            for task in tasks {
-                if task.plan_id.is_some() {
-                    continue;
-                }
-                let Some(schedule_text) = task.cron_or_interval.as_deref() else {
-                    continue;
-                };
-                let Some(schedule) = scheduler_schedule(&task) else {
-                    continue;
-                };
-                let key = task_key(&task);
-                active_keys.insert(key.clone());
-                if !schedule.matches(now)
-                    || !self.claim_minute(&key, schedule_text, current_minute).await
+        let current_minute = now_unix.div_euclid(60);
+        let was_dirty = self.plans_dirty.swap(false, Ordering::AcqRel);
+        let cron_check_due =
+            was_dirty || self.last_cron_minute.load(Ordering::Acquire) != current_minute;
+        if cron_check_due {
+            let mut offset = 0;
+            let mut active_keys = HashSet::new();
+            loop {
+                let (plans, total) = match self
+                    .database
+                    .list_scheduled_task_plans(offset, SCHEDULER_PAGE_SIZE, None, None)
+                    .await
                 {
-                    continue;
-                }
-                let result = match normalize_scheduled_task_request(
-                    &task.owner_type,
-                    &task.owner_id,
-                    &task.task_type,
-                ) {
-                    Ok((owner_type, owner_id, task_type)) => {
-                        self.run_task_with_config(&owner_type, &owner_id, &task_type, &task)
-                            .await
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.mark_plans_dirty();
+                        tracing::error!(%error, "failed to read scheduled task plans");
+                        return;
                     }
-                    Err(error) => Err(error),
                 };
-                if let Err(error) = result {
-                    match error {
-                        ScheduledTaskError::Scan(ScanJobError::AlreadyActive(_))
-                        | ScheduledTaskError::Strm(StrmProbeError::AlreadyActive)
-                        | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive)
-                        | ScheduledTaskError::PluginTask(PluginTaskStartError::AlreadyActive) => {}
-                        error => {
-                            tracing::warn!(task = %key, %error, "scheduled task did not start")
+                let page_len = plans.len();
+                for plan in plans {
+                    let Some(schedule) = scheduler_plan_schedule(&plan) else {
+                        continue;
+                    };
+                    let key = plan_key(&plan);
+                    active_keys.insert(key.clone());
+                    if !schedule.matches(now)
+                        || !self
+                            .claim_minute(
+                                &key,
+                                plan.cron_or_interval.as_deref().unwrap_or_default(),
+                                current_minute,
+                            )
+                            .await
+                    {
+                        continue;
+                    }
+                    self.dispatch_plan(&plan, &key).await;
+                }
+                let Some(next_offset) =
+                    next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
+                else {
+                    break;
+                };
+                offset = next_offset;
+            }
+            let mut offset = 0;
+            loop {
+                let (tasks, total) = match self
+                    .database
+                    .list_scheduled_task_configs(offset, SCHEDULER_PAGE_SIZE)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.mark_plans_dirty();
+                        tracing::error!(%error, "failed to read scheduled tasks");
+                        return;
+                    }
+                };
+                let page_len = tasks.len();
+                for task in tasks {
+                    if task.plan_id.is_some() {
+                        continue;
+                    }
+                    let Some(schedule_text) = task.cron_or_interval.as_deref() else {
+                        continue;
+                    };
+                    let Some(schedule) = scheduler_schedule(&task) else {
+                        continue;
+                    };
+                    let key = task_key(&task);
+                    active_keys.insert(key.clone());
+                    if !schedule.matches(now)
+                        || !self.claim_minute(&key, schedule_text, current_minute).await
+                    {
+                        continue;
+                    }
+                    let result = match normalize_scheduled_task_request(
+                        &task.owner_type,
+                        &task.owner_id,
+                        &task.task_type,
+                    ) {
+                        Ok((owner_type, owner_id, task_type)) => {
+                            self.run_task_with_config(&owner_type, &owner_id, &task_type, &task)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        match error {
+                            ScheduledTaskError::Scan(ScanJobError::AlreadyActive(_))
+                            | ScheduledTaskError::Strm(StrmProbeError::AlreadyActive)
+                            | ScheduledTaskError::RatingsSync(RatingsSyncError::AlreadyActive)
+                            | ScheduledTaskError::PluginTask(PluginTaskStartError::AlreadyActive) =>
+                                {}
+                            error => {
+                                tracing::warn!(task = %key, %error, "scheduled task did not start")
+                            }
                         }
                     }
                 }
+                let Some(next_offset) =
+                    next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
+                else {
+                    break;
+                };
+                offset = next_offset;
             }
-            let Some(next_offset) =
-                next_scheduler_page_offset(offset, page_len, SCHEDULER_PAGE_SIZE, total)
-            else {
-                break;
-            };
-            offset = next_offset;
+            self.last_cron_minute
+                .store(current_minute, Ordering::Release);
+            self.cursors
+                .lock()
+                .await
+                .retain(|key, _| active_keys.contains(key));
         }
         if let Some(metadata) = self.metadata_reidentify.as_ref()
             && let Err(error) = metadata.retry_due_automatic_fill_missing_jobs().await
@@ -412,10 +453,6 @@ impl ScheduledTaskService {
         if let Some(deletion) = &self.library_deletion {
             deletion.drain_pending().await;
         }
-        self.cursors
-            .lock()
-            .await
-            .retain(|key, _| active_keys.contains(key));
     }
 
     async fn dispatch_plan(&self, plan: &StoredScheduledTaskPlan, key: &str) {
@@ -545,8 +582,11 @@ impl ScheduledTaskService {
             .find_scheduled_task_config(&owner_type, &owner_id, &task_type)
             .await?
             .ok_or(ScheduledTaskError::NotRegistered)?;
-        self.run_task_with_config(&owner_type, &owner_id, &task_type, &task)
-            .await
+        let result = self
+            .run_task_with_config(&owner_type, &owner_id, &task_type, &task)
+            .await;
+        self.mark_plans_dirty();
+        result
     }
 
     async fn run_task_with_config(
@@ -1128,11 +1168,15 @@ impl ScheduledTaskService {
         Option<StoredScheduledTaskPlan>,
         crate::application::admin_scheduled_tasks::ScheduledTaskPlanCreateError,
     > {
-        crate::application::admin_scheduled_tasks::create_scheduled_task_plan(
+        let result = crate::application::admin_scheduled_tasks::create_scheduled_task_plan(
             &self.database,
             request,
         )
-        .await
+        .await;
+        if result.is_ok() {
+            self.mark_plans_dirty();
+        }
+        result
     }
 
     pub(crate) async fn update_scheduled_task_plan(
@@ -1143,19 +1187,27 @@ impl ScheduledTaskService {
         Option<StoredScheduledTaskPlan>,
         crate::application::admin_scheduled_tasks::ScheduledTaskPlanUpdateError,
     > {
-        crate::application::admin_scheduled_tasks::update_scheduled_task_plan(
+        let result = crate::application::admin_scheduled_tasks::update_scheduled_task_plan(
             &self.database,
             plan_id,
             update,
         )
-        .await
+        .await;
+        if result.is_ok() {
+            self.mark_plans_dirty();
+        }
+        result
     }
 
     pub(crate) async fn delete_scheduled_task_plan(
         &self,
         plan_id: &str,
     ) -> Result<bool, StorageError> {
-        self.database.delete_scheduled_task_plan(plan_id).await
+        let deleted = self.database.delete_scheduled_task_plan(plan_id).await?;
+        if deleted {
+            self.mark_plans_dirty();
+        }
+        Ok(deleted)
     }
 
     pub(crate) async fn run_scheduled_task_plan(
@@ -1165,12 +1217,14 @@ impl ScheduledTaskService {
         crate::application::admin_scheduled_tasks::ScheduledTaskPlanRun,
         crate::application::admin_scheduled_tasks::ScheduledTaskPlanRunError,
     > {
-        crate::application::admin_scheduled_tasks::run_scheduled_task_plan(
+        let result = crate::application::admin_scheduled_tasks::run_scheduled_task_plan(
             &self.database,
             Some(self),
             plan_id,
         )
-        .await
+        .await;
+        self.mark_plans_dirty();
+        result
     }
 
     pub(crate) async fn update_scheduled_task_config(
@@ -1182,13 +1236,17 @@ impl ScheduledTaskService {
         StoredScheduledTaskConfig,
         crate::application::admin_scheduled_tasks::ScheduledTaskConfigUpdateError,
     > {
-        crate::application::admin_scheduled_tasks::update_scheduled_task_config(
+        let result = crate::application::admin_scheduled_tasks::update_scheduled_task_config(
             Some(&self.database),
             Some(libraries),
             Some(plugins),
             update,
         )
-        .await
+        .await;
+        if result.is_ok() {
+            self.mark_plans_dirty();
+        }
+        result
     }
 }
 
@@ -1260,5 +1318,58 @@ mod tests {
             library_name: None,
         };
         assert_eq!(task_key(&task), "LIBRARY:library:RECONCILIATION_SCAN");
+    }
+
+    #[tokio::test]
+    async fn idle_run_once_skips_repeat_recommendation_and_cron_queries_within_same_minute()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+
+        let (temp, database) = crate::storage::test_database().await?;
+        let plugins = crate::application::plugins::PluginService::new(
+            database.clone(),
+            temp.path().join("config"),
+        );
+        let strm_probe = crate::application::strm_probe::StrmProbeService::new(
+            database.clone(),
+            plugins.clone(),
+        );
+        let service = super::ScheduledTaskService::new(database.clone(), plugins, strm_probe, None);
+
+        // First tick checks recommendation stats and loads scheduled task plans/configs.
+        database.reset_query_count();
+        service.run_once().await;
+        assert!(database.query_count() > 0);
+        let checked_batch = service
+            .last_checked_recommendation_batch_key
+            .load(Ordering::Acquire);
+        assert_ne!(checked_batch, i64::MIN);
+        assert!(!service.plans_dirty.load(Ordering::Acquire));
+
+        // Second tick within the same UTC minute skips both DB paths completely.
+        let before_minute = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .div_euclid(60);
+        database.reset_query_count();
+        service.run_once().await;
+        let after_minute = time::OffsetDateTime::now_utc()
+            .unix_timestamp()
+            .div_euclid(60);
+        if before_minute == after_minute {
+            assert_eq!(database.query_count(), 0);
+        }
+
+        // Marking plans dirty re-runs plan/config queries while still skipping recommendation stats.
+        service.mark_plans_dirty();
+        database.reset_query_count();
+        service.run_once().await;
+        assert!(database.query_count() > 0);
+        assert_eq!(
+            service
+                .last_checked_recommendation_batch_key
+                .load(Ordering::Acquire),
+            checked_batch
+        );
+        Ok(())
     }
 }

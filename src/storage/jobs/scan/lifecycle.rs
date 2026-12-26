@@ -102,6 +102,26 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    /// Returns `(processed_count, total_count)` for the highest-priority active non-incremental
+    /// scan job (`PENDING` before `RUNNING`, newest `created_at` then `id`).
+    pub(crate) async fn find_active_full_scan_job(
+        &self,
+    ) -> Result<Option<(i64, i64)>, StorageError> {
+        self.query_as::<(i64, i64)>(
+            "SELECT processed_count, total_count
+             FROM scan_jobs
+             WHERE status IN ('PENDING', 'RUNNING')
+               AND job_type != 'INCREMENTAL_SCAN'
+             ORDER BY CASE status WHEN 'PENDING' THEN 0 ELSE 1 END,
+                      created_at DESC,
+                      id DESC
+             LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn list_scan_jobs(
         &self,
         status: Option<&str>,
@@ -698,5 +718,136 @@ impl Database {
             .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(result.rows_affected() == 1)
+    }
+}
+
+#[cfg(test)]
+mod active_full_scan_job_tests {
+    use crate::storage::test_database;
+
+    async fn insert_job(
+        database: &crate::storage::Database,
+        id: &str,
+        library_id: &str,
+        job_type: &str,
+        status: &str,
+        progress: (i64, i64),
+        created_at: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        database
+            .query(
+                "INSERT INTO scan_jobs (
+                     id, library_id, job_type, status, generation,
+                     processed_count, total_count, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, 'gen-1', ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(library_id)
+            .bind(job_type)
+            .bind(status)
+            .bind(progress.0)
+            .bind(progress.1)
+            .bind(created_at)
+            .bind(created_at)
+            .execute(database.pool())
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_active_full_scan_job_matches_pending_before_running_and_newest_first()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        for (library_id, name) in [
+            ("scan-lib-1", "Movies 1"),
+            ("scan-lib-2", "Movies 2"),
+            ("scan-lib-3", "Movies 3"),
+            ("scan-lib-4", "Movies 4"),
+        ] {
+            database
+                .query("INSERT INTO libraries (id, name, kind) VALUES (?, ?, 'MOVIE')")
+                .bind(library_id)
+                .bind(name)
+                .execute(database.pool())
+                .await?;
+        }
+
+        assert_eq!(database.find_active_full_scan_job().await?, None);
+
+        // Completed and incremental jobs are ignored.
+        insert_job(
+            &database,
+            "job-completed",
+            "scan-lib-1",
+            "RECONCILE_LIBRARY",
+            "COMPLETED",
+            (10, 10),
+            500,
+        )
+        .await?;
+        insert_job(
+            &database,
+            "job-incremental",
+            "scan-lib-1",
+            "INCREMENTAL_SCAN",
+            "PENDING",
+            (1, 5),
+            600,
+        )
+        .await?;
+        assert_eq!(database.find_active_full_scan_job().await?, None);
+
+        // Running non-incremental job is returned when no pending full scan exists.
+        insert_job(
+            &database,
+            "job-running-new",
+            "scan-lib-1",
+            "RECONCILE_LIBRARY",
+            "RUNNING",
+            (3, 10),
+            700,
+        )
+        .await?;
+        assert_eq!(database.find_active_full_scan_job().await?, Some((3, 10)));
+
+        // Pending non-incremental job takes precedence over a newer running job.
+        insert_job(
+            &database,
+            "job-pending-a",
+            "scan-lib-2",
+            "RECONCILE_LIBRARY",
+            "PENDING",
+            (1, 20),
+            400,
+        )
+        .await?;
+        assert_eq!(database.find_active_full_scan_job().await?, Some((1, 20)));
+
+        // Equal created_at breaks ties by id DESC.
+        insert_job(
+            &database,
+            "job-pending-z",
+            "scan-lib-3",
+            "RECONCILE_LIBRARY",
+            "PENDING",
+            (2, 25),
+            400,
+        )
+        .await?;
+        assert_eq!(database.find_active_full_scan_job().await?, Some((2, 25)));
+
+        // Newer created_at among PENDING jobs wins.
+        insert_job(
+            &database,
+            "job-pending-0",
+            "scan-lib-4",
+            "RECONCILE_LIBRARY",
+            "PENDING",
+            (4, 30),
+            450,
+        )
+        .await?;
+        assert_eq!(database.find_active_full_scan_job().await?, Some((4, 30)));
+        Ok(())
     }
 }

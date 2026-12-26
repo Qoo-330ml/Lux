@@ -1239,6 +1239,9 @@ pub(in super::super) async fn publish_playback_webhook(
     let Some(webhooks) = state.webhooks() else {
         return;
     };
+    if !webhooks.has_subscribers(event_type.as_str()).await {
+        return;
+    }
     let dedupe_key = format!(
         "playback:{play_session_id}:{}:{occurred_at}:{position_ticks}",
         event_type.as_str(),
@@ -1413,49 +1416,66 @@ pub(in super::super) async fn emby_session_entries(
         )
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
     let emby_play_session_ids = sessions
         .iter()
         .filter(|session| session.play_session_id.starts_with("lux-emby:"))
         .map(|session| session.play_session_id.clone())
         .collect::<Vec<_>>();
-    let web_sessions = database
-        .find_web_playback_sessions_for_playbacks(&emby_play_session_ids)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .into_iter()
-        .map(|session| (session.play_session_id.clone(), session))
-        .collect::<std::collections::HashMap<_, _>>();
-    let user_names = if auth_principal.can_manage_server() {
-        let session_user_ids = sessions
+    let session_user_ids = if auth_principal.can_manage_server() {
+        sessions
             .iter()
             .map(|session| session.user_id.clone())
-            .collect::<Vec<_>>();
-        database
-            .find_user_display_names(&session_user_ids)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .collect::<Vec<_>>()
     } else {
-        auth_principal
-            .user()
-            .map(|user| {
-                std::collections::HashMap::from([(user_id.clone(), user.display_name.clone())])
-            })
-            .unwrap_or_default()
+        Vec::new()
     };
-    let catalog_items = if sessions.is_empty() {
-        HashMap::new()
-    } else {
-        let item_ids = sessions
-            .iter()
-            .map(|session| session.item_id.clone())
-            .collect::<Vec<_>>();
-        let catalog = state.catalog();
-        let access_principal = emby_access_principal(auth_principal, None)?;
+    let item_ids = sessions
+        .iter()
+        .map(|session| session.item_id.clone())
+        .collect::<Vec<_>>();
+    let catalog = state.catalog();
+    let access_principal = emby_access_principal(auth_principal, None)?;
+
+    let web_sessions_future = async {
+        if emby_play_session_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        database
+            .find_web_playback_sessions_for_playbacks(&emby_play_session_ids)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|session| (session.play_session_id.clone(), session))
+                    .collect::<std::collections::HashMap<_, _>>()
+            })
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    };
+    let user_names_future = async {
+        if auth_principal.can_manage_server() {
+            database
+                .find_user_display_names(&session_user_ids)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        } else {
+            Ok(auth_principal
+                .user()
+                .map(|user| {
+                    std::collections::HashMap::from([(user_id.clone(), user.display_name.clone())])
+                })
+                .unwrap_or_default())
+        }
+    };
+    let catalog_items_future = async {
         catalog
             .find_items(access_principal, &item_ids)
             .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     };
+    let (web_sessions, user_names, catalog_items) =
+        tokio::try_join!(web_sessions_future, user_names_future, catalog_items_future)?;
     Ok(sessions
         .iter()
         .map(|session| {

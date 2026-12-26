@@ -827,27 +827,16 @@ pub(super) async fn emby_scheduled_tasks(
 pub(super) async fn emby_scheduled_task_entries(
     state: &ReadyAppState,
 ) -> Result<Vec<Value>, StatusCode> {
-    let database = state.database();
-    let mut active_full_scan = None;
-    for status in ["PENDING", "RUNNING"] {
-        let jobs = database
-            .list_scan_jobs(Some(status), 0, 10_000)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if let Some(job) = jobs
-            .into_iter()
-            .find(|job| job.job_type != "INCREMENTAL_SCAN")
-        {
-            active_full_scan = Some(job);
-            break;
-        }
-    }
-    let scan_state = active_full_scan.as_ref().map_or("Idle", |_| "Running");
+    let active_full_scan = state
+        .database()
+        .find_active_full_scan_job()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let scan_state = active_full_scan.map_or("Idle", |_| "Running");
     let progress = active_full_scan
-        .as_ref()
-        .filter(|job| job.total_count > 0)
-        .map(|job| {
-            ((job.processed_count.max(0) as f64 / job.total_count as f64) * 100.0).clamp(0.0, 100.0)
+        .filter(|&(_, total_count)| total_count > 0)
+        .map(|(processed_count, total_count)| {
+            ((processed_count.max(0) as f64 / total_count as f64) * 100.0).clamp(0.0, 100.0)
         })
         .unwrap_or(0.0);
     Ok(vec![json!({

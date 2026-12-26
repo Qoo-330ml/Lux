@@ -100,7 +100,30 @@ impl Database {
         claimed_until: i64,
         limit: i64,
     ) -> Result<Vec<StoredThumbnailScraperRetry>, StorageError> {
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        // Lock-free fast path: the scheduler polls every 15 s and the queue is almost always
+        // empty, so avoid taking the metadata write lock or starting BEGIN IMMEDIATE when no
+        // row is due.
+        let has_due = self
+            .query_scalar::<i64>(
+                "SELECT 1
+                 FROM thumbnail_scraper_retries
+                 WHERE (status = 'PENDING' AND next_retry_at <= ?)
+                    OR (status = 'RUNNING' AND claimed_until <= ?)
+                 LIMIT 1",
+            )
+            .bind(now)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+            .is_some();
+        if !has_due {
+            return Ok(Vec::new());
+        }
+
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("thumbnail_scraper_retries")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let rows = self
             .query_as::<ThumbnailScraperRetryRow>(
@@ -120,7 +143,7 @@ impl Database {
         let mut claimed = Vec::with_capacity(rows.len());
         if !rows.is_empty() {
             let placeholders = sql_placeholders(rows.len());
-            let mut update = self.query_scalar::<String>(sqlx::AssertSqlSafe(format!(
+            let mut update = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(format!(
                 "UPDATE thumbnail_scraper_retries
                  SET status = 'RUNNING', claimed_until = ?, updated_at = ?
                  WHERE item_id IN ({placeholders}) AND (
@@ -1622,5 +1645,89 @@ impl Database {
     ) -> Result<(Vec<StoredCatalogRow>, i64), StorageError> {
         self.list_resume_items_with_next_episode(query, latest_episode_per_series, false)
             .await
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_scraper_retry_tests {
+    use std::time::Duration;
+
+    use crate::storage::test_database;
+
+    #[tokio::test]
+    async fn claim_due_thumbnail_scraper_retries_skips_write_lock_when_empty_and_never_wakes_outbox()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        let signals = database.outbox_signals();
+        let _ =
+            tokio::time::timeout(Duration::from_millis(20), signals.notified_catalog_items()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), signals.notified_search_reindex())
+            .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(20), signals.notified_collections()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), signals.notified_identity_merge())
+            .await;
+
+        let catalog = signals.notified_catalog_items();
+        tokio::pin!(catalog);
+        catalog.as_mut().enable();
+        let search = signals.notified_search_reindex();
+        tokio::pin!(search);
+        search.as_mut().enable();
+        let collections = signals.notified_collections();
+        tokio::pin!(collections);
+        collections.as_mut().enable();
+        let identity = signals.notified_identity_merge();
+        tokio::pin!(identity);
+        identity.as_mut().enable();
+
+        // While another task holds the metadata write lock, the empty pre-check still returns
+        // immediately without blocking on the lock.
+        {
+            let _held_lock = database
+                .acquire_metadata_write_lock_without_outbox_signal("test_hold")
+                .await;
+            let claimed = tokio::time::timeout(
+                Duration::from_millis(200),
+                database.claim_due_thumbnail_scraper_retries(1_000, 1_900, 4),
+            )
+            .await??;
+            assert!(claimed.is_empty());
+        }
+
+        // Seed a due retry row and verify claiming it succeeds without waking outbox consumers.
+        database
+            .query("INSERT INTO libraries (id, name, kind) VALUES ('thumb-lib', 'Movies', 'MOVIE')")
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status
+                 ) VALUES ('thumb-item', 'thumb-lib', 'MOVIE', 'Retry Movie', 'retry movie', 'LOCAL_CONFIRMED')",
+            )
+            .execute(database.pool())
+            .await?;
+        assert!(
+            database
+                .ensure_thumbnail_scraper_retry("thumb-item", 900, 950)
+                .await?
+        );
+
+        let claimed = database
+            .claim_due_thumbnail_scraper_retries(1_000, 1_900, 4)
+            .await?;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].item_id, "thumb-item");
+        assert_eq!(claimed[0].status, "RUNNING");
+
+        tokio::select! {
+            _ = catalog.as_mut() => panic!("thumbnail retry claim must not wake catalog outbox"),
+            _ = search.as_mut() => panic!("thumbnail retry claim must not wake search outbox"),
+            _ = collections.as_mut() => panic!("thumbnail retry claim must not wake collections outbox"),
+            _ = identity.as_mut() => panic!("thumbnail retry claim must not wake identity outbox"),
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+        }
+        Ok(())
     }
 }

@@ -93,7 +93,7 @@ impl FromRequestParts<ReadyAppState> for WebUser {
     }
 }
 
-/// Extractor resolving an authenticated Lux user and validating CSRF (`require_web_user` + `require_web_csrf`).
+/// Extractor resolving an authenticated Lux user and validating CSRF in a single pass.
 pub(crate) struct WebCsrfUser(pub(crate) UserRecord);
 
 impl FromRequestParts<ReadyAppState> for WebCsrfUser {
@@ -103,13 +103,27 @@ impl FromRequestParts<ReadyAppState> for WebCsrfUser {
         parts: &mut Parts,
         state: &ReadyAppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = require_web_user(&parts.headers, state)
+        users::require_web_user_with_csrf(&parts.headers, state)
             .await
-            .map_err(|response| *response)?;
-        require_web_csrf(&parts.headers, state)
+            .map(Self)
+            .map_err(|response| *response)
+    }
+}
+
+/// Extractor resolving an authenticated Lux user, CSRF check, and session/IP context in a single pass.
+pub(crate) struct WebCsrfAuth(pub(crate) users::AuthenticatedWebRequest);
+
+impl FromRequestParts<ReadyAppState> for WebCsrfAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ReadyAppState,
+    ) -> Result<Self, Self::Rejection> {
+        users::require_web_request_with_csrf(&parts.headers, state)
             .await
-            .map_err(|response| *response)?;
-        Ok(Self(user))
+            .map(Self)
+            .map_err(|response| *response)
     }
 }
 

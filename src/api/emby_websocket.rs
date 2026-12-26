@@ -194,11 +194,9 @@ enum ClientAction {
     Reply(&'static str),
 }
 
-/// What a token revalidation means for the connection.
+/// What a token revalidation failure means for the connection.
 #[derive(Debug, Eq, PartialEq)]
 enum RevalidationOutcome {
-    /// The credential is still valid.
-    Authorized,
     /// The token was revoked or the account/policy forbids the request: close the connection.
     Closed,
     /// The answer is temporary (database or access-rule trouble): keep the connection and retry on
@@ -294,32 +292,42 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
             }
             next_heartbeat = now + limits.heartbeat_interval;
         }
-        // A connection without an active push plan would otherwise never revalidate, so a revoked
-        // token (or a disabled policy) would keep `SessionsStop` connections open.
-        if now >= next_revalidate {
-            let outcome = match revalidated_principal(&state, &headers, &query).await {
-                Ok(_) => RevalidationOutcome::Authorized,
-                Err(status) => {
-                    let outcome = revalidation_outcome(status);
-                    if outcome == RevalidationOutcome::Retry {
-                        warn_revalidation_unavailable(
-                            &mut last_revalidation_warning,
-                            now,
-                            &limits,
-                            status,
-                        );
-                    }
-                    outcome
-                }
-            };
-            if outcome == RevalidationOutcome::Closed {
-                break Some(utf8_close(CLOSE_POLICY_VIOLATION, "token revoked"));
-            }
-            next_revalidate = now + limits.revalidate_interval;
-        }
-        if sessions.due(now) {
+        // Revalidate at most once per iteration across periodic revalidation, sessions push, and
+        // scheduled-tasks push; a successful push check also advances `next_revalidate` so an
+        // active connection does not wake up separately for periodic revalidation.
+        let revalidate_due = now >= next_revalidate;
+        let sessions_due = sessions.due(now);
+        let tasks_due = tasks.due(now);
+        let validated_principal = if revalidate_due || sessions_due || tasks_due {
             match revalidated_principal(&state, &headers, &query).await {
-                Ok(principal) => match emby_session_entries(&state, &principal, None).await {
+                Ok(principal) => {
+                    next_revalidate = now + limits.revalidate_interval;
+                    Some(principal)
+                }
+                Err(status) if revalidation_outcome(status) == RevalidationOutcome::Closed => {
+                    break Some(utf8_close(CLOSE_POLICY_VIOLATION, "token revoked"));
+                }
+                // A temporary failure must not drop the connection: the next scheduled attempt
+                // retries, and the warning is rate limited.
+                Err(status) => {
+                    warn_revalidation_unavailable(
+                        &mut last_revalidation_warning,
+                        now,
+                        &limits,
+                        status,
+                    );
+                    if revalidate_due {
+                        next_revalidate = now + limits.revalidate_interval;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if sessions_due {
+            if let Some(principal) = validated_principal.as_ref() {
+                match emby_session_entries(&state, principal, None).await {
                     Ok(entries) => {
                         let payload =
                             json!({"MessageType": "Sessions", "Data": entries}).to_string();
@@ -346,24 +354,13 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
                         status = status.as_u16(),
                         "skipped an emby websocket session push"
                     ),
-                },
-                Err(status) if revalidation_outcome(status) == RevalidationOutcome::Closed => {
-                    break Some(utf8_close(CLOSE_POLICY_VIOLATION, "token revoked"));
                 }
-                // A temporary failure must not drop the connection: the next scheduled attempt
-                // retries, and the warning is rate limited.
-                Err(status) => warn_revalidation_unavailable(
-                    &mut last_revalidation_warning,
-                    now,
-                    &limits,
-                    status,
-                ),
             }
             sessions.record_attempt(Instant::now());
         }
-        if tasks.due(now) {
-            match revalidated_principal(&state, &headers, &query).await {
-                Ok(principal) if principal.can_manage_server() => {
+        if tasks_due {
+            if let Some(principal) = validated_principal.as_ref() {
+                if principal.can_manage_server() {
                     match emby_scheduled_task_entries(&state).await {
                         Ok(entries) => {
                             let payload = json!({
@@ -395,19 +392,11 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
                             "skipped an emby websocket scheduled-task push"
                         ),
                     }
+                } else {
+                    // A demoted administrator stops observing the scan state; the stream is dropped
+                    // instead of failing the whole connection.
+                    tasks.stop();
                 }
-                // A demoted administrator stops observing the scan state; the stream is dropped
-                // instead of failing the whole connection.
-                Ok(_) => tasks.stop(),
-                Err(status) if revalidation_outcome(status) == RevalidationOutcome::Closed => {
-                    break Some(utf8_close(CLOSE_POLICY_VIOLATION, "token revoked"));
-                }
-                Err(status) => warn_revalidation_unavailable(
-                    &mut last_revalidation_warning,
-                    now,
-                    &limits,
-                    status,
-                ),
             }
             tasks.record_attempt(Instant::now());
         }
@@ -502,14 +491,43 @@ fn next_wake(
     next
 }
 
-/// Revalidates the connection credential. The status code is preserved so the caller can tell a
-/// revoked token (401/403) from a temporary failure (5xx), which keeps the connection.
+/// Revalidates the connection credential without recording device activity.
+///
+/// The handshake already observed the device via `require_emby_principal`; background ticks stay
+/// read-only so polling does not turn `user_devices` into a heartbeat. The status code is
+/// preserved so the caller can tell a revoked token (401/403) from a temporary failure (5xx),
+/// which keeps the connection.
 async fn revalidated_principal(
     state: &ReadyAppState,
     headers: &HeaderMap,
     query: &EmbyTokenQuery,
 ) -> Result<crate::auth::users::AuthenticationPrincipal, StatusCode> {
-    require_emby_principal_with_query(headers, state, query).await
+    let auth = state.emby_auth();
+    let token = emby_token_from_headers(headers)
+        .or_else(|| query.api_key.clone())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if crate::auth::emby::is_playback_token(&token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let client_ip = request_access_ip(headers, state)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let principal = match state.admin_api_key().resolve_principal(&token).await {
+        Ok(Some(principal)) => principal,
+        Ok(None) => match auth.resolve_token_with_ip(&token, client_ip).await {
+            Ok(Some(user)) => crate::auth::users::AuthenticationPrincipal::User(user),
+            Ok(None) => return Err(StatusCode::UNAUTHORIZED),
+            Err(crate::auth::emby::EmbyAuthError::AccessRulesUnavailable) => {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if state.remote_access.is_remote_address(client_ip) && !principal.can_remote_access() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(principal)
 }
 
 /// Routes one inbound text frame. Unknown message types and unparsable JSON are ignored on

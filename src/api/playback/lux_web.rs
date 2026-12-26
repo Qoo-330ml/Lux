@@ -318,15 +318,32 @@ struct WebPlaybackAuthorizationContext {
 async fn web_playback_authorization_context(
     headers: &HeaderMap,
     state: &ReadyAppState,
+    auth_request: &super::super::users::AuthenticatedWebRequest,
     expected_user_id: &str,
 ) -> Result<WebPlaybackAuthorizationContext, WebPlaybackSessionError> {
-    if let Some(token) =
-        lux_user_token_from_headers(headers).or_else(|| emby_token_from_headers(headers))
-    {
-        let auth = state.emby_auth();
-        let client_ip = super::request_access_ip(headers, state)
+    if auth_request.user.id.to_string() != expected_user_id {
+        return Err(WebPlaybackSessionError::NotFound);
+    }
+    if auth_request.is_client_token {
+        let token = lux_user_token_from_headers(headers)
+            .or_else(|| emby_token_from_headers(headers))
+            .ok_or(WebPlaybackSessionError::NotFound)?;
+        let device = state
+            .emby_auth()
+            .device_info(&token)
             .await
-            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
+            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
+            .ok_or(WebPlaybackSessionError::NotFound)?;
+        return Ok(web_playback_token_authorization_context(
+            device,
+            headers,
+            auth_request.client_ip,
+        ));
+    }
+
+    if let Some(token) = emby_token_from_headers(headers) {
+        let auth = state.emby_auth();
+        let client_ip = auth_request.client_ip;
         let user = auth
             .resolve_token_with_ip(&token, client_ip)
             .await
@@ -340,60 +357,54 @@ async fn web_playback_authorization_context(
             .await
             .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
             .ok_or(WebPlaybackSessionError::NotFound)?;
-        let device_id = bounded_emby_device_field(&device.device_id);
-        let has_declared_client = bounded_emby_device_field(&device.client).is_some();
-        let identity = WebPlaybackClientIdentity::from_token_device(device, headers);
-        // Preserve native client platform normalization (e.g. "Lux" + AndroidTV UA -> "Lux Android TV")
-        // while keeping `client_name = None` when neither the token nor User-Agent identifies a
-        // client so CLIENT ACL checks still fail closed.
-        let client_name = (has_declared_client || identity.device_type.is_some())
-            .then(|| bounded_emby_device_field(&identity.client))
-            .flatten();
-        return Ok(WebPlaybackAuthorizationContext {
-            device_id,
-            client_name,
-            device_name: identity
-                .device_name
-                .as_deref()
-                .and_then(bounded_emby_device_field),
-            client_version: identity
-                .client_version
-                .as_deref()
-                .and_then(bounded_emby_device_field),
-            client_ip,
-            is_token_client: true,
-        });
+        return Ok(web_playback_token_authorization_context(
+            device, headers, client_ip,
+        ));
     }
 
-    if let Some(session_token) = super::request_cookie(headers, "lux_session") {
-        let auth = state.auth();
-        let client_ip = super::request_access_ip(headers, state)
-            .await
-            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
-        let session = auth
-            .resolve_with_ip(&session_token, client_ip)
-            .await
-            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?
-            .ok_or(WebPlaybackSessionError::NotFound)?;
-        if session.user.id.to_string() != expected_user_id {
-            return Err(WebPlaybackSessionError::NotFound);
-        }
-        let device_id = session
-            .device_id
+    let device_id = auth_request
+        .session_device_id
+        .as_deref()
+        .and_then(bounded_emby_device_field)
+        .or_else(|| web_playback_device_id(headers));
+    Ok(WebPlaybackAuthorizationContext {
+        device_id,
+        client_name: Some("Lux Web".to_owned()),
+        device_name: Some("Browser".to_owned()),
+        client_version: Some("1".to_owned()),
+        client_ip: auth_request.client_ip,
+        is_token_client: false,
+    })
+}
+
+fn web_playback_token_authorization_context(
+    device: crate::auth::emby::EmbyDeviceInfo,
+    headers: &HeaderMap,
+    client_ip: Option<std::net::IpAddr>,
+) -> WebPlaybackAuthorizationContext {
+    let device_id = bounded_emby_device_field(&device.device_id);
+    let has_declared_client = bounded_emby_device_field(&device.client).is_some();
+    let identity = WebPlaybackClientIdentity::from_token_device(device, headers);
+    // Preserve native client platform normalization (e.g. "Lux" + AndroidTV UA -> "Lux Android TV")
+    // while keeping `client_name = None` when neither the token nor User-Agent identifies a
+    // client so CLIENT ACL checks still fail closed.
+    let client_name = (has_declared_client || identity.device_type.is_some())
+        .then(|| bounded_emby_device_field(&identity.client))
+        .flatten();
+    WebPlaybackAuthorizationContext {
+        device_id,
+        client_name,
+        device_name: identity
+            .device_name
             .as_deref()
-            .and_then(bounded_emby_device_field)
-            .or_else(|| web_playback_device_id(headers));
-        return Ok(WebPlaybackAuthorizationContext {
-            device_id,
-            client_name: Some("Lux Web".to_owned()),
-            device_name: Some("Browser".to_owned()),
-            client_version: Some("1".to_owned()),
-            client_ip,
-            is_token_client: false,
-        });
+            .and_then(bounded_emby_device_field),
+        client_version: identity
+            .client_version
+            .as_deref()
+            .and_then(bounded_emby_device_field),
+        client_ip,
+        is_token_client: true,
     }
-
-    Err(WebPlaybackSessionError::NotFound)
 }
 
 /// Expiry stamped into signed asset URLs.
@@ -564,7 +575,7 @@ const HARDWARE_START_HEALTH_WINDOW: std::time::Duration = std::time::Duration::f
 async fn create_web_playback_session_json(
     headers: &HeaderMap,
     state: &ReadyAppState,
-    user: &UserRecord,
+    auth_request: &super::super::users::AuthenticatedWebRequest,
     item_id: &str,
     source: &crate::storage::StoredPlaybackSource,
     mut capabilities: PlaybackCapabilities,
@@ -572,6 +583,7 @@ async fn create_web_playback_session_json(
     max_bitrate_bps: Option<i64>,
     max_height: Option<i64>,
 ) -> Result<Value, Box<Response>> {
+    let user = &auth_request.user;
     let source_kind = match source.source_kind.as_str() {
         "LOCAL_FILE" => PlaybackSourceKind::LocalFile,
         "STRM_URL" => PlaybackSourceKind::Strm,
@@ -625,7 +637,14 @@ async fn create_web_playback_session_json(
         .map_err(|error| Box::new(web_playback_error(headers, error)))?;
     let mut authorization_context = None;
     if !created.id.is_empty() {
-        let context = match web_playback_authorization_context(headers, state, &user_id).await {
+        let context = match web_playback_authorization_context(
+            headers,
+            state,
+            auth_request,
+            &user_id,
+        )
+        .await
+        {
             Ok(context) => context,
             Err(error) => {
                 let _ = service
@@ -1128,11 +1147,12 @@ async fn validate_web_audio_stream(
 }
 
 pub(in super::super) async fn lux_create_web_playback_session(
-    WebCsrfUser(user): WebCsrfUser,
+    WebCsrfAuth(auth_request): WebCsrfAuth,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackSessionRequest>,
 ) -> JsonResult {
+    let user = &auth_request.user;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let (source_result, audio_stream_result) = tokio::join!(
         state.access().authorized_playback_source(
@@ -1157,7 +1177,7 @@ pub(in super::super) async fn lux_create_web_playback_session(
     let session = create_web_playback_session_json(
         &headers,
         &state,
-        &user,
+        &auth_request,
         &request.item_id,
         &source,
         request.capabilities.into(),
@@ -1187,11 +1207,12 @@ pub(in super::super) struct WebPlaybackBootstrapRequest {
 }
 
 pub(in super::super) async fn lux_create_web_playback_bootstrap(
-    WebCsrfUser(user): WebCsrfUser,
+    WebCsrfAuth(auth_request): WebCsrfAuth,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackBootstrapRequest>,
 ) -> JsonResult {
+    let user = &auth_request.user;
     let catalog = state.catalog();
     let access = state.access();
     let database = state.database();
@@ -1227,7 +1248,7 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
     let session = create_web_playback_session_json(
         &headers,
         &state,
-        &user,
+        &auth_request,
         &request.item_id,
         &source,
         request.capabilities.into(),
