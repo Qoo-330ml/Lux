@@ -6,7 +6,7 @@ export function AdminChangelogPage() {
   const latestRelease = changelogReleases[0];
 
   return (
-    <main className="lux-admin-page lux-changelog-page">
+    <div className="lux-admin-page lux-changelog-page">
       <header className="lux-changelog-header">
         <div className="lux-changelog-header-mark" aria-hidden="true"><BookOpen size={21} /></div>
         <div>
@@ -34,6 +34,6 @@ export function AdminChangelogPage() {
       </div>
 
       <p className="lux-changelog-note">日志根据仓库源码版本记录整理，日期不等同于各渠道的正式发布日期。</p>
-    </main>
+    </div>
   );
 }

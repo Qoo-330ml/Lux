@@ -185,10 +185,19 @@ export function AdminUserDefaultPermissionsSettings() {
   );
 }
 
+function sameStringSet(left: string[], right: string[]) {
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  if (leftSet.size !== rightSet.size) return false;
+  for (const id of leftSet) {
+    if (!rightSet.has(id)) return false;
+  }
+  return true;
+}
+
 function sameNewUserPermissions(left: NewUserPermissions, right: NewUserPermissions) {
   return left.libraryAccessMode === right.libraryAccessMode
-    && left.libraryIds.length === right.libraryIds.length
-    && left.libraryIds.every((id, index) => id === right.libraryIds[index])
+    && sameStringSet(left.libraryIds, right.libraryIds)
     && left.canDownload === right.canDownload
     && left.canPlay === right.canPlay
     && left.maxSimultaneousPlaybacks === right.maxSimultaneousPlaybacks

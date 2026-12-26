@@ -237,6 +237,12 @@ describe("AdminUserDetailPage content restriction policy", () => {
     expect(findSelect("最高允许等级").dataset.value).toBe("TV-14");
     expect(findTextarea("允许标签").value).toBe("animation\nfamily");
     expect(container.textContent).toContain("当前版本 8");
+
+    // Editing any content restriction field immediately clears the stale saved notice
+    await act(async () => {
+      changeTextarea(findTextarea("禁止标签"), "horror\nthriller");
+    });
+    expect(container.textContent).not.toContain("内容限制已保存。");
   });
 
   it("asks the administrator to reload after a version conflict", async () => {

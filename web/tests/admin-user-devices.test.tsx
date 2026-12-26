@@ -142,6 +142,28 @@ describe("AdminUserDetailPage device inventory", () => {
     expect(list.mock.calls.filter(([, , pageSize]) => pageSize === 20)).toHaveLength(2);
   });
 
+  it("clamps out-of-range device page numbers back to totalPages", async () => {
+    let sawPage2 = false;
+    const list = vi.spyOn(api, "adminUserDevices").mockImplementation(async (_userId, page = 1, pageSize = 20) => {
+      if (pageSize !== 20) return { devices: [], page, pageSize, totalCount: 0 };
+      if (page === 2) {
+        sawPage2 = true;
+        return { devices: [], page: 2, pageSize: 20, totalCount: 1 };
+      }
+      return { devices: [makeDevice("device-1")], page: 1, pageSize: 20, totalCount: sawPage2 ? 1 : 21 };
+    });
+    renderDevices();
+    await waitForDeviceTable();
+    expect(container.textContent).toContain("第 1 / 2 页");
+
+    await act(async () => {
+      findButton("下一页").click();
+      await vi.waitFor(() => expect(sawPage2).toBe(true));
+      await vi.waitFor(() => expect(container.textContent).toContain("第 1 / 1 页"));
+    });
+    expect(list.mock.calls.filter(([, p, size]) => p === 1 && size === 20).length).toBeGreaterThanOrEqual(2);
+  });
+
   function renderDevices() {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user: makeUser() });
     vi.spyOn(api, "adminUserWebSessions").mockResolvedValue({ sessions: [], page: 1, pageSize: 20, totalCount: 0 });

@@ -34,7 +34,7 @@ export function useContentRestrictionForm(user: AdminUser) {
     queryFn: () => api.adminUserContentRestrictions(user.id),
     enabled: user.deletedAt == null,
   });
-  const [draft, setDraft] = useState<ContentRestrictionFormDraft | null>(null);
+  const [draft, setDraftState] = useState<ContentRestrictionFormDraft | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [versionConflict, setVersionConflict] = useState(false);
@@ -42,11 +42,18 @@ export function useContentRestrictionForm(user: AdminUser) {
   const baselineDraft = contentRestrictionFormDraft(currentPolicy);
   const currentDraft = draft ?? baselineDraft;
   const hasChanges = !sameContentRestrictionDraft(currentDraft, baselineDraft);
+
+  function setDraft(next: ContentRestrictionFormDraft) {
+    setDraftState(next);
+    setNotice("");
+    setError("");
+  }
+
   const save = useMutation({
     mutationFn: (input: AdminUserContentRestrictionUpdateInput) =>
       api.updateAdminUserContentRestrictions(user.id, input),
     onSuccess: ({ policy }) => {
-      setDraft(contentRestrictionFormDraft(policy));
+      setDraftState(contentRestrictionFormDraft(policy));
       setError("");
       setVersionConflict(false);
       setNotice("内容限制已保存。");
@@ -86,7 +93,7 @@ export function useContentRestrictionForm(user: AdminUser) {
         setError(`重新读取策略失败：${result.error?.message || "没有收到策略数据"}`);
         return;
       }
-      setDraft(contentRestrictionFormDraft(result.data.policy));
+      setDraftState(contentRestrictionFormDraft(result.data.policy));
       setVersionConflict(false);
       setNotice("已载入最新策略，请检查后再保存。");
     });

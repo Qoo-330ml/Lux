@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../../../../../lib/api/client";
 import { queryKeys } from "../../../../../lib/api/query-keys";
 import type { AdminUser } from "../../../../../lib/api/types";
@@ -15,8 +15,14 @@ export function AdminUserDevicePanel({ user }: { user: AdminUser }) {
   });
   const devicePage = devicesQuery.data;
   const pageCount = devicePage
-    ? Math.max(1, Math.ceil(devicePage.totalCount / devicePage.pageSize))
+    ? Math.max(1, Math.ceil(devicePage.totalCount / Math.max(1, devicePage.pageSize)))
     : 1;
+
+  useEffect(() => {
+    if (devicePage && page > pageCount) {
+      setPage(pageCount);
+    }
+  }, [devicePage, page, pageCount]);
 
   const retryDevices = () => void devicesQuery.refetch();
   const retryingDevices = devicesQuery.isFetching;
@@ -124,7 +130,7 @@ export function AdminUserDevicePanel({ user }: { user: AdminUser }) {
             tone="secondary"
             type="button"
             disabled={devicesQuery.isFetching || devicePage.page >= pageCount}
-            onClick={() => setPage((currentPage) => currentPage + 1)}
+            onClick={() => setPage((currentPage) => Math.min(pageCount, currentPage + 1))}
           >下一页</LuxButton>
         </div>
       </nav>

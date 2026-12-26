@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserActivityEvent } from "../../../../lib/api/types";
@@ -39,8 +39,14 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
   });
   const activityPage = activityQuery.data;
   const pageCount = activityPage
-    ? Math.max(1, Math.ceil(activityPage.totalCount / activityPage.pageSize))
+    ? Math.max(1, Math.ceil(activityPage.totalCount / Math.max(1, activityPage.pageSize)))
     : 1;
+
+  useEffect(() => {
+    if (activityPage && page > pageCount) {
+      setPage(pageCount);
+    }
+  }, [activityPage, page, pageCount]);
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -85,11 +91,9 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
           事件类型
           <LuxSelectField aria-label="事件类型" value={eventTypeDraft} onChange={(event) => setEventTypeDraft(event.currentTarget.value)}>
             <option value="">全部事件</option>
-            <option value="AUTH_LOGIN">成功登录</option>
-            <option value="AUTH_LOGIN_FAILED">登录失败</option>
-            <option value="PLAYBACK_STARTED">开始播放</option>
-            <option value="PLAYBACK_PAUSED">暂停播放</option>
-            <option value="PLAYBACK_STOPPED">停止播放</option>
+            {Object.entries(activityEventLabels).map(([eventType, label]) => (
+              <option key={eventType} value={eventType}>{label}</option>
+            ))}
           </LuxSelectField>
         </label>
         <label>
@@ -149,7 +153,7 @@ export function AdminUserActivityPanel({ user }: { user: AdminUser }) {
               tone="secondary"
               type="button"
               disabled={activityQuery.isFetching || activityPage.page >= pageCount}
-              onClick={() => setPage((currentPage) => currentPage + 1)}
+              onClick={() => setPage((currentPage) => Math.min(pageCount, currentPage + 1))}
             >下一页</LuxButton>
           </div>
         </nav>

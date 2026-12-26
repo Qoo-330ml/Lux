@@ -142,6 +142,70 @@ describe("AdminUserDetailPage activity timeline", () => {
     });
   });
 
+  it("includes access blacklist audit events in the filter dropdown and clamps out-of-range page numbers", async () => {
+    const page1: AdminUserActivityPage = {
+      events: [{
+        id: "event-1",
+        userId: "user-1",
+        actorUserId: null,
+        eventType: "USER_ACCESS_RULES_DENIED",
+        targetType: "session",
+        targetId: "s-1",
+        metadata: { reason: "IP_CIDR" },
+        occurredAt: 1_792_000_000,
+      }],
+      page: 1,
+      pageSize: 20,
+      totalCount: 21,
+    };
+    let page2Calls = 0;
+    const list = vi.spyOn(api, "adminUserActivity").mockImplementation(async (_userId, query) => {
+      if (query?.page === 2) {
+        page2Calls += 1;
+        // Total shrank to 1 while on page 2 -> should clamp back to page 1
+        return { events: [], page: 2, pageSize: 20, totalCount: 1 };
+      }
+      return { ...page1, totalCount: page2Calls > 0 ? 1 : 21 };
+    });
+    renderActivity();
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("第 1 / 2 页"));
+    });
+
+    // Advance to page 2 -> data reports totalCount=1 -> clamps back to page 1
+    await act(async () => {
+      findButton("下一页").click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(page2Calls).toBe(1);
+    expect(container.textContent).toContain("第 1 / 1 页");
+
+    // Filter dropdown exposes both access-blacklist audit event types
+    await chooseLuxOptionByValue(container, "事件类型", "USER_ACCESS_BLACKLIST_HIT");
+    await act(async () => {
+      findButton("应用筛选").click();
+      await vi.waitFor(() => expect(list).toHaveBeenCalledWith("user-1", {
+        page: 1,
+        pageSize: 20,
+        eventType: "USER_ACCESS_BLACKLIST_HIT",
+      }));
+    });
+    await chooseLuxOptionByValue(container, "事件类型", "USER_ACCESS_RULES_DENIED");
+    await act(async () => {
+      findButton("应用筛选").click();
+      await vi.waitFor(() => expect(list).toHaveBeenCalledWith("user-1", {
+        page: 1,
+        pageSize: 20,
+        eventType: "USER_ACCESS_RULES_DENIED",
+      }));
+    });
+  });
+
   function renderActivity() {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user: makeUser() });
     container = document.createElement("div");

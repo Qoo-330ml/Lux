@@ -262,8 +262,8 @@ describe("light theme contrast", () => {
   it("keeps the plugin configuration dialog readable in light mode", () => {
     expect(lightThemeRule(".lux-admin-plugin-dialog")).toContain("background: var(--lux-glass-surface-strong)");
     expect(lightThemeRule(".lux-admin-plugin-dialog-heading h2")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-admin-plugin-dialog-form input")).toContain("color: var(--lux-text)");
-    expect(lightThemeRule(".lux-admin-plugin-dialog-form input")).toContain("background: var(--lux-input-bg)");
+    expect(lightThemeRule('.lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"])')).toContain("color: var(--lux-text)");
+    expect(lightThemeRule('.lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"])')).toContain("background: var(--lux-input-bg)");
   });
 
   it("keeps the media detail page light and readable", () => {
@@ -375,5 +375,57 @@ describe("light theme contrast", () => {
     expect(contrastRatio(lightPodcast, "#f4f3f1")).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(lightPodcast, "#f2f2f7")).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio("#ffffff", lightPodcast)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("maintains >= 4.5:1 contrast for avatar initial monograms across dark and light accent presets", () => {
+    const darkRoot = cssRule(":root");
+    const lightRoot = lightThemeRootRule();
+
+    const mixSrgb = (hexA: string, weightA: number, hexB: string) => {
+      const parse = (hex: string) => hex.match(/[\da-f]{2}/gi)!.map((c) => parseInt(c, 16));
+      const a = parse(hexA);
+      const b = parse(hexB);
+      const w = weightA / 100;
+      const mixed = a.map((channel, i) => Math.round(channel * w + b[i] * (1 - w)));
+      return `#${mixed.map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+    };
+
+    const parseMix = (rootRule: string, token: string) => {
+      const match = rootRule.match(
+        new RegExp(`${token}:\\s*color-mix\\(in srgb,\\s*var\\(--lux-accent\\)\\s*(\\d+)%,\\s*(#[\\da-f]{6})\\)`, "i"),
+      );
+      expect(match, `${token} should define an sRGB color-mix`).not.toBeNull();
+      return { percent: Number(match![1]), base: match![2] };
+    };
+
+    const darkFg = darkRoot.match(/--lux-avatar-fg:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+    const lightFg = lightRoot.match(/--lux-avatar-fg:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+    expect(darkFg).toMatch(/^#[\da-f]{6}$/i);
+    expect(lightFg).toMatch(/^#[\da-f]{6}$/i);
+
+    const darkStart = parseMix(darkRoot, "--lux-avatar-bg-start");
+    const darkEnd = parseMix(darkRoot, "--lux-avatar-bg-end");
+    const lightStart = parseMix(lightRoot, "--lux-avatar-bg-start");
+    const lightEnd = parseMix(lightRoot, "--lux-avatar-bg-end");
+
+    const darkSilver = darkRoot.match(/--lux-silver-accent:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+    const lightSilver = lightRoot.match(/--lux-silver-accent:\s*(#[\da-f]{6})/i)?.[1] ?? "";
+    const sharedAccents = ["#d247bf", "#4f8cff", "#d99a47", "#54c59b"];
+
+    for (const accent of [darkSilver, "#bf5af2", ...sharedAccents]) {
+      expect(contrastRatio(darkFg, mixSrgb(accent, darkStart.percent, darkStart.base))).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(darkFg, mixSrgb(accent, darkEnd.percent, darkEnd.base))).toBeGreaterThanOrEqual(4.5);
+    }
+    for (const accent of [lightSilver, "#872ec4", ...sharedAccents]) {
+      expect(contrastRatio(lightFg, mixSrgb(accent, lightStart.percent, lightStart.base))).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(lightFg, mixSrgb(accent, lightEnd.percent, lightEnd.base))).toBeGreaterThanOrEqual(4.5);
+    }
+
+    for (const selector of [".lux-avatar", ".lux-sidebar-user-avatar", ".lux-account-avatar", ".lux-account-page .lux-settings-avatar"]) {
+      const rule = cssRule(selector);
+      expect(rule, `${selector} should use --lux-avatar-fg`).toContain("color: var(--lux-avatar-fg)");
+      expect(rule, `${selector} should use --lux-avatar-bg-start`).toContain("var(--lux-avatar-bg-start)");
+      expect(rule, `${selector} should use --lux-avatar-bg-end`).toContain("var(--lux-avatar-bg-end)");
+    }
   });
 });

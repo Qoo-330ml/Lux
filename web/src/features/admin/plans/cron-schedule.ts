@@ -119,11 +119,47 @@ export function describeCronSchedule(cron?: string | null): CronDescription {
     };
   }
   if (minute === "0" && /^\*\/([1-9]\d*)$/.test(hour) && dayOfMonth === "*" && month === "*" && dayOfWeek === "*") {
-    const interval = hour.match(/^\*\/(\d+)$/)?.[1] ?? "";
+    const interval = Number(hour.match(/^\*\/(\d+)$/)?.[1] ?? "0");
+    if (interval > 0 && interval < 24 && 24 % interval === 0) {
+      return {
+        human: `每 ${interval} 小时执行一次`,
+        sub: `UTC Cron：${trimmed}`,
+        localShort: `每 ${interval} 小时`,
+        valid: true,
+      };
+    }
+    const utcHours: number[] = [];
+    for (let h = 0; h < 24; h += interval) {
+      utcHours.push(h);
+    }
+    const offsetMinutes = new Date().getTimezoneOffset();
+    const sameOffset = offsetMinutes === 0;
+    const utcTimes = utcHours.map((h) => `${String(h).padStart(2, "0")}:00`);
+    const localMinutesList = utcHours
+      .map((h) => (((h * 60 - offsetMinutes) % 1440) + 1440) % 1440)
+      .sort((a, b) => a - b);
+    const localTimes = localMinutesList.map((total) => {
+      const h = Math.floor(total / 60);
+      const m = total % 60;
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    });
+    if (interval >= 24) {
+      const localTime = localTimes[0] ?? "00:00";
+      return {
+        human: sameOffset
+          ? "每天 00:00 (UTC)（步长 ≥ 24 仅在 UTC 00:00 触发）"
+          : `每天 ${localTime} (本地)（步长 ≥ 24 仅在 UTC 00:00 触发）`,
+        sub: `UTC 00:00 · ${trimmed}`,
+        localShort: `每天 ${localTime}`,
+        valid: true,
+      };
+    }
     return {
-      human: `每 ${interval} 小时执行一次`,
-      sub: `UTC Cron：${trimmed}`,
-      localShort: `每 ${interval} 小时`,
+      human: sameOffset
+        ? `每天 ${utcTimes.join("、")} (UTC)（每天 UTC 00:00 重置）`
+        : `每天 ${localTimes.join("、")} (本地)（每天 UTC 00:00 重置）`,
+      sub: `UTC ${utcTimes.join("、")} · ${trimmed}`,
+      localShort: `每天 ${localTimes.join("、")}`,
       valid: true,
     };
   }

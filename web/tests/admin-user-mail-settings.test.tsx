@@ -125,6 +125,42 @@ describe("AdminUserSettingsPage SMTP settings", () => {
     expect(container.textContent).not.toContain("private-secret");
   });
 
+  it("shows inline validation for trailing ?/# siteUrl, explains disabled connection test, and clears stale connection results on edit", async () => {
+    renderPage(mailSettings({ configured: true }));
+    const check = vi.spyOn(api, "testAdminMailConnection").mockResolvedValue({ reachable: true });
+    await waitForInput("SMTP 主机");
+
+    await act(async () => {
+      button("检查 SMTP 连接").click();
+      await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
+    });
+    expect(container.textContent).toContain("SMTP 连接成功。");
+
+    // Trailing bare '?' must be rejected just like Rust Url::query().is_some()
+    await act(async () => {
+      changeInput(input("SMTP 站点访问地址"), "https://lux.example.test?");
+    });
+    expect(container.textContent).not.toContain("SMTP 连接成功。");
+    expect(button("保存 SMTP 设置").disabled).toBe(true);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("查询参数（?）或锚点（#）");
+    expect(button("检查 SMTP 连接").disabled).toBe(true);
+    expect(container.textContent).toContain("当前有未保存的 SMTP 设置修改");
+
+    // Trailing bare '#' must also be rejected
+    await act(async () => {
+      changeInput(input("SMTP 站点访问地址"), "https://lux.example.test#");
+    });
+    expect(button("保存 SMTP 设置").disabled).toBe(true);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("查询参数（?）或锚点（#）");
+
+    // Restoring a clean URL re-enables save and clears validation error
+    await act(async () => {
+      changeInput(input("SMTP 站点访问地址"), "https://lux.example.test/app");
+    });
+    expect(button("保存 SMTP 设置").disabled).toBe(false);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
   function renderPage(response: AdminMailSettingsResponse) {
     vi.spyOn(api, "adminMailSettings").mockResolvedValue(response);
     if (!vi.isMockFunction(api.adminRegistrationSettings)) {

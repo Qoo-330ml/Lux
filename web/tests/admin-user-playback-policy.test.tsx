@@ -52,6 +52,12 @@ describe("AdminUserDetailPage playback policy", () => {
       await vi.waitFor(() => expect(updatePolicy).toHaveBeenCalledWith("user-1", updatedPolicy));
     });
     expect(container.querySelector('[role="status"]')?.textContent).toBe("播放策略已保存。");
+
+    // Editing a playback policy field immediately clears the stale saved notice
+    await act(async () => {
+      findCheckbox("允许封装转换").click();
+    });
+    expect(container.textContent).not.toContain("播放策略已保存。");
   });
 
   it("rejects negative limits while preserving zero as unlimited", async () => {

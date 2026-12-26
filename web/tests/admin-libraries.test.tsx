@@ -1689,4 +1689,39 @@ describe("AdminLibrariesPage library cards", () => {
     expect(allStyles).toMatch(/html\[data-lux-theme="light"\] \.lux-emby-user-option[\s\S]*?background:\s*var\(--lux-surface-tint\)/s);
     expect(allStyles).toMatch(/html\[data-lux-theme="light"\] \.lux-admin-scraper-row\s*\{[^}]*background:\s*var\(--lux-surface-tint\)/s);
   });
+
+  it("guards per-library strategy override against double submission and isolates its error banner from the main settings form", async () => {
+    let rejectStrategy: ((error: Error) => void) | undefined;
+    const updateLibrary = vi.spyOn(api, "updateAdminLibrary").mockImplementation(
+      () => new Promise((_, reject) => { rejectStrategy = reject; }),
+    );
+    await renderPage();
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("[aria-label='编辑 01每日更新 媒体库']")?.click();
+    });
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const customMode = dialog.querySelectorAll<HTMLInputElement>(".lux-library-override-modes input")[1];
+    await act(async () => customMode?.click());
+
+    const saveStrategyBtn = [...dialog.querySelectorAll<HTMLButtonElement>(".lux-library-override-actions button")]
+      .find((button) => button.textContent?.includes("保存策略"))!;
+
+    // Rapid double click triggers only one API call and disables button while pending
+    await act(async () => {
+      saveStrategyBtn.click();
+      saveStrategyBtn.click();
+    });
+    expect(updateLibrary).toHaveBeenCalledTimes(1);
+    expect(saveStrategyBtn.disabled).toBe(true);
+    expect(saveStrategyBtn.textContent).toContain("保存中…");
+
+    // Rejecting strategy save shows the error ONLY inside the strategy override section, never colliding with main settings form
+    await act(async () => {
+      rejectStrategy?.(new Error("策略保存失败"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(dialog.querySelector(".lux-library-override-section [role='alert']")?.textContent).toContain("策略保存失败");
+    expect(dialog.querySelector(".lux-library-settings-form [role='alert']")).toBeNull();
+  });
 });

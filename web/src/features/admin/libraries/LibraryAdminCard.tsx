@@ -104,6 +104,15 @@ export function LibraryAdminCard({
       variables.onRollback?.();
     },
   });
+  const updateStrategy = useMutation({
+    mutationFn: (mediaStrategy: MediaStrategySettings | null) =>
+      api.updateAdminLibrary(library.id, { mediaStrategy }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.libraries });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.home });
+    },
+  });
   const uploadCover = useMutation({
     mutationFn: (file: File) => api.updateAdminLibraryCover(library.id, file),
     onSuccess: () => {
@@ -232,6 +241,7 @@ export function LibraryAdminCard({
     setScrapersDirty(false);
     setChapterSourceId(library.chapterSourceId ?? "");
     update.reset();
+    updateStrategy.reset();
     addRoot.reset();
     removeRoot.reset();
     uploadCover.reset();
@@ -341,7 +351,7 @@ export function LibraryAdminCard({
                 <button className="lux-library-toolbar-button" type="button" onClick={closeEditDialog}>取消</button>
               </div>
             </form>
-            {globalStrategy ? <LibraryStrategyOverride library={library} globalStrategy={globalStrategy} onSave={(value) => update.mutateAsync({ values: { mediaStrategy: value } })} /> : null}
+            {globalStrategy ? <LibraryStrategyOverride library={library} globalStrategy={globalStrategy} saving={updateStrategy.isPending} onSave={(value) => updateStrategy.mutateAsync(value)} /> : null}
             <section className="lux-library-dialog-section"><div className="lux-library-dialog-section-heading"><h3>媒体库图像</h3><span>JPEG、PNG、WebP，最大 5 MiB</span></div><div className="lux-library-cover-editor"><div className="lux-library-cover-preview">{library.coverImageUrl ? <img src={library.coverImageUrl} alt="" /> : <Image size={24} aria-hidden="true" />}</div><input ref={coverInputRef} className="lux-visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" aria-label={`${library.name} 封面图片`} onChange={selectCover} /><button className="lux-library-toolbar-button" type="button" onClick={() => coverInputRef.current?.click()} disabled={uploadCover.isPending}><Upload size={15} /> {uploadCover.isPending ? "上传中…" : library.coverImageUrl ? "替换封面" : "上传封面"}</button>{coverError ? <p className="lux-error-copy">{coverError}</p> : null}</div></section>
           </div>
         </div>
@@ -398,16 +408,23 @@ export function LibraryAdminCard({
   );
 }
 
-function LibraryStrategyOverride({ library, globalStrategy, onSave }: { library: AdminLibrary; globalStrategy: MediaStrategySettings; onSave: (strategy: MediaStrategySettings | null) => Promise<unknown> }) {
+function LibraryStrategyOverride({ library, globalStrategy, saving, onSave }: { library: AdminLibrary; globalStrategy: MediaStrategySettings; saving: boolean; onSave: (strategy: MediaStrategySettings | null) => Promise<unknown> }) {
   const [mode, setMode] = useState<"inherit" | "custom">(library.mediaStrategy ? "custom" : "inherit");
   const [draft, setDraft] = useState<MediaStrategySettings>(() => cloneStrategy(library.mediaStrategy ?? { ...globalStrategy, scraperId: null }));
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const isSaving = saving || submitting;
   const updateImages = (key: keyof MediaStrategySettings["images"], value: boolean | number | string) => {
     setSaved(false);
+    setError("");
     setDraft((current) => ({ ...current, images: { ...current.images, [key]: value } }));
   };
   const save = async () => {
+    if (isSaving || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
     setError("");
     try {
       await onSave(mode === "custom" ? draft : null);
@@ -415,13 +432,16 @@ function LibraryStrategyOverride({ library, globalStrategy, onSave }: { library:
     } catch (saveError) {
       setSaved(false);
       setError(saveError instanceof Error ? saveError.message : "保存失败");
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   };
   return <section className="lux-library-dialog-section lux-library-override-section">
     <div className="lux-library-dialog-section-heading"><div><h3>媒体库策略</h3><span>{mode === "custom" ? "此库使用自定义覆盖" : "此库继承全局策略"}</span></div><Settings2 size={18} aria-hidden="true" /></div>
     <div className="lux-library-override-modes" role="radiogroup" aria-label={`${library.name} 媒体库策略来源`}>
-      <LuxRadio name={`strategy-mode-${library.id}`} checked={mode === "inherit"} onChange={() => { setMode("inherit"); setSaved(false); }} label=<><strong>继承全局</strong><small>跟随全局策略的语言、图片和字幕默认值。</small></> />
-      <LuxRadio name={`strategy-mode-${library.id}`} checked={mode === "custom"} onChange={() => { setMode("custom"); setSaved(false); }} label=<><strong>自定义覆盖</strong><small>只对这个媒体库使用独立的内容策略。</small></> />
+      <LuxRadio name={`strategy-mode-${library.id}`} checked={mode === "inherit"} onChange={() => { setMode("inherit"); setSaved(false); setError(""); }} label=<><strong>继承全局</strong><small>跟随全局策略的语言、图片和字幕默认值。</small></> />
+      <LuxRadio name={`strategy-mode-${library.id}`} checked={mode === "custom"} onChange={() => { setMode("custom"); setSaved(false); setError(""); }} label=<><strong>自定义覆盖</strong><small>只对这个媒体库使用独立的内容策略。</small></> />
     </div>
     {mode === "custom" ? <>
       <div className="lux-library-override-toggles">
@@ -438,18 +458,18 @@ function LibraryStrategyOverride({ library, globalStrategy, onSave }: { library:
         onChange={(thumbnailScrapingMode) => updateImages("thumbnailScrapingMode", thumbnailScrapingMode)}
       />
       <div className="lux-library-override-fields">
-        <StrategySelect label="元数据语言" value={draft.metadataLanguage} options={[["zh-CN", "简体中文"], ["en-US", "English"], ["ja-JP", "日本語"]]} onChange={(value) => { setSaved(false); setDraft((current) => ({ ...current, metadataLanguage: value })); }} />
+        <StrategySelect label="元数据语言" value={draft.metadataLanguage} options={[["zh-CN", "简体中文"], ["en-US", "English"], ["ja-JP", "日本語"]]} onChange={(value) => { setSaved(false); setError(""); setDraft((current) => ({ ...current, metadataLanguage: value })); }} />
         <label>最大背景图数量<LuxSelectField aria-label="媒体库最大背景图数量" value={String(draft.images.maxBackdropCount)} onChange={(event) => updateImages("maxBackdropCount", Number(event.target.value))}>{flatCountOptions(draft.images.maxBackdropCount).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</LuxSelectField></label>
       </div>
       <ImageLevelPolicyEditor
         images={draft.images}
         inheritLabel="跟随本库"
         emptySummary="全部跟随本库"
-        onChange={(images) => { setSaved(false); setDraft((current) => ({ ...current, images })); }}
+        onChange={(images) => { setSaved(false); setError(""); setDraft((current) => ({ ...current, images })); }}
       />
     </> : <p className="lux-admin-muted lux-library-override-inherit-copy">当前使用全局默认：{globalStrategy.metadataLanguage} · {globalStrategy.images.maxBackdropCount} 张背景图。</p>}
-    {error ? <p className="lux-error-copy">{error}</p> : null}
-    <div className="lux-library-override-actions"><span>{saved ? "策略覆盖已保存" : "覆盖只影响当前媒体库"}</span><button className="lux-library-toolbar-button" type="button" onClick={() => void save()} disabled={saved && mode === "inherit"}><Save size={14} /> {saved ? "已保存" : "保存策略"}</button></div>
+    {error ? <p className="lux-error-copy lux-library-override-error" role="alert">{error}</p> : null}
+    <div className="lux-library-override-actions"><span>{saved ? "策略覆盖已保存" : "覆盖只影响当前媒体库"}</span><button className="lux-library-toolbar-button" type="button" onClick={() => void save()} disabled={isSaving || (saved && mode === "inherit")}><Save size={14} /> {isSaving ? "保存中…" : saved ? "已保存" : "保存策略"}</button></div>
   </section>;
 }
 

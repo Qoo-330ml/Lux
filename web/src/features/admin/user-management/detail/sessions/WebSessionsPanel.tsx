@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../../../../../lib/api/client";
 import { queryKeys } from "../../../../../lib/api/query-keys";
 import type { AdminUser, AdminUserWebSession } from "../../../../../lib/api/types";
@@ -42,8 +42,14 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
   });
   const sessionPage = sessionsQuery.data;
   const pageCount = sessionPage
-    ? Math.max(1, Math.ceil(sessionPage.totalCount / sessionPage.pageSize))
+    ? Math.max(1, Math.ceil(sessionPage.totalCount / Math.max(1, sessionPage.pageSize)))
     : 1;
+
+  useEffect(() => {
+    if (sessionPage && page > pageCount) {
+      setPage(pageCount);
+    }
+  }, [sessionPage, page, pageCount]);
 
   const retrySessions = () => void sessionsQuery.refetch();
   const retryingSessions = sessionsQuery.isFetching;
@@ -153,7 +159,7 @@ export function AdminUserWebSessionsPanel({ user }: { user: AdminUser }) {
             tone="secondary"
             type="button"
             disabled={sessionsQuery.isFetching || sessionPage.page >= pageCount}
-            onClick={() => setPage((currentPage) => currentPage + 1)}
+            onClick={() => setPage((currentPage) => Math.min(pageCount, currentPage + 1))}
           >下一页</LuxButton>
         </div>
       </nav>

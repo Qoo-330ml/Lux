@@ -2091,6 +2091,78 @@ describe("AdminOperationsPage", () => {
     expect(kpiValue("失败记录")).toBe("1");
   });
 
+  it("generates unique input IDs across registered task rows without IDs and resets row errors on edit or cancel", async () => {
+    vi.spyOn(api, "adminJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(api, "adminMetadataReidentifyJobs").mockResolvedValue({ jobs: [] });
+    vi.spyOn(api, "adminLogs").mockResolvedValue({ events: [] });
+    vi.spyOn(api, "adminScheduledTasks").mockResolvedValue({
+      scheduledTasks: [
+        {
+          ownerType: "LIBRARY",
+          ownerId: "lib-a",
+          ownerName: "电影库 A",
+          taskType: "RECONCILIATION_SCAN",
+          name: "全量校验 A",
+          sourceType: "SYSTEM",
+          schedule: "0 2 * * *",
+          isEnabled: true,
+        },
+        {
+          ownerType: "LIBRARY",
+          ownerId: "lib-b",
+          ownerName: "电影库 B",
+          taskType: "RECONCILIATION_SCAN",
+          name: "全量校验 B",
+          sourceType: "SYSTEM",
+          schedule: "0 3 * * *",
+          isEnabled: true,
+        },
+      ],
+      total: 2,
+      page: 1,
+      pageSize: 100,
+    });
+    vi.spyOn(api, "updateAdminScheduledTask").mockRejectedValueOnce(new Error("Cron 保存失败"));
+    vi.spyOn(api, "runAdminScheduledTask").mockRejectedValueOnce(new Error("立即执行失败"));
+    renderPage();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("全量校验 A"));
+    });
+
+    // Trigger run-now error on row A, then opening edit clears the stale run-now error
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="立即执行全量校验 A"]')?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("立即执行失败"));
+    });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="编辑全量校验 A"]')?.click();
+      container.querySelector<HTMLButtonElement>('button[aria-label="编辑全量校验 B"]')?.click();
+    });
+    expect(container.textContent).not.toContain("立即执行失败");
+
+    // Both open rows have distinct schedule/enabled DOM IDs even though task.id is absent and taskType matches
+    const scheduleInputs = [...container.querySelectorAll<HTMLInputElement>('.lux-registered-task-editor input[id^="schedule-"]')];
+    const enabledInputs = [...container.querySelectorAll<HTMLInputElement>('.lux-registered-task-editor input[id^="enabled-"]')];
+    expect(scheduleInputs).toHaveLength(2);
+    expect(new Set(scheduleInputs.map((node) => node.id)).size).toBe(2);
+    expect(enabledInputs).toHaveLength(2);
+    expect(new Set(enabledInputs.map((node) => node.id)).size).toBe(2);
+
+    // Save failure on row A clears when editing input or cancelling & reopening
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.lux-registered-task-editor button[type="submit"]')?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("Cron 保存失败"));
+    });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="取消编辑任务"]')?.click();
+    });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="编辑全量校验 A"]')?.click();
+    });
+    expect(container.textContent).not.toContain("Cron 保存失败");
+  });
+
   function renderPage() {
     container = document.createElement("div");
     document.body.append(container);

@@ -79,11 +79,13 @@ export function AdminSettingsPage() {
   const submitPlaybackSettings = () => {
     const trimmed = minimumMinutes.trim();
     if (!trimmed || !/^\d+$/.test(trimmed)) {
+      save.reset();
       setPlaybackError("请输入大于等于 0 的整数分钟数。");
       return;
     }
     const minutes = Number.parseInt(trimmed, 10);
     if (!Number.isFinite(minutes) || minutes < 0) {
+      save.reset();
       setPlaybackError("请输入大于等于 0 的整数分钟数。");
       return;
     }
@@ -130,12 +132,13 @@ export function AdminSettingsPage() {
     && plugin.available
     && plugin.capabilities?.includes("login_background.get"),
   );
+  const savedLoginBackgroundSource = settings.data.loginBackgroundSource ?? "STATIC";
   const savedPluginIsAvailable = loginBackgroundPlugins.some(
     (plugin) => `PLUGIN:${plugin.id}` === loginBackgroundSource,
   );
-  const loginBackgroundStatusMessage = getLoginBackgroundStatusMessage(
-    settings.data.loginBackgroundSourceStatus,
-  );
+  const loginBackgroundStatusMessage = loginBackgroundSource === savedLoginBackgroundSource
+    ? getLoginBackgroundStatusMessage(settings.data.loginBackgroundSourceStatus)
+    : null;
   return (
     <div className="lux-admin-page">
       <header className="lux-admin-page-heading">
@@ -159,13 +162,13 @@ export function AdminSettingsPage() {
             <span>继续观看最小进度</span>
             <small>低于此播放时长的记录不会显示在“继续观看”。</small>
             <div className="lux-admin-input-with-suffix">
-              <LuxTextField type="number" min="0" step={1} required value={minimumMinutes} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setPlaybackError(""); setMinimumMinutes(event.target.value); }} />
+              <LuxTextField type="number" min="0" step={1} required value={minimumMinutes} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setPlaybackError(""); save.reset(); setMinimumMinutes(event.target.value); }} />
               <em>分钟</em>
             </div>
           </label>
-          <LuxSwitch className="lux-admin-toggle" aria-label="显示媒体库待确认标记" checked={showMetadataPending} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setShowMetadataPending(event.target.checked); }} label="显示媒体库待确认标记" />
+          <LuxSwitch className="lux-admin-toggle" aria-label="显示媒体库待确认标记" checked={showMetadataPending} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setPlaybackError(""); save.reset(); setShowMetadataPending(event.target.checked); }} label="显示媒体库待确认标记" />
           <small>关闭后只隐藏卡片上的标记，不会改变待确认状态或待确认筛选。</small>
-          <LuxSwitch className="lux-admin-toggle" aria-label="媒体库顺序强制按照管理员排序" checked={forceAdminLibraryOrder} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setForceAdminLibraryOrder(event.target.checked); }} label="媒体库顺序强制按照管理员排序" />
+          <LuxSwitch className="lux-admin-toggle" aria-label="媒体库顺序强制按照管理员排序" checked={forceAdminLibraryOrder} onChange={(event) => { playbackDirtyRef.current = true; setSaved(false); setPlaybackError(""); save.reset(); setForceAdminLibraryOrder(event.target.checked); }} label="媒体库顺序强制按照管理员排序" />
           <small>开启后，普通用户只能按照管理员保存的媒体库顺序浏览。</small>
           <LuxButton tone="primary" className="lux-settings-save" type="button" disabled={save.isPending} onClick={submitPlaybackSettings}>
             <Save size={16} /> {save.isPending ? "保存中…" : "保存设置"}
@@ -190,6 +193,7 @@ export function AdminSettingsPage() {
               onChange={(event) => {
                 loginBackgroundDirtyRef.current = true;
                 setLoginBackgroundSaved(false);
+                saveLoginBackground.reset();
                 setLoginBackgroundSource(event.target.value as LoginBackgroundSource);
               }}
             >
@@ -228,7 +232,7 @@ export function AdminSettingsPage() {
           </LuxButton>
         </div>
         {loginBackgroundSaved ? <p className="lux-settings-saved"><Check size={15} /> 登录页背景设置已保存</p> : null}
-        {saveLoginBackground.error ? <p className="lux-error-copy">{saveLoginBackground.error.message}</p> : null}
+        {saveLoginBackground.error ? <p className="lux-error-copy" role="alert">{saveLoginBackground.error.message}</p> : null}
       </section>
 
       <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="network-proxy-heading">
@@ -249,6 +253,8 @@ export function AdminSettingsPage() {
                 proxyDirtyRef.current = true;
                 setProxySaved(false);
                 setProxyDiagnostics(null);
+                saveProxy.reset();
+                testProxy.reset();
                 setProxyUrl(event.target.value);
               }}
             />
@@ -269,8 +275,8 @@ export function AdminSettingsPage() {
           </div>
         </div>
         {proxySaved ? <p className="lux-settings-saved"><Check size={15} /> 网络代理设置已保存，重启 Lux 后生效。</p> : null}
-        {saveProxy.error ? <p className="lux-error-copy">{saveProxy.error.message}</p> : null}
-        {testProxy.error ? <p className="lux-error-copy">{testProxy.error.message}</p> : null}
+        {saveProxy.error ? <p className="lux-error-copy" role="alert">{saveProxy.error.message}</p> : null}
+        {testProxy.error ? <p className="lux-error-copy" role="alert">{testProxy.error.message}</p> : null}
         {proxyDiagnostics ? <NetworkProxyDiagnosticsView diagnostics={proxyDiagnostics} /> : null}
       </section>
 

@@ -56,7 +56,7 @@ html[data-lux-theme="light"] .lux-admin-server-status { color: #247b4b; }
 
 html[data-lux-theme="light"] .lux-admin-server-form label { color: var(--lux-muted); }
 
-html[data-lux-theme="light"] .lux-admin-server-form input { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.035); }
+html[data-lux-theme="light"] .lux-admin-server-form input:not([type="checkbox"]):not([type="radio"]) { border-color: var(--lux-line); color: var(--lux-text); background: rgba(28,28,34,.035); }
 
 html[data-lux-theme="light"] .lux-admin-monitor-heading h2 { color: var(--lux-text); }
 
@@ -108,9 +108,9 @@ html[data-lux-theme="light"] .lux-admin-plugin-dialog { border-color: var(--lux-
 
 html[data-lux-theme="light"] .lux-admin-plugin-dialog-heading h2 { color: var(--lux-text); }
 
-html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input { border-color: var(--lux-hairline); color: var(--lux-text); background: var(--lux-input-bg); }
+html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"]) { border-color: var(--lux-hairline); color: var(--lux-text); background: var(--lux-input-bg); }
 
-html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+html[data-lux-theme="light"] .lux-admin-plugin-dialog-form input:not([type="checkbox"]):not([type="radio"]):focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 /* Apply the same semantic palette to the remaining admin views and their controls. */
 html[data-lux-theme="light"] .lux-admin-library-card { border: 0; background: var(--lux-canvas-card); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
@@ -133,19 +133,19 @@ html[data-lux-theme="light"] .lux-admin-plugin-config,
 html[data-lux-theme="light"] .lux-admin-subpanel,
 html[data-lux-theme="light"] .lux-admin-access-block { background: rgba(28,28,34,.035); }
 
-html[data-lux-theme="light"] .lux-admin-form input,
+html[data-lux-theme="light"] .lux-admin-form input:not([type="checkbox"]):not([type="radio"]),
 html[data-lux-theme="light"] .lux-admin-form select,
-html[data-lux-theme="light"] .lux-admin-schedule-field input,
-html[data-lux-theme="light"] .lux-admin-root-form input,
-html[data-lux-theme="light"] .lux-admin-password-row input,
+html[data-lux-theme="light"] .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]),
+html[data-lux-theme="light"] .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]),
+html[data-lux-theme="light"] .lux-admin-password-row input:not([type="checkbox"]):not([type="radio"]),
 html[data-lux-theme="light"] .lux-admin-input-with-suffix,
 html[data-lux-theme="light"] .lux-admin-settings-form > label > input[type="url"],
 html[data-lux-theme="light"] .lux-admin-settings-form select { color: var(--lux-text); background: var(--lux-bg-pill); }
 
-html[data-lux-theme="light"] .lux-admin-form input:focus,
+html[data-lux-theme="light"] .lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus,
 html[data-lux-theme="light"] .lux-admin-form select:focus,
-html[data-lux-theme="light"] .lux-admin-schedule-field input:focus,
-html[data-lux-theme="light"] .lux-admin-root-form input:focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
+html[data-lux-theme="light"] .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]):focus,
+html[data-lux-theme="light"] .lux-admin-root-form input:not([type="checkbox"]):not([type="radio"]):focus { background: var(--lux-canvas-card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 44%, transparent); }
 
 html[data-lux-theme="light"] .lux-admin-form select,
 html[data-lux-theme="light"] .lux-admin-scraper-field select { color: var(--lux-text); background: var(--lux-bg-pill); }
@@ -195,7 +195,7 @@ html[data-lux-theme="light"] .lux-admin-scraper-row:hover { border-color: var(--
 html[data-lux-theme="light"] .lux-admin-scraper-field select:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
 html[data-lux-theme="light"] .lux-library-settings-form .lux-admin-scraper-field select,
-html[data-lux-theme="light"] .lux-library-settings-form .lux-admin-schedule-field input { color: var(--lux-text); background: var(--lux-bg-pill); }
+html[data-lux-theme="light"] .lux-library-settings-form .lux-admin-schedule-field input:not([type="checkbox"]):not([type="radio"]) { color: var(--lux-text); background: var(--lux-bg-pill); }
 
 @media (max-width: 1024px) {
   .lux-bento-card-hero { grid-column: span 6; }

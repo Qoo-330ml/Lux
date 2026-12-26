@@ -109,6 +109,47 @@ describe("AdminUserSettingsPage retention settings", () => {
     expect(findActivityInput().disabled).toBe(false);
   });
 
+  it("shows clear inline validation feedback and offers retry when retention settings fail to load", async () => {
+    const load = vi.spyOn(api, "adminSettings")
+      .mockRejectedValueOnce(new Error("保留设置读取超时"))
+      .mockResolvedValue(settings(14, 30));
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin/users/settings?section=retention"]}>
+          <AdminUserSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ));
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("保留设置读取超时"));
+    });
+    await act(async () => {
+      findButton("重试").click();
+      await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(container.querySelector('input[aria-label="删除账号保留天数"]')).toBeTruthy());
+    });
+
+    await act(async () => {
+      changeInput(findInput(), "0");
+    });
+    expect(container.querySelector('.lux-admin-user-playback-validation[role="alert"]')?.textContent)
+      .toContain("请输入 1–3650 之间的整数天数");
+    expect(findInput().getAttribute("aria-invalid")).toBe("true");
+
+    await act(async () => {
+      changeInput(findInput(), "14");
+      changeInput(findActivityInput(), "4000");
+    });
+    expect(container.querySelector('.lux-admin-user-playback-validation[role="alert"]')?.textContent)
+      .toContain("请输入 1–3650 之间的整数天数");
+    expect(findActivityInput().getAttribute("aria-invalid")).toBe("true");
+  });
+
   function renderPage(userDeletionGraceDays: number | undefined, userActivityRetentionDays?: number) {
     vi.spyOn(api, "adminSettings").mockResolvedValue(settings(userDeletionGraceDays, userActivityRetentionDays));
     container = document.createElement("div");

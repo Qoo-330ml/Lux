@@ -69,6 +69,10 @@ export function AdminUserInvitationsPanel() {
     if (invitations.data && page > pageCount) setPage(pageCount);
   }, [invitations.data, page, pageCount]);
 
+  useEffect(() => {
+    setRowMessages({});
+  }, [status, page]);
+
   const resend = useMutation({
     mutationFn: ({ invitationId, idempotencyKey }: { invitationId: string; idempotencyKey: string }) =>
       api.resendAdminUserInvitation(invitationId, idempotencyKey),

@@ -1,6 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BellRing, Link2, Plus, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { AdminWebhookDestination } from "../../lib/api/types";
@@ -180,11 +181,11 @@ export function AdminNotificationsPage() {
       if (statusFilter === "enabled" && !item.enabled) return false;
       if (statusFilter === "disabled" && item.enabled) return false;
       if (!keyword) return true;
-      const providerName = providerItems.find((p) => p.id === item.providerPluginId)?.name ?? item.providerPluginId;
+      const providerName = allProviderItems.find((p) => p.id === item.providerPluginId)?.name ?? item.providerPluginId;
       const targetUrl = destinationDisplayUrl(item);
-      return `${item.name} ${providerName} ${targetUrl}`.toLowerCase().includes(keyword);
+      return `${item.name} ${providerName} ${item.providerPluginId} ${targetUrl}`.toLowerCase().includes(keyword);
     });
-  }, [destinationItems, providerItems, searchQuery, statusFilter]);
+  }, [allProviderItems, destinationItems, searchQuery, statusFilter]);
 
   if (destinations.error && !destinations.data) return <AdminNotificationsState label={destinations.error.message || "通知目标加载失败"} error />;
   if (destinations.isPending) return <AdminNotificationsState label="正在读取通知目标…" />;
@@ -192,7 +193,7 @@ export function AdminNotificationsPage() {
   const deliveryItems = deliveries.data?.deliveries ?? [];
 
   return (
-    <main className="lux-admin-page lux-notifications-page">
+    <div className="lux-admin-page lux-notifications-page">
       <header className="lux-admin-page-heading lux-notifications-heading">
         <div>
           <h1>通知</h1>
@@ -254,7 +255,7 @@ export function AdminNotificationsPage() {
                 ) : providerItems.length === 0 ? (
                   <div className="lux-notification-provider-empty">
                     <p>还没有可用的通知器插件。</p>
-                    <a href="/admin/plugins">前往插件库安装通知器</a>
+                    <Link to="/admin/plugins">前往插件库安装通知器</Link>
                   </div>
                 ) : (
                   <label htmlFor="notification-provider">
@@ -539,7 +540,7 @@ export function AdminNotificationsPage() {
       ) : null}
 
       {secretNotice ? <SecretNotice secret={secretNotice} onClose={() => setSecretNotice(null)} /> : null}
-    </main>
+    </div>
   );
 }
 

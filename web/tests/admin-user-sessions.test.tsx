@@ -458,6 +458,48 @@ describe("AdminUserDetailPage Web session management", () => {
     });
   });
 
+  it("clamps out-of-range page numbers back to totalPages across Web, Emby, and Playback session panels", async () => {
+    let webSawPage2 = false;
+    vi.spyOn(api, "adminUserWebSessions").mockImplementation(async (_userId, page = 1) => {
+      if (page === 2) {
+        webSawPage2 = true;
+        return { sessions: [], page: 2, pageSize: 20, totalCount: 1 };
+      }
+      return { sessions: [makeSession("web-1")], page: 1, pageSize: 20, totalCount: webSawPage2 ? 1 : 21 };
+    });
+    let embySawPage2 = false;
+    vi.spyOn(api, "adminUserEmbySessions").mockImplementation(async (_userId, page = 1) => {
+      if (page === 2) {
+        embySawPage2 = true;
+        return { sessions: [], page: 2, pageSize: 20, totalCount: 1 };
+      }
+      return { sessions: [makeEmbySession("emby-1")], page: 1, pageSize: 20, totalCount: embySawPage2 ? 1 : 21 };
+    });
+    let playbackSawPage2 = false;
+    vi.spyOn(api, "adminUserPlaybackSessions").mockImplementation(async (_userId, page = 1) => {
+      if (page === 2) {
+        playbackSawPage2 = true;
+        return { sessions: [], page: 2, pageSize: 20, totalCount: 1 };
+      }
+      return { sessions: [makePlaybackSession("play-1")], page: 1, pageSize: 20, totalCount: playbackSawPage2 ? 1 : 21 };
+    });
+
+    renderDevices();
+    await waitForSessionTable();
+    await waitForEmbySessionTable();
+    await waitForPlaybackTable();
+
+    await act(async () => {
+      findButton("下一页", "nav[aria-label='Web 登录分页']").click();
+      findButton("下一页", "nav[aria-label='Emby 登录分页']").click();
+      findButton("下一页", "nav[aria-label='当前播放分页']").click();
+      await vi.waitFor(() => expect(webSawPage2 && embySawPage2 && playbackSawPage2).toBe(true));
+      await vi.waitFor(() => expect(container.querySelector("nav[aria-label='Web 登录分页']")?.textContent).toContain("第 1 / 1 页"));
+      await vi.waitFor(() => expect(container.querySelector("nav[aria-label='Emby 登录分页']")?.textContent).toContain("第 1 / 1 页"));
+      await vi.waitFor(() => expect(container.querySelector("nav[aria-label='当前播放分页']")?.textContent).toContain("第 1 / 1 页"));
+    });
+  });
+
   function renderDevices() {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user: makeUser() });
     if (!vi.isMockFunction(api.adminUserWebSessions)) {

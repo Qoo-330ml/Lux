@@ -199,10 +199,24 @@ export function isSensitiveConfigField(field: AdminPluginConfigField) {
   return field.sensitive || field.type === "password";
 }
 
+const NON_URL_FIELD_PATTERN =
+  /(?:代理|\bproxy\b|\bsocks\d?[a-z]?\b|邮箱|邮件地址|电子邮箱|发件人地址|收件人地址|\be-?mail\b|\bmailto\b|\bsmtp\b|\bimap\b|\bpop3\b|\bipv?[46]?\b|\bcidr\b|主机名|主机地址|监听地址|绑定地址|物理地址|mac\s*地址|\bmac\b|\b(?:host(?:name)?|bind|listen)\b(?!\s*(?:url|uri)))/i;
+
+const URL_KEY_PATTERN = /(?:^|[_-])(?:url|uri|endpoint|origin)$|(?:Url|Uri|Endpoint|Origin)$/;
+
+const URL_LABEL_PATTERN =
+  /(?:\b(?:https?|url|uri|endpoint|webhook|base\s*url)\b|https?:\/\/|(?:api|接口|服务|站点|网站|网址|回调|推送|订阅|仓库|商店|网关|emby|jellyfin|plex|tmdb)\s*地址|链接地址)/i;
+
 export function looksLikeUrlField(field: AdminPluginConfigField) {
-  const defaultValue = typeof field.defaultValue === "string" ? field.defaultValue : "";
-  return /^https?:\/\//i.test(defaultValue)
-    || /(?:地址|URL|url|endpoint|base\s*url)/i.test(`${field.label} ${field.description ?? ""}`);
+  const defaultValue = typeof field.defaultValue === "string" ? field.defaultValue.trim() : "";
+  const normalizedKey = field.key.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+  if (NON_URL_FIELD_PATTERN.test(`${normalizedKey} ${field.label}`)) {
+    return false;
+  }
+  if (/^https?:\/\//i.test(defaultValue)) {
+    return true;
+  }
+  return URL_KEY_PATTERN.test(field.key) || URL_LABEL_PATTERN.test(`${field.label} ${field.description ?? ""}`);
 }
 
 export function configStringValue(values: PluginConfigValues, key: string) {

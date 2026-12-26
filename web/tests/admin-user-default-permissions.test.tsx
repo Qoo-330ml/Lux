@@ -273,6 +273,39 @@ describe("AdminUserSettingsPage new user permission defaults", () => {
     });
   });
 
+  it("compares selected library IDs order-insensitively so re-checking in another order does not trigger a false dirty state", async () => {
+    vi.spyOn(api, "adminSettings").mockResolvedValue(
+      settings(defaults({ libraryAccessMode: "SELECTED", libraryIds: ["library-2", "library-1"] })),
+    );
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [] });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({
+      libraries: [
+        { id: "library-1", name: "电影库", kind: "MOVIE", isEnabled: true, realtimeWatchEnabled: false, realtimeMetadataAutoMatchEnabled: false, roots: [] },
+        { id: "library-2", name: "剧集库", kind: "SERIES", isEnabled: true, realtimeWatchEnabled: false, realtimeMetadataAutoMatchEnabled: false, roots: [] },
+      ],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin/users/settings?section=defaults"]}>
+          <AdminUserSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ));
+    await waitForEditor();
+
+    expect(findButton("保存默认权限").disabled).toBe(true);
+    // Uncheck library-2 then re-check it -> internal order flips from ["library-2","library-1"] to ["library-1","library-2"]
+    const checkboxes = libraryCheckboxes();
+    await act(async () => checkboxes[1].click());
+    expect(findButton("保存默认权限").disabled).toBe(false);
+    await act(async () => checkboxes[1].click());
+    expect(findButton("保存默认权限").disabled).toBe(true);
+  });
+
   function renderPage(permissionDefaults: NewUserPermissions, initialEntry = "/admin/users/settings?section=defaults") {
     vi.spyOn(api, "adminSettings").mockResolvedValue(settings(permissionDefaults));
     if (!vi.isMockFunction(api.adminUserPermissionPresets)) {

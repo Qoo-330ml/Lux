@@ -81,7 +81,8 @@ describe("AdminChangelogPage timeline structure", () => {
     expect(container.querySelector(".lux-changelog-intro > span")?.textContent).toBe(`${changelogReleases.length} 个版本`);
     expect(container.querySelector(".lux-changelog-note")?.textContent)
       .toBe("日志根据仓库源码版本记录整理，日期不等同于各渠道的正式发布日期。");
-    expect(container.querySelectorAll("main.lux-admin-page.lux-changelog-page")).toHaveLength(1);
+    expect(container.querySelectorAll(".lux-admin-page.lux-changelog-page")).toHaveLength(1);
+    expect(container.querySelector("main")).toBeNull();
     expect(container.querySelectorAll(".lux-changelog-section")).toHaveLength(
       changelogReleases.reduce((total, release) => total + release.sections.length, 0),
     );

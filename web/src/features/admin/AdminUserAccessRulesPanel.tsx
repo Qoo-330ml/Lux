@@ -24,7 +24,7 @@ type RetryAction =
   | { type: "toggle"; ruleId: string; isEnabled: boolean }
   | { type: "delete"; ruleId: string };
 
-export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
+export function AdminUserAccessRulesPanel({ userId, isDeleted = false }: { userId: string; isDeleted?: boolean }) {
   const confirm = useLuxConfirm();
   const queryClient = useQueryClient();
   const [page, setPage] = useState(1);
@@ -124,10 +124,12 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   });
 
   const mutationPending = createRule.isPending || setRuleEnabled.isPending || deleteRule.isPending;
+  const readOnly = isDeleted;
+  const controlsDisabled = readOnly || mutationPending;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (mutationPending) return;
+    if (controlsDisabled) return;
     const value = ruleType === "DEVICE" ? selectedDeviceId : matchValue;
     const validation = validateRuleValue(ruleType, value, {
       emptyDeviceMessage: "请选择此账号已记录的设备。",
@@ -147,7 +149,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   }
 
   async function toggleRule(rule: AdminUserAccessBlacklistRule) {
-    if (mutationPending) return;
+    if (controlsDisabled) return;
     const isEnabled = !rule.isEnabled;
     if (isEnabled && !(await confirm(ruleEffectConfirmation(rule.ruleType, "user")))) return;
     setNotice(null);
@@ -156,7 +158,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   }
 
   async function confirmDelete(rule: AdminUserAccessBlacklistRule) {
-    if (mutationPending) return;
+    if (controlsDisabled) return;
     if (!(await confirm(`确认删除这条${ruleTypeLabel(rule.ruleType)}规则？删除后该账号的匹配值不再被阻止。`))) return;
     setNotice(null);
     setRetryAction(null);
@@ -164,7 +166,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
   }
 
   function retryFailedOperation() {
-    if (!retryAction || mutationPending) return;
+    if (!retryAction || controlsDisabled) return;
     const action = retryAction;
     setRetryAction(null);
     setNotice(null);
@@ -180,10 +182,13 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       </div>
       <p className="lux-admin-muted">规则仅应用于此账号，不影响其他用户。命中时会拒绝该账号登录、撤销或拒绝其已有会话，并阻止其播放授权。</p>
       <p className="lux-admin-muted">IP/CIDR 只依据连接 peer 或已配置的可信代理链判定，不直接信任客户端提交的转发头。</p>
+      {readOnly ? (
+        <p className="lux-admin-muted" role="status">回收站中的账号访问黑名单为只读，恢复后可新增、切换或删除规则。</p>
+      ) : null}
 
       <form className="lux-admin-form lux-admin-user-profile-form lux-admin-user-access-form" onSubmit={submit} aria-busy={mutationPending}>
         <label>规则类型
-          <LuxSelectField aria-label="规则类型" value={ruleType} disabled={mutationPending} onChange={(event) => { setRuleType(event.target.value as AdminUserAccessBlacklistRuleType); setValidationError(""); setNotice(null); setRetryAction(null); }}>
+          <LuxSelectField aria-label="规则类型" value={ruleType} disabled={controlsDisabled} onChange={(event) => { setRuleType(event.target.value as AdminUserAccessBlacklistRuleType); setValidationError(""); setNotice(null); setRetryAction(null); }}>
             <option value="DEVICE">设备 ID</option>
             <option value="CLIENT">客户端名称</option>
             <option value="IP_CIDR">IP/CIDR</option>
@@ -191,19 +196,19 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
         </label>
         {ruleType === "DEVICE" ? (
           <label>已记录设备
-            <LuxSelectField aria-label="已记录设备" value={selectedDeviceId} disabled={mutationPending || devices.isPending || devices.isError || (devices.data?.devices.length ?? 0) === 0} onChange={(event) => { setSelectedDeviceId(event.target.value); setValidationError(""); setNotice(null); setRetryAction(null); }}>
+            <LuxSelectField aria-label="已记录设备" value={selectedDeviceId} disabled={controlsDisabled || devices.isPending || devices.isError || (devices.data?.devices.length ?? 0) === 0} onChange={(event) => { setSelectedDeviceId(event.target.value); setValidationError(""); setNotice(null); setRetryAction(null); }}>
               <option value="">选择已记录设备</option>
               {(devices.data?.devices ?? []).map((device) => <option key={device.deviceId} value={device.deviceId}>{deviceOptionLabel(device)}</option>)}
             </LuxSelectField>
           </label>
         ) : (
           <label>匹配值
-            <LuxTextField aria-label="匹配值" value={matchValue} maxLength={256} disabled={mutationPending} onChange={(event) => { setMatchValue(event.target.value); setValidationError(""); setNotice(null); setRetryAction(null); }} placeholder={ruleType === "CLIENT" ? "输入客户端名称" : "例如 192.0.2.0/24 或 2001:db8::/32"} />
+            <LuxTextField aria-label="匹配值" value={matchValue} maxLength={256} disabled={controlsDisabled} onChange={(event) => { setMatchValue(event.target.value); setValidationError(""); setNotice(null); setRetryAction(null); }} placeholder={ruleType === "CLIENT" ? "输入客户端名称" : "例如 192.0.2.0/24 或 2001:db8::/32"} />
           </label>
         )}
-        <LuxSwitch className="lux-admin-toggle" checked={createEnabled} disabled={mutationPending} onChange={(event) => setCreateEnabled(event.target.checked)} label="创建后立即启用" />
+        <LuxSwitch className="lux-admin-toggle" checked={createEnabled} disabled={controlsDisabled} onChange={(event) => setCreateEnabled(event.target.checked)} label="创建后立即启用" />
         <div className="lux-admin-user-profile-actions">
-          <LuxButton tone="primary" type="submit" disabled={mutationPending}>{createRule.isPending ? "正在保存…" : "添加此用户规则"}</LuxButton>
+          <LuxButton tone="primary" type="submit" disabled={controlsDisabled}>{createRule.isPending ? "正在保存…" : "添加此用户规则"}</LuxButton>
         </div>
         {devices.isPending ? <p className="lux-admin-muted" role="status">正在读取此用户的设备选项…</p> : null}
         {devices.isError ? (
@@ -227,7 +232,7 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
       </form>
 
       {notice ? <p className={notice.kind === "error" ? "lux-error-copy" : "lux-admin-user-access-notice"} role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</p> : null}
-      {notice?.kind === "error" && retryAction ? <LuxButton tone="secondary" type="button" onClick={retryFailedOperation} disabled={mutationPending}>重试上次失败操作</LuxButton> : null}
+      {!readOnly && notice?.kind === "error" && retryAction ? <LuxButton tone="secondary" type="button" onClick={retryFailedOperation} disabled={controlsDisabled}>重试上次失败操作</LuxButton> : null}
 
       {rules.isPending ? <p className="lux-admin-muted" role="status">正在读取此用户的访问规则…</p> : null}
       {rules.isError ? (
@@ -251,8 +256,8 @@ export function AdminUserAccessRulesPanel({ userId }: { userId: string }) {
                     <td><time dateTime={new Date(rule.createdAt * 1000).toISOString()}>{new Date(rule.createdAt * 1000).toLocaleString()}</time></td>
                     <td>
                       <div className="lux-admin-user-profile-actions">
-                        <LuxButton tone="secondary" type="button" aria-label={`${rule.isEnabled ? "停用" : "启用"}规则 ${rule.id}`} onClick={() => toggleRule(rule)} disabled={mutationPending}>{rule.isEnabled ? "停用" : "启用"}</LuxButton>
-                        <LuxButton tone="secondary" type="button" aria-label={`删除规则 ${rule.id}`} onClick={() => confirmDelete(rule)} disabled={mutationPending}>删除</LuxButton>
+                        <LuxButton tone="secondary" type="button" aria-label={`${rule.isEnabled ? "停用" : "启用"}规则 ${rule.id}`} onClick={() => toggleRule(rule)} disabled={controlsDisabled}>{rule.isEnabled ? "停用" : "启用"}</LuxButton>
+                        <LuxButton tone="secondary" type="button" aria-label={`删除规则 ${rule.id}`} onClick={() => confirmDelete(rule)} disabled={controlsDisabled}>删除</LuxButton>
                       </div>
                     </td>
                   </tr>

@@ -2,7 +2,7 @@ import "./admin.css";
 import "./users-workspace.css";
 import { MoreHorizontal, ShieldCheck } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useShellContext } from "../../components/layout/shell-context";
 import { adminNav } from "./admin-nav-items";
@@ -21,11 +21,55 @@ export function AdminLayout() {
   const { pathname } = useLocation();
   const { hasUnifiedSidebar } = useShellContext();
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
+  const moreSheetRef = useRef<HTMLDivElement>(null);
   useAdminEvents();
+
+  const closeMoreSheet = useCallback((restoreFocus = false) => {
+    setMoreOpen(false);
+    if (restoreFocus) {
+      moreButtonRef.current?.focus();
+    }
+  }, []);
 
   useEffect(() => {
     setMoreOpen(false);
   }, [pathname]);
+
+  useEffect(() => {
+    if (!moreOpen) return undefined;
+    const sheet = moreSheetRef.current;
+    const focusables = sheet
+      ? Array.from(sheet.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])'))
+      : [];
+    (focusables[0] ?? sheet)?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMoreSheet(true);
+        return;
+      }
+      if (event.key !== "Tab" || !sheet) return;
+      const items = Array.from(sheet.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])'));
+      if (items.length === 0) {
+        event.preventDefault();
+        sheet.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === sheet)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [closeMoreSheet, moreOpen]);
 
   const secondaryActive = secondaryNav.some(({ to }) => pathname === to || pathname.startsWith(`${to}/`));
 
@@ -94,9 +138,12 @@ export function AdminLayout() {
           </NavLink>
         ))}
         <button
+          ref={moreButtonRef}
           type="button"
           className={`lux-admin-tab lux-admin-tab-more${moreOpen || secondaryActive ? " is-active" : ""}`}
           aria-expanded={moreOpen}
+          aria-controls="lux-admin-more-sheet"
+          aria-haspopup="dialog"
           onClick={() => setMoreOpen((open) => !open)}
         >
           <MoreHorizontal size={21} strokeWidth={1.8} /><span>更多</span>
@@ -104,10 +151,18 @@ export function AdminLayout() {
       </nav>
       {moreOpen ? (
         <>
-          <div className="lux-admin-more-scrim" role="presentation" onClick={() => setMoreOpen(false)} />
-          <div className="lux-admin-more-sheet" aria-label="更多管理">
+          <div className="lux-admin-more-scrim" role="presentation" onClick={() => closeMoreSheet(true)} />
+          <div
+            ref={moreSheetRef}
+            id="lux-admin-more-sheet"
+            className="lux-admin-more-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lux-admin-more-sheet-title"
+            tabIndex={-1}
+          >
             <span className="lux-admin-more-grab" aria-hidden="true" />
-            <h2>更多管理</h2>
+            <h2 id="lux-admin-more-sheet-title">更多管理</h2>
             <div className="lux-admin-more-grid">
               {secondaryNav.map(({ to, label, icon: Icon }) => (
                 <NavLink

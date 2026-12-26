@@ -9,7 +9,7 @@ export function AdminUserSessionsSection({ user }: { user: AdminUser }) {
   return (
     <>
       <AdminUserDevicePanel user={user} />
-      <AdminUserAccessRulesPanel userId={user.id} />
+      <AdminUserAccessRulesPanel userId={user.id} isDeleted={user.deletedAt != null} />
       <AdminUserWebSessionsPanel user={user} />
       <AdminUserEmbySessionsPanel user={user} />
       <AdminUserPlaybackSessionsPanel user={user} />

@@ -3,6 +3,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import { LuxButton, LuxTextField } from "../../../../components/ui";
+import { AdminUserManagementState } from "../AdminUserManagementState";
 
 export function AdminUserRetentionSettings() {
   const queryClient = useQueryClient();
@@ -23,12 +24,24 @@ export function AdminUserRetentionSettings() {
     setGraceDays(String(settings.data?.userDeletionGraceDays ?? 7));
   }, [settings.data?.userDeletionGraceDays]);
 
-  if (settings.isPending) return <p className="lux-admin-muted" role="status">正在读取删除保留设置…</p>;
-  if (settings.error) return <p className="lux-error-copy" role="alert">读取删除保留设置失败：{settings.error.message}</p>;
+  if (settings.isPending) return <AdminUserManagementState variant="panel" title="删除账号保留期限" label="正在读取删除保留设置…" />;
+  if (settings.error && !settings.data) {
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="删除账号保留期限"
+        label={`读取删除保留设置失败：${settings.error.message}`}
+        error
+        onRetry={() => void settings.refetch()}
+        retryDisabled={settings.isFetching}
+      />
+    );
+  }
 
-  const parsedDays = Number(graceDays);
-  const validDays = Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 3_650;
-  const hasChanges = parsedDays !== (settings.data.userDeletionGraceDays ?? 7);
+  const trimmedDays = graceDays.trim();
+  const parsedDays = Number(trimmedDays);
+  const validDays = trimmedDays !== "" && Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 3_650;
+  const hasChanges = validDays && parsedDays !== (settings.data.userDeletionGraceDays ?? 7);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -51,10 +64,12 @@ export function AdminUserRetentionSettings() {
               step={1}
               value={graceDays}
               aria-label="删除账号保留天数"
-              onChange={(event) => { setGraceDays(event.target.value); setNotice(""); }}
+              aria-invalid={!validDays}
+              onChange={(event) => { setGraceDays(event.target.value); setNotice(""); update.reset(); }}
               disabled={update.isPending}
             />
           </label>
+          {!validDays ? <p className="lux-admin-user-playback-validation" role="alert">请输入 1–3650 之间的整数天数。</p> : null}
           <p className="lux-admin-muted">范围为 1–3650 天。新值只影响之后移入回收站的账号；已在回收站中的账号仍按原计划清理时间处理。</p>
           <div className="lux-admin-user-profile-actions">
             <LuxButton tone="primary" type="submit" disabled={!validDays || !hasChanges || update.isPending}>
@@ -88,12 +103,24 @@ function AdminUserActivityRetentionSettings() {
     setRetentionDays(String(settings.data?.userActivityRetentionDays ?? 7));
   }, [settings.data?.userActivityRetentionDays]);
 
-  if (settings.isPending) return <p className="lux-admin-muted" role="status">正在读取活动记录保留设置…</p>;
-  if (settings.error) return <p className="lux-error-copy" role="alert">读取活动记录保留设置失败：{settings.error.message}</p>;
+  if (settings.isPending) return <AdminUserManagementState variant="panel" title="活动记录保留" label="正在读取活动记录保留设置…" />;
+  if (settings.error && !settings.data) {
+    return (
+      <AdminUserManagementState
+        variant="panel"
+        title="活动记录保留"
+        label={`读取活动记录保留设置失败：${settings.error.message}`}
+        error
+        onRetry={() => void settings.refetch()}
+        retryDisabled={settings.isFetching}
+      />
+    );
+  }
 
-  const parsedDays = Number(retentionDays);
-  const validDays = Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 3_650;
-  const hasChanges = parsedDays !== (settings.data.userActivityRetentionDays ?? 7);
+  const trimmedDays = retentionDays.trim();
+  const parsedDays = Number(trimmedDays);
+  const validDays = trimmedDays !== "" && Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 3_650;
+  const hasChanges = validDays && parsedDays !== (settings.data.userActivityRetentionDays ?? 7);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -108,17 +135,19 @@ function AdminUserActivityRetentionSettings() {
       <form className="lux-admin-form lux-admin-user-profile-form" onSubmit={submit}>
         <label>
           活动记录保留天数
-          <LuxTextField
-            type="number"
-            min={1}
-            max={3_650}
-            step={1}
-            value={retentionDays}
-            aria-label="活动记录保留天数"
-            onChange={(event) => { setRetentionDays(event.target.value); setNotice(""); }}
-            disabled={update.isPending}
-          />
-        </label>
+            <LuxTextField
+              type="number"
+              min={1}
+              max={3_650}
+              step={1}
+              value={retentionDays}
+              aria-label="活动记录保留天数"
+              aria-invalid={!validDays}
+              onChange={(event) => { setRetentionDays(event.target.value); setNotice(""); update.reset(); }}
+              disabled={update.isPending}
+            />
+          </label>
+          {!validDays ? <p className="lux-admin-user-playback-validation" role="alert">请输入 1–3650 之间的整数天数。</p> : null}
         <p className="lux-admin-muted">范围为 1–3650 天。超过期限的用户活动索引会由后台定期清理；观看进度、已看状态、收藏和文件审计不受影响。</p>
         <div className="lux-admin-user-profile-actions">
           <LuxButton tone="primary" type="submit" disabled={!validDays || !hasChanges || update.isPending}>

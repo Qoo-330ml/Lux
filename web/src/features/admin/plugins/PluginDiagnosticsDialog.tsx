@@ -17,12 +17,18 @@ function formatLogTimestamp(timestamp: number) {
   });
 }
 
+function healthStatusTone(status?: string | null) {
+  const normalized = typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (normalized === "ok" || normalized === "degraded" || normalized === "error") return normalized;
+  return "idle";
+}
+
 function healthStatusLabel(status?: string | null) {
-  const normalized = (status ?? "").toLowerCase();
+  const normalized = typeof status === "string" ? status.trim().toLowerCase() : "";
   if (normalized === "ok") return "正常";
   if (normalized === "degraded") return "降级";
   if (normalized === "error") return "异常";
-  return status || "未知";
+  return typeof status === "string" && status.trim() ? status : "未知";
 }
 
 export function PluginDiagnosticsDialog({
@@ -39,12 +45,14 @@ export function PluginDiagnosticsDialog({
     queryKey: queryKeys.adminPluginLogs(plugin.id),
     queryFn: () => api.adminPluginLogs(plugin.id, 200),
     refetchInterval: autoRefresh ? 3000 : false,
+    retry: false,
   });
 
   const health = useQuery({
     queryKey: queryKeys.adminPluginHealth(plugin.id),
     queryFn: () => api.adminPluginHealth(plugin.id),
     refetchInterval: autoRefresh ? 10000 : false,
+    retry: false,
   });
 
   useEffect(() => {
@@ -111,8 +119,8 @@ export function PluginDiagnosticsDialog({
                 {healthReport?.running ? "进程运行中" : "未启动/空闲"}
               </span>
               {healthReport?.health ? (
-                <span className={`lux-admin-plugin-health-pill is-${healthReport.health.status.toLowerCase()}`}>
-                  健康：{healthStatusLabel(healthReport.health.status)}
+                <span className={`lux-admin-plugin-health-pill is-${healthStatusTone(healthReport.health?.status)}`}>
+                  健康：{healthStatusLabel(healthReport.health?.status)}
                 </span>
               ) : health.isPending ? (
                 <span className="lux-admin-plugin-health-pill is-idle">探测中…</span>

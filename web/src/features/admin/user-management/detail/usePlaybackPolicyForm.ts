@@ -15,8 +15,8 @@ export function usePlaybackPolicyForm(user: AdminUser, resetToken = 0) {
     queryKey,
     queryFn: () => api.adminUserPlaybackPolicy(user.id),
   });
-  const [draft, setDraft] = useState<AdminUserPlaybackPolicy | null>(null);
-  const [limitDraft, setLimitDraft] = useState<string | null>(null);
+  const [draft, setDraftState] = useState<AdminUserPlaybackPolicy | null>(null);
+  const [limitDraft, setLimitDraftState] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const currentPolicy = policyQuery.data?.policy;
@@ -25,9 +25,21 @@ export function usePlaybackPolicyForm(user: AdminUser, resetToken = 0) {
     : null;
   const lastServerPolicyKeyRef = useRef<string | null>(serverPolicyKey);
 
+  function setDraft(next: AdminUserPlaybackPolicy) {
+    setDraftState(next);
+    setNotice("");
+    setError("");
+  }
+
+  function setLimitDraft(next: string) {
+    setLimitDraftState(next);
+    setNotice("");
+    setError("");
+  }
+
   useEffect(() => {
-    setDraft(null);
-    setLimitDraft(null);
+    setDraftState(null);
+    setLimitDraftState(null);
     setNotice("");
     setError("");
   }, [user.id, resetToken]);
@@ -37,15 +49,15 @@ export function usePlaybackPolicyForm(user: AdminUser, resetToken = 0) {
     const hadPrevious = lastServerPolicyKeyRef.current !== null;
     lastServerPolicyKeyRef.current = serverPolicyKey;
     if (hadPrevious && serverPolicyKey !== null) {
-      setDraft(null);
-      setLimitDraft(null);
+      setDraftState(null);
+      setLimitDraftState(null);
     }
   }, [serverPolicyKey]);
   const save = useMutation({
     mutationFn: (policy: AdminUserPlaybackPolicy) => api.updateAdminUserPlaybackPolicy(user.id, policy),
     onSuccess: ({ policy }) => {
-      setDraft(null);
-      setLimitDraft(null);
+      setDraftState(null);
+      setLimitDraftState(null);
       setError("");
       setNotice("播放策略已保存。");
       queryClient.setQueryData(queryKey, { policy });

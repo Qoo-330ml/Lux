@@ -101,19 +101,31 @@ function RegisteredTaskRow({ task, onSaved }: { task: AdminScheduledTask; onSave
     },
   });
   const name = task.name || taskLabel(task.taskType);
+  const taskDomId = task.id ?? `${task.ownerType}:${task.ownerId}:${task.taskType}`;
   const configured = Boolean(task.schedule);
   const stateLabel = task.isEnabled && configured ? "已启用" : configured ? "已停用" : "未配置计划";
   const canRunNow = isRunnableTask(task);
   const canEdit = isSchedulableTask(task);
 
   const beginEditing = () => {
+    update.reset();
+    runNow.reset();
     setSchedule(task.schedule ?? "");
     setEnabled(task.isEnabled);
     setEditing(true);
   };
+  const cancelEditing = () => {
+    update.reset();
+    setEditing(false);
+  };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    runNow.reset();
     update.mutate();
+  };
+  const triggerRunNow = () => {
+    update.reset();
+    runNow.mutate();
   };
 
   return (
@@ -123,10 +135,10 @@ function RegisteredTaskRow({ task, onSaved }: { task: AdminScheduledTask; onSave
         <div className="lux-registered-task-heading"><strong>{name}</strong><span className={`lux-registered-task-status ${task.isEnabled && configured ? "is-enabled" : configured ? "is-disabled" : "is-unconfigured"}`}>{stateLabel}</span></div>
         <p>{task.description || "由后台注册的任务。"}</p>
         <div className="lux-registered-task-meta"><span>{task.ownerName || (task.ownerType === "GLOBAL" ? "全局" : "指定媒体库")}</span><span>{task.sourceType === "PLUGIN" ? `插件注册${task.pluginId ? ` · ${task.pluginId}` : ""}` : "系统注册"}</span><code>{task.taskType}</code></div>
-        {editing ? <form className="lux-registered-task-editor" onSubmit={submit}><label htmlFor={`schedule-${task.id ?? task.taskType}`}>Cron 执行计划<LuxTextField id={`schedule-${task.id ?? task.taskType}`} value={schedule} onChange={(event) => setSchedule(event.target.value)} placeholder="例如 0 3 * * *" maxLength={128} required={pluginSchedule} /></label>{pluginSchedule ? null : <LuxSwitch className="lux-admin-toggle" id={`enabled-${task.id ?? task.taskType}`} checked={enabled} onChange={(event) => setEnabled(event.target.checked)} label="启用此任务" />}<div className="lux-registered-task-editor-actions"><LuxButton tone="secondary" type="submit" disabled={update.isPending}><Save size={15} />{update.isPending ? "保存中…" : "保存"}</LuxButton><LuxIconButton className="lux-icon-button-small" type="button" aria-label="取消编辑任务" onClick={() => setEditing(false)}><X size={16} /></LuxIconButton></div><small className="lux-registered-task-editor-help">标准五段式：分 时 日 月 周，按 UTC 执行</small>{update.error ? <p className="lux-error-copy" role="alert">{update.error.message}</p> : null}</form> : <span className="lux-registered-task-schedule">{task.schedule || "尚未配置执行计划"}</span>}
+        {editing ? <form className="lux-registered-task-editor" onSubmit={submit}><label htmlFor={`schedule-${taskDomId}`}>Cron 执行计划<LuxTextField id={`schedule-${taskDomId}`} value={schedule} onChange={(event) => { if (update.error) update.reset(); setSchedule(event.target.value); }} placeholder="例如 0 3 * * *" maxLength={128} required={pluginSchedule} /></label>{pluginSchedule ? null : <LuxSwitch className="lux-admin-toggle" id={`enabled-${taskDomId}`} checked={enabled} onChange={(event) => { if (update.error) update.reset(); setEnabled(event.target.checked); }} label="启用此任务" />}<div className="lux-registered-task-editor-actions"><LuxButton tone="secondary" type="submit" disabled={update.isPending}><Save size={15} />{update.isPending ? "保存中…" : "保存"}</LuxButton><LuxIconButton className="lux-icon-button-small" type="button" aria-label="取消编辑任务" onClick={cancelEditing}><X size={16} /></LuxIconButton></div><small className="lux-registered-task-editor-help">标准五段式：分 时 日 月 周，按 UTC 执行</small>{update.error ? <p className="lux-error-copy" role="alert">{update.error.message}</p> : null}</form> : <span className="lux-registered-task-schedule">{task.schedule || "尚未配置执行计划"}</span>}
       </div>
       {!editing ? <div className="lux-registered-task-actions">
-        {canRunNow ? <LuxButton tone="secondary" size="compact" className="lux-registered-task-run" type="button" aria-label={`立即执行${name}`} onClick={() => runNow.mutate()} disabled={runNow.isPending}><Play size={14} />{runNow.isPending ? "执行中…" : "立即执行"}</LuxButton> : null}
+        {canRunNow ? <LuxButton tone="secondary" size="compact" className="lux-registered-task-run" type="button" aria-label={`立即执行${name}`} onClick={triggerRunNow} disabled={runNow.isPending}><Play size={14} />{runNow.isPending ? "执行中…" : "立即执行"}</LuxButton> : null}
         {canEdit ? <LuxIconButton className="lux-icon-button-small lux-registered-task-edit" type="button" aria-label={`编辑${name}`} onClick={beginEditing}><Pencil size={15} /></LuxIconButton> : null}
       </div> : null}
       {runNow.error ? <p className="lux-error-copy lux-registered-task-error" role="alert">{runNow.error.message}</p> : null}

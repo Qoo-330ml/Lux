@@ -257,4 +257,62 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(document.body.style.overflow).toBe("");
   });
+
+  it("disables retries on polling diagnostics queries and handles null/undefined health status safely", async () => {
+    const logsSpy = vi.spyOn(api, "adminPluginLogs").mockRejectedValueOnce(new Error("日志读取失败"));
+    const healthSpy = vi.spyOn(api, "adminPluginHealth").mockResolvedValueOnce({
+      pluginId: "org.example.watch-sync",
+      running: true,
+      lastError: null,
+      helloSupported: true,
+      hello: null,
+      healthSupported: true,
+      health: {
+        status: undefined as unknown as string,
+        message: "status omitted",
+      },
+    });
+
+    // Use a QueryClient whose default retry is enabled to prove the diagnostics queries explicitly set retry: false.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: 2, retryDelay: 1 } },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <PluginCard
+            plugin={makeV2Plugin({ enabled: true, requiresPermissionApproval: false })}
+            installing={false}
+            installedManagement={true}
+            toggling={false}
+            uninstalling={false}
+            updating={false}
+            onInstall={vi.fn()}
+            onToggleEnabled={vi.fn()}
+            onUninstall={vi.fn()}
+            onUpdate={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    const logsButton = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.getAttribute("aria-label")?.includes("日志"),
+    );
+    await act(async () => {
+      logsButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(logsSpy).toHaveBeenCalledTimes(1);
+    expect(healthSpy).toHaveBeenCalledTimes(1);
+    expect(dialog?.textContent).toContain("日志加载失败：日志读取失败");
+    expect(dialog?.textContent).toContain("健康：未知");
+    expect(dialog?.querySelector(".lux-admin-plugin-health-pill.is-idle")).not.toBeNull();
+  });
 });

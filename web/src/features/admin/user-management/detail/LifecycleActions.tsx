@@ -19,6 +19,7 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings() });
   const graceDays = settings.data?.userDeletionGraceDays;
   const refresh = (updated: AdminUser) => {
+    setError("");
     queryClient.setQueryData<{ user: AdminUser }>(queryKeys.adminUser(user.id), (current) => {
       if (!current?.user) return { user: updated };
       const merged: AdminUser = { ...current.user, ...updated };
@@ -40,6 +41,7 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
   const purge = useMutation({
     mutationFn: () => api.purgeAdminUser(user.id),
     onSuccess: () => {
+      setError("");
       navigate("/admin/users?view=deleted");
       void queryClient.cancelQueries({ queryKey: queryKeys.adminUser(user.id) });
       queryClient.removeQueries({ queryKey: queryKeys.adminUser(user.id) });
@@ -78,6 +80,12 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
     if (pending || !(await confirm(`将“${displayName}”移入回收站会撤销凭证并停止播放，账号会${retention}，可在期限内恢复。确定继续吗？`))) return;
     setError("");
     remove.mutate();
+  }
+
+  function requestRestore() {
+    if (pending) return;
+    setError("");
+    restore.mutate();
   }
 
   async function confirmPurge() {
@@ -129,7 +137,7 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
         ) : null}
         <div className="lux-admin-user-profile-actions">
           {user.deletedAt != null ? <>
-            <LuxButton tone="secondary" type="button" onClick={() => restore.mutate()} disabled={pending}>{restore.isPending ? "恢复中…" : "恢复账号"}</LuxButton>
+            <LuxButton tone="secondary" type="button" onClick={requestRestore} disabled={pending}>{restore.isPending ? "恢复中…" : "恢复账号"}</LuxButton>
             <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmPurge} disabled={pending || isCurrentUser}>{purge.isPending ? "删除中…" : "彻底删除"}</LuxButton>
           </> : <>
             {user.isDisabled

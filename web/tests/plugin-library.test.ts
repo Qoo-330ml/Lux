@@ -8,6 +8,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { AdminPluginsPage, pluginCategoryLabel } from "../src/features/admin/AdminPluginsPage";
+import { looksLikeUrlField } from "../src/features/admin/plugins/configHelpers";
 import { api } from "../src/lib/api/client";
 import type { AdminPlugin } from "../src/lib/api/types";
 import { stylesheet as allStyles } from "./style-source.mjs";
@@ -1474,5 +1475,40 @@ describe("AdminPluginsPage plugin cards", () => {
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).not.toContain("权限授权校验失败");
+  });
+
+  it("does not force proxy host, IP address, or email fields to type=url while keeping genuine URL fields as type=url", async () => {
+    expect(looksLikeUrlField({ key: "proxyHost", label: "代理地址", type: "text", required: false, sensitive: false })).toBe(false);
+    expect(looksLikeUrlField({ key: "socksProxy", label: "SOCKS5 代理地址", type: "text", required: false, sensitive: false })).toBe(false);
+    expect(looksLikeUrlField({ key: "serverIp", label: "IP 地址", type: "text", required: false, sensitive: false })).toBe(false);
+    expect(looksLikeUrlField({ key: "bindAddress", label: "监听地址", type: "text", required: false, sensitive: false })).toBe(false);
+    expect(looksLikeUrlField({ key: "contactEmail", label: "邮箱地址", type: "text", required: false, sensitive: false })).toBe(false);
+    expect(looksLikeUrlField({ key: "senderMail", label: "发件人邮件地址", type: "text", required: false, sensitive: false })).toBe(false);
+    expect(looksLikeUrlField({ key: "providerBaseUrl", label: "弹幕 API 地址", type: "text", required: true, sensitive: false })).toBe(true);
+    expect(looksLikeUrlField({ key: "baseUrl", label: "Emby 地址", type: "text", required: true, sensitive: false })).toBe(true);
+    expect(looksLikeUrlField({ key: "endpoint", label: "服务地址", type: "text", required: true, sensitive: false, defaultValue: "https://api.example.test" })).toBe(true);
+
+    currentPlugin = {
+      ...configuredPlugin,
+      id: "org.example.network-fields",
+      name: "网络配置插件",
+      capabilities: ["utility.example"],
+      configValues: {},
+      configFields: [
+        { key: "proxyHost", label: "代理地址", type: "text", required: false, sensitive: false },
+        { key: "serverIp", label: "服务器 IP 地址", type: "text", required: false, sensitive: false },
+        { key: "notifyEmail", label: "邮箱地址", type: "text", required: false, sensitive: false },
+        { key: "apiEndpoint", label: "API 地址", type: "text", required: false, sensitive: false },
+      ],
+    };
+    await renderPage();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="配置 网络配置插件"]')?.click();
+    });
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.querySelector<HTMLInputElement>('[id$="-proxy-host"]')?.type).toBe("text");
+    expect(dialog?.querySelector<HTMLInputElement>('[id$="-server-ip"]')?.type).toBe("text");
+    expect(dialog?.querySelector<HTMLInputElement>('[id$="-notify-email"]')?.type).toBe("text");
+    expect(dialog?.querySelector<HTMLInputElement>('[id$="-api-endpoint"]')?.type).toBe("url");
   });
 });

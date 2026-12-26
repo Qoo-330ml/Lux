@@ -501,4 +501,29 @@ describe("global user access blacklist settings", () => {
     expect(container.querySelector(".lux-account-notice")).toBeNull();
     expect(button("添加全站规则").disabled).toBe(false);
   });
+
+  it("renders per-user access blacklist rules read-only when viewing a soft-deleted user", async () => {
+    vi.mocked(api.adminUser).mockResolvedValue({
+      user: {
+        id: "user-42",
+        usernameNormalized: "alex",
+        isAdmin: false,
+        isDisabled: true,
+        deletedAt: 1_800_000_000,
+      } as never,
+    });
+    vi.mocked(api.adminUserAccessBlacklistRules).mockResolvedValue(page([userRule]));
+    await renderUserDetail("user-42");
+    await waitForText("回收站中的账号访问黑名单为只读");
+    await waitForText("device-42");
+
+    expect(button("添加此用户规则").disabled).toBe(true);
+    expect(button("启用规则 rule-user-1").disabled).toBe(true);
+    expect(button("删除规则 rule-user-1").disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="规则类型"]')?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="已记录设备"]')?.disabled).toBe(true);
+    expect(api.createAdminUserAccessBlacklistRule).not.toHaveBeenCalled();
+    expect(api.setAdminUserAccessBlacklistRuleEnabled).not.toHaveBeenCalled();
+    expect(api.deleteAdminUserAccessBlacklistRule).not.toHaveBeenCalled();
+  });
 });

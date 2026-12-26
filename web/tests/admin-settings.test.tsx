@@ -494,4 +494,68 @@ describe("AdminSettingsPage network proxy", () => {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
     }
   });
+
+  it("hides the previous saved plugin warning when switching to another plugin before saving and clears stale save errors on input edit", async () => {
+    const disabledPluginSource = "PLUGIN:org.lux.disabled-bg" as const;
+    vi.mocked(api.adminSettings).mockResolvedValue({
+      ...settings,
+      loginBackgroundSource: disabledPluginSource,
+      loginBackgroundSourceStatus: "PLUGIN_DISABLED",
+    });
+    vi.mocked(api.adminPlugins).mockResolvedValue({
+      plugins: [loginBackgroundPlugin({ id: "org.lux.fresh-bg", name: "新背景插件" })],
+    });
+    vi.spyOn(api, "updateAdminSettings").mockRejectedValue(new Error("保存设置失败"));
+    vi.spyOn(api, "testAdminNetworkProxy").mockRejectedValue(new Error("代理检测失败"));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AdminSettingsPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Saved plugin is disabled -> shows warning initially
+    expect(container.textContent).toContain("所选背景插件已停用");
+
+    // Trigger save failure on login background, playback, and proxy
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存登录页背景"))
+        ?.click();
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存设置"))
+        ?.click();
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存网络代理"))
+        ?.click();
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("检测延迟与出口"))
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain("保存设置失败");
+    expect(container.textContent).toContain("代理检测失败");
+
+    // Switching selected background plugin before saving hides the old plugin's disabled warning and clears stale error
+    await chooseLuxOptionByValue(container, "登录页背景来源", "PLUGIN:org.lux.fresh-bg");
+    expect(container.textContent).not.toContain("所选背景插件已停用");
+
+    // Editing playback and proxy inputs clears stale save and test errors
+    const minutesInput = container.querySelector<HTMLInputElement>("input[type='number']")!;
+    const proxyInput = container.querySelector<HTMLInputElement>("input[aria-label='网络代理地址']")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(minutesInput, "5");
+      minutesInput.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(proxyInput, "http://10.0.0.8:7890");
+      proxyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.textContent).not.toContain("保存设置失败");
+    expect(container.textContent).not.toContain("代理检测失败");
+  });
 });

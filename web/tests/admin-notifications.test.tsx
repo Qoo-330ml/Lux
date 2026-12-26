@@ -1152,4 +1152,82 @@ describe("AdminNotificationsPage", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("searches disabled notifier names, uses SPA Router Link for plugins navigation, and avoids nested main landmarks", async () => {
+    const disabledProvider = {
+      id: "org.lux.bark",
+      name: "Bark 推送插件",
+      description: "Bark 通知",
+      category: "NOTIFICATION",
+      version: "0.1.0",
+      runtime: "process",
+      capabilities: ["notification.send"],
+      permissions: { network: ["notification-target"] },
+      status: "DISABLED",
+      running: false,
+      installed: true,
+      enabled: false,
+      configured: true,
+      available: false,
+      configurable: true,
+      configFields: [],
+      configSource: "PLUGIN_DEFAULT" as const,
+    };
+    vi.mocked(api.adminNotificationProviders).mockResolvedValue({
+      plugins: [disabledProvider],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+    vi.mocked(api.adminWebhookDestinations).mockResolvedValue({
+      destinations: [{
+        id: "dest-bark",
+        name: "手机提醒",
+        url: "https://api.day.app/demo",
+        enabled: true,
+        allowPrivateNetwork: false,
+        eventTypes: [],
+        payloadFormat: "LUX",
+        providerPluginId: "org.lux.bark",
+        providerConfig: {},
+        hasSecret: false,
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_000,
+      }],
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, { initialEntries: ["/admin/notifications"] }, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // Must not render nested <main>
+    expect(container.querySelector("main")).toBeNull();
+    expect(container.querySelector(".lux-admin-page.lux-notifications-page")).not.toBeNull();
+
+    // Searching by disabled notifier display name matches the destination
+    const search = container.querySelector<HTMLInputElement>('input[aria-label="筛选通知目标"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(search, "Bark 推送");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.textContent).toContain("手机提醒");
+
+    // Empty available providers link in create dialog uses React Router <Link to="/admin/plugins">
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+    const pluginLink = container.querySelector<HTMLAnchorElement>('.lux-notification-provider-empty a[href="/admin/plugins"]');
+    expect(pluginLink).toBeTruthy();
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    act(() => {
+      pluginLink!.dispatchEvent(clickEvent);
+    });
+    expect(clickEvent.defaultPrevented).toBe(true);
+  });
 });

@@ -326,6 +326,35 @@ describe("AdminUserDetailPage account lifecycle", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.me });
   });
 
+  it("clears stale lifecycle errors when initiating restore or purge", async () => {
+    renderDetail(makeUser({ isDisabled: true, deletedAt: 1_800_000_000, deletionPurgeAt: 1_800_604_800 }));
+    let resolveRestore: ((value: { user: AdminUser }) => void) | undefined;
+    vi.spyOn(api, "purgeAdminUser").mockRejectedValueOnce(new Error("彻底删除暂时失败"));
+    const restore = vi.spyOn(api, "restoreAdminUser").mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRestore = resolve; }),
+    );
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await waitForUser();
+
+    openDisclosure("账号操作");
+    await act(async () => {
+      findButton("彻底删除").click();
+      await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("彻底删除暂时失败"));
+    });
+
+    // Initiating restore immediately clears the stale purge error while in-flight
+    await act(async () => {
+      findButton("恢复账号").click();
+      await vi.waitFor(() => expect(restore).toHaveBeenCalledWith("user-1"));
+    });
+    expect(container.querySelector('.lux-admin-user-lifecycle-panel [role="alert"]')).toBeNull();
+
+    await act(async () => {
+      resolveRestore?.({ user: makeUser() });
+      await Promise.resolve();
+    });
+  });
+
   function renderDetail(user: AdminUser, userDeletionGraceDays = 7, seed?: (queryClient: QueryClient) => void) {
     vi.spyOn(api, "adminUser").mockResolvedValue({ user });
     vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays } as AdminSettings);

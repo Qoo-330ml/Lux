@@ -192,6 +192,44 @@ describe("admin user invitations", () => {
     expect(container.textContent).toContain("邀请已撤销");
   });
 
+  it("clears rowMessages when switching status filters or changing pages", async () => {
+    vi.spyOn(api, "adminUserInvitations").mockImplementation(async ({ page = 1 } = {}) => ({
+      invitations: page === 1 ? [invitation] : [{ ...invitation, id: "invitation-2", recipientEmail: "second@example.test" }],
+      page,
+      pageSize: 20,
+      totalCount: 21,
+    }));
+    vi.spyOn(api, "resendAdminUserInvitation").mockResolvedValue({ emailQueued: true });
+    renderPage("/admin/users?view=invitations");
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("person@example.test"));
+      container.querySelector<HTMLButtonElement>('button[aria-label="重新发送邀请给 person@example.test"]')?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("邀请邮件已重新排队"));
+    });
+
+    // Changing page clears rowMessages
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="邀请下一页"]')?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("second@example.test"));
+    });
+    expect(container.textContent).not.toContain("邀请邮件已重新排队");
+
+    // Going back to page 1, trigger a message again, then switch status filter -> clears rowMessages
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="邀请上一页"]')?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("person@example.test"));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="重新发送邀请给 person@example.test"]')?.click();
+      await vi.waitFor(() => expect(container.textContent).toContain("邀请邮件已重新排队"));
+    });
+    await chooseLuxOptionByValue(container, "邀请状态", "pending");
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).not.toContain("邀请邮件已重新排队"));
+    });
+  });
+
   function renderPage(initialEntry = "/admin/users") {
     container = document.createElement("div");
     document.body.append(container);
