@@ -178,7 +178,7 @@ impl Database {
                             resolved_path, unixepoch()
                      FROM incoming"
                 );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query));
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
                 for entry in entry_chunk {
                     let sequence =
                         sequence_start
@@ -226,7 +226,7 @@ impl Database {
                          is_symlink, resolved_path, observed_at
                      ) {selects}"
                 );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query));
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
                 for entry in entry_chunk {
                     statement = statement
                         .bind(chunk.manifest_id)

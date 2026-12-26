@@ -80,7 +80,7 @@ impl Database {
             let values = std::iter::repeat_n("(?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut insert = self.query(sqlx::AssertSqlSafe(format!(
+            let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "WITH requested(library_root_id) AS (VALUES {values})
                  INSERT INTO scan_manifest_roots (
                      manifest_id, library_root_id, state, directory_count,
@@ -102,7 +102,7 @@ impl Database {
                 .map_err(self.sqlx_err())?;
             if usize::try_from(inserted.rows_affected()).unwrap_or(usize::MAX) != chunk.len() {
                 let placeholders = crate::storage::repository::sql_placeholders(chunk.len());
-                let mut valid_query = self.query(sqlx::AssertSqlSafe(format!(
+                let mut valid_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                     "SELECT id FROM library_roots
                      WHERE library_id = ? AND id IN ({placeholders})"
                 )));
@@ -131,7 +131,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, '', 'PENDING')", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut insert = self.query(sqlx::AssertSqlSafe(format!(
+            let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO scan_manifest_directories (
                      manifest_id, library_root_id, relative_path, state
                  ) VALUES {values}"

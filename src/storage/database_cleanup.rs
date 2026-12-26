@@ -526,7 +526,7 @@ impl Database {
                 .await?;
             let placeholders = sql_placeholders(candidates.len());
             let delete = format!("DELETE FROM media_items WHERE id IN ({placeholders})");
-            let mut statement = self.query(sqlx::AssertSqlSafe(delete));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(delete));
             for id in &candidates {
                 statement = statement.bind(id.as_str());
             }
@@ -660,7 +660,7 @@ impl Database {
                 break;
             }
             let placeholders = sql_placeholders(item_ids.len());
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_sources
                  SET is_default = CASE WHEN id = (
                      SELECT chosen.id FROM media_sources chosen
@@ -742,7 +742,7 @@ impl Database {
                 .collect();
             if !orphan_ids.is_empty() {
                 let placeholders = sql_placeholders(orphan_ids.len());
-                let mut delete = self.query(sqlx::AssertSqlSafe(format!(
+                let mut delete = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM filesystem_entries WHERE id IN ({placeholders})"
                 )));
                 for id in &orphan_ids {

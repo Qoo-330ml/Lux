@@ -2219,6 +2219,95 @@ mod adapted_sql_cache_tests {
         assert!(ADAPTED_SQL_CACHE.entry_count() <= MAX_ADAPTED_SQL_CACHE_ENTRIES);
         assert!(ADAPTED_SQL_CACHE.cached_text_bytes() <= MAX_ADAPTED_SQL_CACHE_TEXT_BYTES);
     }
+
+    #[tokio::test]
+    async fn variable_shape_dynamic_queries_are_non_persistent_and_bypass_adapted_sql_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let before_entries = ADAPTED_SQL_CACHE.entry_count();
+        for width in 1..=200_usize {
+            let placeholders = sql_placeholders(width);
+            let sql = format!("SELECT key FROM lux_meta WHERE key IN ({placeholders})");
+            let first =
+                adapt_sql_for_backend(DatabaseBackend::Postgres, sqlx::AssertSqlSafe(sql.clone()));
+            let second = adapt_sql_for_backend(DatabaseBackend::Postgres, sqlx::AssertSqlSafe(sql));
+            let expected_placeholders = (1..=width)
+                .map(|index| format!("${index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            assert_eq!(
+                first.as_str(),
+                format!("SELECT key FROM lux_meta WHERE key IN ({expected_placeholders})")
+            );
+            assert_eq!(second.as_str(), first.as_str());
+            assert!(
+                !std::ptr::eq(first.as_str().as_ptr(), second.as_str().as_ptr()),
+                "variable-shape AssertSqlSafe SQL must not reuse a memoized buffer"
+            );
+        }
+        // Other parallel tests may memoize a small fixed set of static statements, but 200
+        // variable-length dynamic shapes must never enter `ADAPTED_SQL_CACHE`.
+        assert!(
+            ADAPTED_SQL_CACHE
+                .entry_count()
+                .saturating_sub(before_entries)
+                < 64,
+            "variable-shape AssertSqlSafe queries polluted ADAPTED_SQL_CACHE"
+        );
+
+        let (_dir, db) = crate::storage::test_database().await?;
+        for key in ["r3_8_a", "r3_8_b", "r3_8_c"] {
+            db.query("INSERT INTO lux_meta (key, value) VALUES (?, ?)")
+                .bind(key)
+                .bind("ok")
+                .execute(db.pool())
+                .await?;
+        }
+
+        let static_stmt = db.query("SELECT key FROM lux_meta WHERE key = ?");
+        assert!(sqlx::Execute::persistent(&static_stmt));
+
+        let in_sql = format!(
+            "SELECT key FROM lux_meta WHERE key IN ({}) ORDER BY key",
+            sql_placeholders(2)
+        );
+        let dynamic_stmt = db
+            .query_dynamic(sqlx::AssertSqlSafe(in_sql.clone()))
+            .bind("r3_8_a")
+            .bind("r3_8_c");
+        assert!(
+            !sqlx::Execute::persistent(&dynamic_stmt),
+            "query_dynamic must disable prepared-statement persistence"
+        );
+        let rows = dynamic_stmt.fetch_all(db.pool()).await?;
+        let keys: Vec<String> = rows.into_iter().map(|row| row.get("key")).collect();
+        assert_eq!(keys, vec!["r3_8_a", "r3_8_c"]);
+
+        let typed_rows: Vec<(String,)> = db
+            .query_as_dynamic(sqlx::AssertSqlSafe(in_sql.clone()))
+            .bind("r3_8_b")
+            .bind("r3_8_c")
+            .fetch_all(db.pool())
+            .await?;
+        assert_eq!(
+            typed_rows,
+            vec![("r3_8_b".to_owned(),), ("r3_8_c".to_owned(),)]
+        );
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM lux_meta WHERE key IN ({})",
+            sql_placeholders(3)
+        );
+        let count: i64 = db
+            .query_scalar_dynamic(sqlx::AssertSqlSafe(count_sql))
+            .bind("r3_8_a")
+            .bind("r3_8_b")
+            .bind("r3_8_c")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(count, 3);
+
+        Ok(())
+    }
 }
 
 #[test]

@@ -277,7 +277,7 @@ impl Database {
                      RETURNING id, identity_key"
                 );
                 let mut statement =
-                    self.query_as::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(query));
+                    self.query_as_dynamic::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(query));
                 for folder in chunk {
                     let parent_id = match folder.parent_identity_key.as_deref() {
                         Some(identity_key) => folder_cache
@@ -319,8 +319,8 @@ impl Database {
                             "SELECT id, identity_key FROM media_items
                              WHERE item_type = 'FOLDER' AND identity_key IN ({placeholders})"
                         );
-                        let mut statement =
-                            self.query_as::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(query));
+                        let mut statement = self
+                            .query_as_dynamic::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(query));
                         for folder in unresolved_chunk {
                             statement = statement.bind(&folder.identity_key);
                         }
@@ -436,7 +436,7 @@ impl Database {
                        OR folder.removed_at IS NOT NULL
                    )"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for update in chunk {
                 statement = statement
                     .bind(&update.id)
@@ -474,7 +474,7 @@ impl Database {
                      updated_at = unixepoch()
                  WHERE item_type = 'MOVIE' AND id IN ({ids})"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (item_id, parent_id) in chunk {
                 statement = statement.bind(item_id).bind(parent_id.as_deref());
             }
@@ -511,7 +511,7 @@ impl Database {
                    AND id IN ({ids})
                    AND (provider_ids_json IS NULL OR provider_ids_json = '{{}}')"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (item_id, provider_ids_json) in chunk {
                 statement = statement.bind(item_id).bind(provider_ids_json);
             }
@@ -779,7 +779,7 @@ impl Database {
                     modified_at, device, inode, fingerprint, last_seen_generation, is_missing
                 ) VALUES {values}"
                 );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query));
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
                 for file in chunk {
                     statement = statement
                         .bind(&file.filesystem_entry_id)
@@ -853,7 +853,7 @@ impl Database {
                     has_available_source, updated_at
                 ) VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (item_id, index) in chunk {
                 let file = &files[*index];
                 statement = statement
@@ -931,7 +931,7 @@ impl Database {
                     external_url, strm_target_kind, is_default, probe_status
                 ) VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (index, item_id, is_new_item) in chunk {
                 let file = &files[*index];
                 statement = statement

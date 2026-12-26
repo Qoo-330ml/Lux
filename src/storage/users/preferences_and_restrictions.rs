@@ -502,7 +502,8 @@ impl Database {
                     allow_audio_transcode, allow_video_transcode
              FROM users WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
-        let mut user_query = self.query_as::<PermissionCopyUserRow>(sqlx::AssertSqlSafe(user_sql));
+        let mut user_query =
+            self.query_as_dynamic::<PermissionCopyUserRow>(sqlx::AssertSqlSafe(user_sql));
         for user_id in user_ids {
             user_query = user_query.bind(user_id);
         }
@@ -524,7 +525,7 @@ impl Database {
              ORDER BY access.user_id, access.library_id"
         );
         let mut library_query =
-            self.query_as::<UserLibraryAccessRow>(sqlx::AssertSqlSafe(library_sql));
+            self.query_as_dynamic::<UserLibraryAccessRow>(sqlx::AssertSqlSafe(library_sql));
         for user_id in user_ids {
             library_query = library_query.bind(user_id);
         }
@@ -550,8 +551,9 @@ impl Database {
              WHERE restrictions.user_id IN ({placeholders})
              ORDER BY restrictions.user_id, tags.tag_kind, tags.tag"
         );
-        let mut restrictions_query =
-            self.query_as::<UserContentRestrictionTagRow>(sqlx::AssertSqlSafe(restrictions_sql));
+        let mut restrictions_query = self.query_as_dynamic::<UserContentRestrictionTagRow>(
+            sqlx::AssertSqlSafe(restrictions_sql),
+        );
         for user_id in user_ids {
             restrictions_query = restrictions_query.bind(user_id);
         }
@@ -642,7 +644,7 @@ impl Database {
                            AND kind IN ('MOVIE', 'SERIES', 'MIXED', 'HOMEVIDEOS')"
                     );
                     let mut library_query =
-                        self.query_scalar::<i64>(sqlx::AssertSqlSafe(library_sql));
+                        self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(library_sql));
                     for library_id in library_chunk {
                         library_query = library_query.bind(library_id);
                     }
@@ -1298,7 +1300,7 @@ impl Database {
                 "INSERT INTO user_library_order (user_id, library_id, position)
                  VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (offset, library_id) in batch.iter().enumerate() {
                 let position = batch_index * MAX_ROWS_PER_BATCH + offset;
                 statement = statement.bind(user_id).bind(library_id).bind(
@@ -1379,7 +1381,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, ?, ?)", row_chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO library_scrapers (library_id, scraper_id, position, role)
                  VALUES {values}"
             )));
@@ -1402,7 +1404,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(" ");
             let placeholders = sql_placeholders(library_chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "UPDATE libraries
                  SET scraper_id = CASE id {cases} END, updated_at = unixepoch()
                  WHERE id IN ({placeholders})"

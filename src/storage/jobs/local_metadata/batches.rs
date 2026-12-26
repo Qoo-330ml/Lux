@@ -156,7 +156,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?)", batch_rows.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut insert = self.query(sqlx::AssertSqlSafe(format!(
+            let mut insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO scan_local_metadata_batches (
                      id, job_id, library_root_id, batch_sequence, source_refs_json, source_count
                  ) VALUES {values}
@@ -191,7 +191,7 @@ impl Database {
             let placeholders =
                 crate::storage::repository::sql_placeholders(existing_sequences.len());
             let mut select = self
-                .query_as::<(i64, String, String, i64)>(sqlx::AssertSqlSafe(format!(
+                .query_as_dynamic::<(i64, String, String, i64)>(sqlx::AssertSqlSafe(format!(
                     "SELECT batch_sequence, id, source_refs_json, source_count
                      FROM scan_local_metadata_batches
                      WHERE job_id = ? AND library_root_id = ?

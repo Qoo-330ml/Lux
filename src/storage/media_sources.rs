@@ -83,7 +83,7 @@ impl Database {
                      LIMIT ?"
                 )
             };
-            let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(query));
             for directory in chunk {
                 statement = statement.bind(directory);
             }
@@ -142,7 +142,7 @@ impl Database {
                AND current_item.merged_into_item_id IS NULL
              LIMIT 2"
         );
-        let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(query));
         statement = statement.bind(library_root_id);
         for relative_path in relative_paths {
             statement = statement.bind(relative_path);
@@ -569,7 +569,7 @@ impl Database {
             return Ok(true);
         }
         let source_placeholders = sql_placeholders(source_pairs.len());
-        let mut lookup = self.query_as::<(
+        let mut lookup = self.query_as_dynamic::<(
             String,
             String,
             Option<String>,
@@ -620,7 +620,7 @@ impl Database {
         let delete_predicates = std::iter::repeat_n("(id = ? AND item_id = ?)", source_pairs.len())
             .collect::<Vec<_>>()
             .join(" OR ");
-        let mut delete_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut delete_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "DELETE FROM media_sources WHERE {delete_predicates}"
         )));
         for (item_id, source_id) in source_pairs {
@@ -635,7 +635,7 @@ impl Database {
         }
         if !filesystem_entry_ids.is_empty() {
             let entry_placeholders = sql_placeholders(filesystem_entry_ids.len());
-            let mut delete_entries = self.query(sqlx::AssertSqlSafe(format!(
+            let mut delete_entries = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM filesystem_entries WHERE id IN ({entry_placeholders})"
             )));
             for entry_id in &filesystem_entry_ids {
@@ -664,7 +664,7 @@ impl Database {
             return Ok(());
         }
         let placeholders = sql_placeholders(item_ids.len());
-        let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut update_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "UPDATE media_items
              SET removed_at = unixepoch(), updated_at = unixepoch()
              WHERE id IN ({placeholders}) AND removed_at IS NULL

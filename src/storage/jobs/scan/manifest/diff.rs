@@ -312,7 +312,7 @@ impl Database {
              LIMIT ?"
         );
         let mut statement = self
-            .query(sqlx::AssertSqlSafe(query))
+            .query_dynamic(sqlx::AssertSqlSafe(query))
             .bind(library_root_id)
             .bind(after_relative_path.unwrap_or_default())
             .bind(manifest_id);
@@ -457,7 +457,8 @@ impl Database {
                          WHERE library_root_id = ? AND relative_path IN ({placeholders})"
                     );
                     (
-                        self.query(sqlx::AssertSqlSafe(query)).bind(library_root_id),
+                        self.query_dynamic(sqlx::AssertSqlSafe(query))
+                            .bind(library_root_id),
                         0,
                     )
                 }

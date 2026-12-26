@@ -131,7 +131,7 @@ impl Database {
                     modified_at, device, inode, fingerprint, last_seen_generation, is_missing
                 ) VALUES {values}"
                 );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query));
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
                 for file in chunk {
                     statement = statement
                         .bind(&file.filesystem_entry_id)
@@ -437,7 +437,7 @@ impl Database {
                     external_url, strm_target_kind, is_default, probe_status
                 ) VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for file in chunk {
                 let item_id = episode_ids
                     .get(&file.episode_identity)
@@ -472,7 +472,7 @@ impl Database {
             .collect::<HashSet<_>>();
         if !strm_item_ids.is_empty() {
             let placeholders = sql_placeholders(strm_item_ids.len());
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "UPDATE media_items
                  SET poster_fallback_required = 1
                  WHERE id IN ({placeholders})
@@ -698,7 +698,7 @@ impl Database {
                     has_available_source, updated_at
                 ) VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for row in chunk {
                 statement = statement
                     .bind(&row.id)
@@ -753,7 +753,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             let placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "WITH revive(id, library_id, item_type, parent_id, series_id,
                               season_number, episode_number, absolute_number) AS (
                     VALUES {values}

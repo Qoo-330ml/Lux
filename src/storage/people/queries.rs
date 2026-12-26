@@ -65,7 +65,7 @@ impl Database {
              ORDER BY candidate.item_id
              LIMIT ?"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         for _ in 0..6 {
             statement = statement.bind(person_type).bind(person_id);
         }
@@ -686,7 +686,7 @@ impl Database {
             return Ok(Vec::new());
         }
         let query = Self::find_person_credits_for_libraries_sql(library_ids.len());
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         for _ in 0..2 {
             for _ in 0..3 {
                 statement = statement.bind(person_type).bind(person_id);
@@ -843,7 +843,7 @@ impl Database {
                       MIN(matched.provider) ASC,
                       MIN(matched.person_id) ASC"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         for _ in 0..2 {
             for library_id in library_ids {
                 statement = statement.bind(library_id);

@@ -27,7 +27,7 @@ impl Database {
                     std::iter::repeat_n("(provider = ? AND provider_id = ?)", chunk.len())
                         .collect::<Vec<_>>()
                         .join(" OR ");
-                let mut statement = self.query(sqlx::AssertSqlSafe(format!(
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                     "SELECT provider, provider_id, person_id
                      FROM person_identities
                      WHERE {conditions}"
@@ -135,7 +135,7 @@ impl Database {
                 std::iter::repeat_n("(?, ?, ?, 'RECOVERED_MANIFEST', ?, ?, ?, ?)", chunk.len())
                     .collect::<Vec<_>>()
                     .join(", ");
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO person_identities (
                     person_id, provider, provider_id, match_method, confidence,
                     evidence_json, created_at, updated_at
@@ -446,7 +446,7 @@ impl Database {
             let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO person_identities (
                     person_id, provider, provider_id, match_method, confidence,
                     evidence_json, created_at, updated_at
@@ -478,7 +478,7 @@ impl Database {
             let conditions = std::iter::repeat_n("(provider = ? AND provider_id = ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            let mut statement = self.query(sqlx::AssertSqlSafe(format!(
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "SELECT provider, provider_id, person_id
                  FROM person_identities
                  WHERE {conditions}"

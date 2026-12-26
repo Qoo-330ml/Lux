@@ -621,7 +621,7 @@ impl Database {
         let placeholders = sql_placeholders(unique_ids.len());
 
         let mut active_by_id = std::collections::HashMap::<String, bool>::new();
-        let mut people_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut people_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "SELECT id, status FROM people WHERE id IN ({placeholders})"
         )));
         for id in unique_ids {
@@ -638,7 +638,7 @@ impl Database {
         }
 
         let mut rank_by_id = std::collections::HashMap::<String, u8>::new();
-        let mut identities_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut identities_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "SELECT person_id, provider FROM person_identities WHERE person_id IN ({placeholders})"
         )));
         for id in unique_ids {
@@ -659,7 +659,7 @@ impl Database {
         }
 
         let mut credits_by_id = std::collections::HashMap::<String, i64>::new();
-        let mut credits_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut credits_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "SELECT lux_person_id, COUNT(*) AS credit_count
              FROM (
                  SELECT pca.lux_person_id

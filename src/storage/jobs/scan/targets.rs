@@ -457,7 +457,7 @@ impl Database {
                  ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
             );
             let mut source_statement = self
-                .query(sqlx::AssertSqlSafe(source_query))
+                .query_dynamic(sqlx::AssertSqlSafe(source_query))
                 .bind(job_id)
                 .bind(change_kind)
                 .bind(library_root_id);
@@ -484,7 +484,7 @@ impl Database {
                  ON CONFLICT(job_id, target_type, target_id) DO NOTHING"
             );
             let mut item_statement = self
-                .query(sqlx::AssertSqlSafe(item_query))
+                .query_dynamic(sqlx::AssertSqlSafe(item_query))
                 .bind(job_id)
                 .bind(change_kind)
                 .bind(library_root_id);
@@ -582,7 +582,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             let query = sidecar_target_query(&values);
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for directory in directory_chunk {
                 statement = statement.bind(directory);
             }

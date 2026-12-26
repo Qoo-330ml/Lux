@@ -146,7 +146,7 @@ impl Database {
                    AND mi.removed_at IS NULL AND preferred_entry.is_missing = 0
                  ORDER BY mi.id"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (library_root_id, directory_path) in directories {
                 statement = statement.bind(library_root_id);
                 if !directory_path.is_empty() {
@@ -257,7 +257,7 @@ impl Database {
                  WHERE directory_rank <= {MAX_SCAN_LOCAL_METADATA_BATCH_SOURCES}
                  ORDER BY library_root_id, directory_path, item_id"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (library_root_id, directory_path) in directories {
                 let escaped = escape_sql_like_pattern(directory_path);
                 statement = statement

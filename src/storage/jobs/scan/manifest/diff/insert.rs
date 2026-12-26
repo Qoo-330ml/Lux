@@ -13,12 +13,14 @@ impl Database {
         let mut batch_counts = [0_i64; 4];
         let mut batch_inserted_count = 0_usize;
         for chunk in deltas.chunks(SCAN_MANIFEST_DELTA_BATCH_SIZE) {
+            let is_full_batch = chunk.len() == SCAN_MANIFEST_DELTA_BATCH_SIZE;
             let mut verify = match manifest_delta_verify_template(
                 &self.filesystem_path_templates,
                 self.backend(),
                 chunk.len(),
             ) {
-                Ok(sql) => self.query_scalar(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) if is_full_batch => self.query_scalar(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_scalar_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let tuple = "(?, ?, ?, ?, ?, ?, ?)";
                     let values = std::iter::repeat_n(tuple, chunk.len())
@@ -54,7 +56,7 @@ impl Database {
                     )
                  LIMIT 1"
                     );
-                    self.query_scalar(sqlx::AssertSqlSafe(query))
+                    self.query_scalar_dynamic(sqlx::AssertSqlSafe(query))
                 }
             };
             for delta in chunk {
@@ -83,7 +85,8 @@ impl Database {
                 self.backend(),
                 chunk.len(),
             ) {
-                Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) if is_full_batch => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let insert_values =
                         std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
@@ -97,7 +100,7 @@ impl Database {
                  ON CONFLICT(manifest_id, library_root_id, relative_path) DO NOTHING
                  RETURNING delta_kind"
                     );
-                    self.query(sqlx::AssertSqlSafe(query))
+                    self.query_dynamic(sqlx::AssertSqlSafe(query))
                 }
             };
             for delta in chunk {

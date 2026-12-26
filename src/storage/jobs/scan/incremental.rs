@@ -78,7 +78,7 @@ impl Database {
                     processed_at = NULL,
                     updated_at = unixepoch()"
             );
-            let mut query = self.query(sqlx::AssertSqlSafe(statement));
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(statement));
             for (library_root_id, relative_path, change_kind) in batch {
                 query = query
                     .bind(job_id)

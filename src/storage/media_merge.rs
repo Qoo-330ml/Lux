@@ -75,7 +75,7 @@ impl Database {
         let mut roots_by_id = HashMap::<String, MergeRootItem>::with_capacity(item_ids.len());
         for batch in item_ids.chunks(MAX_MERGE_ROOTS_PER_QUERY) {
             let placeholders = sql_placeholders(batch.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "SELECT mi.id, mi.library_id, mi.item_type,
                         mi.merged_into_item_id, mi.removed_at
                  FROM media_items mi
@@ -227,7 +227,7 @@ impl Database {
         target_has_default: bool,
     ) -> Result<(), StorageError> {
         let placeholders = sql_placeholders(source_item_ids.len());
-        let mut query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "UPDATE media_sources
              SET item_id = ?, is_default = CASE WHEN ? = 1 THEN 0 ELSE is_default END,
                  updated_at = unixepoch()
@@ -254,7 +254,7 @@ impl Database {
         target_item_id: &str,
     ) -> Result<(), StorageError> {
         let placeholders = sql_placeholders(item_ids.len());
-        let mut query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "UPDATE media_items
              SET merged_into_item_id = ?, updated_at = unixepoch()
              WHERE id IN ({placeholders}) AND merged_into_item_id IS NULL"
@@ -467,7 +467,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             let source_placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, target_id) AS (VALUES {values})
                  UPDATE media_sources
                  SET item_id = (
@@ -532,7 +532,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             let source_placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, target_id) AS (VALUES {values})
                  INSERT INTO user_item_state (
                      user_id, item_id, position_ticks, is_played, is_favorite,
@@ -566,7 +566,7 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?;
 
-            let mut delete = self.query(sqlx::AssertSqlSafe(format!(
+            let mut delete = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM user_item_state WHERE item_id IN ({source_placeholders})"
             )));
             for (source_id, _) in chunk {
@@ -590,7 +590,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(", ");
             let source_placeholders = sql_placeholders(chunk.len());
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "WITH merge_map(source_id, target_id) AS (VALUES {values})
                  UPDATE media_items
                  SET merged_into_item_id = (
@@ -774,7 +774,7 @@ impl Database {
                              ELSE user_item_state.last_played_at
                          END,
                          version = user_item_state.version + 1");
-        let mut query = self.query(sqlx::AssertSqlSafe(query));
+        let mut query = self.query_dynamic(sqlx::AssertSqlSafe(query));
         query = query.bind(target_item_id);
         for source_item_id in source_item_ids {
             query = query.bind(source_item_id);
@@ -784,7 +784,7 @@ impl Database {
             .await
             .map_err(self.sqlx_err())?;
         let placeholders = sql_placeholders(source_item_ids.len());
-        let mut query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "DELETE FROM user_item_state WHERE item_id IN ({placeholders})"
         )));
         for source_item_id in source_item_ids {

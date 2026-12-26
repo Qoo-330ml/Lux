@@ -216,7 +216,7 @@ impl Database {
              SELECT COUNT(*) FROM ranked WHERE resume_rank = 1"
         );
         let mut statement = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(statement_sql))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(statement_sql))
             .bind(query.user_id);
         for item_type in query.item_types {
             statement = statement.bind(*item_type);
@@ -409,7 +409,7 @@ impl Database {
                AND mi.library_id IN ({library_placeholders}){series_predicate}"
         );
         let mut statement = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(query))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(query))
             .bind(user_id);
         for item_type in item_types {
             statement = statement.bind(*item_type);
@@ -447,7 +447,7 @@ impl Database {
              JOIN user_item_state us ON us.item_id = mi.id AND us.user_id = ?
              {candidate_where}"
         );
-        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
+        let mut count_statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
         count_statement = bind_catalog_values(count_statement, candidate_binds.iter().copied());
         let total = count_statement
             .fetch_one(&self.pool)
@@ -635,7 +635,8 @@ impl Database {
              JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
              {where_clause}"
         );
-        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        let mut count_statement =
+            self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
         count_statement = bind_catalog_values(count_statement, filter_binds.iter().copied());
         let total_future = async {
             count_statement
@@ -677,10 +678,11 @@ impl Database {
              ORDER BY facet.name_key
              LIMIT ? OFFSET ?"
         );
-        let mut list = self.query_as::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
+        let mut list =
+            self.query_as_dynamic::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
         list = bind_catalog_values(list, filter_binds.iter().copied());
         let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
-        let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
         count = bind_catalog_values(count, filter_binds.iter().copied());
         let list_future = async {
             list.bind(limit)
@@ -747,10 +749,11 @@ impl Database {
              ORDER BY facet.name_key COLLATE {collation}
              LIMIT ? OFFSET ?"
         );
-        let mut list = self.query_as::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
+        let mut list =
+            self.query_as_dynamic::<(String, String, i64)>(sqlx::AssertSqlSafe(list_query));
         list = bind_catalog_values(list, filter_binds.iter().copied());
         let count_query = format!("SELECT COUNT(DISTINCT facet.name_key) {from}");
-        let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
         count = bind_catalog_values(count, filter_binds.iter().copied());
         let list_future = async {
             list.bind(limit)
@@ -797,10 +800,10 @@ impl Database {
              ORDER BY mi.production_year DESC
              LIMIT ? OFFSET ?"
         );
-        let mut list = self.query_as::<(i64, i64)>(sqlx::AssertSqlSafe(list_query));
+        let mut list = self.query_as_dynamic::<(i64, i64)>(sqlx::AssertSqlSafe(list_query));
         list = bind_catalog_values(list, filter_binds.iter().copied());
         let count_query = format!("SELECT COUNT(DISTINCT mi.production_year) {from}");
-        let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
         count = bind_catalog_values(count, filter_binds.iter().copied());
         let list_future = async {
             list.bind(limit)
@@ -854,10 +857,10 @@ impl Database {
              ORDER BY rating.certification_code
              LIMIT ? OFFSET ?"
         );
-        let mut list = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(list_query));
+        let mut list = self.query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(list_query));
         list = bind_catalog_values(list, filter_binds.iter().copied());
         let count_query = format!("SELECT COUNT(DISTINCT rating.certification_code) {from}");
-        let mut count = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
+        let mut count = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
         count = bind_catalog_values(count, filter_binds.iter().copied());
         let list_future = async {
             list.bind(limit)
@@ -916,7 +919,7 @@ impl Database {
             similar_catalog_count_query(filter, source_item_id, &genre_keys);
         let rows_future = self.fetch_catalog_rows(&list_sql, &list_binds);
         let total_future = async {
-            let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
+            let mut statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
             statement = bind_catalog_values(statement, count_binds.iter().copied());
             statement
                 .fetch_one(&self.pool)
@@ -1542,7 +1545,7 @@ impl Database {
         binds: &[CatalogBind<'_>],
         read_resume_total: bool,
     ) -> Result<(Vec<StoredCatalogRow>, i64), StorageError> {
-        let mut statement = self.query(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
         statement = bind_catalog_values(statement, binds);
         let raw_rows = statement
             .fetch_all(&self.pool)

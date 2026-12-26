@@ -161,7 +161,7 @@ impl Database {
                     OR emby_migration_user_bindings.emby_username <> excluded.emby_username
                     OR emby_migration_user_bindings.password_pending <> excluded.password_pending"
             ));
-            let mut query = self.query(sqlx::AssertSqlSafe(sql));
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for binding in bindings {
                 query = query
                     .bind(&binding.lux_user_id)
@@ -431,7 +431,7 @@ impl Database {
                     OR emby_migration_user_links.status <> excluded.status
                     OR {error_changed}"
             ));
-            let mut query = self.query(sqlx::AssertSqlSafe(sql));
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for link in links {
                 query = query
                     .bind(&link.job_id)

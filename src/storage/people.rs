@@ -419,7 +419,7 @@ impl Database {
                  WHERE {conditions}
                  ORDER BY pi.provider, pi.provider_id"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (provider, provider_id) in chunk {
                 statement = statement.bind(provider).bind(provider_id);
             }
@@ -736,7 +736,7 @@ impl CanonicalPersonBatch<'_> {
 
     async fn control_statement(&mut self, statement: String) -> Result<(), StorageError> {
         self.database
-            .query(sqlx::AssertSqlSafe(statement))
+            .query_dynamic(sqlx::AssertSqlSafe(statement))
             .execute(&mut *self.transaction)
             .await
             .map_err(self.database.sqlx_err())?;

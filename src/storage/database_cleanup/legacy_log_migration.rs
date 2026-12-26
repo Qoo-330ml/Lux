@@ -143,7 +143,7 @@ impl Database {
 
             let placeholders = sql_placeholders(ids.len());
             let delete_query = format!("DELETE FROM scan_job_events WHERE id IN ({placeholders})");
-            let mut statement = self.query(sqlx::AssertSqlSafe(delete_query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(delete_query));
             for id in &ids {
                 statement = statement.bind(id);
             }
@@ -305,7 +305,7 @@ impl Database {
 
             let placeholders = sql_placeholders(ids.len());
             let delete_query = format!("DELETE FROM audit_events WHERE id IN ({placeholders})");
-            let mut statement = self.query(sqlx::AssertSqlSafe(delete_query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(delete_query));
             for id in &ids {
                 statement = statement.bind(id);
             }

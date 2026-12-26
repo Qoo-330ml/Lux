@@ -519,7 +519,7 @@ impl Database {
             let statement = format!("VACUUM (ANALYZE, PARALLEL 0) {}", quote_identifier(table));
             match tokio::time::timeout(
                 PER_TABLE_TIMEOUT,
-                self.query(sqlx::AssertSqlSafe(statement))
+                self.query_dynamic(sqlx::AssertSqlSafe(statement))
                     .execute(&self.pool),
             )
             .await
@@ -552,7 +552,7 @@ impl Database {
             "ALTER TABLE {} SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_threshold = 5000, autovacuum_analyze_scale_factor = 0.02, autovacuum_analyze_threshold = 5000)",
             quote_identifier(table)
         );
-        self.query(sqlx::AssertSqlSafe(statement))
+        self.query_dynamic(sqlx::AssertSqlSafe(statement))
             .execute(&self.pool)
             .await
             .map(|_| ())
@@ -687,7 +687,7 @@ impl Database {
             );
             match tokio::time::timeout(
                 PER_INDEX_REINDEX_TIMEOUT,
-                self.query(sqlx::AssertSqlSafe(statement))
+                self.query_dynamic(sqlx::AssertSqlSafe(statement))
                     .execute(&self.pool),
             )
             .await
@@ -748,7 +748,7 @@ impl Database {
         let statement = format!("VACUUM (FULL, ANALYZE) {}", quote_identifier(table));
         let outcome = tokio::time::timeout(
             PER_TABLE_TIMEOUT,
-            self.query(sqlx::AssertSqlSafe(statement))
+            self.query_dynamic(sqlx::AssertSqlSafe(statement))
                 .execute(&mut *connection),
         )
         .await;

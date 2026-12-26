@@ -232,7 +232,8 @@ impl Database {
                AND mi.removed_at IS NULL
                AND mi.identity_key LIKE 'folder:%'"
         );
-        let mut total_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(total_query));
+        let mut total_statement =
+            self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(total_query));
         for library_id in library_ids {
             total_statement = total_statement.bind(library_id);
         }
@@ -251,7 +252,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut rows_statement =
-            self.query_as::<FolderScanPathRow>(sqlx::AssertSqlSafe(rows_query));
+            self.query_as_dynamic::<FolderScanPathRow>(sqlx::AssertSqlSafe(rows_query));
         for library_id in library_ids {
             rows_statement = rows_statement.bind(library_id);
         }
@@ -829,7 +830,7 @@ impl Database {
                 ) VALUES {values}
                 ON CONFLICT(library_root_id, relative_path) DO NOTHING"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for entry in chunk {
                 statement = statement
                     .bind(entry.id)
@@ -906,7 +907,7 @@ impl Database {
                 RETURNING relative_path"
             );
             let mut statement =
-                self.query_as::<ReturningRelativePathRow>(sqlx::AssertSqlSafe(query));
+                self.query_as_dynamic::<ReturningRelativePathRow>(sqlx::AssertSqlSafe(query));
             for entry in chunk {
                 statement = statement
                     .bind(entry.id)
@@ -1050,7 +1051,7 @@ impl Database {
                     .collect::<Vec<_>>()
                     .join(", ");
             let mut item_write =
-                self.query_as::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(format!(
+                self.query_as_dynamic::<ItemIdentityKeyIdRow>(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO media_items (
                      id, library_id, item_type, parent_id, title, sort_title,
                      original_title, identification_status, identity_key, has_available_source,
@@ -1096,7 +1097,7 @@ impl Database {
             let source_values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut source_insert = self.query(sqlx::AssertSqlSafe(format!(
+            let mut source_insert = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "WITH incoming(
                      id, item_id, source_kind, filesystem_entry_id, container,
                      size, external_url, strm_target_kind

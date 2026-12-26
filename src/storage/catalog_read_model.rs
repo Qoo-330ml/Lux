@@ -518,7 +518,7 @@ impl Database {
         let sql = format!(
             "{CATALOG_ITEM_UPSERT_SELECT}mi.id IN ({placeholders}){CATALOG_ITEM_UPSERT_CONFLICT}"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -541,7 +541,7 @@ impl Database {
         let sql = format!(
             "{CATALOG_ITEM_UPSERT_SELECT}mi.id IN ({placeholders}){CATALOG_ITEM_UPSERT_CONFLICT}"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -570,7 +570,7 @@ impl Database {
                    SELECT 1 FROM media_items WHERE media_items.id = catalog_items.item_id
                )"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
         for item_id in item_ids {
             statement = statement.bind(item_id);
         }
@@ -843,7 +843,7 @@ impl Database {
         );
         let list_future = async {
             let mut statement = self
-                .query_as::<(String,)>(sqlx::AssertSqlSafe(list_query))
+                .query_as_dynamic::<(String,)>(sqlx::AssertSqlSafe(list_query))
                 .bind(library_id);
             for item_type in item_types {
                 statement = statement.bind(item_type);
@@ -878,7 +878,7 @@ impl Database {
         );
         let count_branch = |sql: String| {
             let mut count_statement = self
-                .query_scalar::<i64>(sqlx::AssertSqlSafe(sql))
+                .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(sql))
                 .bind(library_id);
             for item_type in item_types {
                 count_statement = count_statement.bind(item_type);
@@ -971,7 +971,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let list_future = async {
-            let mut statement = self.query_as::<(String,)>(sqlx::AssertSqlSafe(list_sql));
+            let mut statement = self.query_as_dynamic::<(String,)>(sqlx::AssertSqlSafe(list_sql));
             for library_id in query.library_ids {
                 statement = statement.bind(library_id).bind(per_library_limit);
             }
@@ -1012,7 +1012,8 @@ impl Database {
                AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
         );
         let count_scope = |sql: &str| {
-            let mut statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(sql.to_owned()));
+            let mut statement =
+                self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(sql.to_owned()));
             for library_id in query.library_ids {
                 statement = statement.bind(library_id);
             }
@@ -1075,7 +1076,7 @@ impl Database {
             .map(|_| branch.as_str())
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
-        let mut statement = self.query_as::<(String, String)>(sqlx::AssertSqlSafe(sql));
+        let mut statement = self.query_as_dynamic::<(String, String)>(sqlx::AssertSqlSafe(sql));
         for library_id in query.library_ids {
             statement = statement
                 .bind(library_id)
@@ -1205,7 +1206,8 @@ impl Database {
              WHERE ci.item_id IN ({placeholders})"
         );
         let core_future = async {
-            let mut statement = self.query_as::<ReadModelCoreRow>(sqlx::AssertSqlSafe(core_query));
+            let mut statement =
+                self.query_as_dynamic::<ReadModelCoreRow>(sqlx::AssertSqlSafe(core_query));
             for id in ids {
                 statement = statement.bind(id);
             }
@@ -1238,7 +1240,7 @@ impl Database {
         );
         let source_future = async {
             let mut statement =
-                self.query_as::<ReadModelSourceRow>(sqlx::AssertSqlSafe(source_query));
+                self.query_as_dynamic::<ReadModelSourceRow>(sqlx::AssertSqlSafe(source_query));
             for id in ids {
                 statement = statement.bind(id);
             }

@@ -653,7 +653,7 @@ impl Database {
                AND updated_at >= ?
                AND media_source_id IN ({placeholders})"
         );
-        let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(query));
         statement = statement.bind(job_id).bind(min_updated_at);
         for source_id in media_source_ids {
             statement = statement.bind(source_id);

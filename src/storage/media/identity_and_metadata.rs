@@ -113,7 +113,7 @@ impl Database {
              ORDER BY conflicting_item.id
              LIMIT 1"
         );
-        let mut statement = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(query));
         for pending_item_id in pending_item_ids {
             statement = statement.bind(pending_item_id);
         }

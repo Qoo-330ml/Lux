@@ -129,7 +129,7 @@ impl Database {
                      ) VALUES {values}
                      ON CONFLICT(job_id, entry_type, library_root_id, relative_path) DO NOTHING"
                 );
-                let mut statement = self.query(sqlx::AssertSqlSafe(query));
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
                 for path in chunk {
                     statement = statement
                         .bind(job_id)
@@ -529,7 +529,7 @@ impl Database {
                     OR scan_job_file_changes.processing_state <> 'PENDING'
                     OR scan_job_file_changes.error IS NOT NULL"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (relative_path, change_kind) in chunk {
                 statement = statement
                     .bind(job_id)
@@ -642,7 +642,7 @@ impl Database {
                    AND relative_path IN ({placeholders})"
             );
             let mut statement = self
-                .query(sqlx::AssertSqlSafe(query))
+                .query_dynamic(sqlx::AssertSqlSafe(query))
                 .bind(library_root_id)
                 .bind(generation);
             for path in paths {

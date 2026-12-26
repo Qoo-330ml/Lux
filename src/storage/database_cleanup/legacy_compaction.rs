@@ -358,7 +358,7 @@ impl Database {
                  LEFT JOIN media_items series ON series.id = mi.series_id
                  WHERE mi.id IN ({placeholders})"
             );
-            let mut item_stmt = self.query(sqlx::AssertSqlSafe(item_query));
+            let mut item_stmt = self.query_dynamic(sqlx::AssertSqlSafe(item_query));
             for item_id in &item_ids {
                 item_stmt = item_stmt.bind(item_id);
             }
@@ -394,7 +394,7 @@ impl Database {
                    AND error_code = 'NO_IMAGE'
                    AND item_id IN ({placeholders})"
             );
-            let mut attempts_stmt = self.query(sqlx::AssertSqlSafe(attempts_query));
+            let mut attempts_stmt = self.query_dynamic(sqlx::AssertSqlSafe(attempts_query));
             for item_id in &item_ids {
                 attempts_stmt = attempts_stmt.bind(item_id);
             }
@@ -483,7 +483,7 @@ impl Database {
                            AND error_code = 'NO_IMAGE'
                            AND ({predicates})"
                     );
-                    let mut stmt = self.query(sqlx::AssertSqlSafe(delete_sql));
+                    let mut stmt = self.query_dynamic(sqlx::AssertSqlSafe(delete_sql));
                     for (item_id, image_type, candidate_key) in chunk {
                         stmt = stmt.bind(item_id).bind(image_type).bind(candidate_key);
                     }
@@ -595,7 +595,7 @@ impl Database {
                  WHERE item_id IN ({placeholders})
                  ORDER BY item_id, capability"
             );
-            let mut fetch_stmt = self.query(sqlx::AssertSqlSafe(fetch_sql));
+            let mut fetch_stmt = self.query_dynamic(sqlx::AssertSqlSafe(fetch_sql));
             for item_id in &item_ids {
                 fetch_stmt = fetch_stmt.bind(item_id);
             }

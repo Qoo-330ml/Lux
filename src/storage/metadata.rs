@@ -198,7 +198,7 @@ impl Database {
                         AND (item_metadata_completeness.retry_after IS NULL
                              OR item_metadata_completeness.retry_after <= unixepoch()))"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for check in batch {
                 statement = statement
                     .bind(check.item_id)
@@ -227,7 +227,7 @@ impl Database {
                    )
                  RETURNING item_id, capability"
             );
-            let mut claim_statement = self.query(sqlx::AssertSqlSafe(claim_query));
+            let mut claim_statement = self.query_dynamic(sqlx::AssertSqlSafe(claim_query));
             for check in batch {
                 claim_statement = claim_statement
                     .bind(check.item_id)
@@ -300,7 +300,7 @@ impl Database {
                    )
                  ORDER BY requested.item_id"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for item_id in batch {
                 statement = statement.bind(item_id);
             }
@@ -360,7 +360,7 @@ impl Database {
                    )
                  RETURNING item_id, is_missing"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for result in batch {
                 statement = statement
                     .bind(result.item_id)
@@ -539,7 +539,7 @@ impl Database {
                    AND item.library_id = ?
                    AND item.removed_at IS NULL"
             );
-            let mut active_stmt = self.query(sqlx::AssertSqlSafe(active_query));
+            let mut active_stmt = self.query_dynamic(sqlx::AssertSqlSafe(active_query));
             for item_id in item_chunk {
                 active_stmt = active_stmt.bind(*item_id);
             }
@@ -571,7 +571,7 @@ impl Database {
                  FROM item_metadata_completeness
                  WHERE item_id IN ({placeholders})"
             );
-            let mut legacy_stmt = self.query(sqlx::AssertSqlSafe(legacy_query));
+            let mut legacy_stmt = self.query_dynamic(sqlx::AssertSqlSafe(legacy_query));
             for item_id in item_chunk {
                 legacy_stmt = legacy_stmt.bind(*item_id);
             }
@@ -692,7 +692,7 @@ impl Database {
                          checked_at = excluded.checked_at,
                          updated_at = unixepoch()"
                 );
-                let mut upsert_stmt = self.query(sqlx::AssertSqlSafe(upsert_query));
+                let mut upsert_stmt = self.query_dynamic(sqlx::AssertSqlSafe(upsert_query));
                 for (item_id, fp, checked_mask, missing_mask, checked_at) in &snapshot_upserts {
                     upsert_stmt = upsert_stmt
                         .bind(*item_id)
@@ -712,7 +712,7 @@ impl Database {
                 let delete_query = format!(
                     "DELETE FROM item_metadata_completeness WHERE item_id IN ({delete_placeholders})"
                 );
-                let mut delete_stmt = self.query(sqlx::AssertSqlSafe(delete_query));
+                let mut delete_stmt = self.query_dynamic(sqlx::AssertSqlSafe(delete_query));
                 for item_id in &stale_legacy_items {
                     delete_stmt = delete_stmt.bind(*item_id);
                 }
@@ -1530,7 +1530,7 @@ impl Database {
                     END,
                     updated_at = unixepoch()"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for candidate in chunk {
                 statement = statement
                     .bind(candidate.id)
@@ -1657,7 +1657,7 @@ impl Database {
                  FROM metadata_image_attempts
                  WHERE item_id IN ({placeholders})"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for item_id in chunk {
                 statement = statement.bind(item_id);
             }
@@ -1811,7 +1811,7 @@ impl Database {
                     error_code = excluded.error_code,
                     updated_at = excluded.updated_at"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for result in chunk {
                 let status = if result.has_data {
                     "AVAILABLE"
@@ -1893,7 +1893,7 @@ impl Database {
                  WHERE item_id = ? AND provider = ? AND provider_id = ?
                    AND capability IN ({placeholders})"
             );
-            let mut statement = self.query_as::<(String, i64)>(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(query));
             statement = statement.bind(item_id).bind(provider).bind(provider_id);
             for capability in chunk {
                 statement = statement.bind(*capability);
@@ -1935,7 +1935,7 @@ impl Database {
                     error_code = excluded.error_code,
                     updated_at = excluded.updated_at"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (capability, next_retry_at) in chunk {
                 statement = statement
                     .bind(item_id)

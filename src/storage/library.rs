@@ -89,7 +89,7 @@ impl Database {
             let values = std::iter::repeat_n("(?, ?, ?, ?)", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO library_scrapers (library_id, scraper_id, position, role)
                  VALUES {values}"
             )));

@@ -25,8 +25,10 @@ impl Database {
                 self.backend(),
                 paths.len(),
             );
+            let is_full_batch = paths.len() == SCAN_DML_CHUNK_SIZE;
             let mut statement = match template {
-                Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) if is_full_batch => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let values = std::iter::repeat_n("(?, ?, ?, 'PENDING')", paths.len())
                         .collect::<Vec<_>>()
@@ -37,7 +39,7 @@ impl Database {
                          ) VALUES {values}
                          ON CONFLICT(manifest_id, library_root_id, relative_path) DO NOTHING"
                     );
-                    self.query(sqlx::AssertSqlSafe(query))
+                    self.query_dynamic(sqlx::AssertSqlSafe(query))
                 }
             };
             for path in paths {
@@ -78,8 +80,10 @@ impl Database {
                 self.backend(),
                 directories.len(),
             );
+            let is_full_batch = directories.len() == SCAN_DML_CHUNK_SIZE;
             let mut statement = match template {
-                Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) if is_full_batch => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let placeholders =
                         crate::storage::repository::sql_placeholders(directories.len());
@@ -89,7 +93,7 @@ impl Database {
                          WHERE manifest_id = ? AND library_root_id = ? AND state <> 'COMPLETE'
                            AND relative_path IN ({placeholders})"
                     );
-                    self.query(sqlx::AssertSqlSafe(query))
+                    self.query_dynamic(sqlx::AssertSqlSafe(query))
                 }
             }
             .bind(chunk.manifest_id)

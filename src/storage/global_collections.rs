@@ -268,7 +268,7 @@ impl Database {
             visible_collection_filter,
         );
         let mut rows = self
-            .query_as::<GlobalCollectionCardRow>(sqlx::AssertSqlSafe(query))
+            .query_as_dynamic::<GlobalCollectionCardRow>(sqlx::AssertSqlSafe(query))
             .bind(database_flag(is_admin))
             .bind(user_id);
         rows = bind_catalog_values(rows, content_restriction_binds.iter().copied());
@@ -351,7 +351,7 @@ impl Database {
                AND {visible_source}"
         );
         let count = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(format!(
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(DISTINCT member.item_id) {base_query}"
             )))
             .bind(collection_item_id)
@@ -363,7 +363,7 @@ impl Database {
         let total = count.fetch_one(&self.pool).await.map_err(self.sqlx_err())?;
 
         let rows = self
-            .query_scalar::<String>(sqlx::AssertSqlSafe(format!(
+            .query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(format!(
                 "SELECT member.item_id {base_query}
                  ORDER BY member.sort_order, work_item.sort_title, member.item_id
                  LIMIT ? OFFSET ?"
@@ -462,7 +462,7 @@ impl Database {
                       media_source.is_default DESC, media_source.id"
         );
         let mut rows = self
-            .query_as::<StoredGlobalCollectionSource>(sqlx::AssertSqlSafe(query))
+            .query_as_dynamic::<StoredGlobalCollectionSource>(sqlx::AssertSqlSafe(query))
             .bind(user_id);
         for work_item_id in work_item_ids {
             rows = rows.bind(work_item_id);
@@ -511,7 +511,7 @@ impl Database {
             "source_item",
         );
         let mut statement = self
-            .query(sqlx::AssertSqlSafe(format!(
+            .query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO user_collection_source_preferences (
                      user_id, work_item_id, source_item_id, media_source_id, updated_at
                  )

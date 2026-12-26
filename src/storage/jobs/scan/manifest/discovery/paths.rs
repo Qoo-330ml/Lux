@@ -24,7 +24,8 @@ impl Database {
             .collect::<Vec<_>>();
         let known_path_started = Instant::now();
         let mut known_file_paths = std::collections::HashSet::new();
-        for paths in file_paths.chunks(super::manifest_path_query_chunk_size(self.backend())) {
+        let path_chunk_size = super::manifest_path_query_chunk_size(self.backend());
+        for paths in file_paths.chunks(path_chunk_size) {
             if paths.is_empty() {
                 continue;
             }
@@ -34,8 +35,10 @@ impl Database {
                 discovery_format_version,
                 paths.len(),
             );
+            let is_full_batch = paths.len() == path_chunk_size;
             let mut statement = match template {
-                Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) if is_full_batch => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let query = if discovery_format_version == 3 {
                         let values = std::iter::repeat_n("(?)", paths.len())
@@ -60,7 +63,7 @@ impl Database {
                                AND relative_path IN ({placeholders})"
                         )
                     };
-                    self.query(sqlx::AssertSqlSafe(query))
+                    self.query_dynamic(sqlx::AssertSqlSafe(query))
                 }
             };
             if discovery_format_version == 3 {

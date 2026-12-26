@@ -395,7 +395,7 @@ impl Database {
                     OR scan_job_file_changes.processing_state <> 'PENDING'
                     OR scan_job_file_changes.error IS NOT NULL"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (relative_path, change_kind) in chunk {
                 statement = statement
                     .bind(job_id)

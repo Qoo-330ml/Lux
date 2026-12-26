@@ -567,7 +567,7 @@ impl PluginsRepo<'_> {
 
         let mut query = self
             .db
-            .query_as::<StoredPluginKvMeta>(sqlx::AssertSqlSafe(sql))
+            .query_as_dynamic::<StoredPluginKvMeta>(sqlx::AssertSqlSafe(sql))
             .bind(plugin_id);
         if let Some(pattern) = escaped_prefix {
             query = query.bind(pattern);
@@ -617,7 +617,9 @@ impl PluginsRepo<'_> {
         );
 
         let count_sql = format!("SELECT COUNT(*) {from_and_where}");
-        let mut count_query = self.db.query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql));
+        let mut count_query = self
+            .db
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
         if let Some(library_id) = library_id {
             count_query = count_query.bind(library_id);
         }
@@ -643,7 +645,7 @@ impl PluginsRepo<'_> {
         );
         let mut list_query = self
             .db
-            .query_as::<StoredPluginHostItem>(sqlx::AssertSqlSafe(list_sql));
+            .query_as_dynamic::<StoredPluginHostItem>(sqlx::AssertSqlSafe(list_sql));
         if let Some(library_id) = library_id {
             list_query = list_query.bind(library_id);
         }

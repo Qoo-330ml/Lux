@@ -556,13 +556,14 @@ impl Database {
             return Ok(());
         }
         let placeholders = sql_placeholders(plan_ids.len());
-        let mut query = self.query_as::<ScheduledTaskPlanLibraryRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT pl.plan_id, l.id AS library_id, l.name AS library_name
+        let mut query =
+            self.query_as_dynamic::<ScheduledTaskPlanLibraryRow>(sqlx::AssertSqlSafe(format!(
+                "SELECT pl.plan_id, l.id AS library_id, l.name AS library_name
              FROM scheduled_task_plan_libraries pl
              JOIN libraries l ON l.id = pl.library_id
              WHERE pl.plan_id IN ({placeholders})
              ORDER BY l.name, l.id"
-        )));
+            )));
         for plan_id in plan_ids {
             query = query.bind(plan_id);
         }
@@ -843,7 +844,7 @@ impl Database {
                     .await
                     .map_err(self.sqlx_err())?;
                 let placeholders = sql_placeholders(removed_ids.len());
-                let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
+                let mut update_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                     "UPDATE scheduled_task_configs
                      SET plan_id = ?, task_name = ?, task_description = ?, source_type = ?,
                          plugin_id = ?, cron_or_interval = ?, is_enabled = ?,
@@ -871,7 +872,7 @@ impl Database {
                 const MAX_MOVED_LIBRARY_IDS_PER_BATCH: usize = 500;
                 for batch in removed_ids.chunks(MAX_MOVED_LIBRARY_IDS_PER_BATCH) {
                     let placeholders = sql_placeholders(batch.len());
-                    let mut insert_query = self.query(sqlx::AssertSqlSafe(format!(
+                    let mut insert_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                         "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
                          SELECT ?, library_id
                          FROM scheduled_task_plan_libraries
@@ -887,7 +888,7 @@ impl Database {
                         .await
                         .map_err(self.sqlx_err())?;
 
-                    let mut delete_query = self.query(sqlx::AssertSqlSafe(format!(
+                    let mut delete_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                         "DELETE FROM scheduled_task_plan_libraries
                          WHERE plan_id = ? AND library_id IN ({placeholders})"
                     )));
@@ -1057,7 +1058,7 @@ impl Database {
         library_ids: &[String],
     ) -> Result<(), StorageError> {
         let placeholders = sql_placeholders(library_ids.len());
-        let mut delete_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut delete_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "DELETE FROM scheduled_task_plan_libraries
              WHERE library_id IN ({placeholders})
                AND plan_id IN (SELECT id FROM scheduled_task_plans WHERE task_type = ?)"
@@ -1070,7 +1071,7 @@ impl Database {
             .execute(&mut **transaction)
             .await
             .map_err(self.sqlx_err())?;
-        let mut update_query = self.query(sqlx::AssertSqlSafe(format!(
+        let mut update_query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "UPDATE scheduled_task_configs
              SET plan_id = ?, task_name = ?, task_description = ?, source_type = ?,
                  plugin_id = ?, cron_or_interval = ?, is_enabled = ?,
@@ -1104,7 +1105,7 @@ impl Database {
                 "INSERT INTO scheduled_task_plan_libraries (plan_id, library_id)
                  VALUES {values}"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for library_id in batch {
                 statement = statement.bind(plan_id).bind(library_id);
             }
@@ -1311,7 +1312,7 @@ impl Database {
                 std::iter::repeat_n("('LIBRARY', ?, ?, ?, ?, 'PLUGIN', ?, ?, ?, ?)", chunk.len())
                     .collect::<Vec<_>>()
                     .join(", ");
-            let mut query = self.query(sqlx::AssertSqlSafe(format!(
+            let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO scheduled_task_configs (
                     owner_type, owner_id, task_type, task_name, task_description,
                     source_type, plugin_id, cron_or_interval, is_enabled, resource_limit_json
@@ -1355,7 +1356,7 @@ impl Database {
         }
         let placeholders = sql_placeholders(task_types.len());
         let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
-        let mut config_update = self.query(sqlx::AssertSqlSafe(format!(
+        let mut config_update = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "UPDATE scheduled_task_configs
              SET is_enabled = 0, updated_at = unixepoch()
              WHERE source_type = 'PLUGIN' AND plugin_id = ?
@@ -1369,7 +1370,7 @@ impl Database {
             .execute(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
-        let mut plan_update = self.query(sqlx::AssertSqlSafe(format!(
+        let mut plan_update = self.query_dynamic(sqlx::AssertSqlSafe(format!(
             "UPDATE scheduled_task_plans
              SET is_enabled = 0, updated_at = unixepoch()
              WHERE source_type = 'PLUGIN' AND plugin_id = ?

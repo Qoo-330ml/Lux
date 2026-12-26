@@ -62,7 +62,7 @@ impl Database {
                     OR emby_migration_item_matches.status <> excluded.status
                     OR emby_migration_item_matches.detail_json <> excluded.detail_json"
                 ));
-                let mut query = self.query(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for item_match in item_matches {
                     query = query
                         .bind(job_id)
@@ -222,7 +222,7 @@ impl Database {
                          THEN 1 ELSE 0 END"
                 ));
                 sql.push_str(&format!(" WHERE {changed}"));
-                let mut query = self.query(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for state in states {
                     query = query.bind(&state.user_id).bind(&state.item_id);
                     if state_fields.position_ticks {
@@ -278,7 +278,7 @@ impl Database {
                     OR emby_migration_import_records.status <> excluded.status
                     OR {error_changed}"
                 ));
-                let mut query = self.query(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for record in import_records {
                     query = query
                         .bind(job_id)
@@ -311,7 +311,7 @@ impl Database {
                     sql.push_str(" (?, ?, ?)");
                 }
                 sql.push_str(" ON CONFLICT(job_id, emby_user_id, emby_item_id) DO NOTHING");
-                let mut query = self.query(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for handled_item in handled_items {
                     query = query
                         .bind(job_id)
@@ -411,7 +411,7 @@ impl Database {
                     OR emby_migration_person_favorites.detail_json <> excluded.detail_json
                     OR {error_changed}"
                 ));
-                let mut query = self.query(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for favorite in favorites {
                     query = query
                         .bind(job_id)
@@ -452,7 +452,7 @@ impl Database {
                      updated_at = unixepoch()
                  WHERE user_person_state.is_favorite <> excluded.is_favorite",
                 );
-                let mut query = self.query(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
                 for state in states {
                     query = query.bind(&state.user_id).bind(&state.person_id);
                 }
@@ -525,7 +525,7 @@ impl Database {
              WHERE job_id = ? AND emby_user_id = ?
                AND emby_item_id IN ({placeholders})"
         );
-        let mut query = self.query_scalar::<String>(sqlx::AssertSqlSafe(query));
+        let mut query = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(query));
         query = query.bind(job_id).bind(emby_user_id);
         for item_id in item_ids {
             query = query.bind(item_id);

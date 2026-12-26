@@ -102,7 +102,7 @@ impl Database {
             ),
         ];
         for sql in statements {
-            let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for item_id in item_ids {
                 statement = statement.bind(item_id);
             }
@@ -149,7 +149,7 @@ impl Database {
                )"
         );
         for sql in [upsert, drop_missing] {
-            let mut statement = self.query(sqlx::AssertSqlSafe(sql));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for item_id in item_ids {
                 statement = statement.bind(item_id);
             }

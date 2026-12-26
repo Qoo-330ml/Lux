@@ -98,7 +98,8 @@ impl Database {
                          WHERE fe.library_root_id = ? AND fe.relative_path IN ({placeholders})"
                     );
                     (
-                        self.query(sqlx::AssertSqlSafe(query)).bind(library_root_id),
+                        self.query_dynamic(sqlx::AssertSqlSafe(query))
+                            .bind(library_root_id),
                         0,
                     )
                 }
@@ -263,7 +264,7 @@ impl Database {
                  SET is_missing = 0, updated_at = unixepoch()
                  WHERE is_missing = 1 AND id IN ({placeholders})"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for entry_id in chunk {
                 statement = statement.bind(entry_id);
             }
@@ -297,7 +298,7 @@ impl Database {
                  WHERE id IN ({placeholders})"
             );
             let mut statement = self
-                .query(sqlx::AssertSqlSafe(query))
+                .query_dynamic(sqlx::AssertSqlSafe(query))
                 .bind(last_seen_generation);
             for entry_id in chunk {
                 statement = statement.bind(entry_id);
@@ -534,7 +535,7 @@ impl Database {
                  WHERE library_root_id = ? AND last_seen_generation != ? AND is_missing = 0
                    AND relative_path IN ({placeholders})"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             statement = statement.bind(library_root_id).bind(generation);
             for path in paths {
                 statement = statement.bind(path);

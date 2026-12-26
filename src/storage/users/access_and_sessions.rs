@@ -456,7 +456,7 @@ impl Database {
         let count_sql =
             format!("SELECT COUNT(*) AS total_count FROM user_activity_events{where_clause}");
         let mut count_query = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(count_sql))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql))
             .bind(query.user_id);
         if let Some(event_type) = event_type {
             count_query = count_query.bind(event_type);
@@ -480,7 +480,7 @@ impl Database {
              LIMIT ? OFFSET ?"
         );
         let mut page_query = self
-            .query_as::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(page_sql))
+            .query_as_dynamic::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(page_sql))
             .bind(query.user_id);
         if let Some(event_type) = event_type {
             page_query = page_query.bind(event_type);
@@ -945,7 +945,7 @@ impl Database {
                      can_view = excluded.can_view, updated_at = unixepoch()
                  WHERE user_library_access.can_view <> excluded.can_view"
             ));
-            let mut statement = self.query(statement);
+            let mut statement = self.query_dynamic(statement);
             for (library_id, can_view) in chunk {
                 statement = statement
                     .bind(user_id)

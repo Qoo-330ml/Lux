@@ -88,7 +88,7 @@ impl Database {
              ) AS rating_values
              WHERE rating_rank IN ((rating_count + 1) / 2, (rating_count + 2) / 2)"
         );
-        let mut statement = self.query_scalar::<f64>(sqlx::AssertSqlSafe(query));
+        let mut statement = self.query_scalar_dynamic::<f64>(sqlx::AssertSqlSafe(query));
         for library_id in &cache_key {
             statement = statement.bind(library_id);
         }

@@ -134,7 +134,7 @@ impl Database {
                  ORDER BY requested.ordinal, provider.media_item_id"
             );
             let mut statement =
-                self.query_as::<CollectionMemberMatchRow>(sqlx::AssertSqlSafe(query));
+                self.query_as_dynamic::<CollectionMemberMatchRow>(sqlx::AssertSqlSafe(query));
             for (offset, (member_provider, member_provider_id, sort_order)) in
                 chunk.iter().enumerate()
             {
@@ -170,7 +170,7 @@ impl Database {
                  VALUES {values}
                  ON CONFLICT (collection_id, item_id) DO NOTHING"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (member_item_id, sort_order) in chunk {
                 statement = statement
                     .bind(&collection_id)
@@ -224,7 +224,9 @@ impl Database {
                {CATALOG_VISIBLE_PREDICATE}{content_restriction_predicate}{library_filter}"
         );
         let mut count_statement = self
-            .query_scalar::<i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {from_where}")))
+            .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) {from_where}"
+            )))
             .bind(collection_item_id);
         count_statement =
             bind_catalog_values(count_statement, content_restriction_binds.iter().copied());
@@ -239,7 +241,7 @@ impl Database {
             .map_err(self.sqlx_err())?;
 
         let mut list_statement = self
-            .query_as::<CollectionMemberItemIdRow>(sqlx::AssertSqlSafe(format!(
+            .query_as_dynamic::<CollectionMemberItemIdRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT ci.item_id {from_where}
                  ORDER BY ci.sort_order, ci.item_id
                  LIMIT ? OFFSET ?"
@@ -490,7 +492,7 @@ impl Database {
                  WHERE mi.library_id = ? AND mi.removed_at IS NULL
                  ON CONFLICT (collection_id, item_id) DO NOTHING"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (item_id, sort_order) in chunk {
                 statement = statement.bind(item_id).bind(*sort_order);
             }

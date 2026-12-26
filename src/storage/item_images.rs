@@ -174,7 +174,7 @@ impl Database {
                     error_code = 'NO_IMAGE',
                     updated_at = excluded.updated_at"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for image in chunk {
                 statement = statement
                     .bind(item_id)
@@ -338,7 +338,7 @@ impl Database {
                    OR item_images.source <> excluded.source
                    OR COALESCE(item_images.source_url, '') <> COALESCE(excluded.source_url, '')"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (item_id, image) in batch {
                 statement = statement
                     .bind(Uuid::now_v7().to_string())
@@ -371,7 +371,7 @@ impl Database {
                 "UPDATE media_items SET poster_fallback_required = 0
                  WHERE id IN ({placeholders}) AND poster_fallback_required <> 0"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for item_id in fallback_item_ids {
                 statement = statement.bind(item_id);
             }

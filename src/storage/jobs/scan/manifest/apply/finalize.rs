@@ -57,12 +57,14 @@ impl Database {
         .await?;
 
         for chunk in delta_updates.chunks(SCAN_MANIFEST_DELTA_BATCH_SIZE) {
+            let is_full_batch = chunk.len() == SCAN_MANIFEST_DELTA_BATCH_SIZE;
             let mut statement = match manifest_delta_finalize_template(
                 &self.filesystem_path_templates,
                 self.backend(),
                 chunk.len(),
             ) {
-                Ok(sql) => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) if is_full_batch => self.query(sqlx::AssertSqlSafe(sql)),
+                Ok(sql) => self.query_dynamic(sqlx::AssertSqlSafe(sql)),
                 Err(_) => {
                     let state_cases = std::iter::repeat_n("WHEN ? THEN ?", chunk.len())
                         .collect::<Vec<_>>()
@@ -77,7 +79,7 @@ impl Database {
                      updated_at = unixepoch()
                  WHERE manifest_id = ? AND state = 'PENDING' AND id IN ({ids})"
                     );
-                    self.query(sqlx::AssertSqlSafe(query))
+                    self.query_dynamic(sqlx::AssertSqlSafe(query))
                 }
             };
             for (id, state, _) in chunk {

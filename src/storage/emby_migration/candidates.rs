@@ -69,8 +69,9 @@ impl Database {
                      WHERE mi.removed_at IS NULL AND ({predicates}){}",
                     migration_library_filter_sql(library_chunk),
                 );
-                let mut query =
-                    self.query_as::<MigrationMediaIdentityProviderRow>(sqlx::AssertSqlSafe(sql));
+                let mut query = self.query_as_dynamic::<MigrationMediaIdentityProviderRow>(
+                    sqlx::AssertSqlSafe(sql),
+                );
                 for (item_type, provider, provider_id) in chunk {
                     query = query.bind(item_type).bind(provider).bind(provider_id);
                 }
@@ -148,8 +149,8 @@ impl Database {
                      WHERE mi.removed_at IS NULL AND ({predicates}){}",
                     migration_library_filter_sql(library_chunk),
                 );
-                let mut query =
-                    self.query_as::<MigrationMediaIdentityTitleRow>(sqlx::AssertSqlSafe(sql));
+                let mut query = self
+                    .query_as_dynamic::<MigrationMediaIdentityTitleRow>(sqlx::AssertSqlSafe(sql));
                 for (lookup, sort_title) in chunk {
                     query = query
                         .bind(&lookup.item_type)
@@ -219,7 +220,7 @@ impl Database {
                     migration_library_filter_sql(library_chunk),
                 );
                 let mut query =
-                    self.query_as::<StoredMigrationMediaIdentity>(sqlx::AssertSqlSafe(sql));
+                    self.query_as_dynamic::<StoredMigrationMediaIdentity>(sqlx::AssertSqlSafe(sql));
                 for lookup in chunk {
                     query = query
                         .bind(&lookup.item_type)
@@ -282,8 +283,8 @@ impl Database {
                  JOIN person_identities pi ON pi.person_id = p.id
                  WHERE p.status = 'ACTIVE' AND ({predicates})"
             );
-            let mut query =
-                self.query_as::<MigrationPersonIdentityProviderRow>(sqlx::AssertSqlSafe(sql));
+            let mut query = self
+                .query_as_dynamic::<MigrationPersonIdentityProviderRow>(sqlx::AssertSqlSafe(sql));
             for (provider, provider_id) in chunk {
                 query = query.bind(provider).bind(provider_id);
             }
@@ -333,7 +334,7 @@ impl Database {
                  WHERE p.status = 'ACTIVE' AND ({predicates})"
             );
             let mut query =
-                self.query_as::<MigrationPersonIdentityNameRow>(sqlx::AssertSqlSafe(sql));
+                self.query_as_dynamic::<MigrationPersonIdentityNameRow>(sqlx::AssertSqlSafe(sql));
             for name in chunk {
                 query = query.bind(name);
             }
