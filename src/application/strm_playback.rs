@@ -1,7 +1,8 @@
 use std::{
+    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::{
@@ -29,6 +30,10 @@ const MAX_URL_CHARS: usize = 8 * 1024;
 /// against the same upstream, so a small cache keeps their TCP/TLS connections alive without
 /// letting a long-lived resolver accumulate clients.
 const CLIENT_CACHE_CAPACITY: usize = 32;
+/// Short TTL for SSRF-validated DNS lookup results so bursts of Range seeks avoid repeated system
+/// resolver lookups while still re-validating periodically on TTL expiry.
+const VALIDATED_DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const VALIDATED_DNS_CACHE_CAPACITY: usize = 64;
 pub const MAX_RANGE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -84,6 +89,7 @@ enum StrmEgress {
         lookup: HostLookup,
         literal_client: Client,
         clients: PinnedClients,
+        dns_cache: ValidatedDnsCache,
     },
     /// Explicit test HTTP proxy. The proxy, not this process, performs the host name resolution,
     /// so the direct-path DNS checks are skipped while the literal/name blacklist still applies.
@@ -139,6 +145,107 @@ impl PinnedClients {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DnsCacheKey {
+    host: String,
+    port: u16,
+}
+
+struct ValidatedDnsEntry {
+    addresses: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+/// Short-TTL bounded LRU cache of SSRF-validated DNS lookup results.
+///
+/// Only non-empty address sets whose every entry passed [`is_disallowed_address`] are ever stored,
+/// and expired entries are removed before lookup so every host is re-validated once its TTL ends.
+#[derive(Clone)]
+struct ValidatedDnsCache {
+    ttl: Duration,
+    capacity: usize,
+    entries: Arc<Mutex<VecDeque<(DnsCacheKey, ValidatedDnsEntry)>>>,
+}
+
+impl ValidatedDnsCache {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            ttl,
+            capacity: capacity.max(1),
+            entries: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    fn disabled() -> Self {
+        Self::new(VALIDATED_DNS_CACHE_CAPACITY, Duration::ZERO)
+    }
+
+    fn get(&self, host: &str, port: u16, now: Instant) -> Option<Vec<SocketAddr>> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let normalized = host.to_ascii_lowercase();
+        let mut entries = self.lock();
+        let index = entries
+            .iter()
+            .position(|(key, _)| key.port == port && key.host == normalized)?;
+        if entries[index].1.expires_at <= now {
+            entries.remove(index);
+            return None;
+        }
+        let entry = entries.remove(index)?;
+        let addresses = entry.1.addresses.clone();
+        entries.push_front(entry);
+        Some(addresses)
+    }
+
+    fn insert(&self, host: &str, port: u16, addresses: Vec<SocketAddr>, now: Instant) {
+        if self.ttl.is_zero()
+            || addresses.is_empty()
+            || addresses
+                .iter()
+                .any(|address| is_disallowed_address(address.ip()))
+        {
+            return;
+        }
+        let key = DnsCacheKey {
+            host: host.to_ascii_lowercase(),
+            port,
+        };
+        let mut entries = self.lock();
+        entries.retain(|(_, entry)| entry.expires_at > now);
+        if let Some(index) = entries.iter().position(|(cached, _)| *cached == key) {
+            entries.remove(index);
+        }
+        while entries.len() >= self.capacity {
+            entries.pop_back();
+        }
+        entries.push_front((
+            key,
+            ValidatedDnsEntry {
+                addresses,
+                expires_at: now + self.ttl,
+            },
+        ));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    #[cfg(test)]
+    fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VecDeque<(DnsCacheKey, ValidatedDnsEntry)>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 pub struct StrmRangeResponse {
     pub content_range: String,
     pub content_length: u64,
@@ -154,6 +261,10 @@ impl StrmPlaybackResolver {
                 lookup: Arc::new(SystemHostResolver),
                 literal_client: build_direct_literal_client()?,
                 clients: PinnedClients::default(),
+                dns_cache: ValidatedDnsCache::new(
+                    VALIDATED_DNS_CACHE_CAPACITY,
+                    VALIDATED_DNS_CACHE_TTL,
+                ),
             },
         })
     }
@@ -185,6 +296,29 @@ impl StrmPlaybackResolver {
                 lookup: Arc::new(lookup),
                 literal_client: build_direct_literal_client()?,
                 clients: PinnedClients::default(),
+                // Scripted host-lookup integration tests assert per-request re-resolution across
+                // back-to-back calls (e.g., DNS rotation and rebinding), so keep caching disabled
+                // on this test constructor while production `new()` enables the short-TTL cache.
+                dns_cache: ValidatedDnsCache::disabled(),
+            },
+        })
+    }
+
+    #[cfg(test)]
+    fn new_with_host_lookup_and_dns_cache_for_tests<F>(
+        lookup: F,
+        ttl: Duration,
+        capacity: usize,
+    ) -> Result<Self, StrmPlaybackError>
+    where
+        F: Fn(String, u16) -> StrmHostLookupFuture<'static> + Send + Sync + 'static,
+    {
+        Ok(Self {
+            egress: StrmEgress::Direct {
+                lookup: Arc::new(lookup),
+                literal_client: build_direct_literal_client()?,
+                clients: PinnedClients::default(),
+                dns_cache: ValidatedDnsCache::new(capacity, ttl),
             },
         })
     }
@@ -241,7 +375,10 @@ impl StrmPlaybackResolver {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let declared_content_length = response.content_length();
-        let mut body = Vec::new();
+        if declared_content_length.is_some_and(|length| length > MAX_RANGE_BYTES) {
+            return Err(StrmPlaybackError::ResponseTooLarge);
+        }
+        let mut body = Vec::with_capacity(range_buffer_capacity(declared_content_length));
         while let Some(chunk) = response
             .chunk()
             .await
@@ -324,6 +461,7 @@ impl StrmPlaybackResolver {
                 lookup,
                 literal_client,
                 clients,
+                dns_cache,
             } => {
                 let host = OutboundHost::from_url(url).ok_or(StrmPlaybackError::InvalidUrl)?;
                 let port = url
@@ -333,12 +471,20 @@ impl StrmPlaybackResolver {
                     // A literal cannot be redirected by DNS, so there is nothing to pin.
                     return Ok(literal_client.clone());
                 };
-                let addresses =
-                    resolve_checked_addresses(lookup.as_ref(), request_host, port, |address| {
-                        !is_disallowed_address(address)
-                    })
-                    .await
-                    .map_err(resolution_error)?;
+                let addresses = if let Some(cached) =
+                    dns_cache.get(request_host, port, Instant::now())
+                {
+                    cached
+                } else {
+                    let resolved =
+                        resolve_checked_addresses(lookup.as_ref(), request_host, port, |address| {
+                            !is_disallowed_address(address)
+                        })
+                        .await
+                        .map_err(resolution_error)?;
+                    dns_cache.insert(request_host, port, resolved.clone(), Instant::now());
+                    resolved
+                };
                 let mut key_addresses = addresses.clone();
                 key_addresses.sort_unstable();
                 key_addresses.dedup();
@@ -372,6 +518,11 @@ impl StrmPlaybackResolver {
             StrmEgress::Proxy(_) => 0,
         }
     }
+}
+
+fn range_buffer_capacity(declared_content_length: Option<u64>) -> usize {
+    let clamped = declared_content_length.unwrap_or(0).min(MAX_RANGE_BYTES);
+    usize::try_from(clamped).unwrap_or(0)
 }
 
 fn build_direct_literal_client() -> Result<Client, StrmPlaybackError> {
@@ -1007,5 +1158,135 @@ mod tests {
         assert!(content_range_matches("bytes 0-49/50", "bytes=0-"));
         assert!(!content_range_matches("bytes 1-99/1000", "bytes=0-99"));
         assert!(!content_range_matches("bytes 0-99/*", "bytes=0-99"));
+    }
+
+    #[test]
+    fn range_buffer_capacity_preallocates_up_to_max_range_bytes_cap() {
+        assert_eq!(super::range_buffer_capacity(None), 0);
+        assert_eq!(super::range_buffer_capacity(Some(0)), 0);
+        assert_eq!(super::range_buffer_capacity(Some(64 * 1024)), 64 * 1024);
+        assert_eq!(
+            super::range_buffer_capacity(Some(MAX_RANGE_BYTES)),
+            MAX_RANGE_BYTES as usize
+        );
+        // Untrusted oversized Content-Length must never pre-allocate past MAX_RANGE_BYTES.
+        assert_eq!(
+            super::range_buffer_capacity(Some(MAX_RANGE_BYTES * 16)),
+            MAX_RANGE_BYTES as usize
+        );
+        assert_eq!(
+            super::range_buffer_capacity(Some(u64::MAX)),
+            MAX_RANGE_BYTES as usize
+        );
+    }
+
+    #[test]
+    fn production_resolver_enables_short_ttl_validated_dns_cache() {
+        let resolver = StrmPlaybackResolver::new().expect("resolver should build");
+        match &resolver.egress {
+            super::StrmEgress::Direct { dns_cache, .. } => {
+                assert!(
+                    dns_cache.ttl() >= std::time::Duration::from_secs(30)
+                        && dns_cache.ttl() <= std::time::Duration::from_secs(60),
+                    "validated DNS cache TTL must be 30-60s, got {:?}",
+                    dns_cache.ttl()
+                );
+            }
+            super::StrmEgress::Proxy(_) => panic!("production resolver must use direct egress"),
+        }
+    }
+
+    #[test]
+    fn validated_dns_cache_evicts_lru_and_refuses_disallowed_addresses() {
+        use std::time::{Duration, Instant};
+
+        let cache = super::ValidatedDnsCache::new(2, Duration::from_secs(30));
+        let now = Instant::now();
+        // Disallowed or empty answers are never stored even if inserted directly.
+        cache.insert(
+            "bad.example.test",
+            80,
+            vec![socket([127, 0, 0, 1], 80)],
+            now,
+        );
+        cache.insert(
+            "mixed.example.test",
+            80,
+            vec![
+                socket([93, 184, 216, 34], 80),
+                socket([169, 254, 169, 254], 80),
+            ],
+            now,
+        );
+        cache.insert("empty.example.test", 80, Vec::new(), now);
+        assert_eq!(cache.len(), 0);
+
+        let a = vec![socket([93, 184, 216, 1], 80)];
+        let b = vec![socket([93, 184, 216, 2], 80)];
+        let c = vec![socket([93, 184, 216, 3], 80)];
+        cache.insert("a.example.test", 80, a.clone(), now);
+        cache.insert("b.example.test", 80, b.clone(), now);
+        // Accessing `a` promotes it ahead of `b` (and is case-insensitive).
+        assert_eq!(cache.get("A.example.test", 80, now), Some(a.clone()));
+        cache.insert("c.example.test", 80, c.clone(), now);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("a.example.test", 80, now), Some(a));
+        assert_eq!(cache.get("b.example.test", 80, now), None);
+        assert_eq!(cache.get("c.example.test", 80, now), Some(c));
+
+        // Expired entries are dropped and return None.
+        let expired = now + Duration::from_secs(31);
+        assert_eq!(cache.get("a.example.test", 80, expired), None);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn validated_dns_cache_hits_within_ttl_and_revalidates_rebinding_after_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let resolver = StrmPlaybackResolver::new_with_host_lookup_and_dns_cache_for_tests(
+            move |_host: String, port: u16| -> StrmHostLookupFuture<'static> {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    let call = counter.fetch_add(1, Ordering::AcqRel);
+                    if call == 0 {
+                        Ok(vec![socket([93, 184, 216, 34], port)])
+                    } else {
+                        // After TTL expiry, simulate DNS rebinding to loopback.
+                        Ok(vec![socket([127, 0, 0, 1], port)])
+                    }
+                })
+            },
+            Duration::from_millis(60),
+            8,
+        )
+        .expect("resolver should build");
+
+        let url = reqwest::Url::parse("http://cdn.example.test/video.mkv").expect("valid url");
+        let _ = resolver.client_for(&url).await.expect("first lookup");
+        let _ = resolver
+            .client_for(&url)
+            .await
+            .expect("second lookup hits TTL cache");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "second lookup within TTL should reuse the validated DNS cache"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let error = resolver
+            .client_for(&url)
+            .await
+            .expect_err("rebound loopback IP must be rejected after TTL expiry");
+        assert!(matches!(error, StrmPlaybackError::InvalidUrl));
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            2,
+            "expired TTL entry must trigger fresh DNS lookup and SSRF re-validation"
+        );
     }
 }

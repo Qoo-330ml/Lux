@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -12,13 +13,17 @@ use time::OffsetDateTime;
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt},
-    process::Command,
+    process::{Child, Command},
     time::timeout,
 };
 use uuid::Uuid;
 
 use crate::{
     application::{
+        background_work::{
+            BackgroundWorkStage, process_background_child_cleanup_pending,
+            run_process_background_supervised,
+        },
         job_runner::{CancelRegistry, CancelToken, run_bounded_stream, run_supervised_result},
         plugin_protocol::{
             CHAPTER_FINGERPRINT_POINT_DURATION_TICKS, CHAPTER_FINGERPRINT_SAMPLE_RATE,
@@ -606,6 +611,7 @@ impl ChapterDetectionService {
             .await?;
         let mut processed_source_ids = HashSet::new();
         let mut season_contexts = HashMap::<String, StoredChapterDetectionItem>::new();
+        let canonical_roots = CanonicalRootCache::default();
         loop {
             if cancel_token.is_cancelled()
                 || self
@@ -681,6 +687,7 @@ impl ChapterDetectionService {
                             concurrency,
                             remote_lookup,
                             &processed_source_ids,
+                            &canonical_roots,
                             &cancel_token,
                         )
                         .await?;
@@ -764,6 +771,7 @@ impl ChapterDetectionService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_season(
         &self,
         job: &StoredChapterDetectionJob,
@@ -771,6 +779,7 @@ impl ChapterDetectionService {
         concurrency: usize,
         remote_lookup: bool,
         protected_source_ids: &HashSet<String>,
+        canonical_roots: &CanonicalRootCache,
         cancel_token: &CancelToken,
     ) -> Result<(Vec<SourceOutcome>, bool, Option<String>), ChapterDetectionError> {
         if remote_lookup {
@@ -789,7 +798,8 @@ impl ChapterDetectionService {
         let mut outcomes = run_bounded_stream(items, concurrency, Some(cancel_token), |item| {
             let service = self.clone();
             let detector_job = job_template.clone();
-            async move { service.fingerprint_item(item, &detector_job).await }
+            let roots = canonical_roots.clone();
+            async move { service.fingerprint_item(item, &detector_job, &roots).await }
         })
         .await
         .map_err(|_| ChapterDetectionError::WorkerFailed)?;
@@ -989,6 +999,7 @@ impl ChapterDetectionService {
         &self,
         item: StoredChapterDetectionItem,
         job: &StoredChapterDetectionJob,
+        canonical_roots: &CanonicalRootCache,
     ) -> SourceOutcome {
         if item.is_context {
             let Some(intro) = item.intro_fingerprint.clone() else {
@@ -1046,7 +1057,13 @@ impl ChapterDetectionService {
             };
         }
         let key = Uuid::now_v7().to_string();
-        let path = match safe_local_media_path(&item.root_path, &item.relative_path).await {
+        let path = match safe_local_media_path_with_cache(
+            &item.root_path,
+            &item.relative_path,
+            canonical_roots,
+        )
+        .await
+        {
             Ok(path) => path,
             Err(error) => {
                 return SourceOutcome::failed_for_item(item, &error.to_string());
@@ -1064,11 +1081,20 @@ impl ChapterDetectionService {
             .saturating_mul(10_000_000)
             .min(duration_ticks);
         let credits_start_ticks = duration_ticks.saturating_sub(credits_window_ticks);
-        let (intro, credits) = match tokio::try_join!(
-            self.run_ffmpeg_fingerprint(&path, 0, intro_window_ticks),
-            self.run_ffmpeg_fingerprint(&path, credits_start_ticks, credits_window_ticks),
-        ) {
-            Ok(pair) => pair,
+        // Extract intro and credits fingerprints serially per episode to avoid two concurrent
+        // ffmpeg seeks against the same media file and keep process fanout bounded.
+        let intro = match self
+            .run_ffmpeg_fingerprint(&path, 0, intro_window_ticks)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => return SourceOutcome::failed_for_item(item, &error.to_string()),
+        };
+        let credits = match self
+            .run_ffmpeg_fingerprint(&path, credits_start_ticks, credits_window_ticks)
+            .await
+        {
+            Ok(bytes) => bytes,
             Err(error) => return SourceOutcome::failed_for_item(item, &error.to_string()),
         };
         SourceOutcome {
@@ -1103,60 +1129,54 @@ impl ChapterDetectionService {
         start_ticks: i64,
         duration_ticks: i64,
     ) -> Result<Vec<u8>, FingerprintError> {
-        let start = format_seconds(start_ticks);
-        let duration = format_seconds(duration_ticks);
-        let mut child = Command::new(&self.ffmpeg_binary)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-ss",
-                &start,
-                "-t",
-                &duration,
-                "-i",
-            ])
-            .arg(path)
-            .args([
-                "-map",
-                "0:a:0?",
-                "-vn",
-                "-sn",
-                "-dn",
-                "-ar",
-                "11025",
-                "-ac",
-                "1",
-                "-f",
-                "chromaprint",
-                "-fp_format",
-                "raw",
-                "-",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(FingerprintError::ProcessIo)?;
-        let mut stdout = child.stdout.take().ok_or(FingerprintError::NoOutput)?;
-        let read_result = timeout(
-            self.ffmpeg_timeout,
-            read_limited(&mut stdout, MAX_FINGERPRINT_BYTES),
+        let binary = self.ffmpeg_binary.clone();
+        let args = build_ffmpeg_fingerprint_args(path, start_ticks, duration_ticks);
+        let child_timeout = self.ffmpeg_timeout;
+        run_process_background_supervised(
+            BackgroundWorkStage::Probe,
+            move |mut cancellation| async move {
+                let mut child = Command::new(binary)
+                    .args(args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(FingerprintError::ProcessIo)?;
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => None,
+                    result = timeout(child_timeout, collect_fingerprint_output(&mut child)) => {
+                        Some(result)
+                    }
+                };
+                let (read_result, status) = match outcome {
+                    None => {
+                        terminate_chapter_child(&mut child).await;
+                        return Err(FingerprintError::ProcessIo(std::io::Error::other(
+                            "chapter detection ffmpeg cancelled",
+                        )));
+                    }
+                    Some(Ok(Ok(pair))) => pair,
+                    Some(Ok(Err(error))) => {
+                        terminate_chapter_child(&mut child).await;
+                        return Err(error);
+                    }
+                    Some(Err(_)) => {
+                        terminate_chapter_child(&mut child).await;
+                        return Err(FingerprintError::Timeout);
+                    }
+                };
+                if !status.success() {
+                    return Err(FingerprintError::Exit(status.code()));
+                }
+                if read_result.is_empty() {
+                    return Err(FingerprintError::EmptyOutput);
+                }
+                canonicalize_raw_fingerprint(&read_result)
+            },
         )
         .await
-        .map_err(|_| FingerprintError::Timeout)??;
-        let status = timeout(self.ffmpeg_timeout, child.wait())
-            .await
-            .map_err(|_| FingerprintError::Timeout)?
-            .map_err(FingerprintError::ProcessIo)?;
-        if !status.success() {
-            return Err(FingerprintError::Exit(status.code()));
-        }
-        if read_result.is_empty() {
-            return Err(FingerprintError::EmptyOutput);
-        }
-        canonicalize_raw_fingerprint(&read_result)
+        .map_err(|error| FingerprintError::ProcessIo(std::io::Error::other(error.to_string())))?
     }
 
     async fn persist_markers(
@@ -1469,9 +1489,130 @@ async fn read_limited<R: AsyncRead + Unpin>(
     Ok(result)
 }
 
-async fn safe_local_media_path(
+type CachedRootCell = Arc<tokio::sync::OnceCell<Result<PathBuf, String>>>;
+
+#[derive(Clone, Default)]
+struct CanonicalRootCache {
+    roots: Arc<tokio::sync::Mutex<HashMap<String, CachedRootCell>>>,
+    #[cfg(test)]
+    canonicalize_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CanonicalRootCache {
+    async fn resolve(&self, root_path: &str) -> Result<PathBuf, FingerprintError> {
+        let cell = {
+            let mut roots = self.roots.lock().await;
+            roots
+                .entry(root_path.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let root_owned = root_path.to_owned();
+        #[cfg(test)]
+        let calls = Arc::clone(&self.canonicalize_calls);
+        let cached = cell
+            .get_or_init(|| async move {
+                #[cfg(test)]
+                calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                fs::canonicalize(&root_owned)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+        cached.clone().map_err(FingerprintError::InvalidPath)
+    }
+
+    #[cfg(test)]
+    fn canonicalize_calls(&self) -> usize {
+        self.canonicalize_calls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn build_ffmpeg_fingerprint_args(
+    path: &Path,
+    start_ticks: i64,
+    duration_ticks: i64,
+) -> Vec<OsString> {
+    let start = format_seconds(start_ticks);
+    let duration = format_seconds(duration_ticks);
+    let mut args = Vec::with_capacity(28);
+    for arg in [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-threads",
+        "1",
+        "-ss",
+        &start,
+        "-t",
+        &duration,
+        "-i",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args.push(path.as_os_str().to_owned());
+    for arg in [
+        "-threads",
+        "1",
+        "-map",
+        "0:a:0?",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ar",
+        "11025",
+        "-ac",
+        "1",
+        "-f",
+        "chromaprint",
+        "-fp_format",
+        "raw",
+        "-",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args
+}
+
+async fn collect_fingerprint_output(
+    child: &mut Child,
+) -> Result<(Vec<u8>, std::process::ExitStatus), FingerprintError> {
+    let mut stdout = child.stdout.take().ok_or(FingerprintError::NoOutput)?;
+    let bytes = read_limited(&mut stdout, MAX_FINGERPRINT_BYTES).await?;
+    drop(stdout);
+    let status = child.wait().await.map_err(FingerprintError::ProcessIo)?;
+    Ok((bytes, status))
+}
+
+async fn terminate_chapter_child(child: &mut Child) {
+    let cleanup_pending =
+        process_background_child_cleanup_pending(BackgroundWorkStage::Probe).await;
+    let _ = child.start_kill();
+    let mut retry_delay = Duration::from_millis(10);
+    loop {
+        match child.wait().await {
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(
+                    target: "lux::scan_performance",
+                    phase = "chapter_child_cleanup_pending",
+                    child_cleanup_pending = cleanup_pending.count(),
+                    error = %error,
+                    "chapter detection ffmpeg child has not been reaped after termination"
+                );
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+async fn safe_local_media_path_with_cache(
     root_path: &str,
     relative_path: &str,
+    canonical_roots: &CanonicalRootCache,
 ) -> Result<PathBuf, FingerprintError> {
     let relative = Path::new(relative_path);
     if relative.is_absolute()
@@ -1481,9 +1622,7 @@ async fn safe_local_media_path(
     {
         return Err(FingerprintError::InvalidPath(relative_path.to_owned()));
     }
-    let root = fs::canonicalize(root_path)
-        .await
-        .map_err(|error| FingerprintError::InvalidPath(error.to_string()))?;
+    let root = canonical_roots.resolve(root_path).await?;
     let path = fs::canonicalize(root.join(relative))
         .await
         .map_err(|error| FingerprintError::InvalidPath(error.to_string()))?;
@@ -2289,5 +2428,191 @@ mod tests {
             message: "TheIntroDB request failed".to_owned(),
         });
         assert_eq!(remote_rate_limit_retry_after_seconds(&generic), None);
+    }
+
+    #[test]
+    fn ffmpeg_fingerprint_args_set_single_thread_and_disable_non_audio_streams() {
+        let args = super::build_ffmpeg_fingerprint_args(
+            std::path::Path::new("/media/Show/S01E01.mkv"),
+            0,
+            1_800_000_000,
+        );
+        let joined = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("-threads 1 -ss 0.000"));
+        assert!(
+            joined.contains(
+                "-threads 1 -map 0:a:0? -vn -sn -dn -ar 11025 -ac 1 -f chromaprint -fp_format raw -"
+            ),
+            "unexpected ffmpeg args: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_root_cache_canonicalizes_each_library_root_once_per_job() {
+        let root_a = tempfile::tempdir().expect("root a");
+        let root_b = tempfile::tempdir().expect("root b");
+        tokio::fs::write(root_a.path().join("ep1.mkv"), b"a")
+            .await
+            .expect("ep1");
+        tokio::fs::write(root_a.path().join("ep2.mkv"), b"b")
+            .await
+            .expect("ep2");
+        tokio::fs::write(root_b.path().join("ep3.mkv"), b"c")
+            .await
+            .expect("ep3");
+
+        let cache = super::CanonicalRootCache::default();
+        let root_a_str = root_a.path().to_string_lossy().into_owned();
+        let root_b_str = root_b.path().to_string_lossy().into_owned();
+
+        let _ = super::safe_local_media_path_with_cache(&root_a_str, "ep1.mkv", &cache)
+            .await
+            .expect("ep1 resolves");
+        let _ = super::safe_local_media_path_with_cache(&root_a_str, "ep2.mkv", &cache)
+            .await
+            .expect("ep2 resolves");
+        let _ = super::safe_local_media_path_with_cache(&root_b_str, "ep3.mkv", &cache)
+            .await
+            .expect("ep3 resolves");
+
+        assert_eq!(
+            cache.canonicalize_calls(),
+            2,
+            "each unique root path should be canonicalized once per job"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fingerprint_item_runs_intro_and_credits_serially_under_single_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let (temp_dir, database) = crate::storage::test_database().await.expect("database");
+        let root = tempfile::tempdir().expect("media root");
+        tokio::fs::write(root.path().join("ep1.mkv"), b"media")
+            .await
+            .expect("media file");
+
+        let state_dir = temp_dir.path().join("chapter-state");
+        tokio::fs::create_dir_all(&state_dir)
+            .await
+            .expect("state dir");
+        let fake_ffmpeg = temp_dir.path().join("fake-ffmpeg");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+state_dir='{}'
+while ! mkdir "$state_dir/lock" 2>/dev/null; do sleep 0.001; done
+current=$(cat "$state_dir/current" 2>/dev/null || printf '0')
+current=$((current + 1))
+printf '%s' "$current" > "$state_dir/current"
+maximum=$(cat "$state_dir/maximum" 2>/dev/null || printf '0')
+if [ "$current" -gt "$maximum" ]; then printf '%s' "$current" > "$state_dir/maximum"; fi
+rmdir "$state_dir/lock"
+sleep 0.08
+while ! mkdir "$state_dir/lock" 2>/dev/null; do sleep 0.001; done
+current=$(cat "$state_dir/current")
+printf '%s' "$((current - 1))" > "$state_dir/current"
+rmdir "$state_dir/lock"
+printf '\001\000\000\000\002\000\000\000'
+"#,
+            state_dir.display()
+        );
+        tokio::fs::write(&fake_ffmpeg, script)
+            .await
+            .expect("write fake ffmpeg");
+        let mut perms = std::fs::metadata(&fake_ffmpeg).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms).expect("chmod");
+
+        let plugins =
+            crate::application::plugins::PluginService::new_without_login_background_worker_for_test(
+                database.clone(),
+                temp_dir.path().join("config"),
+            );
+        let service = super::ChapterDetectionService::new(database.clone(), plugins.clone())
+            .with_ffmpeg(&fake_ffmpeg, Duration::from_secs(5));
+        let job = crate::storage::StoredChapterDetectionJob {
+            id: "job-1".to_owned(),
+            library_id: "lib-1".to_owned(),
+            plugin_id: super::DEFAULT_CHAPTER_DETECTOR_PLUGIN_ID.to_owned(),
+            status: "RUNNING".to_owned(),
+            concurrency: 1,
+            intro_window_seconds: 180,
+            credits_window_seconds: 180,
+            match_threshold: 0.8,
+            cursor: None,
+            processed_count: 0,
+            total_count: 1,
+            cancel_requested: false,
+            error: None,
+            created_at: 0,
+            started_at: Some(0),
+            finished_at: None,
+        };
+        let item = StoredChapterDetectionItem {
+            source_id: "src-1".to_owned(),
+            season_id: "season-1".to_owned(),
+            source_fingerprint: Some(vec![1]),
+            input_fingerprint: vec![2],
+            is_context: false,
+            intro_fingerprint: None,
+            credits_fingerprint: None,
+            duration_ticks: Some(1_800_000_000),
+            root_path: root.path().to_string_lossy().into_owned(),
+            relative_path: "ep1.mkv".to_owned(),
+            provider_ids_json: None,
+            series_provider_ids_json: None,
+            season_number: Some(1),
+            episode_number: Some(1),
+        };
+        let cache = super::CanonicalRootCache::default();
+        let outcome = service.fingerprint_item(item, &job, &cache).await;
+        assert!(!outcome.failed, "unexpected failure: {:?}", outcome.error);
+        assert!(outcome.intro_fingerprint.is_some());
+        assert!(outcome.credits_fingerprint.is_some());
+        let maximum: usize = tokio::fs::read_to_string(state_dir.join("maximum"))
+            .await
+            .expect("maximum")
+            .trim()
+            .parse()
+            .expect("parse max");
+        assert_eq!(
+            maximum, 1,
+            "intro and credits ffmpeg invocations for one episode must run serially"
+        );
+
+        // Single timeout covers both stdout read and child exit (not 2x timeout).
+        let hanging_ffmpeg = temp_dir.path().join("hanging-ffmpeg");
+        tokio::fs::write(
+            &hanging_ffmpeg,
+            "#!/bin/sh\nprintf '\\001\\000\\000\\000'\nsleep 5\n",
+        )
+        .await
+        .expect("write hanging ffmpeg");
+        let mut perms = std::fs::metadata(&hanging_ffmpeg)
+            .expect("meta")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hanging_ffmpeg, perms).expect("chmod");
+
+        let timeout_service = super::ChapterDetectionService::new(database, plugins)
+            .with_ffmpeg(&hanging_ffmpeg, Duration::from_millis(120));
+        let started = Instant::now();
+        let err = timeout_service
+            .run_ffmpeg_fingerprint(&root.path().join("ep1.mkv"), 0, 10_000_000)
+            .await
+            .expect_err("hanging ffmpeg should time out");
+        assert!(matches!(err, FingerprintError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "collapsed single timeout should fire promptly, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

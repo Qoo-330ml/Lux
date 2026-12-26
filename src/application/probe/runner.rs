@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
     fmt,
     future::Future,
     path::{Path, PathBuf},
@@ -6,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+use serde::Deserialize;
+use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
@@ -13,16 +17,48 @@ use tokio::{
     time::timeout,
 };
 
-use crate::application::background_work::{
-    BackgroundWorkPermit, BackgroundWorkStage, acquire_process_background_work,
-    process_background_child_cleanup_pending,
+use crate::{
+    application::background_work::{
+        BackgroundWorkPermit, BackgroundWorkStage, acquire_process_background_work,
+        process_background_child_cleanup_pending,
+    },
+    domain::time::duration_to_ticks,
 };
 
 use super::concurrency::{AttemptOutcome, ProbePermit};
-use super::{MAX_OUTPUT_BYTES, MediaProbeResult, parse_probe_json};
+use super::{
+    MAX_OUTPUT_BYTES, MediaProbeResult, MediaStreamResult, StreamType, is_meaningful_stream_detail,
+    parse_bool_text,
+};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BYTES: usize = 8 * 1024;
+
+/// Explicit `-show_entries` filter requesting only the format, stream, disposition, tag, and
+/// stream side-data fields that Lux persists, avoiding container chapters, packet/frame dumps,
+/// and dozens of unused ffprobe fields.
+const FFPROBE_SHOW_ENTRIES: &str = "format=format_name,size,duration,bit_rate:stream=index,codec_type,codec_name,width,height,display_aspect_ratio,profile,level,pix_fmt,bit_rate,bits_per_raw_sample,channels,channel_layout,sample_rate,r_frame_rate,avg_frame_rate,color_space,color_transfer,color_primaries,field_order:stream_disposition=default,forced,attached_pic,hearing_impaired:stream_tags=language,title:stream_side_data=side_data_type,dv_bl_signal_compatibility_id";
+
+/// `color_transfer` values that describe an SDR signal. Other values (including missing ones) are
+/// not guessed into a dynamic range.
+const SDR_COLOR_TRANSFERS: [&str; 5] = [
+    "bt709",
+    "smpte170m",
+    "iec61966-2-1",
+    "bt2020-10",
+    "bt2020-12",
+];
+
+fn ffprobe_args() -> [&'static str; 6] {
+    [
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_entries",
+        FFPROBE_SHOW_ENTRIES,
+    ]
+}
 
 #[derive(Clone, Debug)]
 pub struct FfprobeRunner {
@@ -101,14 +137,7 @@ impl FfprobeRunner {
             }
         };
         let child = Command::new(&self.binary)
-            .args([
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
+            .args(ffprobe_args())
             .arg(path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -177,6 +206,652 @@ impl FfprobeRunner {
 impl Default for FfprobeRunner {
     fn default() -> Self {
         Self::default_binary()
+    }
+}
+
+pub fn parse_probe_json(bytes: &[u8]) -> Result<MediaProbeResult, ProbeError> {
+    if bytes.len() > MAX_OUTPUT_BYTES {
+        return Err(ProbeError::OutputTooLarge);
+    }
+    let document: FfprobeDocument = serde_json::from_slice(bytes)
+        .map_err(|error| ProbeError::InvalidOutput(error.to_string()))?;
+
+    let (container, source_size, duration_ticks, bitrate) = match document.format {
+        Some(format) => (
+            format.format_name.and_then(FfprobeScalar::into_string),
+            match format.size {
+                Some(value) => value.parse_optional_integer("format.size")?,
+                None => None,
+            },
+            match format.duration {
+                Some(value) => value.parse_optional_duration("format.duration")?,
+                None => None,
+            },
+            match format.bit_rate {
+                Some(value) => value.parse_optional_integer("format.bit_rate")?,
+                None => None,
+            },
+        ),
+        None => (None, None, None, None),
+    };
+
+    let mut streams = Vec::new();
+    let mut stream_indices = HashSet::new();
+    if let Some(raw_streams) = document.streams {
+        streams.reserve(raw_streams.len());
+        stream_indices.reserve(raw_streams.len());
+        for (ordinal, stream) in raw_streams.into_iter().enumerate() {
+            let Some(stream_type) = stream
+                .codec_type
+                .as_ref()
+                .and_then(FfprobeScalar::as_str)
+                .and_then(parse_stream_type)
+            else {
+                continue;
+            };
+            if stream
+                .disposition
+                .as_ref()
+                .and_then(|disposition| disposition.attached_pic.as_ref())
+                .and_then(FfprobeScalar::as_i64)
+                .is_some_and(|value| value != 0)
+            {
+                continue;
+            }
+            let stream_index = match stream.index.as_ref() {
+                Some(value) => value.parse_integer("stream.index")?,
+                None => i64::try_from(ordinal).map_err(|_| {
+                    ProbeError::InvalidOutput("stream index overflows i64".to_owned())
+                })?,
+            };
+            if !stream_indices.insert(stream_index) {
+                return Err(ProbeError::InvalidOutput(
+                    "ffprobe stream indexes are duplicated".to_owned(),
+                ));
+            }
+            let mut details = BTreeMap::new();
+            let color_transfer = stream
+                .color_transfer
+                .as_ref()
+                .and_then(FfprobeScalar::as_str)
+                .map(str::to_owned);
+            insert_meaningful_detail(&mut details, "Width", stream.width);
+            insert_meaningful_detail(&mut details, "Height", stream.height);
+            insert_meaningful_detail(&mut details, "AspectRatio", stream.display_aspect_ratio);
+            insert_meaningful_detail(&mut details, "Profile", stream.profile);
+            insert_meaningful_detail(&mut details, "Level", stream.level);
+            insert_meaningful_detail(&mut details, "PixelFormat", stream.pix_fmt);
+            insert_meaningful_detail(&mut details, "BitRate", stream.bit_rate);
+            insert_meaningful_detail(&mut details, "BitDepth", stream.bits_per_raw_sample);
+            insert_meaningful_detail(&mut details, "Channels", stream.channels);
+            insert_meaningful_detail(&mut details, "ChannelLayout", stream.channel_layout);
+            insert_meaningful_detail(&mut details, "SampleRate", stream.sample_rate);
+            insert_meaningful_detail(&mut details, "RealFrameRate", stream.r_frame_rate);
+            insert_meaningful_detail(&mut details, "AverageFrameRate", stream.avg_frame_rate);
+            insert_meaningful_detail(&mut details, "ColorSpace", stream.color_space);
+            insert_meaningful_detail(&mut details, "ColorTransfer", stream.color_transfer);
+            insert_meaningful_detail(&mut details, "ColorPrimaries", stream.color_primaries);
+            insert_meaningful_detail(&mut details, "ScanType", stream.field_order);
+
+            if matches!(stream_type, StreamType::Video) {
+                derive_video_range(
+                    color_transfer.as_deref(),
+                    &stream.side_data_list.0,
+                    &mut details,
+                );
+            }
+            if let Some(hearing_impaired) = stream
+                .disposition
+                .as_ref()
+                .and_then(|disposition| disposition.hearing_impaired.as_ref())
+            {
+                details.insert(
+                    "IsHearingImpaired".to_owned(),
+                    Value::Bool(hearing_impaired.as_bool()),
+                );
+            }
+            let (language, title) = match stream.tags {
+                Some(tags) => (
+                    tags.language.and_then(FfprobeScalar::into_string),
+                    tags.title.and_then(FfprobeScalar::into_string),
+                ),
+                None => (None, None),
+            };
+            let (is_default, is_forced) = match stream.disposition {
+                Some(disposition) => (
+                    disposition
+                        .default
+                        .as_ref()
+                        .and_then(FfprobeScalar::as_i64)
+                        .is_some_and(|value| value != 0),
+                    disposition
+                        .forced
+                        .as_ref()
+                        .and_then(FfprobeScalar::as_i64)
+                        .is_some_and(|value| value != 0),
+                ),
+                None => (false, false),
+            };
+            streams.push(MediaStreamResult {
+                stream_index,
+                stream_type,
+                codec: stream.codec_name.and_then(FfprobeScalar::into_string),
+                language,
+                title,
+                is_default,
+                is_forced,
+                details,
+            });
+        }
+    }
+
+    Ok(MediaProbeResult {
+        container,
+        source_size,
+        duration_ticks,
+        bitrate,
+        streams,
+    })
+}
+
+fn parse_stream_type(value: &str) -> Option<StreamType> {
+    match value {
+        "video" => Some(StreamType::Video),
+        "audio" => Some(StreamType::Audio),
+        "subtitle" => Some(StreamType::Subtitle),
+        _ => None,
+    }
+}
+
+fn insert_meaningful_detail(
+    details: &mut BTreeMap<String, Value>,
+    target: &'static str,
+    scalar: Option<FfprobeScalar>,
+) {
+    let Some(value) = scalar.and_then(FfprobeScalar::into_json_value) else {
+        return;
+    };
+    if is_meaningful_stream_detail(target, &value) {
+        details.insert(target.to_owned(), value);
+    }
+}
+
+/// Derives Emby-style `VideoRange` / `VideoRangeType` from stream-level ffprobe data only.
+///
+/// A Dolby Vision configuration record takes precedence over the transfer function. PQ is reported
+/// as HDR10 without inspecting static metadata, because ffprobe's stream-level `side_data_list`
+/// usually omits it (it appears per frame). HDR10+ is intentionally not detected here.
+fn derive_video_range(
+    color_transfer: Option<&str>,
+    side_data_list: &[FfprobeSideData],
+    details: &mut BTreeMap<String, Value>,
+) {
+    let dovi = side_data_list.iter().find(|entry| {
+        entry
+            .side_data_type
+            .as_ref()
+            .and_then(FfprobeScalar::as_str)
+            == Some("DOVI configuration record")
+    });
+    let (range, range_type) = match dovi {
+        Some(record) => ("Dolby Vision", dolby_vision_range_type(record)),
+        None => match color_transfer {
+            Some("smpte2084") => ("HDR10", "HDR10"),
+            Some("arib-std-b67") => ("HLG", "HLG"),
+            Some(transfer) if SDR_COLOR_TRANSFERS.contains(&transfer) => ("SDR", "SDR"),
+            _ => return,
+        },
+    };
+    details
+        .entry("VideoRange".to_owned())
+        .or_insert_with(|| Value::from(range));
+    details
+        .entry("VideoRangeType".to_owned())
+        .or_insert_with(|| Value::from(range_type));
+}
+
+fn dolby_vision_range_type(record: &FfprobeSideData) -> &'static str {
+    match record
+        .dv_bl_signal_compatibility_id
+        .as_ref()
+        .and_then(FfprobeScalar::as_i64)
+    {
+        Some(1) => "DOVIWithHDR10",
+        Some(2) => "DOVIWithSDR",
+        Some(4) => "DOVIWithHLG",
+        _ => "DOVI",
+    }
+}
+
+#[derive(Deserialize)]
+struct FfprobeDocument {
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+    #[serde(default)]
+    streams: Option<Vec<FfprobeStream>>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    #[serde(default)]
+    format_name: Option<FfprobeScalar>,
+    #[serde(default)]
+    size: Option<FfprobeScalar>,
+    #[serde(default)]
+    duration: Option<FfprobeScalar>,
+    #[serde(default)]
+    bit_rate: Option<FfprobeScalar>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    #[serde(default)]
+    index: Option<FfprobeScalar>,
+    #[serde(default)]
+    codec_type: Option<FfprobeScalar>,
+    #[serde(default)]
+    codec_name: Option<FfprobeScalar>,
+    #[serde(default)]
+    width: Option<FfprobeScalar>,
+    #[serde(default)]
+    height: Option<FfprobeScalar>,
+    #[serde(default)]
+    display_aspect_ratio: Option<FfprobeScalar>,
+    #[serde(default)]
+    profile: Option<FfprobeScalar>,
+    #[serde(default)]
+    level: Option<FfprobeScalar>,
+    #[serde(default)]
+    pix_fmt: Option<FfprobeScalar>,
+    #[serde(default)]
+    bit_rate: Option<FfprobeScalar>,
+    #[serde(default)]
+    bits_per_raw_sample: Option<FfprobeScalar>,
+    #[serde(default)]
+    channels: Option<FfprobeScalar>,
+    #[serde(default)]
+    channel_layout: Option<FfprobeScalar>,
+    #[serde(default)]
+    sample_rate: Option<FfprobeScalar>,
+    #[serde(default)]
+    r_frame_rate: Option<FfprobeScalar>,
+    #[serde(default)]
+    avg_frame_rate: Option<FfprobeScalar>,
+    #[serde(default)]
+    color_space: Option<FfprobeScalar>,
+    #[serde(default)]
+    color_transfer: Option<FfprobeScalar>,
+    #[serde(default)]
+    color_primaries: Option<FfprobeScalar>,
+    #[serde(default)]
+    field_order: Option<FfprobeScalar>,
+    #[serde(default)]
+    disposition: Option<FfprobeDisposition>,
+    #[serde(default)]
+    tags: Option<FfprobeTags>,
+    #[serde(default)]
+    side_data_list: FfprobeSideDataList,
+}
+
+#[derive(Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    default: Option<FfprobeScalar>,
+    #[serde(default)]
+    forced: Option<FfprobeScalar>,
+    #[serde(default)]
+    attached_pic: Option<FfprobeScalar>,
+    #[serde(default)]
+    hearing_impaired: Option<FfprobeScalar>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeTags {
+    #[serde(default)]
+    language: Option<FfprobeScalar>,
+    #[serde(default)]
+    title: Option<FfprobeScalar>,
+}
+
+#[derive(Default)]
+struct FfprobeSideData {
+    side_data_type: Option<FfprobeScalar>,
+    dv_bl_signal_compatibility_id: Option<FfprobeScalar>,
+}
+
+#[derive(Default)]
+struct FfprobeSideDataList(Vec<FfprobeSideData>);
+
+impl<'de> Deserialize<'de> for FfprobeSideDataList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SideDataListVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SideDataListVisitor {
+            type Value = FfprobeSideDataList;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("ffprobe side_data_list")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some(entry) = seq.next_element::<FfprobeSideDataEntry>()? {
+                    if let Some(entry) = entry.0 {
+                        entries.push(entry);
+                    }
+                }
+                Ok(FfprobeSideDataList(entries))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataList(Vec::new()))
+            }
+        }
+
+        deserializer.deserialize_any(SideDataListVisitor)
+    }
+}
+
+struct FfprobeSideDataEntry(Option<FfprobeSideData>);
+
+impl<'de> Deserialize<'de> for FfprobeSideDataEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SideDataEntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SideDataEntryVisitor {
+            type Value = FfprobeSideDataEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("ffprobe side_data entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entry = FfprobeSideData::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "side_data_type" => {
+                            entry.side_data_type = map.next_value::<Option<FfprobeScalar>>()?;
+                        }
+                        "dv_bl_signal_compatibility_id" => {
+                            entry.dv_bl_signal_compatibility_id =
+                                map.next_value::<Option<FfprobeScalar>>()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(FfprobeSideDataEntry(Some(entry)))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FfprobeSideDataEntry(None))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataEntry(None))
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataEntry(None))
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataEntry(None))
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataEntry(None))
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataEntry(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FfprobeSideDataEntry(None))
+            }
+        }
+
+        deserializer.deserialize_any(SideDataEntryVisitor)
+    }
+}
+
+enum FfprobeScalar {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    String(String),
+    Null,
+    Ignored,
+}
+
+impl FfprobeScalar {
+    fn into_string(self) -> Option<String> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            Self::Uint(value) => i64::try_from(*value).ok(),
+            Self::String(value) => value.parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> bool {
+        match self {
+            Self::Bool(value) => *value,
+            Self::Int(value) => *value != 0,
+            Self::Uint(value) => *value != 0,
+            Self::String(value) => parse_bool_text(value),
+            _ => false,
+        }
+    }
+
+    fn into_json_value(self) -> Option<Value> {
+        match self {
+            Self::Bool(value) => Some(Value::Bool(value)),
+            Self::Int(value) => Some(Value::from(value)),
+            Self::Uint(value) => Some(Value::from(value)),
+            Self::Float(value) => serde_json::Number::from_f64(value).map(Value::Number),
+            Self::String(value) => Some(Value::String(value)),
+            Self::Null | Self::Ignored => None,
+        }
+    }
+
+    fn parse_integer(&self, field: &str) -> Result<i64, ProbeError> {
+        match self {
+            Self::Int(value) => Ok(*value),
+            Self::Uint(value) => i64::try_from(*value)
+                .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not an integer"))),
+            Self::String(text) => {
+                if text == "N/A" {
+                    return Err(ProbeError::InvalidOutput(format!("{field} is unavailable")));
+                }
+                text.parse::<i64>()
+                    .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not an integer")))
+            }
+            _ => Err(ProbeError::InvalidOutput(format!(
+                "{field} is not an integer"
+            ))),
+        }
+    }
+
+    fn parse_optional_integer(&self, field: &str) -> Result<Option<i64>, ProbeError> {
+        match self {
+            Self::Int(value) => Ok(Some(*value)),
+            Self::Uint(value) => i64::try_from(*value)
+                .map(Some)
+                .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not an integer"))),
+            Self::String(text) => {
+                if text == "N/A" {
+                    return Ok(None);
+                }
+                text.parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not an integer")))
+            }
+            _ => Err(ProbeError::InvalidOutput(format!(
+                "{field} is not an integer"
+            ))),
+        }
+    }
+
+    fn parse_optional_duration(&self, field: &str) -> Result<Option<i64>, ProbeError> {
+        let seconds = match self {
+            Self::Int(value) => *value as f64,
+            Self::Uint(value) => *value as f64,
+            Self::Float(value) => *value,
+            Self::String(text) => {
+                if text == "N/A" {
+                    return Ok(None);
+                }
+                text.parse::<f64>()
+                    .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not a duration")))?
+            }
+            _ => {
+                return Err(ProbeError::InvalidOutput(format!(
+                    "{field} is not a duration"
+                )));
+            }
+        };
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(ProbeError::InvalidOutput(format!(
+                "{field} is outside the supported range"
+            )));
+        }
+        let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
+            ProbeError::InvalidOutput(format!("{field} is outside the supported range"))
+        })?;
+        duration_to_ticks(duration)
+            .map(Some)
+            .map_err(|error| ProbeError::InvalidOutput(error.to_string()))
+    }
+}
+
+impl<'de> Deserialize<'de> for FfprobeScalar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ScalarVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ScalarVisitor {
+            type Value = FfprobeScalar;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("ffprobe scalar value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::Int(value))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::Uint(value))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::Float(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::String(value))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FfprobeScalar::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FfprobeScalar::Ignored)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FfprobeScalar::Ignored)
+            }
+        }
+
+        deserializer.deserialize_any(ScalarVisitor)
     }
 }
 
@@ -542,5 +1217,124 @@ mod tests {
 
     fn shell_quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    #[test]
+    fn ffprobe_args_use_explicit_show_entries_without_show_chapters() {
+        let args = super::ffprobe_args();
+        assert!(args.contains(&"-show_entries"));
+        assert!(!args.contains(&"-show_chapters"));
+        assert!(!args.contains(&"-show_format"));
+        assert!(!args.contains(&"-show_streams"));
+        let entries = args
+            .iter()
+            .skip_while(|arg| **arg != "-show_entries")
+            .nth(1)
+            .copied()
+            .expect("show_entries value");
+        for required in [
+            "format=format_name,size,duration,bit_rate",
+            "stream=index,codec_type,codec_name,",
+            "color_transfer",
+            "field_order",
+            "stream_disposition=default,forced,attached_pic,hearing_impaired",
+            "stream_tags=language,title",
+            "stream_side_data=side_data_type,dv_bl_signal_compatibility_id",
+        ] {
+            assert!(
+                entries.contains(required),
+                "missing required -show_entries fragment '{required}' in '{entries}'"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_parse_probe_json_ignores_unknown_fields_and_extracts_all_used_metadata() {
+        let payload = br#"{
+            "programs": [{"program_id": 1}],
+            "stream_groups": [],
+            "format": {
+                "format_name": "matroska,webm",
+                "size": "987654321",
+                "duration": "3600.25",
+                "bit_rate": "2194787",
+                "nb_streams": 3,
+                "tags": {"encoder": "ignored-format-tag"}
+            },
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "display_aspect_ratio": "16:9",
+                    "profile": "Main 10",
+                    "level": 153,
+                    "pix_fmt": "yuv420p10le",
+                    "bit_rate": "2000000",
+                    "bits_per_raw_sample": "10",
+                    "r_frame_rate": "24000/1001",
+                    "avg_frame_rate": "24000/1001",
+                    "color_space": "bt2020nc",
+                    "color_transfer": "smpte2084",
+                    "color_primaries": "bt2020",
+                    "field_order": "progressive",
+                    "unused_nested": {"big": [1, 2, 3]},
+                    "disposition": {"default": 1, "forced": 0, "attached_pic": 0},
+                    "tags": {"language": "eng", "title": "Main Video", "BPS": "ignored"},
+                    "side_data_list": [
+                        {"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_bl_signal_compatibility_id": 1}
+                    ]
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "eac3",
+                    "channels": 6,
+                    "channel_layout": "5.1(side)",
+                    "sample_rate": "48000",
+                    "r_frame_rate": "0/0",
+                    "disposition": {"default": 1, "forced": 0},
+                    "tags": {"language": "jpn", "title": "Japanese 5.1"}
+                }
+            ]
+        }"#;
+
+        let parsed = super::parse_probe_json(payload).expect("typed ffprobe parse");
+        assert_eq!(parsed.container.as_deref(), Some("matroska,webm"));
+        assert_eq!(parsed.source_size, Some(987_654_321));
+        assert_eq!(parsed.duration_ticks, Some(36_002_500_000));
+        assert_eq!(parsed.bitrate, Some(2_194_787));
+        assert_eq!(parsed.streams.len(), 2);
+
+        let video = &parsed.streams[0];
+        assert_eq!(video.codec.as_deref(), Some("hevc"));
+        assert_eq!(video.language.as_deref(), Some("eng"));
+        assert_eq!(video.title.as_deref(), Some("Main Video"));
+        assert!(video.is_default);
+        assert!(!video.is_forced);
+        assert_eq!(video.details.get("Width"), Some(&serde_json::json!(3840)));
+        assert_eq!(video.details.get("Height"), Some(&serde_json::json!(2160)));
+        assert_eq!(
+            video.details.get("VideoRange"),
+            Some(&serde_json::json!("Dolby Vision"))
+        );
+        assert_eq!(
+            video.details.get("VideoRangeType"),
+            Some(&serde_json::json!("DOVIWithHDR10"))
+        );
+        assert_eq!(
+            video.details.get("ScanType"),
+            Some(&serde_json::json!("progressive"))
+        );
+
+        let audio = &parsed.streams[1];
+        assert_eq!(audio.codec.as_deref(), Some("eac3"));
+        assert_eq!(audio.details.get("Channels"), Some(&serde_json::json!(6)));
+        assert!(
+            !audio.details.contains_key("RealFrameRate"),
+            "0/0 placeholder frame rate must be dropped"
+        );
     }
 }

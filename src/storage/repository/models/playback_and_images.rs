@@ -341,7 +341,7 @@ pub(crate) struct StoredSubtitleStream {
     pub(crate) is_forced: bool,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredItemImageCandidate {
     pub(crate) id: String,
     pub(crate) image_type: String,

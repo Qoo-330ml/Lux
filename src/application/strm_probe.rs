@@ -1019,37 +1019,47 @@ impl StrmProbeService {
             options.media_info_enabled && (options.include_ready || !source.has_media_info);
         let thumbnail_enabled =
             options.thumbnail_enabled && options.thumbnail_mode.allows_screenshots();
-        if thumbnail_enabled
-            && safe_strm_thumbnail_target(&path, &source.root_path)
-                .await
-                .is_none()
-        {
-            return SourceOutcome::failed(
-                &source.source_id,
-                "FAILED",
-                "STRM thumbnail path is outside the library root".to_owned(),
-            );
-        }
-        let thumbnail_needed = thumbnail_enabled
-            && if options.thumbnail_mode.prefers_screenshots() {
+        let thumbnail_needed = if thumbnail_enabled {
+            let Ok(canonical_root) = fs::canonicalize(&source.root_path).await else {
+                return SourceOutcome::failed(
+                    &source.source_id,
+                    "FAILED",
+                    "STRM thumbnail path is outside the library root".to_owned(),
+                );
+            };
+            let Some((expected_thumbnail, canonical_parent)) =
+                safe_strm_thumbnail_target_with_root(&path, &canonical_root).await
+            else {
+                return SourceOutcome::failed(
+                    &source.source_id,
+                    "FAILED",
+                    "STRM thumbnail path is outside the library root".to_owned(),
+                );
+            };
+            if options.thumbnail_mode.prefers_screenshots() {
                 !(source.has_strm_thumbnail
-                    && usable_strm_thumbnail(
-                        &path,
-                        &source.root_path,
+                    && usable_strm_thumbnail_with_root(
+                        &expected_thumbnail,
+                        &canonical_root,
+                        &canonical_parent,
                         source.thumbnail_path.as_deref(),
                     )
                     .await
                     .is_some())
             } else {
                 source.poster_fallback_required
-                    && usable_strm_thumbnail(
-                        &path,
-                        &source.root_path,
+                    && usable_strm_thumbnail_with_root(
+                        &expected_thumbnail,
+                        &canonical_root,
+                        &canonical_parent,
                         source.thumbnail_path.as_deref(),
                     )
                     .await
                     .is_none()
-            };
+            }
+        } else {
+            false
+        };
         if !media_info_needed && !thumbnail_needed {
             return SourceOutcome::skipped(source.source_id, source.has_media_info);
         }
@@ -1073,68 +1083,24 @@ impl StrmProbeService {
                 "STRM source URL is not allowed".to_owned(),
             );
         }
-        let permit = match semaphore.acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                return SourceOutcome::failed(
-                    &source.source_id,
-                    "FAILED",
-                    "STRM probe concurrency is unavailable".to_owned(),
-                );
-            }
-        };
-        // Per-operation limits do not bound the server: many operations could each start a full
-        // batch, so the shared budget is acquired as well.
-        let _global_permit = match self.global.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                return SourceOutcome::failed(
-                    &source.source_id,
-                    "FAILED",
-                    "STRM probe concurrency is unavailable".to_owned(),
-                );
-            }
-        };
         let target_host = extract_url_host(&url);
-        let mut attempt = 0_usize;
-        let result = loop {
-            if let Some(host) = target_host.as_deref() {
-                self.wait_for_host_cooldown(host).await;
-            }
-            let call_result = self
-                .plugins
-                .probe_media_with_options(
-                    &url,
-                    media_info_needed,
-                    thumbnail_needed,
-                    options.thumbnail_position_percent,
-                    user_agent,
-                )
-                .await;
-            match call_result {
-                Ok(output) => break Ok(output),
-                Err(error) => {
-                    let is_rate_limited = is_probe_rate_limited(&error);
-                    let is_server_error = is_probe_server_error(&error);
-                    if is_rate_limited && let Some(host) = target_host.as_deref() {
-                        self.record_host_cooldown(host, HOST_RATE_LIMIT_COOLDOWN);
-                    }
-                    if attempt < MAX_TRANSIENT_PROBE_RETRIES && (is_rate_limited || is_server_error)
-                    {
-                        attempt += 1;
-                        let backoff = if is_rate_limited {
-                            HOST_RATE_LIMIT_COOLDOWN
-                        } else {
-                            HOST_SERVER_ERROR_BACKOFF
-                        };
-                        tokio::time::sleep(backoff).await;
-                        continue;
-                    }
-                    break Err(error);
-                }
-            }
-        };
-        drop(permit);
+        let result = self
+            .run_probe_attempt_with_permits(
+                &semaphore,
+                target_host.as_deref(),
+                HOST_RATE_LIMIT_COOLDOWN,
+                HOST_SERVER_ERROR_BACKOFF,
+                || {
+                    self.plugins.probe_media_with_options(
+                        &url,
+                        media_info_needed,
+                        thumbnail_needed,
+                        options.thumbnail_position_percent,
+                        user_agent,
+                    )
+                },
+            )
+            .await;
         match result {
             Ok(result) => {
                 self.clear_playback_cooldown(&source.source_id);
@@ -1150,9 +1116,87 @@ impl StrmProbeService {
                 outcome.sidecar_context = Some(sidecar_context_for_target(&url));
                 outcome
             }
-            Err(error) => {
+            Err(ProbeAttemptError::ConcurrencyUnavailable) => SourceOutcome::failed(
+                &source.source_id,
+                "FAILED",
+                "STRM probe concurrency is unavailable".to_owned(),
+            ),
+            Err(ProbeAttemptError::Plugin(error)) => {
                 self.record_playback_cooldown(&source.source_id, is_permanent_probe_error(&error));
                 SourceOutcome::failed(&source.source_id, failure_status(&error), error.to_string())
+            }
+        }
+    }
+
+    async fn run_probe_attempt_with_permits<F, Fut, T>(
+        &self,
+        operation_semaphore: &Arc<Semaphore>,
+        target_host: Option<&str>,
+        rate_limit_backoff: Duration,
+        server_error_backoff: Duration,
+        mut execute: F,
+    ) -> Result<T, ProbeAttemptError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, PluginServiceError>>,
+    {
+        let mut attempt = 0_usize;
+        loop {
+            if let Some(host) = target_host {
+                self.wait_for_host_cooldown(host).await;
+            }
+            let permit = operation_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ProbeAttemptError::ConcurrencyUnavailable)?;
+            // Per-operation limits do not bound the server: many operations could each start a
+            // full batch, so the shared budget is acquired as well.
+            let global_permit = match self.global.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    drop(permit);
+                    return Err(ProbeAttemptError::ConcurrencyUnavailable);
+                }
+            };
+            // Another worker may have recorded a 429 cooldown while this task waited on the
+            // semaphores; drop both permits before sleeping so healthy hosts keep making progress.
+            if let Some(host) = target_host
+                && self
+                    .host_cooldowns
+                    .remaining(host, MAX_HOST_COOLDOWN_WAIT)
+                    .is_some()
+            {
+                drop(global_permit);
+                drop(permit);
+                continue;
+            }
+            let call_result = execute().await;
+            // Release both permits before sleeping on 429/5xx backoff retries so one rate-limited
+            // host never starves all global slots for healthy hosts.
+            drop(global_permit);
+            drop(permit);
+            match call_result {
+                Ok(output) => return Ok(output),
+                Err(error) => {
+                    let is_rate_limited = is_probe_rate_limited(&error);
+                    let is_server_error = is_probe_server_error(&error);
+                    if is_rate_limited && let Some(host) = target_host {
+                        self.record_host_cooldown(host, rate_limit_backoff);
+                    }
+                    if attempt < MAX_TRANSIENT_PROBE_RETRIES && (is_rate_limited || is_server_error)
+                    {
+                        attempt += 1;
+                        let backoff = if is_rate_limited {
+                            rate_limit_backoff
+                        } else {
+                            server_error_backoff
+                        };
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(ProbeAttemptError::Plugin(error));
+                }
             }
         }
     }
@@ -1524,11 +1568,22 @@ fn strm_thumbnail_image_batch(
     }
 }
 
-async fn safe_strm_thumbnail_target(media_path: &Path, root_path: &str) -> Option<PathBuf> {
+#[derive(Debug)]
+enum ProbeAttemptError {
+    ConcurrencyUnavailable,
+    Plugin(PluginServiceError),
+}
+
+async fn safe_strm_thumbnail_target_with_root(
+    media_path: &Path,
+    canonical_root: &Path,
+) -> Option<(PathBuf, PathBuf)> {
     let target = strm_thumbnail_path(media_path)?;
-    safe_strm_thumbnail_target_path(&target, root_path)
-        .await
-        .then_some(target)
+    let parent = target.parent()?;
+    let canonical_parent = fs::canonicalize(parent).await.ok()?;
+    canonical_parent
+        .starts_with(canonical_root)
+        .then_some((target, canonical_parent))
 }
 
 async fn safe_strm_thumbnail_target_path(target: &Path, root_path: &str) -> bool {
@@ -1544,19 +1599,42 @@ async fn safe_strm_thumbnail_target_path(target: &Path, root_path: &str) -> bool
     canonical_parent.starts_with(root)
 }
 
+#[cfg(test)]
 async fn usable_strm_thumbnail(
     media_path: &Path,
     root_path: &str,
     registered_path: Option<&str>,
 ) -> Option<PathBuf> {
-    let root = fs::canonicalize(root_path).await.ok()?;
-    let expected = strm_thumbnail_path(media_path)?;
+    let canonical_root = fs::canonicalize(root_path).await.ok()?;
+    let (expected_thumbnail, canonical_parent) =
+        safe_strm_thumbnail_target_with_root(media_path, &canonical_root).await?;
+    usable_strm_thumbnail_with_root(
+        &expected_thumbnail,
+        &canonical_root,
+        &canonical_parent,
+        registered_path,
+    )
+    .await
+}
+
+async fn usable_strm_thumbnail_with_root(
+    expected_thumbnail: &Path,
+    canonical_root: &Path,
+    canonical_parent: &Path,
+    registered_path: Option<&str>,
+) -> Option<PathBuf> {
+    let expected_name = expected_thumbnail.file_name()?;
+    let canonical_expected = canonical_parent.join(expected_name);
     let mut candidates = Vec::with_capacity(2);
     if let Some(registered_path) = registered_path {
-        candidates.push(PathBuf::from(registered_path));
+        let registered = PathBuf::from(registered_path);
+        if registered != expected_thumbnail && registered != canonical_expected {
+            candidates.push((registered, false));
+        }
     }
-    candidates.push(expected);
-    for candidate in candidates {
+    candidates.push((expected_thumbnail.to_path_buf(), true));
+
+    for (candidate, is_expected) in candidates {
         let Ok(metadata) = fs::symlink_metadata(&candidate).await else {
             continue;
         };
@@ -1564,29 +1642,67 @@ async fn usable_strm_thumbnail(
         if !file_type.is_file() || file_type.is_symlink() {
             continue;
         }
-        let Ok(canonical) = fs::canonicalize(&candidate).await else {
-            continue;
-        };
-        if !canonical.starts_with(&root) {
+        let size = metadata.len();
+        if size < 4 || size > MAX_STRM_THUMBNAIL_BYTES as u64 {
             continue;
         }
-        let Ok(metadata) = fs::metadata(&canonical).await else {
-            continue;
+        let canonical = if is_expected {
+            canonical_expected.clone()
+        } else if candidate.parent() == expected_thumbnail.parent()
+            || candidate.parent() == Some(canonical_parent)
+        {
+            let Some(file_name) = candidate.file_name() else {
+                continue;
+            };
+            canonical_parent.join(file_name)
+        } else {
+            let Ok(canonical) = fs::canonicalize(&candidate).await else {
+                continue;
+            };
+            if !canonical.starts_with(canonical_root) {
+                continue;
+            }
+            canonical
         };
-        let Ok(size) = usize::try_from(metadata.len()) else {
-            continue;
-        };
-        if size == 0 || size > MAX_STRM_THUMBNAIL_BYTES {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&canonical).await else {
-            continue;
-        };
-        if is_valid_jpeg(&bytes) {
+        if has_valid_jpeg_markers(&canonical).await {
             return Some(canonical);
         }
     }
     None
+}
+
+async fn has_valid_jpeg_markers(path: &Path) -> bool {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || has_valid_jpeg_markers_sync(&path))
+        .await
+        .unwrap_or(false)
+}
+
+fn has_valid_jpeg_markers_sync(path: &Path) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let size = metadata.len();
+    if size < 4 || size > MAX_STRM_THUMBNAIL_BYTES as u64 {
+        return false;
+    }
+    let mut head = [0_u8; 2];
+    if file.read_exact(&mut head).is_err() || head != [0xff, 0xd8] {
+        return false;
+    }
+    if file.seek(SeekFrom::End(-2)).is_err() {
+        return false;
+    }
+    let mut tail = [0_u8; 2];
+    file.read_exact(&mut tail).is_ok() && tail == [0xff, 0xd9]
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1985,6 +2101,178 @@ mod tests {
                 .iter()
                 .all(|image| image.local_path == "/library/Example-thumbnail.jpg")
         );
+    }
+
+    #[tokio::test]
+    async fn semaphore_permits_are_released_before_cooldown_and_429_backoff_sleeps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse().expect("test address"),
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await.expect("database");
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config.config_dir.clone(),
+        );
+        let mut service = StrmProbeService::new(database.clone(), plugins);
+        // Restrict global slots to 1 so holding a slot across sleep would starve a healthy host.
+        service.global = Arc::new(Semaphore::new(1));
+        let operation_sem = Arc::new(Semaphore::new(1));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (entered_backoff_tx, entered_backoff_rx) = tokio::sync::oneshot::channel();
+        let entered_backoff_tx = Arc::new(StdMutex::new(Some(entered_backoff_tx)));
+
+        let backoff_service = service.clone();
+        let backoff_op = Arc::clone(&operation_sem);
+        let backoff_attempts = Arc::clone(&attempts);
+        let rate_limited_task = tokio::spawn(async move {
+            backoff_service
+                .run_probe_attempt_with_permits(
+                    &backoff_op,
+                    Some("throttled.example.invalid"),
+                    Duration::from_millis(250),
+                    Duration::from_millis(50),
+                    || {
+                        let attempt = backoff_attempts.fetch_add(1, Ordering::AcqRel);
+                        let notify = Arc::clone(&entered_backoff_tx);
+                        async move {
+                            if attempt == 0 {
+                                if let Some(tx) = notify.lock().expect("lock").take() {
+                                    let _ = tx.send(());
+                                }
+                                Err(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                                    code: "MEDIA_PROBE_HTTP_429".to_owned(),
+                                    message: "rate limited".to_owned(),
+                                }))
+                            } else {
+                                Ok("retried-ok")
+                            }
+                        }
+                    },
+                )
+                .await
+        });
+
+        entered_backoff_rx.await.expect("first attempt ran");
+        // Yield briefly so the rate-limited task drops both permits and enters its 250ms backoff sleep.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            service.global.available_permits(),
+            1,
+            "global permit must be released before 429 backoff sleep"
+        );
+        assert_eq!(
+            operation_sem.available_permits(),
+            1,
+            "operation permit must be released before 429 backoff sleep"
+        );
+
+        // A healthy host must be able to acquire both slots and finish immediately while the
+        // throttled host is sleeping in backoff.
+        let healthy = tokio::time::timeout(
+            Duration::from_millis(100),
+            service.run_probe_attempt_with_permits(
+                &operation_sem,
+                Some("healthy.example.invalid"),
+                Duration::from_millis(250),
+                Duration::from_millis(50),
+                || async { Ok::<_, PluginServiceError>("healthy-ok") },
+            ),
+        )
+        .await
+        .expect("healthy host must not be starved by throttled host")
+        .expect("healthy probe should succeed");
+        assert_eq!(healthy, "healthy-ok");
+
+        let retried = rate_limited_task
+            .await
+            .expect("retry task join")
+            .expect("rate-limited host should succeed on retry");
+        assert_eq!(retried, "retried-ok");
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn usable_strm_thumbnail_checks_4_byte_jpeg_markers_without_full_read() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let root = temp_dir.path().join("lib");
+        tokio::fs::create_dir_all(&root).await.expect("root");
+        let strm_path = root.join("Movie.strm");
+        tokio::fs::write(&strm_path, b"https://example.invalid/v.mkv")
+            .await
+            .expect("strm");
+        let thumb_path = root.join("Movie-thumbnail.jpg");
+
+        // Large valid JPEG (2 MiB payload between SOI and EOI markers).
+        let mut large_jpeg = vec![0x42_u8; 2 * 1024 * 1024];
+        large_jpeg[0] = 0xff;
+        large_jpeg[1] = 0xd8;
+        let len = large_jpeg.len();
+        large_jpeg[len - 2] = 0xff;
+        large_jpeg[len - 1] = 0xd9;
+        tokio::fs::write(&thumb_path, &large_jpeg)
+            .await
+            .expect("write valid large jpeg");
+        let root_str = root.to_string_lossy().into_owned();
+        assert!(
+            usable_strm_thumbnail(&strm_path, &root_str, None)
+                .await
+                .is_some(),
+            "valid large JPEG must be accepted via 4-byte marker check"
+        );
+
+        // Corrupt EOI marker must be rejected.
+        large_jpeg[len - 1] = 0x00;
+        tokio::fs::write(&thumb_path, &large_jpeg)
+            .await
+            .expect("write bad eoi");
+        assert!(
+            usable_strm_thumbnail(&strm_path, &root_str, None)
+                .await
+                .is_none()
+        );
+
+        // Truncated (< 4 bytes) file must be rejected.
+        tokio::fs::write(&thumb_path, b"\xff\xd8\xff")
+            .await
+            .expect("write short");
+        assert!(
+            usable_strm_thumbnail(&strm_path, &root_str, None)
+                .await
+                .is_none()
+        );
+
+        // Minimal 4-byte JPEG markers must be accepted.
+        tokio::fs::write(&thumb_path, b"\xff\xd8\xff\xd9")
+            .await
+            .expect("write minimal");
+        assert!(
+            usable_strm_thumbnail(&strm_path, &root_str, None)
+                .await
+                .is_some()
+        );
+
+        // Symlink must be rejected even if its target is a valid JPEG.
+        #[cfg(unix)]
+        {
+            let real = temp_dir.path().join("outside.jpg");
+            tokio::fs::write(&real, b"\xff\xd8\xff\xd9")
+                .await
+                .expect("write real");
+            tokio::fs::remove_file(&thumb_path)
+                .await
+                .expect("remove thumb");
+            std::os::unix::fs::symlink(&real, &thumb_path).expect("symlink");
+            assert!(
+                usable_strm_thumbnail(&strm_path, &root_str, None)
+                    .await
+                    .is_none()
+            );
+        }
     }
 }
 

@@ -181,6 +181,7 @@ impl ProgressThrottle {
     }
 
     /// Creates a count-only throttle that becomes due every `max_items` recorded items.
+    #[cfg(test)]
     pub(crate) fn count_only(max_items: usize) -> Self {
         Self {
             max_items: max_items.max(1),

@@ -1,6 +1,51 @@
 use super::*;
 use crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE;
 
+const LIBRARY_POSTER_SAMPLE_FROM_PIVOT_SQL: &str = "SELECT ii.item_id, ii.local_path
+     FROM media_items mi
+     JOIN item_images ii
+       ON ii.item_id = mi.id
+      AND ii.image_type = 'POSTER'
+      AND ii.image_index = 0
+     WHERE mi.library_id = ?
+       AND mi.removed_at IS NULL
+       AND mi.id >= ?
+     ORDER BY mi.id ASC
+     LIMIT ?";
+
+const LIBRARY_POSTER_SAMPLE_BEFORE_PIVOT_SQL: &str = "SELECT ii.item_id, ii.local_path
+     FROM media_items mi
+     JOIN item_images ii
+       ON ii.item_id = mi.id
+      AND ii.image_type = 'POSTER'
+      AND ii.image_index = 0
+     WHERE mi.library_id = ?
+       AND mi.removed_at IS NULL
+       AND mi.id < ?
+     ORDER BY mi.id ASC
+     LIMIT ?";
+
+fn sample_item_id_pivot() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn resolve_library_poster_root(local_path: &str, roots: &[String]) -> String {
+    roots
+        .iter()
+        .filter(|root| {
+            let trimmed = root.trim_end_matches('/');
+            local_path.starts_with(trimmed)
+                && local_path
+                    .as_bytes()
+                    .get(trimmed.len())
+                    .is_some_and(|byte| *byte == b'/')
+        })
+        .max_by_key(|root| root.len())
+        .or_else(|| roots.first())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Row of `list_catalog_image_tags_by_ids`: one image tag of a catalog item.
 #[derive(Debug, sqlx::FromRow)]
 pub(super) struct CatalogImageTagRow {
@@ -883,24 +928,55 @@ impl Database {
         library_id: &str,
         limit: i64,
     ) -> Result<Vec<StoredLibraryPoster>, StorageError> {
-        self.query_as::<StoredLibraryPoster>(
-            "SELECT ii.item_id, ii.local_path, lr.canonical_path AS root_path
-             FROM item_images ii
-             JOIN media_items mi ON mi.id = ii.item_id
-             JOIN library_roots lr ON lr.library_id = mi.library_id
-             WHERE mi.library_id = ?
-               AND mi.removed_at IS NULL
-               AND ii.image_type = 'POSTER'
-               AND ii.image_index = 0
-             GROUP BY ii.item_id, ii.local_path, lr.canonical_path
-             ORDER BY random()
-             LIMIT ?",
-        )
-        .bind(library_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let roots: Vec<String> = self
+            .query_scalar(
+                "SELECT canonical_path
+                 FROM library_roots
+                 WHERE library_id = ?
+                 ORDER BY canonical_path",
+            )
+            .bind(library_id)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pivot = sample_item_id_pivot();
+        let mut rows: Vec<(String, String)> = self
+            .query_as(LIBRARY_POSTER_SAMPLE_FROM_PIVOT_SQL)
+            .bind(library_id)
+            .bind(&pivot)
+            .bind(limit)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        let remaining = limit.saturating_sub(i64::try_from(rows.len()).unwrap_or(i64::MAX));
+        if remaining > 0 {
+            let mut wrap_rows: Vec<(String, String)> = self
+                .query_as(LIBRARY_POSTER_SAMPLE_BEFORE_PIVOT_SQL)
+                .bind(library_id)
+                .bind(&pivot)
+                .bind(remaining)
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
+            rows.append(&mut wrap_rows);
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(item_id, local_path)| {
+                let root_path = resolve_library_poster_root(&local_path, &roots);
+                StoredLibraryPoster {
+                    item_id,
+                    local_path,
+                    root_path,
+                }
+            })
+            .collect())
     }
 
     pub(crate) async fn find_item_image(
@@ -944,5 +1020,142 @@ impl Database {
             .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(result.rows_affected() == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        LIBRARY_POSTER_SAMPLE_BEFORE_PIVOT_SQL, LIBRARY_POSTER_SAMPLE_FROM_PIVOT_SQL,
+        resolve_library_poster_root, sample_item_id_pivot,
+    };
+    use sqlx::Row;
+
+    #[test]
+    fn sample_pivot_and_root_resolution_handle_edge_cases() {
+        let pivot = sample_item_id_pivot();
+        assert!(uuid::Uuid::parse_str(&pivot).is_ok());
+        let roots = vec!["/media/a".to_owned(), "/media/a/sub".to_owned()];
+        assert_eq!(
+            resolve_library_poster_root("/media/a/sub/movie/poster.jpg", &roots),
+            "/media/a/sub"
+        );
+        assert_eq!(
+            resolve_library_poster_root("/media/a/other/poster.jpg", &roots),
+            "/media/a"
+        );
+        assert_eq!(
+            resolve_library_poster_root("/config/metadata/poster.jpg", &roots),
+            "/media/a"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_random_library_poster_paths_uses_indexed_sampling_without_temp_sort()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        for sql in [
+            LIBRARY_POSTER_SAMPLE_FROM_PIVOT_SQL,
+            LIBRARY_POSTER_SAMPLE_BEFORE_PIVOT_SQL,
+        ] {
+            assert!(
+                !sql.to_ascii_lowercase().contains("random()"),
+                "poster sampling query must not sort by random(): {sql}"
+            );
+            let plan: Vec<String> = database
+                .query_dynamic(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .bind("lib-sample")
+                .bind("80000000-0000-4000-8000-000000000000")
+                .bind(64_i64)
+                .fetch_all(database.pool())
+                .await?
+                .into_iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_media_items_people_visible")),
+                "poster sampling query must seek idx_media_items_people_visible: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .all(|detail| !detail.contains("USE TEMP B-TREE")),
+                "poster sampling query must not require a full sort: {plan:?}"
+            );
+        }
+
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('lib-sample', 'Movies', 'MOVIE');
+                 INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES
+                     ('r1', 'lib-sample', '/media/one', '/media/one', 1, 1),
+                     ('r2', 'lib-sample', '/media/two', '/media/two', 1, 1);",
+            )
+            .execute(database.pool())
+            .await?;
+
+        for index in 0..12_i64 {
+            let item_id = format!("item-{index:02}");
+            let root = if index % 2 == 0 {
+                "/media/one"
+            } else {
+                "/media/two"
+            };
+            let local_path = format!("{root}/movie-{index}/poster.jpg");
+            let removed_at: Option<i64> = (index == 11).then_some(999);
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     added_at, removed_at
+                 ) VALUES (?, 'lib-sample', 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', ?, ?)",
+            )
+            .bind(&item_id)
+            .bind(format!("Movie {index:02}"))
+            .bind(format!("movie {index:02}"))
+            .bind(1_000 + index * 100)
+            .bind(removed_at)
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO item_images (
+                     id, item_id, image_type, image_index, local_path, source
+                 ) VALUES (?, ?, 'POSTER', 0, ?, 'LOCAL')",
+            )
+            .bind(format!("img-{index:02}"))
+            .bind(&item_id)
+            .bind(&local_path)
+            .execute(database.pool())
+            .await?;
+        }
+
+        let sampled = database
+            .list_random_library_poster_paths("lib-sample", 64)
+            .await?;
+        assert_eq!(
+            sampled.len(),
+            11,
+            "must return all non-removed posters across both pivot halves without duplicates"
+        );
+        let unique_ids: std::collections::HashSet<&str> = sampled
+            .iter()
+            .map(|poster| poster.item_id.as_str())
+            .collect();
+        assert_eq!(unique_ids.len(), 11);
+        for poster in &sampled {
+            assert!(
+                poster.local_path.starts_with(&poster.root_path),
+                "poster {} should match its root {}",
+                poster.local_path,
+                poster.root_path
+            );
+        }
+
+        let limited = database
+            .list_random_library_poster_paths("lib-sample", 5)
+            .await?;
+        assert_eq!(limited.len(), 5);
+        Ok(())
     }
 }

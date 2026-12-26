@@ -1405,6 +1405,48 @@ impl Database {
         Ok(())
     }
 
+    /// Persists a micro-batch of completed probe updates and failure records in a single
+    /// transaction and wakes outbox consumers once after commit.
+    pub(crate) async fn save_media_probe_batch(
+        &self,
+        updates: &[MediaProbeUpdate<'_>],
+        failures: &[(&str, &str, &str)],
+    ) -> Result<(), StorageError> {
+        if updates.is_empty() && failures.is_empty() {
+            return Ok(());
+        }
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut changed = false;
+        for update in updates {
+            self.save_media_probe_in_transaction(&mut transaction, update)
+                .await?;
+            changed = true;
+        }
+        for &(source_id, status, error) in failures {
+            let result = self
+                .query(
+                    "UPDATE media_sources
+                     SET probe_status = ?, probe_error = ?, updated_at = unixepoch()
+                     WHERE id = ?",
+                )
+                .bind(status)
+                .bind(error)
+                .bind(source_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            if result.rows_affected() > 0 {
+                changed = true;
+            }
+        }
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        if changed {
+            // A probe result changes source columns the read model and the search index derive.
+            self.signal_outbox_consumers();
+        }
+        Ok(())
+    }
+
     pub(crate) async fn save_media_probe_for_scan_file_change(
         &self,
         job_id: &str,
@@ -1619,16 +1661,9 @@ impl Database {
                     is_external, is_default, is_forced
                  ) VALUES {values}"
             );
-            let compacted_details: Vec<Option<String>> = batch
-                .iter()
-                .map(|stream| {
-                    stream
-                        .details_json
-                        .and_then(crate::storage::payload_compaction::compact_stream_details_json)
-                })
-                .collect();
             let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
-            for (stream, details_json) in batch.iter().zip(compacted_details.iter()) {
+            for stream in batch {
+                let details_json = normalize_precompacted_stream_details_json(stream.details_json);
                 statement = statement
                     .bind(Uuid::now_v7().to_string())
                     .bind(update.source_id)
@@ -1637,7 +1672,7 @@ impl Database {
                     .bind(stream.codec)
                     .bind(stream.language)
                     .bind(stream.title)
-                    .bind(details_json.as_deref())
+                    .bind(details_json)
                     .bind(stream.external_path)
                     .bind(database_flag(stream.is_external))
                     .bind(database_flag(stream.is_default))
@@ -2495,6 +2530,15 @@ impl Database {
     }
 }
 
+fn normalize_precompacted_stream_details_json(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2903,6 +2947,157 @@ mod tests {
         assert!(
             plan.iter().all(|d| !d.contains("USE TEMP B-TREE")),
             "explicit source_id lookup must not sort: {plan:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn save_media_probe_batch_persists_successes_and_failures_in_one_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = crate::storage::test_database().await?;
+        database
+            .query(
+                "INSERT INTO libraries (id, name, kind) VALUES ('mb-lib', 'Movies', 'MOVIE');
+                 INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES ('mb-root', 'mb-lib', '/media/mb', '/media/mb', 1, 1);
+                 INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, identification_status,
+                     has_available_source
+                 ) VALUES
+                     ('mb-item-1', 'mb-lib', 'MOVIE', 'One', 'one', 'LOCAL_CONFIRMED', 1),
+                     ('mb-item-2', 'mb-lib', 'MOVIE', 'Two', 'two', 'LOCAL_CONFIRMED', 1),
+                     ('mb-item-3', 'mb-lib', 'MOVIE', 'Three', 'three', 'LOCAL_CONFIRMED', 1);
+                 INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing
+                 ) VALUES
+                     ('mb-fe-1', 'mb-root', 'one.mkv', 'FILE', 100, 1, 'g1', 0),
+                     ('mb-fe-2', 'mb-root', 'two.mkv', 'FILE', 200, 1, 'g1', 0),
+                     ('mb-fe-3', 'mb-root', 'three.mkv', 'FILE', 300, 1, 'g1', 0);
+                 INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, container, size, is_default, probe_status
+                 ) VALUES
+                     ('mb-src-1', 'mb-item-1', 'LOCAL_FILE', 'mb-fe-1', 'mkv', 100, 1, 'PENDING'),
+                     ('mb-src-2', 'mb-item-2', 'LOCAL_FILE', 'mb-fe-2', 'mkv', 200, 1, 'PENDING'),
+                     ('mb-src-3', 'mb-item-3', 'LOCAL_FILE', 'mb-fe-3', 'mkv', 300, 1, 'PENDING');",
+            )
+            .execute(database.pool())
+            .await?;
+
+        database.reset_query_count();
+        database.save_media_probe_batch(&[], &[]).await?;
+        assert_eq!(
+            database.query_count(),
+            0,
+            "empty batch must not start a transaction"
+        );
+
+        let streams_one = [
+            MediaStreamUpdate {
+                stream_index: 0,
+                stream_type: "VIDEO",
+                codec: Some("hevc"),
+                language: None,
+                title: None,
+                details_json: Some(r#"{"Width":1920,"Height":1080}"#),
+                external_path: None,
+                is_external: false,
+                is_default: true,
+                is_forced: false,
+            },
+            MediaStreamUpdate {
+                stream_index: 1,
+                stream_type: "AUDIO",
+                codec: Some("aac"),
+                language: Some("eng"),
+                title: None,
+                details_json: Some("{}"),
+                external_path: None,
+                is_external: false,
+                is_default: true,
+                is_forced: false,
+            },
+        ];
+        let streams_two = [MediaStreamUpdate {
+            stream_index: 0,
+            stream_type: "VIDEO",
+            codec: Some("h264"),
+            language: None,
+            title: None,
+            details_json: Some("   "),
+            external_path: None,
+            is_external: false,
+            is_default: true,
+            is_forced: false,
+        }];
+        let updates = [
+            MediaProbeUpdate {
+                source_id: "mb-src-1",
+                container: Some("matroska"),
+                source_size: Some(100),
+                duration_ticks: Some(10_000_000),
+                bitrate: Some(500_000),
+                streams: &streams_one,
+                chapters: &[],
+                preserve_external_streams: false,
+            },
+            MediaProbeUpdate {
+                source_id: "mb-src-2",
+                container: Some("matroska"),
+                source_size: Some(200),
+                duration_ticks: Some(20_000_000),
+                bitrate: Some(800_000),
+                streams: &streams_two,
+                chapters: &[],
+                preserve_external_streams: false,
+            },
+        ];
+        let failures = [("mb-src-3", "TIMEOUT", "ffprobe timed out")];
+
+        database.reset_query_count();
+        database.save_media_probe_batch(&updates, &failures).await?;
+        // Per ready source: UPDATE media_sources + DELETE media_streams + 1 batched INSERT = 3 queries (x2 = 6)
+        // Plus 1 UPDATE media_sources for the failure = 7 queries in one transaction.
+        assert_eq!(database.query_count(), 7);
+
+        let statuses: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, probe_status, probe_error FROM media_sources
+             WHERE id IN ('mb-src-1', 'mb-src-2', 'mb-src-3') ORDER BY id",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            statuses,
+            vec![
+                ("mb-src-1".to_owned(), "READY".to_owned(), None),
+                ("mb-src-2".to_owned(), "READY".to_owned(), None),
+                (
+                    "mb-src-3".to_owned(),
+                    "TIMEOUT".to_owned(),
+                    Some("ffprobe timed out".to_owned())
+                ),
+            ]
+        );
+
+        let stored_details: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT media_source_id, stream_index, details_json FROM media_streams
+             WHERE media_source_id IN ('mb-src-1', 'mb-src-2')
+             ORDER BY media_source_id, stream_index",
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            stored_details,
+            vec![
+                (
+                    "mb-src-1".to_owned(),
+                    0,
+                    Some(r#"{"Width":1920,"Height":1080}"#.to_owned())
+                ),
+                ("mb-src-1".to_owned(), 1, None),
+                ("mb-src-2".to_owned(), 0, None),
+            ]
         );
         Ok(())
     }

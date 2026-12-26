@@ -9,7 +9,8 @@ use std::{
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::{
-    DynamicImage, ImageFormat as RasterFormat, ImageReader, Rgb, Rgba, RgbaImage,
+    DynamicImage, GrayImage, ImageFormat as RasterFormat, ImageReader, Luma, Rgb, RgbImage, Rgba,
+    RgbaImage,
     imageops::{self, FilterType},
 };
 use imageproc::{
@@ -985,14 +986,163 @@ fn resolve_cover_font(source: CoverFontSource) -> Result<FontArc, LibraryCoverEr
     }
 }
 
-fn decode_poster_card(
-    path: &Path,
+enum FittedCard {
+    Opaque(RgbImage),
+    Transparent(RgbaImage),
+}
+
+struct CardShadowMask {
     card_width: u32,
     card_height: u32,
     corner_radius: u32,
-    shadow_offset: i32,
-    shadow_blur: f32,
-) -> Option<(RgbaImage, Rgb<u8>)> {
+    card_left: u32,
+    card_top: u32,
+    shadow: GrayImage,
+}
+
+static CARD_SHADOW_MASK: OnceLock<CardShadowMask> = OnceLock::new();
+
+fn cached_card_shadow_mask() -> &'static CardShadowMask {
+    CARD_SHADOW_MASK.get_or_init(|| {
+        build_card_shadow_mask(
+            scale_cover_dimension(410),
+            scale_cover_dimension(610),
+            scale_cover_dimension(46),
+            scale_cover_coordinate(15),
+            scale_cover_coordinate(15),
+            scale_cover_font_size(15.0),
+        )
+    })
+}
+
+fn build_card_shadow_mask(
+    card_width: u32,
+    card_height: u32,
+    corner_radius: u32,
+    offset_x: i32,
+    offset_y: i32,
+    blur: f32,
+) -> CardShadowMask {
+    let radius = corner_radius.min(card_width / 2).min(card_height / 2);
+    let blur_px = blur.ceil() as u32;
+    let width = card_width + offset_x.unsigned_abs() + blur_px * 2;
+    let height = card_height + offset_y.unsigned_abs() + blur_px * 2;
+    let shadow_left = blur_px + offset_x.max(0) as u32;
+    let shadow_top = blur_px + offset_y.max(0) as u32;
+    let card_left = blur_px + (-offset_x).max(0) as u32;
+    let card_top = blur_px + (-offset_y).max(0) as u32;
+    let mut mask = GrayImage::new(width, height);
+    for y in 0..card_height {
+        for x in 0..card_width {
+            if !is_outside_rounded_corner(x, y, card_width, card_height, radius) {
+                mask.put_pixel(shadow_left + x, shadow_top + y, Luma([180]));
+            }
+        }
+    }
+    let shadow = imageops::fast_blur(&mask, blur);
+    CardShadowMask {
+        card_width,
+        card_height,
+        corner_radius: radius,
+        card_left,
+        card_top,
+        shadow,
+    }
+}
+
+fn compose_card_with_shadow_mask(card: &FittedCard, mask: &CardShadowMask) -> RgbaImage {
+    let (width, height) = mask.shadow.dimensions();
+    let shadow_raw = mask.shadow.as_raw();
+    let mut raw = vec![0_u8; shadow_raw.len().saturating_mul(4)];
+    for (index, &alpha) in shadow_raw.iter().enumerate() {
+        raw[index * 4 + 3] = alpha;
+    }
+    let mut canvas =
+        RgbaImage::from_raw(width, height, raw).unwrap_or_else(|| RgbaImage::new(width, height));
+    for y in 0..mask.card_height {
+        for x in 0..mask.card_width {
+            if is_outside_rounded_corner(
+                x,
+                y,
+                mask.card_width,
+                mask.card_height,
+                mask.corner_radius,
+            ) {
+                continue;
+            }
+            let target_x = mask.card_left + x;
+            let target_y = mask.card_top + y;
+            match card {
+                FittedCard::Opaque(rgb) => {
+                    let source = rgb.get_pixel(x, y);
+                    canvas.put_pixel(
+                        target_x,
+                        target_y,
+                        Rgba([source.0[0], source.0[1], source.0[2], 255]),
+                    );
+                }
+                FittedCard::Transparent(rgba) => {
+                    let source = rgba.get_pixel(x, y);
+                    let source_alpha = u32::from(source.0[3]);
+                    if source_alpha == 0 {
+                        continue;
+                    }
+                    let destination = canvas.get_pixel_mut(target_x, target_y);
+                    let destination_alpha = u32::from(destination.0[3]);
+                    let output_alpha =
+                        source_alpha + destination_alpha * (255 - source_alpha) / 255;
+                    if output_alpha == 0 {
+                        continue;
+                    }
+                    for channel in 0..3 {
+                        destination.0[channel] = ((u32::from(source.0[channel]) * source_alpha
+                            + u32::from(destination.0[channel])
+                                * destination_alpha
+                                * (255 - source_alpha)
+                                / 255)
+                            / output_alpha) as u8;
+                    }
+                    destination.0[3] = output_alpha as u8;
+                }
+            }
+        }
+    }
+    canvas
+}
+
+fn average_card_color(card: &FittedCard) -> Rgb<u8> {
+    let (mut red, mut green, mut blue, count) = match card {
+        FittedCard::Opaque(rgb) => {
+            let count = u64::from(rgb.width()) * u64::from(rgb.height());
+            let (mut r, mut g, mut b) = (0_u64, 0_u64, 0_u64);
+            for pixel in rgb.pixels() {
+                r += u64::from(pixel.0[0]);
+                g += u64::from(pixel.0[1]);
+                b += u64::from(pixel.0[2]);
+            }
+            (r, g, b, count)
+        }
+        FittedCard::Transparent(rgba) => {
+            let count = u64::from(rgba.width()) * u64::from(rgba.height());
+            let (mut r, mut g, mut b) = (0_u64, 0_u64, 0_u64);
+            for pixel in rgba.pixels() {
+                r += u64::from(pixel.0[0]);
+                g += u64::from(pixel.0[1]);
+                b += u64::from(pixel.0[2]);
+            }
+            (r, g, b, count)
+        }
+    };
+    if count == 0 {
+        return Rgb([0, 0, 0]);
+    }
+    red = (red + count / 2) / count;
+    green = (green + count / 2) / count;
+    blue = (blue + count / 2) / count;
+    Rgb([red as u8, green as u8, blue as u8])
+}
+
+fn decode_poster_card(path: &Path, card_width: u32, card_height: u32) -> Option<FittedCard> {
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_COVER_SOURCE_POSTER_BYTES
     {
@@ -1007,18 +1157,8 @@ fn decode_poster_card(
     reader.limits(limits);
     let poster = reader.decode().ok()?;
     let card = fit_cover(&poster, card_width, card_height);
-    let sample_image = DynamicImage::ImageRgba8(card.clone())
-        .resize(1, 1, FilterType::Triangle)
-        .to_rgb8();
-    let sample = *sample_image.get_pixel(0, 0);
     drop(poster);
-    let shadowed = add_shadow(
-        &rounded_corners(card, corner_radius),
-        shadow_offset,
-        shadow_offset,
-        shadow_blur,
-    );
-    Some((shadowed, sample))
+    Some(card)
 }
 
 fn render_auto_library_cover_from_paths(
@@ -1027,23 +1167,14 @@ fn render_auto_library_cover_from_paths(
     poster_paths: &[PathBuf],
     font_source: CoverFontSource,
 ) -> Result<Vec<u8>, LibraryCoverError> {
-    let card_width = scale_cover_dimension(410);
-    let card_height = scale_cover_dimension(610);
-    let corner_radius = scale_cover_dimension(46);
-    let shadow_offset = scale_cover_coordinate(15);
-    let shadow_blur = scale_cover_font_size(15.0);
+    let shadow_mask = cached_card_shadow_mask();
     // Decode one source poster at a time and resize immediately to card dimensions so nine
     // full-resolution posters are never retained simultaneously in memory.
     let mut cards = Vec::with_capacity(AUTO_LIBRARY_COVER_POSTER_COUNT);
     for path in poster_paths {
-        if let Some(card) = decode_poster_card(
-            path,
-            card_width,
-            card_height,
-            corner_radius,
-            shadow_offset,
-            shadow_blur,
-        ) {
+        if let Some(card) =
+            decode_poster_card(path, shadow_mask.card_width, shadow_mask.card_height)
+        {
             cards.push(card);
             if cards.len() == AUTO_LIBRARY_COVER_POSTER_COUNT {
                 break;
@@ -1057,9 +1188,8 @@ fn render_auto_library_cover_from_paths(
     }
     shuffle(&mut cards);
 
-    let mut canvas = gradient_background_from_sample(cards[0].1);
-    let card_w = cards[0].0.width();
-    let card_h = cards[0].0.height();
+    let mut canvas = gradient_background_from_sample(average_card_color(&cards[0]));
+    let (card_w, card_h) = shadow_mask.shadow.dimensions();
     let stack_gap = scale_cover_coordinate(-30);
     let margin_y = scale_cover_dimension(22);
     let column_height = card_h
@@ -1070,7 +1200,8 @@ fn render_auto_library_cover_from_paths(
         for row in 0..3 {
             let index = column * 3 + row;
             let y = i64::from(row as u32 * card_h) + i64::from(stack_gap * row as i32);
-            overlay(&mut stack, &cards[index].0, 0, y as i32);
+            let shadowed = compose_card_with_shadow_mask(&cards[index], shadow_mask);
+            overlay(&mut stack, &shadowed, 0, y as i32);
         }
         let rotated = rotate_cover_column(&stack);
         let x = scale_cover_coordinate(350 + column as i32 * 410);
@@ -1158,61 +1289,81 @@ fn lerp(left: u8, right: u8, ratio: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-fn fit_cover(image: &DynamicImage, width: u32, height: u32) -> RgbaImage {
+fn fit_cover(image: &DynamicImage, width: u32, height: u32) -> FittedCard {
     let scale = (width as f32 / image.width() as f32).max(height as f32 / image.height() as f32);
     let resized_width = (image.width() as f32 * scale).ceil() as u32;
     let resized_height = (image.height() as f32 * scale).ceil() as u32;
-    let resized = imageops::resize(
-        &image.to_rgba8(),
-        resized_width,
-        resized_height,
-        FilterType::CatmullRom,
-    );
+    if !image.color().has_alpha() {
+        let resized = match image.as_rgb8() {
+            Some(rgb) => {
+                imageops::resize(rgb, resized_width, resized_height, FilterType::CatmullRom)
+            }
+            None => imageops::resize(
+                &image.to_rgb8(),
+                resized_width,
+                resized_height,
+                FilterType::CatmullRom,
+            ),
+        };
+        let x = resized.width().saturating_sub(width) / 2;
+        let y = resized.height().saturating_sub(height) / 2;
+        return FittedCard::Opaque(imageops::crop_imm(&resized, x, y, width, height).to_image());
+    }
+    let resized = match image.as_rgba8() {
+        Some(rgba) => imageops::resize(rgba, resized_width, resized_height, FilterType::CatmullRom),
+        None => imageops::resize(
+            &image.to_rgba8(),
+            resized_width,
+            resized_height,
+            FilterType::CatmullRom,
+        ),
+    };
     let x = resized.width().saturating_sub(width) / 2;
     let y = resized.height().saturating_sub(height) / 2;
-    imageops::crop_imm(&resized, x, y, width, height).to_image()
+    FittedCard::Transparent(imageops::crop_imm(&resized, x, y, width, height).to_image())
 }
 
-fn rounded_corners(mut image: RgbaImage, radius: u32) -> RgbaImage {
-    let radius = radius.min(image.width() / 2).min(image.height() / 2);
-    let radius_squared = i64::from(radius) * i64::from(radius);
-    for y in 0..image.height() {
-        for x in 0..image.width() {
-            let dx = if x < radius {
-                i64::from(radius - x)
-            } else if x >= image.width() - radius {
-                i64::from(x - (image.width() - radius - 1))
-            } else {
-                0
-            };
-            let dy = if y < radius {
-                i64::from(radius - y)
-            } else if y >= image.height() - radius {
-                i64::from(y - (image.height() - radius - 1))
-            } else {
-                0
-            };
-            if dx > 0 && dy > 0 && dx * dx + dy * dy > radius_squared {
-                image.get_pixel_mut(x, y).0[3] = 0;
-            }
-        }
+fn is_outside_rounded_corner(x: u32, y: u32, width: u32, height: u32, radius: u32) -> bool {
+    if radius == 0 {
+        return false;
     }
-    image
+    let dx = if x < radius {
+        i64::from(radius - x)
+    } else if x >= width - radius {
+        i64::from(x - (width - radius - 1))
+    } else {
+        0
+    };
+    let dy = if y < radius {
+        i64::from(radius - y)
+    } else if y >= height - radius {
+        i64::from(y - (height - radius - 1))
+    } else {
+        0
+    };
+    dx > 0 && dy > 0 && dx * dx + dy * dy > i64::from(radius) * i64::from(radius)
 }
 
+#[cfg(test)]
 fn add_shadow(image: &RgbaImage, offset_x: i32, offset_y: i32, blur: f32) -> RgbaImage {
     let blur_px = blur.ceil() as u32;
     let width = image.width() + offset_x.unsigned_abs() + blur_px * 2;
     let height = image.height() + offset_y.unsigned_abs() + blur_px * 2;
-    let mut shadow = RgbaImage::new(width, height);
+    let mut shadow_mask = GrayImage::new(width, height);
     for (x, y, pixel) in image.enumerate_pixels() {
         let alpha = u16::from(pixel.0[3]) * 180 / 255;
         let shadow_x = blur_px + offset_x.max(0) as u32 + x;
         let shadow_y = blur_px + offset_y.max(0) as u32 + y;
-        shadow.put_pixel(shadow_x, shadow_y, Rgba([0, 0, 0, alpha as u8]));
+        shadow_mask.put_pixel(shadow_x, shadow_y, Luma([alpha as u8]));
     }
-    let shadow = imageops::fast_blur(&shadow, blur);
-    let mut result = shadow;
+    let blurred = imageops::fast_blur(&shadow_mask, blur);
+    let blurred_raw = blurred.as_raw();
+    let mut raw = vec![0_u8; blurred_raw.len().saturating_mul(4)];
+    for (index, &alpha) in blurred_raw.iter().enumerate() {
+        raw[index * 4 + 3] = alpha;
+    }
+    let mut result =
+        RgbaImage::from_raw(width, height, raw).unwrap_or_else(|| RgbaImage::new(width, height));
     overlay(
         &mut result,
         image,
@@ -1571,5 +1722,51 @@ mod tests {
         let another_media_item_id: LibraryId = uuid::Uuid::now_v7().to_string().parse()?;
         assert!(covers.resolve(another_media_item_id).await?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn cached_shadow_mask_is_initialized_once_and_composes_rgb8_cards_with_rounded_corners() {
+        use image::{DynamicImage, Rgb, RgbImage};
+
+        use super::{
+            FittedCard, average_card_color, cached_card_shadow_mask, compose_card_with_shadow_mask,
+            fit_cover,
+        };
+
+        let first = cached_card_shadow_mask();
+        let second = cached_card_shadow_mask();
+        assert!(
+            std::ptr::eq(first, second),
+            "single-channel shadow mask must be cached in a OnceLock"
+        );
+        assert_eq!(first.card_width, 273);
+        assert_eq!(first.card_height, 407);
+        assert_eq!(first.shadow.dimensions(), (303, 437));
+
+        let opaque_source =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(40, 60, Rgb([40, 120, 200])));
+        let fitted = fit_cover(&opaque_source, first.card_width, first.card_height);
+        assert!(
+            matches!(fitted, FittedCard::Opaque(_)),
+            "opaque posters must resize directly in RGB8 without RGBA8 conversion"
+        );
+        assert_eq!(average_card_color(&fitted), Rgb([40, 120, 200]));
+
+        let composed = compose_card_with_shadow_mask(&fitted, first);
+        assert_eq!(composed.dimensions(), first.shadow.dimensions());
+        // Center pixel of the composed card is opaque poster content.
+        assert_eq!(
+            *composed.get_pixel(
+                first.card_left + first.card_width / 2,
+                first.card_top + first.card_height / 2,
+            ),
+            Rgba([40, 120, 200, 255])
+        );
+        // Top-left corner of the card lies outside the rounded radius so it keeps shadow RGB (0,0,0).
+        let corner_pixel = composed.get_pixel(first.card_left, first.card_top);
+        assert_eq!(
+            [corner_pixel.0[0], corner_pixel.0[1], corner_pixel.0[2]],
+            [0, 0, 0]
+        );
     }
 }

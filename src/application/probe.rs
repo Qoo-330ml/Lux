@@ -29,6 +29,13 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_XML_EVENTS: usize = 20_000;
 const LIBRARY_SOURCE_PAGE_SIZE: usize = 500;
 const PROBE_ADMISSION_TICK: Duration = Duration::from_secs(1);
+/// Micro-batch flush threshold for background probe persistence: accumulate completed probe
+/// results so ffprobe worker dispatch stays decoupled from DB transactions and outbox wakes.
+const PROBE_PERSIST_BATCH_SIZE: usize = 24;
+const PROBE_PERSIST_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+/// Bounded async queue for post-probe NFO stream-details writebacks; drained before each page
+/// finishes so callers observe written NFOs deterministically without stalling ffprobe dispatch.
+const NFO_WRITEBACK_QUEUE_CAPACITY: usize = 64;
 /// Upper bound on how long a PlaybackInfo request waits for a probe permit before it falls back
 /// to the stored media information. The probe itself keeps the runner timeout.
 const PLAYBACK_PROBE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,7 +43,7 @@ pub(crate) const MAX_EFFECTIVE_PROBE_CONCURRENCY: usize = 512;
 
 mod runner;
 use runner::read_limited;
-pub use runner::{FfprobeRunner, ProbeError};
+pub use runner::{FfprobeRunner, ProbeError, parse_probe_json};
 mod adaptive;
 mod concurrency;
 
@@ -130,117 +137,6 @@ impl StreamType {
             Self::Audio => "AUDIO",
             Self::Subtitle => "SUBTITLE",
         }
-    }
-}
-
-pub fn parse_probe_json(bytes: &[u8]) -> Result<MediaProbeResult, ProbeError> {
-    if bytes.len() > MAX_OUTPUT_BYTES {
-        return Err(ProbeError::OutputTooLarge);
-    }
-    let document: Value = serde_json::from_slice(bytes)
-        .map_err(|error| ProbeError::InvalidOutput(error.to_string()))?;
-    let object = document.as_object().ok_or_else(|| {
-        ProbeError::InvalidOutput("ffprobe JSON root is not an object".to_owned())
-    })?;
-
-    let format = object.get("format").and_then(Value::as_object);
-    let container = format.and_then(|value| string_field(value, "format_name"));
-    let source_size = match format.and_then(|value| value.get("size")) {
-        Some(value) => parse_optional_integer(value, "format.size")?,
-        None => None,
-    };
-    let duration_ticks = match format.and_then(|value| value.get("duration")) {
-        Some(value) => parse_optional_duration(value, "format.duration")?,
-        None => None,
-    };
-    let bitrate = match format.and_then(|value| value.get("bit_rate")) {
-        Some(value) => parse_optional_integer(value, "format.bit_rate")?,
-        None => None,
-    };
-
-    let mut streams = Vec::new();
-    let mut stream_indices = HashSet::new();
-    if let Some(values) = object.get("streams") {
-        let values = values.as_array().ok_or_else(|| {
-            ProbeError::InvalidOutput("ffprobe streams is not an array".to_owned())
-        })?;
-        for (ordinal, value) in values.iter().enumerate() {
-            let Some(stream) = value.as_object() else {
-                return Err(ProbeError::InvalidOutput(
-                    "ffprobe stream is not an object".to_owned(),
-                ));
-            };
-            let Some(stream_type) = stream
-                .get("codec_type")
-                .and_then(Value::as_str)
-                .and_then(parse_stream_type)
-            else {
-                continue;
-            };
-            let disposition = stream.get("disposition").and_then(Value::as_object);
-            if disposition
-                .and_then(|value| integer_field(value, "attached_pic"))
-                .is_some_and(|value| value != 0)
-            {
-                continue;
-            }
-            let stream_index = stream
-                .get("index")
-                .map(|value| parse_integer(value, "stream.index"))
-                .transpose()?
-                .unwrap_or(i64::try_from(ordinal).map_err(|_| {
-                    ProbeError::InvalidOutput("stream index overflows i64".to_owned())
-                })?);
-            if !stream_indices.insert(stream_index) {
-                return Err(ProbeError::InvalidOutput(
-                    "ffprobe stream indexes are duplicated".to_owned(),
-                ));
-            }
-            let tags = stream.get("tags").and_then(Value::as_object);
-            let mut details = ffprobe_stream_details(stream);
-            if matches!(stream_type, StreamType::Video) {
-                derive_video_range(stream, &mut details);
-            }
-            if let Some(disposition) = disposition
-                && disposition.contains_key("hearing_impaired")
-            {
-                details.insert(
-                    "IsHearingImpaired".to_owned(),
-                    Value::Bool(bool_field(disposition, "hearing_impaired")),
-                );
-            }
-            streams.push(MediaStreamResult {
-                stream_index,
-                stream_type,
-                codec: string_field(stream, "codec_name"),
-                language: tags.and_then(|value| string_field(value, "language")),
-                title: tags.and_then(|value| string_field(value, "title")),
-                is_default: disposition
-                    .and_then(|value| integer_field(value, "default"))
-                    .is_some_and(|value| value != 0),
-                is_forced: disposition
-                    .and_then(|value| integer_field(value, "forced"))
-                    .is_some_and(|value| value != 0),
-                details,
-            });
-        }
-    }
-
-    Ok(MediaProbeResult {
-        container,
-        source_size,
-        duration_ticks,
-        bitrate,
-        streams,
-    })
-}
-
-fn parse_stream_type(value: &str) -> Option<StreamType> {
-    match value {
-        "video" => Some(StreamType::Video),
-        "audio" => Some(StreamType::Audio),
-        "subtitle" => Some(StreamType::Subtitle),
-        _ => None,
     }
 }
 
@@ -643,95 +539,6 @@ fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<St
     object.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn integer_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<i64> {
-    object.get(key).and_then(|value| match value {
-        Value::Number(value) => value.as_i64(),
-        Value::String(value) => value.parse().ok(),
-        _ => None,
-    })
-}
-
-/// `color_transfer` values that describe an SDR signal. Other values (including missing ones) are
-/// not guessed into a dynamic range.
-const SDR_COLOR_TRANSFERS: [&str; 5] = [
-    "bt709",
-    "smpte170m",
-    "iec61966-2-1",
-    "bt2020-10",
-    "bt2020-12",
-];
-
-/// Derives Emby-style `VideoRange` / `VideoRangeType` from stream-level ffprobe data only.
-///
-/// A Dolby Vision configuration record takes precedence over the transfer function. PQ is reported
-/// as HDR10 without inspecting static metadata, because ffprobe's stream-level `side_data_list`
-/// usually omits it (it appears per frame). HDR10+ is intentionally not detected here.
-fn derive_video_range(
-    stream: &serde_json::Map<String, Value>,
-    details: &mut BTreeMap<String, Value>,
-) {
-    let (range, range_type) = match dolby_vision_record(stream) {
-        Some(record) => ("Dolby Vision", dolby_vision_range_type(record)),
-        None => match stream.get("color_transfer").and_then(Value::as_str) {
-            Some("smpte2084") => ("HDR10", "HDR10"),
-            Some("arib-std-b67") => ("HLG", "HLG"),
-            Some(transfer) if SDR_COLOR_TRANSFERS.contains(&transfer) => ("SDR", "SDR"),
-            _ => return,
-        },
-    };
-    details
-        .entry("VideoRange".to_owned())
-        .or_insert_with(|| Value::from(range));
-    details
-        .entry("VideoRangeType".to_owned())
-        .or_insert_with(|| Value::from(range_type));
-}
-
-fn dolby_vision_record(
-    stream: &serde_json::Map<String, Value>,
-) -> Option<&serde_json::Map<String, Value>> {
-    stream
-        .get("side_data_list")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_object)
-        .find(|entry| {
-            entry.get("side_data_type").and_then(Value::as_str) == Some("DOVI configuration record")
-        })
-}
-
-fn dolby_vision_range_type(record: &serde_json::Map<String, Value>) -> &'static str {
-    match integer_field(record, "dv_bl_signal_compatibility_id") {
-        Some(1) => "DOVIWithHDR10",
-        Some(2) => "DOVIWithSDR",
-        Some(4) => "DOVIWithHLG",
-        _ => "DOVI",
-    }
-}
-
-fn ffprobe_stream_details(stream: &serde_json::Map<String, Value>) -> BTreeMap<String, Value> {
-    const FIELDS: [(&str, &str); 17] = [
-        ("width", "Width"),
-        ("height", "Height"),
-        ("display_aspect_ratio", "AspectRatio"),
-        ("profile", "Profile"),
-        ("level", "Level"),
-        ("pix_fmt", "PixelFormat"),
-        ("bit_rate", "BitRate"),
-        ("bits_per_raw_sample", "BitDepth"),
-        ("channels", "Channels"),
-        ("channel_layout", "ChannelLayout"),
-        ("sample_rate", "SampleRate"),
-        ("r_frame_rate", "RealFrameRate"),
-        ("avg_frame_rate", "AverageFrameRate"),
-        ("color_space", "ColorSpace"),
-        ("color_transfer", "ColorTransfer"),
-        ("color_primaries", "ColorPrimaries"),
-        ("field_order", "ScanType"),
-    ];
-    copy_detail_fields(stream, &FIELDS)
-}
-
 fn copy_detail_fields(
     object: &serde_json::Map<String, Value>,
     fields: &[(&str, &str)],
@@ -752,57 +559,6 @@ fn copy_detail_fields(
 #[cfg(test)]
 pub(crate) use crate::storage::payload_compaction::compact_stream_details_json;
 pub(crate) use crate::storage::payload_compaction::is_meaningful_stream_detail;
-
-fn parse_integer(value: &Value, field: &str) -> Result<i64, ProbeError> {
-    let text = scalar_text(value)
-        .ok_or_else(|| ProbeError::InvalidOutput(format!("{field} is not an integer")))?;
-    if text == "N/A" {
-        return Err(ProbeError::InvalidOutput(format!("{field} is unavailable")));
-    }
-    text.parse::<i64>()
-        .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not an integer")))
-}
-
-fn parse_optional_integer(value: &Value, field: &str) -> Result<Option<i64>, ProbeError> {
-    let text = scalar_text(value)
-        .ok_or_else(|| ProbeError::InvalidOutput(format!("{field} is not an integer")))?;
-    if text == "N/A" {
-        return Ok(None);
-    }
-    text.parse::<i64>()
-        .map(Some)
-        .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not an integer")))
-}
-
-fn parse_optional_duration(value: &Value, field: &str) -> Result<Option<i64>, ProbeError> {
-    let text = scalar_text(value)
-        .ok_or_else(|| ProbeError::InvalidOutput(format!("{field} is not a duration")))?;
-    if text == "N/A" {
-        return Ok(None);
-    }
-    let seconds = text
-        .parse::<f64>()
-        .map_err(|_| ProbeError::InvalidOutput(format!("{field} is not a duration")))?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(ProbeError::InvalidOutput(format!(
-            "{field} is outside the supported range"
-        )));
-    }
-    let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
-        ProbeError::InvalidOutput(format!("{field} is outside the supported range"))
-    })?;
-    duration_to_ticks(duration)
-        .map(Some)
-        .map_err(|error| ProbeError::InvalidOutput(error.to_string()))
-}
-
-fn scalar_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) => Some(value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
 
 #[derive(Clone)]
 pub struct MediaProbeService {
@@ -830,11 +586,107 @@ pub enum PlaybackProbeOutcome {
     Skipped,
 }
 
-type ProbeTaskResult = (
-    StoredMediaSourcePath,
-    PathBuf,
-    Result<Option<MediaProbeResult>, ProbeError>,
-);
+struct CompletedProbeTask {
+    source: StoredMediaSourcePath,
+    result: Result<Option<(MediaProbeResult, Vec<ExternalSubtitle>)>, ProbeError>,
+}
+
+enum PendingProbePersist {
+    Ready {
+        item_id: String,
+        source_id: String,
+        result: MediaProbeResult,
+        external_subtitles: Vec<ExternalSubtitle>,
+    },
+    Failed {
+        source_id: String,
+        status: &'static str,
+        error: String,
+    },
+}
+
+struct NfoWritebackJob {
+    item_id: String,
+    source_id: String,
+    result: MediaProbeResult,
+}
+
+fn spawn_nfo_writeback_worker(
+    nfo_writer: Option<NfoWriteService>,
+) -> (
+    Option<tokio::sync::mpsc::Sender<NfoWritebackJob>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let Some(nfo_writer) = nfo_writer else {
+        return (None, None);
+    };
+    let (sender, mut receiver) =
+        tokio::sync::mpsc::channel::<NfoWritebackJob>(NFO_WRITEBACK_QUEUE_CAPACITY);
+    let handle = tokio::spawn(async move {
+        while let Some(job) = receiver.recv().await {
+            if let Err(error) = nfo_writer
+                .write_item_probe_details(&job.item_id, &job.source_id, &job.result)
+                .await
+            {
+                tracing::warn!(
+                    item_id = %job.item_id,
+                    error_code = nfo_write_error_code(&error),
+                    "NFO stream details could not be updated after media probe"
+                );
+            }
+        }
+    });
+    (Some(sender), Some(handle))
+}
+
+fn record_completed_probe_task(
+    joined: Result<CompletedProbeTask, tokio::task::JoinError>,
+    report: &mut ProbeReport,
+    states: &mut Vec<(String, ProbeTargetState)>,
+    batch: &mut Vec<PendingProbePersist>,
+    batch_flush_deadline: &mut Option<tokio::time::Instant>,
+) -> Result<(), ProbeServiceError> {
+    let task = joined.map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
+    match task.result {
+        Ok(Some((result, external_subtitles))) => {
+            report.ready += 1;
+            states.push((task.source.source_id.clone(), ProbeTargetState::Done));
+            if batch.is_empty() {
+                *batch_flush_deadline =
+                    Some(tokio::time::Instant::now() + PROBE_PERSIST_FLUSH_INTERVAL);
+            }
+            batch.push(PendingProbePersist::Ready {
+                item_id: task.source.item_id,
+                source_id: task.source.source_id,
+                result,
+                external_subtitles,
+            });
+        }
+        Ok(None) => {
+            // A selected STRM source remains pending for its persisted plugin job.
+            report.skipped += 1;
+            states.push((task.source.source_id, ProbeTargetState::Skipped));
+        }
+        Err(error) => {
+            if matches!(error, ProbeError::Timeout) {
+                report.timed_out += 1;
+            } else {
+                report.failed += 1;
+            }
+            states.push((task.source.source_id.clone(), ProbeTargetState::Failed));
+            if batch.is_empty() {
+                *batch_flush_deadline =
+                    Some(tokio::time::Instant::now() + PROBE_PERSIST_FLUSH_INTERVAL);
+            }
+            batch.push(PendingProbePersist::Failed {
+                source_id: task.source.source_id,
+                status: error.failure_status(),
+                error: error.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
 
 fn nfo_write_error_code(error: &NfoWriteError) -> &'static str {
     match error {
@@ -1214,78 +1066,170 @@ impl MediaProbeService {
         let page_worker_limit = configured_limit
             .clamp(1, MAX_EFFECTIVE_PROBE_CONCURRENCY)
             .min(LIBRARY_SOURCE_PAGE_SIZE);
-        let mut pending = JoinSet::<ProbeTaskResult>::new();
+        let mut pending = JoinSet::<CompletedProbeTask>::new();
         let first_tick = tokio::time::Instant::now() + PROBE_ADMISSION_TICK;
         let mut admission_ticks = interval_at(first_tick, PROBE_ADMISSION_TICK);
         admission_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            if runtime
-                .is_closing()
-                .map_err(|error| ProbeServiceError::Worker(error.to_string()))?
-            {
-                return Err(ProbeServiceError::Worker(
-                    "probe admission is closing".to_owned(),
-                ));
-            }
-            let mut blocked_version = None;
-            while pending.len() < page_worker_limit {
-                if !local_inputs.is_empty() {
-                    let observed_version = runtime
+        let (nfo_tx, nfo_worker) = spawn_nfo_writeback_worker(self.nfo_writer.clone());
+        let mut batch = Vec::<PendingProbePersist>::with_capacity(PROBE_PERSIST_BATCH_SIZE);
+        let mut batch_flush_deadline: Option<tokio::time::Instant> = None;
+
+        let loop_result: Result<(), ProbeServiceError> = async {
+            loop {
+                if runtime
+                    .is_closing()
+                    .map_err(|error| ProbeServiceError::Worker(error.to_string()))?
+                {
+                    if !batch.is_empty() {
+                        let _ = self.flush_probe_batch(&mut batch, nfo_tx.as_ref()).await;
+                    }
+                    return Err(ProbeServiceError::Worker(
+                        "probe admission is closing".to_owned(),
+                    ));
+                }
+                let mut blocked_version = None;
+                while pending.len() < page_worker_limit {
+                    if !local_inputs.is_empty() {
+                        let observed_version = runtime
+                            .version()
+                            .map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
+                        let permit = match session.try_acquire(Instant::now()) {
+                            Ok(Some(permit)) => permit,
+                            Ok(None) => {
+                                blocked_version = Some(observed_version);
+                                let Some((source, path)) = sidecar_inputs.pop_front() else {
+                                    break;
+                                };
+                                let service = self.clone();
+                                let subtitles = Arc::clone(&subtitle_cache);
+                                pending.spawn(async move {
+                                    let result = service
+                                        .probe_strm_sidecars_with_subtitles(
+                                            &source.root_path,
+                                            &path,
+                                            subtitles.as_ref(),
+                                        )
+                                        .await;
+                                    CompletedProbeTask { source, result }
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(ProbeServiceError::Worker(error.to_string()));
+                            }
+                        };
+                        let Some((source, path)) = local_inputs.pop_front() else {
+                            return Err(ProbeServiceError::Worker(
+                                "local probe input disappeared after admission".to_owned(),
+                            ));
+                        };
+                        let service = self.clone();
+                        let subtitles = Arc::clone(&subtitle_cache);
+                        pending.spawn(async move {
+                            let result = service
+                                .probe_source_with_permit_and_subtitles(
+                                    &source.root_path,
+                                    &path,
+                                    permit,
+                                    subtitles.as_ref(),
+                                )
+                                .await;
+                            CompletedProbeTask { source, result }
+                        });
+                        blocked_version = None;
+                        continue;
+                    }
+                    if let Some((source, path)) = sidecar_inputs.pop_front() {
+                        let service = self.clone();
+                        let subtitles = Arc::clone(&subtitle_cache);
+                        pending.spawn(async move {
+                            let result = service
+                                .probe_strm_sidecars_with_subtitles(
+                                    &source.root_path,
+                                    &path,
+                                    subtitles.as_ref(),
+                                )
+                                .await;
+                            CompletedProbeTask { source, result }
+                        });
+                        continue;
+                    }
+                    break;
+                }
+
+                let flush_due = batch.len() >= PROBE_PERSIST_BATCH_SIZE
+                    || (!batch.is_empty()
+                        && batch_flush_deadline
+                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline));
+                if flush_due {
+                    self.flush_probe_batch(&mut batch, nfo_tx.as_ref()).await?;
+                    batch_flush_deadline = None;
+                }
+
+                if pending.is_empty() && local_inputs.is_empty() && sidecar_inputs.is_empty() {
+                    break;
+                }
+
+                let observed_version = blocked_version.unwrap_or(
+                    runtime
                         .version()
-                        .map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
-                    let permit = match session.try_acquire(Instant::now()) {
-                        Ok(Some(permit)) => permit,
-                        Ok(None) => {
-                            blocked_version = Some(observed_version);
-                            let Some((source, path)) = sidecar_inputs.pop_front() else {
-                                break;
-                            };
-                            let service = self.clone();
-                            pending.spawn(async move {
-                                let result = service.probe_strm_sidecars(&path).await;
-                                (source, path, result)
-                            });
-                            continue;
+                        .map_err(|error| ProbeServiceError::Worker(error.to_string()))?,
+                );
+                if pending.is_empty() {
+                    tokio::select! {
+                        changed = runtime.wait_for_change_since(observed_version) => {
+                            changed.map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
                         }
-                        Err(error) => {
-                            return Err(ProbeServiceError::Worker(error.to_string()));
+                        _ = async {
+                            if let Some(deadline) = batch_flush_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if batch_flush_deadline.is_some() => {
+                            self.flush_probe_batch(&mut batch, nfo_tx.as_ref()).await?;
+                            batch_flush_deadline = None;
                         }
-                    };
-                    let Some((source, path)) = local_inputs.pop_front() else {
-                        return Err(ProbeServiceError::Worker(
-                            "local probe input disappeared after admission".to_owned(),
-                        ));
-                    };
-                    let service = self.clone();
-                    pending.spawn(async move {
-                        let result = service.probe_source_with_permit(&path, permit).await;
-                        (source, path, result)
-                    });
-                    blocked_version = None;
+                        _ = admission_ticks.tick() => {
+                            self.update_probe_pressure(&session).await?;
+                            runtime
+                                .tick(Instant::now())
+                                .map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
+                        }
+                    }
                     continue;
                 }
-                if let Some((source, path)) = sidecar_inputs.pop_front() {
-                    let service = self.clone();
-                    pending.spawn(async move {
-                        let result = service.probe_strm_sidecars(&path).await;
-                        (source, path, result)
-                    });
-                    continue;
-                }
-                break;
-            }
 
-            if pending.is_empty() && local_inputs.is_empty() && sidecar_inputs.is_empty() {
-                break;
-            }
-
-            let observed_version = blocked_version.unwrap_or(
-                runtime
-                    .version()
-                    .map_err(|error| ProbeServiceError::Worker(error.to_string()))?,
-            );
-            if pending.is_empty() {
                 tokio::select! {
+                    joined = pending.join_next() => {
+                        let joined = joined.ok_or_else(|| {
+                            ProbeServiceError::Worker("probe task set was empty".to_owned())
+                        })?;
+                        record_completed_probe_task(
+                            joined,
+                            report,
+                            &mut states,
+                            &mut batch,
+                            &mut batch_flush_deadline,
+                        )?;
+                        while batch.len() < PROBE_PERSIST_BATCH_SIZE
+                            && let Some(extra) = pending.try_join_next()
+                        {
+                            record_completed_probe_task(
+                                extra,
+                                report,
+                                &mut states,
+                                &mut batch,
+                                &mut batch_flush_deadline,
+                            )?;
+                        }
+                    }
+                    _ = async {
+                        if let Some(deadline) = batch_flush_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if batch_flush_deadline.is_some() => {
+                        self.flush_probe_batch(&mut batch, nfo_tx.as_ref()).await?;
+                        batch_flush_deadline = None;
+                    }
                     changed = runtime.wait_for_change_since(observed_version) => {
                         changed.map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
                     }
@@ -1296,48 +1240,114 @@ impl MediaProbeService {
                             .map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
                     }
                 }
-                continue;
             }
+            if !batch.is_empty() {
+                self.flush_probe_batch(&mut batch, nfo_tx.as_ref()).await?;
+            }
+            Ok(())
+        }
+        .await;
 
-            tokio::select! {
-                joined = pending.join_next() => {
-                    let joined = joined.ok_or_else(|| {
-                        ProbeServiceError::Worker("probe task set was empty".to_owned())
-                    })?;
-                    states.push(
-                        self.persist_joined_probe_task(
-                            joined,
-                            report,
-                            subtitle_cache.as_ref(),
-                        )
-                        .await?,
-                    );
-                }
-                changed = runtime.wait_for_change_since(observed_version) => {
-                    changed.map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
-                }
-                _ = admission_ticks.tick() => {
-                    self.update_probe_pressure(&session).await?;
-                    runtime
-                        .tick(Instant::now())
-                        .map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
-                }
+        drop(nfo_tx);
+        if let Some(handle) = nfo_worker {
+            let join_result = handle
+                .await
+                .map_err(|error| ProbeServiceError::Worker(error.to_string()));
+            if loop_result.is_ok() {
+                join_result?;
             }
         }
+        loop_result?;
         Ok(states)
     }
 
-    async fn persist_joined_probe_task(
+    async fn flush_probe_batch(
         &self,
-        joined: Result<ProbeTaskResult, tokio::task::JoinError>,
-        report: &mut ProbeReport,
-        subtitle_cache: &SubtitleDirectoryCache,
-    ) -> Result<(String, ProbeTargetState), ProbeServiceError> {
-        let task = joined.map_err(|error| ProbeServiceError::Worker(error.to_string()))?;
-        let state = self
-            .persist_probe_attempt(&task.0, &task.1, task.2, report, subtitle_cache)
-            .await?;
-        Ok((task.0.source_id.clone(), state))
+        batch: &mut Vec<PendingProbePersist>,
+        nfo_tx: Option<&tokio::sync::mpsc::Sender<NfoWritebackJob>>,
+    ) -> Result<(), ProbeServiceError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let drained = std::mem::take(batch);
+        {
+            let mut detail_jsons = Vec::new();
+            for entry in &drained {
+                if let PendingProbePersist::Ready { result, .. } = entry {
+                    detail_jsons.push(serialize_probe_stream_details(result));
+                }
+            }
+            let mut stream_lists = Vec::with_capacity(detail_jsons.len());
+            let mut detail_iter = detail_jsons.iter();
+            for entry in &drained {
+                if let PendingProbePersist::Ready {
+                    result,
+                    external_subtitles,
+                    ..
+                } = entry
+                    && let Some(details) = detail_iter.next()
+                {
+                    stream_lists.push(build_media_stream_updates(
+                        result,
+                        details,
+                        external_subtitles,
+                    ));
+                }
+            }
+            let mut updates = Vec::with_capacity(stream_lists.len());
+            let mut failures = Vec::new();
+            let mut streams_iter = stream_lists.iter();
+            for entry in &drained {
+                match entry {
+                    PendingProbePersist::Ready {
+                        source_id, result, ..
+                    } => {
+                        if let Some(streams) = streams_iter.next() {
+                            updates.push(MediaProbeUpdate {
+                                source_id: source_id.as_str(),
+                                container: result.container.as_deref(),
+                                source_size: result.source_size,
+                                duration_ticks: result.duration_ticks,
+                                bitrate: result.bitrate,
+                                streams: streams.as_slice(),
+                                chapters: &[],
+                                preserve_external_streams: false,
+                            });
+                        }
+                    }
+                    PendingProbePersist::Failed {
+                        source_id,
+                        status,
+                        error,
+                    } => {
+                        failures.push((source_id.as_str(), *status, error.as_str()));
+                    }
+                }
+            }
+            self.database
+                .save_media_probe_batch(&updates, &failures)
+                .await?;
+        }
+        if let Some(nfo_tx) = nfo_tx {
+            for entry in drained {
+                if let PendingProbePersist::Ready {
+                    item_id,
+                    source_id,
+                    result,
+                    ..
+                } = entry
+                {
+                    let _ = nfo_tx
+                        .send(NfoWritebackJob {
+                            item_id,
+                            source_id,
+                            result,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn persist_probe_attempt(
@@ -1413,42 +1423,84 @@ impl MediaProbeService {
         }
     }
 
-    async fn probe_strm_sidecars(
+    async fn probe_source_with_permit_and_subtitles(
         &self,
+        root_path: &str,
         path: &Path,
-    ) -> Result<Option<MediaProbeResult>, ProbeError> {
-        Ok(read_media_info_sidecar(path)
+        permit: concurrency::ProbePermit,
+        subtitle_cache: &SubtitleDirectoryCache,
+    ) -> Result<Option<(MediaProbeResult, Vec<ExternalSubtitle>)>, ProbeError> {
+        // ProbePermit is owned by probe_source_with_permit and released as soon as ffprobe exits,
+        // before scanning external subtitles for this media directory.
+        let Some(result) = self.probe_source_with_permit(path, permit).await? else {
+            return Ok(None);
+        };
+        let external_subtitles = discover_external_subtitles(path, root_path, subtitle_cache).await;
+        Ok(Some((result, external_subtitles)))
+    }
+
+    async fn probe_strm_sidecars_with_subtitles(
+        &self,
+        root_path: &str,
+        path: &Path,
+        subtitle_cache: &SubtitleDirectoryCache,
+    ) -> Result<Option<(MediaProbeResult, Vec<ExternalSubtitle>)>, ProbeError> {
+        let Some(result) = read_media_info_sidecar(path)
             .await
-            .or(read_nfo_streamdetails(path).await))
+            .or(read_nfo_streamdetails(path).await)
+        else {
+            return Ok(None);
+        };
+        let external_subtitles = discover_external_subtitles(path, root_path, subtitle_cache).await;
+        Ok(Some((result, external_subtitles)))
     }
 }
 
-/// Serializes probed stream metadata and optional external subtitles, then persists the
-/// probe result for `source_id` through `Database::save_media_probe`.
-pub(crate) async fn save_media_probe_result(
-    database: &Database,
-    source_id: &str,
-    result: &MediaProbeResult,
-    external_subtitles: &[ExternalSubtitle],
-    chapters: &[crate::storage::MediaInfoChapterUpdate],
-    preserve_external_streams: bool,
-) -> Result<(), StorageError> {
-    let detail_json = result
-        .streams
-        .iter()
-        .map(|stream| {
-            if stream.details.is_empty() {
-                None
-            } else {
-                serde_json::to_string(&stream.details).ok()
+struct CompactStreamDetails<'a>(&'a BTreeMap<String, Value>);
+
+impl serde::Serialize for CompactStreamDetails<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.0 {
+            if is_meaningful_stream_detail(key, value) {
+                map.serialize_entry(key, value)?;
             }
-        })
-        .collect::<Vec<_>>();
-    let mut streams = result
+        }
+        map.end()
+    }
+}
+
+fn serialize_compact_stream_details(details: &BTreeMap<String, Value>) -> Option<String> {
+    if !details
+        .iter()
+        .any(|(key, value)| is_meaningful_stream_detail(key, value))
+    {
+        return None;
+    }
+    serde_json::to_string(&CompactStreamDetails(details)).ok()
+}
+
+fn serialize_probe_stream_details(result: &MediaProbeResult) -> Vec<Option<String>> {
+    result
         .streams
         .iter()
-        .zip(detail_json.iter())
-        .map(|(stream, details)| MediaStreamUpdate {
+        .map(|stream| serialize_compact_stream_details(&stream.details))
+        .collect()
+}
+
+fn build_media_stream_updates<'a>(
+    result: &'a MediaProbeResult,
+    detail_json: &'a [Option<String>],
+    external_subtitles: &'a [ExternalSubtitle],
+) -> Vec<MediaStreamUpdate<'a>> {
+    let mut streams = Vec::with_capacity(result.streams.len() + external_subtitles.len());
+    for (stream, details) in result.streams.iter().zip(detail_json.iter()) {
+        streams.push(MediaStreamUpdate {
             stream_index: stream.stream_index,
             stream_type: stream.stream_type.as_str(),
             codec: stream.codec.as_deref(),
@@ -1459,8 +1511,8 @@ pub(crate) async fn save_media_probe_result(
             is_external: false,
             is_default: stream.is_default,
             is_forced: stream.is_forced,
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     if !external_subtitles.is_empty() {
         let next_stream_index = result
             .streams
@@ -1485,6 +1537,21 @@ pub(crate) async fn save_media_probe_result(
             });
         }
     }
+    streams
+}
+
+/// Serializes probed stream metadata and optional external subtitles, then persists the
+/// probe result for `source_id` through `Database::save_media_probe`.
+pub(crate) async fn save_media_probe_result(
+    database: &Database,
+    source_id: &str,
+    result: &MediaProbeResult,
+    external_subtitles: &[ExternalSubtitle],
+    chapters: &[crate::storage::MediaInfoChapterUpdate],
+    preserve_external_streams: bool,
+) -> Result<(), StorageError> {
+    let detail_json = serialize_probe_stream_details(result);
+    let streams = build_media_stream_updates(result, &detail_json, external_subtitles);
     database
         .save_media_probe(MediaProbeUpdate {
             source_id,
@@ -2699,5 +2766,135 @@ mod tests {
             prepare_probe_page_inputs(traversal, &mut bad_report).await,
             Err(ProbeServiceError::InvalidSourcePath { .. })
         ));
+    }
+
+    #[test]
+    fn serialize_compact_stream_details_filters_placeholders_in_one_pass() {
+        use super::serialize_compact_stream_details;
+
+        let mut details = BTreeMap::new();
+        details.insert("Width".to_owned(), json!(1920));
+        details.insert("AverageFrameRate".to_owned(), json!("0/0"));
+        details.insert("ExtendedVideoType".to_owned(), json!("None"));
+        details.insert("IsHearingImpaired".to_owned(), json!(false));
+        details.insert("BitRate".to_owned(), json!("N/A"));
+
+        let serialized =
+            serialize_compact_stream_details(&details).expect("meaningful key should serialize");
+        assert_eq!(serialized, r#"{"Width":1920}"#);
+
+        let mut noise_only = BTreeMap::new();
+        noise_only.insert("AverageFrameRate".to_owned(), json!("0/0"));
+        noise_only.insert("IsInterlaced".to_owned(), json!(false));
+        assert_eq!(serialize_compact_stream_details(&noise_only), None);
+        assert_eq!(serialize_compact_stream_details(&BTreeMap::new()), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_movie_library_micro_batches_persistence_and_drains_nfo_writebacks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        use super::{FfprobeRunner, MediaProbeService};
+        use crate::application::nfo::NfoWriteService;
+
+        let (temp_dir, database) = crate::storage::test_database().await.expect("database");
+        let root = tempfile::tempdir().expect("library root");
+        for index in 0..5 {
+            let movie_dir = root.path().join(format!("Batch Movie {index} (2024)"));
+            tokio::fs::create_dir_all(&movie_dir)
+                .await
+                .expect("movie dir");
+            tokio::fs::write(
+                movie_dir.join(format!("Batch.Movie.{index}.2024.mkv")),
+                b"fixture",
+            )
+            .await
+            .expect("media file");
+            tokio::fs::write(
+                movie_dir.join("movie.nfo"),
+                format!("<movie><title>Batch Movie {index}</title></movie>"),
+            )
+            .await
+            .expect("nfo file");
+        }
+
+        let libraries = crate::application::libraries::LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("MicroBatch", crate::library::LibraryKind::Movie, false)
+            .await
+            .expect("library");
+        libraries
+            .add_root(library.id, root.path().to_str().expect("root path"))
+            .await
+            .expect("library root");
+        crate::application::scanner::LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await
+            .expect("scan");
+
+        let binary = root.path().join("fake-ffprobe");
+        let payload = r#"{"format":{"format_name":"matroska","duration":"120","size":"7","bit_rate":"1000"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"disposition":{"default":1,"forced":0,"hearing_impaired":0}}]}"#;
+        let script = format!("#!/bin/sh\nprintf '%s' '{payload}'\n");
+        tokio::fs::write(&binary, script)
+            .await
+            .expect("fake ffprobe");
+        let mut permissions = std::fs::metadata(&binary).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).expect("permissions");
+
+        let service = MediaProbeService::new(
+            database.clone(),
+            FfprobeRunner::new(binary, Duration::from_secs(10)),
+        )
+        .with_nfo_writer(NfoWriteService::new_with_config_dir(
+            database.clone(),
+            temp_dir.path().join("config"),
+        ));
+
+        let report = service
+            .probe_movie_library(library.id)
+            .await
+            .expect("probe library");
+        assert_eq!(report.attempted, 5);
+        assert_eq!(report.ready, 5);
+        assert_eq!(report.failed, 0);
+
+        let ready_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM media_sources WHERE probe_status = 'READY'")
+                .fetch_one(database.pool())
+                .await
+                .expect("ready count");
+        assert_eq!(ready_count, 5);
+
+        let stream_details: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT details_json FROM media_streams")
+                .fetch_all(database.pool())
+                .await
+                .expect("stream details");
+        assert_eq!(stream_details.len(), 5);
+        for details in stream_details {
+            let text = details.expect("video details");
+            assert!(text.contains("\"Width\":1920"));
+            assert!(
+                !text.contains("IsHearingImpaired"),
+                "false IsHearingImpaired default must be stripped before storage: {text}"
+            );
+        }
+
+        // Bounded NFO background worker must be drained before probe_movie_library returns.
+        for index in 0..5 {
+            let nfo = tokio::fs::read_to_string(
+                root.path()
+                    .join(format!("Batch Movie {index} (2024)/movie.nfo")),
+            )
+            .await
+            .expect("read nfo");
+            assert!(
+                nfo.contains("<codec>h264</codec>"),
+                "NFO writeback for movie {index} must be drained before probe returns: {nfo}"
+            );
+        }
     }
 }

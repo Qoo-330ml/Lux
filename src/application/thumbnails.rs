@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    ffi::OsString,
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{Arc, OnceLock},
@@ -25,7 +26,8 @@ use crate::{
         candidates::{EpisodeImagePolicy, ImageSelectionPolicy},
         images::{
             acquire_image_write_lock, canonical_thumbnail_path, first_available_thumbnail_path,
-            is_fallback_image_source, read_image_dimensions_from_bytes, write_image_atomically,
+            image_content_tag_and_dimensions_from_bytes, is_fallback_image_source,
+            register_internal_image_write,
         },
         thumbnail_policy::ThumbnailScrapingMode,
     },
@@ -33,7 +35,9 @@ use crate::{
         DEFAULT_FFMPEG_CONCURRENCY, MAX_FFMPEG_CONCURRENCY, ffmpeg_concurrency_override_from_env,
     },
     domain::ids::LibraryId,
-    storage::{Database, ItemImageMetadata, StorageError, StoredThumbnailSource},
+    storage::{
+        Database, ItemImageBatchInsert, ItemImageInsert, StorageError, StoredThumbnailSource,
+    },
 };
 
 const DEFAULT_FRAME: &str = "00:03:01";
@@ -42,6 +46,8 @@ const POSTER_FILTER: &str =
     "scale=600:900:force_original_aspect_ratio=increase,crop=600:900,setsar=1";
 const THUMBNAIL_FILTER: &str =
     "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,setsar=1";
+const POSTER_DIMENSIONS: (i32, i32) = (600, 900);
+const THUMBNAIL_DIMENSIONS: (i32, i32) = (1280, 720);
 const LIBRARY_SOURCE_PAGE_SIZE: usize = 500;
 const THUMBNAIL_WORKER_CONCURRENCY: usize = 4;
 const GLOBAL_FFMPEG_CONCURRENCY: usize = MAX_FFMPEG_CONCURRENCY as usize;
@@ -436,6 +442,7 @@ impl ThumbnailService {
                 "POSTER",
                 poster_target,
                 POSTER_FILTER,
+                Some(POSTER_DIMENSIONS),
                 poster_availability,
                 mode,
             )
@@ -445,6 +452,7 @@ impl ThumbnailService {
                 "THUMB",
                 thumbnail_target,
                 THUMBNAIL_FILTER,
+                Some(THUMBNAIL_DIMENSIONS),
                 thumbnail_availability,
                 mode,
             )
@@ -469,36 +477,40 @@ impl ThumbnailService {
                 Ok(()) => Ok(ThumbnailOutcome::Generated),
                 Err(PairGenerationError::Process(ThumbnailFileError::Exit(_))) => {
                     tracing::debug!(item_id = %source.item_id, "falling back to single-output ffmpeg");
-                    let poster_outcome = self
-                        .execute_artwork_plan(&source.item_id, &source_path, &poster_plan)
-                        .await?;
-                    let thumbnail_outcome = self
-                        .execute_artwork_plan(&source.item_id, &source_path, &thumbnail_plan)
-                        .await?;
-                    Ok(
-                        if poster_outcome == ArtworkOutcome::Generated
-                            || thumbnail_outcome == ArtworkOutcome::Generated
-                        {
-                            ThumbnailOutcome::Generated
-                        } else {
-                            ThumbnailOutcome::Reused
-                        },
+                    self.execute_artwork_plans(
+                        &source.item_id,
+                        &source_path,
+                        [poster_plan, thumbnail_plan],
                     )
+                    .await
                 }
                 Err(PairGenerationError::Process(error)) => Err(error),
                 Err(PairGenerationError::Output(error)) => Err(error),
             };
         }
 
+        self.execute_artwork_plans(&source.item_id, &source_path, [poster_plan, thumbnail_plan])
+            .await
+    }
+
+    async fn execute_artwork_plans(
+        &self,
+        item_id: &str,
+        source_path: &Path,
+        plans: [ArtworkPlan; 2],
+    ) -> Result<ThumbnailOutcome, ThumbnailFileError> {
         let mut generated = false;
-        for plan in [poster_plan, thumbnail_plan] {
-            if self
-                .execute_artwork_plan(&source.item_id, &source_path, &plan)
-                .await?
-                == ArtworkOutcome::Generated
-            {
-                generated = true;
+        let mut prepared = Vec::with_capacity(2);
+        for plan in plans {
+            if let Some((artwork, outcome)) = self.prepare_artwork_plan(source_path, plan).await? {
+                if outcome == ArtworkOutcome::Generated {
+                    generated = true;
+                }
+                prepared.push(artwork);
             }
+        }
+        if !prepared.is_empty() {
+            self.register_images(item_id, &prepared).await?;
         }
         Ok(if generated {
             ThumbnailOutcome::Generated
@@ -512,6 +524,7 @@ impl ThumbnailService {
         image_type: &'static str,
         target_path: PathBuf,
         filter: &'static str,
+        expected_dimensions: Option<(i32, i32)>,
         availability: ImageAvailability,
         mode: ThumbnailScrapingMode,
     ) -> Result<ArtworkPlan, ThumbnailFileError> {
@@ -522,6 +535,7 @@ impl ThumbnailService {
                 image_type,
                 target_path,
                 filter,
+                expected_dimensions,
                 action: ArtworkAction::Keep,
             });
         }
@@ -537,40 +551,69 @@ impl ThumbnailService {
             image_type,
             target_path,
             filter,
+            expected_dimensions,
             action,
         })
     }
 
-    async fn execute_artwork_plan(
+    async fn prepare_artwork_plan(
         &self,
-        item_id: &str,
         source_path: &Path,
-        plan: &ArtworkPlan,
-    ) -> Result<ArtworkOutcome, ThumbnailFileError> {
-        if plan.action == ArtworkAction::Keep {
-            return Ok(ArtworkOutcome::Reused);
+        plan: ArtworkPlan,
+    ) -> Result<Option<(PreparedArtwork, ArtworkOutcome)>, ThumbnailFileError> {
+        match plan.action {
+            ArtworkAction::Keep => Ok(None),
+            ArtworkAction::RegisterExisting { bytes } => {
+                let file_size =
+                    i64::try_from(bytes.len()).map_err(|_| ThumbnailFileError::OutputTooLarge)?;
+                let (content_tag, dimensions) = image_content_tag_and_dimensions_from_bytes(bytes)
+                    .await
+                    .map_err(|error| ThumbnailFileError::io(&plan.target_path, error))?;
+                Ok(Some((
+                    PreparedArtwork {
+                        image_type: plan.image_type,
+                        target_path: plan.target_path,
+                        file_size,
+                        dimensions,
+                        content_tag,
+                    },
+                    ArtworkOutcome::Reused,
+                )))
+            }
+            ArtworkAction::Generate => {
+                let artwork = self
+                    .generate_single(
+                        source_path,
+                        plan.image_type,
+                        plan.target_path,
+                        plan.filter,
+                        plan.expected_dimensions,
+                    )
+                    .await?;
+                Ok(Some((artwork, ArtworkOutcome::Generated)))
+            }
         }
-        if let ArtworkAction::RegisterExisting { bytes } = &plan.action {
-            self.register_image(item_id, plan.image_type, &plan.target_path, bytes)
-                .await?;
-            return Ok(ArtworkOutcome::Reused);
-        }
-        self.generate_single(item_id, source_path, plan).await?;
-        Ok(ArtworkOutcome::Generated)
     }
 
     async fn generate_single(
         &self,
-        item_id: &str,
         source_path: &Path,
-        plan: &ArtworkPlan,
-    ) -> Result<(), ThumbnailFileError> {
-        let temporary = temporary_artwork_path(&plan.target_path, plan.image_type);
-        let bytes = self
-            .run_ffmpeg(source_path, &temporary, plan.filter)
+        image_type: &'static str,
+        target_path: PathBuf,
+        filter: &str,
+        expected_dimensions: Option<(i32, i32)>,
+    ) -> Result<PreparedArtwork, ThumbnailFileError> {
+        let temporary = temporary_artwork_path(&target_path, image_type);
+        let (file_size, content_tag) = self
+            .run_ffmpeg_and_rename(source_path, &temporary, &target_path, filter)
             .await?;
-        self.write_and_register(item_id, plan.image_type, &plan.target_path, &bytes)
-            .await
+        Ok(PreparedArtwork {
+            image_type,
+            target_path,
+            file_size,
+            dimensions: expected_dimensions,
+            content_tag,
+        })
     }
 
     async fn generate_pair(
@@ -583,54 +626,45 @@ impl ThumbnailService {
         let poster_temporary = temporary_artwork_path(&poster.target_path, poster.image_type);
         let thumbnail_temporary =
             temporary_artwork_path(&thumbnail.target_path, thumbnail.image_type);
-        let (poster_bytes, thumbnail_bytes) = self
-            .run_ffmpeg_pair(
+        let ((poster_size, poster_tag), (thumbnail_size, thumbnail_tag)) = self
+            .run_ffmpeg_pair_and_rename(
                 source_path,
                 &poster_temporary,
+                &poster.target_path,
                 &thumbnail_temporary,
+                &thumbnail.target_path,
                 poster.filter,
                 thumbnail.filter,
             )
+            .await?;
+        let prepared = [
+            PreparedArtwork {
+                image_type: poster.image_type,
+                target_path: poster.target_path.clone(),
+                file_size: poster_size,
+                dimensions: poster.expected_dimensions,
+                content_tag: poster_tag,
+            },
+            PreparedArtwork {
+                image_type: thumbnail.image_type,
+                target_path: thumbnail.target_path.clone(),
+                file_size: thumbnail_size,
+                dimensions: thumbnail.expected_dimensions,
+                content_tag: thumbnail_tag,
+            },
+        ];
+        self.register_images(item_id, &prepared)
             .await
-            .map_err(PairGenerationError::Process)?;
-        self.write_and_register(
-            item_id,
-            poster.image_type,
-            &poster.target_path,
-            &poster_bytes,
-        )
-        .await
-        .map_err(PairGenerationError::Output)?;
-        self.write_and_register(
-            item_id,
-            thumbnail.image_type,
-            &thumbnail.target_path,
-            &thumbnail_bytes,
-        )
-        .await
-        .map_err(PairGenerationError::Output)
+            .map_err(PairGenerationError::Output)
     }
 
-    async fn write_and_register(
-        &self,
-        item_id: &str,
-        image_type: &str,
-        target_path: &Path,
-        bytes: &[u8],
-    ) -> Result<(), ThumbnailFileError> {
-        write_image_atomically(target_path, bytes)
-            .await
-            .map_err(|error| ThumbnailFileError::Write(error.to_string()))?;
-        self.register_image(item_id, image_type, target_path, bytes)
-            .await
-    }
-
-    async fn run_ffmpeg(
+    async fn run_ffmpeg_and_rename(
         &self,
         source_path: &Path,
-        output_path: &Path,
+        temporary_path: &Path,
+        target_path: &Path,
         filter: &str,
-    ) -> Result<Vec<u8>, ThumbnailFileError> {
+    ) -> Result<(i64, String), ThumbnailFileError> {
         let slot = self
             .ffmpeg_permits
             .clone()
@@ -638,29 +672,18 @@ impl ThumbnailService {
             .await
             .map_err(|_| ThumbnailFileError::FfmpegLimit)?;
         let binary = self.ffmpeg_binary.clone();
-        let source_path = source_path.to_owned();
-        let output_path = output_path.to_owned();
-        let filter = filter.to_owned();
+        let args = build_single_ffmpeg_args(source_path, filter, temporary_path);
+        let temporary_path = temporary_path.to_owned();
+        let target_path = target_path.to_owned();
         let child_timeout = self.timeout;
         run_process_background_supervised(
             BackgroundWorkStage::Thumbnail,
             move |mut cancellation| async move {
                 let _slot = slot;
+                register_internal_image_write(&temporary_path);
                 let result = async {
                     let mut child = Command::new(binary)
-                        .args([
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            "-nostdin",
-                            "-y",
-                            "-ss",
-                            DEFAULT_FRAME,
-                            "-i",
-                        ])
-                        .arg(source_path)
-                        .args(["-vf", &filter, "-frames:v", "1", "-an", "-f", "image2"])
-                        .arg(&output_path)
+                        .args(args)
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .kill_on_drop(true)
@@ -687,10 +710,14 @@ impl ThumbnailService {
                     if !status.success() {
                         return Err(ThumbnailFileError::Exit(status.code()));
                     }
-                    read_validated_output(&output_path).await
+                    let validated = validate_and_hash_temp_jpeg(&temporary_path).await?;
+                    rename_temp_artwork_atomically(&temporary_path, &target_path).await?;
+                    Ok(validated)
                 }
                 .await;
-                let _ = fs::remove_file(&output_path).await;
+                if result.is_err() {
+                    let _ = fs::remove_file(&temporary_path).await;
+                }
                 result
             },
         )
@@ -698,119 +725,141 @@ impl ThumbnailService {
         .map_err(|error| ThumbnailFileError::ProcessIo(std::io::Error::other(error.to_string())))?
     }
 
-    async fn run_ffmpeg_pair(
+    #[allow(clippy::too_many_arguments)]
+    async fn run_ffmpeg_pair_and_rename(
         &self,
         source_path: &Path,
-        poster_output: &Path,
-        thumbnail_output: &Path,
+        poster_temporary: &Path,
+        poster_target: &Path,
+        thumbnail_temporary: &Path,
+        thumbnail_target: &Path,
         poster_filter: &str,
         thumbnail_filter: &str,
-    ) -> Result<(Vec<u8>, Vec<u8>), ThumbnailFileError> {
+    ) -> Result<((i64, String), (i64, String)), PairGenerationError> {
         let slot = self
             .ffmpeg_permits
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| ThumbnailFileError::FfmpegLimit)?;
+            .map_err(|_| PairGenerationError::Process(ThumbnailFileError::FfmpegLimit))?;
         let binary = self.ffmpeg_binary.clone();
-        let source_path = source_path.to_owned();
-        let poster_output = poster_output.to_owned();
-        let thumbnail_output = thumbnail_output.to_owned();
-        let poster_filter = poster_filter.to_owned();
-        let thumbnail_filter = thumbnail_filter.to_owned();
+        let args = build_pair_ffmpeg_args(
+            source_path,
+            poster_filter,
+            poster_temporary,
+            thumbnail_filter,
+            thumbnail_temporary,
+        );
+        let poster_temporary = poster_temporary.to_owned();
+        let poster_target = poster_target.to_owned();
+        let thumbnail_temporary = thumbnail_temporary.to_owned();
+        let thumbnail_target = thumbnail_target.to_owned();
         let child_timeout = self.timeout;
-        run_process_background_supervised(BackgroundWorkStage::Thumbnail, move |mut cancellation| async move {
-            let _slot = slot;
-            let result = async {
-                let filter_complex = format!(
-                    "[0:v:0]split=2[poster_source][thumbnail_source];[poster_source]{poster_filter}[poster];[thumbnail_source]{thumbnail_filter}[thumbnail]"
-                );
-                let mut child = Command::new(binary)
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-nostdin",
-                        "-y",
-                        "-ss",
-                        DEFAULT_FRAME,
-                        "-i",
-                    ])
-                    .arg(source_path)
-                    .args(["-filter_complex", &filter_complex, "-map", "[poster]"])
-                    .args(["-frames:v", "1", "-an", "-f", "image2"])
-                    .arg(&poster_output)
-                    .args(["-map", "[thumbnail]"])
-                    .args(["-frames:v", "1", "-an", "-f", "image2"])
-                    .arg(&thumbnail_output)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(ThumbnailFileError::ProcessIo)?;
-                let status = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => {
-                        terminate_thumbnail_child(&mut child).await;
-                        return Err(ThumbnailFileError::Cancelled);
-                    }
-                    result = timeout(child_timeout, child.wait()) => match result {
-                        Ok(Ok(status)) => status,
-                        Ok(Err(error)) => {
+        run_process_background_supervised(
+            BackgroundWorkStage::Thumbnail,
+            move |mut cancellation| async move {
+                let _slot = slot;
+                register_internal_image_write(&poster_temporary);
+                register_internal_image_write(&thumbnail_temporary);
+                let result = async {
+                    let mut child = Command::new(binary)
+                        .args(args)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|error| {
+                            PairGenerationError::Process(ThumbnailFileError::ProcessIo(error))
+                        })?;
+                    let status = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => {
                             terminate_thumbnail_child(&mut child).await;
-                            return Err(ThumbnailFileError::ProcessIo(error));
+                            return Err(PairGenerationError::Process(ThumbnailFileError::Cancelled));
                         }
-                        Err(_) => {
-                            terminate_thumbnail_child(&mut child).await;
-                            return Err(ThumbnailFileError::Timeout);
+                        result = timeout(child_timeout, child.wait()) => match result {
+                            Ok(Ok(status)) => status,
+                            Ok(Err(error)) => {
+                                terminate_thumbnail_child(&mut child).await;
+                                return Err(PairGenerationError::Process(
+                                    ThumbnailFileError::ProcessIo(error),
+                                ));
+                            }
+                            Err(_) => {
+                                terminate_thumbnail_child(&mut child).await;
+                                return Err(PairGenerationError::Process(
+                                    ThumbnailFileError::Timeout,
+                                ));
+                            }
                         }
+                    };
+                    if !status.success() {
+                        return Err(PairGenerationError::Process(ThumbnailFileError::Exit(
+                            status.code(),
+                        )));
                     }
-                };
-                if !status.success() {
-                    return Err(ThumbnailFileError::Exit(status.code()));
+                    let (poster_meta, thumbnail_meta) =
+                        validate_and_hash_temp_jpeg_pair(&poster_temporary, &thumbnail_temporary)
+                            .await
+                            .map_err(PairGenerationError::Output)?;
+                    ensure_target_not_symlink(&poster_target)
+                        .await
+                        .map_err(PairGenerationError::Output)?;
+                    ensure_target_not_symlink(&thumbnail_target)
+                        .await
+                        .map_err(PairGenerationError::Output)?;
+                    rename_temp_artwork_atomically(&poster_temporary, &poster_target)
+                        .await
+                        .map_err(PairGenerationError::Output)?;
+                    rename_temp_artwork_atomically(&thumbnail_temporary, &thumbnail_target)
+                        .await
+                        .map_err(PairGenerationError::Output)?;
+                    Ok((poster_meta, thumbnail_meta))
                 }
-                let poster_bytes = read_validated_output(&poster_output).await?;
-                let thumbnail_bytes = read_validated_output(&thumbnail_output).await?;
-                Ok((poster_bytes, thumbnail_bytes))
-            }
-            .await;
-            let _ = fs::remove_file(&poster_output).await;
-            let _ = fs::remove_file(&thumbnail_output).await;
-            result
-        })
+                .await;
+                if result.is_err() {
+                    let _ = fs::remove_file(&poster_temporary).await;
+                    let _ = fs::remove_file(&thumbnail_temporary).await;
+                }
+                result
+            },
+        )
         .await
-        .map_err(|error| ThumbnailFileError::ProcessIo(std::io::Error::other(error.to_string())))?
+        .map_err(|error| {
+            PairGenerationError::Process(ThumbnailFileError::ProcessIo(std::io::Error::other(
+                error.to_string(),
+            )))
+        })?
     }
 
-    async fn register_image(
+    async fn register_images(
         &self,
         item_id: &str,
-        image_type: &str,
-        path: &Path,
-        bytes: &[u8],
+        artworks: &[PreparedArtwork],
     ) -> Result<(), ThumbnailFileError> {
-        let file_size =
-            i64::try_from(bytes.len()).map_err(|_| ThumbnailFileError::OutputTooLarge)?;
-        let content_tag = Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let dimensions = read_image_dimensions_from_bytes(bytes).await;
-        self.database
-            .upsert_item_image_at_index(
-                item_id,
-                image_type,
-                0,
-                path,
-                ItemImageMetadata {
-                    file_size,
-                    width: dimensions.map(|(width, _)| width),
-                    height: dimensions.map(|(_, height)| height),
-                    content_tag: &content_tag,
-                    source: "FFMPEG",
+        if artworks.is_empty() {
+            return Ok(());
+        }
+        let batch = ItemImageBatchInsert {
+            item_id: item_id.to_owned(),
+            images: artworks
+                .iter()
+                .map(|artwork| ItemImageInsert {
+                    image_type: artwork.image_type.to_owned(),
+                    image_index: 0,
+                    local_path: artwork.target_path.to_string_lossy().into_owned(),
+                    file_size: artwork.file_size,
+                    width: artwork.dimensions.map(|(width, _)| width),
+                    height: artwork.dimensions.map(|(_, height)| height),
+                    content_tag: artwork.content_tag.clone(),
+                    source: "FFMPEG".to_owned(),
                     source_url: None,
-                },
-            )
+                })
+                .collect(),
+            clear_poster_fallback: false,
+        };
+        self.database
+            .insert_item_images_batch_at_indices(&[batch])
             .await
             .map(|_| ())
             .map_err(ThumbnailFileError::Storage)
@@ -828,13 +877,229 @@ struct ArtworkPlan {
     image_type: &'static str,
     target_path: PathBuf,
     filter: &'static str,
+    expected_dimensions: Option<(i32, i32)>,
     action: ArtworkAction,
+}
+
+struct PreparedArtwork {
+    image_type: &'static str,
+    target_path: PathBuf,
+    file_size: i64,
+    dimensions: Option<(i32, i32)>,
+    content_tag: String,
 }
 
 #[derive(Debug)]
 enum PairGenerationError {
     Process(ThumbnailFileError),
     Output(ThumbnailFileError),
+}
+
+fn build_single_ffmpeg_args(source_path: &Path, filter: &str, output_path: &Path) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(24);
+    for arg in [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-threads",
+        "1",
+        "-noaccurate_seek",
+        "-ss",
+        DEFAULT_FRAME,
+        "-i",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args.push(source_path.as_os_str().to_owned());
+    for arg in [
+        "-threads",
+        "1",
+        "-vf",
+        filter,
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "image2",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args.push(output_path.as_os_str().to_owned());
+    args
+}
+
+fn build_pair_ffmpeg_args(
+    source_path: &Path,
+    poster_filter: &str,
+    poster_output: &Path,
+    thumbnail_filter: &str,
+    thumbnail_output: &Path,
+) -> Vec<OsString> {
+    let filter_complex = format!(
+        "[0:v:0]split=2[poster_source][thumbnail_source];[poster_source]{poster_filter}[poster];[thumbnail_source]{thumbnail_filter}[thumbnail]"
+    );
+    let mut args = Vec::with_capacity(38);
+    for arg in [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-threads",
+        "1",
+        "-noaccurate_seek",
+        "-ss",
+        DEFAULT_FRAME,
+        "-i",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args.push(source_path.as_os_str().to_owned());
+    for arg in [
+        "-filter_complex",
+        filter_complex.as_str(),
+        "-map",
+        "[poster]",
+        "-threads",
+        "1",
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "image2",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args.push(poster_output.as_os_str().to_owned());
+    for arg in [
+        "-map",
+        "[thumbnail]",
+        "-threads",
+        "1",
+        "-frames:v",
+        "1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "image2",
+    ] {
+        args.push(OsString::from(arg));
+    }
+    args.push(thumbnail_output.as_os_str().to_owned());
+    args
+}
+
+async fn ensure_target_not_symlink(target_path: &Path) -> Result<(), ThumbnailFileError> {
+    if let Ok(metadata) = fs::symlink_metadata(target_path).await
+        && metadata.file_type().is_symlink()
+    {
+        return Err(ThumbnailFileError::SymlinkTarget);
+    }
+    Ok(())
+}
+
+async fn rename_temp_artwork_atomically(
+    temp_path: &Path,
+    target_path: &Path,
+) -> Result<(), ThumbnailFileError> {
+    ensure_target_not_symlink(target_path).await?;
+    register_internal_image_write(target_path);
+    fs::rename(temp_path, target_path)
+        .await
+        .map_err(|error| ThumbnailFileError::Write(error.to_string()))
+}
+
+async fn validate_and_hash_temp_jpeg(path: &Path) -> Result<(i64, String), ThumbnailFileError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || validate_and_hash_temp_jpeg_sync(&path))
+        .await
+        .map_err(|error| ThumbnailFileError::ProcessIo(std::io::Error::other(error.to_string())))?
+}
+
+async fn validate_and_hash_temp_jpeg_pair(
+    poster_path: &Path,
+    thumbnail_path: &Path,
+) -> Result<((i64, String), (i64, String)), ThumbnailFileError> {
+    let poster_path = poster_path.to_owned();
+    let thumbnail_path = thumbnail_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let poster = validate_and_hash_temp_jpeg_sync(&poster_path)?;
+        let thumbnail = validate_and_hash_temp_jpeg_sync(&thumbnail_path)?;
+        Ok((poster, thumbnail))
+    })
+    .await
+    .map_err(|error| ThumbnailFileError::ProcessIo(std::io::Error::other(error.to_string())))?
+}
+
+fn validate_and_hash_temp_jpeg_sync(path: &Path) -> Result<(i64, String), ThumbnailFileError> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
+    let link_meta =
+        std::fs::symlink_metadata(path).map_err(|error| ThumbnailFileError::io(path, error))?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(ThumbnailFileError::InvalidOutput);
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|error| ThumbnailFileError::io(path, error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| ThumbnailFileError::io(path, error))?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(ThumbnailFileError::InvalidOutput);
+    }
+    if metadata.len() > MAX_THUMBNAIL_BYTES {
+        return Err(ThumbnailFileError::OutputTooLarge);
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut total_bytes = 0_u64;
+    let mut first_two = [0_u8; 2];
+    let mut first_len = 0_usize;
+    let mut last_two = [0_u8; 2];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| ThumbnailFileError::io(path, error))?;
+        if read == 0 {
+            break;
+        }
+        total_bytes = total_bytes
+            .checked_add(read as u64)
+            .ok_or(ThumbnailFileError::OutputTooLarge)?;
+        if total_bytes > MAX_THUMBNAIL_BYTES {
+            return Err(ThumbnailFileError::OutputTooLarge);
+        }
+        let chunk = &buffer[..read];
+        hasher.update(chunk);
+        if first_len < 2 {
+            let take = (2 - first_len).min(read);
+            first_two[first_len..first_len + take].copy_from_slice(&chunk[..take]);
+            first_len += take;
+        }
+        if read >= 2 {
+            last_two = [chunk[read - 2], chunk[read - 1]];
+        } else {
+            last_two = [last_two[1], chunk[0]];
+        }
+    }
+    if total_bytes < 4 || first_two != [0xff, 0xd8] || last_two != [0xff, 0xd9] {
+        return Err(ThumbnailFileError::InvalidOutput);
+    }
+    let file_size = i64::try_from(total_bytes).map_err(|_| ThumbnailFileError::OutputTooLarge)?;
+    let digest = hasher.finalize();
+    let mut content_tag = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut content_tag, "{byte:02x}");
+    }
+    Ok((file_size, content_tag))
 }
 
 async fn terminate_thumbnail_child(child: &mut Child) {
@@ -865,32 +1130,6 @@ fn temporary_artwork_path(target_path: &Path, image_type: &str) -> PathBuf {
         .parent()
         .unwrap_or(Path::new("."))
         .join(format!(".lux-{}-{image_type}.tmp.jpg", Uuid::now_v7()))
-}
-
-async fn read_validated_output(path: &Path) -> Result<Vec<u8>, ThumbnailFileError> {
-    let metadata = fs::symlink_metadata(path)
-        .await
-        .map_err(|error| ThumbnailFileError::io(path, error))?;
-    if !metadata.is_file() {
-        return Err(ThumbnailFileError::InvalidOutput);
-    }
-    if metadata.len() == 0 {
-        return Err(ThumbnailFileError::InvalidOutput);
-    }
-    if metadata.len() > MAX_THUMBNAIL_BYTES {
-        return Err(ThumbnailFileError::OutputTooLarge);
-    }
-    let bytes = fs::read(path)
-        .await
-        .map_err(|error| ThumbnailFileError::io(path, error))?;
-    let byte_length = u64::try_from(bytes.len()).map_err(|_| ThumbnailFileError::OutputTooLarge)?;
-    if byte_length > MAX_THUMBNAIL_BYTES {
-        return Err(ThumbnailFileError::OutputTooLarge);
-    }
-    if bytes.is_empty() || !is_jpeg(&bytes) {
-        return Err(ThumbnailFileError::InvalidOutput);
-    }
-    Ok(bytes)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1244,6 +1483,122 @@ mod tests {
         assert!(state.applicable);
         assert!(state.images_missing);
         assert_eq!(database.query_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn thumbnail_ffmpeg_args_include_single_thread_fast_seek_and_stream_disable_flags() {
+        use std::path::Path;
+
+        let single = super::build_single_ffmpeg_args(
+            Path::new("/media/movie.mkv"),
+            super::POSTER_FILTER,
+            Path::new("/media/.lux-1-POSTER.tmp.jpg"),
+        );
+        let single_joined = single
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(single_joined.contains("-threads 1 -noaccurate_seek -ss 00:03:01 -i"));
+        assert!(single_joined.contains("-frames:v 1 -an -sn -dn -f image2"));
+
+        let pair = super::build_pair_ffmpeg_args(
+            Path::new("/media/movie.mkv"),
+            super::POSTER_FILTER,
+            Path::new("/media/.lux-1-POSTER.tmp.jpg"),
+            super::THUMBNAIL_FILTER,
+            Path::new("/media/.lux-1-THUMB.tmp.jpg"),
+        );
+        let pair_joined = pair
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(pair_joined.contains("-threads 1 -noaccurate_seek -ss 00:03:01 -i"));
+        assert_eq!(
+            pair_joined
+                .matches("-frames:v 1 -an -sn -dn -f image2")
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pair_generation_records_known_dimensions_and_persists_in_one_db_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("SingleTx", LibraryKind::Movie, false)
+            .await?;
+        let root = temp_dir.path().join("Movies");
+        let movie_dir = root.join("Single Tx (2024)");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::write(movie_dir.join("Single.Tx.2024.mkv"), b"video").await?;
+        libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+
+        let fake_ffmpeg = temp_dir.path().join("fake-ffmpeg");
+        tokio::fs::write(
+            &fake_ffmpeg,
+            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *.jpg) printf '\\377\\330fake-jpeg\\377\\331' > \"$arg\";; esac; done\n",
+        )
+        .await?;
+        let mut perms = std::fs::metadata(&fake_ffmpeg)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms)?;
+
+        let service =
+            ThumbnailService::with_runner(database.clone(), &fake_ffmpeg, Duration::from_secs(5));
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+
+        let tx_before = database.metadata_write_transaction_count();
+        database.reset_query_count();
+        let report = service.generate_item(&item_id).await?;
+        assert_eq!(report.generated, 1);
+        // 1 find_local_thumbnail_source + 1 media_strategy_settings + 1 list_item_images
+        // + 1 batched multi-row INSERT for BOTH POSTER and THUMB (instead of 2 separate transactions).
+        assert_eq!(database.query_count(), 4);
+        assert_eq!(
+            database.metadata_write_transaction_count() - tx_before,
+            1,
+            "poster and thumbnail metadata must commit in a single DB transaction"
+        );
+
+        type StoredImageRow = (String, Option<i64>, Option<i64>, i64, String);
+        let rows: Vec<StoredImageRow> = sqlx::query_as(
+            "SELECT image_type, width, height, file_size, content_tag
+             FROM item_images WHERE item_id = ? ORDER BY image_type",
+        )
+        .bind(&item_id)
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "POSTER");
+        assert_eq!((rows[0].1, rows[0].2), (Some(600), Some(900)));
+        assert_eq!(rows[0].3, 13);
+        assert_eq!(rows[0].4.len(), 64);
+        assert_eq!(rows[1].0, "THUMB");
+        assert_eq!((rows[1].1, rows[1].2), (Some(1280), Some(720)));
+        assert_eq!(rows[1].3, 13);
+        assert_eq!(rows[1].4.len(), 64);
         Ok(())
     }
 }
