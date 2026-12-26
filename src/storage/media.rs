@@ -20,6 +20,27 @@ mod tests;
 #[allow(unused_imports)]
 use rows::*;
 
+pub(crate) struct ManifestExistingSidecarDeltaUpdate<'a> {
+    pub(crate) filesystem_entry_id: &'a str,
+    pub(crate) library_root_id: &'a str,
+    pub(crate) relative_path: &'a str,
+    pub(crate) base_fingerprint: Option<&'a [u8]>,
+    pub(crate) expected_missing: bool,
+    pub(crate) size: i64,
+    pub(crate) modified_at: i64,
+    pub(crate) device: Option<i64>,
+    pub(crate) inode: Option<i64>,
+    pub(crate) fingerprint: &'a [u8],
+    pub(crate) generation: &'a str,
+}
+
+pub(crate) struct ManifestRemoveDeltaUpdate<'a> {
+    pub(crate) filesystem_entry_id: &'a str,
+    pub(crate) library_root_id: &'a str,
+    pub(crate) relative_path: &'a str,
+    pub(crate) base_fingerprint: Option<&'a [u8]>,
+}
+
 impl Database {
     pub(crate) async fn media_source_belongs_to_item(
         &self,
@@ -512,18 +533,14 @@ impl Database {
         let mut applied_ids = HashSet::with_capacity(updates.len());
         let batch_size = super::manifest_existing_file_update_chunk_size(self.backend());
         for chunk in updates.chunks(batch_size) {
-            let values = std::iter::repeat_n(
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                chunk.len(),
-            )
-            .collect::<Vec<_>>()
-            .join(", ");
+            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
             let query = format!(
                 "WITH incoming(
                      filesystem_entry_id, library_root_id, relative_path, base_fingerprint,
                      expected_missing, size, modified_at, device, inode, fingerprint, generation,
-                     last_seen_change_kind, source_kind, edition_name, quality_label, container,
-                     external_url, strm_target_kind
+                     last_seen_change_kind
                  ) AS (VALUES {values})
                  UPDATE filesystem_entries AS entry
                  SET size = incoming.size,
@@ -545,7 +562,7 @@ impl Database {
                         OR (entry.fingerprint IS NULL AND incoming.base_fingerprint IS NULL))
                  RETURNING id"
             );
-            let mut statement = self.query_as::<ReturningIdRow>(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_as_dynamic::<ReturningIdRow>(sqlx::AssertSqlSafe(query));
             for update in chunk {
                 statement = statement
                     .bind(update.filesystem_entry_id)
@@ -559,19 +576,17 @@ impl Database {
                     .bind(update.inode)
                     .bind(update.fingerprint)
                     .bind(update.generation)
-                    .bind(update.last_seen_change_kind)
-                    .bind(update.source_kind)
-                    .bind(update.edition_name)
-                    .bind(update.quality_label)
-                    .bind(update.container)
-                    .bind(update.external_url)
-                    .bind(update.strm_target_kind);
+                    .bind(update.last_seen_change_kind);
             }
             let rows = statement
                 .fetch_all(&mut **transaction)
                 .await
                 .map_err(self.sqlx_err())?;
             applied_ids.extend(rows.into_iter().map(|row| row.id));
+        }
+
+        if applied_ids.is_empty() {
+            return Ok(applied_ids);
         }
 
         let applied_updates = updates
@@ -602,7 +617,7 @@ impl Database {
                  FROM incoming
                  WHERE source.filesystem_entry_id = incoming.filesystem_entry_id"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for update in chunk {
                 statement = statement
                     .bind(update.filesystem_entry_id)
@@ -620,8 +635,8 @@ impl Database {
                 .map_err(self.sqlx_err())?;
         }
 
-        let applied_ids = applied_ids.into_iter().collect::<Vec<_>>();
-        for chunk in applied_ids.chunks(batch_size) {
+        let applied_id_refs = applied_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        for chunk in applied_id_refs.chunks(batch_size) {
             if chunk.is_empty() {
                 continue;
             }
@@ -633,9 +648,9 @@ impl Database {
                      WHERE filesystem_entry_id IN ({placeholders})
                  )"
             );
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for filesystem_entry_id in chunk {
-                statement = statement.bind(filesystem_entry_id);
+                statement = statement.bind(*filesystem_entry_id);
             }
             statement
                 .execute(&mut **transaction)
@@ -646,10 +661,7 @@ impl Database {
         let restored_ids = updates
             .iter()
             .filter(|update| {
-                update.expected_missing
-                    && applied_ids.iter().any(|filesystem_entry_id| {
-                        filesystem_entry_id == update.filesystem_entry_id
-                    })
+                update.expected_missing && applied_ids.contains(update.filesystem_entry_id)
             })
             .map(|update| update.filesystem_entry_id.to_owned())
             .collect::<Vec<_>>();
@@ -657,7 +669,119 @@ impl Database {
             self.restore_media_items_for_filesystem_entries(transaction, &restored_ids)
                 .await?;
         }
-        Ok(applied_ids.into_iter().collect())
+        Ok(applied_ids)
+    }
+
+    pub(crate) async fn apply_manifest_existing_sidecar_deltas_batch_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        updates: &[ManifestExistingSidecarDeltaUpdate<'_>],
+    ) -> Result<HashSet<String>, StorageError> {
+        if updates.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let mut applied_ids = HashSet::with_capacity(updates.len());
+        let batch_size = super::manifest_existing_file_update_chunk_size(self.backend());
+        for chunk in updates.chunks(batch_size) {
+            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let query = format!(
+                "WITH incoming(
+                     filesystem_entry_id, library_root_id, relative_path, base_fingerprint,
+                     expected_missing, size, modified_at, device, inode, fingerprint, generation
+                 ) AS (VALUES {values})
+                 UPDATE filesystem_entries AS entry
+                 SET size = incoming.size,
+                     modified_at = incoming.modified_at,
+                     device = incoming.device,
+                     inode = incoming.inode,
+                     fingerprint = incoming.fingerprint,
+                     last_seen_generation = incoming.generation,
+                     is_missing = 0,
+                     updated_at = unixepoch()
+                 FROM incoming
+                 WHERE entry.id = incoming.filesystem_entry_id
+                   AND entry.library_root_id = incoming.library_root_id
+                   AND entry.relative_path = incoming.relative_path
+                   AND entry.entry_kind = 'FILE'
+                   AND entry.is_missing = incoming.expected_missing
+                   AND (entry.fingerprint = incoming.base_fingerprint
+                        OR (entry.fingerprint IS NULL AND incoming.base_fingerprint IS NULL))
+                 RETURNING id"
+            );
+            let mut statement = self.query_as_dynamic::<ReturningIdRow>(sqlx::AssertSqlSafe(query));
+            for update in chunk {
+                statement = statement
+                    .bind(update.filesystem_entry_id)
+                    .bind(update.library_root_id)
+                    .bind(update.relative_path)
+                    .bind(update.base_fingerprint)
+                    .bind(database_flag(update.expected_missing))
+                    .bind(update.size)
+                    .bind(update.modified_at)
+                    .bind(update.device)
+                    .bind(update.inode)
+                    .bind(update.fingerprint)
+                    .bind(update.generation);
+            }
+            let rows = statement
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            applied_ids.extend(rows.into_iter().map(|row| row.id));
+        }
+        Ok(applied_ids)
+    }
+
+    pub(crate) async fn apply_manifest_remove_deltas_batch_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        updates: &[ManifestRemoveDeltaUpdate<'_>],
+    ) -> Result<HashSet<String>, StorageError> {
+        if updates.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let mut applied_ids = HashSet::with_capacity(updates.len());
+        let batch_size = super::manifest_existing_file_update_chunk_size(self.backend());
+        for chunk in updates.chunks(batch_size) {
+            let values = std::iter::repeat_n("(?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let query = format!(
+                "WITH incoming(
+                     filesystem_entry_id, library_root_id, relative_path, base_fingerprint
+                 ) AS (VALUES {values})
+                 UPDATE filesystem_entries AS entry
+                 SET is_missing = 1,
+                     updated_at = unixepoch()
+                 FROM incoming
+                 WHERE entry.id = incoming.filesystem_entry_id
+                   AND entry.library_root_id = incoming.library_root_id
+                   AND entry.relative_path = incoming.relative_path
+                   AND entry.entry_kind = 'FILE'
+                   AND entry.is_missing = 0
+                   AND (entry.fingerprint = incoming.base_fingerprint
+                        OR (entry.fingerprint IS NULL AND incoming.base_fingerprint IS NULL))
+                 RETURNING id"
+            );
+            let mut statement = self.query_as_dynamic::<ReturningIdRow>(sqlx::AssertSqlSafe(query));
+            for update in chunk {
+                statement = statement
+                    .bind(update.filesystem_entry_id)
+                    .bind(update.library_root_id)
+                    .bind(update.relative_path)
+                    .bind(update.base_fingerprint);
+            }
+            let rows = statement
+                .fetch_all(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            applied_ids.extend(rows.into_iter().map(|row| row.id));
+        }
+        Ok(applied_ids)
     }
 
     pub(crate) async fn claim_manifest_add_filesystem_entries_in_transaction(

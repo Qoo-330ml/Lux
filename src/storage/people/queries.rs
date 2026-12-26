@@ -117,53 +117,63 @@ impl Database {
         } else {
             format!(" AND (mi.parent_id IS NULL OR mi.parent_id IN ({placeholders}))")
         };
-        let count_query = format!(
-            "SELECT COUNT(*) FROM (
-                 SELECT person_group
-                 FROM (
-                     SELECT {normalized_person_group} AS person_group
-                     FROM person_credit_links pcl
-                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
-                     JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
-                     JOIN media_items mi ON mi.id = pci.item_id
-                     LEFT JOIN person_identities pi
-                       ON pi.provider = pca.provider
-                      AND pi.provider_id = pca.person_id
-                     WHERE mi.library_id IN ({placeholders})
-                       AND mi.removed_at IS NULL
-                       {recursive_clause}
-                       AND pca.person_type = ?
-                     UNION ALL
-                     SELECT {legacy_person_group} AS person_group
-                     FROM person_credits pc
-                     JOIN media_items mi ON mi.id = pc.item_id
-                     LEFT JOIN person_identities pi
-                       ON pi.provider = pc.provider
-                      AND pi.provider_id = pc.person_id
-                     WHERE mi.library_id IN ({placeholders})
-                       AND mi.removed_at IS NULL
-                       {recursive_clause}
-                       AND pc.person_type = ?
-                 ) grouped_people
-                 GROUP BY person_group
-             ) distinct_people"
-        );
-        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for _ in 0..2 {
-            for library_id in library_ids {
-                count_statement = count_statement.bind(library_id);
-            }
-            if !options.recursive {
+
+        let fetch_total_count = || async {
+            let count_query = format!(
+                "SELECT COUNT(*) FROM (
+                     SELECT person_group
+                     FROM (
+                         SELECT {normalized_person_group} AS person_group
+                         FROM person_credit_links pcl
+                         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
+                         JOIN media_items mi ON mi.id = pci.item_id
+                         LEFT JOIN person_identities pi
+                           ON pi.provider = pca.provider
+                          AND pi.provider_id = pca.person_id
+                         WHERE mi.library_id IN ({placeholders})
+                           AND mi.removed_at IS NULL
+                           {recursive_clause}
+                           AND pca.person_type = ?
+                         UNION ALL
+                         SELECT {legacy_person_group} AS person_group
+                         FROM person_credits pc
+                         JOIN media_items mi ON mi.id = pc.item_id
+                         LEFT JOIN person_identities pi
+                           ON pi.provider = pc.provider
+                          AND pi.provider_id = pc.person_id
+                         WHERE mi.library_id IN ({placeholders})
+                           AND mi.removed_at IS NULL
+                           {recursive_clause}
+                           AND pc.person_type = ?
+                     ) grouped_people
+                     GROUP BY person_group
+                 ) distinct_people"
+            );
+            let mut count_statement =
+                self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
+            for _ in 0..2 {
                 for library_id in library_ids {
                     count_statement = count_statement.bind(library_id);
                 }
+                if !options.recursive {
+                    for library_id in library_ids {
+                        count_statement = count_statement.bind(library_id);
+                    }
+                }
+                count_statement = count_statement.bind(person_type);
             }
-            count_statement = count_statement.bind(person_type);
+            count_statement
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())
+        };
+
+        if options.limit <= 0 {
+            let total = fetch_total_count().await?;
+            return Ok((Vec::new(), total));
         }
-        let total: i64 = count_statement
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
+
         let list_query = format!(
             "WITH eligible_person_credits AS (
                  SELECT pci.item_id,
@@ -233,7 +243,8 @@ impl Database {
                     representative.production_locations_json,
                     representative.premiere_date,
                     representative.production_year,
-                    representative.taglines_json
+                    representative.taglines_json,
+                    COUNT(*) OVER() AS total_count
              FROM (
                  SELECT ranked.item_id,
                         ranked.person_id,
@@ -269,7 +280,7 @@ impl Database {
              ORDER BY {person_sort_order}
              LIMIT ? OFFSET ?"
         );
-        let mut list_statement = self.query(sqlx::AssertSqlSafe(list_query));
+        let mut list_statement = self.query_dynamic(sqlx::AssertSqlSafe(list_query));
         for _ in 0..2 {
             for library_id in library_ids {
                 list_statement = list_statement.bind(library_id);
@@ -281,12 +292,20 @@ impl Database {
             }
             list_statement = list_statement.bind(person_type);
         }
-        let rows = list_statement
+        let raw_rows = list_statement
             .bind(options.limit)
             .bind(options.offset)
             .fetch_all(&self.pool)
             .await
-            .map_err(self.sqlx_err())?
+            .map_err(self.sqlx_err())?;
+        let total = if let Some(first_row) = raw_rows.first() {
+            first_row.try_get("total_count").map_err(self.sqlx_err())?
+        } else if options.offset > 0 {
+            fetch_total_count().await?
+        } else {
+            0
+        };
+        let rows = raw_rows
             .into_iter()
             .map(stored_person_credit)
             .collect::<Result<Vec<_>, _>>()
@@ -321,52 +340,7 @@ impl Database {
             NULLIF(pi.person_id, ''),
             pc.provider || ':' || pc.person_id
         )";
-        let count_query = format!(
-            "SELECT COUNT(*) FROM (
-                 SELECT person_group
-                 FROM (
-                     SELECT {normalized_person_group} AS person_group
-                     FROM person_credit_actors pca
-                     JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
-                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
-                     JOIN media_items mi ON mi.id = pci.item_id
-                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                     LEFT JOIN person_identities pi
-                       ON pi.provider = pca.provider
-                      AND pi.provider_id = pca.person_id
-                     WHERE mi.library_id IN ({placeholders})
-                       AND mi.removed_at IS NULL
-                       {CATALOG_VISIBLE_PREDICATE}
-                       AND pca.person_type = ?
-                       AND pca.person_name LIKE ? ESCAPE '\\'
-                     UNION ALL
-                     SELECT {legacy_person_group} AS person_group
-                     FROM person_credits pc
-                     JOIN media_items mi ON mi.id = pc.item_id
-                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                     LEFT JOIN person_identities pi
-                       ON pi.provider = pc.provider
-                      AND pi.provider_id = pc.person_id
-                     WHERE mi.library_id IN ({placeholders})
-                       AND mi.removed_at IS NULL
-                       {CATALOG_VISIBLE_PREDICATE}
-                       AND pc.person_type = ?
-                       AND pc.person_name LIKE ? ESCAPE '\\'
-                 ) grouped_people
-                 GROUP BY person_group
-             ) distinct_people"
-        );
-        let mut count_statement = self.query_scalar::<i64>(sqlx::AssertSqlSafe(count_query));
-        for _ in 0..2 {
-            for library_id in library_ids {
-                count_statement = count_statement.bind(library_id);
-            }
-            count_statement = count_statement.bind(person_type).bind(&like_query);
-        }
-        let total = count_statement
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
+        let effective_offset = offset.max(0);
         let list_query = format!(
             "WITH eligible_person_credits AS (
                  SELECT pci.item_id,
@@ -440,7 +414,8 @@ impl Database {
                     representative.production_locations_json,
                     representative.premiere_date,
                     representative.production_year,
-                    representative.taglines_json
+                    representative.taglines_json,
+                    COUNT(*) OVER() AS total_count
              FROM (
                  SELECT ranked.item_id,
                         ranked.person_id,
@@ -479,20 +454,74 @@ impl Database {
                       representative.person_id ASC
              LIMIT ? OFFSET ?"
         );
-        let mut statement = self.query(sqlx::AssertSqlSafe(list_query));
+        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(list_query));
         for _ in 0..2 {
             for library_id in library_ids {
                 statement = statement.bind(library_id);
             }
             statement = statement.bind(person_type).bind(&like_query);
         }
-        let rows = statement
+        let raw_rows = statement
             .bind(query.trim())
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .bind(offset.max(0))
+            .bind(effective_offset)
             .fetch_all(&self.pool)
             .await
-            .map_err(self.sqlx_err())?
+            .map_err(self.sqlx_err())?;
+        let total = if let Some(first_row) = raw_rows.first() {
+            first_row.try_get("total_count").map_err(self.sqlx_err())?
+        } else if effective_offset > 0 {
+            let count_query = format!(
+                "SELECT COUNT(*) FROM (
+                     SELECT person_group
+                     FROM (
+                         SELECT {normalized_person_group} AS person_group
+                         FROM person_credit_actors pca
+                         JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
+                         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                         JOIN media_items mi ON mi.id = pci.item_id
+                         JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                         LEFT JOIN person_identities pi
+                           ON pi.provider = pca.provider
+                          AND pi.provider_id = pca.person_id
+                         WHERE mi.library_id IN ({placeholders})
+                           AND mi.removed_at IS NULL
+                           {CATALOG_VISIBLE_PREDICATE}
+                           AND pca.person_type = ?
+                           AND pca.person_name LIKE ? ESCAPE '\\'
+                         UNION ALL
+                         SELECT {legacy_person_group} AS person_group
+                         FROM person_credits pc
+                         JOIN media_items mi ON mi.id = pc.item_id
+                         JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                         LEFT JOIN person_identities pi
+                           ON pi.provider = pc.provider
+                          AND pi.provider_id = pc.person_id
+                         WHERE mi.library_id IN ({placeholders})
+                           AND mi.removed_at IS NULL
+                           {CATALOG_VISIBLE_PREDICATE}
+                           AND pc.person_type = ?
+                           AND pc.person_name LIKE ? ESCAPE '\\'
+                     ) grouped_people
+                     GROUP BY person_group
+                 ) distinct_people"
+            );
+            let mut count_statement =
+                self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
+            for _ in 0..2 {
+                for library_id in library_ids {
+                    count_statement = count_statement.bind(library_id);
+                }
+                count_statement = count_statement.bind(person_type).bind(&like_query);
+            }
+            count_statement
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?
+        } else {
+            0
+        };
+        let rows = raw_rows
             .into_iter()
             .map(stored_person_credit)
             .collect::<Result<Vec<_>, _>>()
@@ -874,5 +903,215 @@ impl Database {
         .fetch_one(&self.pool)
         .await
         .map_err(self.sqlx_err())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{application::libraries::LibraryService, config::Config, library::LibraryKind};
+
+    async fn connect_test_database(
+        temp_dir: &tempfile::TempDir,
+    ) -> Result<Database, Box<dyn std::error::Error>> {
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        Ok(Database::connect(&config).await?)
+    }
+
+    fn make_actor_credit(person_id: &str, person_name: &str, role: &str) -> NewPersonCredit {
+        NewPersonCredit {
+            person_id: person_id.to_owned(),
+            lux_person_id: None,
+            person_type: "Actor".to_owned(),
+            person_name: person_name.to_owned(),
+            provider: "tmdb".to_owned(),
+            role: role.to_owned(),
+            sort_order: 0,
+            biography: None,
+            birthday: None,
+            deathday: None,
+            known_for_department: None,
+            place_of_birth: None,
+            provider_ids: BTreeMap::new(),
+            genres: Vec::new(),
+            tags: Vec::new(),
+            production_locations: Vec::new(),
+            premiere_date: None,
+            production_year: None,
+            taglines: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn people_directory_window_count_avoids_duplicate_query_and_handles_edge_offsets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let database = connect_test_database(&temp_dir).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("People Directory", LibraryKind::Movie, false)
+            .await?;
+        let library_id = library.id.to_string();
+
+        for (item_id, title) in [("m-1", "Movie One"), ("m-2", "Movie Two")] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title, identification_status,
+                    has_available_source
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(item_id)
+            .bind(&library_id)
+            .bind(title)
+            .bind(title.to_lowercase())
+            .execute(database.pool())
+            .await?;
+        }
+
+        database
+            .replace_person_credits(
+                "m-1",
+                &[
+                    make_actor_credit("p-1", "Alice", "Lead"),
+                    make_actor_credit("p-2", "Bob", "Support"),
+                ],
+            )
+            .await?;
+        database
+            .replace_person_credits(
+                "m-2",
+                &[
+                    make_actor_credit("p-1", "Alice", "Cameo"),
+                    make_actor_credit("p-3", "Charlie", "Lead"),
+                ],
+            )
+            .await?;
+
+        // Normal first page: 1 query, accurate total = 3.
+        database.reset_query_count();
+        let (page1, total1) = database
+            .list_person_credits_for_library(
+                &library_id,
+                "Actor",
+                PersonListOptions {
+                    recursive: true,
+                    sort_by: PersonSort::Name,
+                    descending: false,
+                    offset: 0,
+                    limit: 2,
+                },
+            )
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(total1, 3);
+        let names1: Vec<&str> = page1.iter().map(|c| c.person_name.as_str()).collect();
+        assert_eq!(names1, vec!["Alice", "Bob"]);
+
+        // Normal second page: 1 query, accurate total = 3.
+        database.reset_query_count();
+        let (page2, total2) = database
+            .list_person_credits_for_library(
+                &library_id,
+                "Actor",
+                PersonListOptions {
+                    recursive: true,
+                    sort_by: PersonSort::Name,
+                    descending: false,
+                    offset: 2,
+                    limit: 2,
+                },
+            )
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(total2, 3);
+        let names2: Vec<&str> = page2.iter().map(|c| c.person_name.as_str()).collect();
+        assert_eq!(names2, vec!["Charlie"]);
+
+        // Empty result at offset == 0: 1 query (no fallback count query), total = 0.
+        database.reset_query_count();
+        let (empty_rows, empty_total) = database
+            .list_person_credits_for_library(
+                &library_id,
+                "Director",
+                PersonListOptions {
+                    recursive: true,
+                    sort_by: PersonSort::Name,
+                    descending: false,
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert!(empty_rows.is_empty());
+        assert_eq!(empty_total, 0);
+
+        // Out-of-range offset > total: falls back to count query and returns exact total = 3.
+        database.reset_query_count();
+        let (oob_rows, oob_total) = database
+            .list_person_credits_for_library(
+                &library_id,
+                "Actor",
+                PersonListOptions {
+                    recursive: true,
+                    sort_by: PersonSort::Name,
+                    descending: false,
+                    offset: 10,
+                    limit: 2,
+                },
+            )
+            .await?;
+        assert_eq!(database.query_count(), 2);
+        assert!(oob_rows.is_empty());
+        assert_eq!(oob_total, 3);
+
+        // Limit == 0 count-only request: 1 query, returns empty rows and total = 3.
+        database.reset_query_count();
+        let (zero_limit_rows, zero_limit_total) = database
+            .list_person_credits_for_library(
+                &library_id,
+                "Actor",
+                PersonListOptions {
+                    recursive: true,
+                    sort_by: PersonSort::Name,
+                    descending: false,
+                    offset: 0,
+                    limit: 0,
+                },
+            )
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert!(zero_limit_rows.is_empty());
+        assert_eq!(zero_limit_total, 3);
+
+        // Search path: normal hit uses 1 query, empty at offset 0 uses 1 query, OOB uses 2.
+        let lib_slice = [library_id.clone()];
+        database.reset_query_count();
+        let (search_rows, search_total) = database
+            .search_person_credits_for_libraries(&lib_slice, "Actor", "li", 0, 1)
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert_eq!(search_total, 2); // Alice, Charlie
+        assert_eq!(search_rows.len(), 1);
+
+        database.reset_query_count();
+        let (search_empty, search_empty_total) = database
+            .search_person_credits_for_libraries(&lib_slice, "Actor", "zzzzz", 0, 10)
+            .await?;
+        assert_eq!(database.query_count(), 1);
+        assert!(search_empty.is_empty());
+        assert_eq!(search_empty_total, 0);
+
+        database.reset_query_count();
+        let (search_oob, search_oob_total) = database
+            .search_person_credits_for_libraries(&lib_slice, "Actor", "li", 5, 1)
+            .await?;
+        assert_eq!(database.query_count(), 2);
+        assert!(search_oob.is_empty());
+        assert_eq!(search_oob_total, 2);
+
+        Ok(())
     }
 }

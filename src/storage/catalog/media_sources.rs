@@ -1449,7 +1449,7 @@ impl Database {
                         .and_then(crate::storage::payload_compaction::compact_stream_details_json)
                 })
                 .collect();
-            let mut statement = self.query(sqlx::AssertSqlSafe(query));
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for (stream, details_json) in batch.iter().zip(compacted_details.iter()) {
                 statement = statement
                     .bind(Uuid::now_v7().to_string())
@@ -1476,20 +1476,29 @@ impl Database {
                 .execute(&mut **transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            for chapter in update.chapters {
-                self.query(
+            const MEDIA_INFO_CHAPTER_INSERT_BATCH_SIZE: usize = 100;
+            for batch in update.chapters.chunks(MEDIA_INFO_CHAPTER_INSERT_BATCH_SIZE) {
+                let values = std::iter::repeat_n("(?, ?, ?, ?, ?)", batch.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let query = format!(
                     "INSERT INTO media_info_chapters (
                         id, media_source_id, start_position_ticks, name, chapter_index
-                     ) VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(Uuid::now_v7().to_string())
-                .bind(update.source_id)
-                .bind(chapter.start_position_ticks)
-                .bind(&chapter.name)
-                .bind(chapter.chapter_index)
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
+                     ) VALUES {values}"
+                );
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
+                for chapter in batch {
+                    statement = statement
+                        .bind(Uuid::now_v7().to_string())
+                        .bind(update.source_id)
+                        .bind(chapter.start_position_ticks)
+                        .bind(&chapter.name)
+                        .bind(chapter.chapter_index);
+                }
+                statement
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
             }
         }
         Ok(())
@@ -2216,6 +2225,164 @@ impl Database {
         .execute(&mut **transaction)
         .await
         .map_err(self.sqlx_err())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{application::libraries::LibraryService, config::Config, library::LibraryKind};
+
+    #[tokio::test]
+    async fn save_media_probe_batches_multi_row_chapter_inserts_across_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let library = LibraryService::new(database.clone())
+            .create_library("Chapters", LibraryKind::Movie, false)
+            .await?;
+        let library_id = library.id.to_string();
+        let root_id = "root-chapters";
+        let fs_id = "fs-chapters";
+        let item_id = "item-chapters";
+        let source_id = "src-chapters";
+
+        sqlx::query(
+            "INSERT INTO library_roots (
+                id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES (?, ?, '/media/chapters', '/media/chapters', 1, 1)",
+        )
+        .bind(root_id)
+        .bind(&library_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                id, library_root_id, relative_path, entry_kind, size, modified_at,
+                last_seen_generation, is_missing
+             ) VALUES (?, ?, 'movie.mkv', 'FILE', 1000, 100, 'gen-1', 0)",
+        )
+        .bind(fs_id)
+        .bind(root_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, identification_status, has_available_source
+             ) VALUES (?, ?, 'MOVIE', 'Chapter Movie', 'chapter movie', 'LOCAL_CONFIRMED', 1)",
+        )
+        .bind(item_id)
+        .bind(&library_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_sources (
+                id, item_id, source_kind, filesystem_entry_id, container, size, is_default, probe_status
+             ) VALUES (?, ?, 'LOCAL_FILE', ?, 'mkv', 1000, 1, 'PENDING')",
+        )
+        .bind(source_id)
+        .bind(item_id)
+        .bind(fs_id)
+        .execute(database.pool())
+        .await?;
+
+        // 125 chapters spans 2 chunks (100 + 25).
+        let chapters: Vec<MediaInfoChapterUpdate> = (0..125_i64)
+            .map(|idx| MediaInfoChapterUpdate {
+                start_position_ticks: idx * 600_000_000,
+                name: if idx % 10 == 0 {
+                    None
+                } else {
+                    Some(format!("Chapter {}", idx + 1))
+                },
+                chapter_index: idx,
+            })
+            .collect();
+
+        database.reset_query_count();
+        database
+            .save_media_probe(MediaProbeUpdate {
+                source_id,
+                container: Some("mkv"),
+                source_size: Some(1000),
+                duration_ticks: Some(75_000_000_000),
+                bitrate: Some(4_000_000),
+                streams: &[],
+                chapters: &chapters,
+                preserve_external_streams: false,
+            })
+            .await?;
+        let probe_queries = database.query_count();
+        // 1 UPDATE media_sources + 1 DELETE media_streams + 1 DELETE media_info_chapters
+        // + 2 chunked multi-row INSERTs = 5 queries (instead of 128).
+        assert_eq!(probe_queries, 5);
+
+        let stored: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT chapter_index, start_position_ticks, name
+             FROM media_info_chapters
+             WHERE media_source_id = ?
+             ORDER BY chapter_index ASC",
+        )
+        .bind(source_id)
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(stored.len(), 125);
+        for (idx, row) in stored.iter().enumerate() {
+            let expected = &chapters[idx];
+            assert_eq!(row.0, expected.chapter_index);
+            assert_eq!(row.1, expected.start_position_ticks);
+            assert_eq!(row.2, expected.name);
+        }
+
+        // Replacing with a smaller set removes old chapters and inserts the new set in 1 chunk.
+        let replacement_chapters = vec![
+            MediaInfoChapterUpdate {
+                start_position_ticks: 0,
+                name: Some("Intro".to_owned()),
+                chapter_index: 0,
+            },
+            MediaInfoChapterUpdate {
+                start_position_ticks: 900_000_000,
+                name: Some("Main".to_owned()),
+                chapter_index: 1,
+            },
+        ];
+        database.reset_query_count();
+        database
+            .save_media_probe(MediaProbeUpdate {
+                source_id,
+                container: Some("mkv"),
+                source_size: Some(1000),
+                duration_ticks: Some(75_000_000_000),
+                bitrate: Some(4_000_000),
+                streams: &[],
+                chapters: &replacement_chapters,
+                preserve_external_streams: false,
+            })
+            .await?;
+        assert_eq!(database.query_count(), 4);
+
+        let replaced: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT chapter_index, start_position_ticks, name
+             FROM media_info_chapters
+             WHERE media_source_id = ?
+             ORDER BY chapter_index ASC",
+        )
+        .bind(source_id)
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(
+            replaced,
+            vec![
+                (0, 0, Some("Intro".to_owned())),
+                (1, 900_000_000, Some("Main".to_owned())),
+            ]
+        );
         Ok(())
     }
 }

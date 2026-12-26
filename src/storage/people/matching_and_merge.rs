@@ -500,7 +500,9 @@ impl Database {
         evidence_json: &str,
     ) -> Result<StoredCanonicalPerson, StorageError> {
         let now = current_unix_timestamp();
-        let _write_guard = self.acquire_metadata_write_lock().await;
+        let _write_guard = self
+            .acquire_metadata_write_lock_without_outbox_signal("split_canonical_person_identity")
+            .await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let owner = self
             .query_scalar::<String>(
