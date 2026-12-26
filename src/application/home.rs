@@ -1698,4 +1698,75 @@ mod tests {
             "returning cold user must still rebuild fresh data on demand"
         );
     }
+
+    #[tokio::test]
+    async fn non_admin_home_snapshot_cache_hit_reuses_restriction_cache_and_invalidates_on_update()
+    {
+        let temp_dir = tempfile::tempdir().expect("temporary directory should be available");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse().expect("test address"),
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await.expect("database");
+        let user = UserStore::new(database.clone())
+            .expect("user store")
+            .create_user(
+                "home-restriction-cache-viewer",
+                "Viewer",
+                "test password",
+                false,
+            )
+            .await
+            .expect("viewer user");
+        let access = MediaAccessService::new(database.clone());
+        let home = HomeService::new(
+            CatalogService::new(database.clone(), access),
+            LibraryService::new(database.clone()),
+        );
+        let principal = AccessPrincipal::new(user.id, false);
+
+        let first = home
+            .snapshot(principal, Vec::new())
+            .await
+            .expect("initial non-admin snapshot");
+        database.reset_query_count();
+        let cached = home
+            .snapshot(principal, Vec::new())
+            .await
+            .expect("cached non-admin snapshot");
+        assert!(std::ptr::eq(first.as_ref(), cached.as_ref()));
+        assert_eq!(
+            database.query_count(),
+            0,
+            "a non-admin home cache hit must reuse MediaAccessService::restriction_cache with zero SQL"
+        );
+
+        let updated = database
+            .compare_and_swap_user_content_restrictions(
+                &user.id.to_string(),
+                0,
+                crate::storage::NewUserContentRestrictions {
+                    rating_system: "MPA",
+                    maximum_rating: Some("PG-13"),
+                    allow_unrated: false,
+                    allowed_tags: &[],
+                    blocked_tags: &[],
+                },
+            )
+            .await
+            .expect("content restrictions update");
+        assert!(matches!(
+            updated,
+            crate::storage::UserContentRestrictionsCasResult::Updated(_)
+        ));
+
+        let after_update = home
+            .snapshot(principal, Vec::new())
+            .await
+            .expect("rebuilt snapshot after restriction change");
+        assert!(
+            !std::ptr::eq(first.as_ref(), after_update.as_ref()),
+            "updating content restrictions must invalidate the cached restriction policy and home snapshot"
+        );
+    }
 }

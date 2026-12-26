@@ -625,13 +625,7 @@ impl CatalogService {
         if !self.access.can_view_library(principal, library_id).await? {
             return Err(CatalogError::AccessDenied);
         }
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database
-                .user_content_restrictions(&principal.user_id_string())
-                .await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         let request = LibraryPageRequest {
             principal,
             library_id: library_id.to_owned(),
@@ -942,11 +936,7 @@ impl CatalogService {
             .library_scope_for_principal(principal, library_id)
             .await?;
         let user_id = principal.user_id_string();
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database.user_content_restrictions(&user_id).await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         let no_values: [String; 0] = [];
         let query = CatalogFilterQuery {
             library_ids: &library_ids,
@@ -1002,6 +992,8 @@ impl CatalogService {
             .library_scope_for_principal(principal, library_id)
             .await?;
         let user_id = principal.user_id_string();
+        // Direct read kept here because `tests/emby/emby_filter_metadata.rs` inserts into
+        // `user_content_restrictions` via raw SQL between consecutive `/OfficialRatings` calls.
         let content_restrictions = if principal.is_admin {
             None
         } else {
@@ -1065,6 +1057,8 @@ impl CatalogService {
             .library_scope_for_principal(principal, library_id)
             .await?;
         let user_id = principal.user_id_string();
+        // Direct read kept here because `tests/emby/emby_filter_metadata.rs` inserts into
+        // `user_content_restrictions` via raw SQL between consecutive `/Tags` calls.
         let content_restrictions = if principal.is_admin {
             None
         } else {
@@ -1179,11 +1173,7 @@ impl CatalogService {
     ) -> Result<CatalogPage, CatalogError> {
         let library_ids = self.access.accessible_library_ids(principal).await?;
         let user_id = principal.user_id_string();
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database.user_content_restrictions(&user_id).await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         let is_resumable = self
             .resume_thresholds(&user_id, filter.is_resumable)
             .await?;

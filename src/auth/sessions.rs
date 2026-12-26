@@ -12,8 +12,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     application::user_access_rules::{
-        MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST, ip_blacklist_rule_strs_match_address,
-        ip_blacklist_rules_match_address,
+        MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST, ip_blacklist_rules_match_address,
     },
     auth::{
         password::PasswordError,
@@ -23,7 +22,7 @@ use crate::{
     storage::{AuthCacheEpochSnapshot, Database, StorageError, UserAccessBlacklistIpRuleQuery},
 };
 
-use super::cache::ExpiringCache;
+use super::cache::{ExpiringCache, ParsedIpCidrCache};
 
 const SESSION_LIFETIME_SECONDS: i64 = 30 * 24 * 60 * 60;
 
@@ -175,6 +174,7 @@ pub struct WebAuthService {
     database: Database,
     users: UserStore,
     principal_cache: Arc<ExpiringCache<CachedWebPrincipal>>,
+    ip_cidr_cache: Arc<ParsedIpCidrCache>,
     device_activity_cache: Arc<Mutex<WebDeviceActivityCache>>,
 }
 
@@ -183,6 +183,7 @@ impl WebAuthService {
         Ok(Self {
             users: UserStore::new(database.clone())?,
             principal_cache: Arc::new(ExpiringCache::default()),
+            ip_cidr_cache: Arc::new(ParsedIpCidrCache::default()),
             device_activity_cache: Arc::new(Mutex::new(WebDeviceActivityCache::default())),
             database,
         })
@@ -390,14 +391,16 @@ impl WebAuthService {
         }
         if ip_rule_count > 0 {
             let blocked = match client_ip {
-                Some(client_ip) => ip_blacklist_rule_strs_match_address(
-                    client_ip,
-                    rules
-                        .iter()
-                        .filter(|(rule_type, _)| rule_type == "IP_CIDR")
-                        .map(|(_, value)| value.as_str()),
-                )
-                .map_err(|_| WebAuthError::AccessRulesUnavailable)?,
+                Some(client_ip) => self
+                    .ip_cidr_cache
+                    .matches_address(
+                        client_ip,
+                        rules
+                            .iter()
+                            .filter(|(rule_type, _)| rule_type == "IP_CIDR")
+                            .map(|(_, value)| value.as_str()),
+                    )
+                    .map_err(|_| WebAuthError::AccessRulesUnavailable)?,
                 // Without a resolvable client address the rule cannot be proven satisfied.
                 None => true,
             };
@@ -1095,6 +1098,35 @@ mod principal_tests {
             ),
             "the cached rule list must be evaluated against this request's address"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_principal_reuses_parsed_cidrs_and_reflects_rule_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (database, service, token, user_id) = fixture().await?;
+        add_rule(&database, &user_id, "IP_CIDR", "198.51.100.0/24").await;
+        let allowed = Some("192.0.2.10".parse()?);
+
+        assert!(matches!(
+            service.resolve_principal(&token, allowed).await?,
+            PrincipalResolution::Session(_)
+        ));
+        assert_eq!(service.ip_cidr_cache.len(), 1);
+
+        assert!(matches!(
+            service.resolve_principal(&token, allowed).await?,
+            PrincipalResolution::Session(_)
+        ));
+        assert_eq!(service.ip_cidr_cache.len(), 1);
+
+        // Adding a new IP rule via Database takes effect on the very next request.
+        add_rule(&database, &user_id, "IP_CIDR", "192.0.2.0/24").await;
+        assert!(matches!(
+            service.resolve_principal(&token, allowed).await?,
+            PrincipalResolution::Unauthenticated
+        ));
+        assert_eq!(service.ip_cidr_cache.len(), 2);
         Ok(())
     }
 

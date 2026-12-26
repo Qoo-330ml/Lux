@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-use super::cache::ExpiringCache;
+use super::cache::{ExpiringCache, ParsedIpCidrCache};
 
 /// Activity columns (`access_tokens.last_seen_at`, `user_devices.last_seen_at`)
 /// do not need second-level precision. Refreshing them on every Emby request
@@ -91,6 +91,7 @@ impl EmbyActivityCache {
 struct CachedEmbyPrincipal {
     user: UserRecord,
     user_id: String,
+    device: EmbyDeviceInfo,
     normalized_device_id: Option<String>,
     normalized_client_name: Option<String>,
     /// Captured before the credential was read; a hit is only served while it is still current.
@@ -103,6 +104,7 @@ pub struct EmbyAuthService {
     users: UserStore,
     activity_cache: Arc<Mutex<EmbyActivityCache>>,
     principal_cache: Arc<ExpiringCache<CachedEmbyPrincipal>>,
+    ip_cidr_cache: Arc<ParsedIpCidrCache>,
 }
 
 impl EmbyAuthService {
@@ -112,6 +114,7 @@ impl EmbyAuthService {
             database,
             activity_cache: Arc::new(Mutex::new(EmbyActivityCache::default())),
             principal_cache: Arc::new(ExpiringCache::default()),
+            ip_cidr_cache: Arc::new(ParsedIpCidrCache::default()),
         })
     }
 
@@ -420,9 +423,21 @@ impl EmbyAuthService {
     }
 
     pub async fn device_info(&self, token: &str) -> Result<Option<EmbyDeviceInfo>, EmbyAuthError> {
+        let token_hash = hash_token(token);
+        let epochs = self.database.auth_cache();
+        let now = Instant::now();
+        for allow_playback_scope in [true, false] {
+            let cache_key = principal_cache_key(&token_hash, allow_playback_scope);
+            if let Some(entry) = self.principal_cache.lookup(&cache_key, now) {
+                let principal = entry.value();
+                if epochs.principal_is_current(principal.snapshot) {
+                    return Ok(Some(principal.device.clone()));
+                }
+            }
+        }
         Ok(self
             .database
-            .find_access_token_device(&hash_token(token))
+            .find_access_token_device(&token_hash)
             .await?
             .map(|device| EmbyDeviceInfo {
                 client: device.client_name,
@@ -497,7 +512,9 @@ impl EmbyAuthService {
         }
         if !ip_rules.is_empty() {
             let ip_blocked = match client_ip {
-                Some(client_ip) => ip_blacklist_rules_match_address(client_ip, &ip_rules)
+                Some(client_ip) => self
+                    .ip_cidr_cache
+                    .matches_address(client_ip, ip_rules.iter().map(String::as_str))
                     .map_err(|_| EmbyAuthError::AccessRulesUnavailable)?,
                 None => true,
             };
@@ -558,12 +575,20 @@ impl EmbyAuthService {
             &stored.device.client_name,
         )
         .ok();
+        let device = EmbyDeviceInfo {
+            client: stored.device.client_name,
+            device: stored.device.device_name,
+            device_id: stored.device.device_id,
+            version: stored.device.client_version,
+            user_id: None,
+        };
         if epochs.principal_is_current(snapshot) {
             self.principal_cache.store(
                 cache_key,
                 CachedEmbyPrincipal {
                     user: user.clone(),
                     user_id: user_id.clone(),
+                    device: device.clone(),
                     normalized_device_id: normalized_device_id.clone(),
                     normalized_client_name: normalized_client_name.clone(),
                     snapshot,
@@ -574,6 +599,7 @@ impl EmbyAuthService {
         Ok(Some(Arc::new(CachedEmbyPrincipal {
             user,
             user_id,
+            device,
             normalized_device_id,
             normalized_client_name,
             snapshot,
@@ -1212,6 +1238,77 @@ mod route_token_tests {
                 .is_none(),
             "the cached rule list must be evaluated against this request's address"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_info_serves_from_principal_cache_and_invalidates_on_logout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (database, service, token, _user_id) = fixture().await?;
+        assert!(
+            service
+                .resolve_emby_route_token_with_ip(&token, None)
+                .await?
+                .is_some()
+        );
+
+        database.reset_query_count();
+        let cached = service
+            .device_info(&token)
+            .await?
+            .ok_or("cached device info missing")?;
+        assert_eq!(
+            database.query_count(),
+            0,
+            "device_info must serve from principal_cache with zero SQL after token resolution"
+        );
+        assert_eq!(cached.client, "Emby Client");
+        assert_eq!(cached.device, "Living Room");
+        assert_eq!(cached.device_id, "device-cache");
+        assert_eq!(cached.version, "1.0");
+        assert_eq!(cached.user_id, None);
+
+        service.logout(&token).await?;
+        database.reset_query_count();
+        assert!(
+            service.device_info(&token).await?.is_none(),
+            "a revoked token must not return stale device info from cache"
+        );
+        assert!(database.query_count() > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_token_reuses_parsed_cidrs_and_reflects_rule_updates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (database, service, token, user_id) = fixture().await?;
+        add_rule(&database, Some(&user_id), "IP_CIDR", "198.51.100.0/24").await;
+        let allowed = Some("192.0.2.10".parse()?);
+
+        assert!(
+            service
+                .resolve_token_with_ip(&token, allowed)
+                .await?
+                .is_some()
+        );
+        assert_eq!(service.ip_cidr_cache.len(), 1);
+        assert!(
+            service
+                .resolve_token_with_ip(&token, allowed)
+                .await?
+                .is_some()
+        );
+        assert_eq!(service.ip_cidr_cache.len(), 1);
+
+        add_rule(&database, Some(&user_id), "IP_CIDR", "192.0.2.0/24").await;
+        assert!(
+            service
+                .resolve_token_with_ip(&token, allowed)
+                .await?
+                .is_none(),
+            "a new IP rule must block immediately"
+        );
+        assert_eq!(service.ip_cidr_cache.len(), 2);
         Ok(())
     }
 }

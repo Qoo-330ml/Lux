@@ -151,6 +151,24 @@ impl MediaAccessService {
         }))
     }
 
+    /// Reads the principal's parental-control policy from the epoch-validated restriction cache.
+    ///
+    /// Administrators and principals without a user id are unrestricted and never touch the cache
+    /// or the database.
+    pub(crate) async fn content_restrictions_for_principal(
+        &self,
+        principal: AccessPrincipal,
+    ) -> Result<Option<UserContentRestrictions>, AccessError> {
+        if principal.is_admin {
+            return Ok(None);
+        }
+        let Some(user_id) = principal.user_id else {
+            return Ok(None);
+        };
+        let policy = self.restriction_policy(user_id).await?;
+        Ok(policy.restrictions.clone())
+    }
+
     pub async fn can_view_library(
         &self,
         principal: AccessPrincipal,
@@ -1500,6 +1518,89 @@ mod tests {
             0,
             "denying an unresolved library must not fall back to the item lookup"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn content_restrictions_for_principal_caches_and_invalidates_on_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = playback_cache_fixture().await?;
+        let user_id = fixture.principal.user_id_string();
+
+        // First call populates the cache with `None` (unrestricted).
+        assert!(
+            fixture
+                .access
+                .content_restrictions_for_principal(fixture.principal)
+                .await?
+                .is_none()
+        );
+
+        fixture.database.reset_query_count();
+        assert!(
+            fixture
+                .access
+                .content_restrictions_for_principal(fixture.principal)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            fixture.database.query_count(),
+            0,
+            "repeat lookup within TTL must hit restriction_cache with zero SQL"
+        );
+
+        // Updating restrictions through Database bumps AccessChangeEpochs and invalidates immediately.
+        let updated = fixture
+            .database
+            .compare_and_swap_user_content_restrictions(
+                &user_id,
+                0,
+                NewUserContentRestrictions {
+                    rating_system: "MPA",
+                    maximum_rating: Some("PG-13"),
+                    allow_unrated: false,
+                    allowed_tags: &[],
+                    blocked_tags: &[],
+                },
+            )
+            .await?;
+        assert!(matches!(
+            updated,
+            UserContentRestrictionsCasResult::Updated(_)
+        ));
+
+        fixture.database.reset_query_count();
+        let reloaded = fixture
+            .access
+            .content_restrictions_for_principal(fixture.principal)
+            .await?
+            .ok_or("updated restrictions must be visible immediately")?;
+        assert_eq!(reloaded.maximum_rating.as_deref(), Some("PG-13"));
+        assert_eq!(reloaded.version, 1);
+        assert_eq!(fixture.database.query_count(), 1);
+
+        // Subsequent lookup reuses the updated cached policy.
+        fixture.database.reset_query_count();
+        let cached_again = fixture
+            .access
+            .content_restrictions_for_principal(fixture.principal)
+            .await?
+            .ok_or("cached updated restrictions missing")?;
+        assert_eq!(cached_again.version, 1);
+        assert_eq!(fixture.database.query_count(), 0);
+
+        // Administrators never hit the database.
+        let admin = AccessPrincipal::new(fixture.principal.user_id.expect("viewer id"), true);
+        fixture.database.reset_query_count();
+        assert!(
+            fixture
+                .access
+                .content_restrictions_for_principal(admin)
+                .await?
+                .is_none()
+        );
+        assert_eq!(fixture.database.query_count(), 0);
         Ok(())
     }
 }

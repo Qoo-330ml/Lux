@@ -17,9 +17,20 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+use crate::{
+    application::user_access_rules::{
+        IpBlacklistEvaluationError, MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST,
+    },
+    network::{IpCidr, normalize_mapped_ipv4},
+};
+
+/// Upper bound on cached parsed CIDR rules.
+const PARSED_IP_CIDR_CACHE_MAX_ENTRIES: usize = 2_048;
 
 /// How long an entry may be reused. Short enough that a missed invalidation would still self-heal
 /// quickly; the epoch snapshots are what make revocations immediate.
@@ -99,6 +110,64 @@ impl<V> ExpiringCache<V> {
     }
 }
 
+/// Bounded cache of parsed [`IpCidr`] values keyed by their stored rule string.
+///
+/// The blacklist rule rows themselves are still fetched per request so raw-SQL test fixtures and
+/// external rule updates are never served stale; this cache avoids reparsing every stored CIDR
+/// string on every authenticated request while preserving exact fail-closed validation.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedIpCidrCache {
+    entries: Mutex<HashMap<String, IpCidr>>,
+}
+
+impl ParsedIpCidrCache {
+    pub(crate) fn matches_address<'a, I>(
+        &self,
+        address: IpAddr,
+        rules: I,
+    ) -> Result<bool, IpBlacklistEvaluationError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let address = normalize_mapped_ipv4(address);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = 0usize;
+        let mut matched = false;
+        for rule in rules {
+            count = count.saturating_add(1);
+            if count > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+                return Err(IpBlacklistEvaluationError::TooManyRules);
+            }
+            let cidr = if let Some(cached) = entries.get(rule) {
+                *cached
+            } else {
+                let parsed = IpCidr::parse(rule)
+                    .map_err(|_| IpBlacklistEvaluationError::InvalidStoredRule)?;
+                if entries.len() >= PARSED_IP_CIDR_CACHE_MAX_ENTRIES {
+                    entries.clear();
+                }
+                entries.insert(rule.to_owned(), parsed);
+                parsed
+            };
+            if !matched && cidr.contains(address) {
+                matched = true;
+            }
+        }
+        Ok(matched)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -106,7 +175,13 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{CACHE_MAX_ENTRIES, CACHE_TTL, ExpiringCache};
+    use super::{
+        CACHE_MAX_ENTRIES, CACHE_TTL, ExpiringCache, PARSED_IP_CIDR_CACHE_MAX_ENTRIES,
+        ParsedIpCidrCache,
+    };
+    use crate::application::user_access_rules::{
+        IpBlacklistEvaluationError, MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST,
+    };
 
     #[test]
     fn entries_are_reused_until_the_ttl_expires() {
@@ -155,5 +230,45 @@ mod tests {
         let second = cache.lookup(b"token", now).expect("entry");
         assert_eq!(*first.value(), vec![1, 2, 3]);
         assert!(Arc::ptr_eq(&first.value(), &second.value()));
+    }
+
+    #[test]
+    fn parsed_ip_cidr_cache_reuses_parsed_entries_and_fails_closed() {
+        let cache = ParsedIpCidrCache::default();
+        let blocked_ip = "192.0.2.42".parse().expect("valid IP");
+        let allowed_ip = "198.51.100.7".parse().expect("valid IP");
+        let rules = ["192.0.2.0/24", "2001:db8::/32"];
+
+        assert_eq!(cache.matches_address(blocked_ip, rules), Ok(true));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.matches_address(allowed_ip, rules), Ok(false));
+        assert_eq!(cache.len(), 2);
+
+        // An invalid rule still fails closed even after an earlier rule matched.
+        assert_eq!(
+            cache.matches_address(blocked_ip, ["192.0.2.0/24", "not-a-cidr"]),
+            Err(IpBlacklistEvaluationError::InvalidStoredRule)
+        );
+        assert_eq!(cache.len(), 2, "invalid CIDR entries must not be cached");
+
+        let too_many = std::iter::repeat_n(
+            "192.0.2.0/24",
+            MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST + 1,
+        );
+        assert_eq!(
+            cache.matches_address(allowed_ip, too_many),
+            Err(IpBlacklistEvaluationError::TooManyRules)
+        );
+    }
+
+    #[test]
+    fn parsed_ip_cidr_cache_stays_bounded() {
+        let cache = ParsedIpCidrCache::default();
+        let ip = "198.51.100.1".parse().expect("valid IP");
+        for index in 0..=PARSED_IP_CIDR_CACHE_MAX_ENTRIES {
+            let cidr = format!("10.{}.{}.0/24", (index / 256) % 256, index % 256);
+            assert_eq!(cache.matches_address(ip, [cidr.as_str()]), Ok(false));
+        }
+        assert!(cache.len() <= PARSED_IP_CIDR_CACHE_MAX_ENTRIES);
     }
 }

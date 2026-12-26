@@ -287,13 +287,7 @@ impl CatalogService {
         limit: i64,
     ) -> Result<CatalogPage, CatalogError> {
         let library_ids = self.access.accessible_library_ids(principal).await?;
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database
-                .user_content_restrictions(&principal.user_id_string())
-                .await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         self.list_continue_watching_for_library_ids(
             &library_ids,
             user_id,
@@ -312,13 +306,7 @@ impl CatalogService {
         limit: i64,
     ) -> Result<CatalogPage, CatalogError> {
         let library_ids = self.access.accessible_library_ids(principal).await?;
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database
-                .user_content_restrictions(&principal.user_id_string())
-                .await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         self.list_continue_watching_for_library_ids_with_grouping(
             &library_ids,
             user_id,
@@ -398,12 +386,9 @@ impl CatalogService {
         &self,
         principal: AccessPrincipal,
     ) -> Result<Option<UserContentRestrictions>, CatalogError> {
-        if principal.is_admin {
-            return Ok(None);
-        }
         Ok(self
-            .database
-            .user_content_restrictions(&principal.user_id_string())
+            .access
+            .content_restrictions_for_principal(principal)
             .await?)
     }
 
@@ -1585,13 +1570,7 @@ impl CatalogService {
                 (ids, Some(parent.id))
             }
         };
-        let content_restrictions = if principal.is_admin {
-            None
-        } else {
-            self.database
-                .user_content_restrictions(&principal.user_id_string())
-                .await?
-        };
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
         let canonical_library_ids = library_ids.as_ref().map(|ids| {
             let mut sorted = ids.clone();
             sorted.sort();
