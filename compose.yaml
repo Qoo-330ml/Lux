@@ -1,6 +1,9 @@
 services:
   lux:
-    image: pdzhou/lux:latest
+    image: ${LUX_IMAGE:-lux-hex:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: lux
     user: "0:0"
     mem_limit: ${LUX_MEMORY_LIMIT:-2g}
@@ -9,10 +12,13 @@ services:
       _RJEM_MALLOC_CONF: ${LUX_JEMALLOC_CONF:-background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:4}
       LUX_DB_MAX_CONNECTIONS: ${LUX_DB_MAX_CONNECTIONS-}
       LUX_SCAN_CONCURRENCY: ${LUX_SCAN_CONCURRENCY:-4}
-      LUX_PROBE_CONCURRENCY: ${LUX_PROBE_CONCURRENCY-}
       LUX_BACKGROUND_CPU_BUDGET: ${LUX_BACKGROUND_CPU_BUDGET-}
       LUX_DISCOVERY_BIND_ADDR: ${LUX_DISCOVERY_BIND_ADDR:-0.0.0.0:7359}
       LUX_DISCOVERY_ADVERTISE_URL: ${LUX_DISCOVERY_ADVERTISE_URL-}
+      # Optional: expose Hexgate compatibility standalone 302 listener (e.g. 0.0.0.0:2083).
+      # By default single-port 8097 serves Lux (/), Hexgate (/hex/), /api/hex/*, /d/* and /strm/*.
+      HEXGATE_PLAYBACK_ADDR: ${HEXGATE_PLAYBACK_ADDR-}
+      TZ: ${TZ:-Asia/Shanghai}
     ports:
       - "8097:8097"
       - "7359:7359/udp"

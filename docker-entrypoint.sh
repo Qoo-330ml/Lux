@@ -7,12 +7,20 @@ if [ -L "$config_dir" ]; then
     exit 1
 fi
 mkdir -p "$config_dir"
-plugin_dir="$config_dir/plugins"
-mkdir -p "$plugin_dir"
+mkdir -p "$config_dir/plugins"
 
-# Plugins are installed explicitly from the configured plugin store or
-# provided by an administrator in the persistent plugin directory.
+hexgate_dir="${HEXGATE_DATA_DIR:-$config_dir/hexgate}"
+if [ -L "$hexgate_dir" ]; then
+    echo "refusing symlinked hexgate data directory: $hexgate_dir" >&2
+    exit 1
+fi
+mkdir -p "$hexgate_dir"
 
-# Lux runs as root so bind-mounted NAS directories remain usable regardless of
-# the host-side UID/GID. Do not rewrite ownership of user data at startup.
+# Ensure default /strm mount point exists if writable.
+if [ ! -e /strm ]; then
+    mkdir -p /strm 2>/dev/null || true
+fi
+
+# Lux × Hexgate runs as root so bind-mounted NAS directories remain usable
+# regardless of the host-side UID/GID. Do not rewrite ownership of user data.
 exec "$@"

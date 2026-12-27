@@ -1,10 +1,16 @@
 .git
 .github
 .codex
+.cargo-home
+.rustup
+.tmp
+.npm-cache
+.pnpm-store
 .env
 .env.*
 /config
 /media
+/strm
 /data
 /logs
 /target
@@ -12,6 +18,8 @@
 /dist
 web/node_modules
 web/dist
+hex-web/node_modules
+hex-web/dist
 docs
 tests
 scripts
