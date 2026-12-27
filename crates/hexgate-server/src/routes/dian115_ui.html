@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>颠影资源与权益</title>
+<style>
+  :root {
+    --bg: var(--color-background, #0f172a);
+    --fg: var(--color-foreground, #e2e8f0);
+    --card: var(--color-card, #1e293b);
+    --muted: var(--color-muted, rgba(148,163,184,.14));
+    --muted-fg: var(--color-muted-foreground, #94a3b8);
+    --border: var(--color-border, rgba(148,163,184,.24));
+    --primary: var(--color-primary, #6366f1);
+    --primary-fg: var(--color-primary-foreground, #ffffff);
+    --success: #10b981;
+    --warning: #f59e0b;
+    --danger: #ef4444;
+    --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  button, select, input {
+    font: inherit; color: inherit;
+  }
+  .header {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card);
+    flex-shrink: 0;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .between { justify-content: space-between; }
+  .title { font-size: 14px; font-weight: 600; margin: 0; }
+  .sub { font-size: 11px; color: var(--muted-fg); margin: 2px 0 0; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 28px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: transparent; cursor: pointer;
+    font-size: 12px; font-weight: 500;
+    transition: opacity .15s, background .15s, border-color .15s;
+  }
+  .btn:hover:not(:disabled) { background: var(--muted); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--primary); color: var(--primary-fg); border-color: transparent;
+  }
+  .btn-primary:hover:not(:disabled) { opacity: .9; background: var(--primary); }
+  .btn-ghost { border-color: transparent; }
+  .btn-sm { height: 24px; padding: 0 8px; font-size: 11px; }
+  .input, .select {
+    height: 30px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg);
+    font-size: 12px; outline: none;
+  }
+  .input:focus, .select:focus { border-color: var(--primary); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); white-space: nowrap;
+  }
+  .badge-success { border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.12); color: #10b981; }
+  .badge-warning { border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.12); color: #f59e0b; }
+  .badge-danger  { border-color: rgba(239,68,68,.35); background: rgba(239,68,68,.12); color: #ef4444; }
+  .badge-blue    { border-color: rgba(59,130,246,.35); background: rgba(59,130,246,.12); color: #3b82f6; }
+  .quota-box {
+    margin-top: 10px; padding: 8px 12px;
+    border-radius: 10px; border: 1px solid var(--border);
+    background: var(--muted);
+  }
+  .acc-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+  }
+  .acc-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); font-size: 11px;
+  }
+  .tabs { margin-top: 10px; display: flex; gap: 8px; }
+  .tab {
+    height: 30px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: transparent;
+    color: var(--muted-fg); cursor: pointer; font-weight: 500;
+  }
+  .tab.active {
+    border-color: var(--primary); background: rgba(99,102,241,.14); color: var(--primary);
+  }
+  .body {
+    flex: 1; overflow-y: auto; padding: 14px 16px;
+  }
+  .grid-2 {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 10px;
+  }
+  .card {
+    border-radius: 12px; border: 1px solid var(--border);
+    background: var(--card); padding: 12px;
+  }
+  .card-click {
+    display: flex; gap: 12px; text-align: left; width: 100%;
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .card-click:hover { border-color: var(--primary); background: var(--muted); }
+  .poster {
+    width: 64px; height: 92px; border-radius: 8px;
+    object-fit: cover; border: 1px solid var(--border);
+    flex-shrink: 0; background: var(--muted);
+  }
+  .poster-sm { width: 42px; height: 60px; border-radius: 6px; }
+  .poster-lg { width: 92px; height: 132px; border-radius: 10px; }
+  .poster-placeholder {
+    display: flex; align-items: center; justify-content: center;
+    color: var(--muted-fg); font-size: 11px; font-weight: 600;
+  }
+  .clamp-1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .clamp-2 {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .muted { color: var(--muted-fg); }
+  .err-banner {
+    padding: 8px 12px; border-radius: 8px;
+    border: 1px solid rgba(239,68,68,.35); background: rgba(239,68,68,.1);
+    color: #ef4444; margin-bottom: 10px;
+  }
+  .warn-banner {
+    padding: 7px 10px; border-radius: 8px;
+    border: 1px solid rgba(245,158,11,.35); background: rgba(245,158,11,.1);
+    color: #f59e0b; font-size: 11px; margin-top: 8px;
+  }
+  .empty { text-align: center; padding: 48px 16px; color: var(--muted-fg); }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  .share-row {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--card);
+  }
+  .media-card {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 10px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--card);
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .media-card.selected { border-color: var(--primary); background: rgba(99,102,241,.08); }
+  .media-card.done { opacity: .68; cursor: default; background: var(--muted); }
+  .check-box {
+    width: 16px; height: 16px; border-radius: 4px;
+    border: 1px solid var(--muted-fg); display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0; font-size: 11px;
+  }
+  .media-card.selected .check-box { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .media-card.done .check-box { background: rgba(16,185,129,.2); border-color: #10b981; color: #10b981; }
+  .pager {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
+    color: var(--muted-fg);
+  }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(2,6,23,.58);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 999; padding: 16px;
+  }
+  .modal {
+    width: 100%; max-width: 440px; border-radius: 14px;
+    border: 1px solid var(--border); background: var(--card);
+    padding: 16px; box-shadow: 0 20px 50px rgba(0,0,0,.45);
+  }
+  .link-btn {
+    border: none; background: transparent; color: var(--primary);
+    cursor: pointer; padding: 0; font-size: 11px; text-decoration: underline;
+  }
+</style>
+</head>
+<body>
+  <div id="app" style="display:flex;flex-direction:column;height:100%;"></div>
+
+<script>
+(() => {
+  const CHANNEL = "hexgate-plugin-bridge";
+  const pending = new Map();
+  let seq = 0;
+
+  function applyTheme(theme) {
+    if (!theme || typeof theme !== "object") return;
+    const root = document.documentElement;
+    if (theme.mode === "light") {
+      root.style.setProperty("--bg", "#ffffff");
+      root.style.setProperty("--fg", "#0f172a");
+      root.style.setProperty("--card", "#f8fafc");
+      root.style.setProperty("--muted", "rgba(15,23,42,.05)");
+      root.style.setProperty("--muted-fg", "#64748b");
+      root.style.setProperty("--border", "rgba(15,23,42,.12)");
+    } else {
+      root.style.setProperty("--bg", "#0f172a");
+      root.style.setProperty("--fg", "#e2e8f0");
+      root.style.setProperty("--card", "#1e293b");
+      root.style.setProperty("--muted", "rgba(148,163,184,.12)");
+      root.style.setProperty("--muted-fg", "#94a3b8");
+      root.style.setProperty("--border", "rgba(148,163,184,.22)");
+    }
+    if (theme.tokens && typeof theme.tokens === "object") {
+      for (const [k, v] of Object.entries(theme.tokens)) {
+        if (k.startsWith("--") && typeof v === "string" && v) {
+          root.style.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  function callBridge(type, payload) {
+    return new Promise((resolve, reject) => {
+      const id = "m_" + (++seq) + "_" + Date.now();
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error("宿主响应超时: " + type));
+        }
+      }, 45000);
+      pending.set(id, { resolve, reject, timer });
+      window.parent.postMessage({ channel: CHANNEL, id, type, payload }, "*");
+    });
+  }
+
+  function notify(text, variant = "info") {
+    callBridge("notify", { text, variant }).catch(() => {});
+  }
+
+  async function callAction(action, params = {}) {
+    const res = await callBridge("action", { action, params });
+    if (res && res.ok === false) {
+      throw new Error(res.error || res.message || ("调用 " + action + " 失败"));
+    }
+    return {
+      message: String((res && res.message) || ""),
+      data: (res && res.data) || {},
+    };
+  }
+
+  function esc(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtQuota(v) {
+    if (v === undefined || v === null) return "-";
+    return v < 0 ? "不限" : String(v);
+  }
+
+  function fmtDate(raw) {
+    if (!raw) return "";
+    const idx = raw.indexOf("T");
+    return idx > 0 ? raw.slice(0, idx) : raw.slice(0, 10);
+  }
+
+  function mediaKey(m) {
+    return (m.media_type === "tv" ? "tv" : "movie") + ":" + m.tmdb_id;
+  }
+
+  const state = {
+    initialized: false,
+    instanceId: "",
+    tab: "big_packages",
+    // Quota & storage
+    entitlements: null,
+    entLoading: false,
+    entError: "",
+    accountsExpanded: false,
+    storages: [],
+    storageId: "",
+    // Big packages
+    bpQuery: "",
+    bpSort: "new",
+    bpUnlockState: "",
+    bpCostRange: "",
+    bpSizeRange: "",
+    bpPublishedDays: "",
+    bpPage: 1,
+    bpSize: 16,
+    bpTotal: 0,
+    bpItems: [],
+    bpLoading: false,
+    bpError: "",
+    bpDetail: null,
+    bpDetailLoading: false,
+    // Collections
+    colQuery: "",
+    colSort: "updated",
+    colItemsRange: "",
+    colUpdatedDays: "",
+    colPage: 1,
+    colSize: 30,
+    colTotal: 0,
+    colItems: [],
+    colLoading: false,
+    colError: "",
+    colDetail: null,
+    colDetailLoading: false,
+    colSubView: "subscribe",
+    // Subscriptions
+    existingSubKeys: new Set(),
+    selectedMediaKeys: new Set(),
+    searchImmediately: false,
+    batchSubBusy: false,
+    batchSubProgress: null,
+    // Unlock & transfer
+    unlockConfirm: null,
+    preferredAccount: "",
+    busyShareKey: "",
+    unlockedLinks: {},
+    doneMessages: {},
+  };
+
+  async function loadEntitlements(force = false) {
+    state.entLoading = true;
+    state.entError = "";
+    render();
+    try {
+      const { data } = await callAction("entitlements", { force });
+      state.entitlements = data;
+    } catch (err) {
+      state.entError = err.message || "获取每日额度失败";
+    } finally {
+      state.entLoading = false;
+      render();
+    }
+  }
+
+  async function loadMetaAndSubs() {
+    try {
+      const [meta, subs] = await Promise.all([
+        callBridge("search_meta").catch(() => null),
+        callBridge("list_subscriptions").catch(() => null),
+      ]);
+      if (meta && Array.isArray(meta.storages)) {
+        state.storages = meta.storages.filter(s => s.supports_share_transfer || s.supports_offline_download);
+        const matchStorage = raw => {
+          const t = String(raw || "").trim().toLowerCase();
+          if (!t) return "";
+          const found = state.storages.find(
+            s => s.id.toLowerCase() === t || s.name.toLowerCase() === t || (s.aliases || []).some(a => a.toLowerCase() === t)
+          );
+          return found ? found.id : "";
+        };
+        state.storageId =
+          matchStorage(meta.preferred_storage_id) ||
+          matchStorage(meta.defaults && meta.defaults.storage_id) ||
+          (state.storages[0] ? state.storages[0].id : "");
+      }
+      if (subs && Array.isArray(subs.subscriptions)) {
+        const next = new Set();
+        for (const s of subs.subscriptions) {
+          if (s.tmdb_id > 0) {
+            next.add((s.kind === "tv" ? "tv" : "movie") + ":" + s.tmdb_id);
+          }
+        }
+        state.existingSubKeys = next;
+      }
+      render();
+    } catch {}
+  }
+
+  async function loadBigPackages(pageOverride) {
+    const page = pageOverride || state.bpPage;
+    state.bpLoading = true;
+    state.bpError = "";
+    render();
+    try {
+      const params = { page, size: state.bpSize, sort: state.bpSort };
+      if (state.bpQuery.trim()) params.q = state.bpQuery.trim();
+      if (state.bpUnlockState) params.unlock_state = state.bpUnlockState;
+      if (state.bpCostRange) params.cost_range = state.bpCostRange;
+      if (state.bpSizeRange) params.size_range = state.bpSizeRange;
+      if (state.bpPublishedDays) params.published_days = Number(state.bpPublishedDays);
+      const { data } = await callAction("list_big_packages", params);
+      state.bpItems = Array.isArray(data.items) ? data.items : [];
+      state.bpTotal = Number(data.total || 0);
+      state.bpPage = Number(data.page || page);
+    } catch (err) {
+      state.bpError = err.message || "加载大包专区失败";
+    } finally {
+      state.bpLoading = false;
+      render();
+    }
+  }
+
+  async function loadCollections(pageOverride) {
+    const page = pageOverride || state.colPage;
+    state.colLoading = true;
+    state.colError = "";
+    render();
+    try {
+      const params = { page, size: state.colSize, sort: state.colSort };
+      if (state.colQuery.trim()) params.q = state.colQuery.trim();
+      if (state.colItemsRange) params.items_range = state.colItemsRange;
+      if (state.colUpdatedDays) params.updated_days = Number(state.colUpdatedDays);
+      const { data } = await callAction("list_collections", params);
+      state.colItems = Array.isArray(data.items) ? data.items : [];
+      state.colTotal = Number(data.total || 0);
+      state.colPage = Number(data.page || page);
+    } catch (err) {
+      state.colError = err.message || "加载片单列表失败";
+    } finally {
+      state.colLoading = false;
+      render();
+    }
+  }
+
+  async function openBigPackageDetail(resourceId) {
+    state.bpDetailLoading = true;
+    render();
+    try {
+      const { data } = await callAction("big_package_detail", { resource_id: resourceId });
+      state.bpDetail = data;
+    } catch (err) {
+      notify(err.message || "加载大包详情失败", "error");
+    } finally {
+      state.bpDetailLoading = false;
+      render();
+    }
+  }
+
+  async function openCollectionDetail(collectionId) {
+    state.colDetailLoading = true;
+    state.colSubView = "subscribe";
+    render();
+    try {
+      const { data } = await callAction("collection_detail", { collection_id: collectionId });
+      state.colDetail = data;
+      const next = new Set();
+      for (const m of (data.media_summary || [])) {
+        const k = mediaKey(m);
+        if (!state.existingSubKeys.has(k)) next.add(k);
+      }
+      state.selectedMediaKeys = next;
+    } catch (err) {
+      notify(err.message || "加载片单详情失败", "error");
+    } finally {
+      state.colDetailLoading = false;
+      render();
+    }
+  }
+
+  async function executeUnlockAndAction(target, accountFilter = "") {
+    state.busyShareKey = target.shareId + ":" + target.mode;
+    render();
+    try {
+      let resolvedURL = (state.unlockedLinks[target.shareId] && state.unlockedLinks[target.shareId].url) || "";
+      let resolvedRC = (state.unlockedLinks[target.shareId] && state.unlockedLinks[target.shareId].receiveCode) || "";
+
+      if (!resolvedURL) {
+        const params = {
+          share_id: target.shareId,
+          resource_id: target.resourceId,
+          is_big_package: target.isBigPackage,
+        };
+        if (accountFilter) params.account = accountFilter;
+        const { message, data } = await callAction("unlock_share", params);
+        resolvedURL = String(data.url || "");
+        resolvedRC = String(data.receive_code || "");
+        if (!resolvedURL) throw new Error("解锁成功但未返回有效链接");
+        state.unlockedLinks[target.shareId] = { url: resolvedURL, receiveCode: resolvedRC };
+        if (target.mode === "copy") {
+          const txt = resolvedRC && !resolvedURL.toLowerCase().includes("password=")
+            ? resolvedURL + " 提取码: " + resolvedRC
+            : resolvedURL;
+          await callBridge("copy_text", { text: txt, notify: false });
+          state.doneMessages[target.shareId] = "已复制";
+          notify((message || "解锁成功") + "，已复制链接", "success");
+          loadEntitlements(true);
+          return;
+        }
+      }
+
+      if (target.mode === "copy") {
+        const txt = resolvedRC && !resolvedURL.toLowerCase().includes("password=")
+          ? resolvedURL + " 提取码: " + resolvedRC
+          : resolvedURL;
+        await callBridge("copy_text", { text: txt, notify: false });
+        state.doneMessages[target.shareId] = "已复制";
+        notify("已复制分享链接到剪贴板", "success");
+        return;
+      }
+
+      const isOffline =
+        target.sourceKind === "magnet" ||
+        target.sourceKind === "ed2k" ||
+        resolvedURL.toLowerCase().startsWith("magnet:?") ||
+        resolvedURL.toLowerCase().startsWith("ed2k://");
+      const payload = {
+        url: resolvedURL,
+        receive_code: resolvedRC || undefined,
+        title: target.title,
+        target: isOffline ? "cloud_offline" : "share_transfer",
+        storage_id: state.storageId || undefined,
+      };
+      if (target.mediaHint) payload.media_hint = target.mediaHint;
+      const resp = await callBridge("submit_link", payload);
+      const msg = String((resp && resp.message) || (isOffline ? "已提交 115 云端离线" : "已提交 115 分享转存"));
+      state.doneMessages[target.shareId] = msg;
+      notify(msg, "success");
+      loadEntitlements(true);
+    } catch (err) {
+      notify(err.message || "解锁或转存失败", "error");
+    } finally {
+      state.busyShareKey = "";
+      render();
+    }
+  }
+
+  function requestShareAction(share, opts) {
+    const cachedURL = (state.unlockedLinks[share.share_id] && state.unlockedLinks[share.share_id].url) || share.cached_url || "";
+    const cachedRC = (state.unlockedLinks[share.share_id] && state.unlockedLinks[share.share_id].receiveCode) || share.cached_receive_code || "";
+    if (cachedURL && !state.unlockedLinks[share.share_id]) {
+      state.unlockedLinks[share.share_id] = { url: cachedURL, receiveCode: cachedRC };
+    }
+    const target = {
+      shareId: share.share_id,
+      resourceId: share.resource_id,
+      title: share.title || share.display_title || "",
+      cost: Number(share.unlock_cost || 0),
+      isBigPackage: Boolean(opts.isBigPackage),
+      sourceKind: share.source_kind || "cloud_share",
+      mode: opts.mode,
+      mediaHint: opts.mediaHint,
+    };
+    if (!cachedURL && (opts.isBigPackage || (!share.is_unlocked && target.cost > 0))) {
+      state.preferredAccount = "";
+      state.unlockConfirm = target;
+      render();
+      return;
+    }
+    executeUnlockAndAction(target);
+  }
+
+  async function handleBatchSubscribe() {
+    if (!state.colDetail) return;
+    const candidates = (state.colDetail.media_summary || []).filter(m => state.selectedMediaKeys.has(mediaKey(m)));
+    if (candidates.length === 0) {
+      notify("请先勾选至少一部待订阅作品", "error");
+      return;
+    }
+    state.batchSubBusy = true;
+    state.batchSubProgress = { done: 0, total: candidates.length };
+    render();
+    let created = 0, reused = 0, failed = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const m = candidates[i];
+      const kind = m.media_type === "tv" ? "tv" : "movie";
+      try {
+        const res = await callBridge("create_subscription", {
+          kind,
+          tmdb_id: m.tmdb_id,
+          seasons: kind === "tv" && Array.isArray(m.seasons) && m.seasons.length > 0 ? m.seasons : undefined,
+          target_storage_id: state.storageId || undefined,
+          origin: "dian115_collection",
+          search_immediately: state.searchImmediately,
+        });
+        if (res && res.reused) reused++;
+        else created++;
+        state.existingSubKeys.add(mediaKey(m));
+        state.selectedMediaKeys.delete(mediaKey(m));
+      } catch {
+        failed++;
+      }
+      state.batchSubProgress = { done: i + 1, total: candidates.length };
+      render();
+    }
+    state.batchSubBusy = false;
+    state.batchSubProgress = null;
+    const summary = "批量导入完成：新建 " + created + " 部" + (reused > 0 ? "，已存在 " + reused + " 部" : "") + (failed > 0 ? "，失败 " + failed + " 部" : "");
+    notify(summary, failed > 0 && created === 0 ? "error" : "success");
+    render();
+  }
+
+  function renderQuota() {
+    const ent = state.entitlements;
+    if (state.entLoading && !ent) {
+      return '<div class="quota-box muted">正在同步颠影号池实时额度...</div>';
+    }
+    if (state.entError && !ent) {
+      return '<div class="quota-box row between"><span style="color:#ef4444">' + esc(state.entError) + '</span><button class="btn btn-sm" data-act="refresh-ent">重试</button></div>';
+    }
+    if (!ent) return "";
+    const unlockBadgeCls = (ent.has_unlimited_unlock || ent.total_unlock_remaining > 0) ? "badge-success" : "badge-danger";
+    const bpBadgeCls = (ent.has_unlimited_big_package || ent.total_big_package_remaining > 0) ? "badge-blue" : "badge-warning";
+    const accounts = Array.isArray(ent.accounts) ? ent.accounts : [];
+    let html = '<div class="quota-box"><div class="row between"><div class="row">';
+    html += '<span class="badge">总积分 <strong>' + esc(ent.total_points) + '</strong></span>';
+    html += '<span class="badge ' + unlockBadgeCls + '">今日解锁余 <strong>' + (ent.has_unlimited_unlock ? "不限" : esc(ent.total_unlock_remaining + "/" + ent.total_unlock_limit)) + '</strong></span>';
+    html += '<span class="badge ' + bpBadgeCls + '">今日大包余 <strong>' + (ent.has_unlimited_big_package ? "不限" : esc(ent.total_big_package_remaining + "/" + ent.total_big_package_limit)) + '</strong></span>';
+    if (ent.daily_unlock_reserve > 0) {
+      html += '<span class="muted">自动订阅单号预留 ' + esc(ent.daily_unlock_reserve) + ' 次</span>';
+    }
+    html += '<span class="muted">可用账号 ' + esc(ent.available_account_count) + '/' + esc(ent.account_count) + ' · 每日 00:00 重置</span>';
+    html += '</div>';
+    if (accounts.length > 0) {
+      html += '<button class="link-btn" data-act="toggle-accounts">' + (state.accountsExpanded ? "收起账号明细 ▲" : "账号明细 (" + accounts.length + ") ▼") + '</button>';
+    }
+    html += '</div>';
+    if (state.accountsExpanded && accounts.length > 0) {
+      html += '<div class="acc-grid">';
+      for (const acc of accounts) {
+        html += '<div class="acc-card"><div style="min-width:0"><div class="row" style="gap:4px"><strong>' + esc(acc.account_label) + '</strong>';
+        if (acc.entitlements && acc.entitlements.level_name) {
+          html += '<span class="badge">Lv.' + esc(acc.entitlements.level) + ' ' + esc(acc.entitlements.level_name) + '</span>';
+        }
+        if (acc.in_risk_cooldown) html += '<span class="badge badge-warning">冷却中</span>';
+        html += '</div>';
+        if (!acc.ok) {
+          html += '<div style="color:#ef4444" class="clamp-1">' + esc(acc.error || "不可用") + '</div>';
+        } else {
+          const e = acc.entitlements;
+          html += '<div class="muted">积分 ' + esc(acc.points ?? "-") + ' · 普通余 ' + (e ? esc(fmtQuota(e.unlock_daily_remaining) + "/" + fmtQuota(e.unlock_daily_limit)) : "-") + ' · 大包余 ' + (e ? esc(fmtQuota(e.big_package_daily_remaining) + "/" + fmtQuota(e.big_package_daily_limit)) : "-") + '</div>';
+        }
+        html += '</div><span class="badge ' + (acc.ok ? "badge-success" : "badge-danger") + '">' + (acc.ok ? "正常" : "异常") + '</span></div>';
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function renderBigPackages() {
+    if (state.bpDetailLoading) return '<div class="empty">正在加载大包详情与分享版本...</div>';
+    if (state.bpDetail) {
+      const r = state.bpDetail.resource || {};
+      const shares = Array.isArray(state.bpDetail.shares) ? state.bpDetail.shares : [];
+      let html = '<div class="stack">';
+      html += '<div class="row between"><button class="btn btn-ghost btn-sm" data-act="bp-back">← 返回大包列表</button>';
+      if (r.detail_url) html += '<button class="link-btn" data-act="open-url" data-url="' + esc(r.detail_url) + '">在颠影网页查看 ↗</button>';
+      html += '</div>';
+      html += '<div class="card row" style="align-items:flex-start;gap:14px">';
+      if (r.poster_url) {
+        html += '<img class="poster poster-lg" src="' + esc(r.poster_url) + '" alt="" />';
+      } else {
+        html += '<div class="poster poster-lg poster-placeholder">大包</div>';
+      }
+      html += '<div style="flex:1;min-width:220px"><div class="row"><strong style="font-size:14px">' + esc(r.title) + '</strong><span class="badge badge-blue">大包专区</span>' + (r.is_unlocked ? '<span class="badge badge-success">账号已解锁</span>' : '') + '</div>';
+      if (r.description) html += '<p class="muted" style="margin:6px 0;white-space:pre-line">' + esc(r.description) + '</p>';
+      html += '<div class="row muted" style="font-size:11px;margin-top:4px"><span>默认积分：' + esc(r.default_unlock_cost) + '</span><span>解锁热度：' + esc(r.unlock_count) + '</span><span>浏览：' + esc(r.view_count) + '</span><span>分享版本：' + shares.length + '</span></div>';
+      html += '<div class="warn-banner">大包默认直接转存到 115 收件箱（不附带单一影视 TMDB 整理提示），避免音乐合集或多部合集被误整理。</div>';
+      html += '</div></div>';
+      if (shares.length === 0) {
+        html += '<div class="empty">该大包暂无可用分享版本</div>';
+      } else {
+        for (let idx = 0; idx < shares.length; idx++) {
+          const sh = shares[idx];
+          const localUnlocked = Boolean((state.unlockedLinks[sh.share_id] && state.unlockedLinks[sh.share_id].url) || sh.cached_url);
+          const doneMsg = state.doneMessages[sh.share_id];
+          const busy = Boolean(state.busyShareKey);
+          html += '<div class="share-row"><div style="flex:1;min-width:220px"><div class="row"><strong>' + esc(sh.title) + '</strong>';
+          if (sh.total_size_human) html += '<span class="badge">' + esc(sh.total_size_human) + '</span>';
+          if (sh.tag_decoded && sh.tag_decoded.resolution) html += '<span class="badge badge-blue">' + esc(sh.tag_decoded.resolution) + '</span>';
+          if (sh.has_chinese_subtitle) html += '<span class="badge badge-success">' + esc(sh.subtitle_label || "中字") + '</span>';
+          if (localUnlocked || sh.is_unlocked) html += '<span class="badge badge-success">已解锁</span>';
+          else html += '<span class="badge badge-warning">' + esc(sh.unlock_cost) + ' 积分</span>';
+          html += '</div><div class="muted" style="font-size:11px;margin-top:3px">' + esc((sh.provider || "").toUpperCase());
+          if (sh.subtitle) html += ' · ' + esc(sh.subtitle);
+          if (sh.sharer_nickname) html += ' · 分享者：' + esc(sh.sharer_nickname) + (sh.sharer_official ? "（官方）" : "");
+          if (sh.created_at) html += ' · ' + esc(fmtDate(sh.created_at));
+          html += '</div>';
+          if (doneMsg) html += '<div style="color:#10b981;font-size:11px;margin-top:3px">✓ ' + esc(doneMsg) + '</div>';
+          html += '</div><div class="row">';
+          html += '<button class="btn" ' + (busy ? "disabled" : "") + ' data-act="bp-share" data-idx="' + idx + '" data-mode="copy">' + (localUnlocked ? "复制链接" : "解锁并复制") + '</button>';
+          html += '<button class="btn btn-primary" ' + ((busy || !state.storageId) ? "disabled" : "") + ' data-act="bp-share" data-idx="' + idx + '" data-mode="transfer">' + (localUnlocked ? "转存 115" : "解锁并转存") + '</button>';
+          html += '</div></div>';
+        }
+      }
+      html += '</div>';
+      return html;
+    }
+
+    let html = '<div class="stack">';
+    html += '<form id="bp-search-form" class="row">';
+    html += '<input class="input" style="flex:1;min-width:180px" id="bp-q" placeholder="搜索大包标题、系列、导演、音乐..." value="' + esc(state.bpQuery) + '" />';
+    html += '<button type="submit" class="btn">搜索</button>';
+    html += '<select class="select" data-filter="bpSort">' +
+      opts([["new","最新发布"],["hot","最热浏览"],["unlock","解锁最多"],["size_desc","体积最大"],["size_asc","体积最小"],["cost_asc","积分从低到高"],["cost_desc","积分从高到低"]], state.bpSort) + '</select>';
+    html += '<select class="select" data-filter="bpUnlockState">' +
+      opts([["","全部状态"],["locked","未解锁"],["unlocked","已解锁"]], state.bpUnlockState) + '</select>';
+    html += '<select class="select" data-filter="bpCostRange">' +
+      opts([["","全部积分"],["40-99","40–99 积分"],["100-199","100–199 积分"],["200-300","200–300 积分"],["300+","300+ 积分"]], state.bpCostRange) + '</select>';
+    html += '<select class="select" data-filter="bpSizeRange">' +
+      opts([["","全部体积"],["0-100","100 GB 以下"],["100-500","100–500 GB"],["500-1024","500 GB–1 TB"],["1024+","1 TB 以上"]], state.bpSizeRange) + '</select>';
+    html += '<select class="select" data-filter="bpPublishedDays">' +
+      opts([["","全部时间"],["7","近 7 天"],["30","近 30 天"],["90","近 90 天"],["365","近 1 年"]], state.bpPublishedDays) + '</select>';
+    html += '</form>';
+    if (state.bpError) html += '<div class="err-banner">' + esc(state.bpError) + '</div>';
+    if (state.bpLoading) {
+      html += '<div class="empty">正在加载大包列表...</div>';
+    } else if (state.bpItems.length === 0) {
+      html += '<div class="empty">没有符合条件的大包资源</div>';
+    } else {
+      html += '<div class="grid-2">';
+      for (const item of state.bpItems) {
+        html += '<button type="button" class="card card-click" data-act="open-bp" data-id="' + esc(item.resource_id) + '">';
+        if (item.poster_url) html += '<img class="poster" src="' + esc(item.poster_url) + '" alt="" />';
+        else html += '<div class="poster poster-placeholder">大包</div>';
+        html += '<div style="flex:1;min-width:0"><div class="clamp-2" style="font-weight:600">' + esc(item.title) + '</div>';
+        if (item.description) html += '<div class="clamp-2 muted" style="font-size:11px;margin-top:3px">' + esc(item.description) + '</div>';
+        html += '<div class="row" style="margin-top:6px;gap:5px">';
+        html += item.is_unlocked ? '<span class="badge badge-success">已解锁</span>' : '<span class="badge badge-warning">' + esc(item.min_unlock_cost) + ' 积分</span>';
+        if (item.max_size_human) html += '<span class="badge">' + esc(item.max_size_human) + '</span>';
+        if (item.has_chn_sub) html += '<span class="badge badge-blue">中字</span>';
+        html += '<span class="muted" style="font-size:10.5px">' + esc(item.share_count) + ' 个版本 · ' + esc(item.unlock_count || 0) + ' 次解锁</span>';
+        html += '</div></div></button>';
+      }
+      html += '</div>';
+    }
+    const totalPages = Math.max(1, Math.ceil(state.bpTotal / state.bpSize));
+    if (totalPages > 1) {
+      html += '<div class="pager"><span>共 ' + state.bpTotal + ' 条 · 第 ' + state.bpPage + ' / ' + totalPages + ' 页</span><div class="row">';
+      html += '<button class="btn btn-sm" ' + (state.bpPage <= 1 || state.bpLoading ? "disabled" : "") + ' data-act="bp-prev">上一页</button>';
+      html += '<button class="btn btn-sm" ' + (state.bpPage >= totalPages || state.bpLoading ? "disabled" : "") + ' data-act="bp-next">下一页</button>';
+      html += '</div></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function renderCollections() {
+    if (state.colDetailLoading) return '<div class="empty">正在加载片单详情与条目...</div>';
+    if (state.colDetail) {
+      const col = state.colDetail.collection || {};
+      const media = Array.isArray(state.colDetail.media_summary) ? state.colDetail.media_summary : [];
+      const items = Array.isArray(state.colDetail.items) ? state.colDetail.items : [];
+      let html = '<div class="stack">';
+      html += '<div class="row between"><button class="btn btn-ghost btn-sm" data-act="col-back">← 返回片单列表</button>';
+      if (col.detail_url) html += '<button class="link-btn" data-act="open-url" data-url="' + esc(col.detail_url) + '">在颠影网页查看 ↗</button>';
+      html += '</div>';
+      html += '<div class="card row between" style="align-items:flex-start"><div style="flex:1;min-width:220px"><strong style="font-size:14px">' + esc(col.title) + '</strong>';
+      if (col.description) html += '<p class="muted" style="margin:4px 0">' + esc(col.description) + '</p>';
+      html += '<div class="row muted" style="font-size:11px;margin-top:4px">';
+      if (col.owner_nickname) html += '<span>创建者：' + esc(col.owner_nickname) + '</span>';
+      html += '<span>资源条目：' + items.length + '</span><span>可订阅影视：' + media.length + ' 部</span><span>关注：' + esc(col.follower_count) + '</span><span>解锁：' + esc(col.unlock_count) + '</span></div></div>';
+      html += '<div class="row">';
+      html += '<button class="tab ' + (state.colSubView === "subscribe" ? "active" : "") + '" data-act="col-view" data-view="subscribe">批量导入订阅 (' + media.length + ')</button>';
+      html += '<button class="tab ' + (state.colSubView === "items" ? "active" : "") + '" data-act="col-view" data-view="items">片单资源明细 (' + items.length + ')</button>';
+      html += '</div></div>';
+
+      if (state.colSubView === "subscribe") {
+        if (media.length === 0) {
+          html += '<div class="empty">该片单中暂无关联 TMDB ID 的影视条目，请切换到「片单资源明细」直接解锁转存。</div>';
+        } else {
+          html += '<div class="quota-box row between"><div class="row">';
+          html += '<button class="btn btn-sm" ' + (state.batchSubBusy ? "disabled" : "") + ' data-act="sel-all-unsub">全选未订阅</button>';
+          html += '<button class="btn btn-ghost btn-sm" ' + (state.batchSubBusy ? "disabled" : "") + ' data-act="sel-clear">清空选择</button>';
+          html += '<label class="row muted" style="gap:5px;cursor:pointer"><input type="checkbox" id="search-imm" ' + (state.searchImmediately ? "checked" : "") + ' ' + (state.batchSubBusy ? "disabled" : "") + ' />创建后立即搜源</label>';
+          html += '</div><button class="btn btn-primary" ' + (state.batchSubBusy || state.selectedMediaKeys.size === 0 ? "disabled" : "") + ' data-act="batch-sub">';
+          if (state.batchSubBusy && state.batchSubProgress) {
+            html += '正在导入 (' + state.batchSubProgress.done + '/' + state.batchSubProgress.total + ')';
+          } else {
+            html += '批量创建订阅（已选 ' + state.selectedMediaKeys.size + ' 部）';
+          }
+          html += '</button></div>';
+          html += '<div class="grid-2">';
+          for (const m of media) {
+            const k = mediaKey(m);
+            const already = state.existingSubKeys.has(k);
+            const checked = state.selectedMediaKeys.has(k);
+            html += '<div class="media-card ' + (already ? "done" : checked ? "selected" : "") + '" data-act="toggle-media" data-key="' + esc(k) + '">';
+            html += '<div class="check-box">' + (already || checked ? "✓" : "") + '</div>';
+            if (m.poster_url) html += '<img class="poster poster-sm" src="' + esc(m.poster_url) + '" alt="" />';
+            else html += '<div class="poster poster-sm poster-placeholder">' + (m.media_type === "tv" ? "剧" : "影") + '</div>';
+            html += '<div style="flex:1;min-width:0"><div class="row" style="gap:6px"><strong class="clamp-1">' + esc(m.title) + '</strong>' + (m.year ? '<span class="muted">' + esc(m.year) + '</span>' : '') + '</div>';
+            html += '<div class="row" style="margin-top:4px;gap:5px"><span class="badge">' + (m.media_type === "tv" ? "剧集" : "电影") + ' · TMDB ' + esc(m.tmdb_id) + '</span>';
+            if (Array.isArray(m.seasons) && m.seasons.length > 0) html += '<span class="badge badge-blue">第 ' + esc(m.seasons.join(",")) + ' 季</span>';
+            if (already) html += '<span class="badge badge-success">已订阅</span>';
+            else html += '<span class="muted" style="font-size:10.5px">片单内 ' + esc(m.share_count) + ' 条 · 最低 ' + esc(m.min_unlock_cost) + ' 分</span>';
+            html += '</div></div></div>';
+          }
+          html += '</div>';
+        }
+      } else {
+        for (let idx = 0; idx < items.length; idx++) {
+          const it = items[idx];
+          const localUnlocked = Boolean((state.unlockedLinks[it.share_id] && state.unlockedLinks[it.share_id].url) || it.cached_url);
+          const doneMsg = state.doneMessages[it.share_id];
+          const busy = Boolean(state.busyShareKey);
+          html += '<div class="share-row"><div class="row" style="flex:1;min-width:220px;align-items:flex-start">';
+          if (it.resource_poster) html += '<img class="poster poster-sm" src="' + esc(it.resource_poster) + '" alt="" />';
+          html += '<div style="flex:1;min-width:0"><div class="row"><strong>' + esc(it.display_title) + '</strong>';
+          if (it.size_human) html += '<span class="badge">' + esc(it.size_human) + '</span>';
+          if (it.tag_decoded && it.tag_decoded.resolution) html += '<span class="badge badge-blue">' + esc(it.tag_decoded.resolution) + '</span>';
+          if (it.has_chinese_subtitle) html += '<span class="badge badge-success">' + esc(it.subtitle_label || "中字") + '</span>';
+          if (localUnlocked || it.is_unlocked) html += '<span class="badge badge-success">已解锁</span>';
+          else html += '<span class="badge ' + (it.unlock_cost > 0 ? "badge-warning" : "") + '">' + (it.unlock_cost > 0 ? esc(it.unlock_cost) + " 积分" : "免费") + '</span>';
+          html += '</div><div class="muted" style="font-size:11px;margin-top:3px">';
+          if (it.resource_title) html += esc(it.resource_title) + (it.resource_year ? " (" + esc(it.resource_year) + ")" : "");
+          if (it.seasons_csv) html += ' · ' + esc(it.seasons_csv);
+          if (it.episode_count) html += ' · ' + esc(it.episode_count) + ' 集';
+          if (it.note) html += ' · 备注：' + esc(it.note);
+          html += '</div>';
+          if (doneMsg) html += '<div style="color:#10b981;font-size:11px;margin-top:3px">✓ ' + esc(doneMsg) + '</div>';
+          html += '</div></div>';
+          if (it.share_id > 0) {
+            html += '<div class="row">';
+            html += '<button class="btn" ' + (busy ? "disabled" : "") + ' data-act="col-share" data-idx="' + idx + '" data-mode="copy">' + (localUnlocked ? "复制" : "解锁复制") + '</button>';
+            html += '<button class="btn btn-primary" ' + ((busy || !state.storageId) ? "disabled" : "") + ' data-act="col-share" data-idx="' + idx + '" data-mode="transfer">' + (localUnlocked ? "转存 115" : "解锁转存") + '</button>';
+            html += '</div>';
+          }
+          html += '</div>';
+        }
+      }
+      html += '</div>';
+      return html;
+    }
+
+    let html = '<div class="stack">';
+    html += '<form id="col-search-form" class="row">';
+    html += '<input class="input" style="flex:1;min-width:180px" id="col-q" placeholder="搜索片单标题或简介..." value="' + esc(state.colQuery) + '" />';
+    html += '<button type="submit" class="btn">搜索</button>';
+    html += '<select class="select" data-filter="colSort">' +
+      opts([["updated","最近更新"],["new","最新创建"],["items","条目最多"],["followers","关注最多"],["unlocks","解锁最多"]], state.colSort) + '</select>';
+    html += '<select class="select" data-filter="colItemsRange">' +
+      opts([["","全部规模"],["1-9","1–9 条"],["10-29","10–29 条"],["30+","30 条以上"]], state.colItemsRange) + '</select>';
+    html += '<select class="select" data-filter="colUpdatedDays">' +
+      opts([["","全部时间"],["7","近 7 天更新"],["30","近 30 天更新"],["365","近 1 年更新"]], state.colUpdatedDays) + '</select>';
+    html += '</form>';
+    if (state.colError) html += '<div class="err-banner">' + esc(state.colError) + '</div>';
+    if (state.colLoading) {
+      html += '<div class="empty">正在加载片单列表...</div>';
+    } else if (state.colItems.length === 0) {
+      html += '<div class="empty">没有符合条件的公开片单</div>';
+    } else {
+      html += '<div class="grid-2">';
+      for (const col of state.colItems) {
+        html += '<button type="button" class="card card-click" data-act="open-col" data-id="' + esc(col.id) + '">';
+        if (col.cover_url) html += '<img class="poster" style="height:78px" src="' + esc(col.cover_url) + '" alt="" />';
+        else html += '<div class="poster poster-placeholder" style="height:78px">片单</div>';
+        html += '<div style="flex:1;min-width:0"><div class="clamp-1" style="font-weight:600">' + esc(col.title) + '</div>';
+        if (col.description) html += '<div class="clamp-2 muted" style="font-size:11px;margin-top:3px">' + esc(col.description) + '</div>';
+        html += '<div class="row muted" style="margin-top:6px;font-size:10.5px;gap:6px"><span class="badge">' + esc(col.item_count) + ' 条资源</span>';
+        if (col.owner_nickname) html += '<span>by ' + esc(col.owner_nickname) + '</span>';
+        html += '<span>关注 ' + esc(col.follower_count) + '</span><span>解锁 ' + esc(col.unlock_count) + '</span>';
+        if (col.updated_at) html += '<span>更新 ' + esc(fmtDate(col.updated_at)) + '</span>';
+        html += '</div></div></button>';
+      }
+      html += '</div>';
+    }
+    const totalPages = Math.max(1, Math.ceil(state.colTotal / state.colSize));
+    if (totalPages > 1) {
+      html += '<div class="pager"><span>共 ' + state.colTotal + ' 个片单 · 第 ' + state.colPage + ' / ' + totalPages + ' 页</span><div class="row">';
+      html += '<button class="btn btn-sm" ' + (state.colPage <= 1 || state.colLoading ? "disabled" : "") + ' data-act="col-prev">上一页</button>';
+      html += '<button class="btn btn-sm" ' + (state.colPage >= totalPages || state.colLoading ? "disabled" : "") + ' data-act="col-next">下一页</button>';
+      html += '</div></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function renderModal() {
+    const u = state.unlockConfirm;
+    if (!u) return "";
+    const accounts = (state.entitlements && Array.isArray(state.entitlements.accounts)) ? state.entitlements.accounts : [];
+    let html = '<div class="modal-backdrop"><div class="modal">';
+    html += '<div style="font-size:14px;font-weight:600;margin-bottom:4px">' + (u.isBigPackage ? "确认解锁大包资源" : "确认消耗积分解锁") + '</div>';
+    html += '<div class="muted" style="font-size:11px;margin-bottom:10px">解锁成功后会缓存到本地，同一分享再次使用不会重复扣分。</div>';
+    html += '<div class="quota-box" style="margin-top:0;margin-bottom:10px"><div style="font-weight:600">' + esc(u.title) + '</div><div class="row" style="margin-top:6px">';
+    html += '<span class="badge badge-warning">消耗 ' + esc(u.cost) + ' 积分</span>';
+    if (u.isBigPackage) html += '<span class="badge badge-blue">消耗 1 次今日大包额度</span>';
+    html += '</div></div>';
+    if (u.isBigPackage) {
+      html += '<div class="warn-banner" style="margin-bottom:10px">大包解锁同时占用 1 次今日普通解锁次数与 1 次今日大包解锁额度（多数账号每日大包仅 1 次，网页/API/TG 共享）。</div>';
+    }
+    if (accounts.length > 1) {
+      html += '<div style="margin-bottom:12px"><div style="font-size:11px;font-weight:500;margin-bottom:4px">执行解锁的账号</div>';
+      html += '<select class="select" style="width:100%" id="pref-acc"><option value="">自动负载均衡选择（推荐，自动避开额度耗尽账号）</option>';
+      for (const acc of accounts) {
+        const rem = u.isBigPackage
+          ? "大包余 " + fmtQuota(acc.entitlements && acc.entitlements.big_package_daily_remaining)
+          : "普通余 " + fmtQuota(acc.entitlements && acc.entitlements.unlock_daily_remaining);
+        html += '<option value="' + esc(acc.account_key) + '" ' + (!acc.ok ? "disabled" : "") + (state.preferredAccount === acc.account_key ? " selected" : "") + '>' + esc(acc.account_label + " · 积分 " + (acc.points ?? "-") + " · " + rem) + '</option>';
+      }
+      html += '</select></div>';
+    }
+    html += '<div class="row" style="justify-content:flex-end"><button class="btn" data-act="unlock-cancel">取消</button>';
+    html += '<button class="btn btn-primary" data-act="unlock-confirm">确认解锁' + (u.mode === "transfer" ? "并转存 115" : "并复制") + '</button></div>';
+    html += '</div></div>';
+    return html;
+  }
+
+  function opts(list, cur) {
+    return list.map(([v, l]) => '<option value="' + esc(v) + '"' + (cur === v ? " selected" : "") + '>' + esc(l) + '</option>').join("");
+  }
+
+  function render() {
+    const app = document.getElementById("app");
+    let html = '<div class="header"><div class="row between"><div>';
+    html += '<h1 class="title">颠影资源与权益</h1>';
+    html += '<p class="sub">实时同步号池每日解锁与大包额度 · 浏览大包专区手动转存 · 片单一键批量导入订阅</p>';
+    html += '</div><div class="row">';
+    if (state.storages.length > 0) {
+      html += '<label class="row muted" style="gap:6px"><span>115 目标</span><select class="select" id="storage-sel">';
+      for (const s of state.storages) {
+        html += '<option value="' + esc(s.id) + '"' + (s.id === state.storageId ? " selected" : "") + '>' + esc(s.name) + '</option>';
+      }
+      html += '</select></label>';
+    }
+    html += '<button class="btn" ' + (state.entLoading ? "disabled" : "") + ' data-act="refresh-ent">' + (state.entLoading ? "刷新中..." : "刷新额度") + '</button>';
+    html += '</div></div>';
+    html += renderQuota();
+    html += '<div class="tabs">';
+    html += '<button class="tab ' + (state.tab === "big_packages" ? "active" : "") + '" data-act="tab" data-tab="big_packages">大包专区' + (state.bpTotal > 0 ? " (" + state.bpTotal + ")" : "") + '</button>';
+    html += '<button class="tab ' + (state.tab === "collections" ? "active" : "") + '" data-act="tab" data-tab="collections">公开片单' + (state.colTotal > 0 ? " (" + state.colTotal + ")" : "") + '</button>';
+    html += '</div></div>';
+    html += '<div class="body">' + (state.tab === "big_packages" ? renderBigPackages() : renderCollections()) + '</div>';
+    html += renderModal();
+    app.innerHTML = html;
+    bindEvents();
+  }
+
+  function bindEvents() {
+    const storageSel = document.getElementById("storage-sel");
+    if (storageSel) {
+      storageSel.addEventListener("change", e => {
+        state.storageId = e.target.value;
+        callBridge("set_storage_pref", { storage_id: state.storageId }).catch(() => {});
+        render();
+      });
+    }
+    const bpForm = document.getElementById("bp-search-form");
+    if (bpForm) {
+      bpForm.addEventListener("submit", e => {
+        e.preventDefault();
+        const q = document.getElementById("bp-q");
+        state.bpQuery = q ? q.value : "";
+        state.bpPage = 1;
+        loadBigPackages(1);
+      });
+    }
+    const colForm = document.getElementById("col-search-form");
+    if (colForm) {
+      colForm.addEventListener("submit", e => {
+        e.preventDefault();
+        const q = document.getElementById("col-q");
+        state.colQuery = q ? q.value : "";
+        state.colPage = 1;
+        loadCollections(1);
+      });
+    }
+    const searchImm = document.getElementById("search-imm");
+    if (searchImm) {
+      searchImm.addEventListener("change", e => {
+        state.searchImmediately = Boolean(e.target.checked);
+      });
+    }
+    const prefAcc = document.getElementById("pref-acc");
+    if (prefAcc) {
+      prefAcc.addEventListener("change", e => {
+        state.preferredAccount = e.target.value;
+      });
+    }
+    document.querySelectorAll("[data-filter]").forEach(el => {
+      el.addEventListener("change", e => {
+        const key = el.getAttribute("data-filter");
+        state[key] = e.target.value;
+        if (key.startsWith("bp")) {
+          state.bpPage = 1;
+          loadBigPackages(1);
+        } else {
+          state.colPage = 1;
+          loadCollections(1);
+        }
+      });
+    });
+    document.querySelectorAll("[data-act]").forEach(el => {
+      el.addEventListener("click", () => {
+        const act = el.getAttribute("data-act");
+        if (act === "refresh-ent") {
+          loadEntitlements(true);
+        } else if (act === "toggle-accounts") {
+          state.accountsExpanded = !state.accountsExpanded;
+          render();
+        } else if (act === "tab") {
+          const next = el.getAttribute("data-tab");
+          state.tab = next;
+          render();
+          if (next === "big_packages" && !state.bpDetail && state.bpItems.length === 0) loadBigPackages(1);
+          if (next === "collections" && !state.colDetail && state.colItems.length === 0) loadCollections(1);
+        } else if (act === "open-bp") {
+          openBigPackageDetail(Number(el.getAttribute("data-id")));
+        } else if (act === "bp-back") {
+          state.bpDetail = null;
+          render();
+        } else if (act === "bp-prev") {
+          state.bpPage = Math.max(1, state.bpPage - 1);
+          loadBigPackages(state.bpPage);
+        } else if (act === "bp-next") {
+          state.bpPage += 1;
+          loadBigPackages(state.bpPage);
+        } else if (act === "bp-share") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const mode = el.getAttribute("data-mode");
+          const sh = state.bpDetail && state.bpDetail.shares && state.bpDetail.shares[idx];
+          if (sh) requestShareAction(sh, { isBigPackage: true, mode });
+        } else if (act === "open-col") {
+          openCollectionDetail(Number(el.getAttribute("data-id")));
+        } else if (act === "col-back") {
+          state.colDetail = null;
+          render();
+        } else if (act === "col-view") {
+          state.colSubView = el.getAttribute("data-view");
+          render();
+        } else if (act === "col-prev") {
+          state.colPage = Math.max(1, state.colPage - 1);
+          loadCollections(state.colPage);
+        } else if (act === "col-next") {
+          state.colPage += 1;
+          loadCollections(state.colPage);
+        } else if (act === "sel-all-unsub") {
+          const next = new Set();
+          for (const m of (state.colDetail && state.colDetail.media_summary) || []) {
+            const k = mediaKey(m);
+            if (!state.existingSubKeys.has(k)) next.add(k);
+          }
+          state.selectedMediaKeys = next;
+          render();
+        } else if (act === "sel-clear") {
+          state.selectedMediaKeys = new Set();
+          render();
+        } else if (act === "toggle-media") {
+          if (state.batchSubBusy) return;
+          const k = el.getAttribute("data-key");
+          if (state.existingSubKeys.has(k)) return;
+          if (state.selectedMediaKeys.has(k)) state.selectedMediaKeys.delete(k);
+          else state.selectedMediaKeys.add(k);
+          render();
+        } else if (act === "batch-sub") {
+          handleBatchSubscribe();
+        } else if (act === "col-share") {
+          const idx = Number(el.getAttribute("data-idx"));
+          const mode = el.getAttribute("data-mode");
+          const it = state.colDetail && state.colDetail.items && state.colDetail.items[idx];
+          if (it) {
+            const mediaHint = it.tmdb_id > 0 ? {
+              tmdb_id: it.tmdb_id,
+              media_type: it.media_type === "tv" ? "tv" : "movie",
+              title: it.resource_title || it.display_title,
+              year: it.resource_year || undefined,
+              season_number: it.season > 0 ? it.season : undefined,
+            } : undefined;
+            requestShareAction(it, { isBigPackage: false, mode, mediaHint });
+          }
+        } else if (act === "unlock-cancel") {
+          state.unlockConfirm = null;
+          render();
+        } else if (act === "unlock-confirm") {
+          const target = state.unlockConfirm;
+          const acc = state.preferredAccount;
+          state.unlockConfirm = null;
+          render();
+          if (target) executeUnlockAndAction(target, acc);
+        } else if (act === "open-url") {
+          const url = el.getAttribute("data-url");
+          if (url) callBridge("open_url", { url }).catch(() => {});
+        }
+      });
+    });
+  }
+
+  function bootstrap() {
+    if (state.initialized) return;
+    state.initialized = true;
+    render();
+    loadEntitlements(false);
+    loadMetaAndSubs();
+    loadBigPackages(1);
+  }
+
+  window.addEventListener("message", event => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.channel !== CHANNEL) return;
+    if (msg.type === "response" && msg.id && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      clearTimeout(entry.timer);
+      pending.delete(msg.id);
+      const p = msg.payload || {};
+      if (p.ok) entry.resolve(p.data);
+      else entry.reject(new Error(p.error || "请求失败"));
+      return;
+    }
+    if (msg.type === "theme") {
+      applyTheme(msg.payload);
+      return;
+    }
+    if (msg.type === "init") {
+      const p = msg.payload || {};
+      state.instanceId = String(p.instance_id || "");
+      applyTheme(p.theme);
+      bootstrap();
+    }
+  });
+
+  render();
+  callBridge("ready", {}).then(() => bootstrap()).catch(() => bootstrap());
+})();
+</script>
+</body>
+</html>

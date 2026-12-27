@@ -1,0 +1,44 @@
+[package]
+name = "hexgate-sources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+boa_engine.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+grammers-client.workspace = true
+grammers-crypto.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+grammers-tl-types.workspace = true
+hexgate-core.workspace = true
+hexgate-organizer.workspace = true
+hexgate-subscription.workspace = true
+hex.workspace = true
+p256.workspace = true
+parking_lot.workspace = true
+quick-xml.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

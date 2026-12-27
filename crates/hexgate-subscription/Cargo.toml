@@ -1,0 +1,21 @@
+[package]
+name = "hexgate-subscription"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+hexgate-core.workspace = true
+hexgate-db.workspace = true
+hexgate-organizer.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+urlencoding.workspace = true

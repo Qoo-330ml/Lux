@@ -1,0 +1,606 @@
+@import "tailwindcss";
+
+/* =========================================================
+   Hexgate × Apple Podcasts v2 Frameless Dual-Canvas System
+   Light: Pure White (#ffffff) Editorial Canvas + Translucent Sidebar (#f5f5f7)
+          Settings Canvas (#f2f2f7) + Borderless Inset Grouped Cards (#ffffff)
+          Brand Accent: Apple System Blue (#007aff)
+   Dark:  Pure Black (#000000) Editorial Canvas + Translucent Sidebar (#161618)
+          Settings Canvas (#000000) + Inset Grouped Cards (#1c1c1e)
+          Brand Accent: Apple Dark System Blue (#0a84ff)
+   ========================================================= */
+@theme {
+  --color-background: #ffffff;
+  --color-foreground: #1d1d1f;
+  --color-card: #ffffff;
+  --color-card-foreground: #1d1d1f;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #1d1d1f;
+  --color-primary: #007aff;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #f2f2f7;
+  --color-secondary-foreground: #1d1d1f;
+  --color-muted: #f2f2f7;
+  --color-muted-foreground: #6e6e73;
+  --color-accent: rgba(0, 122, 255, 0.11);
+  --color-accent-foreground: #007aff;
+  --color-destructive: #ff3b30;
+  --color-destructive-foreground: #ffffff;
+  --color-success: #34c759;
+  --color-success-foreground: #ffffff;
+  --color-info: #007aff;
+  --color-info-foreground: #ffffff;
+  --color-warning: #ff9500;
+  --color-warning-foreground: #ffffff;
+  --color-border: rgba(0, 0, 0, 0.08);
+  --color-input: rgba(0, 0, 0, 0.1);
+  --color-ring: rgba(0, 122, 255, 0.26);
+  --color-sidebar: rgba(245, 245, 247, 0.86);
+  --color-surface: #ffffff;
+  --color-surface-hover: rgba(0, 0, 0, 0.04);
+  --color-surface-active: rgba(0, 122, 255, 0.11);
+  --radius: 0.75rem;
+}
+
+:root {
+  /* Core HSL Tokens (Light — Pure White Canvas) */
+  --bg-main: 0 0% 100%;
+  --bg-card: 0 0% 100%;
+  --bg-card-elevated: 0 0% 100%;
+  --bg-card-hover: 240 14% 94%;
+  --bg-input: 0 0% 100%;
+  --text-main: 240 4% 12%;
+  --text-muted: 240 2% 43%;
+  --text-subtle: 240 3% 56%;
+  --mdy-accent: #007aff;
+  --mdy-accent-2: #0062cc;
+  --mdy-btn-primary: #007aff;
+  --mdy-btn-primary-hover: #0062cc;
+  --mdy-btn-on-primary: #ffffff;
+  --hg-settings-canvas: #f2f2f7;
+  --hg-settings-group: #ffffff;
+
+  /* Apple Frosted Glass & Tab Bar Layers (Light) */
+  --lg-fill: rgba(255, 255, 255, 0.82);
+  --lg-fill-strong: rgba(255, 255, 255, 0.86);
+  --lg-border: rgba(0, 0, 0, 0.08);
+  --hg-tabbar-bg: rgba(255, 255, 255, 0.86);
+  --dock-ink: rgba(29, 29, 31, 0.52);
+  --dock-ink-hover: rgba(29, 29, 31, 0.92);
+
+  /* Dock & Layout Geometry */
+  --mobile-dock-clearance: 68px;
+  --ease-route: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Hexgate Semantic Aliases */
+  --hg-card-pad: 1rem;
+  --hg-grid-line: rgba(0, 0, 0, 0.035);
+  --hg-hairline: rgba(0, 0, 0, 0.08);
+  --hg-hairline-strong: rgba(0, 0, 0, 0.14);
+  --hg-glass: rgba(255, 255, 255, 0.86);
+  --hg-shadow-card: none;
+  --hg-shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05);
+  --hg-poster-shadow: 0 6px 18px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+  --hg-switch-off: rgba(120, 120, 128, 0.28);
+  --hg-heat-0: #ebebf0;
+  --hg-heat-1: #cce3ff;
+  --hg-heat-2: #80bfff;
+  --hg-heat-3: #3399ff;
+  --hg-heat-4: #007aff;
+  --hg-scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --hg-scrollbar-track: transparent;
+  color-scheme: light;
+}
+
+@media (min-width: 40rem) {
+  :root {
+    --hg-card-pad: 1.25rem;
+  }
+}
+
+.dark {
+  /* Tailwind Semantic Overrides (Apple Podcasts True Pure Black Palette) */
+  --color-background: #000000;
+  --color-foreground: #ffffff;
+  --color-card: #0b0b0d;
+  --color-card-foreground: #ffffff;
+  --color-popover: #1c1c1e;
+  --color-popover-foreground: #ffffff;
+  --color-primary: #0a84ff;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #1c1c1e;
+  --color-secondary-foreground: #ffffff;
+  --color-muted: #1c1c1e;
+  --color-muted-foreground: #98989d;
+  --color-accent: rgba(10, 132, 255, 0.18);
+  --color-accent-foreground: #0a84ff;
+  --color-destructive: #ff453a;
+  --color-destructive-foreground: #ffffff;
+  --color-success: #30d158;
+  --color-success-foreground: #042516;
+  --color-info: #0a84ff;
+  --color-info-foreground: #ffffff;
+  --color-warning: #ff9f0a;
+  --color-warning-foreground: #1b170d;
+  --color-border: rgba(255, 255, 255, 0.11);
+  --color-input: rgba(255, 255, 255, 0.13);
+  --color-ring: rgba(10, 132, 255, 0.34);
+  --color-sidebar: rgba(22, 22, 24, 0.88);
+  --color-surface: #1c1c1e;
+  --color-surface-hover: rgba(255, 255, 255, 0.06);
+  --color-surface-active: rgba(10, 132, 255, 0.18);
+
+  /* Core HSL Tokens (Dark — Pure Black Canvas) */
+  --bg-main: 0 0% 0%;
+  --bg-card: 240 8% 5%;
+  --bg-card-elevated: 240 3% 11%;
+  --bg-card-hover: 240 3% 15%;
+  --bg-input: 240 3% 11%;
+  --text-main: 0 0% 100%;
+  --text-muted: 240 3% 61%;
+  --text-subtle: 240 3% 45%;
+  --mdy-accent: #0a84ff;
+  --mdy-accent-2: #409cff;
+  --mdy-btn-primary: #0a84ff;
+  --mdy-btn-primary-hover: #409cff;
+  --mdy-btn-on-primary: #ffffff;
+  --hg-settings-canvas: #000000;
+  --hg-settings-group: #1c1c1e;
+
+  /* Apple Frosted Glass & Tab Bar Layers (Dark) */
+  --lg-fill: rgba(16, 16, 18, 0.82);
+  --lg-fill-strong: rgba(16, 16, 18, 0.88);
+  --lg-border: rgba(255, 255, 255, 0.11);
+  --hg-tabbar-bg: rgba(16, 16, 18, 0.86);
+  --dock-ink: rgba(255, 255, 255, 0.52);
+  --dock-ink-hover: rgba(255, 255, 255, 0.96);
+
+  /* Hexgate Semantic Aliases */
+  --hg-grid-line: rgba(255, 255, 255, 0.04);
+  --hg-hairline: rgba(255, 255, 255, 0.11);
+  --hg-hairline-strong: rgba(255, 255, 255, 0.18);
+  --hg-glass: rgba(22, 22, 24, 0.86);
+  --hg-shadow-card: none;
+  --hg-shadow-elevated: 0 24px 64px rgba(0, 0, 0, 0.68), 0 4px 14px rgba(0, 0, 0, 0.35);
+  --hg-poster-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  --hg-switch-off: #39393d;
+  --hg-heat-0: #1c1c1e;
+  --hg-heat-1: #0b2d52;
+  --hg-heat-2: #0f4f94;
+  --hg-heat-3: #106ed4;
+  --hg-heat-4: #0a84ff;
+  --hg-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --hg-scrollbar-track: transparent;
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  html {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    accent-color: var(--mdy-accent);
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: none;
+    scrollbar-color: var(--hg-scrollbar-thumb) var(--hg-scrollbar-track);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  /* 防止 iOS Safari 聚焦输入框时触发页面自动缩放 */
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    textarea,
+    select {
+      font-size: 16px;
+    }
+  }
+
+  code, pre, kbd, .font-mono {
+    font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--mdy-accent) 28%, transparent);
+    color: var(--color-foreground);
+  }
+}
+
+#root {
+  position: relative;
+  z-index: 1;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean Apple Sign-in / Settings Backdrop */
+.hg-apple-ambient,
+.hg-architect-grid {
+  background-color: var(--hg-settings-canvas);
+}
+
+/* Apple Podcasts Frosted Surface */
+.hg-glass {
+  background: var(--lg-fill-strong);
+  backdrop-filter: blur(28px) saturate(1.75);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75);
+}
+
+/* Apple Podcasts Translucent Left Sidebar */
+.hg-sidebar-shell {
+  background: var(--color-sidebar);
+  backdrop-filter: blur(32px) saturate(1.7);
+  -webkit-backdrop-filter: blur(32px) saturate(1.7);
+}
+
+/* Desktop Floating Top Bar — Transparent at rest, Frosted only when scrolled */
+.hg-floating-bar {
+  background: transparent;
+  border-bottom: 1px solid transparent;
+  transition: background-color 0.2s ease, border-color 0.2s ease, backdrop-filter 0.2s ease;
+}
+
+.hg-floating-bar[data-scrolled="true"] {
+  background: var(--lg-fill-strong);
+  backdrop-filter: blur(28px) saturate(1.75);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75);
+  border-bottom-color: var(--hg-hairline);
+}
+
+/* Apple Podcasts Editorial Typography */
+.hg-page-title {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.032em;
+  color: var(--color-foreground);
+}
+
+@media (min-width: 1024px) {
+  .hg-page-title {
+    font-size: 34px;
+  }
+}
+
+.hg-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 22px;
+  border-top: 1px solid var(--hg-hairline);
+}
+
+.hg-section-title {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.22;
+  letter-spacing: -0.025em;
+  color: var(--color-foreground);
+}
+
+/* Native Horizontal Editorial Rail (Apple Podcasts Shelf) */
+.hg-rail {
+  display: flex;
+  gap: 16px;
+  overflow-x: auto;
+  overflow-y: visible;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hg-rail {
+    scroll-behavior: smooth;
+  }
+}
+
+.hg-rail > * {
+  scroll-snap-align: start;
+}
+
+/* Pure 2:3 Artwork Frame — Zero Stickers, Zero Bottom Scrims */
+.hg-poster-frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 10px;
+  background-color: var(--color-secondary);
+  box-shadow: var(--hg-poster-shadow);
+  outline: 1px solid rgba(0, 0, 0, 0.08);
+  outline-offset: -1px;
+}
+
+.dark .hg-poster-frame {
+  outline-color: rgba(255, 255, 255, 0.11);
+}
+
+/* Apple Inset Grouped Surface (Settings & Secondary Workspaces) */
+.hg-inset-group {
+  background: var(--hg-settings-group);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.dark .hg-inset-group {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+/* Secondary Stage: Apple System Settings Inset Grouped Canvas (#F2F2F7 light / #000 dark) */
+.hg-settings-stage {
+  --color-card: var(--hg-settings-group);
+}
+
+.hg-settings-stage [data-ui-slot="card"] {
+  border-radius: 14px;
+  border-color: transparent;
+  background-color: var(--hg-settings-group);
+  box-shadow: none;
+}
+
+.dark .hg-settings-stage [data-ui-slot="card"] {
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage [data-ui-slot="card-header"] {
+  border-bottom: 1px solid var(--hg-hairline);
+  padding-top: 14px;
+  padding-bottom: 12px;
+}
+
+.hg-settings-stage [data-ui-slot="card-content"] {
+  padding-top: 16px;
+}
+
+.hg-settings-stage [data-ui-slot="table-wrap"] {
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background-color: var(--hg-settings-group);
+  overflow-x: auto;
+}
+
+.dark .hg-settings-stage [data-ui-slot="table-wrap"] {
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage [data-ui-slot="card"] [data-ui-slot="table-wrap"],
+.hg-settings-stage .hg-inset-group [data-ui-slot="table-wrap"] {
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  background-color: transparent;
+}
+
+.hg-settings-stage [data-ui-slot="empty-state"] {
+  border-radius: 14px;
+  border: 0;
+  background-color: var(--hg-settings-group);
+}
+
+.dark .hg-settings-stage [data-ui-slot="empty-state"] {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage [data-ui-slot="card"] [data-ui-slot="empty-state"],
+.hg-settings-stage .hg-inset-group [data-ui-slot="empty-state"] {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.hg-settings-stage [data-ui-slot="segmented-control"] {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+.dark .hg-settings-stage [data-ui-slot="segmented-control"] {
+  background-color: rgba(255, 255, 255, 0.095);
+}
+
+.hg-settings-stage [data-ui-slot="input"] {
+  background-color: rgba(0, 0, 0, 0.045);
+  border-color: transparent;
+}
+
+.hg-settings-stage [data-ui-slot="input"]:focus-visible {
+  background-color: var(--hg-settings-group);
+  border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
+}
+
+.dark .hg-settings-stage [data-ui-slot="input"] {
+  background-color: rgba(255, 255, 255, 0.085);
+}
+
+.dark .hg-settings-stage [data-ui-slot="input"]:focus-visible {
+  background-color: #2c2c2e;
+}
+
+/* Open Hairline Metric Strip (Replaces Boxed Gray SaaS Cards) */
+.hg-grid-matrix {
+  display: grid;
+  gap: 16px;
+}
+
+.hg-grid-matrix > * {
+  background-color: transparent;
+  border: 1px solid var(--hg-hairline);
+  border-radius: 12px;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.hg-grid-matrix > *:hover {
+  border-color: var(--hg-hairline-strong);
+}
+
+/* Smooth Editorial Route Transition */
+@keyframes mdy-page-fade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.mdy-page-enter {
+  animation: mdy-page-fade 0.18s var(--ease-route) backwards;
+}
+
+/* =========================================================
+   Apple Podcasts iOS Frosted Bottom Tab Bar (< 1024px)
+   ========================================================= */
+.hg-mobile-tabbar {
+  background: var(--hg-tabbar-bg);
+  backdrop-filter: blur(28px) saturate(1.8);
+  -webkit-backdrop-filter: blur(28px) saturate(1.8);
+  border-top: 1px solid var(--hg-hairline);
+}
+
+.hg-mobile-tabbar-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 50px;
+  color: var(--dock-ink);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  transition: color 0.16s ease, transform 0.12s ease;
+}
+
+.hg-mobile-tabbar-item:active {
+  transform: scale(0.94);
+}
+
+.hg-mobile-tabbar-item[data-active="true"] {
+  color: var(--mdy-accent);
+  font-weight: 600;
+}
+
+/* Sticky Save Bar above Dock */
+.mdy-sticky-save-bar {
+  position: sticky;
+  bottom: calc(var(--mobile-dock-clearance) - 4px);
+  z-index: 35;
+  border-radius: 14px;
+  background: var(--lg-fill-strong);
+  backdrop-filter: blur(24px) saturate(1.65);
+  -webkit-backdrop-filter: blur(24px) saturate(1.65);
+  border: 1px solid var(--hg-hairline-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+
+@media (min-width: 1024px) {
+  .mdy-sticky-save-bar {
+    bottom: 16px;
+  }
+}
+
+/* Legacy WebKit Scrollbar Fallback (when scrollbar-color is unsupported) */
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--hg-scrollbar-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--hg-scrollbar-thumb);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-muted-foreground);
+  }
+}
+
+/* Native Plugin Surface */
+.native-plugin-surface {
+  border: 1px solid var(--color-border);
+  background: var(--color-card);
+  border-radius: 14px;
+  box-shadow: var(--hg-shadow-card);
+}
+
+/* 隐藏移动端横向滚动标签栏滚动条，同时保留流畅滑动 */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* iOS / Android 安全区底部内边距 */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* 三段语义进度条：等待入库斜纹动效 */
+@keyframes hg-stripe-slide {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 20px 0;
+  }
+}
+
+.hg-stripe-waiting {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #0ea5e9,
+    #0ea5e9 5px,
+    #38bdf8 5px,
+    #38bdf8 10px
+  );
+  background-size: 20px 20px;
+  animation: hg-stripe-slide 1.4s linear infinite;
+}
+
+/* 仅用于首屏折叠线以下的长列表/网格项：跳过离屏布局与绘制并隔离局部重排 */
+.hg-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 58px;
+}
+
+.hg-cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 156px;
+}
+
+@supports not (content-visibility: auto) {
+  .hg-cv-row,
+  .hg-cv-card {
+    contain: layout style paint;
+  }
+}

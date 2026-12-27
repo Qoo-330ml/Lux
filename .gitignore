@@ -1,9 +1,12 @@
 /target/
+/.cargo-home/
 /output/
 /dist/
 /.playwright-cli/
 /web/node_modules/
 /web/dist/
+/hex-web/node_modules/
+/hex-web/dist/
 /.env
 /.env.*
 !/.env.example

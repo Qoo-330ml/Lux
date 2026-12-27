@@ -1,9 +1,120 @@
 [workspace]
+resolver = "2"
 members = [
     ".",
     "crates/lux-plugin-protocol",
     "crates/lux-plugin-cli",
+    "crates/hexgate-core",
+    "crates/hexgate-db",
+    "crates/hexgate-p115",
+    "crates/hexgate-drivers",
+    "crates/hexgate-sources",
+    "crates/hexgate-services",
+    "crates/hexgate-strm",
+    "crates/hexgate-upload",
+    "crates/hexgate-organizer",
+    "crates/hexgate-subscription",
+    "crates/hexgate-server",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+
+[workspace.dependencies]
+# Core async & web stack (aligned with Lux)
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["cors", "compression-gzip", "trace", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "cookies",
+    "gzip",
+    "json",
+    "multipart",
+    "rustls-tls",
+    "socks",
+    "stream",
+    "system-proxy",
+] }
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "migrate",
+    "chrono",
+    "derive",
+] }
+
+# Serialization & config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+url = "2"
+urlencoding = "2"
+regex = "1"
+quick-xml = "0.38"
+
+# JS PT adapter sandbox, HTML CSS selector, TG MTProto, plugin package archives
+boa_engine = { version = "0.22", default-features = false }
+scraper = "0.29"
+grammers-client = { version = "0.12", default-features = false, features = ["proxy"] }
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12"
+grammers-crypto = "0.12"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+# Crypto & hashing (for 115 m115 / ec115 / OSS HMAC-SHA1 / JWT / password)
+aes = "0.8"
+aes-gcm = "0.10"
+cbc = { version = "0.1", features = ["alloc"] }
+p224 = { version = "0.13", features = ["ecdh", "arithmetic"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+elliptic-curve = { version = "0.13", features = ["ecdh"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7", features = ["io"] }
+num-bigint = "0.4"
+lz4_flex = "0.11"
+flate2 = "1"
+crc32fast = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+jsonwebtoken = "9"
+argon2 = "0.5"
+
+# Utilities & observability
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+futures-util = "0.3"
+bytes = "1"
+parking_lot = "0.12"
+dashmap = "6"
+notify = "8"
+tempfile = "3"
+
+# Internal Hexgate workspace crates
+hexgate-core = { path = "crates/hexgate-core" }
+hexgate-db = { path = "crates/hexgate-db" }
+hexgate-p115 = { path = "crates/hexgate-p115" }
+hexgate-drivers = { path = "crates/hexgate-drivers" }
+hexgate-sources = { path = "crates/hexgate-sources" }
+hexgate-services = { path = "crates/hexgate-services" }
+hexgate-strm = { path = "crates/hexgate-strm" }
+hexgate-upload = { path = "crates/hexgate-upload" }
+hexgate-organizer = { path = "crates/hexgate-organizer" }
+hexgate-subscription = { path = "crates/hexgate-subscription" }
 
 [package]
 name = "luxd"

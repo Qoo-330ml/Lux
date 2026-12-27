@@ -59,6 +59,7 @@ use tracing_subscriber::{
 const FOREGROUND_REQUESTS: usize = 50;
 const INCREMENTAL_FILES: usize = 100;
 const METADATA_BENCHMARK_ITEMS: usize = 32;
+#[cfg(feature = "performance-benchmarks")]
 const METADATA_CONCURRENCY_BENCHMARK_ITEMS: usize = 96;
 const POOL_PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -4588,6 +4589,7 @@ impl MetadataBenchmarkScraper {
         Self::with_provider_delay(image_base_url, Duration::from_millis(2))
     }
 
+    #[cfg(feature = "performance-benchmarks")]
     fn with_fixed_latency(provider_delay: Duration) -> Self {
         Self::with_provider_delay(String::new(), provider_delay)
     }

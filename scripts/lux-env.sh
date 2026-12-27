@@ -16,7 +16,11 @@ LUX_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)" || {
 }
 export LUX_ROOT
 
-# Rust build and test artifacts.
+# Ensure Rust/Homebrew toolchains are discoverable in non-interactive shells.
+export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+
+# Rust build, cargo home, and test artifacts (keep Cargo registry cache off the internal SSD).
+export CARGO_HOME="${LUX_ROOT}/.cargo-home"
 export CARGO_TARGET_DIR="${LUX_ROOT}/target"
 
 # POSIX temporary directory: test fixtures, mktemp(1), Chromium profiles, compiler scratch files.
@@ -36,11 +40,12 @@ export PNPM_HOME="${LUX_ROOT}/.pnpm"
 # Playwright browser binaries and download cache (default is ~/Library/Caches/ms-playwright).
 export PLAYWRIGHT_BROWSERS_PATH="${LUX_ROOT}/.playwright-browsers"
 
-mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${PNPM_HOME}" "${PLAYWRIGHT_BROWSERS_PATH}"
+mkdir -p "${CARGO_HOME}" "${TMPDIR}" "${XDG_CACHE_HOME}" "${PNPM_HOME}" "${PLAYWRIGHT_BROWSERS_PATH}"
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   cat <<EOF
 LUX_ROOT=${LUX_ROOT}
+CARGO_HOME=${CARGO_HOME}
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
 TMPDIR=${TMPDIR}
 SQLITE_TMPDIR=${SQLITE_TMPDIR}
