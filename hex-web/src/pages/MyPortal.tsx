@@ -3,6 +3,7 @@ import { Link } from "react-router-dom"
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
   CalendarCheck,
   Check,
   Coins,
@@ -73,7 +74,7 @@ import {
 import { DISPLAY_STATUS_LABELS, formatDateOnly, formatDateTime, formatYuan, type DisplayStatus } from "@/lib/payment"
 import { useTheme } from "@/lib/theme"
 import { useToast } from "@/lib/toast"
-import { cn, copyText } from "@/lib/utils"
+import { cn, copyText, isEmbeddedBase, logoutEmbeddedLux } from "@/lib/utils"
 import {
   SHOP_ITEM_TYPE_META,
   WALLET_TX_TYPE_LABELS,
@@ -105,9 +106,10 @@ export default function MyPortalPage() {
       window.matchMedia("(prefers-color-scheme: dark)").matches)
 
   // Auth & Profile state
-  const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getUserToken()))
+  const embedded = isEmbeddedBase()
+  const [hasToken, setHasToken] = useState<boolean>(() => embedded || Boolean(getUserToken()))
   const [profile, setProfile] = useState<MyPortalProfile | null>(null)
-  const [loadingProfile, setLoadingProfile] = useState<boolean>(() => Boolean(getUserToken()))
+  const [loadingProfile, setLoadingProfile] = useState<boolean>(() => embedded || Boolean(getUserToken()))
   const [profileError, setProfileError] = useState("")
 
   // Login form state
@@ -199,7 +201,10 @@ export default function MyPortalPage() {
     setRedeemOrders([])
     setLoginPassword("")
     setLoginError("")
-  }, [])
+    if (embedded) {
+      void logoutEmbeddedLux()
+    }
+  }, [embedded])
 
   const loadProfile = useCallback(async () => {
     setLoadingProfile(true)
@@ -208,7 +213,14 @@ export default function MyPortalPage() {
       const data = await fetchMyProfile()
       setProfile(data)
     } catch (err) {
-      if (!getUserToken()) {
+      if (embedded) {
+        const msg = err instanceof Error ? err.message : ""
+        if (msg.includes("401") || msg.includes("未授权") || msg.includes("未登录")) {
+          window.location.replace("/")
+          return
+        }
+        setProfileError(msg || "加载个人资料失败")
+      } else if (!getUserToken()) {
         setHasToken(false)
         setProfile(null)
       } else {
@@ -217,7 +229,7 @@ export default function MyPortalPage() {
     } finally {
       setLoadingProfile(false)
     }
-  }, [])
+  }, [embedded])
 
   const loadShop = useCallback(async () => {
     setLoadingShop(true)
@@ -512,6 +524,16 @@ export default function MyPortalPage() {
       <header className="hg-glass sticky top-0 z-30 border-b border-border/80">
         <div className="mx-auto flex h-14 w-full max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex items-center gap-2.5">
+            {embedded && (
+              <a
+                href="/"
+                className="inline-flex h-8 items-center gap-1 rounded-full border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+                title="返回 Lux 媒体库"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 text-primary" />
+                <span>返回 Lux</span>
+              </a>
+            )}
             <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
               <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
             </span>

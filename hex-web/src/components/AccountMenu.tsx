@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import {
+  ArrowLeft,
   ChevronsUpDown,
   Info,
   LogOut,
@@ -10,7 +11,7 @@ import {
   UserRound,
   type LucideIcon,
 } from "lucide-react"
-import { clearToken, cn } from "@/lib/utils"
+import { clearToken, cn, isEmbeddedInLux, logoutEmbeddedLux } from "@/lib/utils"
 import { clearApiQueryCache } from "@/lib/query"
 import { stopServerEvents } from "@/lib/sse"
 import { useTheme } from "@/lib/theme"
@@ -97,9 +98,13 @@ export default function AccountMenu({
 
   const handleLogout = () => {
     stopServerEvents()
-    clearToken()
     clearApiQueryCache()
     setOpen(false)
+    if (isEmbeddedInLux()) {
+      void logoutEmbeddedLux()
+      return
+    }
+    clearToken()
     navigate("/login", { replace: true })
   }
 
@@ -207,6 +212,16 @@ export default function AccountMenu({
           </div>
         </div>
         <div className="py-1">
+          {isEmbeddedInLux() && (
+            <MenuItem
+              icon={ArrowLeft}
+              label="返回 Lux 媒体库"
+              onClick={() => {
+                setOpen(false)
+                window.location.href = "/"
+              }}
+            />
+          )}
           <MenuItem icon={UserRound} label="管理员资料与密码" onClick={openUnifiedAccount} />
           <MenuItem icon={Info} label="关于 Hexgate" onClick={openUnifiedAccount} />
         </div>

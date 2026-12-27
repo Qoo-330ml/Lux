@@ -9,6 +9,7 @@ export function cn(...inputs: ClassValue[]) {
 const TOKEN_KEY = "hexgate_token"
 const THEME_KEY = "hexgate_theme"
 const UI_THEME_KEY = "hexgate_ui_theme"
+const LUX_ACCOUNT_SETTINGS_PREFIX = "lux.account.settings"
 const CONFIG_REVISION_HEADER = "X-Hexgate-Config-Revision"
 export const CONFIG_CONFLICT_EVENT = "hexgate:config-conflict"
 
@@ -101,6 +102,21 @@ export function redirectToLogin() {
   window.location.href = appPath("/login")
 }
 
+export async function logoutEmbeddedLux() {
+  clearToken()
+  resetEmbeddedSessionCache()
+  try {
+    await fetch("/api/v1/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: withCsrfHeader("POST", {}),
+    })
+  } catch {
+    // Redirect to Lux root even if logout network call fails.
+  }
+  window.location.href = "/"
+}
+
 export function resetEmbeddedSessionCache() {
   embeddedSessionPromise = null
 }
@@ -171,9 +187,65 @@ export function clearToken() {
   clearConfigRevision()
 }
 
+function readLuxStoredTheme(): "light" | "dark" | null {
+  try {
+    const direct = localStorage.getItem(LUX_ACCOUNT_SETTINGS_PREFIX)
+    const candidates: string[] = direct ? [direct] : []
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)
+      if (key && key.startsWith(`${LUX_ACCOUNT_SETTINGS_PREFIX}:`)) {
+        const val = localStorage.getItem(key)
+        if (val) candidates.push(val)
+      }
+    }
+    for (const raw of candidates) {
+      const parsed = JSON.parse(raw) as { theme?: unknown } | null
+      if (parsed && (parsed.theme === "light" || parsed.theme === "dark")) {
+        return parsed.theme
+      }
+    }
+  } catch {
+    // Ignore storage read errors.
+  }
+  return null
+}
+
+function syncThemeToLuxStorage(resolved: "light" | "dark") {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.luxTheme = resolved
+  }
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)
+      if (key && (key === LUX_ACCOUNT_SETTINGS_PREFIX || key.startsWith(`${LUX_ACCOUNT_SETTINGS_PREFIX}:`))) {
+        keys.push(key)
+      }
+    }
+    for (const key of keys) {
+      const raw = localStorage.getItem(key)
+      if (!raw) continue
+      const parsed = JSON.parse(raw) as Record<string, unknown> | null
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (parsed.theme !== resolved) {
+          localStorage.setItem(key, JSON.stringify({ ...parsed, theme: resolved }))
+        }
+      }
+    }
+  } catch {
+    // Best-effort theme mirror back to Lux storage.
+  }
+}
+
 export function getTheme(): ThemeMode {
   const value = localStorage.getItem(THEME_KEY)
-  return value === "light" || value === "dark" || value === "system" ? value : "dark"
+  if (value === "light" || value === "dark" || value === "system") {
+    return value
+  }
+  if (isEmbeddedBase()) {
+    return readLuxStoredTheme() ?? "dark"
+  }
+  return "dark"
 }
 
 export function getUiTheme(): UiTheme {
@@ -183,7 +255,11 @@ export function getUiTheme(): UiTheme {
 export function applyTheme(theme: ThemeMode) {
   localStorage.setItem(THEME_KEY, theme)
   const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches
-  document.documentElement.classList.toggle("dark", theme === "dark" || (theme === "system" && prefersDark))
+  const isDark = theme === "dark" || (theme === "system" && prefersDark)
+  document.documentElement.classList.toggle("dark", isDark)
+  if (isEmbeddedInLux()) {
+    syncThemeToLuxStorage(isDark ? "dark" : "light")
+  }
 }
 
 export function applyUiTheme(uiTheme: UiTheme) {
@@ -199,6 +275,11 @@ export function initializeTheme() {
   applyUiTheme(getUiTheme())
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
     if (getTheme() === "system") applyTheme("system")
+  })
+  window.addEventListener("storage", event => {
+    if (event.key === THEME_KEY && event.newValue) {
+      applyTheme(getTheme())
+    }
   })
 }
 

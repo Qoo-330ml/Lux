@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Link, useNavigate, useSearchParams } from "react-router-dom"
 import {
   ArrowRight,
@@ -18,7 +18,7 @@ import { Label } from "@/components/ui/label"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import { getErrorMessage } from "@/lib/primitives"
 import { getUserToken, loginMyPortal } from "@/lib/economy"
-import { apiUrl, cn, setToken, withCsrfHeader } from "@/lib/utils"
+import { apiUrl, cn, isEmbeddedBase, probeEmbeddedSession, setToken, withCsrfHeader } from "@/lib/utils"
 import { clearApiQueryCache } from "@/lib/query"
 import { useTheme } from "@/lib/theme"
 import { CURRENT_VERSION } from "@/lib/version"
@@ -49,6 +49,27 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
   const { colorMode, setColorMode } = useTheme()
+  const embedded = isEmbeddedBase()
+
+  useEffect(() => {
+    if (!embedded) return
+    let active = true
+    void probeEmbeddedSession().then(info => {
+      if (!active) return
+      if (info.authenticated) {
+        navigate(info.role === "admin" ? "/" : "/my", { replace: true })
+      } else if (info.embeddedInLux) {
+        window.location.replace("/")
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [embedded, navigate])
+
+  if (embedded) {
+    return null
+  }
   const hasExistingUserSession = Boolean(getUserToken())
   const isDark =
     colorMode === "dark" ||

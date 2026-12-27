@@ -105,6 +105,14 @@ export function applyAccountTheme(theme: LuxTheme): void {
     const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     if (themeColor) themeColor.content = theme === "light" ? "#ffffff" : "#000000";
   }
+  const storage = getStorage();
+  if (storage) {
+    try {
+      storage.setItem("hexgate_theme", theme);
+    } catch {
+      // Ignore storage write errors when syncing theme with embedded Hexgate.
+    }
+  }
 }
 
 export function applyAccountAccent(accentColor: LuxAccentColor): void {

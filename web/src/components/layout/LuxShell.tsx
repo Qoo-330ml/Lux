@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Blocks,
   ChevronLeft,
+  Cloud,
   Film,
   FolderCog,
   FolderOpen,
@@ -15,6 +16,7 @@ import {
   PanelLeft,
   Search,
   Settings2,
+  Sparkles,
   Sun,
   Tv,
   X,
@@ -422,6 +424,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                 <History size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>历史</span>
               </NavLink>
+              <a className="lux-nav-link" href="/hex/my">
+                <Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>积分与会员</span>
+              </a>
 
               <div className="lux-sidebar-group-label lux-sidebar-group-spaced">媒体库</div>
               <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
@@ -473,6 +479,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                     <Settings2 size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>设置</span>
                   </NavLink>
+                  <a className="lux-nav-link" href="/hex/">
+                    <Cloud size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span>云盘与订阅</span>
+                  </a>
                 </>
               ) : null}
             </nav>

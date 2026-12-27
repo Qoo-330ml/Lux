@@ -1,12 +1,12 @@
 import { useState, type Dispatch, type SetStateAction } from "react"
-import { Check, Copy, DatabaseZap, Loader2, Pencil, Plus, Trash2 } from "lucide-react"
+import { Check, Copy, DatabaseZap, Loader2, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { AdvancedSection } from "@/components/ui/advanced-section"
-import { apiFetch, copyText } from "@/lib/utils"
+import { apiFetch, copyText, isEmbeddedInLux } from "@/lib/utils"
 import { type AdditionalEmbyServerConfig, type ConfigData, type ConfigValue, getErrorMessage } from "@/lib/config"
 import { defaultAdditionalEmbyServer } from "./configUtils"
 
@@ -62,6 +62,7 @@ export function EmbyConfigSection({
 }: EmbyConfigSectionProps) {
   const [embyWebhookCopied, setEmbyWebhookCopied] = useState(false)
   const [syncingEmbyShadow, setSyncingEmbyShadow] = useState(false)
+  const embedded = isEmbeddedInLux()
 
   const addAdditionalEmbyServer = () => {
     setConfig(prev => ({
@@ -126,48 +127,64 @@ export function EmbyConfigSection({
     <div className="space-y-4">
       <Card>
         <CardHeader>
-          <CardTitle>主 Emby 服务器</CardTitle>
-          <CardDescription>连接主 Emby 实例以启用 302 直连播放与媒体库同步</CardDescription>
+          <CardTitle>{embedded ? "内置 Lux 媒体服务" : "主 Emby 服务器"}</CardTitle>
+          <CardDescription>
+            {embedded
+              ? "Hexgate 已内嵌运行于当前 Lux 服务端，302 直连播放、增量入库扫描、订阅去重、片头片尾与播放统计均通过进程内桥接直连，无需填写主 Emby 地址或 API 密钥。"
+              : "连接主 Emby 实例以启用 302 直连播放与媒体库同步"}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="emby_url">Emby 地址</Label>
-              <Input
-                id="emby_url"
-                value={config.emby.url}
-                onChange={e => updateConfig(["emby", "url"], e.target.value)}
-                placeholder="http://192.168.1.50:8096"
-              />
+          {embedded ? (
+            <div className="flex items-start gap-3 rounded-xl border border-primary/25 bg-primary/8 px-4 py-3 text-[13px] text-foreground">
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+              <div className="space-y-0.5">
+                <div className="font-medium">进程内直连已就绪（零回环 · 零二次登录）</div>
+                <div className="text-xs text-muted-foreground">
+                  STRM 写入后自动触发 Lux 增量扫描；订阅引擎直接读取 Lux 媒体库 SQL（无需影子库同步）；所有 302 播放与播放事件回调均在进程内完成。
+                </div>
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="emby_api_key">API 密钥</Label>
-              <Input
-                id="emby_api_key"
-                value={config.emby.api_key}
-                onChange={e => updateConfig(["emby", "api_key"], e.target.value)}
-                placeholder="Emby 控制台 → 高级 → API 密钥"
-              />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="emby_url">Emby 地址</Label>
+                <Input
+                  id="emby_url"
+                  value={config.emby.url}
+                  onChange={e => updateConfig(["emby", "url"], e.target.value)}
+                  placeholder="http://192.168.1.50:8096"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="emby_api_key">API 密钥</Label>
+                <Input
+                  id="emby_api_key"
+                  value={config.emby.api_key}
+                  onChange={e => updateConfig(["emby", "api_key"], e.target.value)}
+                  placeholder="Emby 控制台 → 高级 → API 密钥"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="emby_hexgate_strm_path">Hexgate STRM 路径</Label>
+                <Input
+                  id="emby_hexgate_strm_path"
+                  value={config.emby.hexgate_strm_path}
+                  onChange={e => updateConfig(["emby", "hexgate_strm_path"], e.target.value)}
+                  placeholder="/strm"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="emby_emby_strm_path">Emby STRM 路径</Label>
+                <Input
+                  id="emby_emby_strm_path"
+                  value={config.emby.emby_strm_path}
+                  onChange={e => updateConfig(["emby", "emby_strm_path"], e.target.value)}
+                  placeholder="/mnt/strm"
+                />
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="emby_hexgate_strm_path">Hexgate STRM 路径</Label>
-              <Input
-                id="emby_hexgate_strm_path"
-                value={config.emby.hexgate_strm_path}
-                onChange={e => updateConfig(["emby", "hexgate_strm_path"], e.target.value)}
-                placeholder="/strm"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="emby_emby_strm_path">Emby STRM 路径</Label>
-              <Input
-                id="emby_emby_strm_path"
-                value={config.emby.emby_strm_path}
-                onChange={e => updateConfig(["emby", "emby_strm_path"], e.target.value)}
-                placeholder="/mnt/strm"
-              />
-            </div>
-          </div>
+          )}
 
           <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/30">
             <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
@@ -312,27 +329,31 @@ export function EmbyConfigSection({
                 </div>
                 <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
               </label>
-              <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-3 sm:flex-nowrap sm:gap-3 sm:px-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-foreground">Emby 影子库全量同步</div>
-                  <div className="text-xs text-muted-foreground">手动同步已入库剧集索引供订阅去重</div>
+              {!embedded && (
+                <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-3 sm:flex-nowrap sm:gap-3 sm:px-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-foreground">Emby 影子库全量同步</div>
+                    <div className="text-xs text-muted-foreground">手动同步已入库剧集索引供订阅去重</div>
+                  </div>
+                  <Button type="button" variant="outline" size="xs" onClick={syncEmbyShadow} disabled={syncingEmbyShadow} className="shrink-0">
+                    {syncingEmbyShadow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DatabaseZap className="h-3.5 w-3.5" />}
+                    {syncingEmbyShadow ? "同步中" : "全量同步"}
+                  </Button>
                 </div>
-                <Button type="button" variant="outline" size="xs" onClick={syncEmbyShadow} disabled={syncingEmbyShadow} className="shrink-0">
-                  {syncingEmbyShadow ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DatabaseZap className="h-3.5 w-3.5" />}
-                  {syncingEmbyShadow ? "同步中" : "全量同步"}
-                </Button>
-              </div>
+              )}
             </div>
 
-            <div className="space-y-1.5">
-              <Label>Emby Webhook 回调地址</Label>
-              <div className="flex items-center gap-2">
-                <Input readOnly value={embyWebhookPath} className="min-w-0 flex-1 font-mono text-xs" />
-                <Button type="button" variant="outline" size="icon" className="shrink-0" onClick={copyEmbyWebhookPath} title="复制 Webhook 地址">
-                  {embyWebhookCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                </Button>
+            {!embedded && (
+              <div className="space-y-1.5">
+                <Label>Emby Webhook 回调地址</Label>
+                <div className="flex items-center gap-2">
+                  <Input readOnly value={embyWebhookPath} className="min-w-0 flex-1 font-mono text-xs" />
+                  <Button type="button" variant="outline" size="icon" className="shrink-0" onClick={copyEmbyWebhookPath} title="复制 Webhook 地址">
+                    {embyWebhookCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </Button>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="space-y-3 pt-1">
               <div className="flex items-center justify-between gap-2">

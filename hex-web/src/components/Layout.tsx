@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom"
 import {
+  ArrowLeft,
   ChevronLeft,
   LayoutDashboard,
   Pin,
@@ -10,7 +11,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react"
-import { apiFetch, applyTheme, applyUiTheme, cn } from "@/lib/utils"
+import { apiFetch, applyTheme, applyUiTheme, cn, isEmbeddedInLux } from "@/lib/utils"
 import { normalizeTheme, type ProfileData } from "@/lib/config"
 import { useUiModulePrefs } from "@/lib/uiModules"
 import { findPinnableSidebarPage, useSidebarPins } from "@/lib/sidebarPins"
@@ -172,7 +173,9 @@ export default function Layout() {
           ui_theme: "default",
         }
         setProfile(nextProfile)
-        applyTheme(nextProfile.theme)
+        if (!isEmbeddedInLux()) {
+          applyTheme(nextProfile.theme)
+        }
         applyUiTheme("default")
       })
       .catch(() => {
@@ -228,6 +231,16 @@ export default function Layout() {
             </span>
             <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
           </NavLink>
+          {isEmbeddedInLux() && (
+            <a
+              href="/"
+              className="inline-flex h-7 items-center gap-1 rounded-full bg-black/[0.055] px-2.5 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-black/[0.09] hover:text-foreground dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+              title="返回 Lux 媒体库"
+            >
+              <ArrowLeft className="h-3 w-3 shrink-0" />
+              <span>Lux</span>
+            </a>
+          )}
         </div>
 
         {/* Compact Apple Search Trigger */}
@@ -323,6 +336,15 @@ export default function Layout() {
 
         {/* Pinned Footer: Unified Settings (incl. Ops & Library) + Admin Account */}
         <div className="shrink-0 space-y-1 border-t border-border p-2.5">
+          {isEmbeddedInLux() && (
+            <a
+              href="/"
+              className="flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-[13.5px] font-medium text-foreground/82 transition-colors hover:bg-[var(--color-surface-hover)] hover:text-foreground"
+            >
+              <ArrowLeft className="h-[16px] w-[16px] shrink-0 text-primary opacity-90" strokeWidth={1.9} />
+              <span className="min-w-0 flex-1 truncate">返回 Lux 媒体库</span>
+            </a>
+          )}
           <NavLink
             to="/settings"
             aria-current={isDesktopSettingsActive ? "page" : undefined}
