@@ -76,6 +76,7 @@ pub struct ThumbnailService {
     ffmpeg_binary: PathBuf,
     timeout: Duration,
     ffmpeg_permits: Arc<Semaphore>,
+    disabled: bool,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -86,11 +87,14 @@ pub(crate) struct ScraperFirstRetryState {
 
 impl ThumbnailService {
     pub fn new(database: Database) -> Self {
-        Self::with_runner(
+        let mut service = Self::with_runner(
             database,
             crate::config::ffmpeg_executable_path(),
             Duration::from_secs(30),
-        )
+        );
+        // Zero-FFmpeg build: never spawn host `ffmpeg` for local video frame capture.
+        service.disabled = true;
+        service
     }
 
     pub fn with_runner(
@@ -103,6 +107,7 @@ impl ThumbnailService {
             ffmpeg_binary: ffmpeg_binary.into(),
             timeout,
             ffmpeg_permits: global_ffmpeg_permits(),
+            disabled: false,
         }
     }
 
@@ -314,6 +319,14 @@ impl ThumbnailService {
         report: &mut ThumbnailReport,
         allow_scraper_first_screenshots: bool,
     ) -> Result<(), ThumbnailError> {
+        if self.disabled {
+            for candidate in candidates {
+                if seen_items.insert(candidate.item_id) {
+                    report.skipped_policy += 1;
+                }
+            }
+            return Ok(());
+        }
         let mut pending = JoinSet::new();
         for candidate in candidates {
             if !seen_items.insert(candidate.item_id.clone()) {

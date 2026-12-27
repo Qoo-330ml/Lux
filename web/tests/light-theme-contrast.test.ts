@@ -198,12 +198,6 @@ describe("light theme contrast", () => {
       /\.lux-admin-plugin-install-status:focus-visible,[\s\S]*?\.lux-admin-plugin-dialog-close:focus-visible \{\s*outline: 2px solid var\(--lux-focus-ring\);/,
     );
 
-    expect(cssRule(".lux-admin-transcoding-state.is-ok")).toContain("color: var(--lux-status-success)");
-    expect(cssRule(".lux-admin-transcoding-state.is-error")).toContain("color: var(--lux-status-danger)");
-    expect(cssRule(".lux-tc-session-state.is-finished")).toContain("color: var(--lux-status-warning)");
-    expect(cssRule(".lux-tc-history-main .lux-tc-history-reason")).toContain("color: var(--lux-status-danger)");
-    expect(cssRule(".lux-tc-outcome.is-ok")).toContain("color: var(--lux-status-success)");
-    expect(cssRule(".lux-tc-outcome.is-error")).toContain("color: var(--lux-status-danger)");
     expect(cssRule(".lux-now-playing-kv-value.is-direct")).toContain("color: var(--lux-status-success)");
     expect(cssRule(".lux-now-playing-kv-value.is-transcode")).toContain("color: var(--lux-status-warning)");
     expect(cssRule(".lux-now-playing-kv-value.is-source")).toContain("color: var(--lux-status-info)");
@@ -250,13 +244,12 @@ describe("light theme contrast", () => {
     expect(lightThemeRule(".lux-admin-library-cover-placeholder")).not.toContain("#27272c");
   });
 
-  it("uses dark focus rings on light surfaces while retaining the player ring", () => {
+  it("uses dark focus rings on light surfaces", () => {
     expect(cssRule(":root")).toContain("--lux-focus-ring: #fff");
     expect(lightThemeRootRule()).toContain("--lux-focus-ring: #1d1d1f");
     expect(cssRule(":focus-visible")).toContain("outline: 2px solid var(--lux-focus-ring)");
     expect(lightThemeRule(".lux-library-strategy-toggle input:focus-visible + span + i")).toContain("outline: 2px solid var(--lux-focus-ring)");
     expect(lightThemeRule(".lux-thumbnail-scraping-mode input:focus-visible + span")).toContain("outline: 2px solid var(--lux-focus-ring)");
-    expect(stylesheet).toContain(".lux-player-center-control:focus-visible { outline: 3px solid rgba(255,255,255,.78)");
   });
 
   it("keeps the plugin configuration dialog readable in light mode", () => {

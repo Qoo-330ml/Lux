@@ -29,35 +29,8 @@ pub(crate) fn warm_up() {
 }
 
 fn detect_hardware_encoders() -> Vec<&'static str> {
-    let mut found = Vec::new();
-    if cfg!(target_os = "macos") {
-        found.push("h264_videotoolbox");
-        return found;
-    }
-    if std::path::Path::new("/dev/nvidiactl").exists() {
-        found.push("h264_nvenc");
-    }
-    let nodes: Vec<String> = std::fs::read_dir("/dev/dri")
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("renderD"))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !nodes.is_empty() {
-        let intel = nodes.iter().any(|node| {
-            std::fs::read_to_string(format!("/sys/class/drm/{node}/device/vendor"))
-                .map(|vendor| vendor.trim() == "0x8086")
-                .unwrap_or(false)
-        });
-        if intel {
-            found.push("h264_qsv");
-        }
-        found.push("h264_vaapi");
-    }
-    found
+    // Zero-FFmpeg build: never probe host GPU / DRM device nodes for local transcoding.
+    Vec::new()
 }
 
 /// Encoders to offer in the admin UI: detected ones, plus the saved choice so it stays visible.
@@ -141,7 +114,7 @@ pub(crate) struct TranscodingSettings {
 }
 
 fn default_enabled() -> bool {
-    true
+    false
 }
 
 fn default_hardware_encoder() -> String {
@@ -304,7 +277,13 @@ pub(crate) async fn read_transcoding_settings(database: &Database) -> Transcodin
         .ok()
         .and_then(|settings| settings.normalized().ok())
     {
-        Some(settings) => settings,
+        Some(mut settings) => {
+            // Zero-FFmpeg build: server-side FFmpeg transcoding is permanently disabled even when
+            // upgrading from an existing database row that previously had `enabled: true`.
+            settings.enabled = false;
+            settings.hardware_encoder = HARDWARE_ENCODER_NONE.to_owned();
+            settings
+        }
         None => {
             tracing::warn!("stored transcoding settings are invalid; using defaults");
             TranscodingSettings::default()
@@ -350,7 +329,7 @@ mod tests {
     #[test]
     fn defaults_match_the_previous_built_in_limits() {
         let settings = TranscodingSettings::default();
-        assert!(settings.enabled);
+        assert!(!settings.enabled);
         assert_eq!(settings.hardware_encoder, HARDWARE_ENCODER_NONE);
         assert_eq!(settings.remux_sessions, 4);
         assert_eq!(settings.hardware_sessions, 2);

@@ -43,7 +43,7 @@ mod tests {
     use super::{LimitedBodyError, read_response_body_limited};
     use reqwest::header::CONTENT_TYPE;
     use tokio::{
-        io::AsyncWriteExt,
+        io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
         time::{Duration, timeout},
     };
@@ -58,6 +58,8 @@ mod tests {
             .expect("test listener should have an address");
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("client should connect");
+            let mut request_buf = [0u8; 512];
+            let _ = socket.read(&mut request_buf).await;
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\n\r\n",

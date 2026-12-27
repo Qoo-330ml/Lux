@@ -224,7 +224,7 @@ function WatchHistoryCard({ item }: { item: MediaItem }) {
       </div>
       <Link
         className="lux-history-resume"
-        to={`/watch/${item.id}`}
+        to={detailHref}
         aria-label={`${resumeLabel} ${title}`}
       >
         <Play size={13} fill="currentColor" aria-hidden="true" />

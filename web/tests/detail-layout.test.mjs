@@ -109,11 +109,10 @@ test("detail grid uses prototype 200px poster column proportions", () => {
 test("active React pages do not render global back controls", () => {
   const sources = [
     "../src/features/detail/MediaDetailPage.tsx",
-    "../src/features/player/PlayerPage.tsx",
     "../src/features/admin/AdminLayout.tsx",
   ].map((path) => readFileSync(new URL(path, import.meta.url), "utf8")).join("\n");
 
-  assert.doesNotMatch(sources, /className="lux-detail-back"|lux-player-topbar[^\n]*返回媒体详情|className="lux-admin-back"/);
+  assert.doesNotMatch(sources, /className="lux-detail-back"|className="lux-admin-back"/);
 });
 
 test("detail page uses an editorial title and a three-line expandable overview", () => {

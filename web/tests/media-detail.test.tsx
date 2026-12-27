@@ -6,11 +6,9 @@ import { QueryClient, QueryClientProvider, notifyManager } from "@tanstack/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { MediaDetailPage } from "../src/features/detail/MediaDetailPage";
-import { PlayerPage } from "../src/features/player/PlayerPage";
 import { api } from "../src/lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../src/lib/api/query-keys";
 import type { ItemImage, MediaItem } from "../src/lib/api/types";
-import { mockPlaybackBootstrap } from "./player-test-helpers";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -20,23 +18,7 @@ describe("MediaDetailPage series hierarchy", () => {
 
   beforeEach(() => {
     notifyManager.setScheduler(queueMicrotask);
-    mockPlaybackBootstrap();
     vi.spyOn(api, "itemImages").mockResolvedValue({ images: [] });
-    vi.spyOn(api, "createWebPlaybackSession").mockImplementation(async (itemId, sourceId, capabilities) => ({
-      sessionId: `web-${sourceId}`,
-      playSessionId: `lux-web:web-${sourceId}`,
-      sourceId,
-      tier: capabilities.directPlay ? 0 : 4,
-      expiresAt: 1_900_000_000,
-      plan: capabilities.directPlay
-        ? {
-            type: "DIRECT",
-            url: `/api/v1/playback/sessions/web-${sourceId}/direct?expires=1900000000&signature=test`,
-          }
-        : { type: "UNSUPPORTED", reason: "BROWSER_CANNOT_CONSUME_HLS" },
-    }));
-    vi.spyOn(api, "webPlaybackEvent").mockResolvedValue({ accepted: true, duplicate: false, stale: false });
-    vi.spyOn(api, "stopWebPlaybackSession").mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -204,7 +186,9 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(addedAtTime?.parentElement?.textContent ?? "").toContain("添加于");
     expect(addedAtTime?.getAttribute("datetime")).toBe(new Date(addedAt * 1000).toISOString());
     expect(addedAtTime?.textContent).toContain("2026");
-    expect(container.querySelector(".lux-hero-actions a")?.getAttribute("href")).toBe("/watch/video-1?sourceId=source-1");
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-hero-actions button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/video-1/stream?sourceId=source-1"));
     expect(container.querySelector(".lux-media-nfo-tagline")?.textContent).toContain("家庭录像");
 
     await act(async () => container.querySelector<HTMLButtonElement>(".lux-detail-inline-menu .lux-media-actions-trigger")?.click());
@@ -378,7 +362,7 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(container.querySelector(".lux-season-episodes")?.textContent).toContain("2 集");
     expect(container.querySelectorAll(".lux-season-episode-row")).toHaveLength(2);
     expect(container.querySelector(".lux-season-episode-copy")?.getAttribute("href")).toBe("/items/episode-1");
-    expect(container.querySelector(".lux-season-episode-play")?.getAttribute("href")).toBe("/watch/episode-1");
+    expect(container.querySelector(".lux-season-episode-play")?.getAttribute("href")).toBe("/items/episode-1");
     expect(children).toHaveBeenCalledWith("series-1", { page: 1, itemType: "EPISODE", seasonId: "season-1" });
   });
 
@@ -550,11 +534,12 @@ describe("MediaDetailPage series hierarchy", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(container.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-2");
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/episode-2/stream?sourceId=source-2"));
   });
 
-  it("continues to the first playable episode after play was requested while episodes load", async () => {
+  it("reports loading state while episodes load and resolves external player once episodes arrive", async () => {
     vi.spyOn(api, "item").mockResolvedValue({
       id: "series-1",
       title: "示例剧集",
@@ -585,7 +570,6 @@ describe("MediaDetailPage series hierarchy", () => {
           <MemoryRouter initialEntries={["/items/series-1"]}>
             <Routes>
               <Route path="items/:itemId" element={<MediaDetailPage />} />
-              <Route path="watch/:itemId" element={<div data-route="watch" />} />
             </Routes>
           </MemoryRouter>
         </QueryClientProvider>,
@@ -612,7 +596,7 @@ describe("MediaDetailPage series hierarchy", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    await vi.waitFor(() => expect(container.querySelector('[data-route="watch"]')).not.toBeNull());
+    await vi.waitFor(() => expect(playButton?.getAttribute("aria-haspopup")).toBe("menu"));
   });
 
   it("starts the first unplayed playable episode from a season detail", async () => {
@@ -654,8 +638,9 @@ describe("MediaDetailPage series hierarchy", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(container.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-2");
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/episode-2/stream?sourceId=source-2"));
   });
 
   it("falls back to the first playable episode when every episode is played", async () => {
@@ -700,8 +685,9 @@ describe("MediaDetailPage series hierarchy", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(container.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-1");
+    await act(async () => container.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/episode-1/stream?sourceId=source-1"));
   });
 
   it("shows the available series metadata in the detail hero", async () => {
@@ -924,11 +910,11 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(container.querySelector(".lux-season-episode-row strong")?.textContent).toBe("S03E01 · 第一集");
     expect(container.querySelector(".lux-season-episode-thumb img")?.getAttribute("src"))
       .toBe("/api/v1/items/episode-1/images/fanart?tag=episode-fanart");
-    expect(container.querySelector(".lux-season-episode-play")?.getAttribute("href")).toBe("/watch/episode-1");
-    expect(container.querySelector(".lux-season-episode-play")?.getAttribute("aria-label")).toBe("播放 第一集");
+    expect(container.querySelector(".lux-season-episode-play")?.getAttribute("href")).toBe("/items/episode-1");
+    expect(container.querySelector(".lux-season-episode-play")?.getAttribute("aria-label")).toBe("查看 第一集");
     expect(container.querySelector(".lux-season-episode-play-icon")).not.toBeNull();
     expect(container.querySelector(".lux-season-episode-copy")?.getAttribute("href")).toBe("/items/episode-1");
-    expect(container.querySelector(".lux-season-episode-arrow")?.getAttribute("href")).toBe("/watch/episode-1");
+    expect(container.querySelector(".lux-season-episode-arrow")?.getAttribute("href")).toBe("/items/episode-1");
   });
 
   it("uses the series poster on a season detail without a season poster", async () => {
@@ -1044,8 +1030,8 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(container.querySelector(".lux-episode-card strong")?.textContent).toBe("S03E02 · 第二集");
     expect(container.querySelector(".lux-episode-card img")?.getAttribute("src"))
       .toBe("/api/v1/items/episode-2/images/fanart?tag=episode-fanart-2");
-    expect(container.querySelector(".lux-episode-card-play")?.getAttribute("href")).toBe("/watch/episode-2");
-    expect(container.querySelector(".lux-episode-card-play")?.getAttribute("aria-label")).toBe("播放 第二集");
+    expect(container.querySelector(".lux-episode-card-play")?.getAttribute("href")).toBe("/items/episode-2");
+    expect(container.querySelector(".lux-episode-card-play")?.getAttribute("aria-label")).toBe("查看 第二集");
     expect(container.querySelector(".lux-episode-card-play-icon")).not.toBeNull();
     expect(container.querySelector(".lux-episode-card-copy")?.getAttribute("href")).toBe("/items/episode-2");
   });
@@ -1299,8 +1285,9 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(container.querySelector(".lux-detail-meta-badges")?.textContent).toContain("4K UHD");
     expect(container.querySelector(".lux-detail-meta-badges")?.textContent).toContain("HEVC");
     expect(container.querySelector(".lux-detail-meta-badges")?.textContent).toContain("HDR10");
-    expect(container.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-1?sourceId=source-hdr");
+    await act(async () => container.querySelector<HTMLButtonElement>("button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/episode-1/stream?sourceId=source-hdr"));
   });
 
   it("shows source-scoped audio and subtitle selectors and resets them when the source changes", async () => {
@@ -1373,8 +1360,6 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(subtitleSelect?.textContent).toContain("English");
     expect(audioSelect?.disabled).toBe(false);
     expect(subtitleSelect?.disabled).toBe(false);
-    expect(container.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-1?sourceId=source-alternate&subtitleStreamIndex=3");
     await act(async () => audioSelect?.click());
     expect(document.querySelector(".lux-select-menu.lux-track-select-menu")).not.toBeNull();
     const chineseAudioOption = [...document.querySelectorAll<HTMLButtonElement>("[role=option]")]
@@ -1384,8 +1369,9 @@ describe("MediaDetailPage series hierarchy", () => {
     const chineseSubtitleOption = [...document.querySelectorAll<HTMLButtonElement>("[role=option]")]
       .find((button) => button.textContent?.includes("简体中文"));
     await act(async () => chineseSubtitleOption?.click());
-    expect(container.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/episode-1?sourceId=source-alternate&audioStreamIndex=1&subtitleStreamIndex=4");
+    await act(async () => container.querySelector<HTMLButtonElement>("button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/episode-1/stream?sourceId=source-alternate"));
   });
 
   it("shows source metadata and detailed video, audio, and subtitle tracks", async () => {
@@ -1560,121 +1546,6 @@ describe("MediaDetailPage series hierarchy", () => {
     expect(titleRow?.querySelector("h1")?.textContent).toBe("示例电影");
   });
 
-  it("plays the source selected in the detail URL", async () => {
-    vi.spyOn(api, "item").mockResolvedValue({
-      id: "episode-1",
-      title: "第一集",
-      itemType: "EPISODE",
-      mediaSources: [
-        { id: "source-sdr", qualityLabel: "1080p SDR", isDefault: true },
-        { id: "source-hdr", qualityLabel: "2160p HDR", isDefault: false },
-      ],
-    });
-
-    container = document.createElement("div");
-    document.body.append(container);
-    root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/watch/episode-1?sourceId=source-hdr"]}>
-            <Routes>
-              <Route path="watch/:itemId" element={<PlayerPage />} />
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-
-    expect(container.querySelector<HTMLVideoElement>("video")?.getAttribute("src"))
-      .toBe("/api/v1/playback/sessions/web-source-hdr/direct?expires=1900000000&signature=test");
-  });
-
-  it("passes a remote strm source directly to the browser", async () => {
-    vi.spyOn(api, "item").mockResolvedValue({
-      id: "movie-1",
-      title: "示例电影",
-      itemType: "MOVIE",
-      mediaSources: [{
-        id: "source-strm",
-        sourceKind: "STRM_URL",
-        externalUrl: "https://example.invalid/video.mkv",
-        isDefault: true,
-      }],
-    });
-
-    container = document.createElement("div");
-    document.body.append(container);
-    root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/watch/movie-1"]}>
-            <Routes>
-              <Route path="watch/:itemId" element={<PlayerPage />} />
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-
-    expect(container.querySelector<HTMLVideoElement>("video")?.getAttribute("src"))
-      .toBe("https://example.invalid/video.mkv");
-  });
-
-  it("shows classified Lux guidance when the browser cannot play the source", async () => {
-    vi.spyOn(api, "item").mockResolvedValue({
-      id: "movie-1",
-      title: "示例电影",
-      itemType: "MOVIE",
-      mediaSources: [{ id: "source-local", container: "mkv", isDefault: true }],
-    });
-
-    container = document.createElement("div");
-    document.body.append(container);
-    root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/watch/movie-1"]}>
-            <Routes>
-              <Route path="watch/:itemId" element={<PlayerPage />} />
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-
-    await act(async () => {
-      container.querySelector<HTMLVideoElement>("video")?.dispatchEvent(new Event("error"));
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-
-    // The UNSUPPORTED plan now explains its own reason instead of the generic
-    // "浏览器不支持此媒体" copy.
-    expect(container.querySelector(".lux-player-notice-layer")?.textContent)
-      .toContain("当前浏览器无法播放服务端 HLS");
-    expect(container.querySelector(".lux-player-notice-hint")?.textContent)
-      .toContain("换用支持 MSE 的现代浏览器");
-  });
-
   it("offers the next pending metadata item when opened from the pending filter", async () => {
     vi.spyOn(api, "me").mockResolvedValue({
       user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
@@ -1793,8 +1664,9 @@ describe("MediaDetailPage series hierarchy", () => {
 
     expect(rendered.querySelector<HTMLAnchorElement>(".lux-detail-collection-return")?.getAttribute("href"))
       .toBe("/collections/collection-1");
-    expect(rendered.querySelector<HTMLAnchorElement>("a[href^='/watch/']")?.getAttribute("href"))
-      .toBe("/watch/movie-1?sourceId=source-picked");
+    await act(async () => rendered.querySelector<HTMLButtonElement>("button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/movie-1/stream?sourceId=source-picked"));
   });
 
   it("renders refined movie metadata with year, rating star, and badges while omitting added time and tmdb id", async () => {
@@ -1909,8 +1781,9 @@ describe("MediaDetailPage series hierarchy", () => {
     const rendered = await renderDetail(strmMovie, []);
     expect(rendered.querySelector("[data-track-selector=audio]")).toBeNull();
     expect(rendered.querySelector("[data-track-selector=subtitle]")).not.toBeNull();
-    expect(rendered.querySelector<HTMLAnchorElement>("a.lux-button-primary")?.getAttribute("href"))
-      .toBe("/watch/movie-strm-multi-audio?sourceId=source-strm-1&subtitleStreamIndex=3");
+    await act(async () => rendered.querySelector<HTMLButtonElement>("button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toBe(`infuse://x-callback-url/play?url=${encodeURIComponent("https://example.invalid/multi-audio.mkv")}`);
   });
 
   it("shows the targeted sourceLabel when deleting one version of a multi-version detail item", async () => {
@@ -2187,10 +2060,13 @@ describe("MediaDetailPage series hierarchy", () => {
       );
     });
     await vi.waitFor(() => {
-      const link = container?.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary");
-      expect(link?.getAttribute("href")).toBe("/watch/s2-e1");
-      expect(link?.textContent).toContain("继续播放");
+      const btn = container?.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']");
+      expect(btn?.getAttribute("aria-haspopup")).toBe("menu");
+      expect(btn?.textContent).toContain("继续播放");
     });
+    await act(async () => container?.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/s2-e1/stream?sourceId=src-2"));
 
     // Long single season: page 1 all played, page 2 has unplayed episode.
     vi.mocked(api.item).mockResolvedValue({
@@ -2240,9 +2116,12 @@ describe("MediaDetailPage series hierarchy", () => {
       );
     });
     await vi.waitFor(() => {
-      const link = container?.querySelector<HTMLAnchorElement>(".lux-detail-copy a.lux-button-primary");
-      expect(link?.getAttribute("href")).toBe("/watch/ep-2");
+      const btn = container?.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']");
+      expect(btn?.getAttribute("aria-haspopup")).toBe("menu");
     });
+    await act(async () => container?.querySelector<HTMLButtonElement>(".lux-detail-copy button[data-action='external-play']")?.click());
+    expect(document.body.querySelector<HTMLAnchorElement>("[data-external-player='infuse']")?.getAttribute("href"))
+      .toContain(encodeURIComponent("/api/v1/items/ep-2/stream?sourceId=src-ep2"));
   });
 
   it("hides MediaSourcePanel for single multi-part version without tracks and matches non-first part in multi-version selector", async () => {

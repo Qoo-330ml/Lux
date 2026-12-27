@@ -6,7 +6,7 @@ use std::{
 };
 
 use serde::Serialize;
-use tokio::{fs, io::AsyncWriteExt, process::Command, sync::Mutex as AsyncMutex};
+use tokio::{fs, io::AsyncWriteExt, sync::Mutex as AsyncMutex};
 
 use crate::{
     application::libraries::LibraryService,
@@ -213,7 +213,7 @@ pub async fn admin_health_report(
         Ok::<_, AdminHealthError>(
             probe_cache
                 .get_or_probe(|| async {
-                    let (database_writable, config_available, config_writable, ffprobe_available) =
+                    let (database_writable, config_available, config_writable) =
                         tokio::join!(
                             async { database.probe_write().await.is_ok() },
                             async {
@@ -231,19 +231,13 @@ pub async fn admin_health_report(
                                     None => false,
                                 }
                             },
-                            async {
-                                Command::new("ffprobe")
-                                    .arg("-version")
-                                    .output()
-                                    .await
-                                    .is_ok_and(|output| output.status.success())
-                            },
                         );
                     AdminHealthProbeSnapshot {
                         database_writable,
                         config_available,
                         config_writable: config_available && config_writable,
-                        ffprobe_available,
+                        // Zero-FFmpeg build: local ffprobe is intentionally omitted.
+                        ffprobe_available: false,
                     }
                 })
                 .await,
@@ -297,11 +291,7 @@ pub async fn admin_health_report(
         )?;
     let database_pool = database.pool_snapshot();
     let (database_backend, journal_mode) = database.health_backend_info();
-    let status = if probes.database_writable
-        && probes.config_available
-        && probes.config_writable
-        && probes.ffprobe_available
-    {
+    let status = if probes.database_writable && probes.config_available && probes.config_writable {
         "ok"
     } else {
         "degraded"
@@ -502,5 +492,32 @@ mod tests {
             .await;
         assert!(!refreshed.database_writable);
         assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn zero_ffmpeg_health_report_is_ok_without_ffprobe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        std::fs::create_dir_all(&config_dir)?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let metrics = ResourceMetrics::new();
+        let probe_cache = AdminHealthProbeCache::default();
+        let report = admin_health_report(
+            &database,
+            Some(&config_dir),
+            None,
+            &metrics,
+            &probe_cache,
+        )
+        .await
+        .expect("admin health report should succeed without ffprobe");
+        assert_eq!(report.status, "ok");
+        assert!(!report.ffprobe.available);
+        Ok(())
     }
 }

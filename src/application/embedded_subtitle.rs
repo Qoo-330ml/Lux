@@ -202,16 +202,20 @@ pub(crate) struct EmbeddedSubtitleService {
     permits: Arc<Semaphore>,
     cache: Arc<Mutex<EmbeddedSubtitleCache>>,
     inflight: Arc<Mutex<HashMap<EmbeddedSubtitleCacheKey, Arc<InflightSlot>>>>,
+    disabled: bool,
 }
 
 impl EmbeddedSubtitleService {
     pub(crate) fn new() -> Self {
-        Self::with_limits(
+        let mut service = Self::with_limits(
             crate::config::ffmpeg_executable_path(),
             DEFAULT_TIMEOUT,
             DEFAULT_MAX_OUTPUT_BYTES,
             DEFAULT_CONCURRENCY,
-        )
+        );
+        // Zero-FFmpeg build: never spawn host `ffmpeg` to extract embedded subtitles.
+        service.disabled = true;
+        service
     }
 
     pub(crate) fn with_executable(ffmpeg_executable: PathBuf) -> Self {
@@ -257,6 +261,7 @@ impl EmbeddedSubtitleService {
                 max_cache_bytes,
             ))),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            disabled: false,
         }
     }
 
@@ -264,6 +269,9 @@ impl EmbeddedSubtitleService {
         &self,
         stream: &StoredSubtitleStream,
     ) -> Result<EmbeddedSubtitleResult, EmbeddedSubtitleError> {
+        if self.disabled {
+            return Err(EmbeddedSubtitleError::InvalidSource);
+        }
         let (format, muxer, content_type) = subtitle_format(stream)?;
         if stream.source_kind != "LOCAL_FILE"
             || stream.stream_type != "SUBTITLE"

@@ -64,6 +64,7 @@ fn ffprobe_args() -> [&'static str; 6] {
 pub struct FfprobeRunner {
     binary: PathBuf,
     timeout: Duration,
+    disabled: bool,
 }
 
 impl FfprobeRunner {
@@ -71,11 +72,17 @@ impl FfprobeRunner {
         Self {
             binary: binary.into(),
             timeout,
+            disabled: false,
         }
     }
 
     pub fn default_binary() -> Self {
-        Self::new("ffprobe", DEFAULT_TIMEOUT)
+        Self {
+            binary: PathBuf::from("ffprobe"),
+            timeout: DEFAULT_TIMEOUT,
+            // Zero-FFmpeg build: never spawn host `ffprobe` in production.
+            disabled: true,
+        }
     }
 
     pub async fn probe_path(&self, path: &Path) -> Result<MediaProbeResult, ProbeError> {
@@ -95,6 +102,15 @@ impl FfprobeRunner {
         path: &Path,
         permit: Option<ProbePermit>,
     ) -> Result<MediaProbeResult, ProbeError> {
+        if self.disabled {
+            if let Some(permit) = permit {
+                permit.complete(AttemptOutcome::Failure);
+            }
+            return Err(ProbeError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ffprobe is disabled in zero-ffmpeg build",
+            )));
+        }
         let runner = self.clone();
         let path = path.to_owned();
         let (sender, receiver) = oneshot::channel();

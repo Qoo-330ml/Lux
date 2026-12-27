@@ -1673,13 +1673,37 @@ async fn stopped_events_release_server_hls_resources() -> Result<(), Box<dyn std
             now: unix_timestamp(),
         })
         .await?;
+    assert!(matches!(
+        service
+            .start_hls(
+                "session-1",
+                ServerTier::Remux,
+                Path::new("input.mkv"),
+                None,
+                None,
+            )
+            .await,
+        Err(super::WebPlaybackSessionError::Hls(
+            crate::application::playback::hls::HlsError::Limit
+        ))
+    ));
+    let enabled_settings = crate::application::transcoding::TranscodingSettings {
+        enabled: true,
+        ..crate::application::transcoding::TranscodingSettings::default()
+    };
     service
-        .start_hls(
+        .start_hls_with_settings(
+            &enabled_settings,
             "session-1",
             ServerTier::Remux,
             Path::new("input.mkv"),
-            None,
-            None,
+            crate::application::playback::hls::HlsWebStartOptions {
+                video_bitrate: None,
+                video_height: None,
+                start_time_ticks: None,
+                runtime_ticks: None,
+                audio_stream_index: None,
+            },
         )
         .await?;
     service.wait_for_hls_manifest("session-1").await?;
@@ -1753,13 +1777,23 @@ async fn failed_hls_manifest_stops_session_and_removes_resources()
             now,
         })
         .await?;
+    let enabled_settings = crate::application::transcoding::TranscodingSettings {
+        enabled: true,
+        ..crate::application::transcoding::TranscodingSettings::default()
+    };
     service
-        .start_hls(
+        .start_hls_with_settings(
+            &enabled_settings,
             "failed-manifest",
             ServerTier::Remux,
             Path::new("input.mkv"),
-            None,
-            None,
+            crate::application::playback::hls::HlsWebStartOptions {
+                video_bitrate: None,
+                video_height: None,
+                start_time_ticks: None,
+                runtime_ticks: None,
+                audio_stream_index: None,
+            },
         )
         .await?;
 
@@ -1889,11 +1923,17 @@ while :; do sleep 1; done
         )
         .await?;
     assert_eq!(
-        database.query_count(),
-        4,
-        "the user policy, one transcoding policy read, the session insert and the temp dir"
+        created.plan,
+        WebPlaybackPlan::Unsupported {
+            reason: UnsupportedReason::ServerTranscodingDisabled
+        }
     );
-    service.stop(&created.id, &user_id).await?;
+    assert!(created.id.is_empty());
+    assert_eq!(
+        database.query_count(),
+        2,
+        "zero-FFmpeg mode reads user policy and transcoding policy once and never starts HLS"
+    );
     Ok(())
 }
 
@@ -1932,45 +1972,10 @@ async fn failed_emby_segment_restart_stops_session_and_removes_resources()
     .execute(database.pool())
     .await?;
 
-    let script = temp_dir.path().join("fake-ffmpeg-failed-restart");
-    tokio::fs::write(
-        &script,
-        r##"#!/bin/sh
-set -eu
-manifest=""
-segment=""
-start_number=0
-while [ "$#" -gt 0 ]; do
-  case "$1" in
--hls_segment_filename) segment="$2"; shift 2 ;;
--start_number) start_number="$2"; shift 2 ;;
-*.m3u8) manifest="$1"; shift ;;
-*) shift ;;
-  esac
-done
-if [ "$start_number" -ne 0 ]; then
-  exit 1
-fi
-directory=$(dirname "$manifest")
-mkdir -p "$directory"
-printf '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4,\nsegment_000000.m4s\n' > "$manifest"
-printf init > "$directory/init.mp4"
-printf segment > "$(printf '%s' "$segment" | sed 's/%06d/000000/')"
-while :; do sleep 1; done
-"##,
-    )
-    .await?;
-    let mut permissions = tokio::fs::metadata(&script).await?.permissions();
-    permissions.set_mode(0o700);
-    tokio::fs::set_permissions(&script, permissions).await?;
-
     let service = WebPlaybackSessionService {
         database: database.clone(),
         signer: Arc::new(ResourceSigner::random()),
-        hls: HlsManager::new_for_tests(
-            config.config_dir.clone(),
-            script.to_string_lossy().into_owned(),
-        ),
+        hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
@@ -2005,58 +2010,14 @@ while :; do sleep 1; done
             },
         )
         .await?;
-    service.wait_for_hls_manifest(&created.id).await?;
-
-    assert!(
-        service
-            .wait_for_hls_asset(&created.id, "segment_000100.m4s")
-            .await
-            .is_err()
+    assert_eq!(
+        created.plan,
+        WebPlaybackPlan::Unsupported {
+            reason: UnsupportedReason::ServerTranscodingDisabled
+        }
     );
-    let stored = database
-        .find_web_playback_session(&created.id)
-        .await?
-        .ok_or("missing failed segment session")?;
-    assert_eq!(stored.state, "FAILED");
-    assert!(
-        !config
-            .config_dir
-            .join("web-playback")
-            .join(&created.id)
-            .exists()
-    );
-
-    let replacement = service
-        .create_and_start_emby_hls(
-            CreateWebPlaybackSession {
-                user_id: &user_id,
-                is_admin: true,
-                item_id: &item_id,
-                media_source_id: &source_id,
-                play_session_prefix: "lux-emby",
-                source_kind: PlaybackSourceKind::LocalFile,
-                capabilities: PlaybackCapabilities {
-                    direct_play: false,
-                    hls: true,
-                    video_copy_to_fmp4: false,
-                    audio_copy_to_fmp4: false,
-                    hardware_transcode: false,
-                    software_transcode: true,
-                },
-                bitrate: PlaybackBitrateLimit::NONE,
-                resolution: PlaybackResolutionLimit::NONE,
-            },
-            Path::new("input.mkv"),
-            Some(1_000_000),
-            HlsStartOptions {
-                segment_container: HlsSegmentContainer::FragmentedMp4,
-                start_time_ticks: None,
-                runtime_ticks: Some(600 * 10_000_000),
-            },
-        )
-        .await?;
-    service.wait_for_hls_manifest(&replacement.id).await?;
-    service.stop(&replacement.id, &user_id).await?;
+    assert!(created.id.is_empty());
+    assert!(!config.config_dir.join("web-playback").exists());
     Ok(())
 }
 
@@ -2095,36 +2056,21 @@ async fn emby_hls_offer_replaces_an_active_session_only_when_the_new_asset_start
     .execute(database.pool())
     .await?;
 
-    let script = temp_dir.path().join("fake-ffmpeg");
-    tokio::fs::write(
-        &script,
-        r##"#!/bin/sh
-set -eu
-manifest=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-*.m3u8) manifest="$1" ;;
-  esac
-  shift
-done
-directory=$(dirname "$manifest")
-mkdir -p "$directory"
-printf '#EXTM3U\n' > "$manifest"
-while :; do sleep 1; done
-"##,
+    // Even if a pre-existing DB row had server transcoding enabled, zero-FFmpeg builds refuse to
+    // spawn FFmpeg HLS sessions.
+    crate::application::transcoding::write_transcoding_settings(
+        &database,
+        &crate::application::transcoding::TranscodingSettings {
+            enabled: true,
+            ..crate::application::transcoding::TranscodingSettings::default()
+        },
     )
     .await?;
-    let mut permissions = tokio::fs::metadata(&script).await?.permissions();
-    permissions.set_mode(0o700);
-    tokio::fs::set_permissions(&script, permissions).await?;
 
     let service = WebPlaybackSessionService {
         database: database.clone(),
         signer: Arc::new(ResourceSigner::random()),
-        hls: HlsManager::new_for_tests(
-            config.config_dir.clone(),
-            script.to_string_lossy().into_owned(),
-        ),
+        hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
@@ -2160,70 +2106,14 @@ while :; do sleep 1; done
             },
         )
         .await?;
-    assert!(matches!(
+    assert_eq!(
         first.plan,
-        WebPlaybackPlan::ServerHls {
-            tier: ServerTier::SoftwareTranscode
+        WebPlaybackPlan::Unsupported {
+            reason: UnsupportedReason::ServerTranscodingDisabled
         }
-    ));
-    service.wait_for_hls_manifest(&first.id).await?;
-
-    let second = service
-        .create_and_start_emby_hls(
-            CreateWebPlaybackSession {
-                user_id: &user_id,
-                is_admin: true,
-                item_id: &item_id,
-                media_source_id: &source_id,
-                play_session_prefix: "lux-emby",
-                source_kind: PlaybackSourceKind::LocalFile,
-                capabilities,
-                bitrate: PlaybackBitrateLimit::NONE,
-                resolution: PlaybackResolutionLimit::NONE,
-            },
-            Path::new("input.mkv"),
-            Some(2_000_000),
-            HlsStartOptions {
-                segment_container: HlsSegmentContainer::FragmentedMp4,
-                start_time_ticks: None,
-                runtime_ticks: None,
-            },
-        )
-        .await?;
-
-    let first_before_second_asset = database
-        .find_web_playback_session(&first.id)
-        .await?
-        .expect("first session before second asset");
-    assert_eq!(first_before_second_asset.state, "ACTIVE");
-    assert!(
-        config
-            .config_dir
-            .join("web-playback")
-            .join(&first.id)
-            .exists()
     );
-    assert!(!service.hls.has_started(&second.id).await?);
-
-    service.wait_for_hls_manifest(&second.id).await?;
-
-    let first_stored = database
-        .find_web_playback_session(&first.id)
-        .await?
-        .expect("first session");
-    let second_stored = database
-        .find_web_playback_session(&second.id)
-        .await?
-        .expect("second session");
-    assert_eq!(first_stored.state, "STOPPED");
-    assert_eq!(second_stored.state, "ACTIVE");
-    assert!(
-        !config
-            .config_dir
-            .join("web-playback")
-            .join(&first.id)
-            .exists()
-    );
+    assert!(first.id.is_empty());
+    assert!(!config.config_dir.join("web-playback").exists());
 
     Ok(())
 }

@@ -1,5 +1,5 @@
-import { createContext, memo, useContext, useEffect, useState, type ReactNode } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { createContext, memo, useContext, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { Check, LayoutGrid, List, Play } from "lucide-react";
 import type { MediaItem } from "../../lib/api/types";
 import {
@@ -15,7 +15,8 @@ import {
 } from "../../lib/media/display";
 import { useImageVariants } from "../../lib/media/image-variants";
 import { useMediaEpisodes } from "./useMediaEpisodes";
-import { LuxButton, luxButtonClass } from "../../components/ui";
+import { ExternalPlayerButton } from "./ExternalPlayerButton";
+import { LuxButton } from "../../components/ui";
 
 const EpisodesContext = createContext<ReturnType<typeof useMediaEpisodes> | undefined>(undefined);
 
@@ -102,45 +103,31 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
 
 export function MediaEpisodePlayButton({ item, onNotice }: { item: MediaItem; onNotice: (notice: string) => void }) {
   const { nextPlayableEpisode, nextPlayablePending } = useEpisodeData();
-  const navigate = useNavigate();
-  const [playRequested, setPlayRequested] = useState(false);
   const isContainer = item.itemType === "SERIES" || item.itemType === "SEASON";
   const nextEpisode = isContainer ? nextPlayableEpisode : undefined;
   const nextId = nextEpisode?.id;
+  const nextSource = nextEpisode?.mediaSources?.find((entry) => entry.isDefault) ?? nextEpisode?.mediaSources?.[0];
   const hasResumeProgress = Boolean(
     nextEpisode
     && !nextEpisode.userData?.isPlayed
     && playbackPositionTicks(nextEpisode) > 0,
   );
 
-  useEffect(() => {
-    setPlayRequested(false);
-  }, [item.id]);
-
-  useEffect(() => {
-    if (!playRequested || nextPlayablePending) return;
-    if (nextId) navigate(`/watch/${nextId}`);
-    else {
-      setPlayRequested(false);
-      onNotice(isContainer ? "没有可播放的单集。" : "暂无可播放的媒体源。");
-    }
-  }, [isContainer, navigate, nextId, nextPlayablePending, onNotice, playRequested]);
-
-  if (nextId) {
-    return (
-      <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={`/watch/${nextId}`}>
-        <Play size={17} fill="currentColor" /> {hasResumeProgress ? "继续播放" : "播放"}
-      </Link>
-    );
-  }
-  return <LuxButton tone="primary" size="large" type="button" onClick={() => {
-      if (!isContainer) {
-        onNotice("暂无可播放的媒体源。");
-        return;
-      }
-      setPlayRequested(nextPlayablePending);
-      onNotice(nextPlayablePending ? "正在查找可播放单集，请稍候。" : "没有可播放的单集。");
-    }}><Play size={17} fill="currentColor" /> 播放</LuxButton>;
+  return (
+    <ExternalPlayerButton
+      itemId={nextId}
+      source={nextSource}
+      label={hasResumeProgress ? "继续播放" : "外部播放"}
+      onNotice={onNotice}
+      onUnavailable={() => {
+        if (!isContainer) {
+          onNotice("暂无可播放的媒体源。");
+          return;
+        }
+        onNotice(nextPlayablePending ? "正在查找可播放单集，请稍候。" : "没有可播放的单集。");
+      }}
+    />
+  );
 }
 
 function SeriesChildren({
@@ -338,7 +325,6 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
   const image = episodeCardImageUrl(episode, enabled);
   const number = episode.indexNumber ?? fallbackNumber;
   const detailHref = `/items/${episode.id}`;
-  const watchHref = `/watch/${episode.id}`;
   const runtime = runtimeLabel(episodeRuntimeTicks(episode));
   const isPlayed = Boolean(episode.userData?.isPlayed);
   const progress = isPlayed ? 0 : playbackProgress(episode);
@@ -353,7 +339,7 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
 
   return (
     <article className="lux-season-episode-row" role="listitem">
-      <Link className="lux-season-episode-thumb lux-season-episode-play" to={watchHref} aria-label={`播放 ${mediaTitle(episode)}`}>
+      <Link className="lux-season-episode-thumb lux-season-episode-play" to={detailHref} aria-label={`查看 ${mediaTitle(episode)}`}>
         {image ? <img src={image} alt="" loading="lazy" /> : <span className="lux-season-episode-placeholder">{mediaTitle(episode)}</span>}
         {isPlayed ? (
           <span className="lux-season-episode-watched">
@@ -375,8 +361,8 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
         <strong>{episodeTitle(episode, seasonNumber, number)}</strong>
         {episode.overview ? <p>{episode.overview}</p> : null}
       </Link>
-      <Link className="lux-season-episode-arrow lux-episode-play-cta" to={watchHref} aria-label={`播放 ${episodeTitle(episode, seasonNumber, number)}`}>
-        <Play size={12} fill="currentColor" aria-hidden="true" /> 播放
+      <Link className="lux-season-episode-arrow lux-episode-play-cta" to={detailHref} aria-label={`查看 ${episodeTitle(episode, seasonNumber, number)}`}>
+        <Play size={12} fill="currentColor" aria-hidden="true" /> 详情
       </Link>
     </article>
   );
@@ -413,7 +399,7 @@ function EpisodeRail({
           const detailHref = `/items/${episode.id}`;
           return (
             <article className="lux-episode-card" role="listitem" key={episode.id}>
-              <Link className="lux-episode-card-art lux-episode-card-play" to={`/watch/${episode.id}`} aria-label={`播放 ${mediaTitle(episode)}`}>
+              <Link className="lux-episode-card-art lux-episode-card-play" to={detailHref} aria-label={`查看 ${mediaTitle(episode)}`}>
                 {image ? <img src={image} alt="" loading="lazy" /> : <span className="lux-episode-card-placeholder">{mediaTitle(episode)}</span>}
                 <span className="lux-episode-card-play-icon" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
               </Link>

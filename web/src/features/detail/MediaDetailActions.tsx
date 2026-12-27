@@ -1,17 +1,18 @@
 import { createContext, lazy, memo, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Heart, MessageSquareText, Play } from "lucide-react";
+import { ArrowLeft, Check, Heart, MessageSquareText } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
-import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
+import type { MediaItem, MediaSource, MetadataRefreshMode } from "../../lib/api/types";
 import { MediaActionMenu } from "../media/MediaActionMenu";
 import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode";
 import { MediaEditorBoundary } from "../media/MediaEditorBoundary";
 import { useMediaSource } from "./MediaSourcePanel";
 import { MediaEpisodePlayButton } from "./MediaEpisodesSection";
-import { defaultStreamIndex, sourceLabel, supportsAudioTrackSelection } from "./media-source";
+import { ExternalPlayerButton } from "./ExternalPlayerButton";
+import { sourceLabel } from "./media-source";
 import { LuxLogo } from "../../components/LuxLogo";
 import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 import { LuxButton , luxButtonClass } from "../../components/ui";
@@ -32,8 +33,8 @@ type ActionContextValue = {
   item: MediaItem;
   canManageMedia: boolean;
   canDownloadMedia: boolean;
+  source?: MediaSource;
   sourceId?: string;
-  watchHref?: string;
   pendingReview: boolean;
   nextPendingItem?: MediaItem;
   favorite: boolean;
@@ -64,7 +65,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { source, selectedAudioStreamIndex, selectedSubtitleStreamIndex } = useMediaSource();
+  const { source } = useMediaSource();
   const realtimeState = useRealtimeConnectionState();
   const refetchInterval = realtimeState === "connected" ? false : queryRefreshIntervals.mediaSurface;
   const playback = useQuery({
@@ -111,18 +112,6 @@ export function MediaDetailActions({ item, pendingReview, children }: {
   const nextPendingItem = canManagePendingReview
     ? pendingReviewItems[pendingIndex >= 0 ? pendingIndex + 1 : 0]
     : undefined;
-  const watchQuery = source ? new URLSearchParams({ sourceId: source.id }) : undefined;
-  const defaultAudioStreamIndex = defaultStreamIndex(source, "AUDIO");
-  if (
-    watchQuery
-    && supportsAudioTrackSelection(source)
-    && selectedAudioStreamIndex
-    && selectedAudioStreamIndex !== defaultAudioStreamIndex
-  ) {
-    watchQuery.set("audioStreamIndex", selectedAudioStreamIndex);
-  }
-  if (watchQuery && selectedSubtitleStreamIndex) watchQuery.set("subtitleStreamIndex", selectedSubtitleStreamIndex);
-  const watchHref = source ? `/watch/${item.id}?${watchQuery?.toString()}` : undefined;
   const hasHierarchyScope = Boolean(
     item.seriesId || item.parentId || item.itemType === "SERIES" || item.itemType === "SEASON",
   );
@@ -255,8 +244,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     item,
     canManageMedia,
     canDownloadMedia,
+    source,
     sourceId,
-    watchHref,
     pendingReview: canManagePendingReview,
     nextPendingItem,
     favorite,
@@ -281,8 +270,8 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     item,
     canManageMedia,
     canDownloadMedia,
+    source,
     sourceId,
-    watchHref,
     canManagePendingReview,
     nextPendingItem,
     favorite,
@@ -447,21 +436,20 @@ export const MediaDetailActionControls = memo(function MediaDetailActionControls
     && (actions.item.itemType === "MOVIE" || actions.item.itemType === "EPISODE");
   return <>
     <div className="lux-hero-actions">
-      {actions.watchHref ? (
-        <Link className={luxButtonClass({ tone: "primary", size: "large" })} to={actions.watchHref}>
-          <Play size={17} fill="currentColor" /> {actions.hasResumeProgress ? "继续播放" : "播放"}
-        </Link>
+      {actions.source ? (
+        <ExternalPlayerButton
+          itemId={actions.item.id}
+          source={actions.source}
+          label={actions.hasResumeProgress ? "继续播放" : "外部播放"}
+          onNotice={actions.setNotice}
+        />
       ) : isEpisodeContainer ? (
         <MediaEpisodePlayButton item={actions.item} onNotice={actions.setNotice} />
       ) : (
-        <LuxButton
-          tone="primary"
-          size="large"
-          type="button"
-          onClick={() => actions.setNotice("暂无可播放的媒体源。")}
-        >
-          <Play size={17} fill="currentColor" /> 播放
-        </LuxButton>
+        <ExternalPlayerButton
+          onUnavailable={() => actions.setNotice("暂无可播放的媒体源。")}
+          onNotice={actions.setNotice}
+        />
       )}
       <LuxButton tone="glass" size="large" className="lux-detail-action-control" type="button" data-action="toggle-favorite" aria-pressed={actions.favorite} disabled={actions.pending} onClick={() => actions.updatePlaybackFlag("favorite")}>
         <span className="lux-detail-action-icon"><Heart size={17} fill={actions.favorite ? "currentColor" : "none"} /></span>

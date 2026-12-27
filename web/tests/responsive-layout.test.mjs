@@ -9,8 +9,6 @@ const luxSelectSource = readFileSync(new URL("../src/components/ui/LuxSelect.tsx
 const pluginStyles = readFileSync(new URL("../src/features/admin/plugin-library.css", import.meta.url), "utf8");
 const notificationStyles = readFileSync(new URL("../src/features/admin/notifications.css", import.meta.url), "utf8");
 const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-const responsiveWidth = /width:\s*92%/;
-const fixedPixelWidth = /width:\s*(?:\d+px|min\(\s*\d+px)/;
 
 function rule(selector) {
   const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -23,57 +21,6 @@ test("primary page surfaces use consistent prototype editorial containers", () =
   assert.match(rule(".lux-page"), /max-width:\s*1280px/);
   assert.match(rule(".lux-page-narrow"), /max-width:\s*1280px/);
   assert.match(rule(".lux-admin-layout"), /max-width:\s*1280px/);
-});
-
-test("player overlays use viewport-relative safe-area insets", () => {
-  const safeAreaInset = /(?:left|right):\s*calc\(4%\s*\+\s*env\(safe-area-inset-(?:left|right)\)\)/;
-
-  assert.match(rule(".lux-player-topbar"), safeAreaInset);
-  assert.match(rule(".lux-player-frame"), /left:\s*env\(safe-area-inset-left\)/);
-  assert.match(rule(".lux-player-frame"), /right:\s*env\(safe-area-inset-right\)/);
-});
-
-test("the top bar shows picture-in-picture on every viewport; portrait phones hide the duplicate AirPlay in the control bar", () => {
-  // Picture-in-picture sits top-right on desktop too, so the top-bar actions are always shown.
-  assert.match(stylesheet, /\.lux-player-topbar-actions\s*\{[^}]*display:\s*flex/);
-  assert.match(stylesheet, /@media\s*\(max-width:\s*720px\)\s+and\s+\(orientation:\s*portrait\)[\s\S]*?\.lux-player-controls \.lux-player-mobile-top-control\s*\{[^}]*display:\s*none/);
-});
-
-test("center playback action uses a smaller visual footprint", () => {
-  assert.match(stylesheet, /\.lux-player-center-control\s*\{[^}]*width:\s*104px;[^}]*height:\s*104px/);
-  assert.match(stylesheet, /@media\s*\(max-width:\s*560px\)[\s\S]*?\.lux-player-center-control\s*\{[^}]*width:\s*76px;[^}]*height:\s*76px/);
-});
-
-test("volume slider keeps its full track available for both endpoints", () => {
-  const volumeRule = rule(".lux-player-volume-slider");
-
-  assert.match(volumeRule, /padding:\s*0/);
-  assert.match(volumeRule, /min-height:\s*0/);
-  assert.match(volumeRule, /border:\s*0/);
-});
-
-test("volume slider keeps a visible drag thumb across its full range", () => {
-  const volumeRule = rule(".lux-player-volume-slider");
-  const webkitThumbRule = rule(".lux-player-volume-slider::-webkit-slider-thumb");
-  const mozThumbRule = rule(".lux-player-volume-slider::-moz-range-thumb");
-
-  assert.match(volumeRule, /appearance:\s*none/);
-  assert.match(volumeRule, /-webkit-appearance:\s*none/);
-  assert.match(volumeRule, /height:\s*18px/);
-  assert.match(webkitThumbRule, /width:\s*12px/);
-  assert.match(webkitThumbRule, /height:\s*12px/);
-  assert.match(webkitThumbRule, /border-radius:\s*50%/);
-  assert.match(mozThumbRule, /border-radius:\s*50%/);
-  assert.match(stylesheet, /\.lux-player-volume-slider-wrap:focus-within\s*\{[^}]*overflow:\s*visible/);
-});
-
-test("player surfaces do not keep fixed pixel width caps", () => {
-  for (const selector of [
-    ".lux-player-topbar",
-    ".lux-player-frame",
-  ]) {
-    assert.doesNotMatch(rule(selector), fixedPixelWidth, selector);
-  }
 });
 
 test("the global header stays fixed while page content scrolls", () => {
@@ -179,27 +126,11 @@ test("mobile image editing controls stay usable in a narrow dialog", () => {
   assert.match(buttonRule, /grid-column:\s*1\s*\/\s*-1/);
 });
 
-test("mobile player controls use the remaining width", () => {
-  const mobileStyles = mediaStyles("@media (max-width: 560px)");
-  const controlsRule = mobileStyles.match(/\.lux-player-controls-right\s*\{([^}]*)\}/)?.[1] ?? "";
-
-  assert.match(controlsRule, /flex:\s*1 1 auto/);
-  assert.match(controlsRule, /width:\s*auto/);
-  assert.match(controlsRule, /max-width:\s*none/);
-});
-
 test("mobile action surfaces scroll within the dynamic viewport", () => {
   const actionMenuRule = rule(".lux-media-action-menu");
-  const drawerRule = rule(".lux-player-settings-drawer");
-  const drawerBodyRule = rule(".lux-player-settings-body");
 
   assert.match(actionMenuRule, /max-height:\s*[^;]*dvh/);
   assert.match(actionMenuRule, /overflow-y:\s*auto/);
-  // The settings drawer spans the full viewport height and scrolls its body inside it.
-  assert.match(drawerRule, /top:\s*0/);
-  assert.match(drawerRule, /bottom:\s*0/);
-  assert.match(drawerRule, /width:\s*min\(340px,\s*100vw\)/);
-  assert.match(drawerBodyRule, /overflow-y:\s*auto/);
 });
 
 test("mobile metadata identifier results keep a usable landscape height", () => {

@@ -198,7 +198,7 @@ describe("WatchHistoryPage", () => {
     expect(cards[0]?.querySelector(".lux-history-status")?.textContent).toContain("已看 50%");
     expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-art")?.getAttribute("href")).toBe("/items/episode-1");
     expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-title")?.getAttribute("href")).toBe("/items/episode-1");
-    expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-resume")?.getAttribute("href")).toBe("/watch/episode-1");
+    expect(cards[0]?.querySelector<HTMLAnchorElement>(".lux-history-resume")?.getAttribute("href")).toBe("/items/episode-1");
     expect(cards[0]?.querySelector(".lux-history-resume")?.textContent).toContain("继续播放");
     expect(cards[0]?.querySelector<HTMLElement>(".lux-history-progress span")?.style.width).toBe("50%");
 

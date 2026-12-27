@@ -62,7 +62,7 @@ describe("admin mobile navigation", () => {
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const links = [...container.querySelectorAll(".lux-admin-more-sheet a")].map((el) => el.textContent);
-    expect(links).toEqual(["用户与权限", "任务与日志", "服务器设置", "转码", "更新日志"]);
+    expect(links).toEqual(["用户与权限", "任务与日志", "服务器设置", "更新日志"]);
 
     act(() => container.querySelector<HTMLAnchorElement>(".lux-admin-more-sheet a")!.click());
     expect(container.querySelector(".lux-admin-more-sheet")).toBeNull();

@@ -210,7 +210,7 @@ function ContinueWatchingCard({
   const accessibleLabel = `继续播放 ${title}，${subtitle}${remaining ? `，还剩 ${remaining}` : ""}${recency ? `，${recency}` : ""}`;
   return (
     <div className="lux-continue-card-shell">
-      <Link className="lux-continue-card" to={`/watch/${item.id}`} aria-label={accessibleLabel}>
+      <Link className="lux-continue-card" to={`/items/${item.id}`} aria-label={accessibleLabel}>
         <div className="lux-media-art">
           {showImage ? (
             <img

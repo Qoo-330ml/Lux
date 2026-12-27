@@ -37,7 +37,8 @@ test("failed lazy imports show a reload path instead of leaving a blank page", (
 });
 
 test("lazy user routes use a page fallback inside the persistent shell", () => {
-  assert.match(appSource, /<Route path="watch\/\:itemId" element={<PlayerPage \/>} \/>/);
+  assert.doesNotMatch(appSource, /path="watch\/\:itemId"/);
+  assert.doesNotMatch(appSource, /path="transcoding"/);
   assert.match(appSource, /<Route path="libraries" element={<SuspensePage><LibrariesPage \/><\/SuspensePage>} \/>/);
   assert.match(appSource, /<Route path="libraries\/\:libraryId" element={<SuspensePage><LibraryPage serverName=\{serverName\} \/><\/SuspensePage>} \/>/);
   assert.match(appSource, /<Route path="favorites" element={<SuspensePage><FavoritesPage \/><\/SuspensePage>} \/>/);
@@ -58,18 +59,13 @@ test("admin child pages suspend inside the admin content area", () => {
   assert.match(stylesSource, /\.lux-admin-page-skeleton\s*\{/);
 });
 
-test("auth flows, split admin user pages, remote MKV caption reader, and wasm precompression are optimized", async () => {
+test("auth flows, split admin user pages, and asset precompression are optimized", async () => {
   assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/LoginPage"\)\.then/);
   assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/SetupPage"\)\.then/);
   assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/RegisterPage"\)\.then/);
   assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/auth\/AcceptInvitationPage"\)\.then/);
   assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/admin\/user-management\/detail\/AdminUserDetailPage"\)\.then/);
   assert.match(appSource, /lazy\(\(\) => import\("\.\.\/features\/admin\/user-management\/settings\/AdminUserSettingsPage"\)\.then/);
-
-  const captionReaderPath = resolve(dirname(fileURLToPath(import.meta.url)), "../src/features/player/useRuntimeCaptionReader.ts");
-  const captionReaderSource = await readFile(captionReaderPath, "utf8");
-  assert.doesNotMatch(captionReaderSource, /^import\s+\{\s*RemoteMkvCaptionReader\s*\}\s+from/m);
-  assert.match(captionReaderSource, /import\("\.\/remote-mkv-caption-reader"\)/);
 
   const buildWebPath = resolve(dirname(fileURLToPath(import.meta.url)), "../scripts/build-web.mjs");
   const buildWebSource = await readFile(buildWebPath, "utf8");

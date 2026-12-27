@@ -19,7 +19,6 @@ import { RealtimeConnectionContext, type RealtimeConnectionState } from "../src/
 import { AdminDashboardPage } from "../src/features/admin/AdminDashboardPage";
 import { AdminLibraryDeletionPanel } from "../src/features/admin/AdminLibraryDeletionPanel";
 import { AdminOperationsPage } from "../src/features/admin/AdminOperationsPage";
-import { AdminTranscodingPage } from "../src/features/admin/AdminTranscodingPage";
 import { AdminUserContentIndexStatus } from "../src/features/admin/user-management/detail/ContentIndexStatus";
 import { api } from "../src/lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../src/lib/api/query-keys";
@@ -276,16 +275,6 @@ describe("admin fallback polling", () => {
     act(() => vi.advanceTimersByTime(250));
     await act(async () => await Promise.resolve());
     expect(activity).toHaveBeenCalledTimes(calls);
-  });
-
-  it("leaves the transcoding session polling at two seconds when connected", () => {
-    vi.spyOn(api, "adminSettings").mockReturnValue(new Promise(() => {}));
-    vi.spyOn(api, "adminTranscodingSessions").mockReturnValue(new Promise(() => {}));
-    vi.spyOn(api, "adminTranscodingHistory").mockReturnValue(new Promise(() => {}));
-    renderPage(<AdminTranscodingPage />, { connection: true });
-    act(() => socket().ready());
-
-    expect(intervalOf(queryKeys.adminTranscodingSessions)).toBe(2_000);
   });
 
   it("leaves the library deletion jobs polling unchanged when connected", async () => {

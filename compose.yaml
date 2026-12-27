@@ -10,7 +10,6 @@ services:
       LUX_DB_MAX_CONNECTIONS: ${LUX_DB_MAX_CONNECTIONS-}
       LUX_SCAN_CONCURRENCY: ${LUX_SCAN_CONCURRENCY:-4}
       LUX_PROBE_CONCURRENCY: ${LUX_PROBE_CONCURRENCY-}
-      LUX_FFMPEG_CONCURRENCY: ${LUX_FFMPEG_CONCURRENCY:-2}
       LUX_BACKGROUND_CPU_BUDGET: ${LUX_BACKGROUND_CPU_BUDGET-}
       LUX_DISCOVERY_BIND_ADDR: ${LUX_DISCOVERY_BIND_ADDR:-0.0.0.0:7359}
       LUX_DISCOVERY_ADVERTISE_URL: ${LUX_DISCOVERY_ADVERTISE_URL-}
@@ -20,15 +19,7 @@ services:
     volumes:
       - ./config:/config:rw
       - ./media:/media:rw
-    # 服务端 GPU 转码需要把设备映射进容器，按平台取消对应注释后重启容器：
-    #
-    # Intel / AMD（VAAPI、QSV）：先确认宿主机存在 /dev/dri/renderD128，再映射整个 /dev/dri。
-    # devices:
-    #   - /dev/dri:/dev/dri
-    #
-    # NVIDIA（NVENC）：宿主机需安装驱动与 nvidia-container-toolkit，并为该服务启用 GPU。
-    # gpus: all
-    # runtime: nvidia
+      - ./strm:/strm:rw
     restart: unless-stopped
 
   postgres:

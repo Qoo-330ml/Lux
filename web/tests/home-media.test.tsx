@@ -77,7 +77,7 @@ describe("ContinueWatchingRail", () => {
     expect(container.querySelector("h2")?.textContent).toBe("继续观看");
     expect(container.querySelector(".lux-horizontal-scroll-viewport")).not.toBeNull();
     expect(container.querySelector<HTMLAnchorElement>(".lux-continue-card")?.getAttribute("href")).toBe(
-      "/watch/episode-1",
+      "/items/episode-1",
     );
     expect(container.querySelector(".lux-continue-card .lux-rating")?.textContent).toBe("8.4");
     expect(container.querySelector(".lux-continue-card img")?.getAttribute("src"))
@@ -209,7 +209,7 @@ describe("ContinueWatchingRail", () => {
     });
 
     const card = container.querySelector<HTMLAnchorElement>(".lux-continue-card");
-    expect(card?.getAttribute("href")).toBe("/watch/video-continue");
+    expect(card?.getAttribute("href")).toBe("/items/video-continue");
     expect(card?.querySelector(".lux-continue-copy small")?.textContent).toContain("其他视频");
     expect(card?.querySelector(".lux-progress span")?.getAttribute("style")).toContain("width: 40%");
   });

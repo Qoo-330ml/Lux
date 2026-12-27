@@ -159,6 +159,7 @@ pub struct ChapterDetectionService {
     plugins: PluginService,
     ffmpeg_binary: PathBuf,
     ffmpeg_timeout: Duration,
+    ffmpeg_disabled: bool,
     remote_rate_limits: Arc<tokio::sync::RwLock<HashMap<String, i64>>>,
     remote_lookup_locks: crate::application::keyed_lock::KeyedAsyncLocks<String>,
     cancellations: CancelRegistry,
@@ -171,6 +172,8 @@ impl ChapterDetectionService {
             plugins,
             ffmpeg_binary: crate::config::ffmpeg_executable_path(),
             ffmpeg_timeout: FFMPEG_TIMEOUT,
+            // Zero-FFmpeg build: local chromaprint fingerprinting is disabled; use Hexgate MediaSegments / remote plugins instead.
+            ffmpeg_disabled: true,
             remote_rate_limits: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remote_lookup_locks: crate::application::keyed_lock::KeyedAsyncLocks::new(),
             cancellations: CancelRegistry::new(),
@@ -248,6 +251,7 @@ impl ChapterDetectionService {
     pub fn with_ffmpeg(mut self, binary: impl Into<PathBuf>, timeout: Duration) -> Self {
         self.ffmpeg_binary = binary.into();
         self.ffmpeg_timeout = timeout;
+        self.ffmpeg_disabled = false;
         self
     }
 
@@ -1129,6 +1133,12 @@ impl ChapterDetectionService {
         start_ticks: i64,
         duration_ticks: i64,
     ) -> Result<Vec<u8>, FingerprintError> {
+        if self.ffmpeg_disabled {
+            return Err(FingerprintError::ProcessIo(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ffmpeg fingerprinting is disabled in zero-ffmpeg build",
+            )));
+        }
         let binary = self.ffmpeg_binary.clone();
         let args = build_ffmpeg_fingerprint_args(path, start_ticks, duration_ticks);
         let child_timeout = self.ffmpeg_timeout;

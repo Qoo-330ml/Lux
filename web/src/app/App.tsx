@@ -20,7 +20,6 @@ import {
   loadAdminOperationsPage,
   loadAdminPluginsPage,
   loadAdminSettingsPage,
-  loadAdminTranscodingPage,
   loadAdminUsersPage,
 } from "../features/admin/admin-navigation";
 import { LuxButton } from "../components/ui";
@@ -37,7 +36,6 @@ const WatchHistoryPage = lazy(() => import("../features/history/WatchHistoryPage
 const MediaDetailPage = lazy(() => import("../features/detail/MediaDetailPage").then(({ MediaDetailPage }) => ({ default: MediaDetailPage })));
 const CollectionDetailPage = lazy(() => import("../features/detail/CollectionDetailPage").then(({ CollectionDetailPage }) => ({ default: CollectionDetailPage })));
 const PersonDetailPage = lazy(() => import("../features/detail/PersonDetailPage").then(({ PersonDetailPage }) => ({ default: PersonDetailPage })));
-const PlayerPage = lazy(() => import("../features/player/PlayerPage").then(({ PlayerPage }) => ({ default: PlayerPage })));
 const AccountPage = lazy(() => import("../features/account/AccountPage").then(({ AccountPage }) => ({ default: AccountPage })));
 const AdminLayout = lazy(() => import("../features/admin/AdminLayout").then(({ AdminLayout }) => ({ default: AdminLayout })));
 const AdminDashboardPage = lazy(loadAdminDashboardPage);
@@ -47,7 +45,6 @@ const AdminNotificationsPage = lazy(loadAdminNotificationsPage);
 const AdminUsersPage = lazy(loadAdminUsersPage);
 const AdminOperationsPage = lazy(loadAdminOperationsPage);
 const AdminSettingsPage = lazy(loadAdminSettingsPage);
-const AdminTranscodingPage = lazy(loadAdminTranscodingPage);
 const AdminChangelogPage = lazy(loadAdminChangelogPage);
 const AdminUserDetailPage = lazy(() => import("../features/admin/user-management/detail/AdminUserDetailPage").then(({ AdminUserDetailPage }) => ({ default: AdminUserDetailPage })));
 const AdminUserSettingsPage = lazy(() => import("../features/admin/user-management/settings/AdminUserSettingsPage").then(({ AdminUserSettingsPage }) => ({ default: AdminUserSettingsPage })));
@@ -219,7 +216,6 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
     <RouteErrorBoundary resetKey={`${location.key}:${location.pathname}:${location.search}`}>
       <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
         <Routes>
-          <Route path="watch/:itemId" element={<PlayerPage />} />
           <Route element={<LuxShell user={user} serverName={serverName} />}>
             <Route index element={<HomePage user={user} />} />
             <Route path="libraries" element={<SuspensePage><LibrariesPage /></SuspensePage>} />
@@ -245,7 +241,6 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
               <Route path="users/:userId" element={<AdminUserDetailPage />} />
               <Route path="jobs" element={<AdminOperationsPage />} />
               <Route path="settings" element={<AdminSettingsPage />} />
-              <Route path="transcoding" element={<AdminTranscodingPage />} />
               <Route path="changelog" element={<AdminChangelogPage />} />
             </Route>
           </Route>
