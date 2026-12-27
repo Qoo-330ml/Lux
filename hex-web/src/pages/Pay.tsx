@@ -663,9 +663,17 @@ export default function PayPage() {
               onClick={handleBackToCatalog}
               className="flex items-center gap-2.5 text-foreground cursor-pointer"
             >
-              <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
-                <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
-              </span>
+              {isUnifiedLuxSpa() ? (
+                <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-foreground text-background shadow-xs">
+                  <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
+                    <path d="M8.2 5.4a1.2 1.2 0 0 1 1.82-1.03l10.2 6.2a1.2 1.2 0 0 1 0 2.06l-10.2 6.2A1.2 1.2 0 0 1 8.2 17.8V5.4Z" />
+                  </svg>
+                </span>
+              ) : (
+                <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
+                  <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
+                </span>
+              )}
               <span className="text-[15px] font-bold tracking-[-0.025em]">{isUnifiedLuxSpa() ? "Lux" : "Hexgate"}</span>
               <span className="hidden sm:inline text-xs text-muted-foreground border-l border-border pl-2.5">
                 会员自助服务

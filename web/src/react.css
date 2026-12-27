@@ -1,4 +1,4 @@
-@layer base, theme, utilities;
+@layer theme, base, components, utilities;
 @import "./styles/reset.css";
 @import "./lux-fonts.css";
 @import "./styles/01-tokens.css";

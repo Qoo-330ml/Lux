@@ -1,3 +1,4 @@
+@layer theme, base, components, utilities;
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
 @custom-variant dark (&:where(html:not([data-lux-theme="light"]), html:not([data-lux-theme="light"]) *));
@@ -137,9 +138,9 @@
   --color-card-foreground: var(--lux-text, #1c1c1e);
   --color-popover: #ffffff;
   --color-popover-foreground: var(--lux-text, #1c1c1e);
-  --color-secondary: #f2f2f7;
+  --color-secondary: var(--lux-bg-pill, rgba(118, 118, 128, 0.12));
   --color-secondary-foreground: var(--lux-text, #1c1c1e);
-  --color-muted: #f2f2f7;
+  --color-muted: rgba(118, 118, 128, 0.08);
   --color-muted-foreground: var(--lux-muted, #515156);
   --color-accent: color-mix(in srgb, var(--hg-brand-accent) 11%, transparent);
   --color-accent-foreground: var(--hg-brand-accent);
@@ -195,6 +196,22 @@ html[data-lux-accent="mint"] {
   --hg-brand-accent-fg: var(--lux-accent-foreground, #ffffff);
 }
 
+/* Neutralize Lux bare form defaults inside Hexgate stages so Tailwind Input/Select/Search classes win cleanly */
+@layer base {
+  .lux-hex-stage :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea) {
+    width: auto;
+    min-height: 0;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .lux-hex-stage :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea):focus {
+    box-shadow: none;
+  }
+}
+
 /* Scoped Hexgate stage container inside LuxShell */
 .lux-hex-stage {
   color: var(--color-foreground);
@@ -207,12 +224,30 @@ html[data-lux-accent="mint"] {
   border-color: var(--color-border);
 }
 
-/* Portal page padding inside LuxShell main area */
-.lux-portal-page {
+/* Portal page padding & grouped canvas inside LuxShell main area */
+.lux-hex-stage.is-portal {
   width: 100%;
-  max-width: 1180px;
-  margin: 0 auto;
-  padding: calc(var(--lux-header-height, 52px) + 18px) clamp(16px, 3vw, 34px) 72px;
+  min-height: 100dvh;
+  background: var(--lux-canvas-grouped);
+  padding: var(--lux-page-top, 64px) clamp(20px, 3.6vw, 44px) 72px;
+}
+
+.lux-hex-stage.is-portal > * {
+  width: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+}
+
+@media (max-width: 900px) {
+  .lux-hex-stage.is-portal {
+    padding: calc(var(--lux-header-height, 56px) + 18px) 16px calc(96px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+:root[data-lux-theme="light"] .lux-hex-stage [data-ui-slot="card"],
+:root[data-lux-theme="light"] .lux-hex-stage .hg-inset-group,
+:root[data-lux-theme="light"] .lux-hex-stage.is-portal .bg-card {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.045);
 }
 
 .tabular-nums {
@@ -231,7 +266,7 @@ html[data-lux-accent="mint"] {
 }
 
 .hg-page-title {
-  font-size: clamp(1.7rem, 2.6vw, 2.05rem);
+  font-size: clamp(1.65rem, 2.5vw, 2.125rem);
   font-weight: 780;
   line-height: 1.12;
   letter-spacing: -0.032em;
@@ -358,21 +393,21 @@ html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="empty-state
   box-shadow: none;
 }
 
-.hg-settings-stage [data-ui-slot="segmented-control"] {
+.lux-hex-stage [data-ui-slot="segmented-control"] {
   background-color: var(--lux-bg-pill, rgba(118, 118, 128, 0.24));
 }
 
-.hg-settings-stage [data-ui-slot="input"] {
+.lux-hex-stage [data-ui-slot="input"] {
   background-color: var(--lux-input-bg, rgba(118, 118, 128, 0.22));
   border-color: transparent;
 }
 
-.hg-settings-stage [data-ui-slot="input"]:focus-visible {
+.lux-hex-stage [data-ui-slot="input"]:focus-visible {
   background-color: var(--lux-surface-raised, #2c2c2e);
   border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
 }
 
-html[data-lux-theme="light"] .hg-settings-stage [data-ui-slot="input"]:focus-visible {
+html[data-lux-theme="light"] .lux-hex-stage [data-ui-slot="input"]:focus-visible {
   background-color: #ffffff;
 }
 
@@ -479,62 +514,4 @@ html[data-lux-theme="light"] .hg-settings-stage [data-ui-slot="input"]:focus-vis
   .hg-cv-card {
     contain: layout style paint;
   }
-}
-
-/* =========================================================
-   Unified Lux Host Stage Framing
-   ========================================================= */
-.lux-hex-stage {
-  color: var(--color-foreground);
-  font-family: inherit;
-  min-width: 0;
-}
-
-.lux-hex-stage.is-portal {
-  margin: 0 auto;
-  max-width: 1120px;
-  padding: 20px clamp(16px, 3vw, 32px) 64px;
-}
-
-.lux-admin-hex-switch {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 999px;
-  background: var(--lux-bg-pill);
-  margin-bottom: 18px;
-}
-
-.lux-admin-hex-switch-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--lux-muted);
-  font-size: 0.82rem;
-  font-weight: 560;
-  cursor: pointer;
-  transition: color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
-}
-
-.lux-admin-hex-switch-btn:hover {
-  color: var(--lux-text);
-  background: color-mix(in srgb, var(--lux-text) 6%, transparent);
-}
-
-.lux-admin-hex-switch-btn.is-active {
-  color: var(--lux-text);
-  background: var(--lux-canvas-card);
-  font-weight: 650;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
-}
-
-html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
 }

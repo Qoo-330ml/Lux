@@ -136,9 +136,9 @@ export function AccountPoolToolbar({
               variant="secondary"
               size="xs"
               onClick={onOpenSimulator}
-              className="h-8 rounded-full bg-primary/12 px-3 text-[12px] font-medium text-primary hover:bg-primary/18"
+              className="h-8 rounded-full px-3 text-[12px] font-medium"
             >
-              <Play className="h-3 w-3" />
+              <Play className="h-3 w-3 text-primary" />
               路由模拟
             </Button>
             <Button

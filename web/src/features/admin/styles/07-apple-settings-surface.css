@@ -187,7 +187,7 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 3px;
   margin-bottom: 20px;
   padding: 4px;
   border-radius: 999px;
@@ -205,12 +205,12 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 13px;
+  gap: 5px;
+  min-height: 31px;
+  padding: 0 10px;
   border-radius: 999px;
   color: var(--lux-muted);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 560;
   text-decoration: none;
   white-space: nowrap;
@@ -280,6 +280,50 @@ html[data-lux-theme="light"] .lux-admin-subnav-link.is-active {
 
 html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+}
+
+.lux-admin-hex-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--lux-hairline);
+}
+
+.lux-admin-hex-subtab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--lux-muted);
+  font-size: 0.84rem;
+  font-weight: 560;
+  cursor: pointer;
+  transition: color 0.16s ease;
+}
+
+.lux-admin-hex-subtab:hover {
+  color: var(--lux-text);
+}
+
+.lux-admin-hex-subtab.is-active {
+  color: var(--lux-text);
+  font-weight: 650;
+}
+
+.lux-admin-hex-subtab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--lux-accent);
 }
 
 /* ==================== Apple Podcasts v3 Admin KPI Grid ==================== */

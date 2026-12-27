@@ -42,6 +42,7 @@ function EventSelector({
   onChange: (events: string[]) => void
 }) {
   const selected = value ?? []
+  const validSelectedCount = options.filter(event => selected.includes(event.key)).length
   const toggleEvent = (key: string) => {
     if (selected.includes(key)) {
       onChange(selected.filter(item => item !== key))
@@ -55,7 +56,7 @@ function EventSelector({
       <div className="flex items-center justify-between gap-2">
         <Label>{label}</Label>
         <span className="text-[11.5px] text-muted-foreground tabular-nums">
-          已选 {selected.length} / {options.length}
+          已选 {validSelectedCount} / {options.length}
         </span>
       </div>
       <div className="flex flex-wrap gap-2">
@@ -115,7 +116,7 @@ export function NotificationConfigSection({
 }: NotificationConfigSectionProps) {
   const [testingNotification, setTestingNotification] = useState(false)
   const [notificationTest, setNotificationTest] = useState({
-    title: "Hexgate 测试通知",
+    title: "测试通知",
     content: "通知通道配置成功",
   })
 
@@ -299,7 +300,7 @@ export function NotificationConfigSection({
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <h4 className="text-sm font-medium">邀请邮件 SMTP</h4>
-              <p className="mt-0.5 text-xs text-muted-foreground">仅用于向新用户发送 Emby 邀请链接，未启用时自动收起</p>
+              <p className="mt-0.5 text-xs text-muted-foreground">仅用于向新用户发送邀请注册链接，未启用时自动收起</p>
             </div>
             <label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-sm">
               <Switch checked={config.notification.email?.enabled ?? false} onCheckedChange={v => updateEmailNotification("enabled", v)} />

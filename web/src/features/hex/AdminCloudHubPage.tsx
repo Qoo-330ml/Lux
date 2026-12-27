@@ -52,12 +52,12 @@ export function AdminCloudHubPage() {
         </div>
       </header>
 
-      <div className="lux-admin-hex-switch" role="tablist" aria-label="云盘与管线分区">
+      <div className="lux-admin-hex-subtabs" role="tablist" aria-label="云盘与管线分区">
         <button
           type="button"
           role="tab"
           aria-selected={section === "storage"}
-          className={section === "storage" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          className={section === "storage" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
           onClick={() => switchSection("storage")}
         >
           <Cloud size={14} aria-hidden="true" />
@@ -67,7 +67,7 @@ export function AdminCloudHubPage() {
           type="button"
           role="tab"
           aria-selected={section === "pipeline"}
-          className={section === "pipeline" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          className={section === "pipeline" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
           onClick={() => switchSection("pipeline")}
         >
           <Workflow size={14} aria-hidden="true" />
@@ -77,7 +77,7 @@ export function AdminCloudHubPage() {
           type="button"
           role="tab"
           aria-selected={section === "downloaders"}
-          className={section === "downloaders" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          className={section === "downloaders" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
           onClick={() => switchSection("downloaders")}
         >
           <Download size={14} aria-hidden="true" />

@@ -521,24 +521,39 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
   return (
     <div className={embeddedInLuxShell ? "text-foreground flex flex-col" : "min-h-dvh bg-background text-foreground flex flex-col"}>
       {embeddedInLuxShell ? (
-        <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="hg-page-title">会员与积分</h1>
-            <p className="mt-1 text-[13px] text-muted-foreground">
-              每日签到、积分商城兑换、邀请返利与订单查询
+        <header className="mb-6 flex flex-wrap items-end justify-between gap-4 pb-4 border-b border-border">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="hg-page-title">会员与积分</h1>
+              {profile && (
+                profile.ban.active ? (
+                  <Badge variant="destructive">已封禁</Badge>
+                ) : profile.never_expires ? (
+                  <Badge variant="success">永久有效</Badge>
+                ) : profile.is_expired ? (
+                  <Badge variant="warning">已到期</Badge>
+                ) : (
+                  <Badge variant="primary">会员有效</Badge>
+                )
+              )}
+            </div>
+            <p className="mt-1.5 text-[13.5px] text-muted-foreground">
+              {profile
+                ? `${profile.display_name || profile.emby_user_name} (@${profile.emby_user_name}) · 每日签到、积分商城兑换、邀请返利与订单查询`
+                : "每日签到、积分商城兑换、邀请返利与订单查询"}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {profile && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium">
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium">
                 <Coins className="h-3.5 w-3.5 text-warning" />
-                <span className="font-mono font-semibold">{profile.granules}</span>
+                <span className="font-semibold tabular-nums">{profile.granules}</span>
                 <span className="text-muted-foreground">积分</span>
               </span>
             )}
             <Link
               to="/pay"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
             >
               <CreditCard className="h-3.5 w-3.5 text-primary" />
               会员购买
@@ -751,41 +766,18 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
           </section>
         ) : profile ? (
           /* AUTHENTICATED PORTAL SHELL */
-          <div className="grid gap-6 md:grid-cols-[220px_minmax(0,1fr)] items-start">
-            {/* Left Sidebar */}
-            <aside aria-label="个人中心导航" className="md:sticky md:top-20 space-y-4">
-              <div className="hidden md:block rounded-[18px] border border-border bg-card p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="truncate text-[15px] font-bold tracking-[-0.02em]">
-                      {profile.display_name || profile.emby_user_name}
-                    </div>
-                    <div className="truncate font-mono text-xs text-muted-foreground">
-                      @{profile.emby_user_name}
-                    </div>
-                  </div>
-                  {profile.ban.active ? (
-                    <Badge variant="destructive">已封禁</Badge>
-                  ) : profile.never_expires ? (
-                    <Badge variant="success">永久</Badge>
-                  ) : profile.is_expired ? (
-                    <Badge variant="warning">已到期</Badge>
-                  ) : (
-                    <Badge variant="primary">有效</Badge>
-                  )}
-                </div>
-                {(profile.groups ?? []).length > 0 && (
-                  <div className="mt-2.5 flex flex-wrap gap-1">
-                    {(profile.groups ?? []).map(g => (
-                      <Badge key={g.id} variant="outline" className="text-[11px]">
-                        {g.name}
-                      </Badge>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <nav className="flex gap-2 overflow-x-auto pb-1 md:flex-col md:gap-1 md:overflow-visible">
+          <div
+            className={
+              embeddedInLuxShell
+                ? "space-y-5"
+                : "grid gap-6 md:grid-cols-[220px_minmax(0,1fr)] items-start"
+            }
+          >
+            {embeddedInLuxShell ? (
+              <nav
+                aria-label="个人中心导航"
+                className="flex items-center gap-1 overflow-x-auto rounded-full bg-secondary/80 p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden w-fit max-w-full"
+              >
                 {NAV_ITEMS.map(item => {
                   const Icon = item.icon
                   const active = activeTab === item.id
@@ -796,19 +788,77 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                       onClick={() => setActiveTab(item.id)}
                       aria-current={active ? "page" : undefined}
                       className={cn(
-                        "flex shrink-0 items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-[13.5px] transition-colors cursor-pointer",
+                        "flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[13px] transition-all cursor-pointer",
                         active
-                          ? "bg-primary text-primary-foreground font-semibold shadow-xs"
-                          : "bg-card text-muted-foreground hover:bg-secondary hover:text-foreground border border-border md:border-transparent md:bg-transparent"
+                          ? "bg-card text-foreground font-semibold shadow-xs"
+                          : "text-muted-foreground hover:text-foreground"
                       )}
                     >
-                      <Icon className="h-4 w-4 shrink-0" />
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
                       <span>{item.label}</span>
                     </button>
                   )
                 })}
               </nav>
-            </aside>
+            ) : (
+              /* Left Sidebar (standalone mode only) */
+              <aside aria-label="个人中心导航" className="md:sticky md:top-20 space-y-4">
+                <div className="hidden md:block rounded-[18px] border border-border bg-card p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-[15px] font-bold tracking-[-0.02em]">
+                        {profile.display_name || profile.emby_user_name}
+                      </div>
+                      <div className="truncate font-mono text-xs text-muted-foreground">
+                        @{profile.emby_user_name}
+                      </div>
+                    </div>
+                    {profile.ban.active ? (
+                      <Badge variant="destructive">已封禁</Badge>
+                    ) : profile.never_expires ? (
+                      <Badge variant="success">永久</Badge>
+                    ) : profile.is_expired ? (
+                      <Badge variant="warning">已到期</Badge>
+                    ) : (
+                      <Badge variant="primary">有效</Badge>
+                    )}
+                  </div>
+                  {(profile.groups ?? []).length > 0 && (
+                    <div className="mt-2.5 flex flex-wrap gap-1">
+                      {(profile.groups ?? []).map(g => (
+                        <Badge key={g.id} variant="outline" className="text-[11px]">
+                          {g.name}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <nav className="flex gap-2 overflow-x-auto pb-1 md:flex-col md:gap-1 md:overflow-visible">
+                  {NAV_ITEMS.map(item => {
+                    const Icon = item.icon
+                    const active = activeTab === item.id
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setActiveTab(item.id)}
+                        aria-current={active ? "page" : undefined}
+                        className={cn(
+                          "flex shrink-0 items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-[13.5px] transition-colors cursor-pointer",
+                          active
+                            ? "bg-primary text-primary-foreground font-semibold shadow-xs"
+                            : "bg-card text-muted-foreground hover:bg-secondary hover:text-foreground border border-border md:border-transparent md:bg-transparent"
+                        )}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </button>
+                    )
+                  })}
+                </nav>
+              </aside>
+            )}
 
             {/* Right Main Content */}
             <div className="min-w-0 space-y-5">

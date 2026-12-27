@@ -317,8 +317,8 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
               </div>
           ) : (
               <div className="overflow-x-auto rounded-lg border border-border/60">
-                <div className="min-w-[940px]">
-                  <div className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] gap-3 bg-muted/45 px-3 py-2 text-xs font-medium text-muted-foreground">
+                <div className="min-w-[980px]">
+                  <div className="grid grid-cols-[minmax(13.5rem,1.35fr)_minmax(11.5rem,1.15fr)_minmax(10rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)] gap-3 bg-muted/45 px-3 py-2 text-xs font-medium text-muted-foreground">
                     <div>用户</div>
                     <div>媒体</div>
                     <div>进度</div>
@@ -337,7 +337,7 @@ export default function ActivityPanel({ visible, embyUsers, ref }: ActivityPanel
                   const progress = Math.min(100, Math.max(0, Math.round(record.last_progress_percent || 0)))
                   const ended = Boolean(record.ended_at)
                   return (
-                    <div key={record.id} className="grid grid-cols-[minmax(10.5rem,1.1fr)_minmax(13rem,1.25fr)_minmax(10.5rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(7.5rem,.75fr)] items-center gap-3 border-t border-border/60 px-3 py-3 transition-colors hover:bg-background/55">
+                    <div key={record.id} className="grid grid-cols-[minmax(13.5rem,1.35fr)_minmax(11.5rem,1.15fr)_minmax(10rem,1fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)_minmax(8.5rem,.85fr)] items-center gap-3 border-t border-border/60 px-3 py-3 transition-colors hover:bg-background/55">
                       <div className="flex min-w-0 items-center gap-2">
                         <PlaybackUserAvatar userName={userName} avatarURL={user?.avatar_url} />
                         <div className="min-w-0">

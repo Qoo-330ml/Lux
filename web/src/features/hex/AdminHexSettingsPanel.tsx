@@ -28,12 +28,12 @@ export function AdminHexSettingsPanel() {
 
   return (
     <div className="lux-admin-hex-settings-wrap">
-      <div className="lux-admin-hex-switch" role="tablist" aria-label="云盘与扩展设置分区">
+      <div className="lux-admin-hex-subtabs" role="tablist" aria-label="云盘与扩展设置分区">
         <button
           type="button"
           role="tab"
           aria-selected={section === "general"}
-          className={section === "general" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          className={section === "general" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
           onClick={() => selectSection("general")}
         >
           <Globe size={14} aria-hidden="true" />
@@ -43,7 +43,7 @@ export function AdminHexSettingsPanel() {
           type="button"
           role="tab"
           aria-selected={section === "notify"}
-          className={section === "notify" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          className={section === "notify" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
           onClick={() => selectSection("notify")}
         >
           <Bell size={14} aria-hidden="true" />
@@ -53,7 +53,7 @@ export function AdminHexSettingsPanel() {
           type="button"
           role="tab"
           aria-selected={section === "extensions"}
-          className={section === "extensions" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          className={section === "extensions" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
           onClick={() => selectSection("extensions")}
         >
           <Puzzle size={14} aria-hidden="true" />

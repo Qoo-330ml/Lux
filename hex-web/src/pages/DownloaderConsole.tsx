@@ -431,7 +431,7 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
         {pageHeader}
         <EmptyState
           title="尚未配置下载器"
-          description="先在「实例与硬链」中添加 qBittorrent 或 Transmission 实例，即可在 Hexgate 内直接管理所有种子任务"
+          description="先在「实例与硬链」中添加 qBittorrent 或 Transmission 实例，即可在此直接管理所有种子任务"
         >
           <Button size="sm" className="rounded-full" onClick={() => setViewTab("config")}>
             <Plus className="mr-1.5 h-3.5 w-3.5" />

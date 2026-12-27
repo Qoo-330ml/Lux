@@ -103,10 +103,15 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   return (
     <div className="space-y-4">
       {/* Apple Podcasts Frameless Header */}
-      <header className="flex items-center justify-between gap-3">
-        <h1 className="hg-page-title shrink-0">
-          资源订阅
-        </h1>
+      <header className="flex flex-wrap items-end justify-between gap-3 pb-4 border-b border-border">
+        <div>
+          <h1 className="hg-page-title shrink-0">
+            资源订阅
+          </h1>
+          <p className="mt-1.5 text-[13.5px] text-muted-foreground">
+            管理剧集与电影追更、更新日历、候选池及自动化下载规则。
+          </p>
+        </div>
 
         <div className="flex shrink-0 items-center gap-2">
           <Button

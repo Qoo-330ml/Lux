@@ -117,7 +117,7 @@ export function SubscriptionsListToolbar({
             onChange={e => onLocalQueryChange(e.target.value)}
           />
           <select
-            className="h-8 shrink-0 rounded-xl border border-input bg-[hsl(var(--bg-input))] px-2 text-xs text-foreground outline-none transition-colors hover:border-[var(--hg-hairline-strong)] focus:border-primary"
+            className="h-8 shrink-0 rounded-[10px] border border-transparent bg-secondary px-2.5 text-xs font-medium text-foreground outline-none transition-colors hover:bg-[var(--color-surface-hover)] focus:border-primary"
             value={sortMode}
             onChange={e => onSortModeChange(e.target.value as SortMode)}
           >
@@ -126,7 +126,8 @@ export function SubscriptionsListToolbar({
             <option value="progress">完成度</option>
           </select>
           <div
-            className="inline-flex h-8 shrink-0 items-center rounded-xl border border-border bg-card p-0.5"
+            data-ui-slot="segmented-control"
+            className="inline-flex h-8 shrink-0 items-center rounded-[10px] bg-secondary p-[3px] gap-0.5"
             role="group"
             aria-label="视图切换"
           >
@@ -134,9 +135,9 @@ export function SubscriptionsListToolbar({
               type="button"
               onClick={() => onViewModeChange("poster")}
               className={cn(
-                "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-1.5 text-[11.5px] font-medium transition-all cursor-pointer",
+                "inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
                 viewMode === "poster"
-                  ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
+                  ? "bg-white dark:bg-[#3a3a3c] text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
               title="海报墙视图"
@@ -147,9 +148,9 @@ export function SubscriptionsListToolbar({
               type="button"
               onClick={() => onViewModeChange("card")}
               className={cn(
-                "inline-flex h-6.5 items-center gap-1 rounded-[9px] px-1.5 text-[11.5px] font-medium transition-all cursor-pointer",
+                "inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
                 viewMode === "card"
-                  ? "bg-[hsl(var(--bg-card-elevated))] text-foreground shadow-xs"
+                  ? "bg-white dark:bg-[#3a3a3c] text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
                   : "text-muted-foreground hover:text-foreground",
               )}
               title="详情卡视图"

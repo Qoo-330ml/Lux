@@ -278,23 +278,30 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
   return (
     <div className="space-y-5">
       {/* Header Bar */}
-      <header className="flex flex-col gap-3">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-          <div className="flex flex-wrap items-center gap-2.5">
-            {!embedded && (
-              <h1 className="hg-page-title">
-                支付与积分
-              </h1>
-            )}
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
+            <SegmentedControl<AdminTab>
+              value={tab}
+              onChange={setTab}
+              options={[
+                { value: "overview", label: "概览统计" },
+                { value: "products", label: "套餐商品" },
+                { value: "orders", label: "订单流水" },
+                { value: "points", label: "积分运营" },
+                { value: "reconcile", label: "对账与上线" },
+                { value: "settings", label: "通道与风控" },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
             {settingsSummary && (
               <Badge variant={settingsSummary.enabled ? "success" : "warning"}>
                 {settingsSummary.enabled ? "收款已开启" : "收款已关闭"}
               </Badge>
             )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button type="button" variant="secondary" size="sm" className="rounded-full" onClick={() => void handleCopyPayLink()}>
+            <Button type="button" variant="secondary" size="sm" className="h-8 rounded-full text-xs" onClick={() => void handleCopyPayLink()}>
               {copiedPayUrl ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
               复制 /pay 链接
             </Button>
@@ -318,22 +325,62 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
             </a>
           </div>
         </div>
+      ) : (
+        <header className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="hg-page-title">
+                支付与积分
+              </h1>
+              {settingsSummary && (
+                <Badge variant={settingsSummary.enabled ? "success" : "warning"}>
+                  {settingsSummary.enabled ? "收款已开启" : "收款已关闭"}
+                </Badge>
+              )}
+            </div>
 
-        <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
-          <SegmentedControl<AdminTab>
-            value={tab}
-            onChange={setTab}
-            options={[
-              { value: "overview", label: "概览统计" },
-              { value: "products", label: "套餐商品" },
-              { value: "orders", label: "订单流水" },
-              { value: "points", label: "积分运营" },
-              { value: "reconcile", label: "对账与上线" },
-              { value: "settings", label: "通道与风控" },
-            ]}
-          />
-        </div>
-      </header>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button type="button" variant="secondary" size="sm" className="rounded-full" onClick={() => void handleCopyPayLink()}>
+                {copiedPayUrl ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
+                复制 /pay 链接
+              </Button>
+              <a
+                href={appPath("/pay")}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-[var(--color-surface-hover)]"
+              >
+                预览购买页
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+              <a
+                href={appPath("/my")}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-[var(--color-surface-hover)]"
+              >
+                会员与积分
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
+          </div>
+
+          <div className="max-w-full overflow-x-auto no-scrollbar pb-0.5">
+            <SegmentedControl<AdminTab>
+              value={tab}
+              onChange={setTab}
+              options={[
+                { value: "overview", label: "概览统计" },
+                { value: "products", label: "套餐商品" },
+                { value: "orders", label: "订单流水" },
+                { value: "points", label: "积分运营" },
+                { value: "reconcile", label: "对账与上线" },
+                { value: "settings", label: "通道与风控" },
+              ]}
+            />
+          </div>
+        </header>
+      )}
 
       {/* TAB 1: OVERVIEW STATS */}
       {tab === "overview" && (
@@ -386,8 +433,8 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
             <>
               <div className="hg-inset-group grid grid-cols-2 divide-y divide-border/70 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
                 <div className="p-4 sm:p-5">
-                  <div className="text-[11px] font-medium text-muted-foreground">实收总额（GMV）</div>
-                  <div className="mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
+                  <div className="text-[11.5px] font-medium text-muted-foreground">实收总额（GMV）</div>
+                  <div className="mt-1.5 text-[1.65rem] sm:text-[1.8rem] font-extrabold leading-tight tracking-[-0.032em] tabular-nums">
                     {formatYuan(stats.gmv_cents)}
                   </div>
                   <div className="mt-1 text-xs text-muted-foreground tabular-nums">
@@ -396,10 +443,10 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
                 </div>
 
                 <div className="p-4 sm:p-5">
-                  <div className="text-[11px] font-medium text-muted-foreground">成交单数 / 转化率</div>
-                  <div className="mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
+                  <div className="text-[11.5px] font-medium text-muted-foreground">成交单数 / 转化率</div>
+                  <div className="mt-1.5 text-[1.65rem] sm:text-[1.8rem] font-extrabold leading-tight tracking-[-0.032em] tabular-nums">
                     {stats.paid_orders}
-                    <span className="ml-1.5 text-sm font-normal text-muted-foreground">
+                    <span className="ml-1.5 text-sm font-medium text-muted-foreground">
                       / {stats.total_orders}
                     </span>
                   </div>
@@ -409,18 +456,18 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
                 </div>
 
                 <div className="p-4 sm:p-5">
-                  <div className="text-[11px] font-medium text-muted-foreground">累计退款</div>
-                  <div className="mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums">
+                  <div className="text-[11.5px] font-medium text-muted-foreground">累计退款</div>
+                  <div className="mt-1.5 text-[1.65rem] sm:text-[1.8rem] font-extrabold leading-tight tracking-[-0.032em] tabular-nums">
                     {formatYuan(stats.refunded_cents)}
                   </div>
                   <div className="mt-1 text-xs text-muted-foreground">周期内已退回通道金额</div>
                 </div>
 
                 <div className="p-4 sm:p-5">
-                  <div className="text-[11px] font-medium text-muted-foreground">发放失败异常单</div>
+                  <div className="text-[11.5px] font-medium text-muted-foreground">发放失败异常单</div>
                   <div
                     className={cn(
-                      "mt-1.5 text-xl sm:text-2xl font-bold font-mono tracking-[-0.025em] tabular-nums",
+                      "mt-1.5 text-[1.65rem] sm:text-[1.8rem] font-extrabold leading-tight tracking-[-0.032em] tabular-nums",
                       stats.failed_grant_orders > 0 ? "text-destructive" : "text-success"
                     )}
                   >

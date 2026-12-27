@@ -259,7 +259,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
           </ul>
           <p className="mt-1.5 text-xs opacity-90">
             请前往{" "}
-            <Link to={hexRoute("/settings/general")} className="font-medium underline underline-offset-2">基础与偏好</Link>
+            <Link to={hexRoute("/settings/general")} className="font-medium underline underline-offset-2">基础与 TMDB</Link>
             {" "}或{" "}
             <Link to={hexRoute("/storage")} className="font-medium underline underline-offset-2">存储与文件</Link>
             {" "}完成后重试
