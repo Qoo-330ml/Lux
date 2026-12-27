@@ -1069,6 +1069,29 @@ impl Store {
         self.list_media_segments_for_items(item_ids).await
     }
 
+    pub async fn get_media_segments_by_tmdb_episode(
+        &self,
+        tmdb_id: i64,
+        season_number: i64,
+        episode_number: i64,
+    ) -> Result<Vec<MediaSegmentRow>> {
+        if tmdb_id <= 0 || season_number <= 0 || episode_number <= 0 {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(
+            r#"SELECT * FROM media_segments
+               WHERE tmdb_id = ? AND season_number = ? AND episode_number = ? AND status = 'ok'
+               ORDER BY start_ms ASC, id ASC
+               LIMIT 16"#,
+        )
+        .bind(tmdb_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)
+    }
+
     pub async fn query_media_segments(
         &self,
         q: &MediaSegmentQuery,

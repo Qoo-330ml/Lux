@@ -134,6 +134,7 @@ ts-bindings = ["dep:ts-rs"]
 
 [dependencies]
 argon2 = "0.5.3"
+async-trait = { workspace = true }
 ab_glyph = "0.2"
 # `ws` backs the Emby `/embywebsocket` endpoint (LUX-891). It only adds
 # `tokio-tungstenite` (already axum's own WebSocket dependency), not a separate stack.
@@ -146,6 +147,8 @@ http-body = "1"
 hexgate-core = { workspace = true }
 hexgate-db = { workspace = true }
 hexgate-server = { workspace = true }
+hexgate-strm = { workspace = true }
+hexgate-subscription = { workspace = true }
 libc = "0.2"
 lux-plugin-protocol = { path = "crates/lux-plugin-protocol" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

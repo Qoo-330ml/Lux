@@ -1,9 +1,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use hexgate_core::{EmbyConfig, HexError, LuxIntegrationConfig, Result};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -16,6 +17,23 @@ const EMBY_UPDATE_CHUNK_SIZE: usize = 100;
 pub const EMBY_MEDIA_FOLDERS_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_EMBY_WATCHER_DEBOUNCE_MS: u64 = 400;
 pub const DEFAULT_EMBY_WATCHER_MAX_BATCH: usize = 100;
+
+/// Optional in-process media server scan trigger used when Hexgate is embedded inside Lux.
+///
+/// When registered on [`MediaServerNotifier`], STRM generation and organizer notifications bypass
+/// external HTTP calls and enqueue incremental or full scans directly against Lux's scanner.
+#[async_trait]
+pub trait InProcessScanTrigger: Send + Sync {
+    /// Notify the host media server about created/modified and deleted local file paths.
+    async fn trigger_paths(
+        &self,
+        created_or_modified: &[String],
+        deleted: &[String],
+    ) -> Result<()>;
+
+    /// Trigger a full scan for one library (when `library_id` is `Some`) or all enabled libraries.
+    async fn trigger_full(&self, library_id: Option<&str>) -> Result<()>;
+}
 
 /// Emby `/emby/Library/Media/Updated` event kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -327,6 +345,7 @@ pub struct MediaServerNotifier {
     direct_http: reqwest::Client,
     folders_cache: Arc<Mutex<HashMap<String, CachedMediaFolders>>>,
     prefix_cache: Arc<Mutex<HashMap<String, EmbyApiPrefix>>>,
+    in_process_trigger: Arc<RwLock<Option<Arc<dyn InProcessScanTrigger>>>>,
 }
 
 impl MediaServerNotifier {
@@ -345,7 +364,23 @@ impl MediaServerNotifier {
             direct_http,
             folders_cache: Arc::new(Mutex::new(HashMap::new())),
             prefix_cache: Arc::new(Mutex::new(HashMap::new())),
+            in_process_trigger: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Installs an in-process scan trigger (used when Hexgate runs embedded inside Lux).
+    pub fn set_in_process_trigger(&self, trigger: Arc<dyn InProcessScanTrigger>) {
+        if let Ok(mut guard) = self.in_process_trigger.write() {
+            *guard = Some(trigger);
+        }
+    }
+
+    /// Returns the currently installed in-process scan trigger, if any.
+    pub fn in_process_trigger(&self) -> Option<Arc<dyn InProcessScanTrigger>> {
+        self.in_process_trigger
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn client_for_url(&self, url: &str) -> &reqwest::Client {
@@ -548,6 +583,9 @@ impl MediaServerNotifier {
         cfg: &LuxIntegrationConfig,
         library_id: Option<&str>,
     ) -> Result<()> {
+        if let Some(trigger) = self.in_process_trigger() {
+            return trigger.trigger_full(library_id).await;
+        }
         if !cfg.enabled || cfg.url.trim().is_empty() {
             return Ok(());
         }
@@ -596,6 +634,17 @@ impl MediaServerNotifier {
         local_paths: &[String],
         update_type: EmbyUpdateType,
     ) -> Result<()> {
+        if let Some(trigger) = self.in_process_trigger() {
+            if local_paths.is_empty() {
+                return trigger.trigger_full(None).await;
+            }
+            return match update_type {
+                EmbyUpdateType::Deleted => trigger.trigger_paths(&[], local_paths).await,
+                EmbyUpdateType::Created | EmbyUpdateType::Modified => {
+                    trigger.trigger_paths(local_paths, &[]).await
+                }
+            };
+        }
         let targets = collect_emby_targets(cfg);
         if targets.is_empty() {
             return Ok(());
@@ -624,6 +673,14 @@ impl MediaServerNotifier {
         created_local_paths: &[String],
         deleted_local_paths: &[String],
     ) -> Result<()> {
+        if let Some(trigger) = self.in_process_trigger() {
+            if created_local_paths.is_empty() && deleted_local_paths.is_empty() {
+                return Ok(());
+            }
+            return trigger
+                .trigger_paths(created_local_paths, deleted_local_paths)
+                .await;
+        }
         let targets = collect_emby_targets(cfg);
         if targets.is_empty() {
             return Ok(());

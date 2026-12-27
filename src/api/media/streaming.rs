@@ -235,7 +235,9 @@ pub(in super::super) async fn lux_download(
     if !user.can_download {
         return Err(StatusCode::FORBIDDEN.into());
     }
-    if let Some(response) = strm_download_redirect(&state, &source).await {
+    if let Some(response) =
+        strm_download_redirect(&state, &source, &headers, &method, &user.id.to_string()).await
+    {
         return Ok(response);
     }
     let downloads = state.downloads().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -727,7 +729,15 @@ pub(in super::super) async fn emby_download(
     if !auth_principal.can_download() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(response) = strm_download_redirect(&state, &source).await {
+    if let Some(response) = strm_download_redirect(
+        &state,
+        &source,
+        &headers,
+        &method,
+        &principal.user_id_string(),
+    )
+    .await
+    {
         return response;
     }
     let downloads = require_service!(state.downloads);
@@ -746,6 +756,9 @@ pub(in super::super) async fn emby_download(
 async fn strm_download_redirect(
     state: &ReadyAppState,
     source: &crate::storage::StoredPlaybackSource,
+    headers: &HeaderMap,
+    method: &Method,
+    user_id: &str,
 ) -> Option<Response> {
     if source.source_kind != "STRM_URL" {
         return None;
@@ -754,7 +767,23 @@ async fn strm_download_redirect(
         return Some(StatusCode::NOT_FOUND.into_response());
     };
     match classify_strm_target(external_url).kind {
-        StrmTargetKind::Url => Some(redirect_emby_strm_playback(external_url)),
+        StrmTargetKind::Url => {
+            if let Some(hexgate) = state.hexgate()
+                && let Some(response) = hexgate_server::redirect302::resolve_embedded_strm_response(
+                    hexgate.state(),
+                    external_url,
+                    method,
+                    headers,
+                    "",
+                    user_id,
+                    "",
+                )
+                .await
+            {
+                return Some(response);
+            }
+            Some(redirect_emby_strm_playback(external_url))
+        }
         StrmTargetKind::Smb | StrmTargetKind::Ftp => Some(
             match state.plugins().resolve_strm_target(external_url).await {
                 Ok(Some(location)) => redirect_emby_strm_playback(&location),
@@ -896,6 +925,30 @@ async fn serve_media_file_internal(
         };
         match classify_strm_target(&external_url).kind {
             StrmTargetKind::Url => {
+                if let Some(hexgate) = state.hexgate()
+                    && let Some(response) =
+                        hexgate_server::redirect302::resolve_embedded_strm_response(
+                            hexgate.state(),
+                            &external_url,
+                            method,
+                            headers,
+                            "",
+                            &principal.user_id_string(),
+                            "",
+                        )
+                        .await
+                {
+                    return admit_emby_media_response(
+                        headers,
+                        state,
+                        principal,
+                        method,
+                        request.play_session_id,
+                        response,
+                        playback_probe_source,
+                    )
+                    .await;
+                }
                 if request.pass_through_external_url {
                     // Do not consume a load-balanced redirect with Lux's
                     // server-side Range: bytes=0-0 probe.

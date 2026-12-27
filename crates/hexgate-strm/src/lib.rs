@@ -26,5 +26,6 @@ pub use incremental::{
 pub use notifier::{
     emby_path_matches_library, map_and_group_emby_paths, map_emby_path_to_hexgate,
     map_hexgate_path_to_emby, map_strm_path, EmbyStrmChangeBatch, EmbyStrmWatcher,
-    EmbyStrmWatcherConfig, EmbyUpdateType, MediaServerNotifier, EMBY_MEDIA_FOLDERS_CACHE_TTL,
+    EmbyStrmWatcherConfig, EmbyUpdateType, InProcessScanTrigger, MediaServerNotifier,
+    EMBY_MEDIA_FOLDERS_CACHE_TTL,
 };

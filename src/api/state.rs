@@ -266,6 +266,15 @@ impl ReadyAppState {
         webhooks -> WebhookService,
         hexgate -> crate::application::hexgate::EmbeddedHexgateHandle,
     }
+
+    pub(crate) fn segments_bridge(
+        &self,
+    ) -> crate::application::hexgate_bridges::LuxSegmentsBridge {
+        crate::application::hexgate_bridges::LuxSegmentsBridge::new(
+            self.database.clone(),
+            self.services.hexgate.clone(),
+        )
+    }
 }
 
 /// The state of the setup router tree.
@@ -1247,7 +1256,15 @@ impl AppState {
             self.ready.is_some(),
             "with_hexgate called on a state that is not ready"
         );
+        let database = self.core.database.clone();
         if let Some(ready) = self.ready_services_mut() {
+            if let Some(database) = database {
+                crate::application::hexgate_bridges::wire_hexgate_bridges(
+                    &hexgate,
+                    database,
+                    ready.scan_jobs.clone(),
+                );
+            }
             ready.hexgate = Some(hexgate);
         }
         self
@@ -1263,7 +1280,15 @@ impl AppState {
         let config =
             crate::application::hexgate::EmbeddedHexgateConfig::from_lux_config_dir(&config_dir);
         let handle = crate::application::hexgate::EmbeddedHexgateHandle::start(config).await?;
+        let database = self.core.database.clone();
         if let Some(ready) = self.ready_services_mut() {
+            if let Some(database) = database {
+                crate::application::hexgate_bridges::wire_hexgate_bridges(
+                    &handle,
+                    database,
+                    ready.scan_jobs.clone(),
+                );
+            }
             ready.hexgate = Some(handle);
         }
         Ok(())

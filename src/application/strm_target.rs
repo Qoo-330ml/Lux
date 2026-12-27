@@ -70,7 +70,7 @@ pub fn classify_strm_target(contents: &str) -> StrmTarget {
         };
     };
 
-    if is_http_url(&value) {
+    if is_http_url(&value) || has_scheme(&value, "hexgate") {
         return StrmTarget {
             kind: StrmTargetKind::Url,
             value: Some(encode_http_url_spaces(&value)),

@@ -3225,6 +3225,7 @@ version = "0.8.3"
 dependencies = [
  "ab_glyph",
  "argon2",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
@@ -3232,6 +3233,8 @@ dependencies = [
  "hexgate-core",
  "hexgate-db",
  "hexgate-server",
+ "hexgate-strm",
+ "hexgate-subscription",
  "hmac 0.12.1",
  "http-body",
  "httpdate",

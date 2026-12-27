@@ -2496,6 +2496,13 @@ async fn run_115_sign_in_inner(state: &AppState, force: bool) -> (usize, usize, 
 }
 
 async fn run_emby_shadow_sync(state: &AppState, full: bool, trigger: &str) -> Value {
+    if state.is_embedded_in_lux() {
+        return json!({
+            "skipped": true,
+            "reason": "embedded_in_lux",
+            "trigger": trigger,
+        });
+    }
     match crate::routes::emby_segments::sync_emby_shadow_episodes_parity(state, full).await {
         Ok(sum) => {
             let raw = json!(sum);
@@ -7191,6 +7198,9 @@ fn start_emby_strm_watcher(
     state: &AppState,
     slot: &Arc<Mutex<Option<EmbyStrmWatcher>>>,
 ) {
+    if state.is_embedded_in_lux() {
+        return;
+    }
     let dirs = {
         let cfg = state.config.read();
         collect_strm_watch_dirs(&cfg)

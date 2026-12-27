@@ -809,6 +809,17 @@ pub(in super::super) async fn handle_emby_playback_event(
                     client_user_agent(&headers),
                 );
             }
+            if let Some(hexgate) = state.hexgate() {
+                crate::application::hexgate_bridges::record_lux_playback_event_to_hexgate(
+                    hexgate,
+                    &user.id.to_string(),
+                    &internal_item_id,
+                    &play_session_id,
+                    activity_remote_ip.unwrap_or(""),
+                    state_name,
+                )
+                .await;
+            }
             tracing::info!(
                 event = "emby_playback_callback_recorded",
                 playback_state = state_name,

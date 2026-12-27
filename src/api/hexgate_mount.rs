@@ -226,6 +226,44 @@ fn rewrite_nested_hex_api_uri(uri: &mut axum::http::Uri) {
     }
 }
 
+/// Emby/Jellyfin compatible `GET /MediaSegments/{item_id}` (and `/emby/MediaSegments/{item_id}`)
+/// backed by Lux's persisted `media_chapters` with on-demand fallback to embedded Hexgate
+/// `media_segments`.
+pub(super) async fn emby_media_segments(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let user = match require_emby_user(&headers, &state, query.api_key.as_deref()).await {
+        Ok(user) => user,
+        Err(status) => return status.into_response(),
+    };
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    let internal_id = emby_internal_id(&item_id);
+    match state.access().can_view_item(principal, &internal_id).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    match state
+        .segments_bridge()
+        .resolve_emby_media_segments(&internal_id)
+        .await
+    {
+        Ok(items) => {
+            let total = items.len();
+            Json(serde_json::json!({
+                "Items": items,
+                "TotalRecordCount": total,
+                "StartIndex": 0,
+            }))
+            .into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::rewrite_nested_hex_api_path;

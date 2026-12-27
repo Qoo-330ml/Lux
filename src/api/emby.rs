@@ -191,6 +191,10 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route("/Items/{item_id}/Refresh", post(emby_refresh_item))
         .route("/Library/Refresh", post(emby_refresh_library))
         .route("/Items/{item_id}/Children", get(emby_collection_children))
+        .route(
+            "/MediaSegments/{item_id}",
+            get(hexgate_mount::emby_media_segments),
+        )
         .route("/api/danmu/{item_id}", get(emby_danmaku_info))
         .route("/api/danmu/{item_id}/raw", get(emby_danmaku_raw))
         .route(

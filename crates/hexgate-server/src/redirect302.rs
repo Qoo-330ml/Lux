@@ -1927,6 +1927,214 @@ pub(crate) async fn serve_resolved_playback(
     }
 }
 
+/// Parsed in-process Hexgate playback target extracted from a Lux `.strm` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedPlaybackTarget {
+    pub storage: String,
+    pub path: String,
+    pub pick_code: Option<String>,
+    pub force_refresh: bool,
+    pub log_url: String,
+}
+
+fn host_matches_embedded(host: &str, system_host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+        return true;
+    }
+    let trimmed_sys = system_host.trim();
+    if trimmed_sys.is_empty() {
+        return false;
+    }
+    if let Ok(parsed) = Url::parse(trimmed_sys)
+        && let Some(sys_host) = parsed.host_str()
+    {
+        return sys_host.eq_ignore_ascii_case(&lower);
+    }
+    if let Ok(parsed) = Url::parse(&format!("http://{trimmed_sys}"))
+        && let Some(sys_host) = parsed.host_str()
+    {
+        return sys_host.eq_ignore_ascii_case(&lower);
+    }
+    false
+}
+
+fn query_force_refresh(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    let Ok(dummy) = Url::parse(&format!("http://localhost/?{q}")) else {
+        return false;
+    };
+    dummy.query_pairs().any(|(k, v)| {
+        matches!(k.as_ref(), "force_refresh" | "refresh")
+            && matches!(v.as_ref(), "1" | "true" | "TRUE" | "yes")
+    })
+}
+
+fn parse_embedded_route_path(
+    path: &str,
+    query: Option<&str>,
+) -> Option<EmbeddedPlaybackTarget> {
+    if let Some(rest) = path.strip_prefix("/d/pickcode/") {
+        let pick_code = rest.split('/').next().unwrap_or("").trim();
+        if pick_code.is_empty() {
+            return None;
+        }
+        let decoded = urlencoding::decode(pick_code)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| pick_code.to_owned());
+        return Some(EmbeddedPlaybackTarget {
+            storage: "115".to_owned(),
+            path: String::new(),
+            pick_code: Some(decoded.clone()),
+            force_refresh: query_force_refresh(query),
+            log_url: format!("/d/pickcode/{decoded}"),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/d/") {
+        let (raw_storage, raw_path) = rest.split_once('/')?;
+        let storage = urlencoding::decode(raw_storage)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| raw_storage.to_owned());
+        let decoded_path = urlencoding::decode(raw_path)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| raw_path.to_owned());
+        if storage.trim().is_empty() || decoded_path.trim().is_empty() {
+            return None;
+        }
+        return Some(EmbeddedPlaybackTarget {
+            storage: storage.clone(),
+            path: decoded_path.clone(),
+            pick_code: None,
+            force_refresh: query_force_refresh(query),
+            log_url: format!("/d/{storage}/{decoded_path}"),
+        });
+    }
+    if path == "/strm/api/302" {
+        let mut storage = "115".to_owned();
+        let mut target_path = String::new();
+        let mut pick_code: Option<String> = None;
+        let mut force_refresh = false;
+        if let Some(q) = query
+            && let Ok(dummy) = Url::parse(&format!("http://localhost/?{q}"))
+        {
+            for (k, v) in dummy.query_pairs() {
+                match k.as_ref() {
+                    "storage" if !v.trim().is_empty() => storage = v.trim().to_owned(),
+                    "path" => target_path = v.trim().to_owned(),
+                    "pick_code" if !v.trim().is_empty() => pick_code = Some(v.trim().to_owned()),
+                    "force_refresh" | "refresh" => {
+                        force_refresh = matches!(v.as_ref(), "1" | "true" | "TRUE" | "yes");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if target_path.is_empty() && pick_code.is_none() {
+            return None;
+        }
+        return Some(EmbeddedPlaybackTarget {
+            storage,
+            path: target_path.clone(),
+            pick_code,
+            force_refresh,
+            log_url: format!("/strm/api/302?path={target_path}"),
+        });
+    }
+    None
+}
+
+/// Parses a Lux `.strm` target URL into an in-process Hexgate 302 playback target if it points to
+/// the embedded Hexgate engine (`hexgate://...`, root-relative `/d/...` or `/strm/api/302`, or a
+/// loopback / same-`system.host` HTTP(S) URL targeting `/d/...` or `/strm/api/302`).
+pub fn parse_embedded_playback_target(
+    raw_url: &str,
+    system_host: &str,
+) -> Option<EmbeddedPlaybackTarget> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("hexgate://")
+        .or_else(|| trimmed.strip_prefix("HEXGATE://"))
+    {
+        let (path_part, query_part) = rest
+            .split_once('?')
+            .map_or((rest, None), |(p, q)| (p, Some(q)));
+        let normalized = if path_part.starts_with("pickcode/") {
+            format!("/d/{path_part}")
+        } else if path_part.starts_with("d/") || path_part.starts_with("strm/") {
+            format!("/{path_part}")
+        } else {
+            return None;
+        };
+        return parse_embedded_route_path(&normalized, query_part);
+    }
+
+    if trimmed.starts_with('/') {
+        let (path_part, query_part) = trimmed
+            .split_once('?')
+            .map_or((trimmed, None), |(p, q)| (p, Some(q)));
+        return parse_embedded_route_path(path_part, query_part);
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host_matches_embedded(host, system_host) {
+        return None;
+    }
+    parse_embedded_route_path(parsed.path(), parsed.query())
+}
+
+/// Resolves a Lux `.strm` target directly in-process via Hexgate's 302 / streaming-proxy engine
+/// when `raw_url` targets the embedded Hexgate instance. Returns `None` for unrelated external
+/// URLs so Lux falls back to its standard external STRM handling.
+pub async fn resolve_embedded_strm_response(
+    state: &AppState,
+    raw_url: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    client_ip: &str,
+    user_id: &str,
+    user_name: &str,
+) -> Option<Response> {
+    let (system_host, trusted_proxies) = {
+        let cfg = state.config.read();
+        (cfg.system.host.clone(), cfg.system.trusted_proxies.clone())
+    };
+    let target = parse_embedded_playback_target(raw_url, &system_host)?;
+    let peer_ip = client_ip.parse::<IpAddr>().ok();
+    let effective_ip = extract_client_ip(peer_ip, headers, &trusted_proxies);
+    let identity = PlaybackAuthIdentity {
+        method: "lux-embedded".to_owned(),
+        emby_user_id: user_id.to_owned(),
+        emby_user_name: user_name.to_owned(),
+        emby_group_id: String::new(),
+        normalized_path: None,
+    };
+    Some(
+        serve_resolved_playback(
+            state,
+            &target.storage,
+            &target.path,
+            target.pick_code,
+            method,
+            headers,
+            &effective_ip,
+            &identity,
+            target.force_refresh,
+            &target.log_url,
+        )
+        .await,
+    )
+}
+
 /// Infallible extractor for the TCP peer IP (populated when served via
 /// `into_make_service_with_connect_info::<SocketAddr>()`, `None` in direct `oneshot` tests).
 pub struct OptionalPeerIp(pub Option<IpAddr>);
@@ -3639,5 +3847,58 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn parse_embedded_playback_target_handles_internal_and_external_urls() {
+        let pickcode =
+            parse_embedded_playback_target("hexgate://pickcode/abc123/Movie.mkv", "").unwrap();
+        assert_eq!(pickcode.storage, "115");
+        assert_eq!(pickcode.pick_code.as_deref(), Some("abc123"));
+        assert!(!pickcode.force_refresh);
+
+        let driver = parse_embedded_playback_target(
+            "hexgate://d/mock302/Movies/Clip.mp4?force_refresh=1",
+            "",
+        )
+        .unwrap();
+        assert_eq!(driver.storage, "mock302");
+        assert_eq!(driver.path, "Movies/Clip.mp4");
+        assert!(driver.pick_code.is_none());
+        assert!(driver.force_refresh);
+
+        let strm_query = parse_embedded_playback_target(
+            "hexgate://strm/api/302?storage=pan123&path=/Shows/Ep1.mkv&pick_code=pc99",
+            "",
+        )
+        .unwrap();
+        assert_eq!(strm_query.storage, "pan123");
+        assert_eq!(strm_query.path, "/Shows/Ep1.mkv");
+        assert_eq!(strm_query.pick_code.as_deref(), Some("pc99"));
+
+        let loopback = parse_embedded_playback_target(
+            "http://127.0.0.1:8097/d/mock302/Movies/Local.mp4",
+            "",
+        )
+        .unwrap();
+        assert_eq!(loopback.storage, "mock302");
+        assert_eq!(loopback.path, "Movies/Local.mp4");
+
+        let same_host = parse_embedded_playback_target(
+            "https://media.example.org/d/115/Movies/SameHost.mkv",
+            "https://media.example.org:8097",
+        )
+        .unwrap();
+        assert_eq!(same_host.storage, "115");
+        assert_eq!(same_host.path, "Movies/SameHost.mkv");
+
+        assert!(
+            parse_embedded_playback_target(
+                "https://cdn.unrelated.example/d/115/Movies/External.mkv",
+                "https://media.example.org",
+            )
+            .is_none(),
+            "unrelated external URLs must stay on Lux's standard STRM redirect path"
+        );
     }
 }

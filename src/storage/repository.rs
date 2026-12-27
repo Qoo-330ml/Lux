@@ -52,6 +52,9 @@ mod database_cleanup;
 mod database_diagnostics;
 #[path = "global_collections.rs"]
 mod global_collections;
+#[path = "hexgate_queries.rs"]
+mod hexgate_queries;
+pub(crate) use hexgate_queries::{StoredItemSegmentContext, StoredMediaChapterSegment};
 #[path = "item_images.rs"]
 mod item_images;
 #[path = "nfo_index.rs"]

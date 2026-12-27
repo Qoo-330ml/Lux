@@ -3,6 +3,7 @@
 //! `active <-> completed` status state machine, and L1-identity-guarded dispatch planning.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -680,11 +681,31 @@ fn is_ongoing_media_status(status: &str) -> bool {
 #[derive(Clone)]
 pub struct SubscriptionEngine {
     store: Store,
+    custom_emby_lookup: Arc<std::sync::RwLock<Option<Arc<dyn EmbyLibraryLookup>>>>,
 }
 
 impl SubscriptionEngine {
     pub fn new(store: Store) -> Self {
-        Self { store }
+        Self {
+            store,
+            custom_emby_lookup: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Installs an in-process library lookup backend (e.g. direct Lux `media_items` SQL lookup
+    /// when Hexgate runs embedded inside Lux), superseding the SQLite `emby_shadow_episodes` table.
+    pub fn set_emby_lookup(&self, lookup: Arc<dyn EmbyLibraryLookup>) {
+        if let Ok(mut guard) = self.custom_emby_lookup.write() {
+            *guard = Some(lookup);
+        }
+    }
+
+    /// Returns the currently installed custom library lookup override, if any.
+    pub fn custom_emby_lookup(&self) -> Option<Arc<dyn EmbyLibraryLookup>> {
+        self.custom_emby_lookup
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     pub fn store(&self) -> &Store {
@@ -1442,6 +1463,11 @@ impl SubscriptionEngine {
         &self,
         subscription_id: i64,
     ) -> Result<ReconcileReport> {
+        if let Some(custom) = self.custom_emby_lookup() {
+            return self
+                .reconcile_subscription(subscription_id, Some(custom.as_ref()))
+                .await;
+        }
         let lookup = StoreEmbyShadowLookup::new(self.store.clone());
         self.reconcile_subscription(subscription_id, Some(&lookup))
             .await
