@@ -18,7 +18,7 @@ import { Label } from "@/components/ui/label"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import { getErrorMessage } from "@/lib/primitives"
 import { getUserToken, loginMyPortal } from "@/lib/economy"
-import { cn, setToken } from "@/lib/utils"
+import { apiUrl, cn, setToken, withCsrfHeader } from "@/lib/utils"
 import { clearApiQueryCache } from "@/lib/query"
 import { useTheme } from "@/lib/theme"
 import { CURRENT_VERSION } from "@/lib/version"
@@ -82,9 +82,10 @@ export default function LoginPage() {
         navigate("/my", { replace: true })
         return
       }
-      const res = await fetch("/api/login", {
+      const res = await fetch(apiUrl("/api/login"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        headers: withCsrfHeader("POST", { "Content-Type": "application/json" }),
         body: JSON.stringify({ username: cleanUser, password }),
       })
       const data = await res.json()

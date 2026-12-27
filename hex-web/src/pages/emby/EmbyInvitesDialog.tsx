@@ -21,6 +21,7 @@ import { apiQuery, useApiMutation, useApiQuery } from "@/lib/query"
 import { useServerEvent } from "@/lib/sse"
 import { useToast } from "@/lib/toast"
 import { getErrorMessage } from "@/lib/config"
+import { appPath } from "@/lib/utils"
 
 interface EmbyLibraryItem {
   id: string
@@ -137,7 +138,7 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
     if (banner.invite_url.startsWith("http://") || banner.invite_url.startsWith("https://")) {
       return banner.invite_url
     }
-    return `${window.location.origin}${banner.invite_path}`
+    return `${window.location.origin}${appPath(banner.invite_path)}`
   }
 
   const copyLink = async (url: string) => {

@@ -121,6 +121,7 @@ pub struct ReadyServices {
     playback_progress: PlaybackProgressService,
     user_cleanup_worker: UserCleanupWorker,
     library_watch: LibraryWatchService,
+    hexgate: Option<crate::application::hexgate::EmbeddedHexgateHandle>,
 }
 
 /// Process-level state façade used for startup, worker lifecycle, and test construction.
@@ -263,6 +264,7 @@ impl ReadyAppState {
         downloads -> DownloadService,
         strm_playback -> StrmPlaybackResolver,
         webhooks -> WebhookService,
+        hexgate -> crate::application::hexgate::EmbeddedHexgateHandle,
     }
 }
 
@@ -466,6 +468,7 @@ impl AppState {
     optional_service_accessor! {
         webhooks -> WebhookService,
         content_restriction_index_worker -> ContentRestrictionIndexWorker,
+        hexgate -> crate::application::hexgate::EmbeddedHexgateHandle,
     }
 
     /// Attaches the database to a state that was built through `Default`.
@@ -560,6 +563,13 @@ impl AppState {
                 self.library_watch(),
                 LibraryWatchService::shutdown,
             )
+            // Embedded Hexgate owns its scheduler, optional playback port, plugins, logs, and
+            // `hexgate.db` pool; drain it cleanly before Lux's database closes or process restarts.
+            .push_some(
+                "hexgate",
+                self.hexgate(),
+                crate::application::hexgate::EmbeddedHexgateHandle::shutdown,
+            )
             .run()
             .await
     }
@@ -599,6 +609,9 @@ impl AppState {
     /// frame and exit. Both endpoints watch the same signal (ADR-054 D10).
     pub fn signal_websocket_shutdown(&self) {
         self.core.websocket_shutdown.signal();
+        if let Some(hexgate) = self.hexgate() {
+            hexgate.signal_shutdown();
+        }
     }
 
     /// The Emby endpoint's historical name for [`Self::signal_websocket_shutdown`]; it trips the
@@ -986,6 +999,7 @@ impl AppState {
             ip_location: IpLocationService::new(plugins.clone()),
             web_playback,
             playback_progress,
+            hexgate: None,
         };
         // One `Arc<ReadyServices>` is shared by every clone of the state, so handlers, background
         // workers, and plugins keep observing the same service instances.
@@ -1219,6 +1233,40 @@ impl AppState {
         .await
         .map(|recovery| recovery.resumed)
         .map_err(|error| error.to_string())
+    }
+
+    pub fn has_hexgate(&self) -> bool {
+        self.hexgate().is_some()
+    }
+
+    pub fn with_hexgate(
+        mut self,
+        hexgate: crate::application::hexgate::EmbeddedHexgateHandle,
+    ) -> Self {
+        debug_assert!(
+            self.ready.is_some(),
+            "with_hexgate called on a state that is not ready"
+        );
+        if let Some(ready) = self.ready_services_mut() {
+            ready.hexgate = Some(hexgate);
+        }
+        self
+    }
+
+    pub async fn start_embedded_hexgate(&mut self) -> Result<(), String> {
+        if self.core.database_selection_required || self.hexgate().is_some() {
+            return Ok(());
+        }
+        let Some(config_dir) = self.core.config_dir.clone() else {
+            return Ok(());
+        };
+        let config =
+            crate::application::hexgate::EmbeddedHexgateConfig::from_lux_config_dir(&config_dir);
+        let handle = crate::application::hexgate::EmbeddedHexgateHandle::start(config).await?;
+        if let Some(ready) = self.ready_services_mut() {
+            ready.hexgate = Some(handle);
+        }
+        Ok(())
     }
 
     pub fn require_database_selection(mut self) -> Self {

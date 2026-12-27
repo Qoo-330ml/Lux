@@ -10,7 +10,7 @@ import {
   validateBridgeSaveConfigPayload,
   type BridgeMessageEnvelope,
 } from "@/lib/pluginBridge"
-import { cn, copyText } from "@/lib/utils"
+import { apiUrl, cn, copyText } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 
@@ -492,7 +492,7 @@ export default function PluginSandboxFrame({
           key={`${pluginId}-${frameNonce}`}
           ref={iframeRef}
           title={headerTitle}
-          src={ticketInfo.entry_url}
+          src={apiUrl(ticketInfo.entry_url)}
           sandbox={PLUGIN_SANDBOX_ATTR}
           referrerPolicy="no-referrer"
           onLoad={() => {

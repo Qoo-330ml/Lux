@@ -12,10 +12,11 @@ export default defineConfig({
   },
   server: {
     proxy: {
+      '/api/hex': 'http://localhost:8097',
       '/api': 'http://localhost:2084',
     },
   },
-  base: '/',
+  base: process.env.HEX_WEB_BASE || '/hex/',
   build: {
     rolldownOptions: {
       output: {

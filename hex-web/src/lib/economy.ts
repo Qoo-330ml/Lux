@@ -1,4 +1,4 @@
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, apiUrl, withCsrfHeader } from "@/lib/utils"
 import { normalizeMyPortalProfile, normalizeMyShopItems } from "@/pages/economyData"
 
 export const USER_TOKEN_STORAGE_KEY = "hexgate_user_token"
@@ -29,13 +29,17 @@ export function clearUserToken() {
 
 export async function userApiFetch(url: string, options: RequestInit = {}): Promise<Response> {
   const token = getUserToken()
-  const headers: Record<string, string> = {
+  const headers: Record<string, string> = withCsrfHeader(options.method, {
     ...(options.headers as Record<string, string>),
-  }
+  })
   if (token) {
     headers["Authorization"] = `Bearer ${token}`
   }
-  const resp = await fetch(url, { ...options, headers })
+  const resp = await fetch(apiUrl(url), {
+    ...options,
+    credentials: options.credentials ?? "same-origin",
+    headers,
+  })
   if (resp.status === 401) {
     clearUserToken()
   }
@@ -346,9 +350,10 @@ export async function loginMyPortal(username: string, password: string): Promise
   emby_user_id: string
   user: string
 }> {
-  const resp = await fetch("/api/public/my/login", {
+  const resp = await fetch(apiUrl("/api/public/my/login"), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    headers: withCsrfHeader("POST", { "Content-Type": "application/json" }),
     body: JSON.stringify({ username, password }),
   })
   const data = await parseJSON<{ token: string; expires_at: string; emby_user_id: string; user: string }>(resp)

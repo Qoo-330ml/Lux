@@ -21,6 +21,7 @@ import { Label } from "@/components/ui/label"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import { getErrorMessage } from "@/lib/config"
 import { useTheme } from "@/lib/theme"
+import { apiUrl, withCsrfHeader } from "@/lib/utils"
 
 interface InviteInspectInfo {
   valid: boolean
@@ -94,7 +95,9 @@ export default function EmbyInviteRegisterPage() {
       setInspecting(true)
       setInspectError("")
       try {
-        const res = await fetch(`/api/public/emby-invites/${encodeURIComponent(token)}`)
+        const res = await fetch(apiUrl(`/api/public/emby-invites/${encodeURIComponent(token)}`), {
+          credentials: "same-origin",
+        })
         const data = (await res.json()) as InviteInspectInfo
         if (!active) return
         if (!res.ok) {
@@ -148,9 +151,10 @@ export default function EmbyInviteRegisterPage() {
     }
     setSubmitting(true)
     try {
-      const res = await fetch(`/api/public/emby-invites/${encodeURIComponent(token)}/register`, {
+      const res = await fetch(apiUrl(`/api/public/emby-invites/${encodeURIComponent(token)}/register`), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        headers: withCsrfHeader("POST", { "Content-Type": "application/json" }),
         body: JSON.stringify({ username: cleanUser, password }),
       })
       const data = await res.json()

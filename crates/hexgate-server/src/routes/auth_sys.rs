@@ -256,7 +256,7 @@ async fn admin_login(
     }
 }
 
-async fn get_session(AdminAuth(claims): AdminAuth) -> Response {
+async fn get_session(State(state): State<AppState>, AdminAuth(claims): AdminAuth) -> Response {
     let user = if claims.user.is_empty() {
         claims.sub.clone()
     } else {
@@ -268,6 +268,7 @@ async fn get_session(AdminAuth(claims): AdminAuth) -> Response {
         "username": claims.sub,
         "role": claims.role,
         "emby_user_id": claims.emby_user_id,
+        "embedded_in_lux": state.is_embedded_in_lux(),
     }))
 }
 

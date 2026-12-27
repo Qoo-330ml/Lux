@@ -55,7 +55,7 @@ import {
 } from "@/lib/payment"
 import { useTheme } from "@/lib/theme"
 import { useToast } from "@/lib/toast"
-import { cn, copyText } from "@/lib/utils"
+import { appPath, cn, copyText } from "@/lib/utils"
 
 const ACTIVE_ORDER_STORAGE_KEY = "hexgate:public-pay:active-order"
 
@@ -633,7 +633,7 @@ export default function PayPage() {
 
   const orderShareLink = useMemo(() => {
     if (!order || !orderToken || typeof window === "undefined") return ""
-    return `${window.location.origin}/pay/order/${encodeURIComponent(order.order_id)}?token=${encodeURIComponent(orderToken)}`
+    return `${window.location.origin}${appPath(`/pay/order/${encodeURIComponent(order.order_id)}`)}?token=${encodeURIComponent(orderToken)}`
   }, [order, orderToken])
 
   const steps: { id: FlowStep; label: string }[] = [

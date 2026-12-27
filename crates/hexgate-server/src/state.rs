@@ -714,6 +714,7 @@ pub struct AppState {
     runtime_sync_count: Arc<AtomicU64>,
     jwt_secret: Arc<RwLock<String>>,
     strm_sign_secret: Arc<RwLock<String>>,
+    embedded_in_lux: Arc<AtomicBool>,
 }
 
 fn resolve_or_persist_secret_file(
@@ -3258,6 +3259,7 @@ impl AppState {
             runtime_sync_count: Arc::new(AtomicU64::new(0)),
             jwt_secret: Arc::new(RwLock::new(jwt_secret)),
             strm_sign_secret: Arc::new(RwLock::new(strm_sign_secret)),
+            embedded_in_lux: Arc::new(AtomicBool::new(false)),
         };
 
         // Start any installed external UDS plugin binaries & hydrate custom PT adapters BEFORE
@@ -3296,6 +3298,14 @@ impl AppState {
 
     pub fn strm_sign_secret_bytes(&self) -> Vec<u8> {
         self.strm_sign_secret.read().as_bytes().to_vec()
+    }
+
+    pub fn set_embedded_in_lux(&self, embedded: bool) {
+        self.embedded_in_lux.store(embedded, Ordering::Relaxed);
+    }
+
+    pub fn is_embedded_in_lux(&self) -> bool {
+        self.embedded_in_lux.load(Ordering::Relaxed)
     }
 
     /// Subscribe to the server graceful-shutdown watch channel (for SSE, WebSockets, and background workers).

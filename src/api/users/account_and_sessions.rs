@@ -1012,6 +1012,13 @@ pub(in super::super) async fn resolve_web_principal_for_request(
     resolve_web_principal_observing_device(headers, state, true).await
 }
 
+pub(in super::super) async fn resolve_web_principal_read_only(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Result<ResolvedWebPrincipal, Box<Response>> {
+    resolve_web_principal_observing_device(headers, state, false).await
+}
+
 pub(super) async fn resolve_web_session_for_request(
     headers: &HeaderMap,
     state: &ReadyAppState,

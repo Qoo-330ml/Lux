@@ -85,6 +85,8 @@ pub(super) async fn normalize_empty_api_service_unavailable(
 ) -> Response {
     let path = request.uri().path();
     if !path.starts_with("/api/v1/")
+        || path == "/api/v1/resolve"
+        || path.starts_with("/api/v1/hls/")
         || request.method() == Method::HEAD
         || is_lux_binary_media_path(path)
     {
@@ -563,6 +565,17 @@ pub(super) fn web_root() -> PathBuf {
     }
 
     FsPath::new("web/dist").to_path_buf()
+}
+
+pub(super) fn hex_web_root() -> PathBuf {
+    if let Some(directory) = std::env::var_os("LUX_HEX_WEB_DIR")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HEXGATE_WEB_DIST").filter(|value| !value.is_empty()))
+    {
+        return PathBuf::from(directory);
+    }
+
+    FsPath::new("hex-web/dist").to_path_buf()
 }
 
 pub(super) async fn web_logo() -> Response {

@@ -198,7 +198,11 @@ fn ready_router(state: ReadyAppState) -> Router {
     let core = state.core().clone();
     let slots = RequestSlots::default();
     let (emby_routes, emby_path_templates) = emby::api_routes();
-    let app = Router::new()
+    let has_hexgate = state.hexgate().is_some();
+    let hex_api_routes = hexgate_mount::embedded_api_router(&state);
+    let hex_playback_routes = hexgate_mount::embedded_playback_router(&state);
+    let hex_avatars_routes = hexgate_mount::embedded_avatars_router(&state);
+    let mut app = Router::new()
         .route("/logo.svg", get(web_logo))
         .merge(core_routes::<ReadyAppState>())
         .merge(users::setup_routes::<ReadyAppState>())
@@ -209,8 +213,15 @@ fn ready_router(state: ReadyAppState) -> Router {
         .merge(lux_websocket::api_routes())
         .merge(emby_routes.clone())
         .nest("/emby", emby_routes)
+        .nest_service("/hex", hexgate_mount::hex_spa_router())
         .fallback_service(spa_service())
         .with_state(state);
+    if has_hexgate {
+        app = app
+            .nest("/api/hex", hex_api_routes)
+            .merge(hex_playback_routes)
+            .merge(hex_avatars_routes);
+    }
     let app = apply_common_layers(app, &core, slots);
     case_insensitive_emby_router(app, emby_path_templates)
 }
@@ -693,6 +704,11 @@ fn is_non_emby_fast_path(path: &str) -> bool {
     path == "/"
         || path.starts_with("/api/")
         || path.starts_with("/assets/")
+        || path == "/hex"
+        || path.starts_with("/hex/")
+        || path.starts_with("/d/")
+        || path.starts_with("/strm/")
+        || path.starts_with("/uploads/")
         || path.starts_with("/health/")
         || path == "/health"
         || path == "/logo.svg"
@@ -1078,7 +1094,7 @@ fn classify_web_asset_path(path: &str) -> WebAssetPathPolicy {
     if is_api_or_emby_namespace_path(path) {
         return WebAssetPathPolicy::Bypass;
     }
-    if !path.starts_with("/assets/") {
+    if !path.starts_with("/assets/") && !path.starts_with("/hex/assets/") {
         return WebAssetPathPolicy::HtmlOnly;
     }
     if has_content_hash(path) {

@@ -278,6 +278,10 @@ async fn build_app_state(
     }
     if should_start_ready_workers(mode) {
         app_state.start_content_restriction_index_worker();
+        if let Err(error) = app_state.start_embedded_hexgate().await {
+            return Err(std::io::Error::other(error).into());
+        }
+        info!("embedded Hexgate runtime started");
         app_state.rebuild_people_index().await;
         app_state.start_local_metadata_worker().await;
         app_state.resume_interrupted_metadata_scraping();

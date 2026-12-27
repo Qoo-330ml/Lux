@@ -246,6 +246,15 @@ fn extract_bearer_or_query(parts: &Parts) -> Option<String> {
     None
 }
 
+/// In-process authentication principal injected by an embedding host (e.g. Lux) after verifying
+/// its own session cookie, CSRF token, or API key. Because Rust request extensions cannot be
+/// forged from HTTP headers, extractors trust this principal directly without requiring a second
+/// Hexgate JWT login.
+#[derive(Debug, Clone)]
+pub struct EmbeddedAuthPrincipal {
+    pub claims: JwtClaims,
+}
+
 /// Axum extractor enforcing an authenticated Admin JWT (all `/api/*` management routes).
 #[derive(Debug, Clone)]
 pub struct AdminAuth(pub JwtClaims);
@@ -257,25 +266,36 @@ impl FromRequestParts<AppState> for AdminAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_bearer_or_query(parts).ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "missing bearer token" })),
-            )
-        })?;
-        let claims = decode_token(&state.jwt_secret(), &token).map_err(|_| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "invalid or expired token" })),
-            )
-        })?;
-        if claims.role != "admin" {
+        if let Some(embedded) = parts.extensions.get::<EmbeddedAuthPrincipal>()
+            && embedded.claims.role == "admin"
+        {
+            return Ok(Self(embedded.claims.clone()));
+        }
+        if let Some(token) = extract_bearer_or_query(parts) {
+            let claims = decode_token(&state.jwt_secret(), &token).map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "invalid or expired token" })),
+                )
+            })?;
+            if claims.role != "admin" {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "admin role required" })),
+                ));
+            }
+            return Ok(Self(claims));
+        }
+        if parts.extensions.get::<EmbeddedAuthPrincipal>().is_some() {
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "admin role required" })),
             ));
         }
-        Ok(Self(claims))
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing bearer token" })),
+        ))
     }
 }
 
@@ -290,6 +310,13 @@ impl FromRequestParts<AppState> for UserAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(embedded) = parts.extensions.get::<EmbeddedAuthPrincipal>()
+            && !embedded.claims.emby_user_id.trim().is_empty()
+        {
+            let mut claims = embedded.claims.clone();
+            claims.role = "user".to_owned();
+            return Ok(Self(claims));
+        }
         let token = extract_bearer_or_query(parts).ok_or_else(|| {
             (
                 StatusCode::UNAUTHORIZED,

@@ -24,10 +24,11 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 pub use routes::{
+    build_embedded_api_router, build_embedded_compat_playback_router, build_embedded_playback_router,
     build_playback_router, build_playback_router_for_server, build_router,
-    build_router_with_spa_dir,
+    build_router_with_spa_dir, build_uploaded_avatars_router,
 };
-pub use scheduler::spawn_background_scheduler;
+pub use scheduler::{spawn_background_scheduler, SchedulerHandle};
 pub use state::AppState;
 
 use crate::emby_proxy::{
@@ -487,6 +488,137 @@ where
     }
 
     Ok(())
+}
+
+/// In-process Hexgate runtime hosted inside Lux (`StartupMode::Ready` only).
+///
+/// Manages `hexgate.db`, `AppState` (with `embedded_in_lux = true`), the cooperative background
+/// scheduler, and an optional standalone `:2083` compatibility 302 playback listener (pure 302
+/// routes only — never binds the removed Emby reverse proxy or `:2077–:2082` listeners).
+pub struct EmbeddedHexgateRuntime {
+    state: AppState,
+    scheduler_handle: Option<SchedulerHandle>,
+    playback_task: Option<JoinHandle<()>>,
+    playback_addr: Option<std::net::SocketAddr>,
+}
+
+impl EmbeddedHexgateRuntime {
+    /// Initialize `hexgate.db` + `AppState`, start the background scheduler, and optionally bind
+    /// a compatibility 302 playback listener (e.g. `:2083`).
+    pub async fn start(
+        config_path: PathBuf,
+        db_path: PathBuf,
+        playback_listen_addr: Option<String>,
+    ) -> Result<Self> {
+        if let Some(parent) = config_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let db = Database::connect(&db_path).await?;
+        let state = AppState::initialize(config_path, db).await?;
+        state.set_embedded_in_lux(true);
+        let scheduler_handle = spawn_background_scheduler(state.clone());
+
+        let (playback_task, playback_addr) =
+            if let Some(raw_addr) = playback_listen_addr.as_deref() {
+                let trimmed = raw_addr.trim();
+                if trimmed.is_empty()
+                    || matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "off" | "none" | "disabled" | "false"
+                    )
+                {
+                    (None, None)
+                } else {
+                    let bind_addr = normalize_bind_addr(trimmed, "0.0.0.0");
+                    let listener = TcpListener::bind(&bind_addr).await?;
+                    let actual_addr = listener.local_addr()?;
+                    info!(
+                        playback_addr = %actual_addr,
+                        "hexgate embedded compatibility 302 playback listener started"
+                    );
+                    let app = build_embedded_compat_playback_router(state.clone());
+                    let shutdown_rx = state.shutdown_rx();
+                    let task = tokio::spawn(async move {
+                        let _ = axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
+                        .await;
+                    });
+                    (Some(task), Some(actual_addr))
+                }
+            } else {
+                (None, None)
+            };
+
+        Ok(Self {
+            state,
+            scheduler_handle: Some(scheduler_handle),
+            playback_task,
+            playback_addr,
+        })
+    }
+
+    /// Borrow the shared Hexgate [`AppState`] for mounting embedded API & 302 routers in Lux.
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// Bound address of the optional compatibility 302 playback listener, if enabled.
+    pub fn playback_addr(&self) -> Option<std::net::SocketAddr> {
+        self.playback_addr
+    }
+
+    /// Signal shutdown, concurrently drain the compatibility playback listener & background
+    /// scheduler within a single shared `drain_timeout` budget, shut down runtime plugins,
+    /// flush logs, and cleanly close the `hexgate.db` SQLite pool (checkpointing WAL).
+    pub async fn shutdown(&mut self, drain_timeout: Duration) {
+        let _ = self.state.shutdown_tx.send(true);
+        self.state
+            .services
+            .playbackstate
+            .cancel_all_detail_preheats();
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+
+        let playback_drain = async {
+            if let Some(mut pb_task) = self.playback_task.take()
+                && tokio::time::timeout_at(deadline, &mut pb_task)
+                    .await
+                    .is_err()
+            {
+                warn!(
+                    timeout_secs = drain_timeout.as_secs_f64(),
+                    "hexgate embedded playback listener did not drain within timeout; aborting task"
+                );
+                pb_task.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(200), &mut pb_task).await;
+            }
+        };
+
+        let scheduler_drain = async {
+            if let Some(handle) = self.scheduler_handle.take()
+                && !handle.shutdown_with_timeout(drain_timeout).await
+            {
+                warn!(
+                    timeout_secs = drain_timeout.as_secs_f64(),
+                    "hexgate embedded scheduler did not converge within drain timeout"
+                );
+            }
+        };
+
+        tokio::join!(playback_drain, scheduler_drain);
+        self.state.shutdown_runtime_plugins().await;
+        self.state.logs.flush().await;
+        self.state.db.pool().close().await;
+    }
 }
 
 /// Boot a standalone Hexgate Rust HTTP server (isolated `:2083` 302/Emby gateway + `:2084` REST API/SPA + scheduler).

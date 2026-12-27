@@ -1,6 +1,13 @@
 import { useEffect, useRef } from "react"
 import { queryClient, queryKeys } from "@/lib/query"
-import { clearToken, getToken } from "@/lib/utils"
+import {
+  apiUrl,
+  clearToken,
+  getToken,
+  isEmbeddedBase,
+  redirectToLogin,
+  resetEmbeddedSessionCache,
+} from "@/lib/utils"
 
 export interface ServerChangeEvent {
   topic: string
@@ -101,19 +108,23 @@ async function connectStream() {
   if (!running) return
   if (typeof document !== "undefined" && document.hidden) return
   const token = getToken()
-  if (!token) return
+  if (!token && !isEmbeddedBase()) return
 
   abortController?.abort()
   const controller = new AbortController()
   abortController = controller
 
   try {
-    const res = await fetch("/api/events", {
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+    }
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    const res = await fetch(apiUrl("/api/events"), {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "text/event-stream",
-      },
+      credentials: "same-origin",
+      headers,
       cache: "no-store",
       signal: controller.signal,
     })
@@ -121,7 +132,8 @@ async function connectStream() {
     if (res.status === 401) {
       stopServerEvents()
       clearToken()
-      window.location.href = "/login"
+      resetEmbeddedSessionCache()
+      redirectToLogin()
       return
     }
     if (!res.ok || !res.body) {

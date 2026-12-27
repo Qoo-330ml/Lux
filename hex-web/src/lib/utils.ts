@@ -13,6 +13,131 @@ const CONFIG_REVISION_HEADER = "X-Hexgate-Config-Revision"
 export const CONFIG_CONFLICT_EVENT = "hexgate:config-conflict"
 
 let latestConfigRevision: string | null = null
+let embeddedInLuxRuntime: boolean | null = null
+
+export interface EmbeddedSessionInfo {
+  authenticated: boolean
+  embeddedInLux: boolean
+  user?: string
+  username?: string
+  role?: string
+}
+
+let embeddedSessionPromise: Promise<EmbeddedSessionInfo> | null = null
+
+export function appBasePath(): string {
+  const raw = (import.meta.env.BASE_URL || "/").trim()
+  if (!raw || raw === "/") return ""
+  const withLeading = raw.startsWith("/") ? raw : `/${raw}`
+  return withLeading.replace(/\/+$/, "")
+}
+
+export function isEmbeddedBase(): boolean {
+  return appBasePath().length > 0
+}
+
+export function isEmbeddedInLux(): boolean {
+  return embeddedInLuxRuntime ?? isEmbeddedBase()
+}
+
+export function appPath(routePath: string): string {
+  const base = appBasePath()
+  if (!routePath) return base || "/"
+  const normalized = routePath.startsWith("/") ? routePath : `/${routePath}`
+  if (!base || normalized === base || normalized.startsWith(`${base}/`)) {
+    return normalized
+  }
+  return `${base}${normalized}`
+}
+
+export function apiUrl(path: string): string {
+  if (!isEmbeddedBase()) return path
+  if (path === "/api") return "/api/hex"
+  if (path.startsWith("/api/") && !path.startsWith("/api/hex/")) {
+    return `/api/hex/${path.slice("/api/".length)}`
+  }
+  return path
+}
+
+export function getLuxCsrfToken(): string | null {
+  if (typeof document === "undefined" || !document.cookie) return null
+  for (const part of document.cookie.split(";")) {
+    const trimmed = part.trim()
+    if (!trimmed.startsWith("lux_csrf=")) continue
+    const raw = trimmed.slice("lux_csrf=".length)
+    try {
+      const decoded = decodeURIComponent(raw).trim()
+      return decoded || null
+    } catch {
+      return raw.trim() || null
+    }
+  }
+  return null
+}
+
+export function withCsrfHeader(
+  method: string | undefined,
+  headers: Record<string, string>
+): Record<string, string> {
+  const upper = (method || "GET").toUpperCase()
+  if (upper === "GET" || upper === "HEAD" || upper === "OPTIONS") {
+    return headers
+  }
+  const hasCsrf = Object.keys(headers).some(k => k.toLowerCase() === "x-csrf-token")
+  if (!hasCsrf) {
+    const csrf = getLuxCsrfToken()
+    if (csrf) {
+      headers["X-CSRF-Token"] = csrf
+    }
+  }
+  return headers
+}
+
+export function redirectToLogin() {
+  if (isEmbeddedInLux()) {
+    window.location.href = "/"
+    return
+  }
+  window.location.href = appPath("/login")
+}
+
+export function resetEmbeddedSessionCache() {
+  embeddedSessionPromise = null
+}
+
+export async function probeEmbeddedSession(): Promise<EmbeddedSessionInfo> {
+  if (embeddedSessionPromise) return embeddedSessionPromise
+  embeddedSessionPromise = (async () => {
+    try {
+      const res = await fetch(apiUrl("/api/session"), {
+        credentials: "same-origin",
+        cache: "no-store",
+      })
+      if (!res.ok) {
+        return { authenticated: false, embeddedInLux: isEmbeddedBase() }
+      }
+      const data = (await res.json()) as {
+        authenticated?: boolean
+        embedded_in_lux?: boolean
+        user?: string
+        username?: string
+        role?: string
+      }
+      const embeddedInLux = Boolean(data.embedded_in_lux ?? isEmbeddedBase())
+      embeddedInLuxRuntime = embeddedInLux
+      return {
+        authenticated: Boolean(data.authenticated),
+        embeddedInLux,
+        user: data.user,
+        username: data.username,
+        role: data.role,
+      }
+    } catch {
+      return { authenticated: false, embeddedInLux: isEmbeddedBase() }
+    }
+  })()
+  return embeddedSessionPromise
+}
 
 export function getLatestConfigRevision(): string | null {
   return latestConfigRevision
@@ -102,11 +227,11 @@ export async function copyText(text: string) {
 
 export async function apiFetch(path: string, options?: RequestInit) {
   const token = getToken()
-  const headers: Record<string, string> = {
+  const method = (options?.method || "GET").toUpperCase()
+  const headers: Record<string, string> = withCsrfHeader(method, {
     ...(options?.headers as Record<string, string> || {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  }
-  const method = (options?.method || "GET").toUpperCase()
+  })
   if (isConfigEndpoint(path) && method === "PUT" && latestConfigRevision) {
     const hasCustomLock =
       Object.keys(headers).some(k => {
@@ -121,10 +246,15 @@ export async function apiFetch(path: string, options?: RequestInit) {
   if (options?.body && typeof options.body === "string") {
     headers["Content-Type"] = "application/json"
   }
-  const res = await fetch(path, { ...options, headers })
+  const res = await fetch(apiUrl(path), {
+    ...options,
+    credentials: options?.credentials ?? "same-origin",
+    headers,
+  })
   if (res.status === 401) {
     clearToken()
-    window.location.href = "/login"
+    resetEmbeddedSessionCache()
+    redirectToLogin()
     throw new Error("未授权")
   }
   if (isConfigEndpoint(path)) {

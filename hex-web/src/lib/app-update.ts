@@ -10,7 +10,7 @@ function assetSignatureFromDocument(doc: Document) {
 }
 
 async function fetchLatestAssetSignature() {
-  const res = await fetch("/", {
+  const res = await fetch(import.meta.env.BASE_URL || "/", {
     cache: "no-store",
     headers: { "Cache-Control": "no-cache" },
   })

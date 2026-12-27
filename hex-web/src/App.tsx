@@ -1,6 +1,6 @@
-import { Suspense, lazy } from "react"
+import { Suspense, lazy, useEffect, useState } from "react"
 import { BrowserRouter, Routes, Route, Navigate, useSearchParams } from "react-router-dom"
-import { getToken } from "@/lib/utils"
+import { appBasePath, getToken, isEmbeddedBase, probeEmbeddedSession } from "@/lib/utils"
 import { ToastProvider } from "@/components/ui/toast"
 
 const CHUNK_RELOAD_KEY = "hexgate:chunk-reload"
@@ -69,7 +69,43 @@ function LegacySettingsEmbyRoute() {
 }
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  if (!getToken()) return <Navigate to="/login" replace />
+  const hasToken = Boolean(getToken())
+  const embedded = isEmbeddedBase()
+  const [status, setStatus] = useState<"checking" | "authed" | "unauthed">(() => {
+    if (hasToken) return "authed"
+    return embedded ? "checking" : "unauthed"
+  })
+
+  useEffect(() => {
+    if (hasToken || !embedded) return
+    let active = true
+    void probeEmbeddedSession().then(info => {
+      if (!active) return
+      if (info.authenticated) {
+        setStatus("authed")
+      } else {
+        setStatus("unauthed")
+        if (info.embeddedInLux) {
+          window.location.replace("/")
+        }
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [hasToken, embedded])
+
+  if (status === "checking") {
+    return (
+      <div className="mx-auto max-w-4xl p-6">
+        <PageLoading />
+      </div>
+    )
+  }
+  if (status === "unauthed") {
+    if (embedded) return null
+    return <Navigate to="/login" replace />
+  }
   return <>{children}</>
 }
 
@@ -84,9 +120,10 @@ function PageLoading() {
 }
 
 export default function App() {
+  const basename = appBasePath() || undefined
   return (
     <ToastProvider>
-      <BrowserRouter>
+      <BrowserRouter basename={basename}>
         <Suspense fallback={<PageLoading />}>
           <Routes>
             <Route path="/login" element={<LoginPage />} />

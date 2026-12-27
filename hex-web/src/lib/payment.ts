@@ -1,5 +1,5 @@
 import { getUserToken } from "@/lib/economy"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, apiUrl, withCsrfHeader } from "@/lib/utils"
 
 export type PaymentProductType = "plan_renew" | "permanent" | "plan_new" | "whitelist"
 
@@ -437,20 +437,23 @@ async function readJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<T
 // --- Public Payment API (unauthenticated, never redirects to /login) ---
 
 export async function fetchPublicPayProducts(): Promise<PublicProductsResponse> {
-  const res = await fetch("/api/public/pay/products")
+  const res = await fetch(apiUrl("/api/public/pay/products"), { credentials: "same-origin" })
   return readJsonOrThrow<PublicProductsResponse>(res, "加载套餐列表失败")
 }
 
 export async function previewPublicPayDiscount(
   input: PreviewPublicDiscountInput
 ): Promise<PreviewDiscountOutput> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" }
+  const headers: Record<string, string> = withCsrfHeader("POST", {
+    "Content-Type": "application/json",
+  })
   if (input.use_session) {
     const token = getUserToken()
     if (token) headers["Authorization"] = `Bearer ${token}`
   }
-  const res = await fetch("/api/public/pay/preview-discount", {
+  const res = await fetch(apiUrl("/api/public/pay/preview-discount"), {
     method: "POST",
+    credentials: "same-origin",
     headers,
     body: JSON.stringify({
       product_id: input.product_id,
@@ -464,13 +467,16 @@ export async function previewPublicPayDiscount(
 }
 
 export async function createPublicPayOrder(input: CreatePublicOrderInput): Promise<PublicPaymentOrder> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" }
+  const headers: Record<string, string> = withCsrfHeader("POST", {
+    "Content-Type": "application/json",
+  })
   if (input.use_session) {
     const token = getUserToken()
     if (token) headers["Authorization"] = `Bearer ${token}`
   }
-  const res = await fetch("/api/public/pay/orders", {
+  const res = await fetch(apiUrl("/api/public/pay/orders"), {
     method: "POST",
+    credentials: "same-origin",
     headers,
     body: JSON.stringify({
       product_id: input.product_id,
@@ -486,7 +492,8 @@ export async function createPublicPayOrder(input: CreatePublicOrderInput): Promi
 
 export async function fetchPublicPayOrder(orderId: string, token: string): Promise<PublicPaymentOrder> {
   const res = await fetch(
-    `/api/public/pay/orders/${encodeURIComponent(orderId.trim())}?token=${encodeURIComponent(token.trim())}`
+    apiUrl(`/api/public/pay/orders/${encodeURIComponent(orderId.trim())}?token=${encodeURIComponent(token.trim())}`),
+    { credentials: "same-origin" }
   )
   const payload = await readJsonOrThrow<{ data: PublicPaymentOrder }>(res, "查询订单失败")
   return payload.data
@@ -494,8 +501,8 @@ export async function fetchPublicPayOrder(orderId: string, token: string): Promi
 
 export async function refreshPublicPayOrder(orderId: string, token: string): Promise<PublicPaymentOrder> {
   const res = await fetch(
-    `/api/public/pay/orders/${encodeURIComponent(orderId.trim())}/refresh?token=${encodeURIComponent(token.trim())}`,
-    { method: "POST" }
+    apiUrl(`/api/public/pay/orders/${encodeURIComponent(orderId.trim())}/refresh?token=${encodeURIComponent(token.trim())}`),
+    { method: "POST", credentials: "same-origin", headers: withCsrfHeader("POST", {}) }
   )
   const payload = await readJsonOrThrow<{ data: PublicPaymentOrder }>(res, "刷新订单状态失败")
   return payload.data

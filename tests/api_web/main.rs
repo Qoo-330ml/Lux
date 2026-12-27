@@ -5,6 +5,7 @@ mod acl;
 mod api_error_contract;
 mod domain;
 mod health;
+mod hexgate_embedded;
 mod rate_limit;
 mod ready_version;
 mod remote;

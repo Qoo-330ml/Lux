@@ -253,6 +253,20 @@ async fn playback_cors_middleware(req: Request, next: Next) -> Response {
     cors_middleware(req, next).await
 }
 
+/// Embedded CORS middleware when hosted under Lux (`/api/hex/*`):
+/// only applies CORS on sandboxed plugin iframes (`Origin: null` on `/api/plugins/*`)
+/// and PT browser extension sync endpoints (`/api/pt/extension/*`), leaving Lux's
+/// same-origin cookie-authenticated management APIs strictly same-origin.
+async fn embedded_cors_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let needs_cors = is_sandboxed_plugin_iframe_path(path)
+        || path.starts_with("/api/pt/extension/");
+    if !needs_cors {
+        return next.run(req).await;
+    }
+    cors_middleware(req, next).await
+}
+
 /// P0-08: Wrap `text/event-stream` responses so they terminate immediately when `state.shutdown_tx`
 /// broadcasts `true`, preventing `axum::serve(...).with_graceful_shutdown(...)` from deadlocking on
 /// open SSE connections, and ensure `X-Accel-Buffering: no` is always set for reverse proxies.
@@ -455,14 +469,8 @@ pub fn build_playback_router(state: AppState) -> Router {
     build_playback_router_for_server(state, None)
 }
 
-/// Build an isolated Playback + Emby Reverse Proxy router targeting either the primary Emby server
-/// (`None`) or an `EmbyConfig.additional_servers[index]` entry (`Some(index)`).
-pub fn build_playback_router_for_server(
-    state: AppState,
-    target_server_index: Option<usize>,
-) -> Router {
+fn build_playback_core_routes() -> Router<AppState> {
     Router::new()
-        .route("/healthz", get(playback_healthz))
         .route(
             "/hexgate/expired-notice.mp4",
             get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
@@ -489,12 +497,107 @@ pub fn build_playback_router_for_server(
             get(redirect302::resolve_json_get).post(redirect302::resolve_json_post),
         )
         .route("/api/v1/hls/{pick_code}", get(redirect302::resolve_cloud_hls))
+}
+
+/// Build an isolated Playback + Emby Reverse Proxy router targeting either the primary Emby server
+/// (`None`) or an `EmbyConfig.additional_servers[index]` entry (`Some(index)`).
+pub fn build_playback_router_for_server(
+    state: AppState,
+    target_server_index: Option<usize>,
+) -> Router {
+    build_playback_core_routes()
+        .route("/healthz", get(playback_healthz))
         // Management `/api/*` routes are NEVER mounted on the playback router; any non-Hexgate
         // `/api/*` request (such as Lux `/api/v1/*` or Emby/Jellyfin plugin endpoints) falls
         // through transparently to the upstream media server reverse proxy, matching Go Caddy.
         .fallback_service(emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()))
         .layer(middleware::from_fn(playback_cors_middleware))
         .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Build the pure 302 playback & resolution router for in-process Lux embedding (`:8097`).
+///
+/// Mounts ONLY Hexgate's 302 playback, expired-notice, resolve, and cloud HLS routes —
+/// deliberately omits the standalone Emby reverse proxy fallback (B6 removed in Lux fusion).
+pub fn build_embedded_playback_router(state: AppState) -> Router {
+    build_playback_core_routes()
+        .layer(middleware::from_fn(playback_cors_middleware))
+        .with_state(state)
+}
+
+/// Build the optional standalone compatibility `:2083` pure 302 playback router in Lux-embedded mode.
+///
+/// Includes `/healthz` alongside the 302 playback routes, with NO Emby reverse proxy fallback.
+pub fn build_embedded_compat_playback_router(state: AppState) -> Router {
+    build_playback_core_routes()
+        .route("/healthz", get(playback_healthz))
+        .layer(middleware::from_fn(playback_cors_middleware))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Build the uploaded-avatar static handler router (`/uploads/avatars/{*path}`).
+pub fn build_uploaded_avatars_router(state: AppState) -> Router {
+    let _ = ensure_avatars_dir(&state.data_dir());
+    Router::new()
+        .route(
+            "/uploads/avatars/{*path}",
+            get(serve_uploaded_avatar).head(serve_uploaded_avatar),
+        )
+        .with_state(state)
+}
+
+fn build_management_routes(state: &AppState) -> Router<AppState> {
+    let _ = ensure_avatars_dir(&state.data_dir());
+    Router::new()
+        .merge(auth_sys::routes())
+        .merge(p115_strm::routes())
+        .merge(organizer_sub::routes())
+        .merge(files_storage::routes())
+        .merge(emby_segments::routes())
+        .merge(economy_pay::routes())
+        .merge(hexpool_pt_mcp::routes())
+        .merge(plugins::routes())
+        // P0 #24: Unified scheduler routes (admin-authed inside handlers via `AdminAuth`)
+        .route("/api/tasks/scheduler", get(p115_strm::list_scheduler_tasks))
+        .route(
+            "/api/tasks/scheduler/{id}/run",
+            post(p115_strm::run_scheduler_task),
+        )
+        .route(
+            "/hexgate/expired-notice.mp4",
+            get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
+        )
+        .route(
+            "/uploads/avatars/{*path}",
+            get(serve_uploaded_avatar).head(serve_uploaded_avatar),
+        )
+}
+
+/// Build the embedded Hexgate management API router mounted inside Lux under `/api/hex/*`.
+///
+/// Expects Lux's mount middleware to rewrite `/<rest>` -> `/api/<rest>` (or `/healthz` directly)
+/// and attach `EmbeddedAuthPrincipal` for authenticated Lux sessions/API keys.
+pub fn build_embedded_api_router(state: AppState) -> Router {
+    let compression_predicate = DefaultPredicate::new()
+        .and(NotForContentType::new("text/event-stream"))
+        .and(NotForContentType::new("video/"))
+        .and(NotForContentType::new("audio/"));
+
+    build_management_routes(&state)
+        .route("/api/{*rest}", any(api_not_found))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            shutdown_aware_sse_middleware,
+        ))
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .compress_when(compression_predicate),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(middleware::from_fn(embedded_cors_middleware))
         .with_state(state)
 }
 
@@ -516,31 +619,7 @@ pub fn build_router(state: AppState) -> Router {
 /// - Unified scheduler routes (`GET /api/tasks/scheduler`, `POST /api/tasks/scheduler/{id}/run`)
 ///   are registered here statically so they take precedence over `/api/tasks/{task_type}`.
 pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> Router {
-    let mut router = Router::new()
-        .merge(auth_sys::routes())
-        .merge(p115_strm::routes())
-        .merge(organizer_sub::routes())
-        .merge(files_storage::routes())
-        .merge(emby_segments::routes())
-        .merge(economy_pay::routes())
-        .merge(hexpool_pt_mcp::routes())
-        .merge(plugins::routes())
-        // P0 #24: Unified scheduler routes (admin-authed inside handlers via `AdminAuth`)
-        .route("/api/tasks/scheduler", get(p115_strm::list_scheduler_tasks))
-        .route(
-            "/api/tasks/scheduler/{id}/run",
-            post(p115_strm::run_scheduler_task),
-        )
-        .route(
-            "/hexgate/expired-notice.mp4",
-            get(redirect302::serve_expired_notice).head(redirect302::serve_expired_notice),
-        );
-
-    let _ = ensure_avatars_dir(&state.data_dir());
-    router = router.route(
-        "/uploads/avatars/{*path}",
-        get(serve_uploaded_avatar).head(serve_uploaded_avatar),
-    );
+    let mut router = build_management_routes(&state);
 
     if let Some(dir) = spa_dir {
         let index_html = dir.join("index.html");

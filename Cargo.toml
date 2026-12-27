@@ -115,6 +115,7 @@ hexgate-strm = { path = "crates/hexgate-strm" }
 hexgate-upload = { path = "crates/hexgate-upload" }
 hexgate-organizer = { path = "crates/hexgate-organizer" }
 hexgate-subscription = { path = "crates/hexgate-subscription" }
+hexgate-server = { path = "crates/hexgate-server" }
 
 [package]
 name = "luxd"
@@ -142,6 +143,9 @@ httpdate = "1"
 lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
 hmac = "0.12"
 http-body = "1"
+hexgate-core = { workspace = true }
+hexgate-db = { workspace = true }
+hexgate-server = { workspace = true }
 libc = "0.2"
 lux-plugin-protocol = { path = "crates/lux-plugin-protocol" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

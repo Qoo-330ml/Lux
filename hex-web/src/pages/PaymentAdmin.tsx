@@ -54,7 +54,7 @@ import {
   type PaymentStats,
 } from "@/lib/payment"
 import { useToast } from "@/lib/toast"
-import { cn, copyText } from "@/lib/utils"
+import { appPath, cn, copyText } from "@/lib/utils"
 import { OrderDetailPanel } from "@/pages/payment-admin/OrderDetailPanel"
 import { PaySettingsTab } from "@/pages/payment-admin/PaySettingsTab"
 import { PointsAdminTab } from "@/pages/payment-admin/PointsAdminTab"
@@ -252,7 +252,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
   }
 
   const handleCopyPayLink = async () => {
-    const url = `${window.location.origin}/pay`
+    const url = `${window.location.origin}${appPath("/pay")}`
     try {
       await copyText(url)
       setCopiedPayUrl(true)
