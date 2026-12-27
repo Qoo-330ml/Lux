@@ -911,10 +911,11 @@ impl Database {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(15_000))
             .foreign_keys(false)
-            .pragma("cache_size", "-32000")
+            .pragma("cache_size", "-8000")
             .pragma("temp_store", "MEMORY")
             .pragma("mmap_size", "134217728")
-            .pragma("wal_autocheckpoint", "2000");
+            .pragma("wal_autocheckpoint", "2000")
+            .pragma("journal_size_limit", "16777216");
 
         let pool = SqlitePoolOptions::new()
             .max_connections(8)

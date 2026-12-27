@@ -292,6 +292,15 @@ pub struct HexPoolPublishedFileRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct HexPoolPublishedKeyRow {
+    pub id: i64,
+    pub driver_name: String,
+    pub sha1: String,
+    pub enabled: bool,
+    pub user_disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct PendingDeletionRow {
     pub id: i64,
     pub source: String,

@@ -2440,18 +2440,43 @@ impl Store {
         page: i64,
         page_size: i64,
     ) -> Result<(Vec<HexPoolPublishedFileRow>, i64)> {
+        self.query_hexpool_published_filtered(query, status, None, None, page, page_size)
+            .await
+    }
+
+    pub async fn query_hexpool_published_filtered(
+        &self,
+        query: Option<&str>,
+        status: Option<&str>,
+        driver_name: Option<&str>,
+        publish_origin: Option<&str>,
+        page: i64,
+        page_size: i64,
+    ) -> Result<(Vec<HexPoolPublishedFileRow>, i64)> {
         let status_norm = status.unwrap_or("enabled").trim().to_ascii_lowercase();
+        let drv_opt = driver_name.map(str::trim).filter(|s| !s.is_empty());
+        let orig_opt = publish_origin
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let push_where = |qb: &mut QueryBuilder<Sqlite>| {
             match status_norm.as_str() {
                 "disabled" => {
-                    qb.push(" WHERE user_disabled = 1");
+                    qb.push(" WHERE (user_disabled = 1 OR enabled = 0)");
                 }
                 "all" => {
-                    qb.push(" WHERE (enabled = 1 OR user_disabled = 1)");
+                    qb.push(" WHERE 1 = 1");
                 }
                 _ => {
-                    qb.push(" WHERE enabled = 1");
+                    qb.push(" WHERE enabled = 1 AND user_disabled = 0");
                 }
+            }
+            if let Some(drv) = drv_opt {
+                qb.push(" AND driver_name = ");
+                qb.push_bind(drv.to_owned());
+            }
+            if let Some(orig) = orig_opt.as_deref() {
+                qb.push(" AND LOWER(publish_origin) = ");
+                qb.push_bind(orig.to_owned());
             }
             if let Some(s) = query.map(str::trim).filter(|s| !s.is_empty()) {
                 let like = format!("%{s}%");
@@ -2656,6 +2681,95 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Count `hexpool_published_files` rows matching optional `driver_name` and `enabled_only`
+    /// (`enabled = 1 AND user_disabled = 0`) without loading rows or sorting.
+    pub async fn count_hexpool_published_files(
+        &self,
+        driver_name: &str,
+        enabled_only: bool,
+    ) -> Result<i64> {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM hexpool_published_files WHERE 1 = 1");
+        let drv = driver_name.trim();
+        if !drv.is_empty() {
+            qb.push(" AND driver_name = ");
+            qb.push_bind(drv.to_owned());
+        }
+        if enabled_only {
+            qb.push(" AND enabled = 1 AND user_disabled = 0");
+        }
+        let (cnt,): (i64,) = qb
+            .build_query_as()
+            .fetch_one(self.pool())
+            .await
+            .map_err(db_err)?;
+        Ok(cnt)
+    }
+
+    /// Return distinct non-empty `driver_name` values present in `hexpool_published_files`.
+    pub async fn list_hexpool_published_drivers(&self) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT driver_name FROM hexpool_published_files WHERE driver_name <> ''",
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|(d,)| d).collect())
+    }
+
+    /// Return lightweight key projections (`id`, `driver_name`, `sha1`, `enabled`, `user_disabled`)
+    /// without `SELECT *` or `ORDER BY` sorting.
+    pub async fn list_hexpool_published_keys(
+        &self,
+        driver_name: &str,
+        enabled_only: bool,
+    ) -> Result<Vec<HexPoolPublishedKeyRow>> {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT id, driver_name, sha1, enabled, user_disabled FROM hexpool_published_files WHERE 1 = 1",
+        );
+        let drv = driver_name.trim();
+        if !drv.is_empty() {
+            qb.push(" AND driver_name = ");
+            qb.push_bind(drv.to_owned());
+        }
+        if enabled_only {
+            qb.push(" AND enabled = 1 AND user_disabled = 0");
+        }
+        qb.build_query_as()
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    /// Return the set of normalized uppercase `sha1` values matching optional `driver_name` and
+    /// `enabled_only` without `SELECT *` or `ORDER BY` sorting.
+    pub async fn list_hexpool_published_sha1_set(
+        &self,
+        driver_name: &str,
+        enabled_only: bool,
+    ) -> Result<HashSet<String>> {
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT sha1 FROM hexpool_published_files WHERE 1 = 1");
+        let drv = driver_name.trim();
+        if !drv.is_empty() {
+            qb.push(" AND driver_name = ");
+            qb.push_bind(drv.to_owned());
+        }
+        if enabled_only {
+            qb.push(" AND enabled = 1 AND user_disabled = 0");
+        }
+        let rows: Vec<(String,)> = qb
+            .build_query_as()
+            .fetch_all(self.pool())
+            .await
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(s,)| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+
     pub async fn get_hexpool_published_file(
         &self,
         id: i64,
@@ -2756,6 +2870,134 @@ impl Store {
         .await
     }
 
+    /// Batch-upsert `hexpool_published_files` rows in chunked `BEGIN IMMEDIATE` transactions
+    /// (500 rows per transaction) with exact `upsert_hexpool_published_file` preservation semantics,
+    /// skipping redundant disk/index rewrites when an existing row's effective fields are unchanged.
+    /// Returns the persisted rows in input order.
+    pub async fn upsert_hexpool_published_files_batch(
+        &self,
+        items: &[HexPoolPublishedFileRow],
+    ) -> Result<Vec<HexPoolPublishedFileRow>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut normalized: Vec<(&HexPoolPublishedFileRow, String, String, String)> =
+            Vec::with_capacity(items.len());
+        for item in items {
+            let driver = item.driver_name.trim().to_owned();
+            let sha1 = item.sha1.trim().to_ascii_uppercase();
+            if driver.is_empty() || sha1.is_empty() {
+                return Err(HexError::InvalidInput(
+                    "driver_name and sha1 are required".into(),
+                ));
+            }
+            let origin = item.publish_origin.trim().to_ascii_lowercase();
+            normalized.push((item, driver, sha1, origin));
+        }
+
+        let now = now_iso();
+        let mut results = Vec::with_capacity(items.len());
+        for chunk in normalized.chunks(500) {
+            let chunk_saved = with_busy_retry(|| {
+                let now = now.clone();
+                async move {
+                    let mut tx = self.begin_immediate().await?;
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (item, driver, sha1, origin) in chunk {
+                        let maybe_saved: Option<HexPoolPublishedFileRow> = sqlx::query_as(
+                            r#"INSERT INTO hexpool_published_files
+                               (driver_name, sha1, file_size, file_name, file_path, pick_code, media_type,
+                                tmdb_id, tmdb_title, tmdb_year, season, episode, quality, source, video_codec,
+                                publish_origin, published_at, enabled, user_disabled, created_at, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(driver_name, sha1) DO UPDATE SET
+                                 file_size = excluded.file_size,
+                                 file_name = excluded.file_name,
+                                 file_path = excluded.file_path,
+                                 pick_code = excluded.pick_code,
+                                 media_type = CASE WHEN excluded.tmdb_id <> 0 OR excluded.media_type <> '' THEN excluded.media_type ELSE hexpool_published_files.media_type END,
+                                 tmdb_id = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_id ELSE hexpool_published_files.tmdb_id END,
+                                 tmdb_title = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_title ELSE hexpool_published_files.tmdb_title END,
+                                 tmdb_year = CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_year ELSE hexpool_published_files.tmdb_year END,
+                                 season = excluded.season,
+                                 episode = excluded.episode,
+                                 quality = excluded.quality,
+                                 source = excluded.source,
+                                 video_codec = excluded.video_codec,
+                                 publish_origin = CASE WHEN excluded.publish_origin <> '' THEN excluded.publish_origin ELSE hexpool_published_files.publish_origin END,
+                                 published_at = excluded.published_at,
+                                 user_disabled = CASE WHEN hexpool_published_files.user_disabled = 1 THEN 1 ELSE excluded.user_disabled END,
+                                 enabled = CASE WHEN hexpool_published_files.user_disabled = 1 OR excluded.user_disabled = 1 THEN 0 ELSE excluded.enabled END,
+                                 updated_at = excluded.updated_at
+                               WHERE
+                                 hexpool_published_files.file_size IS NOT excluded.file_size
+                                 OR hexpool_published_files.file_name IS NOT excluded.file_name
+                                 OR hexpool_published_files.file_path IS NOT excluded.file_path
+                                 OR hexpool_published_files.pick_code IS NOT excluded.pick_code
+                                 OR hexpool_published_files.media_type IS NOT (CASE WHEN excluded.tmdb_id <> 0 OR excluded.media_type <> '' THEN excluded.media_type ELSE hexpool_published_files.media_type END)
+                                 OR hexpool_published_files.tmdb_id IS NOT (CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_id ELSE hexpool_published_files.tmdb_id END)
+                                 OR hexpool_published_files.tmdb_title IS NOT (CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_title ELSE hexpool_published_files.tmdb_title END)
+                                 OR hexpool_published_files.tmdb_year IS NOT (CASE WHEN excluded.tmdb_id <> 0 THEN excluded.tmdb_year ELSE hexpool_published_files.tmdb_year END)
+                                 OR hexpool_published_files.season IS NOT excluded.season
+                                 OR hexpool_published_files.episode IS NOT excluded.episode
+                                 OR hexpool_published_files.quality IS NOT excluded.quality
+                                 OR hexpool_published_files.source IS NOT excluded.source
+                                 OR hexpool_published_files.video_codec IS NOT excluded.video_codec
+                                 OR hexpool_published_files.publish_origin IS NOT (CASE WHEN excluded.publish_origin <> '' THEN excluded.publish_origin ELSE hexpool_published_files.publish_origin END)
+                                 OR hexpool_published_files.user_disabled IS NOT (CASE WHEN hexpool_published_files.user_disabled = 1 THEN 1 ELSE excluded.user_disabled END)
+                                 OR hexpool_published_files.enabled IS NOT (CASE WHEN hexpool_published_files.user_disabled = 1 OR excluded.user_disabled = 1 THEN 0 ELSE excluded.enabled END)
+                               RETURNING id, driver_name, sha1, file_size, file_name, file_path, pick_code, media_type,
+                                         tmdb_id, tmdb_title, tmdb_year, season, episode, quality, source, video_codec,
+                                         publish_origin, enabled, user_disabled, updated_at"#,
+                        )
+                        .bind(driver)
+                        .bind(sha1)
+                        .bind(item.file_size)
+                        .bind(&item.file_name)
+                        .bind(&item.file_path)
+                        .bind(&item.pick_code)
+                        .bind(&item.media_type)
+                        .bind(item.tmdb_id)
+                        .bind(&item.tmdb_title)
+                        .bind(item.tmdb_year)
+                        .bind(item.season)
+                        .bind(item.episode)
+                        .bind(&item.quality)
+                        .bind(&item.source)
+                        .bind(&item.video_codec)
+                        .bind(origin)
+                        .bind(&now)
+                        .bind(item.enabled && !item.user_disabled)
+                        .bind(item.user_disabled)
+                        .bind(&now)
+                        .bind(&now)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+
+                        let saved = match maybe_saved {
+                            Some(row) => row,
+                            None => sqlx::query_as(
+                                "SELECT * FROM hexpool_published_files WHERE driver_name = ? AND sha1 = ? LIMIT 1",
+                            )
+                            .bind(driver)
+                            .bind(sha1)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(db_err)?,
+                        };
+                        out.push(saved);
+                    }
+                    tx.commit().await.map_err(db_err)?;
+                    Ok(out)
+                }
+            })
+            .await?;
+            results.extend(chunk_saved);
+        }
+        Ok(results)
+    }
+
     /// Update the `enabled` flag on a `hexpool_published_files` row without mutating `user_disabled`
     /// (Go `HexPoolStore.SetPublishedEnabled` parity).
     pub async fn set_hexpool_published_enabled(&self, id: i64, enabled: bool) -> Result<u64> {
@@ -2821,6 +3063,40 @@ impl Store {
                 .await
                 .map_err(db_err)?;
             Ok(res.rows_affected())
+        })
+        .await
+    }
+
+    /// Delete `hexpool_published_files` rows by ID in 400-row chunks inside a single
+    /// `BEGIN IMMEDIATE` transaction. When `preserve_user_disabled` is true, rows with
+    /// `user_disabled = 1` are never deleted.
+    pub async fn delete_hexpool_published_files_by_ids(
+        &self,
+        ids: &[i64],
+        preserve_user_disabled: bool,
+    ) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        with_busy_retry(|| async {
+            let mut tx = self.begin_immediate().await?;
+            let mut deleted = 0_u64;
+            for chunk in ids.chunks(400) {
+                let mut qb = QueryBuilder::<Sqlite>::new(if preserve_user_disabled {
+                    "DELETE FROM hexpool_published_files WHERE user_disabled = 0 AND id IN ("
+                } else {
+                    "DELETE FROM hexpool_published_files WHERE id IN ("
+                });
+                let mut sep = qb.separated(", ");
+                for id in chunk {
+                    sep.push_bind(*id);
+                }
+                sep.push_unseparated(")");
+                let res = qb.build().execute(&mut *tx).await.map_err(db_err)?;
+                deleted += res.rows_affected();
+            }
+            tx.commit().await.map_err(db_err)?;
+            Ok(deleted)
         })
         .await
     }
@@ -3405,5 +3681,169 @@ mod tests {
         let remaining = store.list_active_episode_claims(Some(10), 20).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].episode, 3);
+    }
+
+    #[tokio::test]
+    async fn upsert_hexpool_published_files_batch_chunks_preserves_state_and_skips_noop_rewrites() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // 1. Insert 620 rows (>500 chunk boundary) with lowercase sha1 and verify normalization.
+        let mut batch: Vec<HexPoolPublishedFileRow> = (0..620)
+            .map(|i| {
+                let mut r = make_published_row("drv-batch", &format!("sha1_b_{i:04}"), true, false);
+                r.tmdb_id = if i == 0 { 550 } else { 0 };
+                r.tmdb_title = if i == 0 { "Fight Club".into() } else { String::new() };
+                r.tmdb_year = if i == 0 { 1999 } else { 0 };
+                r.publish_origin = "STRM".into();
+                r
+            })
+            .collect();
+        let saved = store
+            .upsert_hexpool_published_files_batch(&batch)
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 620);
+        assert_eq!(saved[0].sha1, "SHA1_B_0000");
+        assert_eq!(saved[0].publish_origin, "strm");
+        assert_eq!(
+            store
+                .count_hexpool_published_files("drv-batch", true)
+                .await
+                .unwrap(),
+            620
+        );
+
+        // 2. Pin updated_at on row 0 and re-upsert an identical row (with incoming tmdb_id=0 and
+        //    empty publish_origin); effective columns are unchanged so updated_at must NOT move.
+        sqlx::query("UPDATE hexpool_published_files SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?")
+            .bind(saved[0].id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let mut noop_row = batch[0].clone();
+        noop_row.tmdb_id = 0;
+        noop_row.tmdb_title = String::new();
+        noop_row.tmdb_year = 0;
+        noop_row.publish_origin = String::new();
+        let re_saved = store
+            .upsert_hexpool_published_files_batch(&[noop_row])
+            .await
+            .unwrap();
+        assert_eq!(re_saved.len(), 1);
+        assert_eq!(re_saved[0].tmdb_id, 550);
+        assert_eq!(re_saved[0].tmdb_title, "Fight Club");
+        assert_eq!(re_saved[0].publish_origin, "strm");
+        assert_eq!(
+            re_saved[0].updated_at, "2020-01-01T00:00:00Z",
+            "unchanged re-upsert should skip disk/index rewrite"
+        );
+
+        // 3. Mark row 1 user_disabled=1, then re-upsert with changed file_size and enabled=true:
+        //    file_size must update while user_disabled=1 and enabled=0 are preserved.
+        store
+            .set_hexpool_published_user_disabled(saved[1].id, true)
+            .await
+            .unwrap();
+        batch[1].file_size = 999_999;
+        batch[1].enabled = true;
+        batch[1].user_disabled = false;
+        let updated = store
+            .upsert_hexpool_published_files_batch(&batch[1..2])
+            .await
+            .unwrap();
+        assert_eq!(updated[0].file_size, 999_999);
+        assert!(updated[0].user_disabled);
+        assert!(!updated[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn hexpool_lightweight_queries_and_sql_filtered_pagination_match_full_listing() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        let mut r1 = make_published_row("drv-a", "SHA_A1", true, false);
+        r1.publish_origin = "scan".into();
+        r1.file_name = "Dune.2021.mkv".into();
+        let mut r2 = make_published_row("drv-a", "SHA_A2", false, true);
+        r2.publish_origin = "strm".into();
+        r2.file_name = "Dune.Disabled.mkv".into();
+        let mut r3 = make_published_row("drv-b", "SHA_B1", true, false);
+        r3.publish_origin = "strm".into();
+        r3.file_name = "Arrival.2016.mkv".into();
+        let mut r4 = make_published_row("drv-b", "SHA_B2", false, false);
+        r4.publish_origin = "scan".into();
+        r4.file_name = "Arrival.Off.mkv".into();
+
+        let saved = store
+            .upsert_hexpool_published_files_batch(&[r1, r2, r3, r4])
+            .await
+            .unwrap();
+
+        let mut drivers = store.list_hexpool_published_drivers().await.unwrap();
+        drivers.sort();
+        assert_eq!(drivers, vec!["drv-a".to_owned(), "drv-b".to_owned()]);
+
+        assert_eq!(store.count_hexpool_published_files("", false).await.unwrap(), 4);
+        assert_eq!(store.count_hexpool_published_files("", true).await.unwrap(), 2);
+        assert_eq!(store.count_hexpool_published_files("drv-a", true).await.unwrap(), 1);
+
+        let keys_a = store.list_hexpool_published_keys("drv-a", false).await.unwrap();
+        assert_eq!(keys_a.len(), 2);
+        let sha_set_a = store
+            .list_hexpool_published_sha1_set("drv-a", true)
+            .await
+            .unwrap();
+        assert_eq!(sha_set_a, HashSet::from(["SHA_A1".to_owned()]));
+
+        // SQL-filtered pagination by driver + origin + status + search
+        let (rows, total) = store
+            .query_hexpool_published_filtered(
+                Some("Arrival"),
+                Some("enabled"),
+                Some("drv-b"),
+                Some("STRM"),
+                1,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha1, "SHA_B1");
+
+        let (disabled_rows, disabled_total) = store
+            .query_hexpool_published_filtered(None, Some("disabled"), Some("drv-b"), None, 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(disabled_total, 1);
+        assert_eq!(disabled_rows[0].sha1, "SHA_B2");
+
+        // Batch delete by IDs respecting preserve_user_disabled
+        let deleted = store
+            .delete_hexpool_published_files_by_ids(&[saved[0].id, saved[1].id], true)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(store.get_hexpool_published_file(saved[0].id).await.unwrap().is_none());
+        assert!(store.get_hexpool_published_file(saved[1].id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn database_open_applies_wal_and_memory_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pragma_check.db");
+        let db = Database::open(&db_path).await.unwrap();
+
+        let (journal_limit,): (i64,) = sqlx::query_as("PRAGMA journal_size_limit")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let (cache_size,): (i64,) = sqlx::query_as("PRAGMA cache_size")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(journal_limit, 16_777_216);
+        assert_eq!(cache_size, -8000);
     }
 }

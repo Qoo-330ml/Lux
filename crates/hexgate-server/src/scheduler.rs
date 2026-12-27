@@ -5295,30 +5295,27 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
     let gateway_configured =
         !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty();
 
-    // P1-38 + P1-39: Load ALL published files without 500-row truncation. When the share scope is
-    // empty (or a driver was removed from configured roots), prune stale local rows and revoke
-    // them from the gateway instead of republishing old resources!
-    let all_existing_rows = state
-        .store
-        .list_all_hexpool_published_files("", false)
-        .await?;
-    let mut orphan_rows_by_driver: BTreeMap<String, Vec<hexgate_db::HexPoolPublishedFileRow>> =
-        BTreeMap::new();
-    for row in all_existing_rows {
-        let drv_key = row.driver_name.trim().to_ascii_lowercase();
-        let active_target = roots_by_driver
-            .keys()
-            .any(|k| k.trim().eq_ignore_ascii_case(&drv_key));
-        if !active_target && !scanned_drivers.contains(&drv_key) {
-            orphan_rows_by_driver
-                .entry(row.driver_name.clone())
-                .or_default()
-                .push(row);
-        }
-    }
-    if !orphan_rows_by_driver.is_empty() {
+    // P1-38 + P1-39: Inspect distinct drivers first so steady-state runs avoid loading the entire
+    // `hexpool_published_files` table into memory. Only fetch key rows for orphan drivers removed
+    // from configured roots, then prune local rows and revoke them from the gateway.
+    let existing_drivers = state.store.list_hexpool_published_drivers().await?;
+    let orphan_drivers: Vec<String> = existing_drivers
+        .into_iter()
+        .filter(|drv_name| {
+            let drv_key = drv_name.trim().to_ascii_lowercase();
+            let active_target = roots_by_driver
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case(&drv_key));
+            !active_target && !scanned_drivers.contains(&drv_key)
+        })
+        .collect();
+    if !orphan_drivers.is_empty() {
         let mut revoke_candidates: Vec<(i64, String)> = Vec::new();
-        for (drv_name, rows) in orphan_rows_by_driver {
+        for drv_name in orphan_drivers {
+            let rows = state
+                .store
+                .list_hexpool_published_keys(&drv_name, false)
+                .await?;
             for r in &rows {
                 let sha = r.sha1.trim().to_ascii_uppercase();
                 if !sha.is_empty() {
@@ -5358,10 +5355,10 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
         }
     }
 
-    let enabled_rows = state
+    let enabled_count = state
         .store
-        .list_all_hexpool_published_files("", true)
-        .await?;
+        .count_hexpool_published_files("", true)
+        .await? as usize;
     let fallback_skipped = 0usize;
     if gateway_configured {
         let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
@@ -5399,14 +5396,14 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
                 total_scanned,
                 total_upserted,
                 total_pruned,
-                enabled_rows.len(),
+                enabled_count,
                 total_gw_upserted
             ),
             Some(json!({
                 "scanned": total_scanned,
                 "upserted": total_upserted,
                 "stale_pruned": total_pruned,
-                "published": enabled_rows.len(),
+                "published": enabled_count,
                 "gateway_upserted": total_gw_upserted,
                 "gateway_revoked": total_gw_revoked,
             })),
@@ -5417,7 +5414,7 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
         "scanned": total_scanned,
         "upserted": total_upserted,
         "stale_pruned": total_pruned,
-        "published": enabled_rows.len(),
+        "published": enabled_count,
         "remote_synced": gateway_configured,
         "gateway_upserted": total_gw_upserted,
         "gateway_revoked": total_gw_revoked,

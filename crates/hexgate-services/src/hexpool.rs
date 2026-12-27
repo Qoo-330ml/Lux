@@ -2482,9 +2482,9 @@ impl HexPoolService {
     }
 
     /// Scan target cloud directories on `driver`, filter through [`HexPoolPurityFilter`], upsert
-    /// pure items into SQLite via `Store::upsert_hexpool_published_file`, optionally prune stale
-    /// rows via `Store::delete_hexpool_published_files_not_in_keys`, and push batch upsert/revoke
-    /// updates to the configured HexPool gateway if enabled.
+    /// pure items into SQLite in chunked batches via `Store::upsert_hexpool_published_files_batch`,
+    /// optionally prune stale rows, and push batch upsert/revoke updates to the configured HexPool
+    /// gateway if enabled.
     pub async fn scan_and_sync_driver(
         &self,
         driver_name: &str,
@@ -2492,6 +2492,7 @@ impl HexPoolService {
         root_paths: &[String],
         delete_stale: bool,
     ) -> Result<HexPoolScanReport> {
+        const UPSERT_BATCH_SIZE: usize = 500;
         let eff_driver = if driver_name.trim().is_empty() {
             driver.account_name().trim().to_owned()
         } else {
@@ -2503,9 +2504,9 @@ impl HexPoolService {
             ..Default::default()
         };
 
-        let mut keep_sha1s: Vec<String> = Vec::new();
         let mut keep_sha1_set: HashSet<String> = HashSet::new();
         let mut gateway_upsert_map: HashMap<String, ResourceMetadata> = HashMap::new();
+        let mut pending_batch: Vec<HexPoolPublishedFileRow> = Vec::with_capacity(UPSERT_BATCH_SIZE);
 
         for raw_root in root_paths {
             let norm_root = normalize_hexpool_path(raw_root);
@@ -2576,7 +2577,7 @@ impl HexPoolService {
                 let row = HexPoolPublishedFileRow {
                     id: 0,
                     driver_name: eff_driver.clone(),
-                    sha1: sha1.clone(),
+                    sha1,
                     file_size: file.size,
                     file_name,
                     file_path,
@@ -2596,49 +2597,49 @@ impl HexPoolService {
                     updated_at: String::new(),
                 };
                 report.pure_matched += 1;
-                match self.store.upsert_hexpool_published_file(&row).await {
-                    Ok(saved) => {
-                        if keep_sha1_set.insert(saved.sha1.clone()) {
-                            keep_sha1s.push(saved.sha1.clone());
-                        }
-                        if saved.enabled && !saved.user_disabled {
-                            report.upserted += 1;
-                            gateway_upsert_map
-                                .entry(saved.sha1.clone())
-                                .or_insert_with(|| ResourceMetadata::from(&saved));
-                        } else {
-                            report.skipped += 1;
-                            *report
-                                .skipped_reasons
-                                .entry("user_disabled".to_owned())
-                                .or_default() += 1;
-                        }
-                    }
-                    Err(e) => {
-                        report.skipped += 1;
-                        report.errors.push(format!("{sha1}: {e}"));
-                    }
+                pending_batch.push(row);
+                if pending_batch.len() >= UPSERT_BATCH_SIZE {
+                    self.flush_hexpool_upsert_batch(
+                        &mut pending_batch,
+                        Some(&mut keep_sha1_set),
+                        &mut gateway_upsert_map,
+                        &mut report,
+                    )
+                    .await;
                 }
             }
         }
+        if !pending_batch.is_empty() {
+            self.flush_hexpool_upsert_batch(
+                &mut pending_batch,
+                Some(&mut keep_sha1_set),
+                &mut gateway_upsert_map,
+                &mut report,
+            )
+            .await;
+        }
 
         // Optionally prune stale published rows for this driver not observed in the scan
-        // (P1-39: load ALL rows without 1000-row truncation!)
+        // (P1-39: load ALL key projections without 1000-row truncation or full-table sort!)
         let mut revoke_sha1s: Vec<String> = Vec::new();
         if delete_stale && report.errors.is_empty() {
             let existing = self
                 .store
-                .list_all_hexpool_published_files(&eff_driver, false)
+                .list_hexpool_published_keys(&eff_driver, false)
                 .await?;
-            let stale_rows: Vec<&HexPoolPublishedFileRow> = existing
-                .iter()
-                .filter(|r| !keep_sha1_set.contains(&r.sha1.trim().to_ascii_uppercase()))
-                .collect();
-            let stale_ids: Vec<i64> = stale_rows.iter().map(|r| r.id).collect();
-            let stale_shas: Vec<String> = stale_rows
-                .iter()
-                .map(|r| r.sha1.trim().to_ascii_uppercase())
-                .collect();
+            let mut stale_ids: Vec<i64> = Vec::new();
+            let mut deletable_stale_ids: Vec<i64> = Vec::new();
+            let mut stale_shas: Vec<String> = Vec::new();
+            for r in &existing {
+                let sha = r.sha1.trim().to_ascii_uppercase();
+                if !keep_sha1_set.contains(&sha) {
+                    stale_ids.push(r.id);
+                    if !r.user_disabled {
+                        deletable_stale_ids.push(r.id);
+                    }
+                    stale_shas.push(sha);
+                }
+            }
             let still_held = if stale_shas.is_empty() {
                 HashSet::new()
             } else {
@@ -2647,10 +2648,13 @@ impl HexPoolService {
                     .await
                     .unwrap_or_default()
             };
-            let pruned = self
-                .store
-                .delete_hexpool_published_files_not_in_keys(&eff_driver, &keep_sha1s)
-                .await?;
+            let pruned = if deletable_stale_ids.is_empty() {
+                0
+            } else {
+                self.store
+                    .delete_hexpool_published_files_by_ids(&deletable_stale_ids, true)
+                    .await?
+            };
             report.stale_pruned = pruned as usize;
             let mut seen_revoke = HashSet::new();
             for sha in stale_shas {
@@ -2665,6 +2669,69 @@ impl HexPoolService {
             .await;
 
         Ok(report)
+    }
+
+    async fn flush_hexpool_upsert_batch(
+        &self,
+        batch: &mut Vec<HexPoolPublishedFileRow>,
+        mut keep_sha1_set: Option<&mut HashSet<String>>,
+        gateway_upsert_map: &mut HashMap<String, ResourceMetadata>,
+        report: &mut HexPoolScanReport,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        match self.store.upsert_hexpool_published_files_batch(batch).await {
+            Ok(saved_rows) => {
+                for saved in saved_rows {
+                    if let Some(ref mut keep) = keep_sha1_set {
+                        keep.insert(saved.sha1.clone());
+                    }
+                    if saved.enabled && !saved.user_disabled {
+                        report.upserted += 1;
+                        gateway_upsert_map
+                            .entry(saved.sha1.clone())
+                            .or_insert_with(|| ResourceMetadata::from(&saved));
+                    } else {
+                        report.skipped += 1;
+                        *report
+                            .skipped_reasons
+                            .entry("user_disabled".to_owned())
+                            .or_default() += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                // Fall back to per-row upsert on batch error so valid rows still succeed and
+                // individual errors are attributed to the exact offending SHA1.
+                for row in batch.iter() {
+                    match self.store.upsert_hexpool_published_file(row).await {
+                        Ok(saved) => {
+                            if let Some(ref mut keep) = keep_sha1_set {
+                                keep.insert(saved.sha1.clone());
+                            }
+                            if saved.enabled && !saved.user_disabled {
+                                report.upserted += 1;
+                                gateway_upsert_map
+                                    .entry(saved.sha1.clone())
+                                    .or_insert_with(|| ResourceMetadata::from(&saved));
+                            } else {
+                                report.skipped += 1;
+                                *report
+                                    .skipped_reasons
+                                    .entry("user_disabled".to_owned())
+                                    .or_default() += 1;
+                            }
+                        }
+                        Err(e) => {
+                            report.skipped += 1;
+                            report.errors.push(format!("{}: {e}", row.sha1));
+                        }
+                    }
+                }
+            }
+        }
+        batch.clear();
     }
 
     async fn collect_driver_files_for_scan(
@@ -2730,7 +2797,9 @@ impl HexPoolService {
             ..Default::default()
         };
 
+        const UPSERT_BATCH_SIZE: usize = 500;
         let mut gateway_upsert_map: HashMap<String, ResourceMetadata> = HashMap::new();
+        let mut pending_batch: Vec<HexPoolPublishedFileRow> = Vec::with_capacity(UPSERT_BATCH_SIZE);
         for cand in added_entries {
             report.scanned += 1;
             let file_path = normalize_hexpool_path(&cand.file_path);
@@ -2820,26 +2889,25 @@ impl HexPoolService {
                 updated_at: String::new(),
             };
             report.pure_matched += 1;
-            match self.store.upsert_hexpool_published_file(&row).await {
-                Ok(saved) => {
-                    if saved.enabled && !saved.user_disabled {
-                        report.upserted += 1;
-                        gateway_upsert_map
-                            .entry(saved.sha1.clone())
-                            .or_insert_with(|| ResourceMetadata::from(&saved));
-                    } else {
-                        report.skipped += 1;
-                        *report
-                            .skipped_reasons
-                            .entry("user_disabled".to_owned())
-                            .or_default() += 1;
-                    }
-                }
-                Err(e) => {
-                    report.skipped += 1;
-                    report.errors.push(format!("{sha1}: {e}"));
-                }
+            pending_batch.push(row);
+            if pending_batch.len() >= UPSERT_BATCH_SIZE {
+                self.flush_hexpool_upsert_batch(
+                    &mut pending_batch,
+                    None,
+                    &mut gateway_upsert_map,
+                    &mut report,
+                )
+                .await;
             }
+        }
+        if !pending_batch.is_empty() {
+            self.flush_hexpool_upsert_batch(
+                &mut pending_batch,
+                None,
+                &mut gateway_upsert_map,
+                &mut report,
+            )
+            .await;
         }
 
         let mut revoke_sha1s: Vec<String> = Vec::new();
@@ -2866,11 +2934,11 @@ impl HexPoolService {
                     .await
                     .unwrap_or_default()
             };
-            for row in &matched {
-                if self.store.delete_hexpool_published_file_by_id(row.id).await? > 0 {
-                    report.stale_pruned += 1;
-                }
-            }
+            let deleted = self
+                .store
+                .delete_hexpool_published_files_by_ids(&matched_ids, false)
+                .await?;
+            report.stale_pruned += deleted as usize;
             let mut seen_revoke = HashSet::new();
             for sha in matched_shas {
                 if !still_held.contains(&sha)

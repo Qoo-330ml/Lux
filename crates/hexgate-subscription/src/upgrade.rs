@@ -203,7 +203,7 @@ static RE_MAGNET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)magnet:\?xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})[^\s]*").unwrap()
 });
 static RE_ED2K: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)ed2k://\|file\|[^\s]+").unwrap()
+    Regex::new(r"(?i)ed2k://\|file\|[^|\r\n]+\|\d+\|[a-f0-9]{32}\|(?:[^\s|]+\|)*\/").unwrap()
 });
 
 /// Inspect user-submitted text or URL and extract 115 share links (with receive code),
@@ -248,12 +248,14 @@ pub fn inspect_resource_links(raw: &str) -> Vec<InspectedLink> {
     }
 
     for m in RE_ED2K.find_iter(raw) {
+        let link_url = m.as_str().to_owned();
+        let info_hash = crate::offline::extract_ed2k_info_hash(&link_url).unwrap_or_default();
         out.push(InspectedLink {
             kind: "ed2k".into(),
-            url: m.as_str().to_owned(),
+            url: link_url,
             share_code: String::new(),
             receive_code: String::new(),
-            info_hash: String::new(),
+            info_hash,
         });
     }
 
@@ -298,13 +300,17 @@ mod tests {
     #[test]
     fn inspects_115_share_magnet_and_ed2k_links() {
         let text = "分享链接 https://115cdn.com/s/sw3abc12345 访问码：9x8y\n\
-                    备用磁力 magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
+                    备用磁力 magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test\n\
+                    ed2k://|file|紫色大丽花 (2026).-.S01E06.-.4K.WEB-DL.mkv|345890564|37A4D75B13F5C700682153E133742381|/";
         let links = inspect_resource_links(text);
-        assert_eq!(links.len(), 2);
+        assert_eq!(links.len(), 3);
         assert_eq!(links[0].kind, "115_share");
         assert_eq!(links[0].share_code, "sw3abc12345");
         assert_eq!(links[0].receive_code, "9x8y");
         assert_eq!(links[1].kind, "magnet");
         assert_eq!(links[1].info_hash, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(links[2].kind, "ed2k");
+        assert!(links[2].url.contains("紫色大丽花 (2026).-.S01E06"));
+        assert_eq!(links[2].info_hash, "37a4d75b13f5c700682153e133742381");
     }
 }

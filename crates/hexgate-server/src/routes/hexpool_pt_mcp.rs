@@ -1547,52 +1547,20 @@ async fn hexpool_published(
         "enabled".to_owned()
     };
 
-    let has_extra_filters = !q.driver_name.trim().is_empty() || !q.publish_origin.trim().is_empty();
-    let result = if has_extra_filters {
-        let drv = q.driver_name.trim();
-        let enabled_only = effective_status == "enabled";
-        match state
-            .store
-            .list_all_hexpool_published_files(drv, enabled_only)
-            .await
-        {
-            Ok(all_rows) => {
-                let kw = q.q.trim().to_ascii_lowercase();
-                let orig = q.publish_origin.trim().to_ascii_lowercase();
-                let filtered: Vec<HexPoolPublishedFileRow> = all_rows
-                    .into_iter()
-                    .filter(|r| match effective_status.as_str() {
-                        "disabled" => r.user_disabled || !r.enabled,
-                        "all" => true,
-                        _ => r.enabled && !r.user_disabled,
-                    })
-                    .filter(|r| orig.is_empty() || r.publish_origin.eq_ignore_ascii_case(&orig))
-                    .filter(|r| {
-                        kw.is_empty()
-                            || r.file_name.to_ascii_lowercase().contains(&kw)
-                            || r.file_path.to_ascii_lowercase().contains(&kw)
-                            || r.tmdb_title.to_ascii_lowercase().contains(&kw)
-                            || r.sha1.to_ascii_lowercase().contains(&kw)
-                    })
-                    .collect();
-                let total = filtered.len() as i64;
-                let offset = ((page - 1) * page_size) as usize;
-                let paged: Vec<HexPoolPublishedFileRow> = filtered
-                    .into_iter()
-                    .skip(offset)
-                    .take(page_size as usize)
-                    .collect();
-                Ok((paged, total))
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        let query_opt = (!q.q.trim().is_empty()).then_some(q.q.as_str());
-        state
-            .store
-            .query_hexpool_published(query_opt, Some(effective_status.as_str()), page, page_size)
-            .await
-    };
+    let query_opt = (!q.q.trim().is_empty()).then_some(q.q.as_str());
+    let driver_opt = (!q.driver_name.trim().is_empty()).then_some(q.driver_name.as_str());
+    let origin_opt = (!q.publish_origin.trim().is_empty()).then_some(q.publish_origin.as_str());
+    let result = state
+        .store
+        .query_hexpool_published_filtered(
+            query_opt,
+            Some(effective_status.as_str()),
+            driver_opt,
+            origin_opt,
+            page,
+            page_size,
+        )
+        .await;
 
     match result {
         Ok((items, total)) => {
@@ -1977,7 +1945,7 @@ async fn run_hexpool_scan_and_sync_inner(
         if delete_stale {
             let existing_rows = state
                 .store
-                .list_all_hexpool_published_files(driver_filter, false)
+                .list_hexpool_published_keys(driver_filter, false)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -2016,15 +1984,14 @@ async fn run_hexpool_scan_and_sync_inner(
 
             let revoke_shas: Vec<String> = if driver_filter.is_empty() {
                 candidate_revoke_shas
+            } else if candidate_revoke_shas.is_empty() {
+                Vec::new()
             } else {
-                let still_enabled: HashSet<String> = state
+                let still_enabled = state
                     .store
-                    .list_all_hexpool_published_files("", true)
+                    .find_other_enabled_hexpool_sha1s(&candidate_revoke_shas, &[])
                     .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| r.sha1.trim().to_ascii_uppercase())
-                    .collect();
+                    .unwrap_or_default();
                 candidate_revoke_shas
                     .into_iter()
                     .filter(|sha| !still_enabled.contains(sha))
@@ -2084,14 +2051,11 @@ async fn run_hexpool_scan_and_sync_inner(
         scanned_drivers.insert(req_drv_name.trim().to_ascii_lowercase());
         scanned_drivers.insert(resolved_name.trim().to_ascii_lowercase());
 
-        let before_shas: HashSet<String> = state
+        let before_shas = state
             .store
-            .list_all_hexpool_published_files(&resolved_name, false)
+            .list_hexpool_published_sha1_set(&resolved_name, false)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.sha1.trim().to_ascii_uppercase())
-            .collect();
+            .unwrap_or_default();
 
         match state
             .services
@@ -2101,14 +2065,14 @@ async fn run_hexpool_scan_and_sync_inner(
         {
             Ok(rep) => {
                 succeeded_drivers += 1;
-                let after_rows = state
+                let after_shas = state
                     .store
-                    .list_all_hexpool_published_files(&resolved_name, true)
+                    .list_hexpool_published_sha1_set(&resolved_name, true)
                     .await
                     .unwrap_or_default();
-                let added = after_rows
+                let added = after_shas
                     .iter()
-                    .filter(|r| !before_shas.contains(&r.sha1.trim().to_ascii_uppercase()))
+                    .filter(|sha| !before_shas.contains(*sha))
                     .count();
                 let updated = rep.upserted.saturating_sub(added);
 
@@ -2150,34 +2114,43 @@ async fn run_hexpool_scan_and_sync_inner(
 
     if !any_driver_resolved {
         // Fallback when no 115 storage driver is mounted: sync ALL already-indexed enabled rows
-        // (P1-39: no 500-row truncation).
-        let enabled_rows = state
-            .store
-            .list_all_hexpool_published_files(driver_override.unwrap_or(""), true)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // (P1-39: no 500-row truncation), or just count them when gateway is not configured.
         let hp_cfg = cfg.hexpool;
         let mut report = HexPoolScanReport {
             driver_name: driver_override.unwrap_or("115").to_owned(),
             ..Default::default()
         };
         let mut synced_remote = false;
-        if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
-            let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
-            let meta: Vec<ResourceMetadata> =
-                enabled_rows.iter().map(ResourceMetadata::from).collect();
-            match gateway.publish_batch(&meta).await {
-                Ok(r) => {
-                    report.gateway_upserted = r.upserted;
-                    report.skipped = r.skipped;
-                    synced_remote = true;
+        let published_count: usize =
+            if !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty() {
+                let enabled_rows = state
+                    .store
+                    .list_all_hexpool_published_files(driver_override.unwrap_or(""), true)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
+                let meta: Vec<ResourceMetadata> =
+                    enabled_rows.iter().map(ResourceMetadata::from).collect();
+                match gateway.publish_batch(&meta).await {
+                    Ok(r) => {
+                        report.gateway_upserted = r.upserted;
+                        report.skipped = r.skipped;
+                        synced_remote = true;
+                    }
+                    Err(e) => return Err((StatusCode::BAD_GATEWAY, e.to_string())),
                 }
-                Err(e) => return Err((StatusCode::BAD_GATEWAY, e.to_string())),
-            }
-        }
+                enabled_rows.len()
+            } else {
+                state
+                    .store
+                    .count_hexpool_published_files(driver_override.unwrap_or(""), true)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    as usize
+            };
         let mut resp = format_hexpool_scan_response(&report, 0, 0, synced_remote);
         if let Some(obj) = resp.as_object_mut() {
-            obj.insert("published".into(), json!(enabled_rows.len()));
+            obj.insert("published".into(), json!(published_count));
             if !synced_remote {
                 obj.insert(
                     "message".into(),
@@ -2198,28 +2171,28 @@ async fn run_hexpool_scan_and_sync_inner(
     // configured STRM task roots, and revoke unreferenced SHA1s on the gateway (parity with
     // `scheduler::run_hexpool_sync_once` and Go `reconcileRemovedDrivers`).
     if delete_stale && driver_override.is_none() && roots_override.is_empty() {
-        let all_existing_rows = state
+        let existing_drivers = state
             .store
-            .list_all_hexpool_published_files("", false)
+            .list_hexpool_published_drivers()
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mut orphan_rows_by_driver: BTreeMap<String, Vec<HexPoolPublishedFileRow>> =
-            BTreeMap::new();
-        for row in all_existing_rows {
-            let drv_key = row.driver_name.trim().to_ascii_lowercase();
-            if !drv_key.is_empty()
-                && !active_driver_keys.contains(&drv_key)
-                && !scanned_drivers.contains(&drv_key)
-            {
-                orphan_rows_by_driver
-                    .entry(row.driver_name.clone())
-                    .or_default()
-                    .push(row);
-            }
-        }
-        if !orphan_rows_by_driver.is_empty() {
+        let orphan_drivers: Vec<String> = existing_drivers
+            .into_iter()
+            .filter(|drv_name| {
+                let drv_key = drv_name.trim().to_ascii_lowercase();
+                !drv_key.is_empty()
+                    && !active_driver_keys.contains(&drv_key)
+                    && !scanned_drivers.contains(&drv_key)
+            })
+            .collect();
+        if !orphan_drivers.is_empty() {
             let mut revoke_candidates: Vec<(i64, String)> = Vec::new();
-            for (orphan_drv, rows) in orphan_rows_by_driver {
+            for orphan_drv in orphan_drivers {
+                let rows = state
+                    .store
+                    .list_hexpool_published_keys(&orphan_drv, false)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 for r in &rows {
                     if r.enabled && !r.user_disabled {
                         let sha = r.sha1.trim().to_ascii_uppercase();

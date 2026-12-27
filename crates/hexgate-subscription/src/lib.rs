@@ -4,6 +4,7 @@
 
 pub mod engine;
 pub mod identity;
+pub mod offline;
 pub mod orchestrator;
 pub mod ruleset;
 pub mod schedules;
@@ -71,6 +72,11 @@ pub use shares::{
 pub use schedules::{
     compute_movie_search_phase, compute_subscription_next_search_at, schedule_next_search_at,
     sync_schedule_obligations, MovieSearchPhase, ScheduleSyncReport, DEFAULT_MOVIE_GRACE_DAYS,
+};
+
+pub use offline::{
+    build_cloud_offline_batches, extract_ed2k_info_hash, offline_line_fingerprint,
+    parse_offline_url_entry, split_offline_urls, OfflineSubmissionBatch,
 };
 
 // Strict Cloud-First router & post-delivery closed-loop orchestrator exports

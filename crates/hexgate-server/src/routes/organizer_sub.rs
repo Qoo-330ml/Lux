@@ -45,20 +45,20 @@ use hexgate_strm::{
     scoped_baseline_task_key_for_task, StrmRunOptions,
 };
 use hexgate_subscription::{
-    candidate_input_to_resource_row, decode_rule_set_row, detect_episode_part_from_title,
-    detect_identity_twins, effective_delivery_order, estimate_import_lead_time,
-    evaluate_rule_set_for_media, evaluate_upgrade, extract_115_share_code, extract_hexpool_sha1,
-    inspect_resource_links, is_115_storage_provider, is_backfill_release,
-    is_locked_dian115_reference, load_pinned_shares, load_smart_memory,
-    load_wanted_selection_state, match_prepared_identity,
-    match_share_files_to_wanted_with_satisfied_parts,
-    merge_unique_parts, normalize_storage_provider, normalize_title, parse_candidate,
-    pick_rule_set, prepare_media_identity, quality_vector, route_candidate_input,
-    save_pinned_shares, save_smart_memory_optimistic, save_wanted_selection_state,
-    select_pt_torrent_files_for_wanted, series_key, smart_eligible, snapshot_from_parsed,
-    wanted_unit_keys, watchable, CandidateEvalOptions, CandidateIdentityInput, CandidateInput,
-    DeliveryCapabilities, DeliveryDispatchRecordInput, DeliveryRoute, EpisodeCap, IdentityTwin,
-    MediaIdentity, MediaIdentityMeta, PartFollowupOptions, ParsedCandidate, PinnedShare,
+    build_cloud_offline_batches, candidate_input_to_resource_row, decode_rule_set_row,
+    detect_episode_part_from_title, detect_identity_twins, effective_delivery_order,
+    estimate_import_lead_time, evaluate_rule_set_for_media, evaluate_upgrade,
+    extract_115_share_code, extract_ed2k_info_hash, extract_hexpool_sha1, inspect_resource_links,
+    is_115_storage_provider, is_backfill_release, is_locked_dian115_reference, load_pinned_shares,
+    load_smart_memory, load_wanted_selection_state, match_prepared_identity,
+    match_share_files_to_wanted_with_satisfied_parts, merge_unique_parts,
+    normalize_storage_provider, normalize_title, parse_candidate, pick_rule_set,
+    prepare_media_identity, quality_vector, route_candidate_input, save_pinned_shares,
+    save_smart_memory_optimistic, save_wanted_selection_state, select_pt_torrent_files_for_wanted,
+    series_key, smart_eligible, snapshot_from_parsed, split_offline_urls, wanted_unit_keys,
+    watchable, CandidateEvalOptions, CandidateIdentityInput, CandidateInput, DeliveryCapabilities,
+    DeliveryDispatchRecordInput, DeliveryRoute, EpisodeCap, IdentityTwin, MediaIdentity,
+    MediaIdentityMeta, OfflineSubmissionBatch, PartFollowupOptions, ParsedCandidate, PinnedShare,
     PinnedShareWatcher, PostDeliveryOrchestrator, PreparedMediaIdentity, PtTorrentFile,
     QualityPreference, QualitySnapshot, ReleaseFact, RuleScope, RuleSetSpec, ShareCacheManager,
     ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
@@ -8020,10 +8020,14 @@ async fn dispatch_source_item(
                     Ok(id) => id,
                     Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
                 };
+            let offline_urls = split_offline_urls(&effective_offline_url);
+            if offline_urls.is_empty() {
+                return api_err(StatusCode::BAD_REQUEST, "下载链接不能为空");
+            }
             match submit_cloud_offline_batch_idempotent(
                 &state,
                 effective_storage,
-                std::slice::from_ref(&effective_offline_url),
+                &offline_urls,
                 &dir_id,
             )
             .await
@@ -8042,55 +8046,69 @@ async fn dispatch_source_item(
                     .into_iter()
                     .map(|(i, _)| i as i64)
                     .collect();
-                    let raw_tid = ids
-                        .first()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("queued"))
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            let ih = req.item.info_hash.trim();
-                            (!ih.is_empty()).then(|| ih.to_ascii_lowercase())
-                        })
-                        .or_else(|| extract_magnet_info_hash(&effective_offline_url))
-                        .or_else(|| extract_ed2k_info_hash(&effective_offline_url))
-                        .unwrap_or_else(|| effective_offline_url.clone());
                     let title = if !hint.title.trim().is_empty() {
                         hint.title.clone()
                     } else {
                         req.item.title.clone()
                     };
-                    // P0-5 + P1-25: Track in `manual_offline_tracker`; never pre-enqueue `snapshot_id == 0` job!
-                    state.manual_offline_tracker.insert(
-                        raw_tid.clone(),
-                        ManualOfflineTrackEntry {
-                            info_hash: raw_tid.clone(),
-                            account_name: effective_storage.to_owned(),
-                            save_dir_id: dir_id,
-                            save_path: effective_save_path.clone(),
-                            hint_json: json!({
-                                "origin": "active_search",
-                                "tmdb_id": hint.tmdb_id,
-                                "media_type": hint.media_type,
-                                "canonical_title": title,
-                                "original_title": hint.original_title,
-                                "year": hint.year,
-                                "season_number": hint.season_number.unwrap_or(0),
-                                "organizer_task_index": org_idx,
-                                "strm_task_indexes": strm_indexes,
+                    let hint_json = json!({
+                        "origin": "active_search",
+                        "tmdb_id": hint.tmdb_id,
+                        "media_type": hint.media_type,
+                        "canonical_title": title,
+                        "original_title": hint.original_title,
+                        "year": hint.year,
+                        "season_number": hint.season_number.unwrap_or(0),
+                        "organizer_task_index": org_idx,
+                        "strm_task_indexes": strm_indexes,
+                    })
+                    .to_string();
+                    let now_unix = Utc::now().timestamp();
+                    let first_strm = strm_indexes.first().copied().unwrap_or(-1);
+                    let mut first_tid = String::new();
+                    for (idx, line_url) in offline_urls.iter().enumerate() {
+                        let raw_tid = ids
+                            .get(idx)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("queued"))
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                let ih = req.item.info_hash.trim();
+                                (offline_urls.len() == 1 && !ih.is_empty())
+                                    .then(|| ih.to_ascii_lowercase())
                             })
-                            .to_string(),
-                            added_at: Utc::now().timestamp(),
-                            auto_organize: cfg.organizer.share_transfer.auto_organize,
-                            strm_task_index: strm_indexes.first().copied().unwrap_or(-1),
-                        },
-                    );
+                            .or_else(|| extract_magnet_info_hash(line_url))
+                            .or_else(|| extract_ed2k_info_hash(line_url))
+                            .unwrap_or_else(|| line_url.clone());
+                        if first_tid.is_empty() {
+                            first_tid = raw_tid.clone();
+                        }
+                        // P0-5 + P1-25: Track in `manual_offline_tracker`; never pre-enqueue `snapshot_id == 0` job!
+                        state.manual_offline_tracker.insert(
+                            raw_tid.clone(),
+                            ManualOfflineTrackEntry {
+                                info_hash: raw_tid,
+                                account_name: effective_storage.to_owned(),
+                                save_dir_id: dir_id.clone(),
+                                save_path: effective_save_path.clone(),
+                                hint_json: hint_json.clone(),
+                                added_at: now_unix,
+                                auto_organize: cfg.organizer.share_transfer.auto_organize,
+                                strm_task_index: first_strm,
+                            },
+                        );
+                    }
                     api_ok(json!({
                         "ok": true,
                         "action": "cloud_offline",
                         "task_ids": ids,
-                        "task_id": ids.first().cloned().unwrap_or(raw_tid),
+                        "task_id": ids.first().cloned().unwrap_or(first_tid),
                         "save_path": effective_save_path,
-                        "message": "云端离线下载已提交",
+                        "message": if offline_urls.len() > 1 {
+                            format!("已拆分并提交 {} 个云端离线任务", offline_urls.len())
+                        } else {
+                            "云端离线下载已提交".to_owned()
+                        },
                     }))
                 }
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -13430,21 +13448,6 @@ fn is_pt_protected_candidate(scored: &hexgate_subscription::ScoredCandidate, url
         || (lower.ends_with(".torrent") && !lower.contains("mikanani.me"))
 }
 
-fn extract_ed2k_info_hash(raw_url: &str) -> Option<String> {
-    let trimmed = raw_url.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("ed2k://") {
-        return None;
-    }
-    let parts: Vec<&str> = trimmed.split('|').collect();
-    if parts.len() >= 5 && parts[1].eq_ignore_ascii_case("file") {
-        let hash = parts[4].trim();
-        if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
 fn yaml_extra_bool(
     extra: &std::collections::BTreeMap<String, serde_yaml_ng::Value>,
     key: &str,
@@ -14482,11 +14485,21 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     let mut hexpool_cache: HashMap<String, std::result::Result<HexpoolExecOutcome, String>> =
         HashMap::new();
     let mut offline_cache: HashMap<String, std::result::Result<String, String>> = HashMap::new();
+    let mut offline_plan_cache: HashMap<(String, String), (Vec<OfflineSubmissionBatch>, bool, usize)> =
+        HashMap::new();
+    let mut offline_no_match_logged: HashSet<(String, String)> = HashSet::new();
+    let mut multiline_offline_dispatched: HashMap<String, (String, usize, usize, usize)> =
+        HashMap::new();
     let mut dl_cache: HashMap<(String, String), PtExecResult> = HashMap::new();
     let mut unlock_cache: HashMap<(String, String), std::result::Result<UnlockExecOutcome, String>> =
         HashMap::new();
     let mut hexpool_quota_exhausted = false;
     let mut failed_attempt_fps: HashSet<String> = HashSet::new();
+    let blacklisted_fps: HashSet<String> = state
+        .store
+        .list_blacklisted_fingerprints(sub_id)
+        .await
+        .unwrap_or_default();
 
     let share_mgr = ShareCacheManager::new(state.store.clone());
     let media_kind_str = media_opt
@@ -14548,6 +14561,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         selected_files: Vec<i64>,
         selected_file_names: Vec<String>,
         owned_by_hexgate: bool,
+        attempt_fingerprint: Option<String>,
     }
 
     enum DispatchUnitResult {
@@ -14557,6 +14571,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             attempt_channel: String,
             err: String,
             force_blacklist: bool,
+            attempt_fingerprint: Option<String>,
         },
     }
 
@@ -14762,6 +14777,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             attempt_channel: unlock_channel,
                             err,
                             force_blacklist: false,
+                            attempt_fingerprint: None,
                         },
                     )
                 } else {
@@ -14939,11 +14955,13 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     selected_files: Vec::new(),
                                     selected_file_names: Vec::new(),
                                     owned_by_hexgate: true,
+                                    attempt_fingerprint: None,
                                 }),
                                 Err(err) => DispatchUnitResult::Failed {
                                     attempt_channel: "hexpool_rapid".into(),
                                     err,
                                     force_blacklist: false,
+                                    attempt_fingerprint: None,
                                 },
                             },
                         )
@@ -15374,6 +15392,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                             selected_files: Vec::new(),
                                             selected_file_names,
                                             owned_by_hexgate: true,
+                                            attempt_fingerprint: None,
                                         })
                                     }
                                 }
@@ -15387,80 +15406,192 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     attempt_channel: "cloud_share".into(),
                                     err: msg,
                                     force_blacklist: expired_or_banned,
+                                    attempt_fingerprint: None,
                                 },
                             },
                         )
                     }
                     PlannedDelivery::Offline115 { url } => {
-                        let res = if let Some(cached) = offline_cache.get(&url) {
-                            cached.clone()
-                        } else {
-                            if resolved_dir_res.is_none() {
-                                resolved_dir_res = Some(
-                                    resolve_target_dir_id(
+                        // Align with Go `buildCloudOfflineBatches`: split multi-line ED2K/offline
+                        // bundles per line, filter to pending wanted episodes, skip non-video &
+                        // blacklisted `#line:` entries, and submit only the matched single line.
+                        let plan_key = (scored.input.fingerprint.clone(), url.clone());
+                        let (planned_batches, is_multi_line, skipped_lines) =
+                            if let Some(cached) = offline_plan_cache.get(&plan_key) {
+                                cached.clone()
+                            } else {
+                                let mut batch_wanted = wanted_units_by_fp
+                                    .get(&scored.input.fingerprint)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if batch_wanted.is_empty() {
+                                    batch_wanted.push(hexgate_db::SubscriptionWantedItemRow {
+                                        id: decision.wanted_id,
+                                        subscription_id: sub_id,
+                                        media_item_id: 0,
+                                        kind: media_kind_str.to_owned(),
+                                        season_number: season,
+                                        episode_number: episode,
+                                        in_scope: true,
+                                        air_date: String::new(),
+                                        status: "wanted".into(),
+                                        search_attempts: 0,
+                                        current_file_path: String::new(),
+                                        current_storage_id: String::new(),
+                                        active_info_hash: String::new(),
+                                        emby_synced: false,
+                                        grabbed_at: None,
+                                        fulfilled_at: None,
+                                        created_at: String::new(),
+                                        updated_at: String::new(),
+                                    });
+                                }
+                                let computed = build_cloud_offline_batches(
+                                    media_kind_str,
+                                    &scored.input.fingerprint,
+                                    &url,
+                                    &batch_wanted,
+                                    &blacklisted_fps,
+                                );
+                                offline_plan_cache.insert(plan_key.clone(), computed.clone());
+                                computed
+                            };
+
+                        if planned_batches.is_empty() {
+                            if offline_no_match_logged.insert(plan_key) {
+                                let _ = state
+                                    .store
+                                    .record_subscription_activity(&SubscriptionActivityRow {
+                                        subscription_id: sub_id,
+                                        wanted_item_id: (decision.wanted_id > 0)
+                                            .then_some(decision.wanted_id),
+                                        event_type: "cloud_offline_no_wanted_match".into(),
+                                        summary: format!(
+                                            "离线链接内未匹配到当前缺失剧集（已跳过 {} 条无关或已拉黑子链接）: {}",
+                                            skipped_lines, scored.input.title
+                                        ),
+                                        ..Default::default()
+                                    })
+                                    .await;
+                            }
+                            (
+                                "115_offline".to_owned(),
+                                DispatchUnitResult::Skipped(format!(
+                                    "离线链接内未匹配到当前缺失剧集（已跳过 {skipped_lines} 条无关或已拉黑子链接）"
+                                )),
+                            )
+                        } else if let Some(matched_batch) = planned_batches.iter().find(|b| {
+                            (decision.wanted_id > 0 && b.wanted_ids.contains(&decision.wanted_id))
+                                || b.units.contains(&(season, episode))
+                        }) {
+                            let line_url = matched_batch.url.clone();
+                            let line_fp = matched_batch.fingerprint.clone();
+                            let line_name = matched_batch.file_name.clone();
+                            let mut submitted_now = false;
+                            let res = if let Some(cached) = offline_cache.get(&line_url) {
+                                cached.clone()
+                            } else {
+                                if resolved_dir_res.is_none() {
+                                    resolved_dir_res = Some(
+                                        resolve_target_dir_id(
+                                            state,
+                                            target_storage,
+                                            &effective_inbox_path,
+                                        )
+                                        .await
+                                        .map_err(|e| e.to_string()),
+                                    );
+                                }
+                                let computed = match resolved_dir_res.as_ref() {
+                                    Some(Ok(dir_id)) => match submit_cloud_offline_batch_idempotent(
                                         state,
                                         target_storage,
-                                        &effective_inbox_path,
+                                        std::slice::from_ref(&line_url),
+                                        dir_id,
                                     )
                                     .await
-                                    .map_err(|e| e.to_string()),
-                                );
-                            }
-                            let computed = match resolved_dir_res.as_ref() {
-                                Some(Ok(dir_id)) => match submit_cloud_offline_batch_idempotent(
-                                    state,
-                                    target_storage,
-                                    std::slice::from_ref(&url),
-                                    dir_id,
-                                )
-                                .await
-                                {
-                                    Ok(ids) => Ok(ids
-                                        .first()
-                                        .map(|s| s.trim())
-                                        .filter(|s| {
-                                            !s.is_empty() && !s.eq_ignore_ascii_case("queued")
-                                        })
-                                        .map(str::to_owned)
-                                        .or_else(|| extract_magnet_info_hash(&url))
-                                        .or_else(|| extract_ed2k_info_hash(&url))
-                                        .unwrap_or_else(|| "queued".to_owned())),
-                                    Err(e) => Err(e.to_string()),
-                                },
-                                Some(Err(e)) => Err(e.clone()),
-                                None => Err("target save dir unresolved".to_owned()),
+                                    {
+                                        Ok(ids) => {
+                                            submitted_now = true;
+                                            Ok(ids
+                                                .first()
+                                                .map(|s| s.trim())
+                                                .filter(|s| {
+                                                    !s.is_empty()
+                                                        && !s.eq_ignore_ascii_case("queued")
+                                                })
+                                                .map(str::to_owned)
+                                                .or_else(|| extract_magnet_info_hash(&line_url))
+                                                .or_else(|| extract_ed2k_info_hash(&line_url))
+                                                .unwrap_or_else(|| "queued".to_owned()))
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    },
+                                    Some(Err(e)) => Err(e.clone()),
+                                    None => Err("target save dir unresolved".to_owned()),
+                                };
+                                offline_cache.insert(line_url.clone(), computed.clone());
+                                computed
                             };
-                            offline_cache.insert(url.clone(), computed.clone());
-                            computed
-                        };
-                        (
-                            "115_offline".to_owned(),
-                            match res {
-                                Ok(tid) => {
-                                    let magnet_hash = if !tid.eq_ignore_ascii_case("queued") {
-                                        tid.clone()
-                                    } else {
-                                        String::new()
-                                    };
-                                    DispatchUnitResult::Delivered(DeliveredChannelInfo {
-                                        channel: "cloud_offline".into(),
-                                        downloader_id: String::new(),
-                                        download_hash: magnet_hash,
-                                        offline_task_id: tid,
-                                        offline_url: url.clone(),
-                                        snapshot_id: 0,
-                                        selected_files: Vec::new(),
-                                        selected_file_names: Vec::new(),
-                                        owned_by_hexgate: true,
-                                    })
-                                }
-                                Err(err) => DispatchUnitResult::Failed {
-                                    attempt_channel: "cloud_offline".into(),
-                                    err,
-                                    force_blacklist: false,
+                            (
+                                "115_offline".to_owned(),
+                                match res {
+                                    Ok(tid) => {
+                                        if is_multi_line {
+                                            let summary_entry = multiline_offline_dispatched
+                                                .entry(scored.input.fingerprint.clone())
+                                                .or_insert_with(|| {
+                                                    (
+                                                        scored.input.title.clone(),
+                                                        0,
+                                                        0,
+                                                        skipped_lines,
+                                                    )
+                                                });
+                                            if submitted_now {
+                                                summary_entry.1 += 1;
+                                            }
+                                            summary_entry.2 += 1;
+                                        }
+                                        let magnet_hash = if !tid.eq_ignore_ascii_case("queued") {
+                                            tid.clone()
+                                        } else {
+                                            String::new()
+                                        };
+                                        DispatchUnitResult::Delivered(DeliveredChannelInfo {
+                                            channel: "cloud_offline".into(),
+                                            downloader_id: String::new(),
+                                            download_hash: magnet_hash,
+                                            offline_task_id: tid,
+                                            offline_url: line_url,
+                                            snapshot_id: 0,
+                                            selected_files: Vec::new(),
+                                            selected_file_names: if line_name.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                vec![line_name]
+                                            },
+                                            owned_by_hexgate: true,
+                                            attempt_fingerprint: Some(line_fp),
+                                        })
+                                    }
+                                    Err(err) => DispatchUnitResult::Failed {
+                                        attempt_channel: "cloud_offline".into(),
+                                        err,
+                                        force_blacklist: false,
+                                        attempt_fingerprint: Some(line_fp),
+                                    },
                                 },
-                            },
-                        )
+                            )
+                        } else {
+                            (
+                                "115_offline".to_owned(),
+                                DispatchUnitResult::Skipped(
+                                    "该集未出现在多行离线链接的匹配子链接中（可能已拉黑或缺失）"
+                                        .into(),
+                                ),
+                            )
+                        }
                     }
                     PlannedDelivery::Downloader { dl, url, is_pt } => {
                         let dl_id = dl.id().to_owned();
@@ -16019,6 +16150,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                             selected_files: out.selected_files,
                                             selected_file_names: out.selected_file_names,
                                             owned_by_hexgate: !out.already_exists,
+                                            attempt_fingerprint: None,
                                         })
                                     }
                                 }
@@ -16029,6 +16161,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     attempt_channel: "pt_upload".into(),
                                     err,
                                     force_blacklist: false,
+                                    attempt_fingerprint: None,
                                 },
                             },
                         )
@@ -16042,6 +16175,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 attempt_channel,
                                 err,
                                 force_blacklist: false,
+                                attempt_fingerprint: None,
                             },
                         )
                     }
@@ -16059,6 +16193,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     selected_files,
                     selected_file_names,
                     owned_by_hexgate,
+                    attempt_fingerprint,
                 }) => {
                     let detail = if !dl_hash.is_empty() {
                         dl_hash.clone()
@@ -16067,8 +16202,11 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     } else {
                         "queued".to_owned()
                     };
+                    let eff_fingerprint = attempt_fingerprint
+                        .filter(|fp| !fp.trim().is_empty())
+                        .unwrap_or_else(|| scored.input.fingerprint.clone());
                     let batch_key = (
-                        scored.input.fingerprint.clone(),
+                        eff_fingerprint.clone(),
                         channel.clone(),
                         detail.clone(),
                     );
@@ -16144,7 +16282,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         } else {
                             String::new()
                         },
-                        fingerprint: scored.input.fingerprint.clone(),
+                        fingerprint: eff_fingerprint,
                         title: scored.input.title.clone(),
                         units: Vec::new(),
                         wanted_ids: Vec::new(),
@@ -16197,8 +16335,12 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     attempt_channel,
                     err: err_msg,
                     force_blacklist,
+                    attempt_fingerprint,
                 } => {
                     unit_had_failure = true;
+                    let eff_failed_fp = attempt_fingerprint
+                        .filter(|fp| !fp.trim().is_empty())
+                        .unwrap_or_else(|| scored.input.fingerprint.clone());
                     let is_transient = is_transient_rate_or_quota_error(&err_msg);
                     if is_transient {
                         if attempt_channel == "hexpool_rapid" {
@@ -16246,10 +16388,10 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 || err_msg.contains("限额"));
                     let should_blacklist = !is_unlock_policy_block
                         && (force_blacklist || (!is_transient && !is_infra_err))
-                        && !scored.input.fingerprint.trim().is_empty();
+                        && !eff_failed_fp.trim().is_empty();
 
-                    if !scored.input.fingerprint.trim().is_empty()
-                        && failed_attempt_fps.insert(scored.input.fingerprint.clone())
+                    if !eff_failed_fp.trim().is_empty()
+                        && failed_attempt_fps.insert(eff_failed_fp.clone())
                     {
                         let units_json = if decision.wanted_id > 0 {
                             serde_json::to_string(&[decision.wanted_id])
@@ -16262,7 +16404,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             .create_subscription_attempt(&SubscriptionAttemptRow {
                                 subscription_id: sub_id,
                                 candidate_id: None,
-                                candidate_fingerprint: scored.input.fingerprint.clone(),
+                                candidate_fingerprint: eff_failed_fp,
                                 units_json,
                                 delivery_method: attempt_channel.clone(),
                                 owned_by_hexgate: true,
@@ -16484,6 +16626,23 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         .await;
                 }
             }
+        }
+    }
+
+    for (_, (cand_title, submitted_tasks, total_units, skipped_lines)) in multiline_offline_dispatched
+    {
+        if submitted_tasks > 0 {
+            let _ = state
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: sub_id,
+                    event_type: "cloud_offline_submitted".into(),
+                    summary: format!(
+                        "已拆分多行离线链接并提交 {submitted_tasks} 个子任务（覆盖 {total_units} 单元，跳过 {skipped_lines} 条无关子链接）: {cand_title}"
+                    ),
+                    ..Default::default()
+                })
+                .await;
         }
     }
 
@@ -21235,6 +21394,7 @@ mod tests {
 
     struct Wave20MockDriver {
         offline_result: StdMutex<HexResult<String>>,
+        offline_urls: StdMutex<Vec<String>>,
         share_listings: StdMutex<HashMap<String, Vec<VfsFile>>>,
         dirs: StdMutex<BTreeMap<String, String>>,
         files: StdMutex<Vec<VfsFile>>,
@@ -21247,6 +21407,7 @@ mod tests {
             dirs.insert("/".into(), "0".into());
             Self {
                 offline_result: StdMutex::new(offline_result),
+                offline_urls: StdMutex::new(Vec::new()),
                 share_listings: StdMutex::new(HashMap::new()),
                 dirs: StdMutex::new(dirs),
                 files: StdMutex::new(Vec::new()),
@@ -21325,9 +21486,10 @@ mod tests {
         }
         async fn add_offline_download(
             &self,
-            _url: &str,
+            url: &str,
             _target_dir_id: &str,
         ) -> HexResult<String> {
+            self.offline_urls.lock().unwrap().push(url.to_owned());
             match self.offline_result.lock().unwrap().as_ref() {
                 Ok(s) => Ok(s.clone()),
                 Err(e) => Err(HexError::upstream(e.to_string())),
@@ -25525,5 +25687,205 @@ mod tests {
         .await
         .expect_err("non-existed 115 offline error must still return Err");
         assert!(err.to_string().contains("quota exceeded"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn multiline_ed2k_subscription_dispatch_splits_and_tracks_line_fingerprint() {
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(Wave20MockDriver::new(Ok("queued".into())));
+        state.drivers.register("115", drv.clone());
+
+        let tv = test_media_row("tv", 297430, "紫色大丽花", 2026, "2026-12-20");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 6)], "115")
+            .await
+            .unwrap();
+
+        // Mark S01E01..E05 fulfilled so only S01E06 is wanted (exact production repro).
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE subscription_id = ? AND season_number = 1 AND episode_number <= 5",
+        )
+        .bind(sub_id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let e01 = "ed2k://|file|紫色大丽花 (2026) - S01E01 - 第 1 集 [2160p].mp4|2071485060|3A4E95597EBC2ACE5DB50638E9C916B0|/";
+        let e02 = "ed2k://|file|紫色大丽花 (2026) - S01E02 - 第 2 集 [2160p].mp4|2052398914|11111111111111111111111111111112|/";
+        let e03 = "ed2k://|file|紫色大丽花 (2026) - S01E03 - 第 3 集 [2160p].mp4|2031987654|11111111111111111111111111111113|/";
+        let e04 = "ed2k://|file|紫色大丽花 (2026) - S01E04 - 第 4 集 [2160p].mp4|2011234567|11111111111111111111111111111114|/";
+        let e05 = "ed2k://|file|紫色大丽花 (2026) - S01E05 - 第 5 集 [2160p].mp4|1998765432|11111111111111111111111111111115|/";
+        let e06 = "ed2k://|file|紫色大丽花 (2026) - S01E06 - 第 6 集 [2160p].mp4|1987654321|37A4D75B13F5C700682153E133742381|/";
+        let multiline = [e01, e02, e03, e04, e05, e06].join("\n");
+
+        let cand = CandidateInput {
+            fingerprint: "fp-purple-dahlia-6ep".into(),
+            source_kind: "ed2k".into(),
+            provider: "ed2k".into(),
+            title: "紫色大丽花 (2026) S01E01-E06 2160p WEB-DL H265 CHS".into(),
+            tmdb_id: 297430,
+            download_url: multiline.clone(),
+            ed2k: multiline,
+            size_bytes: 12_153_525_948,
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            297430,
+            &[cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.delivered_count, 1, "deliveries={:?}", out.deliveries);
+        assert_eq!(out.failed_count, 0, "deliveries={:?}", out.deliveries);
+
+        let submitted = drv.offline_urls.lock().unwrap().clone();
+        assert_eq!(
+            submitted,
+            vec![e06.to_owned()],
+            "115 offline must receive ONLY the matched single S01E06 line, not E01 or multi-line payload"
+        );
+
+        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        let att = &attempts[0];
+        assert_eq!(att.delivery_method, "cloud_offline");
+        assert_eq!(att.offline_task_id, "37a4d75b13f5c700682153e133742381");
+        assert_eq!(att.remote_path, e06);
+        assert_eq!(
+            att.candidate_fingerprint,
+            hexgate_subscription::offline_line_fingerprint("fp-purple-dahlia-6ep", e06)
+        );
+
+        let (activities, _) = state
+            .store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        assert!(
+            activities.iter().any(|a| a.event_type == "cloud_offline_submitted"
+                && a.summary.contains("已拆分多行离线链接并提交 1 个子任务")
+                && a.summary.contains("跳过 5 条无关子链接")),
+            "expected cloud_offline_submitted split summary activity, got: {activities:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiline_ed2k_line_blacklist_skips_only_blacklisted_line() {
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(Wave20MockDriver::new(Ok("queued".into())));
+        state.drivers.register("115", drv.clone());
+
+        let tv = test_media_row("tv", 297431, "紫色大丽花测试", 2026, "2026-12-20");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 6)], "115")
+            .await
+            .unwrap();
+
+        // Keep S01E05 and S01E06 wanted.
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE subscription_id = ? AND season_number = 1 AND episode_number <= 4",
+        )
+        .bind(sub_id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let e05 = "ed2k://|file|紫色大丽花测试 (2026) - S01E05 [2160p].mp4|1998765432|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5|/";
+        let e06 = "ed2k://|file|紫色大丽花测试 (2026) - S01E06 [2160p].mp4|1987654321|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6|/";
+        let multiline = format!("{e05}\n{e06}");
+        let base_fp = "fp-purple-dahlia-bl";
+        let e05_line_fp = hexgate_subscription::offline_line_fingerprint(base_fp, e05);
+
+        // Blacklist ONLY S01E05's #line: fingerprint.
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: e05_line_fp,
+                delivery_method: "cloud_offline".into(),
+                status: "failed".into(),
+                blacklisted: true,
+                failure_reason: "snapshot mismatch".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let cand = CandidateInput {
+            fingerprint: base_fp.into(),
+            source_kind: "ed2k".into(),
+            provider: "ed2k".into(),
+            title: "紫色大丽花测试 (2026) S01E05-E06 2160p WEB-DL H265 CHS".into(),
+            tmdb_id: 297431,
+            download_url: multiline.clone(),
+            ed2k: multiline,
+            size_bytes: 3_986_419_753,
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            297431,
+            &[cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.delivered_count, 1, "deliveries={:?}", out.deliveries);
+        let submitted = drv.offline_urls.lock().unwrap().clone();
+        assert_eq!(
+            submitted,
+            vec![e06.to_owned()],
+            "blacklisted E05 line must be skipped while non-blacklisted E06 line still dispatches"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_dispatch_cloud_offline_splits_multiline_ed2k() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(Wave20MockDriver::new(Ok("queued".into())));
+        state.drivers.register("115", drv.clone());
+
+        let e01 = "ed2k://|file|Show.S01E01.2160p.mkv|1000000000|11111111111111111111111111111111|/";
+        let e02 = "ed2k://|file|Show.S01E02.2160p.mkv|1000000000|22222222222222222222222222222222|/";
+        let multiline = format!("{e01}\n{e02}");
+
+        let (st, body) = call_api(
+            &app,
+            "POST",
+            "/api/sources/dispatch",
+            &tok,
+            Some(json!({
+                "action": "cloud_offline",
+                "storage_id": "115",
+                "item": {
+                    "source_kind": "ed2k",
+                    "provider": "ed2k",
+                    "download_url": multiline,
+                    "title": "Show S01E01-E02"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "dispatch body={body}");
+        let submitted = drv.offline_urls.lock().unwrap().clone();
+        assert_eq!(
+            submitted,
+            vec![e01.to_owned(), e02.to_owned()],
+            "manual cloud_offline dispatch must split multi-line ed2k before calling 115 driver"
+        );
     }
 }
