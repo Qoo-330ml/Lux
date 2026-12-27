@@ -1,5 +1,5 @@
 import { Cloud, Download, FileVideo2, FolderOpen, HardDrive, Sparkles, UploadCloud } from "lucide-react";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { StoragePoolTab } from "@/pages/account/AccountPoolToolbar";
 import type { PipelineTab } from "@/pages/PipelineHub";
@@ -48,6 +48,27 @@ export function AdminCloudHubPage() {
   const navigate = useNavigate();
 
   const activeTab = resolveCloudTab(searchParams, Boolean(instanceId));
+  const tabsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      const container = tabsRef.current;
+      if (!container || container.scrollWidth <= container.clientWidth + 2) return;
+      const activeEl = container.querySelector<HTMLElement>('[aria-selected="true"]');
+      if (!activeEl) return;
+      const cRect = container.getBoundingClientRect();
+      const aRect = activeEl.getBoundingClientRect();
+      const targetLeft =
+        container.scrollLeft + (aRect.left - cRect.left) - (container.clientWidth - aRect.width) / 2;
+      const clamped = Math.max(0, Math.min(container.scrollWidth - container.clientWidth, targetLeft));
+      if (typeof container.scrollTo === "function") {
+        container.scrollTo({ left: clamped, behavior: "auto" });
+      } else {
+        container.scrollLeft = clamped;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTab]);
 
   const switchTab = (next: CloudTab) => {
     if (instanceId && next !== "downloaders") {
@@ -73,7 +94,7 @@ export function AdminCloudHubPage() {
         </div>
       </header>
 
-      <div className="lux-admin-hex-subtabs" role="tablist" aria-label="云盘与管线功能视图">
+      <div ref={tabsRef} className="lux-admin-hex-subtabs" role="tablist" aria-label="云盘与管线功能视图">
         {CLOUD_TABS.map(({ id, label, icon: Icon }) => (
           <button
             key={id}

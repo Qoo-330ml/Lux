@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
+import { useSearchParams } from "react-router-dom"
 import {
   AlertTriangle,
   Check,
@@ -63,6 +64,13 @@ import { ReconcileTab } from "@/pages/payment-admin/ReconcileTab"
 
 type AdminTab = "overview" | "products" | "orders" | "points" | "reconcile" | "settings"
 
+function parseAdminTab(raw: string | null): AdminTab {
+  if (raw === "products" || raw === "orders" || raw === "points" || raw === "reconcile" || raw === "settings") {
+    return raw
+  }
+  return "overview"
+}
+
 interface PaymentAdminPageProps {
   embedded?: boolean
 }
@@ -82,7 +90,26 @@ function toneVariant(tone: "neutral" | "success" | "warning" | "danger") {
 
 export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageProps) {
   const { toast } = useToast()
-  const [tab, setTab] = useState<AdminTab>("overview")
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [tab, setTabState] = useState<AdminTab>(() => parseAdminTab(searchParams.get("tab")))
+  useEffect(() => {
+    setTabState(parseAdminTab(searchParams.get("tab")))
+  }, [searchParams])
+  const setTab = useCallback(
+    (next: AdminTab) => {
+      setTabState(next)
+      setSearchParams(
+        prev => {
+          const nextParams = new URLSearchParams(prev)
+          if (next === "overview") nextParams.delete("tab")
+          else nextParams.set("tab", next)
+          return nextParams
+        },
+        { replace: true },
+      )
+    },
+    [setSearchParams],
+  )
   const [copiedPayUrl, setCopiedPayUrl] = useState(false)
 
   // Shared settings summary (for refundEnabled & pay enabled badge)

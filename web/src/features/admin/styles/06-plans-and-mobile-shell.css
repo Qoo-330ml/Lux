@@ -455,9 +455,9 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
 .lux-admin-more-sheet { display: none; }
 
 @media (max-width: 900px) {
-  .lux-admin-layout { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  .lux-admin-layout { padding-bottom: calc(108px + env(safe-area-inset-bottom)); }
   .lux-admin-sidebar { display: none; }
-  .lux-admin-content { padding-bottom: 24px; }
+  .lux-admin-content { padding-bottom: calc(28px + env(safe-area-inset-bottom)); }
 
   .lux-admin-tabbar {
     position: fixed;

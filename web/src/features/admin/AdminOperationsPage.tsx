@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, ClipboardList, RefreshCw } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
@@ -63,6 +63,27 @@ export function AdminOperationsPage() {
     setSearchParams(nextParams, { replace: true });
   };
   const [status, setStatus] = useState("");
+  const tabsRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      const container = tabsRef.current;
+      if (!container || container.scrollWidth <= container.clientWidth + 2) return;
+      const activeEl = container.querySelector<HTMLElement>('[aria-selected="true"]');
+      if (!activeEl) return;
+      const cRect = container.getBoundingClientRect();
+      const aRect = activeEl.getBoundingClientRect();
+      const targetLeft =
+        container.scrollLeft + (aRect.left - cRect.left) - (container.clientWidth - aRect.width) / 2;
+      const clamped = Math.max(0, Math.min(container.scrollWidth - container.clientWidth, targetLeft));
+      if (typeof container.scrollTo === "function") {
+        container.scrollTo({ left: clamped, behavior: "auto" });
+      } else {
+        container.scrollLeft = clamped;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [tab]);
   const [logLevel, setLogLevel] = useState("");
   const [logSearch, setLogSearch] = useState("");
   const [logExportFrom, setLogExportFrom] = useState(() => defaultLogDateRange().from);
@@ -348,7 +369,7 @@ export function AdminOperationsPage() {
         <OperationsStat label="失败记录" value={failedCount} detail="需要关注" icon={<AlertTriangle size={18} />} tone={failedCount ? "warn" : "default"} />
       </section>
 
-      <nav className="lux-operations-tabs" aria-label="任务与日志分区" role="tablist">
+      <nav ref={tabsRef} className="lux-operations-tabs" aria-label="任务与日志分区" role="tablist">
         <OperationsTabButton active={tab === "registered"} onClick={() => setTab("registered")} label="已注册任务" count={usingPlans ? registeredPlanTotal : tasks.data?.total ?? 0} />
         <OperationsTabButton active={tab === "runs"} onClick={() => setTab("runs")} label="运行记录" count={allJobItems.length} />
         <OperationsTabButton active={tab === "logs"} onClick={() => setTab("logs")} label="系统日志" count={logItems.length} />

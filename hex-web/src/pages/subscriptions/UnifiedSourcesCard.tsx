@@ -272,24 +272,38 @@ export default function UnifiedSourcesCard({
   return (
     <Card className="overflow-hidden">
       <CardHeader className="border-b border-border py-4">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div>
-            <div className="flex items-center gap-2">
-              <CardTitle className="text-sm font-semibold">已接入资源源</CardTitle>
-              {items.length > 0 && (
-                <Badge variant="outline" className="text-[10px]">
-                  {enabledPreviewItems.length}/{items.length} 已启用
-                </Badge>
-              )}
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <CardTitle className="text-sm font-semibold">已接入资源源</CardTitle>
+                {items.length > 0 && (
+                  <Badge variant="outline" className="text-[10px]">
+                    {enabledPreviewItems.length}/{items.length} 已启用
+                  </Badge>
+                )}
+              </div>
+              <CardDescription className="text-xs">
+                {items.length === 0
+                  ? "添加网盘、动漫 BT、PT 站点或 HexPool 协作源，统一按此顺序执行订阅与主动搜索"
+                  : "列表顺序即自动订阅与主动搜索的默认优先级；拖拽左侧把手或点上下箭头即时保存"}
+              </CardDescription>
             </div>
-            <CardDescription className="text-xs">
-              {items.length === 0
-                ? "添加网盘、动漫 BT、PT 站点或 HexPool 协作源，统一按此顺序执行订阅与主动搜索"
-                : "列表顺序即自动订阅与主动搜索的默认优先级；拖拽左侧把手或点上下箭头即时保存"}
-            </CardDescription>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="h-7 w-7 shrink-0 lg:hidden"
+              disabled={loading}
+              onClick={onRefresh}
+              title="刷新资源源"
+              aria-label="刷新资源源"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </Button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className={cn("flex flex-wrap items-center gap-2", items.length === 0 && "hidden lg:flex")}>
             {items.length > 0 && (
               <>
                 <div className="flex items-center gap-1">
@@ -330,10 +344,11 @@ export default function UnifiedSourcesCard({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="h-7 w-7"
+              className="hidden h-7 w-7 lg:inline-flex"
               disabled={loading}
               onClick={onRefresh}
               title="刷新资源源"
+              aria-label="刷新资源源"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </Button>

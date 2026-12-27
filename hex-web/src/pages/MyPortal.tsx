@@ -124,7 +124,27 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
 
   // Active section tab
   const [activeTab, setActiveTab] = useState<PortalTab>("overview")
+  const portalNavRef = useRef<HTMLElement>(null)
   const [copiedKey, setCopiedKey] = useState("")
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      const nav = portalNavRef.current
+      if (!nav || nav.scrollWidth <= nav.clientWidth + 2) return
+      const activeEl = nav.querySelector<HTMLElement>('[aria-current="page"]')
+      if (!activeEl) return
+      const nRect = nav.getBoundingClientRect()
+      const aRect = activeEl.getBoundingClientRect()
+      const targetLeft = nav.scrollLeft + (aRect.left - nRect.left) - (nav.clientWidth - aRect.width) / 2
+      const clamped = Math.max(0, Math.min(nav.scrollWidth - nav.clientWidth, targetLeft))
+      if (typeof nav.scrollTo === "function") {
+        nav.scrollTo({ left: clamped, behavior: "auto" })
+      } else {
+        nav.scrollLeft = clamped
+      }
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [activeTab])
 
   // Overview actions
   const [checkingIn, setCheckingIn] = useState(false)
@@ -775,6 +795,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
           >
             {embeddedInLuxShell ? (
               <nav
+                ref={portalNavRef}
                 aria-label="个人中心导航"
                 className="flex items-center gap-1 overflow-x-auto rounded-full bg-secondary/80 p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden w-fit max-w-full"
               >
@@ -955,30 +976,30 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
               {activeTab === "overview" && (
                 <div className="space-y-5">
                   {/* 4 Flat KPI Tiles */}
-                  <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="rounded-[16px] border border-border bg-card p-4">
-                      <div className="text-xs text-muted-foreground">当前可用积分</div>
-                      <div className="mt-1.5 flex items-baseline gap-1.5">
-                        <span className="text-2xl font-bold tabular-nums tracking-[-0.03em]">
+                  <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5 lg:grid-cols-4">
+                    <div className="rounded-[16px] border border-border bg-card p-3.5 sm:p-4">
+                      <div className="text-[11.5px] sm:text-xs text-muted-foreground">当前可用积分</div>
+                      <div className="mt-1 sm:mt-1.5 flex items-baseline gap-1">
+                        <span className="text-xl sm:text-2xl font-bold tabular-nums tracking-[-0.03em]">
                           {profile.granules}
                         </span>
-                        <span className="text-xs text-muted-foreground">积分</span>
+                        <span className="text-[11.5px] sm:text-xs text-muted-foreground">积分</span>
                       </div>
-                      <div className="mt-1 text-[11.5px] text-muted-foreground">
+                      <div className="mt-1 text-[11px] sm:text-[11.5px] leading-snug text-muted-foreground">
                         {profile.settings.points_per_yuan} 积分 = ¥1.00（最高抵 {profile.settings.max_points_discount_pct}%）
                       </div>
                     </div>
 
-                    <div className="rounded-[16px] border border-border bg-card p-4">
-                      <div className="text-xs text-muted-foreground">会员有效期</div>
-                      <div className="mt-1.5 text-xl font-bold tracking-[-0.02em]">
+                    <div className="rounded-[16px] border border-border bg-card p-3.5 sm:p-4">
+                      <div className="text-[11.5px] sm:text-xs text-muted-foreground">会员有效期</div>
+                      <div className="mt-1 sm:mt-1.5 text-lg sm:text-xl font-bold tracking-[-0.02em]">
                         {profile.never_expires
                           ? "永久有效"
                           : profile.is_expired
                             ? "已到期"
                             : `剩余 ${profile.days_left} 天`}
                       </div>
-                      <div className="mt-1 text-[11.5px] text-muted-foreground font-mono">
+                      <div className="mt-1 text-[11px] sm:text-[11.5px] leading-snug text-muted-foreground font-mono">
                         {profile.never_expires
                           ? "无到期限制"
                           : profile.expires_at
@@ -987,33 +1008,33 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                       </div>
                     </div>
 
-                    <div className="rounded-[16px] border border-border bg-card p-4">
-                      <div className="text-xs text-muted-foreground">连续签到</div>
-                      <div className="mt-1.5 flex items-baseline gap-1.5">
-                        <Flame className="h-5 w-5 text-warning" />
-                        <span className="text-2xl font-bold tabular-nums tracking-[-0.03em]">
+                    <div className="rounded-[16px] border border-border bg-card p-3.5 sm:p-4">
+                      <div className="text-[11.5px] sm:text-xs text-muted-foreground">连续签到</div>
+                      <div className="mt-1 sm:mt-1.5 flex items-baseline gap-1">
+                        <Flame className="h-4 w-4 sm:h-5 sm:w-5 text-warning shrink-0" />
+                        <span className="text-xl sm:text-2xl font-bold tabular-nums tracking-[-0.03em]">
                           {profile.checkin_calendar.streak}
                         </span>
-                        <span className="text-xs text-muted-foreground">天</span>
+                        <span className="text-[11.5px] sm:text-xs text-muted-foreground">天</span>
                       </div>
-                      <div className="mt-1 text-[11.5px] text-muted-foreground">
+                      <div className="mt-1 text-[11px] sm:text-[11.5px] leading-snug text-muted-foreground">
                         {profile.checkin_calendar.next_milestone > 0
                           ? `距 ${profile.checkin_calendar.next_milestone} 天连签奖 (+${profile.checkin_calendar.next_bonus}) 还差 ${Math.max(0, profile.checkin_calendar.next_milestone - profile.checkin_calendar.streak)} 天`
                           : "已达成最高连签里程碑"}
                       </div>
                     </div>
 
-                    <div className="rounded-[16px] border border-border bg-card p-4">
-                      <div className="text-xs text-muted-foreground">同时在线 IP 上限</div>
-                      <div className="mt-1.5 flex items-baseline gap-1.5">
-                        <span className="text-2xl font-bold tabular-nums tracking-[-0.03em]">
+                    <div className="rounded-[16px] border border-border bg-card p-3.5 sm:p-4">
+                      <div className="text-[11.5px] sm:text-xs text-muted-foreground">同时在线 IP 上限</div>
+                      <div className="mt-1 sm:mt-1.5 flex items-baseline gap-1">
+                        <span className="text-xl sm:text-2xl font-bold tabular-nums tracking-[-0.03em]">
                           {profile.ip_threshold > 0 ? profile.ip_threshold : "默认"}
                         </span>
                         {profile.ip_threshold > 0 && (
-                          <span className="text-xs text-muted-foreground">个设备/IP</span>
+                          <span className="text-[11.5px] sm:text-xs text-muted-foreground">个设备/IP</span>
                         )}
                       </div>
-                      <div className="mt-1 text-[11.5px] text-muted-foreground">
+                      <div className="mt-1 text-[11px] sm:text-[11.5px] leading-snug text-muted-foreground">
                         可在积分商城兑换扩容特权
                       </div>
                     </div>
@@ -1061,14 +1082,14 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                     )}
 
                     {/* 7-Day Checkin Strip */}
-                    <div className="mt-4 grid grid-cols-7 gap-2">
+                    <div className="mt-4 grid grid-cols-7 gap-1 sm:gap-2">
                       {(profile.checkin_calendar?.days ?? []).map(d => {
                         const shortDate = d.date.slice(5)
                         return (
                           <div
                             key={d.date}
                             className={cn(
-                              "flex flex-col items-center justify-center rounded-xl border px-2 py-2.5 text-center",
+                              "flex min-w-0 flex-col items-center justify-center rounded-xl border px-0.5 py-2 sm:px-2 sm:py-2.5 text-center",
                               d.checked_in
                                 ? "border-success/35 bg-success/10 text-foreground"
                                 : d.is_today
@@ -1076,15 +1097,17 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                                   : "border-border/70 bg-secondary/35 text-muted-foreground"
                             )}
                           >
-                            <span className="text-[11px] font-mono">{d.is_today ? "今天" : shortDate}</span>
-                            <span className="mt-1.5 flex h-6 w-6 items-center justify-center rounded-full">
+                            <span className="whitespace-nowrap text-[10px] sm:text-[11px] font-mono">
+                              {d.is_today ? "今天" : shortDate}
+                            </span>
+                            <span className="mt-1 sm:mt-1.5 flex h-5 w-5 sm:h-6 sm:w-6 items-center justify-center rounded-full">
                               {d.checked_in ? (
-                                <Check className="h-4 w-4 text-success" />
+                                <Check className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-success" />
                               ) : (
                                 <span className="text-xs text-muted-foreground">—</span>
                               )}
                             </span>
-                            <span className="mt-1 text-[11px] font-mono">
+                            <span className="mt-1 whitespace-nowrap text-[10px] sm:text-[11px] font-mono">
                               {d.checked_in ? `+${d.reward_granules}` : "未签"}
                             </span>
                           </div>

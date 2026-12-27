@@ -363,16 +363,16 @@ export default function HexPoolPage({
       </div>
 
       {/* Compact Overview Cards */}
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5">
         <Card>
-          <CardContent className="p-5">
-            <div className="text-xs font-medium text-muted-foreground">HexPool 总资源数</div>
-            <div className="mt-1.5 text-2xl font-bold tracking-[-0.03em] tabular-nums">
+          <CardContent className="p-3.5 sm:p-5">
+            <div className="text-[11.5px] sm:text-xs font-medium text-muted-foreground">HexPool 总资源数</div>
+            <div className="mt-1 sm:mt-1.5 text-xl sm:text-2xl font-bold tracking-[-0.03em] tabular-nums">
               {typeof status?.pool_total_resources === "number"
                 ? status.pool_total_resources.toLocaleString("zh-CN")
                 : "-"}
             </div>
-            <div className="mt-1 text-xs text-muted-foreground">
+            <div className="mt-1 text-[11px] sm:text-xs text-muted-foreground">
               {status?.enabled ? (
                 <>
                   {typeof status?.pool_online_resources === "number"
@@ -387,12 +387,12 @@ export default function HexPoolPage({
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="p-5">
-            <div className="text-xs font-medium text-muted-foreground">今日协助 / 日配额</div>
-            <div className="mt-1.5 text-2xl font-bold tracking-[-0.03em] tabular-nums">
+          <CardContent className="p-3.5 sm:p-5">
+            <div className="text-[11.5px] sm:text-xs font-medium text-muted-foreground">今日协助 / 日配额</div>
+            <div className="mt-1 sm:mt-1.5 text-xl sm:text-2xl font-bold tracking-[-0.03em] tabular-nums">
               {status?.today_assists ?? 0} / {status?.assist_quota?.daily_limit ?? cfg.assist_max_per_day}
             </div>
-            <div className="mt-1 text-xs text-muted-foreground">
+            <div className="mt-1 text-[11px] sm:text-xs text-muted-foreground">
               小时剩余 {status?.assist_quota?.hourly_remaining ?? cfg.assist_max_per_hour} · {status?.assist_enabled ? "协助已开启" : "未启用 HexPool"}
             </div>
           </CardContent>

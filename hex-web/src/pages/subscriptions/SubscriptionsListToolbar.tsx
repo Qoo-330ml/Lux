@@ -109,76 +109,80 @@ export function SubscriptionsListToolbar({
           })}
         </div>
 
-        <div className="flex w-full items-center gap-1.5 lg:w-auto">
+        <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:gap-1.5 lg:w-auto">
           <Input
-            className="h-8 min-w-0 flex-1 lg:w-44 lg:flex-none text-xs"
+            className="h-8 w-full min-w-0 sm:flex-1 lg:w-44 lg:flex-none text-xs"
             placeholder="筛选已订阅..."
             value={localQuery}
             onChange={e => onLocalQueryChange(e.target.value)}
           />
-          <select
-            className="h-8 shrink-0 rounded-[10px] border border-transparent bg-secondary px-2.5 text-xs font-medium text-foreground outline-none transition-colors hover:bg-[var(--color-surface-hover)] focus:border-primary"
-            value={sortMode}
-            onChange={e => onSortModeChange(e.target.value as SortMode)}
-          >
-            <option value="updated">最近活跃</option>
-            <option value="missing">缺口优先</option>
-            <option value="progress">完成度</option>
-          </select>
-          <div
-            data-ui-slot="segmented-control"
-            className="inline-flex h-8 shrink-0 items-center rounded-[10px] bg-secondary p-[3px] gap-0.5"
-            role="group"
-            aria-label="视图切换"
-          >
-            <button
-              type="button"
-              onClick={() => onViewModeChange("poster")}
-              className={cn(
-                "inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
-                viewMode === "poster"
-                  ? "bg-white dark:bg-[#3a3a3c] text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              title="海报墙视图"
+          <div className="flex items-center justify-between gap-1.5 sm:justify-end">
+            <select
+              className="h-8 min-w-0 flex-1 sm:flex-none shrink-0 rounded-[10px] border border-transparent bg-secondary px-2.5 text-xs font-medium text-foreground outline-none transition-colors hover:bg-[var(--color-surface-hover)] focus:border-primary"
+              value={sortMode}
+              onChange={e => onSortModeChange(e.target.value as SortMode)}
             >
-              <LayoutGrid className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onViewModeChange("card")}
-              className={cn(
-                "inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
-                viewMode === "card"
-                  ? "bg-white dark:bg-[#3a3a3c] text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              title="详情卡视图"
-            >
-              <Rows3 className="h-3.5 w-3.5" />
-            </button>
+              <option value="updated">最近活跃</option>
+              <option value="missing">缺口优先</option>
+              <option value="progress">完成度</option>
+            </select>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div
+                data-ui-slot="segmented-control"
+                className="inline-flex h-8 shrink-0 items-center rounded-[10px] bg-secondary p-[3px] gap-0.5"
+                role="group"
+                aria-label="视图切换"
+              >
+                <button
+                  type="button"
+                  onClick={() => onViewModeChange("poster")}
+                  className={cn(
+                    "inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                    viewMode === "poster"
+                      ? "bg-white dark:bg-[#3a3a3c] text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  title="海报墙视图"
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onViewModeChange("card")}
+                  className={cn(
+                    "inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-all cursor-pointer",
+                    viewMode === "card"
+                      ? "bg-white dark:bg-[#3a3a3c] text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.12)]"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  title="详情卡视图"
+                >
+                  <Rows3 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <Button
+                variant={batchMode ? "default" : "outline"}
+                size="icon-sm"
+                className="h-8 w-8 shrink-0"
+                onClick={onToggleBatchMode}
+                title={batchMode ? "退出批量操作" : "批量操作"}
+                aria-label={batchMode ? "退出批量操作" : "批量操作"}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="h-8 w-8 shrink-0"
+                onClick={onRefresh}
+                disabled={loading}
+                title="刷新订阅状态"
+                aria-label="刷新订阅状态"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+              </Button>
+            </div>
           </div>
-          <Button
-            variant={batchMode ? "default" : "outline"}
-            size="icon-sm"
-            className="h-8 w-8 shrink-0"
-            onClick={onToggleBatchMode}
-            title={batchMode ? "退出批量操作" : "批量操作"}
-            aria-label={batchMode ? "退出批量操作" : "批量操作"}
-          >
-            <CheckSquare className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="h-8 w-8 shrink-0"
-            onClick={onRefresh}
-            disabled={loading}
-            title="刷新订阅状态"
-            aria-label="刷新订阅状态"
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-          </Button>
         </div>
       </div>
 

@@ -301,23 +301,25 @@ export default function FileManagerPage({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         {embedded ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {onBackToPool && (
-              <Button variant="outline" size="sm" className="rounded-full" onClick={onBackToPool}>
-                <ChevronLeft className="h-3.5 w-3.5" />
-                {backLabel}
-              </Button>
-            )}
-            {source === "cloud" && activeCloudStorage && (
-              <span className="text-xs text-muted-foreground">
-                当前目录：<strong className="font-semibold text-foreground">{activeCloudStorage.name}</strong>
-              </span>
-            )}
-          </div>
+          onBackToPool || (source === "cloud" && activeCloudStorage) ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {onBackToPool && (
+                <Button variant="outline" size="sm" className="rounded-full" onClick={onBackToPool}>
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  {backLabel}
+                </Button>
+              )}
+              {source === "cloud" && activeCloudStorage && (
+                <span className="text-xs text-muted-foreground">
+                  当前目录：<strong className="font-semibold text-foreground">{activeCloudStorage.name}</strong>
+                </span>
+              )}
+            </div>
+          ) : null
         ) : (
           <h1 className="text-[21px] sm:text-[24px] font-bold tracking-[-0.03em] text-foreground">文件管理</h1>
         )}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
           <Button variant="outline" size="sm" className="rounded-full" onClick={() => setLocalRootsOpen(true)}>
             <Settings className="h-3.5 w-3.5" />
             本地根目录
@@ -477,7 +479,7 @@ export default function FileManagerPage({
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-2.5 text-xs text-foreground">
           <div className="flex min-w-0 items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0 text-warning" />
-            <span className="break-all">{loadError}</span>
+            <span className="break-words">{loadError}</span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {source === "local" && (
