@@ -21,10 +21,10 @@ env:
   # namespace for metadata while keeping publishing disabled.
   IMAGE_NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME || 'local' }}
   IMAGE_NAME: lux
-  # Isolated zero-FFmpeg runtime image for the hex branch (never shares main's
-  # trixie-jellyfin-ffmpeg7-v1 runtime tag or Buildx cache scope).
+  # Isolated Distroless zero-FFmpeg runtime image for the hex branch (never shares
+  # main's FFmpeg runtime tag or Buildx cache scope).
   RUNTIME_IMAGE_NAME: lux-runtime
-  RUNTIME_IMAGE_TAG: trixie-zero-ffmpeg-v1
+  RUNTIME_IMAGE_TAG: hex-distroless-v1
 
 jobs:
   build:
@@ -104,8 +104,8 @@ jobs:
               --file ./runtime/Dockerfile \
               --tag "$runtime_image" \
               --build-arg "LUX_RUNTIME_VERSION=$RUNTIME_IMAGE_TAG" \
-              --cache-from "type=gha,scope=lux-runtime-hex-$APP_ARCH" \
-              --cache-to "type=gha,mode=max,scope=lux-runtime-hex-$APP_ARCH" \
+              --cache-from "type=gha,scope=lux-runtime-hex-distroless-$APP_ARCH" \
+              --cache-to "type=gha,mode=max,scope=lux-runtime-hex-distroless-$APP_ARCH" \
               --provenance=mode=max \
               --sbom=true \
               --push \
@@ -179,8 +179,8 @@ jobs:
           )
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             bake_args+=(
-              --set "runtime.cache-from=type=gha,scope=lux-runtime-hex-$APP_ARCH"
-              --set "runtime.cache-to=type=gha,mode=max,scope=lux-runtime-hex-$APP_ARCH"
+              --set "runtime.cache-from=type=gha,scope=lux-runtime-hex-distroless-$APP_ARCH"
+              --set "runtime.cache-to=type=gha,mode=max,scope=lux-runtime-hex-distroless-$APP_ARCH"
             )
           fi
           if [[ "$EVENT_NAME" != "pull_request" ]]; then

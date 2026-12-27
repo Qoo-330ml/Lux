@@ -1,16 +1,32 @@
-ARG LUX_RUNTIME_IMAGE=lux-runtime:trixie-zero-ffmpeg-v1
+ARG LUX_RUNTIME_IMAGE=lux-runtime:hex-distroless-v1
 
 FROM node:22-bookworm-slim AS web-builder
 
 WORKDIR /src/web
-COPY web/package.json web/pnpm-lock.yaml ./
-COPY web/pnpm-workspace.yaml ./
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN corepack enable \
     && corepack prepare pnpm@11.9.0 --activate \
     && pnpm install --frozen-lockfile
-COPY web ./
+
+# Copy only build inputs (tests are excluded so test edits never invalidate the web build).
+COPY web/index.html web/tsconfig.json web/vite.config.ts ./
+COPY web/public ./public
+COPY web/scripts ./scripts
+COPY web/src ./src
 COPY hex-web/src /src/hex-web/src
 RUN pnpm build
+
+# Split built SPA into rarely-changing static brand assets vs hashed app bundles
+# so routine UI updates only transfer the small hashed app layer.
+RUN mkdir -p /out-static /out-app \
+    && cp -a dist/. /out-app/ \
+    && for f in lux-poster-wall.jpg favicon.svg favicon-white.svg logo.svg logo-black.svg logo-white.svg media-capability-probe.html media-capability-probe.js; do \
+         for ext in "" ".gz"; do \
+           if [ -f "/out-app/${f}${ext}" ]; then \
+             mv "/out-app/${f}${ext}" "/out-static/${f}${ext}"; \
+           fi; \
+         done; \
+       done
 
 FROM rust:1.94-bookworm AS builder
 
@@ -34,8 +50,7 @@ COPY crates/hexgate-organizer/Cargo.toml crates/hexgate-organizer/Cargo.toml
 COPY crates/hexgate-subscription/Cargo.toml crates/hexgate-subscription/Cargo.toml
 COPY crates/hexgate-server/Cargo.toml crates/hexgate-server/Cargo.toml
 
-# Keep dependency compilation in a layer that is independent of application
-# source changes. The real sources are copied below and reuse this target dir.
+# Tier 1 cache: third-party dependencies only (changes only when Cargo.toml / Cargo.lock changes).
 RUN mkdir -p src/bin \
         crates/lux-plugin-protocol/src \
         crates/lux-plugin-cli/src \
@@ -58,26 +73,24 @@ RUN mkdir -p src/bin \
          printf 'pub fn placeholder() {}\n' > "crates/${crate}/src/lib.rs"; \
        done \
     && printf 'fn main() {}\n' > crates/hexgate-server/src/main.rs \
-    && cargo build --release --locked --bin luxd
+    && cargo build --profile release-docker --locked --bin luxd
 
-COPY build.rs ./build.rs
+# Tier 2 cache: compile internal workspace crates (11 hexgate-* + lux-plugin-*) independently of src/.
 COPY crates ./crates
+RUN find crates -type f -name '*.rs' -exec touch {} + \
+    && cargo build --profile release-docker --locked --bin luxd
+
+# Tier 3 cache: compile Lux main binary (src/) reusing cached third-party + hexgate-* rlibs.
+COPY build.rs ./build.rs
 COPY src ./src
 COPY assets ./assets
 COPY migrations ./migrations
 COPY migrations-postgres ./migrations-postgres
 COPY logo.svg ./logo.svg
+RUN find src -type f -name '*.rs' -exec touch {} + \
+    && cargo build --profile release-docker --locked --bin luxd
 
-# Cargo fingerprints compare source mtimes. The placeholder files written in the
-# dependency layer above are newer than the files copied from the build
-# context, so a workspace crate would keep its empty placeholder build and the
-# real crate would fail to resolve its modules. Touch the real sources so every
-# workspace crate is rebuilt against them.
-RUN find crates src -type f -name '*.rs' -exec touch {} +
-
-RUN cargo build --release --locked --bin luxd
-
-# Local builds use the `lux-runtime` bake target here (zero-FFmpeg Debian Trixie).
+# Final zero-shell Distroless Debian 12 image (ordered least-changing -> most-changing).
 FROM ${LUX_RUNTIME_IMAGE}
 
 ARG LUX_VERSION=dev
@@ -85,12 +98,17 @@ ARG LUX_REVISION=unknown
 LABEL org.opencontainers.image.title="Lux × Hexgate" \
       org.opencontainers.image.version="$LUX_VERSION" \
       org.opencontainers.image.revision="$LUX_REVISION" \
-      org.opencontainers.image.description="Pure-Rust zero-FFmpeg unified Lux media server with embedded Hexgate"
+      org.opencontainers.image.description="Pure-Rust zero-FFmpeg Distroless unified Lux media server with embedded Hexgate"
 
-COPY --from=builder /src/target/release/luxd /usr/local/bin/luxd
+# Layer 1 (rarely changes): font license and static brand assets (~1.6 MB)
 COPY --from=builder /src/assets/fonts/SmileySans-LICENSE.txt /usr/share/doc/lux/SmileySans-LICENSE.txt
-COPY --from=web-builder /src/web/dist /usr/local/share/lux/web
-COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --from=web-builder /out-static /usr/local/share/lux/web
+
+# Layer 2 (changes on backend updates): stripped ThinLTO luxd binary
+COPY --from=builder /src/target/release-docker/luxd /usr/local/bin/luxd
+
+# Layer 3 (changes on frontend updates): hashed JS/CSS SPA bundles (~5.8 MB)
+COPY --from=web-builder /out-app /usr/local/share/lux/web
 
 ENV LUX_HTTP_ADDR=0.0.0.0:8097 \
     LUX_CONFIG_DIR=/config \
@@ -101,15 +119,15 @@ ENV LUX_HTTP_ADDR=0.0.0.0:8097 \
     RUST_LOG=luxd=info,tower_http=info,hexgate_server=info \
     TZ=UTC
 
-# Keep the service as root so bind-mounted NAS directories work without a
-# UID/GID handoff or a recursive ownership rewrite at startup.
-USER root
+# Keep root (0:0) so bind-mounted NAS directories work without a UID/GID handoff
+# or recursive ownership rewrite at startup.
+USER 0:0
 
 VOLUME ["/config", "/media", "/strm"]
 EXPOSE 8097
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl --fail --silent http://127.0.0.1:8097/health/live || exit 1
+    CMD ["/usr/local/bin/luxd", "--healthcheck"]
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/usr/local/bin/luxd"]

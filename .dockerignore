@@ -18,8 +18,12 @@
 /dist
 web/node_modules
 web/dist
+web/tests
+web/vitest.config.ts
 hex-web/node_modules
 hex-web/dist
+hex-web/tests
+hex-web/public
 docs
 tests
 scripts
@@ -34,3 +38,4 @@ tools
 *.key
 Lux-开发规格与分步实施计划.md
 **/._*
+**/.DS_Store

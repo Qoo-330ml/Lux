@@ -10,7 +10,13 @@ use luxd::{
     observability,
     storage::{Database, StorageError},
 };
-use std::net::SocketAddr;
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info, warn};
 
@@ -26,6 +32,12 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 fn main() -> Result<(), BoxError> {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--healthcheck" | "healthcheck")
+    ) {
+        return run_healthcheck();
+    }
     let (worker_threads, max_blocking_threads) =
         observability::resources::tokio_runtime_thread_budget();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -36,8 +48,79 @@ fn main() -> Result<(), BoxError> {
     runtime.block_on(async_main())
 }
 
+fn healthcheck_target_addr(raw_http_addr: &str) -> Result<SocketAddr, BoxError> {
+    let parsed: SocketAddr = raw_http_addr.trim().parse()?;
+    let ip = match parsed.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    };
+    Ok(SocketAddr::new(ip, parsed.port()))
+}
+
+fn probe_http_health(addr: SocketAddr, timeout: Duration) -> Result<(), BoxError> {
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"GET /health/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    stream.flush()?;
+
+    let mut status_line = String::new();
+    BufReader::new(stream).read_line(&mut status_line)?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok());
+    match status_code {
+        Some(code) if (200..300).contains(&code) => Ok(()),
+        _ => Err(std::io::Error::other(format!(
+            "unhealthy response from {addr}: {}",
+            status_line.trim()
+        ))
+        .into()),
+    }
+}
+
+fn run_healthcheck() -> Result<(), BoxError> {
+    let raw_addr = std::env::var("LUX_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8097".to_owned());
+    let addr = healthcheck_target_addr(&raw_addr)?;
+    probe_http_health(addr, Duration::from_secs(3))
+}
+
+fn ensure_non_symlink_dir(path: &Path, label: &str) -> Result<(), BoxError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlinked {label} directory: {}", path.display()),
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::create_dir_all(path)?;
+    Ok(())
+}
+
+fn ensure_runtime_directories(
+    config_dir: &Path,
+    hexgate_data_dir_override: Option<PathBuf>,
+) -> Result<(), BoxError> {
+    ensure_non_symlink_dir(config_dir, "config")?;
+    fs::create_dir_all(config_dir.join("plugins"))?;
+    let hexgate_dir = hexgate_data_dir_override.unwrap_or_else(|| config_dir.join("hexgate"));
+    ensure_non_symlink_dir(&hexgate_dir, "hexgate data")?;
+    Ok(())
+}
+
 async fn async_main() -> Result<(), BoxError> {
     let config = Config::from_env()?;
+    let hexgate_data_dir_override = std::env::var_os("HEXGATE_DATA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    ensure_runtime_directories(&config.config_dir, hexgate_data_dir_override)?;
     let discovery_config = DiscoveryConfig::from_env(config.http_addr)?;
     let (_logging_guard, _log_store) = observability::init(&config.config_dir).await;
     // Resolve the container runtime gateway once, off the request path: the access-IP resolver
@@ -498,13 +581,84 @@ fn restart_process() -> Result<(), BoxError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartupMode, decide_mode, should_start_ready_workers};
+    use super::{
+        StartupMode, decide_mode, ensure_runtime_directories, healthcheck_target_addr,
+        probe_http_health, should_start_ready_workers,
+    };
     use luxd::{config::Config, storage::Database};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener as StdTcpListener,
+        time::Duration,
+    };
 
     #[test]
     fn setup_mode_keeps_ready_workers_dormant() {
         assert!(!should_start_ready_workers(StartupMode::Setup));
         assert!(should_start_ready_workers(StartupMode::Ready));
+    }
+
+    #[test]
+    fn healthcheck_target_maps_unspecified_addrs_to_loopback() {
+        assert_eq!(
+            healthcheck_target_addr("0.0.0.0:8097")
+                .expect("parse wildcard v4")
+                .to_string(),
+            "127.0.0.1:8097"
+        );
+        assert_eq!(
+            healthcheck_target_addr("[::]:9090")
+                .expect("parse wildcard v6")
+                .to_string(),
+            "[::1]:9090"
+        );
+        assert_eq!(
+            healthcheck_target_addr("127.0.0.1:8097")
+                .expect("parse loopback")
+                .to_string(),
+            "127.0.0.1:8097"
+        );
+    }
+
+    #[test]
+    fn healthcheck_probe_succeeds_on_200_and_fails_on_503() {
+        for (status_line, should_pass) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
+            ("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", false),
+        ] {
+            let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind test listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let response = status_line.to_owned();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept probe");
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                stream.write_all(response.as_bytes()).expect("write response");
+            });
+
+            let result = probe_http_health(addr, Duration::from_secs(2));
+            server.join().expect("join server");
+            assert_eq!(result.is_ok(), should_pass);
+        }
+    }
+
+    #[test]
+    fn ensure_runtime_directories_creates_expected_layout_and_rejects_symlinks() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_dir = temp_dir.path().join("config");
+        ensure_runtime_directories(&config_dir, None).expect("create directories");
+        assert!(config_dir.is_dir());
+        assert!(config_dir.join("plugins").is_dir());
+        assert!(config_dir.join("hexgate").is_dir());
+
+        #[cfg(unix)]
+        {
+            let link_path = temp_dir.path().join("symlink-config");
+            std::os::unix::fs::symlink(&config_dir, &link_path).expect("create symlink");
+            let err = ensure_runtime_directories(&link_path, None)
+                .expect_err("symlinked config dir must be refused");
+            assert!(err.to_string().contains("refusing symlinked config directory"));
+        }
     }
 
     #[tokio::test]

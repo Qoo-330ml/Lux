@@ -229,6 +229,16 @@ incremental = false
 [profile.release]
 strip = "symbols"
 
+# Size-optimized profile used exclusively by Docker release builds (hex branch).
+# Keeps local `cargo build --release` fast while shrinking the multi-crate
+# boa_engine + grammers + sqlx binary significantly.
+[profile.release-docker]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+
 # Rust 1.94 enables these style-only suggestions across existing code. Keep
 # them explicit until they can be handled outside the PostgreSQL bug fix.
 [lints.clippy]
