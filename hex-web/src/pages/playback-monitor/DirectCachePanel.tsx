@@ -338,7 +338,7 @@ export default function DirectCachePanel() {
             <span>活跃缓存</span>
           </div>
           <div className="mt-1 flex items-baseline gap-2">
-            <span className="font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+            <span className="text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
               {data?.count ?? 0}
             </span>
             <ExpiringSoonHint items={expiringCheckList} />
@@ -350,7 +350,7 @@ export default function DirectCachePanel() {
             <span>302 网关</span>
           </div>
           <div className="mt-1 flex items-center gap-2">
-            <span className="font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+            <span className="text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
               {data?.reachable_endpoints ?? 0}/{data?.total_endpoints ?? 1}
             </span>
             <span className={`h-2 w-2 rounded-full ${data?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
@@ -370,7 +370,7 @@ export default function DirectCachePanel() {
             <Clock className="h-3.5 w-3.5 text-primary" />
             <span>默认 TTL</span>
           </div>
-          <div className="mt-1 font-mono text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
+          <div className="mt-1 text-[20px] font-bold tracking-[-0.025em] text-foreground tabular-nums">
             {data?.cache_ttl ?? 300}s
           </div>
         </div>
@@ -418,14 +418,14 @@ export default function DirectCachePanel() {
           <EmptyState
             icon={<Server className="h-5 w-5" />}
             title="302 播放网关暂不可达"
-            description="请确认 Caddy redir302 服务已启动（默认监听 127.0.0.1:2083）。"
+            description="请确认 302 播放服务已启动并正常运行。"
             className="border-0"
           />
         ) : filteredItems.length === 0 ? (
           <EmptyState
             icon={<HardDrive className="h-5 w-5" />}
             title={query.trim() ? "未找到匹配的直链缓存" : "当前暂无活跃 302 直链缓存"}
-            description={query.trim() ? "尝试更换搜索关键字。" : "浏览 Emby 详情页预热或起播 115 影片时，直链会实时显示于此。"}
+            description={query.trim() ? "尝试更换搜索关键字。" : "浏览影片详情页预热或起播 115 影片时，直链会实时显示于此。"}
             className="border-0"
           />
         ) : (

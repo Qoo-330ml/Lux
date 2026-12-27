@@ -76,12 +76,12 @@ import { useTheme } from "@/lib/theme"
 import { useToast } from "@/lib/toast"
 import { cn, copyText, isEmbeddedBase, logoutEmbeddedLux } from "@/lib/utils"
 import {
-  SHOP_ITEM_TYPE_META,
   WALLET_TX_TYPE_LABELS,
   computeGraceProgress,
   computeUserRedPacketCost,
   deriveCouponStatus,
   formatGranulesDelta,
+  getShopItemTypeMeta,
   getWalletTxTypeLabel,
 } from "@/pages/economyData"
 
@@ -497,7 +497,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
     }
     return Array.from(counts.entries()).map(([type, count]) => ({
       type,
-      label: SHOP_ITEM_TYPE_META[type]?.shortLabel || type,
+      label: getShopItemTypeMeta(type)?.shortLabel || type,
       count,
     }))
   }, [shopItems])
@@ -959,7 +959,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                     <div className="rounded-[16px] border border-border bg-card p-4">
                       <div className="text-xs text-muted-foreground">当前可用积分</div>
                       <div className="mt-1.5 flex items-baseline gap-1.5">
-                        <span className="text-2xl font-bold font-mono tracking-[-0.03em]">
+                        <span className="text-2xl font-bold tabular-nums tracking-[-0.03em]">
                           {profile.granules}
                         </span>
                         <span className="text-xs text-muted-foreground">积分</span>
@@ -991,7 +991,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                       <div className="text-xs text-muted-foreground">连续签到</div>
                       <div className="mt-1.5 flex items-baseline gap-1.5">
                         <Flame className="h-5 w-5 text-warning" />
-                        <span className="text-2xl font-bold font-mono tracking-[-0.03em]">
+                        <span className="text-2xl font-bold tabular-nums tracking-[-0.03em]">
                           {profile.checkin_calendar.streak}
                         </span>
                         <span className="text-xs text-muted-foreground">天</span>
@@ -1006,7 +1006,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                     <div className="rounded-[16px] border border-border bg-card p-4">
                       <div className="text-xs text-muted-foreground">同时在线 IP 上限</div>
                       <div className="mt-1.5 flex items-baseline gap-1.5">
-                        <span className="text-2xl font-bold font-mono tracking-[-0.03em]">
+                        <span className="text-2xl font-bold tabular-nums tracking-[-0.03em]">
                           {profile.ip_threshold > 0 ? profile.ip_threshold : "默认"}
                         </span>
                         {profile.ip_threshold > 0 && (
@@ -1218,7 +1218,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                   ) : (
                     <div className="grid gap-4 sm:grid-cols-2">
                       {filteredShopItems.map(item => {
-                        const meta = SHOP_ITEM_TYPE_META[item.item_type]
+                        const meta = getShopItemTypeMeta(item.item_type)
                         const limitReached = item.per_user_limit > 0 && item.user_redeemed >= item.per_user_limit
                         const cannotAfford = profile.granules < item.cost_granules
                         const disabled = item.sold_out || limitReached || cannotAfford
@@ -1251,7 +1251,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                               )}
 
                               <div className="mt-3.5 flex items-baseline gap-1.5">
-                                <span className="text-2xl font-bold font-mono tracking-[-0.03em] text-foreground">
+                                <span className="text-2xl font-bold tabular-nums tracking-[-0.03em] text-foreground">
                                   {item.cost_granules}
                                 </span>
                                 <span className="text-xs text-muted-foreground">积分</span>
@@ -1317,7 +1317,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                       <div className="flex items-center gap-3">
                         <div className="text-right">
                           <div className="text-[11px] text-muted-foreground">累计邀请返利</div>
-                          <div className="font-mono text-lg font-bold text-success">+{totalRebate}</div>
+                          <div className="text-lg font-bold tabular-nums text-success">+{totalRebate}</div>
                         </div>
                         <Button
                           type="button"
@@ -1840,7 +1840,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                               <TableCell>
                                 <div className="text-xs font-medium">{ord.item_name}</div>
                                 <div className="text-[11px] text-muted-foreground">
-                                  {SHOP_ITEM_TYPE_META[ord.item_type]?.shortLabel || ord.item_type}
+                                  {getShopItemTypeMeta(ord.item_type)?.shortLabel || ord.item_type}
                                 </div>
                               </TableCell>
                               <TableCell className="font-mono text-xs font-semibold text-destructive">

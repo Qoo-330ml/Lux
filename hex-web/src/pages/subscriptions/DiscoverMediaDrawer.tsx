@@ -70,7 +70,7 @@ export default function DiscoverMediaDrawer({
       open={open}
       onClose={onClose}
       title="搜索并订阅影视"
-      description="支持片名、TMDB ID（如 tv:1399）或豆瓣链接检索，自动与 Emby 对账"
+      description="支持片名、TMDB ID（如 tv:1399）或豆瓣链接检索，自动与媒体库对账"
       width="760px"
     >
       <div className="space-y-4">
@@ -142,7 +142,7 @@ export default function DiscoverMediaDrawer({
           <div className="space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-foreground">
-                检索到 {results.length} 条影视结果 · 已与 Emby 影子库对账
+                检索到 {results.length} 条影视结果 · 已与本地媒体库对账
               </span>
               {results.length > 9 && (
                 <Button variant="outline" size="xs" className="rounded-full" onClick={() => setShowAll(v => !v)}>

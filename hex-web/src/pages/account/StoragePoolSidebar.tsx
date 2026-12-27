@@ -69,7 +69,7 @@ export default function StoragePoolSidebar({
             </div>
           </div>
           <div className="rounded-xl bg-muted/50 px-2.5 py-2">
-            <div className="text-[10.5px] text-muted-foreground">Emby 绑定</div>
+            <div className="text-[10.5px] text-muted-foreground">用户绑定</div>
             <div className="mt-0.5 text-[15px] font-bold text-foreground">
               {boundEmbyTotal} <span className="text-[11px] font-medium text-muted-foreground">用户</span>
             </div>
@@ -111,14 +111,13 @@ export default function StoragePoolSidebar({
                     <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-md text-[10px] font-bold text-white ${getDriverBadgeColor(plug.id)}`}>
                       {getDriverShort(plug.id, plug.display_name)}
                     </span>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                         <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${desc?.running ? "bg-success" : "bg-warning"}`} />
-                        <span className="truncate">{plug.display_name || plug.id}</span>
-                        <span className="shrink-0 font-mono text-[10px] font-normal text-muted-foreground">v{plug.version}</span>
+                        <span className="truncate" title={plug.display_name || plug.id}>{plug.display_name || plug.id}</span>
                       </div>
-                      <div className="truncate text-[10.5px] text-muted-foreground">
-                        {plug.capabilities.slice(0, 3).join(" · ") || "VFS 存储"}
+                      <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
+                        v{plug.version} · {plug.capabilities.length > 0 ? `${plug.capabilities.length} 项能力` : "VFS 存储"}
                         {count > 0 ? ` · ${count} 实例` : ""}
                       </div>
                     </div>

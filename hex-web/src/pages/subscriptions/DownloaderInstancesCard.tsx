@@ -51,7 +51,7 @@ export function DownloaderInstancesCard({
           <div>
             <CardTitle className="text-sm font-semibold">已配置下载器（{instances.length}）</CardTitle>
             <CardDescription className="text-xs">
-              点击下载器进入 Hexgate 独立控制台管理种子、文件选集、限速与 Tracker；完成后通过同盘硬链暂存上传至云盘
+              点击下载器进入控制台管理种子、文件选集、限速与 Tracker；完成后通过同盘硬链暂存上传至云盘
             </CardDescription>
           </div>
         </div>

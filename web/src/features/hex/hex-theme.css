@@ -196,9 +196,9 @@ html[data-lux-accent="mint"] {
   --hg-brand-accent-fg: var(--lux-accent-foreground, #ffffff);
 }
 
-/* Neutralize Lux bare form defaults inside Hexgate stages so Tailwind Input/Select/Search classes win cleanly */
+/* Neutralize Lux bare form defaults inside Hexgate stages & Radix/SlidePanel portals so Tailwind Input/Select/Textarea classes win cleanly */
 @layer base {
-  .lux-hex-stage :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea) {
+  :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea, select) {
     width: auto;
     min-height: 0;
     padding: 0;
@@ -207,20 +207,20 @@ html[data-lux-accent="mint"] {
     box-shadow: none;
   }
 
-  .lux-hex-stage :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea):focus {
+  :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea, select):focus {
     box-shadow: none;
   }
 }
 
-/* Scoped Hexgate stage container inside LuxShell */
-.lux-hex-stage {
+/* Scoped Hexgate stage & portal containers inside LuxShell */
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"], [data-ui-slot="select-content"]) {
   color: var(--color-foreground);
   font-size: 14px;
   line-height: 1.5;
   min-width: 0;
 }
 
-.lux-hex-stage * {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"], [data-ui-slot="select-content"]) * {
   border-color: var(--color-border);
 }
 
@@ -393,21 +393,21 @@ html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="empty-state
   box-shadow: none;
 }
 
-.lux-hex-stage [data-ui-slot="segmented-control"] {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] {
   background-color: var(--lux-bg-pill, rgba(118, 118, 128, 0.24));
 }
 
-.lux-hex-stage [data-ui-slot="input"] {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where([data-ui-slot="input"], [data-ui-slot="textarea"], [data-ui-slot="select-trigger"], select) {
   background-color: var(--lux-input-bg, rgba(118, 118, 128, 0.22));
   border-color: transparent;
 }
 
-.lux-hex-stage [data-ui-slot="input"]:focus-visible {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where([data-ui-slot="input"], [data-ui-slot="textarea"], [data-ui-slot="select-trigger"], select):focus-visible {
   background-color: var(--lux-surface-raised, #2c2c2e);
   border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
 }
 
-html[data-lux-theme="light"] .lux-hex-stage [data-ui-slot="input"]:focus-visible {
+html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where([data-ui-slot="input"], [data-ui-slot="textarea"], [data-ui-slot="select-trigger"], select):focus-visible {
   background-color: #ffffff;
 }
 

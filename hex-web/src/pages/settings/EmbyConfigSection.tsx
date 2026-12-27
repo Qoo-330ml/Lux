@@ -199,7 +199,11 @@ export function EmbyConfigSection({
                 <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
                   <div>
                     <div className="text-[13px] font-medium text-foreground">详情页防抖预热</div>
-                    <div className="text-xs text-muted-foreground">打开 Emby 影片详情页时经 SingleFlight 防抖异步预取直链</div>
+                    <div className="text-xs text-muted-foreground">
+                      {embedded
+                        ? "打开影片详情页时经 SingleFlight 防抖异步预取直链"
+                        : "打开 Emby 影片详情页时经 SingleFlight 防抖异步预取直链"}
+                    </div>
                   </div>
                   <Switch
                     checked={config.emby.detail_preheat_enabled}
@@ -235,7 +239,11 @@ export function EmbyConfigSection({
             <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
               <div>
                 <div className="text-[13.5px] font-medium text-foreground">片头片尾跳过</div>
-                <div className="text-xs text-muted-foreground">通过 302 网关按需拉取片头片尾并透明注入 Emby，无需安装 Emby 插件</div>
+                <div className="text-xs text-muted-foreground">
+                  {embedded
+                    ? "通过 302 网关按需拉取片头片尾并自动注入播放响应，无需安装额外插件"
+                    : "通过 302 网关按需拉取片头片尾并透明注入 Emby，无需安装 Emby 插件"}
+                </div>
               </div>
               <Switch
                 checked={config.emby.media_segments.enabled}
@@ -246,8 +254,14 @@ export function EmbyConfigSection({
               <>
                 <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
                   <div>
-                    <div className="text-[13px] font-medium text-foreground">Chapters 章节标记注入（Emby 客户端必需）</div>
-                    <div className="text-xs text-muted-foreground">将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Emby 官方端 / Infuse / VidHub 等依赖此项</div>
+                    <div className="text-[13px] font-medium text-foreground">
+                      {embedded ? "Chapters 章节标记注入（第三方客户端兼容）" : "Chapters 章节标记注入（Emby 客户端必需）"}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      {embedded
+                        ? "将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Infuse / VidHub 等客户端依赖此项"
+                        : "将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Emby 官方端 / Infuse / VidHub 等依赖此项"}
+                    </div>
                   </div>
                   <Switch
                     checked={config.emby.media_segments.merge_chapters}

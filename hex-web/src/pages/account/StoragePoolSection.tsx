@@ -434,7 +434,7 @@ export default function StoragePoolSection({
   const drawerType = drawerInst ? (normalizePluginType(drawerInst.type) || "webdav") : "webdav"
 
   return (
-    <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_292px]">
+    <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_328px]">
       {/* Left Main Column: Instance Cards */}
       <div className="min-w-0 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -488,7 +488,7 @@ export default function StoragePoolSection({
             <div className="space-y-1">
               <p className="text-sm font-medium text-foreground">暂未配置外部网盘插件实例</p>
               <p className="text-xs text-muted-foreground">
-                从右上角「添加存储实例」或右侧「已加载存储驱动」一键创建，支持动态 Schema 与统一流控 / Emby 绑定
+                从右上角「添加存储实例」或右侧「已加载存储驱动」一键创建，支持动态 Schema 与统一流控 / 用户绑定
               </p>
             </div>
           </div>

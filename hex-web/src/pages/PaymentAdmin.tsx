@@ -697,7 +697,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               <Input
                 value={orderSearchDraft}
                 onChange={e => setOrderSearchDraft(e.target.value)}
-                placeholder="搜索订单号 / aoid / Emby 用户名 / 套餐"
+                placeholder="搜索订单号 / aoid / 用户名 / 套餐"
                 className="pl-8 h-8.5 text-xs"
               />
             </div>

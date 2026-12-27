@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { getErrorMessage } from "@/lib/config"
+import { useToast } from "@/lib/toast"
 import { apiFetch } from "@/lib/utils"
 import type {
   ClipboardState,
@@ -36,6 +37,7 @@ export function useFileManagerActions({
   loadFiles,
   loadRapidStatus,
 }: UseFileManagerActionsParams) {
+  const { toast } = useToast()
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
   const [pasting, setPasting] = useState(false)
   const [operations, setOperations] = useState<FileOperationStatus[]>([])
@@ -72,7 +74,7 @@ export function useFileManagerActions({
     } catch (err: unknown) {
       const message = getErrorMessage(err, fallback)
       finishOperation(operationID, "error", message)
-      alert(message)
+      toast({ variant: "error", text: message })
     }
   }
 
@@ -93,7 +95,7 @@ export function useFileManagerActions({
     if (selectedFiles.length === 0) return
     if (source === "cloud" && operation === "copy") {
       if (!activeCloudStorage) {
-        alert("未识别当前云端存储类型，无法复制")
+        toast({ variant: "error", text: "未识别当前云端存储类型，无法复制" })
         return
       }
       const storageType: StorageKind = activeCloudStorage.type
@@ -104,7 +106,7 @@ export function useFileManagerActions({
         is_dir: file.is_dir,
       }))
       if (copyable.some(file => !file.id)) {
-        alert("部分项目缺少文件 ID，无法复制")
+        toast({ variant: "error", text: "部分项目缺少文件 ID，无法复制" })
         return
       }
       setClipboard({
@@ -153,13 +155,13 @@ export function useFileManagerActions({
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || data.failures?.join("\n"))
       finishOperation(operationID, "success", data.message || "跨账号复制完成")
-      alert(data.message || "跨账号复制完成")
+      toast({ variant: "success", text: data.message || "跨账号复制完成" })
       await loadRapidStatus()
       if (!data.message?.includes("任务已启动")) await loadFiles(true)
     } catch (err: unknown) {
       const message = getErrorMessage(err, "跨账号复制失败")
       finishOperation(operationID, "error", message)
-      alert(message)
+      toast({ variant: "error", text: message })
     } finally {
       setPasting(false)
     }
@@ -221,7 +223,7 @@ export function useFileManagerActions({
     } catch (err: unknown) {
       const message = getErrorMessage(err, `${title}失败`)
       finishOperation(operationID, "error", message)
-      alert(message)
+      toast({ variant: "error", text: message })
     } finally {
       setPasting(false)
     }
@@ -238,7 +240,7 @@ export function useFileManagerActions({
       if (clipboard.driverName !== driverName) {
         const targetType = activeCloudStorage?.type
         if (!targetType) {
-          alert("未识别目标云端存储类型，无法粘贴")
+          toast({ variant: "error", text: "未识别目标云端存储类型，无法粘贴" })
           return
         }
         if (clipboard.storageType === "115" && targetType === "115") {
@@ -266,7 +268,7 @@ export function useFileManagerActions({
       } catch (err: unknown) {
         const message = getErrorMessage(err, "粘贴失败")
         finishOperation(operationID, "error", message)
-        alert(message)
+        toast({ variant: "error", text: message })
       } finally {
         setPasting(false)
       }
@@ -274,7 +276,7 @@ export function useFileManagerActions({
     }
     if (clipboard.source !== "local") return
     if (clipboard.root !== root) {
-      alert("暂不支持跨本地根目录粘贴，请切回复制来源所在的本地目录后再粘贴。")
+      toast({ variant: "error", text: "暂不支持跨本地根目录粘贴，请切回复制来源所在的本地目录后再粘贴。" })
       return
     }
     const operationID = startOperation("粘贴文件", `${clipboard.files.length} 项执行中`)
@@ -295,7 +297,7 @@ export function useFileManagerActions({
     } catch (err: unknown) {
       const message = getErrorMessage(err, "粘贴失败")
       finishOperation(operationID, "error", message)
-      alert(message)
+      toast({ variant: "error", text: message })
     } finally {
       setPasting(false)
     }
@@ -342,7 +344,7 @@ export function useFileManagerActions({
     } catch (err: unknown) {
       const message = getErrorMessage(err, "识别整理失败")
       finishOperation(operationID, "error", message)
-      alert(message)
+      toast({ variant: "error", text: message })
     } finally {
       setOrganizing(false)
     }
@@ -352,7 +354,7 @@ export function useFileManagerActions({
     const res = await apiFetch("/api/files/115/rapid-transfer/cancel", { method: "POST" })
     const data = await res.json()
     if (!res.ok) {
-      alert(data.error || "取消失败")
+      toast({ variant: "error", text: data.error || "取消失败" })
       return
     }
     await loadRapidStatus()

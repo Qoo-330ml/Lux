@@ -36,8 +36,24 @@ export const SHOP_ITEM_TYPE_META: Record<
   },
 }
 
+const SHOP_ITEM_TYPE_ALIAS: Record<string, PointsShopItemType> = {
+  renew: "renew_days",
+  ip_boost: "ip_boost_perm",
+  group: "group_trial",
+  unban: "unban_pack",
+  invite: "invite_code",
+}
+
+export function getShopItemTypeMeta(type: string): { label: string; shortLabel: string; description: string } | undefined {
+  const canonical = (SHOP_ITEM_TYPE_ALIAS[type] ?? type) as PointsShopItemType
+  return SHOP_ITEM_TYPE_META[canonical]
+}
+
 export const WALLET_TX_TYPE_LABELS: Record<string, string> = {
   checkin: "每日签到",
+  grant: "系统发放",
+  system_grant: "系统发放",
+  welcome_gift: "新人礼包",
   cashback: "消费返积分",
   invite_rebate: "邀请首单返利",
   airdrop: "运营空投",

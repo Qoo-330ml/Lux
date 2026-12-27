@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  AlertCircle,
   ArrowDownUp,
   ChevronLeft,
   Cloud,
@@ -71,6 +72,7 @@ export default function FileManagerPage({
   const [rapidStatus, setRapidStatus] = useState<RapidTransferStatus | null>(null)
   const [uploadMonitorOpen, setUploadMonitorOpen] = useState(false)
   const [localRootsOpen, setLocalRootsOpen] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const loadRoots = useCallback(async () => {
     const res = await apiFetch("/api/files/roots")
@@ -153,6 +155,7 @@ export default function FileManagerPage({
       const controller = new AbortController()
       loadFilesAbortRef.current = controller
       setLoading(true)
+      setLoadError(null)
       try {
         const params = new URLSearchParams({ path, query })
         if (source === "local") params.set("root", root)
@@ -169,7 +172,7 @@ export default function FileManagerPage({
         setSelected(new Set())
       } catch (err: unknown) {
         if (controller.signal.aborted || seq !== loadFilesSeqRef.current) return
-        alert(getErrorMessage(err, "读取目录失败"))
+        setLoadError(getErrorMessage(err, "读取目录失败"))
         setFiles([])
       } finally {
         if (seq === loadFilesSeqRef.current) setLoading(false)
@@ -179,7 +182,7 @@ export default function FileManagerPage({
   )
 
   useEffect(() => {
-    loadRoots().catch(err => alert(getErrorMessage(err, "读取文件管理配置失败")))
+    loadRoots().catch(err => setLoadError(getErrorMessage(err, "读取文件管理配置失败")))
     loadOrganizerTasks().catch(() => setOrganizerTasks([]))
   }, [loadOrganizerTasks, loadRoots])
 
@@ -469,6 +472,25 @@ export default function FileManagerPage({
           <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="筛选当前目录" className="pl-8" />
         </div>
       </div>
+
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-2.5 text-xs text-foreground">
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-warning" />
+            <span className="break-all">{loadError}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {source === "local" && (
+              <Button variant="outline" size="xs" onClick={() => setLocalRootsOpen(true)}>
+                配置本地根目录
+              </Button>
+            )}
+            <Button variant="outline" size="xs" onClick={() => void loadFiles(source === "cloud")}>
+              重试
+            </Button>
+          </div>
+        </div>
+      )}
 
       <FileBrowserCard
         source={source}

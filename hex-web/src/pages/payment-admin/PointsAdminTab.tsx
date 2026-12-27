@@ -57,7 +57,7 @@ import {
 } from "@/lib/economy"
 import { formatDateTime, type EmbyUserGroupItem } from "@/lib/payment"
 import { useToast } from "@/lib/toast"
-import { appPath, cn, copyText } from "@/lib/utils"
+import { appPath, cn, copyText, isEmbeddedInLux } from "@/lib/utils"
 import { SHOP_ITEM_TYPE_META, deriveCouponStatus, getWalletTxTypeLabel } from "@/pages/economyData"
 
 type PointsSubTab = "stats" | "items" | "campaigns" | "redeems" | "settings"
@@ -455,30 +455,51 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
   }
 
   const totalRedeemPages = Math.max(1, Math.ceil(redeemsTotal / redeemsPageSize))
+  const embedded = isEmbeddedInLux()
+  const subTabs: Array<{ value: PointsSubTab; label: string }> = [
+    { value: "stats", label: "积分概览" },
+    { value: "items", label: "积分商城套餐" },
+    { value: "campaigns", label: "空投与口令红包" },
+    { value: "redeems", label: "兑换与特权记录" },
+    { value: "settings", label: "积分规则配置" },
+  ]
 
   return (
     <div className="space-y-5">
-      {/* Sub-tab Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <SegmentedControl<PointsSubTab>
-          value={subTab}
-          onChange={setSubTab}
-          options={[
-            { value: "stats", label: "积分概览" },
-            { value: "items", label: "积分商城套餐" },
-            { value: "campaigns", label: "空投与口令红包" },
-            { value: "redeems", label: "兑换与特权记录" },
-            { value: "settings", label: "积分规则配置" },
-          ]}
-        />
-        <a
-          href={appPath("/my")}
-          target="_blank"
-          rel="noreferrer"
-          className="text-xs font-medium text-primary hover:underline"
-        >
-          打开会员与积分中心 →
-        </a>
+      {/* Sub-tab Switcher (Apple underline tabs to avoid stacking two pill bars) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80">
+        <div className="flex items-center gap-5 overflow-x-auto no-scrollbar -mb-px" role="tablist" aria-label="积分运营分区">
+          {subTabs.map(item => {
+            const active = subTab === item.value
+            return (
+              <button
+                key={item.value}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSubTab(item.value)}
+                className={cn(
+                  "shrink-0 border-b-2 pb-2.5 text-[13px] transition-colors cursor-pointer",
+                  active
+                    ? "border-primary font-semibold text-foreground"
+                    : "border-transparent font-medium text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {item.label}
+              </button>
+            )
+          })}
+        </div>
+        {!embedded && (
+          <a
+            href={appPath("/my")}
+            target="_blank"
+            rel="noreferrer"
+            className="pb-2 text-xs font-medium text-primary hover:underline"
+          >
+            打开会员与积分中心 →
+          </a>
+        )}
       </div>
 
       {/* SUBTAB 1: STATS & GRACE WORKER */}
@@ -487,14 +508,14 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
           <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-[16px] border border-border bg-card p-4">
               <div className="text-xs text-muted-foreground">当前流通总积分</div>
-              <div className="mt-1.5 font-mono text-2xl font-bold">{stats?.total_supply ?? "—"}</div>
+              <div className="mt-1.5 text-2xl font-bold tabular-nums tracking-[-0.025em]">{stats?.total_supply ?? "—"}</div>
               <div className="mt-1 text-[11.5px] text-muted-foreground">
                 累计发放 {stats?.total_earned ?? 0} · 消耗 {stats?.total_burned ?? 0}
               </div>
             </div>
             <div className="rounded-[16px] border border-border bg-card p-4">
               <div className="text-xs text-muted-foreground">近 7 天净流动</div>
-              <div className="mt-1.5 font-mono text-2xl font-bold">
+              <div className="mt-1.5 text-2xl font-bold tabular-nums tracking-[-0.025em]">
                 {stats ? `${stats.earned_7d - stats.burned_7d >= 0 ? "+" : ""}${stats.earned_7d - stats.burned_7d}` : "—"}
               </div>
               <div className="mt-1 text-[11.5px] text-muted-foreground">
@@ -503,14 +524,14 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
             </div>
             <div className="rounded-[16px] border border-border bg-card p-4">
               <div className="text-xs text-muted-foreground">今日签到 / 生效中特权</div>
-              <div className="mt-1.5 font-mono text-2xl font-bold">
+              <div className="mt-1.5 text-2xl font-bold tabular-nums tracking-[-0.025em]">
                 {stats?.today_checkin_count ?? 0} / {stats?.active_temp_perks ?? 0}
               </div>
               <div className="mt-1 text-[11.5px] text-muted-foreground">活跃签到与临时扩容/分组</div>
             </div>
             <div className="rounded-[16px] border border-border bg-card p-4">
               <div className="text-xs text-muted-foreground">宽限扣分中 / 宽限封禁</div>
-              <div className="mt-1.5 font-mono text-2xl font-bold">
+              <div className="mt-1.5 text-2xl font-bold tabular-nums tracking-[-0.025em]">
                 {stats?.grace_deduct_users ?? 0} /{" "}
                 <span className="text-destructive">{stats?.grace_banned_users ?? 0}</span>
               </div>

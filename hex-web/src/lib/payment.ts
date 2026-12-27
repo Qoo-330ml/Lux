@@ -1,5 +1,5 @@
 import { getUserToken } from "@/lib/economy"
-import { apiFetch, apiUrl, withCsrfHeader } from "@/lib/utils"
+import { apiFetch, apiUrl, isEmbeddedInLux, withCsrfHeader } from "@/lib/utils"
 
 export type PaymentProductType = "plan_renew" | "permanent" | "plan_new" | "whitelist"
 
@@ -654,6 +654,16 @@ export async function fetchEmbyGroups(): Promise<EmbyUserGroupItem[]> {
 
 export async function fetchEmbyLibraries(): Promise<EmbyLibraryItem[]> {
   try {
+    if (isEmbeddedInLux()) {
+      const res = await fetch("/api/v1/libraries", { credentials: "same-origin" })
+      if (!res.ok) return []
+      const payload = (await res.json()) as {
+        libraries?: Array<{ id?: string; name?: string; path?: string }>
+      }
+      return (payload.libraries ?? [])
+        .filter((lib): lib is { id: string; name: string; path?: string } => Boolean(lib.id && lib.name))
+        .map(lib => ({ id: lib.id, name: lib.name, path: lib.path }))
+    }
     const res = await apiFetch("/api/emby/libraries")
     if (!res.ok) return []
     const payload = (await res.json()) as { data?: EmbyLibraryItem[] }

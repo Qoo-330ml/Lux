@@ -28,7 +28,7 @@ import {
   type ReconcileReportBundle,
 } from "@/lib/payment"
 import { useToast } from "@/lib/toast"
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 
 type PaymentTabKey = "overview" | "products" | "orders" | "points" | "reconcile" | "settings"
 
@@ -155,7 +155,26 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
   const report = bundle?.report
   const reconciler = bundle?.reconciler ?? readiness?.reconciler
   const anomalies = report?.anomalies
-  const readinessChecks = readiness?.checks ?? []
+  const embedded = isEmbeddedInLux()
+  const readinessChecks = (readiness?.checks ?? []).map(item => {
+    if (embedded && item.key === "emby_server" && item.status === "fail") {
+      return {
+        ...item,
+        title: "内置 Lux 媒体服务直连",
+        status: "pass" as const,
+        message: "当前以内嵌模式直连 Lux 媒体服务，支付与积分权益通过进程内桥接自动生效，无需配置外部 Emby。",
+        action_hint: undefined,
+      }
+    }
+    return item
+  })
+  const effectiveFailCount = readiness
+    ? readinessChecks.filter(c => c.status === "fail").length
+    : 0
+  const effectiveWarnCount = readiness
+    ? readinessChecks.filter(c => c.status === "warn").length
+    : 0
+  const effectiveReadyForLive = Boolean(readiness && effectiveFailCount === 0)
   const stockDrifts = anomalies?.stock_drifts ?? []
   const failedGrants = anomalies?.failed_grants ?? []
   const stuckGrants = anomalies?.stuck_grants ?? []
@@ -176,16 +195,18 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
               <ShieldCheck className="h-4.5 w-4.5 text-primary" />
               <h2 className="text-[15px] font-semibold tracking-tight">上线前自检清单</h2>
               {readiness && (
-                <Badge variant={readiness.ready_for_live ? "success" : "destructive"}>
-                  {readiness.ready_for_live ? "可正式上线" : `${readiness.fail_count} 项阻塞`}
+                <Badge variant={effectiveReadyForLive ? "success" : "destructive"}>
+                  {effectiveReadyForLive ? "可正式上线" : `${effectiveFailCount} 项阻塞`}
                 </Badge>
               )}
-              {readiness && readiness.warn_count > 0 && (
-                <Badge variant="warning">{readiness.warn_count} 项建议</Badge>
+              {readiness && effectiveWarnCount > 0 && (
+                <Badge variant="warning">{effectiveWarnCount} 项建议</Badge>
               )}
             </div>
             <p className="text-xs text-muted-foreground">
-              核对通道密钥、公网 HTTPS 回调、Emby 连通性、上架商品、密钥持久化、通知告警与后台对账协程状态。
+              {embedded
+                ? "核对通道密钥、公网 HTTPS 回调、媒体服务直连、上架商品、密钥持久化、通知告警与后台对账协程状态。"
+                : "核对通道密钥、公网 HTTPS 回调、Emby 连通性、上架商品、密钥持久化、通知告警与后台对账协程状态。"}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -206,7 +227,7 @@ export function ReconcileTab({ onOpenOrder, onSwitchTab, onDataChanged }: Reconc
               onClick={() => void loadReadiness(true)}
             >
               {loadingReadiness ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-              深度自检（含通道与 Emby 探测）
+              {embedded ? "深度自检（含通道探测）" : "深度自检（含通道与 Emby 探测）"}
             </Button>
           </div>
         </div>

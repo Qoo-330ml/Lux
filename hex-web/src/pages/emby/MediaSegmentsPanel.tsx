@@ -353,7 +353,7 @@ export default function MediaSegmentsPanel() {
             <div>
               <div className="font-semibold">Chapters 章节标记注入未开启</div>
               <div className="mt-0.5 text-muted-foreground">
-                Emby 官方客户端 / Infuse / VidHub / SenPlayer 依赖 Chapters 中的 IntroStart / CreditsStart 标记显示跳过按钮，当前配置可能导致片头片尾不生效。
+                Infuse / VidHub / SenPlayer 等第三方客户端依赖 Chapters 中的 IntroStart / CreditsStart 标记显示跳过按钮，当前配置可能导致片头片尾不生效。
               </div>
             </div>
           </div>
@@ -470,7 +470,7 @@ export default function MediaSegmentsPanel() {
             onCheckedChange={v => void handleToggleConfig({ merge_chapters: v }, v ? "已开启 Chapters 注入" : "已关闭 Chapters 注入")}
           />
           <span className="font-medium text-foreground">Chapters 注入</span>
-          <span className="text-[11px] text-muted-foreground hidden sm:inline">（Emby 客户端必需）</span>
+          <span className="text-[11px] text-muted-foreground hidden sm:inline">（第三方客户端兼容）</span>
         </label>
         <label className="flex cursor-pointer items-center gap-2">
           <Switch

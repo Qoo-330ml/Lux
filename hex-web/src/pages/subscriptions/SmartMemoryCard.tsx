@@ -101,7 +101,7 @@ export function SmartMemoryCard({
               <div className="space-y-1">
                 <Label className="text-xs">默认目标分辨率</Label>
                 <select
-                  className="h-9 w-full rounded-xl border border-input bg-background px-2.5 text-xs"
+                  className="h-9 w-full rounded-[10px] border border-input bg-secondary/50 px-2.5 text-xs text-foreground focus:outline-none"
                   value={memDraft.defaults.target_resolution}
                   onChange={e =>
                     setMemDraft({ ...memDraft, defaults: { ...memDraft.defaults, target_resolution: e.target.value } })
@@ -114,7 +114,7 @@ export function SmartMemoryCard({
               <div className="space-y-1">
                 <Label className="text-xs">默认目标片源</Label>
                 <select
-                  className="h-9 w-full rounded-xl border border-input bg-background px-2.5 text-xs"
+                  className="h-9 w-full rounded-[10px] border border-input bg-secondary/50 px-2.5 text-xs text-foreground focus:outline-none"
                   value={memDraft.defaults.target_source}
                   onChange={e =>
                     setMemDraft({ ...memDraft, defaults: { ...memDraft.defaults, target_source: e.target.value } })
