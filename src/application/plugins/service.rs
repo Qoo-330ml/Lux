@@ -34,11 +34,18 @@ impl PluginService {
         self
     }
 
+    /// Overrides the read-only directory scanned for bundled default plugins during initial setup.
+    pub fn with_bundled_plugins_dir(mut self, bundled_plugins_dir: PathBuf) -> Self {
+        self.bundled_plugins_dir = bundled_plugins_dir;
+        self
+    }
+
     pub(super) fn build_with_proxy(
         database: Database,
         config_dir: PathBuf,
         proxy_url: Option<String>,
     ) -> Self {
+        let bundled_plugins_dir = default_bundled_plugins_dir();
         let catalog = Arc::new(RwLock::new(Arc::new(PluginCatalog::discover(
             &config_dir.join("plugins"),
         ))));
@@ -61,6 +68,7 @@ impl PluginService {
         Self {
             database,
             config_dir: config_dir.clone(),
+            bundled_plugins_dir,
             catalog,
             runtime_cache,
             catalog_refresh_lock: Arc::new(Mutex::new(())),
@@ -286,6 +294,15 @@ impl PluginService {
             plugin_id.to_owned()
         }
     }
+}
+
+pub(super) fn default_bundled_plugins_dir() -> PathBuf {
+    if let Some(directory) =
+        std::env::var_os(BUNDLED_PLUGINS_DIR_ENV).filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(directory);
+    }
+    PathBuf::from(DEFAULT_BUNDLED_PLUGINS_DIR)
 }
 
 pub(super) async fn discover_plugin_catalog(

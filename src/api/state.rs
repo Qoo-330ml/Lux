@@ -316,6 +316,10 @@ impl SetupState {
         &self.0.services.libraries
     }
 
+    pub(crate) fn plugins(&self) -> &PluginService {
+        &self.0.services.plugins
+    }
+
     pub(crate) fn scan_jobs(&self) -> &ScanJobService {
         &self.0.services.scan_jobs
     }
@@ -1028,6 +1032,19 @@ impl AppState {
     #[doc(hidden)]
     pub fn with_setup_restart_delay(mut self, delay: std::time::Duration) -> Self {
         self.core.setup_restart_delay = Some(delay);
+        self
+    }
+
+    /// Overrides the directory scanned for bundled default plugins during initial setup.
+    #[doc(hidden)]
+    pub fn with_bundled_plugins_dir(mut self, dir: PathBuf) -> Self {
+        debug_assert!(
+            self.ready.is_some(),
+            "with_bundled_plugins_dir called on a state that is not ready"
+        );
+        if let Some(ready) = self.ready_services_mut() {
+            ready.plugins = ready.plugins.clone().with_bundled_plugins_dir(dir);
+        }
         self
     }
 

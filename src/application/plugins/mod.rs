@@ -90,7 +90,9 @@ pub const IP_HIOFD_PLUGIN_ID: &str = "org.lux.ip-hiofd";
 pub const IP138_PLUGIN_ID: &str = "org.lux.qoo-ip138";
 pub const DANMAKU_PLUGIN_ID: &str = "org.lux.danmaku";
 pub const EMBY_MIGRATION_PLUGIN_ID: &str = "org.lux.emby-migration";
-const TMDB_PLUGIN_ID: &str = "org.lux.tmdb";
+pub const TMDB_PLUGIN_ID: &str = "org.lux.tmdb";
+pub const BUNDLED_PLUGINS_DIR_ENV: &str = "LUX_BUNDLED_PLUGINS_DIR";
+const DEFAULT_BUNDLED_PLUGINS_DIR: &str = "/usr/local/share/lux/bundled-plugins";
 const CONFIG_SOURCE_NONE: &str = "NONE";
 const CONFIG_SOURCE_PLUGIN: &str = "PLUGIN_CONFIG";
 const PLUGIN_CONFIG_DIR: &str = "plugin-config";
@@ -419,6 +421,7 @@ pub(super) fn json_encoded_size_within<T: serde::Serialize + ?Sized>(
 pub struct PluginService {
     database: Database,
     config_dir: PathBuf,
+    bundled_plugins_dir: PathBuf,
     catalog: Arc<RwLock<Arc<PluginCatalog>>>,
     runtime_cache: Arc<RwLock<PluginRuntimeCache>>,
     catalog_refresh_lock: Arc<Mutex<()>>,

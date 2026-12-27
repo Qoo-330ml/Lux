@@ -656,7 +656,7 @@ const DEFAULT_PLUGIN_INDEX_JSON: &str = r#"
 {
   "formatVersion": 1,
   "plugins": [
-    {"id":"org.lux.tmdb","name":"TMDb 元数据插件","description":"从 TMDb 提供 Emby 风格电影、剧集和图片元数据。","category":"SCRAPER","version":"0.1.9","runtime":"process","providerKey":"tmdb","aliases":["tmdb"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.9-linux-aarch64.zip","sha256":"32a98a8ba96f5c899ef81af986289c0980007bb795782b90be1793e99b980852"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.9-linux-x86_64.zip","sha256":"a77fb201146ed4e4b97ab49e3b3cfed49981463a80bde0f75a1491096253977b"}]},
+    {"id":"org.lux.tmdb","name":"TMDb 元数据插件","description":"从 TMDb 提供 Emby 风格电影、剧集和图片元数据。","category":"SCRAPER","version":"0.1.14","runtime":"process","providerKey":"tmdb","aliases":["tmdb"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.14-linux-aarch64.zip","sha256":"7a73456f22c5a586c3735138390a7dc962c30c1b72f9b04210afac79c72c732e"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.14-linux-x86_64.zip","sha256":"549363f591cf4618a9b79a3c9d3e4a3c31ae9abfe3a83b462fc50df424458443"}]},
     {"id":"org.lux.douban","name":"豆瓣元数据插件","description":"从豆瓣提供电影、剧集、图片、人物和预告片元数据。公开搜索无需配置；详情接口可配置豆瓣客户端凭据。","category":"SCRAPER","version":"0.1.4","runtime":"process","providerKey":"douban","aliases":["douban"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-aarch64.zip","sha256":"315338dda5aff1976a89df028a1885f90240950987c3f923dc30273e7bcbcedf"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-x86_64.zip","sha256":"7ee8143b12d6c5f78c1307906cb187f63c27e7dd5b332271cd0ab31a177fe467"}]},
     {"id":"org.lux.strm-media-info","name":"strm媒体信息提取","description":"使用 ffprobe 提取媒体信息，并使用 ffmpeg 生成同时作为海报和缩略图的 STRM 截图。","category":"MEDIA","version":"0.2.0","runtime":"process","capabilities":["media.probe"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.strm-media-info-0.2.0-linux-aarch64.zip","sha256":"22977b5f23ab94c22c4e5be83888099f03079570e6b4953e5aea238735fabf82"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.strm-media-info-0.2.0-linux-x86_64.zip","sha256":"65411be32c8566a511d21a02ebd54e326f79f1225750d496fcae85c1302bc50c"}]},
     {"id":"org.lux.ip-hiofd","name":"IP归属地查询增强","description":"通过 Hiofd 查询公网 IP 的归属地信息。","category":"NETWORK","version":"0.1.0","runtime":"process","capabilities":["ip.location"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.ip-hiofd-0.1.0-linux-aarch64.zip","sha256":"f2e93e49e9b3507cd400720fe0a6480e16e146a1fd15abf945ba861a53255db9"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.ip-hiofd-0.1.0-linux-x86_64.zip","sha256":"d734697e3fafa490a1ade0698f2d1ca74d93d894d3ac23d3098564046bfdaab6"}]},
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(index.format_version, 1);
         assert_eq!(index.plugins.len(), 7);
         assert_eq!(index.plugins[0].id, "org.lux.tmdb");
-        assert_eq!(index.plugins[0].version, "0.1.9");
+        assert_eq!(index.plugins[0].version, "0.1.14");
         assert!(
             index.plugins[0]
                 .capabilities
@@ -757,11 +757,11 @@ mod tests {
         assert_eq!(index.plugins[0].packages.len(), 2);
         assert_eq!(
             index.plugins[0].packages[0].sha256,
-            "32a98a8ba96f5c899ef81af986289c0980007bb795782b90be1793e99b980852"
+            "7a73456f22c5a586c3735138390a7dc962c30c1b72f9b04210afac79c72c732e"
         );
         assert_eq!(
             index.plugins[0].packages[1].sha256,
-            "a77fb201146ed4e4b97ab49e3b3cfed49981463a80bde0f75a1491096253977b"
+            "549363f591cf4618a9b79a3c9d3e4a3c31ae9abfe3a83b462fc50df424458443"
         );
         let douban = index
             .plugins

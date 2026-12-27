@@ -1325,4 +1325,191 @@ done
         );
         Ok(())
     }
+
+    fn write_bundled_tmdb_zip(
+        dir: &std::path::Path,
+        file_name: &str,
+        version: &str,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        std::fs::create_dir_all(dir)?;
+        let archive_path = dir.join(file_name);
+        let file = std::fs::File::create(&archive_path)?;
+        let mut archive = ZipWriter::new(file);
+        let manifest_options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let binary_options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .unix_permissions(0o755);
+        let manifest = serde_json::to_vec_pretty(&json!({
+            "formatVersion": 1,
+            "id": super::TMDB_PLUGIN_ID,
+            "name": "TMDb 元数据插件",
+            "description": "从 TMDb 提供 Emby 风格电影、剧集和图片元数据。",
+            "version": version,
+            "apiVersion": 1,
+            "runtime": {"kind": "process", "entrypoint": "binaries/lux-plugin-tmdb"},
+            "type": "metadata",
+            "category": "SCRAPER",
+            "providerKey": "tmdb",
+            "aliases": ["tmdb"],
+            "capabilities": [
+                "metadata.search",
+                "metadata.get",
+                "metadata.bundle",
+                "metadata.images",
+                "metadata.credits",
+                "metadata.externalIds",
+                "metadata.trailers"
+            ],
+            "permissions": {
+                "network": ["api.themoviedb.org", "api.tmdb.org", "image.tmdb.org"],
+                "filesystem": ["plugin-cache"]
+            },
+            "configFields": [
+                {
+                    "key": "apiKey",
+                    "label": "API Key",
+                    "type": "password",
+                    "required": false,
+                    "sensitive": true
+                }
+            ],
+            "files": []
+        }))?;
+        archive.start_file("manifest.json", manifest_options)?;
+        archive.write_all(&manifest)?;
+        archive.start_file("binaries/lux-plugin-tmdb", binary_options)?;
+        archive.write_all(b"#!/bin/sh\nexit 0\n")?;
+        archive.finish()?;
+        Ok(archive_path)
+    }
+
+    #[tokio::test]
+    async fn installs_bundled_default_tmdb_offline_and_respects_later_uninstall()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let bundled_dir = root.path().join("bundled-plugins");
+        write_bundled_tmdb_zip(&bundled_dir, "org.lux.tmdb-0.1.14-linux-x86_64.zip", "0.1.14")?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        )
+        .with_bundled_plugins_dir(bundled_dir.clone());
+
+        let ready = service.install_bundled_default_tmdb().await?;
+        assert!(ready, "bundled TMDb should be installed and enabled");
+        assert!(
+            config_dir.join("plugins/org.lux.tmdb-0.1.14.zip").is_file(),
+            "bundled archive should be copied into writable config plugins directory"
+        );
+        assert!(
+            !bundled_dir.join(".extracted").exists(),
+            "read-only bundled directory must never be written to"
+        );
+        assert_eq!(
+            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            Some(true)
+        );
+        let installed = service.list_installed(0, 20).await?;
+        let tmdb = installed
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == super::TMDB_PLUGIN_ID)
+            .expect("TMDb should appear in installed plugins");
+        assert!(tmdb.installed);
+        assert!(tmdb.enabled);
+        assert!(tmdb.available);
+        assert_eq!(tmdb.version.as_deref(), Some("0.1.14"));
+
+        // Uninstalling removes the archive and DB record; a fresh service (simulated restart)
+        // must NOT automatically reinstall it.
+        service.uninstall(super::TMDB_PLUGIN_ID).await?;
+        assert_eq!(
+            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            None
+        );
+        assert!(!config_dir.join("plugins/org.lux.tmdb-0.1.14.zip").exists());
+
+        let restarted = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        )
+        .with_bundled_plugins_dir(bundled_dir);
+        let after_restart = restarted.list_installed(0, 20).await?;
+        assert!(
+            after_restart
+                .plugins
+                .iter()
+                .all(|plugin| plugin.id != super::TMDB_PLUGIN_ID),
+            "uninstalled TMDb must stay uninstalled after restart"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_bundled_default_tmdb_degrades_gracefully_when_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let missing_dir = root.path().join("does-not-exist");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        )
+        .with_bundled_plugins_dir(missing_dir);
+
+        assert!(!service.install_bundled_default_tmdb().await?);
+        assert_eq!(
+            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_bundled_default_tmdb_preserves_existing_disabled_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let bundled_dir = root.path().join("bundled-plugins");
+        write_bundled_tmdb_zip(&bundled_dir, "org.lux.tmdb-0.1.14-linux-x86_64.zip", "0.1.14")?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        )
+        .with_bundled_plugins_dir(bundled_dir);
+
+        assert!(service.install_bundled_default_tmdb().await?);
+        service.set_enabled(super::TMDB_PLUGIN_ID, false).await?;
+        assert!(
+            !service.install_bundled_default_tmdb().await?,
+            "already-installed disabled plugin must not be re-enabled"
+        );
+        assert_eq!(
+            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            Some(false)
+        );
+        Ok(())
+    }
 }
