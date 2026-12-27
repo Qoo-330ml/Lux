@@ -67,6 +67,9 @@ pub struct ScanJobService {
     pub(super) lite_manifest_discovery: Arc<Mutex<HashMap<String, LiteManifestDiscoverySession>>>,
     /// Wake-up handle for the automatic media identity merge worker (LUX-841).
     pub(super) identity_merge_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Bounded TTL cache of structured STRM ingest hints pushed by embedded Hexgate right before
+    /// incremental scan dispatch (ADR-056 Phase 2).
+    pub(super) strm_ingest_hints: crate::application::hexgate_bridges::StrmIngestHintCache,
 }
 
 #[derive(Default)]

@@ -1,11 +1,17 @@
 import { Check, ChevronDown, Copy, ExternalLink, Play } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../../lib/api/client";
 import type { MediaSource } from "../../lib/api/types";
 import { LuxButton } from "../../components/ui";
 import { usePopoverPosition } from "../media/usePopoverPosition";
 import { positionMediaActionMenu } from "../media/MediaActionMenu";
-import { buildExternalPlayerTargets, resolveExternalStreamUrl } from "./external-player";
+import {
+  buildExternalPlayerTargets,
+  requiresSignedExternalPlayUrl,
+  resolveExternalStreamUrl,
+  toAbsoluteExternalPlayUrl,
+} from "./external-player";
 
 type ExternalPlayerButtonProps = {
   itemId?: string;
@@ -26,12 +32,49 @@ export function ExternalPlayerButton({
 }: ExternalPlayerButtonProps) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [signedState, setSignedState] = useState<{
+    key: string;
+    url: string;
+    expiresAt: number;
+  } | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
-  const streamUrl = useMemo(
+  const sourceKey = `${itemId ?? ""}:${source?.id ?? ""}:${source?.externalUrl ?? ""}`;
+  const needsSignedUrl = useMemo(() => requiresSignedExternalPlayUrl(source), [source]);
+
+  useEffect(() => {
+    if (!open || !itemId || !needsSignedUrl) return;
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (signedState && signedState.key === sourceKey && signedState.expiresAt - nowSecs > 120) {
+      return;
+    }
+    let cancelled = false;
+    api
+      .createExternalPlayUrl(itemId, source?.id)
+      .then((res) => {
+        if (cancelled) return;
+        setSignedState({
+          key: sourceKey,
+          url: toAbsoluteExternalPlayUrl(res.url),
+          expiresAt: res.expiresAt,
+        });
+      })
+      .catch(() => {
+        // Gracefully fall back to the default stream URL if signing is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, itemId, needsSignedUrl, source?.id, sourceKey, signedState]);
+
+  const fallbackStreamUrl = useMemo(
     () => (itemId ? resolveExternalStreamUrl(itemId, source) : undefined),
     [itemId, source],
   );
+  const streamUrl =
+    needsSignedUrl && signedState?.key === sourceKey
+      ? signedState.url
+      : fallbackStreamUrl;
   const targets = useMemo(
     () => (streamUrl ? buildExternalPlayerTargets(streamUrl) : []),
     [streamUrl],

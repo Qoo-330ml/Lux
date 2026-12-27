@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use futures_util::stream::{self, StreamExt};
-use hexgate_core::{HexError, Result};
+use hexgate_core::{HexError, HostMetadataCacheBridge, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
@@ -354,6 +355,7 @@ pub struct TmdbClient {
     episode_meta_cache: DashMap<String, CacheEntry<TmdbEpisodeMetadata>>,
     person_name_cache: DashMap<i64, CacheEntry<String>>,
     fanart_cache: DashMap<String, CacheEntry<Option<FanartPayload>>>,
+    host_cache: Option<Arc<dyn HostMetadataCacheBridge>>,
 }
 
 impl TmdbClient {
@@ -419,7 +421,15 @@ impl TmdbClient {
             episode_meta_cache: DashMap::new(),
             person_name_cache: DashMap::new(),
             fanart_cache: DashMap::new(),
+            host_cache: None,
         }
+    }
+
+    /// Attaches an optional host L2 metadata cache (e.g. Lux's `ProviderResponseCache`) so TMDB
+    /// JSON payloads are shared across Hexgate organizer/subscriptions and Lux metadata plugins.
+    pub fn with_host_cache(mut self, host_cache: Option<Arc<dyn HostMetadataCacheBridge>>) -> Self {
+        self.host_cache = host_cache;
+        self
     }
 
     /// Returns true if this shared client matches the provided runtime configuration,
@@ -512,6 +522,16 @@ impl TmdbClient {
     }
 
     async fn get_json_with_failover(&self, path_and_query: &str) -> Result<serde_json::Value> {
+        let host_cache_key = self
+            .host_cache
+            .as_ref()
+            .map(|_| tmdb_host_cache_key(path_and_query));
+        if let (Some(cache), Some(key)) = (&self.host_cache, &host_cache_key)
+            && let Some(cached) = cache.get_json(key).await
+        {
+            return Ok(cached);
+        }
+
         let mut last_err = None;
         for base in self.ordered_hosts() {
             let url = format!("{base}{path_and_query}");
@@ -536,6 +556,9 @@ impl TmdbClient {
                         .await
                         .map_err(|e| HexError::Parse(e.to_string()))?;
                     *self.active_host.write() = base;
+                    if let (Some(cache), Some(key)) = (&self.host_cache, &host_cache_key) {
+                        cache.set_json(key, val.clone(), 1800).await;
+                    }
                     return Ok(val);
                 }
                 Err(e) => {
@@ -2385,5 +2408,87 @@ mod tests {
         assert!(hits.load(Ordering::SeqCst) > h_ext);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tmdb_client_uses_host_l2_cache_and_strips_api_key() {
+        use std::sync::Mutex;
+
+        struct RecordingHostCache {
+            entries: Mutex<HashMap<String, serde_json::Value>>,
+            keys_seen: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HostMetadataCacheBridge for RecordingHostCache {
+            async fn get_json(&self, cache_key: &str) -> Option<serde_json::Value> {
+                self.keys_seen.lock().unwrap().push(cache_key.to_owned());
+                self.entries.lock().unwrap().get(cache_key).cloned()
+            }
+
+            async fn set_json(&self, cache_key: &str, value: serde_json::Value, _ttl_secs: u64) {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key.to_owned(), value);
+            }
+        }
+
+        let key = tmdb_host_cache_key("/movie/550?api_key=super_secret&language=zh-CN&page=1");
+        assert!(
+            !key.contains("super_secret") && !key.contains("api_key"),
+            "cache key must strip api_key: {key}"
+        );
+        assert_eq!(key, "shared:tmdb:v1:/movie/550?language=zh-CN&page=1");
+
+        let host_cache = Arc::new(RecordingHostCache {
+            entries: Mutex::new(HashMap::from([(
+                "shared:tmdb:v1:/movie/550?language=zh-CN".to_owned(),
+                serde_json::json!({
+                    "id": 550,
+                    "title": "Fight Club",
+                    "original_title": "Fight Club",
+                    "release_date": "1999-10-15",
+                    "overview": "Cached from Lux L2"
+                }),
+            )])),
+            keys_seen: Mutex::new(Vec::new()),
+        });
+
+        let client = TmdbClient::new("secret_key_should_not_appear", "zh-CN")
+            .with_base_urls(vec!["http://127.0.0.1:1".to_owned()])
+            .with_host_cache(Some(host_cache.clone()));
+        let val = client
+            .get_json_with_failover("/movie/550?api_key=secret_key_should_not_appear&language=zh-CN")
+            .await
+            .expect("should hit host L2 cache without making HTTP request");
+        assert_eq!(val["id"], 550);
+        assert_eq!(val["title"], "Fight Club");
+        let seen = host_cache.keys_seen.lock().unwrap();
+        assert!(seen.iter().all(|k| !k.contains("secret_key")));
+    }
+}
+
+/// Normalizes a TMDB path+query into a secret-free L2 cache key (`shared:tmdb:v1:<path>?<params>`).
+fn tmdb_host_cache_key(path_and_query: &str) -> String {
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let Some(query) = query else {
+        return format!("shared:tmdb:v1:{path}");
+    };
+    let mut kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let k = pair.split('=').next().unwrap_or("");
+            !k.is_empty() && !k.eq_ignore_ascii_case("api_key")
+        })
+        .collect();
+    kept.sort_unstable();
+    if kept.is_empty() {
+        format!("shared:tmdb:v1:{path}")
+    } else {
+        format!("shared:tmdb:v1:{path}?{}", kept.join("&"))
     }
 }

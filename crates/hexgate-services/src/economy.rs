@@ -17,6 +17,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use dashmap::DashMap;
 use hexgate_core::crypto_util::{hash_portal_password, verify_portal_password};
+use hexgate_core::host_bridges::HostUserProvisioningBridge;
 use hexgate_core::{EmbyConfig, HexError, Result};
 use hexgate_db::{EmbyUserAccountRow, Store};
 use rand::{Rng, RngCore};
@@ -581,6 +582,7 @@ pub struct AdjustGranulesRequest {
 pub struct EconomyService {
     store: Store,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    host_users: Arc<RwLock<Option<Arc<dyn HostUserProvisioningBridge>>>>,
     unban_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -589,6 +591,7 @@ impl EconomyService {
         Self {
             store,
             emby_cfg: Arc::new(RwLock::new(None)),
+            host_users: Arc::new(RwLock::new(None)),
             unban_locks: Arc::new(DashMap::new()),
         }
     }
@@ -597,8 +600,49 @@ impl EconomyService {
         Self {
             store,
             emby_cfg: Arc::new(RwLock::new(Some(emby_cfg))),
+            host_users: Arc::new(RwLock::new(None)),
             unban_locks: Arc::new(DashMap::new()),
         }
+    }
+
+    pub fn set_host_users(&self, bridge: Option<Arc<dyn HostUserProvisioningBridge>>) {
+        if let Ok(mut g) = self.host_users.write() {
+            *g = bridge;
+        }
+    }
+
+    fn host_users(&self) -> Option<Arc<dyn HostUserProvisioningBridge>> {
+        self.host_users.read().ok().and_then(|g| g.clone())
+    }
+
+    async fn enable_remote_user_with_retry(&self, uid: &str, reason: &str) -> Option<Result<()>> {
+        if let Some(host) = self.host_users() {
+            let first = host.set_user_enabled(uid, true, reason).await;
+            if first.is_ok() {
+                return Some(Ok(()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Some(host.set_user_enabled(uid, true, reason).await);
+        }
+        if let Some(client) = self.emby_client() {
+            return Some(enable_emby_user_with_retry(&client, uid).await);
+        }
+        None
+    }
+
+    async fn set_remote_user_disabled(
+        &self,
+        uid: &str,
+        disabled: bool,
+        reason: &str,
+    ) -> Option<Result<()>> {
+        if let Some(host) = self.host_users() {
+            return Some(host.set_user_enabled(uid, !disabled, reason).await);
+        }
+        if let Some(client) = self.emby_client() {
+            return Some(client.set_user_disabled(uid, disabled).await);
+        }
+        None
     }
 
     fn user_unban_lock(&self, emby_user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1735,11 +1779,18 @@ impl EconomyService {
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
 
-            // Phase 2: Re-enable user on Emby outside DB transaction.
-            let enable_res = match self.emby_client() {
-                Some(client) => enable_emby_user_with_retry(&client, emby_user_id)
-                    .await
-                    .map_err(|e| format!("恢复 Emby 账号失败，积分已退回: {e}")),
+            // Phase 2: Re-enable user on Lux host or Emby outside DB transaction.
+            let target_label = if self.host_users().is_some() {
+                "Lux"
+            } else {
+                "Emby"
+            };
+            let enable_res = match self
+                .enable_remote_user_with_retry(emby_user_id, "economy_renew_unban")
+                .await
+            {
+                Some(Ok(())) => Ok(()),
+                Some(Err(e)) => Err(format!("恢复 {target_label} 账号失败，积分已退回: {e}")),
                 None => Err("恢复 Emby 账号失败：未配置 Emby 客户端，积分已退回".to_owned()),
             };
             if let Err(err_msg) = enable_res {
@@ -1811,15 +1862,20 @@ impl EconomyService {
                     "renew_days Phase 3 aborted: grace ban state changed concurrently; rolling back reservation"
                 );
                 if let Some(ref other_reason) = active_other_ban
-                    && let Some(client) = self.emby_client()
-                    && let Err(e) = client.set_user_disabled(emby_user_id, true).await
+                    && let Some(Err(e)) = self
+                        .set_remote_user_disabled(
+                            emby_user_id,
+                            true,
+                            "concurrent_non_grace_ban_renew_days",
+                        )
+                        .await
                 {
                     tracing::warn!(
                         order_id = %order_id,
                         emby_user_id = %emby_user_id,
                         active_ban_reason = %other_reason,
                         error = %e,
-                        "renew_days Phase 3 failed to re-disable Emby user after concurrent non-grace ban change"
+                        "renew_days Phase 3 failed to re-disable user after concurrent non-grace ban change"
                     );
                 }
                 let rb_note = "账号封禁状态已变更，原路退回续费积分";
@@ -2337,7 +2393,12 @@ impl EconomyService {
             return Ok(0);
         }
 
-        let effective_emby = emby.cloned().or_else(|| self.emby_client());
+        let host_users = self.host_users();
+        let effective_emby = if host_users.is_none() {
+            emby.cloned().or_else(|| self.emby_client())
+        } else {
+            None
+        };
         let eco_cfg = self.get_economy_settings().await.unwrap_or_default();
         let mut recovered = 0usize;
 
@@ -2383,29 +2444,51 @@ impl EconomyService {
                 .iter()
                 .any(|(r,)| r.trim() != BAN_REASON_EXPIRED_GRACE);
 
-            let remote_probe = match effective_emby.as_ref() {
-                Some(client) => match client.get_user(&uid).await {
-                    Ok(user) => {
+            let remote_probe = if let Some(ref host) = host_users {
+                match host.get_user(&uid).await {
+                    Ok(Some(user)) => {
                         if user.is_disabled {
                             RemoteUserProbe::Disabled
                         } else {
                             RemoteUserProbe::Enabled
                         }
                     }
-                    Err(HexError::NotFound(_)) | Err(HexError::Upstream { code: 404, .. }) => {
-                        RemoteUserProbe::NotFound
-                    }
+                    Ok(None) => RemoteUserProbe::NotFound,
                     Err(e) => {
                         tracing::warn!(
                             order_id = %order_id,
                             emby_user_id = %uid,
                             error = %e,
-                            "recover_stale_pending_redeem_orders hit transient Emby error; deferring order recovery to next pass"
+                            "recover_stale_pending_redeem_orders hit transient host bridge error; deferring order recovery to next pass"
                         );
                         RemoteUserProbe::TransientError
                     }
-                },
-                None => RemoteUserProbe::Unconfigured,
+                }
+            } else {
+                match effective_emby.as_ref() {
+                    Some(client) => match client.get_user(&uid).await {
+                        Ok(user) => {
+                            if user.is_disabled {
+                                RemoteUserProbe::Disabled
+                            } else {
+                                RemoteUserProbe::Enabled
+                            }
+                        }
+                        Err(HexError::NotFound(_)) | Err(HexError::Upstream { code: 404, .. }) => {
+                            RemoteUserProbe::NotFound
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                order_id = %order_id,
+                                emby_user_id = %uid,
+                                error = %e,
+                                "recover_stale_pending_redeem_orders hit transient Emby error; deferring order recovery to next pass"
+                            );
+                            RemoteUserProbe::TransientError
+                        }
+                    },
+                    None => RemoteUserProbe::Unconfigured,
+                }
             };
 
             if remote_probe == RemoteUserProbe::TransientError {
@@ -2584,19 +2667,28 @@ impl EconomyService {
                     .iter()
                     .any(|(r,)| r.trim() != BAN_REASON_EXPIRED_GRACE);
 
-                if (has_non_grace_ban || has_exclusive_grace_ban)
-                    && let Some(ref client) = effective_emby
-                    && let Err(e) = client.set_user_disabled(&uid, true).await
-                {
-                    tracing::warn!(
-                        order_id = %order_id,
-                        emby_user_id = %uid,
-                        has_non_grace_ban,
-                        error = %e,
-                        "recover_stale_pending_redeem_orders failed to re-disable remote Emby user during rollback"
-                    );
-                    if has_non_grace_ban {
-                        continue;
+                if has_non_grace_ban || has_exclusive_grace_ban {
+                    let disable_res = if let Some(ref host) = host_users {
+                        Some(
+                            host.set_user_enabled(&uid, false, "recover_stale_pending_rollback")
+                                .await,
+                        )
+                    } else if let Some(ref client) = effective_emby {
+                        Some(client.set_user_disabled(&uid, true).await)
+                    } else {
+                        None
+                    };
+                    if let Some(Err(e)) = disable_res {
+                        tracing::warn!(
+                            order_id = %order_id,
+                            emby_user_id = %uid,
+                            has_non_grace_ban,
+                            error = %e,
+                            "recover_stale_pending_redeem_orders failed to re-disable user during rollback"
+                        );
+                        if has_non_grace_ban {
+                            continue;
+                        }
                     }
                 }
             }
@@ -2848,10 +2940,13 @@ impl EconomyService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-        // Phase 2: Re-enable user on Emby outside DB transaction; compensate cleanly on failure.
+        // Phase 2: Re-enable user on Lux host or Emby outside DB transaction; compensate cleanly on failure.
         let mut emby_synced = false;
-        if let Some(client) = self.emby_client() {
-            if let Err(e) = client.set_user_disabled(uid, false).await {
+        if let Some(res) = self
+            .set_remote_user_disabled(uid, false, "economy_unban_pack")
+            .await
+        {
+            if let Err(e) = res {
                 self.rollback_unban_pack_reservation(
                     &order_id,
                     &fresh_item.id,
@@ -2859,7 +2954,7 @@ impl EconomyService {
                     &resolved_name,
                     cost,
                     &op_id,
-                    "Emby 恢复账号失败，原路退回解封积分",
+                    "恢复账号失败，原路退回解封积分",
                 )
                 .await;
                 return Err(HexError::Other(format!(
@@ -2900,15 +2995,16 @@ impl EconomyService {
                 "redeem_unban_pack Phase 3 aborted: grace ban state changed concurrently; rolling back reservation"
             );
             if let Some(ref other_reason) = active_other_ban
-                && let Some(client) = self.emby_client()
-                && let Err(e) = client.set_user_disabled(uid, true).await
+                && let Some(Err(e)) = self
+                    .set_remote_user_disabled(uid, true, "concurrent_non_grace_ban_unban_pack")
+                    .await
             {
                 tracing::warn!(
                     order_id = %order_id,
                     emby_user_id = %uid,
                     active_ban_reason = %other_reason,
                     error = %e,
-                    "redeem_unban_pack Phase 3 failed to re-disable Emby user after concurrent non-grace ban change"
+                    "redeem_unban_pack Phase 3 failed to re-disable user after concurrent non-grace ban change"
                 );
             }
             self.rollback_unban_pack_reservation(
@@ -3279,17 +3375,20 @@ impl EconomyService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-        // Phase 2: Re-enable user on Emby outside DB transaction; CAS-guarded rollback on failure.
+        // Phase 2: Re-enable user on Lux host or Emby outside DB transaction; CAS-guarded rollback on failure.
         let mut emby_synced = false;
-        if let Some(client) = self.emby_client() {
-            if let Err(e) = client.set_user_disabled(uid, false).await {
+        if let Some(res) = self
+            .set_remote_user_disabled(uid, false, "economy_self_unban")
+            .await
+        {
+            if let Err(e) = res {
                 self.rollback_self_unban_reservation(
                     &order_id,
                     uid,
                     &uname,
                     effective_cost,
                     &op_id,
-                    "Emby 恢复账号失败，原路退回解封积分",
+                    "恢复账号失败，原路退回解封积分",
                 )
                 .await;
                 return Err(HexError::Other(format!(
@@ -3333,8 +3432,9 @@ impl EconomyService {
                 "self_unban_with_params Phase 3 aborted: grace ban state changed concurrently; rolling back reservation"
             );
             if let Some(ref other_reason) = active_other_ban
-                && let Some(client) = self.emby_client()
-                && let Err(e) = client.set_user_disabled(uid, true).await
+                && let Some(Err(e)) = self
+                    .set_remote_user_disabled(uid, true, "concurrent_non_grace_ban_self_unban")
+                    .await
             {
                 tracing::warn!(
                     order_id = %order_id,
@@ -3342,7 +3442,7 @@ impl EconomyService {
                     emby_user_id = %uid,
                     active_ban_reason = %other_reason,
                     error = %e,
-                    "self_unban_with_params failed to re-disable Emby user after concurrent non-grace ban change"
+                    "self_unban_with_params failed to re-disable user after concurrent non-grace ban change"
                 );
             }
             let refund_note = if active_other_ban.is_some() {
@@ -4035,21 +4135,20 @@ impl EconomyService {
             // as expiry extension so this branch is skipped without a redundant Emby call. If a
             // residual grace ban still exists and Emby hiccups, log warning and keep the ban active
             // without blocking idempotent cashback and inviter first-pay rebate settlement.
-            let emby_ok = if let Some(client) = self.emby_client() {
-                match enable_emby_user_with_retry(&client, uid).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!(
-                            order_id = %order_id,
-                            emby_user_id = %uid,
-                            error = %e,
-                            "on_order_fulfilled failed to re-enable Emby user for residual grace ban; keeping ban active and continuing cashback/invite settlement"
-                        );
-                        false
-                    }
+            let emby_ok = match self
+                .enable_remote_user_with_retry(uid, "payment_order_fulfilled_residual_grace")
+                .await
+            {
+                Some(Ok(())) | None => true,
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        order_id = %order_id,
+                        emby_user_id = %uid,
+                        error = %e,
+                        "on_order_fulfilled failed to re-enable user for residual grace ban; keeping ban active and continuing cashback/invite settlement"
+                    );
+                    false
                 }
-            } else {
-                true
             };
             if emby_ok {
                 let mut concurrent_non_grace_ban: Option<String> = None;
@@ -4132,15 +4231,20 @@ impl EconomyService {
                     }
                 }
                 if let Some(other_reason) = concurrent_non_grace_ban
-                    && let Some(client) = self.emby_client()
-                    && let Err(e) = client.set_user_disabled(uid, true).await
+                    && let Some(Err(e)) = self
+                        .set_remote_user_disabled(
+                            uid,
+                            true,
+                            "concurrent_non_grace_ban_order_fulfilled",
+                        )
+                        .await
                 {
                     tracing::warn!(
                         order_id = %order_id,
                         emby_user_id = %uid,
                         active_ban_reason = %other_reason,
                         error = %e,
-                        "on_order_fulfilled failed to re-disable Emby user after concurrent non-grace ban escalation"
+                        "on_order_fulfilled failed to re-disable user after concurrent non-grace ban escalation"
                     );
                 }
             }
@@ -5437,7 +5541,7 @@ impl EconomyService {
             let banned_set: std::collections::HashSet<String> =
                 active_bans.into_iter().map(|(u,)| u).collect();
 
-            let emby = self.emby_client();
+            let _grace_remote_ready = self.host_users().is_some() || self.emby_client().is_some();
             for (uid, uname, expires_at) in candidates {
                 // Match Go `internal/economy/grace.go` & `EmbyUserAccountExpired`:
                 // bare `YYYY-MM-DD` dates are interpreted directly as local calendar dates;
@@ -5642,11 +5746,14 @@ impl EconomyService {
                     drop(grace_tx);
                 }
 
-                // Grace exhausted or insufficient balance -> auto-ban on Emby & local DB
+                // Grace exhausted or insufficient balance -> auto-ban on Lux host / Emby & local DB
                 // (reusing `_user_guard` acquired above).
                 let mut disabled_remote = false;
-                if let Some(ref client) = emby {
-                    if client.set_user_disabled(&uid, true).await.is_err() {
+                if let Some(res) = self
+                    .set_remote_user_disabled(&uid, true, BAN_REASON_EXPIRED_GRACE)
+                    .await
+                {
+                    if res.is_err() {
                         sum.errors += 1;
                         continue;
                     }
@@ -5657,8 +5764,10 @@ impl EconomyService {
                     cfg.max_grace_days
                 );
                 let Ok(mut ban_tx) = self.store.begin_immediate().await else {
-                    if disabled_remote && let Some(ref client) = emby {
-                        let _ = client.set_user_disabled(&uid, false).await;
+                    if disabled_remote {
+                        let _ = self
+                            .set_remote_user_disabled(&uid, false, "grace_auto_ban_tx_rollback")
+                            .await;
                     }
                     sum.errors += 1;
                     continue;
@@ -5666,7 +5775,7 @@ impl EconomyService {
 
                 // Wave 26 D5-P1-1: Re-verify account eligibility and active ban state inside
                 // `BEGIN IMMEDIATE` before committing `expired_grace_exhausted` + `enabled = 0`.
-                // Wave 27 D5-P2-2: Compensate remote Emby disable on any DB error inside `ban_tx`.
+                // Wave 27 D5-P2-2: Compensate remote disable on any DB error inside `ban_tx`.
                 type FreshGraceAccount = (bool, bool, Option<String>, i64, i64);
                 let tx_acct: Option<FreshGraceAccount> = match sqlx::query_as(
                     r#"SELECT enabled, never_expires, expires_at, granules, grace_deducted_days
@@ -5680,8 +5789,10 @@ impl EconomyService {
                     Ok(v) => v,
                     Err(_) => {
                         drop(ban_tx);
-                        if disabled_remote && let Some(ref client) = emby {
-                            let _ = client.set_user_disabled(&uid, false).await;
+                        if disabled_remote {
+                            let _ = self
+                                .set_remote_user_disabled(&uid, false, "grace_auto_ban_read_rollback")
+                                .await;
                         }
                         sum.errors += 1;
                         continue;
@@ -5697,8 +5808,10 @@ impl EconomyService {
                     Ok(v) => v,
                     Err(_) => {
                         drop(ban_tx);
-                        if disabled_remote && let Some(ref client) = emby {
-                            let _ = client.set_user_disabled(&uid, false).await;
+                        if disabled_remote {
+                            let _ = self
+                                .set_remote_user_disabled(&uid, false, "grace_auto_ban_check_rollback")
+                                .await;
                         }
                         sum.errors += 1;
                         continue;
@@ -5736,11 +5849,10 @@ impl EconomyService {
                     // Eligibility was lost concurrently (e.g., user renewed, upgraded to
                     // never_expires, or topped up granules while remote disable was in flight).
                     // Compensate remote Emby when local account remains enabled and unbanned.
-                    if tx_enabled
-                        && disabled_remote
-                        && let Some(ref client) = emby
-                    {
-                        let _ = client.set_user_disabled(&uid, false).await;
+                    if tx_enabled && disabled_remote {
+                        let _ = self
+                            .set_remote_user_disabled(&uid, false, "grace_auto_ban_eligibility_changed")
+                            .await;
                     }
                     continue;
                 }
@@ -5791,16 +5903,28 @@ impl EconomyService {
                                     });
                                 }
                                 Err(_) => {
-                                    if disabled_remote && let Some(ref client) = emby {
-                                        let _ = client.set_user_disabled(&uid, false).await;
+                                    if disabled_remote {
+                                        let _ = self
+                                            .set_remote_user_disabled(
+                                                &uid,
+                                                false,
+                                                "grace_auto_ban_commit_rollback",
+                                            )
+                                            .await;
                                     }
                                     sum.errors += 1;
                                 }
                             },
                             Err(_) => {
                                 drop(ban_tx);
-                                if disabled_remote && let Some(ref client) = emby {
-                                    let _ = client.set_user_disabled(&uid, false).await;
+                                if disabled_remote {
+                                    let _ = self
+                                        .set_remote_user_disabled(
+                                            &uid,
+                                            false,
+                                            "grace_auto_ban_update_rollback",
+                                        )
+                                        .await;
                                 }
                                 sum.errors += 1;
                             }
@@ -5812,8 +5936,14 @@ impl EconomyService {
                     }
                     Err(_) => {
                         drop(ban_tx);
-                        if disabled_remote && let Some(ref client) = emby {
-                            let _ = client.set_user_disabled(&uid, false).await;
+                        if disabled_remote {
+                            let _ = self
+                                .set_remote_user_disabled(
+                                    &uid,
+                                    false,
+                                    "grace_auto_ban_upsert_rollback",
+                                )
+                                .await;
                         }
                         sum.errors += 1;
                     }

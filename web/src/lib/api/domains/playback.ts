@@ -27,6 +27,14 @@ export class PlaybackApiClient extends CatalogApiClient {
     );
   }
 
+  createExternalPlayUrl(itemId: string, sourceId?: string) {
+    const query = sourceId ? `?sourceId=${encodeURIComponent(sourceId)}` : "";
+    return this.request<{ url: string; expiresAt: number }>(
+      `/api/v1/items/${encodeURIComponent(itemId)}/external-play-url${query}`,
+      { method: "POST" },
+    );
+  }
+
   /**
    * `selection` carries the optional request fields the player controls:
    * `audioStreamIndex`, `subtitleStreamIndex` and the manual quality ceiling

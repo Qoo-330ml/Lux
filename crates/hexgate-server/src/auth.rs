@@ -1712,6 +1712,7 @@ fn is_direct_container_bridge_hairpin(
     remote_ip: IpAddr,
     resolved_emby_ips: &[IpAddr],
     topo: &LocalNetworkTopology,
+    allow_bridge_subnet_trust: bool,
 ) -> bool {
     let remote = remote_ip.to_canonical();
     if !is_private_non_loopback_ip(remote) || resolved_emby_ips.is_empty() {
@@ -1736,8 +1737,11 @@ fn is_direct_container_bridge_hairpin(
         }
     }
 
-    // Scenario 2: Host-network Hexgate receiving traffic from a same-host container bridge subnet
-    if topo.container_bridges.iter().any(|pfx| pfx.contains(remote)) {
+    // Scenario 2: Host-network Hexgate receiving traffic from a same-host container bridge subnet.
+    // Disabled when embedded inside Lux (Lux security policy forbids blanket bridge subnet trust).
+    if allow_bridge_subnet_trust
+        && topo.container_bridges.iter().any(|pfx| pfx.contains(remote))
+    {
         for srv in resolved_emby_ips {
             let srv_c = srv.to_canonical();
             if srv_c.is_loopback()
@@ -1751,10 +1755,11 @@ fn is_direct_container_bridge_hairpin(
     false
 }
 
-fn is_direct_emby_server_ip_match(
+fn is_direct_emby_server_ip_match_with_policy(
     peer_ip: IpAddr,
     resolved_emby_ips: &[IpAddr],
     topo: &LocalNetworkTopology,
+    allow_bridge_subnet_trust: bool,
 ) -> bool {
     let canonical = peer_ip.to_canonical();
     if canonical.is_loopback() {
@@ -1766,7 +1771,21 @@ fn is_direct_emby_server_ip_match(
     {
         return true;
     }
-    is_direct_container_bridge_hairpin(canonical, resolved_emby_ips, topo)
+    is_direct_container_bridge_hairpin(
+        canonical,
+        resolved_emby_ips,
+        topo,
+        allow_bridge_subnet_trust,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_direct_emby_server_ip_match(
+    peer_ip: IpAddr,
+    resolved_emby_ips: &[IpAddr],
+    topo: &LocalNetworkTopology,
+) -> bool {
+    is_direct_emby_server_ip_match_with_policy(peer_ip, resolved_emby_ips, topo, true)
 }
 
 /// Match Go `isDirectEmbyServerRequest` (P0 #3 / P1-01): returns `true` when the request has NO
@@ -1877,7 +1896,12 @@ pub async fn is_direct_emby_server_request(
     }
 
     let topo = get_local_network_topology();
-    is_direct_emby_server_ip_match(canonical, &resolved_ips, &topo)
+    is_direct_emby_server_ip_match_with_policy(
+        canonical,
+        &resolved_ips,
+        &topo,
+        !state.is_embedded_in_lux(),
+    )
 }
 
 fn is_playback_auth_compat_open(cfg: &HexgateConfig) -> bool {

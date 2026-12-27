@@ -9,6 +9,30 @@ export type ExternalPlayerTarget = {
   href: string;
 };
 
+export function requiresSignedExternalPlayUrl(
+  source?: Pick<MediaSource, "id" | "externalUrl">,
+): boolean {
+  const external = source?.externalUrl?.trim();
+  if (!external) {
+    return true;
+  }
+  return !/^https?:\/\//i.test(external);
+}
+
+export function toAbsoluteExternalPlayUrl(
+  url: string,
+  origin = typeof window !== "undefined" ? window.location.origin : "",
+): string {
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/") && origin) {
+    return `${origin.replace(/\/$/, "")}${trimmed}`;
+  }
+  return trimmed;
+}
+
 export function resolveExternalStreamUrl(
   itemId: string,
   source?: Pick<MediaSource, "id" | "externalUrl">,

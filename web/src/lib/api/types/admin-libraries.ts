@@ -92,6 +92,8 @@ export type AdminPlugin = {
   configSource: "PLUGIN_DEFAULT" | "CUSTOM" | "ENVIRONMENT" | "READ_ACCESS_TOKEN" | "NONE" | string;
   latestVersion?: string | null;
   updateAvailable?: boolean;
+  builtin?: boolean;
+  uninstallable?: boolean;
 };
 
 export type AdminPluginLogEntry = {

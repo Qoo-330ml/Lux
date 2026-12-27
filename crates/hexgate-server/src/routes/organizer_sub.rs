@@ -1338,11 +1338,18 @@ async fn enrich_discover_results(state: &AppState, mut items: Vec<Value>) -> Vec
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let emby_counts = state
-        .store
-        .count_emby_shadow_episodes_by_tmdb(&tmdb_ids)
-        .await
-        .unwrap_or_default();
+    let emby_counts = if let Some(catalog) = state.host_catalog() {
+        catalog
+            .count_owned_by_tmdb_ids(&tmdb_ids)
+            .await
+            .unwrap_or_default()
+    } else {
+        state
+            .store
+            .count_emby_shadow_episodes_by_tmdb(&tmdb_ids)
+            .await
+            .unwrap_or_default()
+    };
 
     for item in &mut items {
         let Some(obj) = item.as_object_mut() else {
@@ -1940,24 +1947,10 @@ pub(crate) async fn run_post_organize_hooks(
     }
 
     if !notified_paths.is_empty() || !reports.is_empty() {
-        if cfg.lux.enabled {
-            let _ = state.notifier.notify_lux(&cfg.lux, None).await;
-        }
-        let has_emby = (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty())
-            || cfg
-                .emby
-                .additional_servers
-                .iter()
-                .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
-        if has_emby {
-            if !notified_paths.is_empty() {
-                let _ = state
-                    .notifier
-                    .notify_emby_grouped(&cfg.emby, &notified_paths, &[])
-                    .await;
-            } else {
-                crate::scheduler::notify_media_servers_if_changed(state, &reports).await;
-            }
+        if !notified_paths.is_empty() {
+            state.notify_media_servers_paths(&notified_paths, &[]).await;
+        } else {
+            crate::scheduler::notify_media_servers_if_changed(state, &reports).await;
         }
     }
 
@@ -2018,6 +2011,7 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
             let local_org = build_local_organizer(&st);
             let local_opts = LocalOrganizerOptions {
                 cancel: Some(cancel_flag.clone()),
+                skip_metadata_scrape: st.should_skip_duplicate_metadata_scrape(),
                 ..Default::default()
             };
             match local_org
@@ -2311,6 +2305,7 @@ async fn run_local_organizer(
         follow_sidecars: true,
         overwrite_existing: req.overwrite_existing,
         cancel: Some(cancel_flag),
+        skip_metadata_scrape: state.should_skip_duplicate_metadata_scrape(),
         ..Default::default()
     };
     let res = local_org
@@ -2705,31 +2700,14 @@ async fn reorganize_record_inner(
 
     // 4. Notify Emby & Lux asynchronously + emit SSE
     let st_bg = state.clone();
-    let emby_cfg = cfg.emby.clone();
-    let lux_cfg = cfg.lux.clone();
     let added_bg = added_strm_paths.clone();
     let removed_bg = removed_strm_paths.clone();
     let old_bg = old_path.clone();
     let new_bg = new_path.clone();
     tokio::spawn(async move {
-        if lux_cfg.enabled {
-            let _ = st_bg.notifier.notify_lux(&lux_cfg, None).await;
-        }
-        let has_emby = (!emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty())
-            || emby_cfg
-                .additional_servers
-                .iter()
-                .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
-        if has_emby {
-            let _ = if !added_bg.is_empty() || !removed_bg.is_empty() {
-                st_bg
-                    .notifier
-                    .notify_emby_grouped(&emby_cfg, &added_bg, &removed_bg)
-                    .await
-            } else {
-                st_bg.notifier.notify_emby(&emby_cfg).await
-            };
-        }
+        st_bg
+            .notify_media_servers_paths(&added_bg, &removed_bg)
+            .await;
         st_bg.emit_topic_event(
             "strm",
             json!({
@@ -3482,15 +3460,28 @@ async fn upsert_organizer_correction(
         )
         .await
     {
-        Ok(id) => api_ok(json!({
-            "saved": true,
-            "id": id,
-            "normalized_title": norm,
-            "media_year": req.media_year,
-            "media_type": req.media_type,
-            "bad_tmdb_id": req.bad_tmdb_id,
-            "corrected_tmdb_id": req.corrected_tmdb_id,
-        })),
+        Ok(id) => {
+            if let Some(meta_bridge) = state.host_metadata_cache() {
+                let _ = meta_bridge
+                    .on_organizer_correction(
+                        &norm,
+                        &req.media_type,
+                        req.corrected_tmdb_id,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            api_ok(json!({
+                "saved": true,
+                "id": id,
+                "normalized_title": norm,
+                "media_year": req.media_year,
+                "media_type": req.media_type,
+                "bad_tmdb_id": req.bad_tmdb_id,
+                "corrected_tmdb_id": req.corrected_tmdb_id,
+            }))
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -8536,14 +8527,24 @@ async fn build_available_season_summaries(
     if let Some(m) = media
         && m.kind.eq_ignore_ascii_case("tv")
         && m.tmdb_id > 0
-        && let Ok(rows) = state
+    {
+        if let Some(catalog) = state.host_catalog() {
+            if let Ok(owned) = catalog.list_tv_episodes(m.tmdb_id).await {
+                for (season, episode) in owned.keys() {
+                    if *episode > 0 {
+                        *emby_by_season.entry(*season).or_insert(0) += 1;
+                    }
+                }
+            }
+        } else if let Ok(rows) = state
             .store
             .list_emby_shadow_episodes_by_tmdb(m.tmdb_id, None)
             .await
-    {
-        for ep in rows {
-            if ep.episode_number > 0 {
-                *emby_by_season.entry(ep.season_number).or_insert(0) += 1;
+        {
+            for ep in rows {
+                if ep.episode_number > 0 {
+                    *emby_by_season.entry(ep.season_number).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -9189,18 +9190,38 @@ async fn prepare_subscription(
         .filter_map(|r| decode_rule_set_row(r).ok())
         .collect();
 
-    let shadow_rows = state
-        .store
-        .list_emby_shadow_episodes_by_tmdb(req.tmdb_id, None)
-        .await
-        .unwrap_or_default();
     let mut emby_by_season: HashMap<i32, usize> = HashMap::new();
     let mut emby_movie_owned = false;
-    for ep in &shadow_rows {
-        if kind_norm == "movie" && ep.season_number == 0 && ep.episode_number == 0 {
-            emby_movie_owned = true;
-        } else if ep.episode_number > 0 {
-            *emby_by_season.entry(ep.season_number as i32).or_insert(0) += 1;
+    if let Some(catalog) = state.host_catalog() {
+        if kind_norm == "movie" {
+            if catalog
+                .find_movie_path(req.tmdb_id, "")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                emby_movie_owned = true;
+            }
+        } else if let Ok(owned) = catalog.list_tv_episodes(req.tmdb_id).await {
+            for (season, episode) in owned.keys() {
+                if *episode > 0 {
+                    *emby_by_season.entry(*season as i32).or_insert(0) += 1;
+                }
+            }
+        }
+    } else {
+        let shadow_rows = state
+            .store
+            .list_emby_shadow_episodes_by_tmdb(req.tmdb_id, None)
+            .await
+            .unwrap_or_default();
+        for ep in &shadow_rows {
+            if kind_norm == "movie" && ep.season_number == 0 && ep.episode_number == 0 {
+                emby_movie_owned = true;
+            } else if ep.episode_number > 0 {
+                *emby_by_season.entry(ep.season_number as i32).or_insert(0) += 1;
+            }
         }
     }
     let emby_owned_total: usize = if kind_norm == "movie" {

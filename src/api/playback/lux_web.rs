@@ -1229,12 +1229,15 @@ pub(in super::super) async fn lux_create_web_playback_bootstrap(
         catalog.find_item(principal, &request.item_id),
         access.authorized_playback_source(principal, &request.item_id, source_id),
     );
-    let item = item_result
+    let mut item = item_result
         .map_err(|error| match error {
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::NOT_FOUND,
         })?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(hexgate) = state.hexgate() {
+        crate::application::hexgate_bridges::enrich_item_cloud_subtitles(hexgate, &mut item).await;
+    }
     let source = source_result
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -2242,6 +2245,52 @@ pub(in super::super) async fn lux_web_playback_event(
                 source_id,
                 client_user_agent(&headers),
             );
+        }
+        if let Some(hexgate) = state.hexgate() {
+            let external_url = if matches!(request.state, LuxPlaybackState::Stopped)
+                && request.position_ticks > 0
+                && request.position_ticks < 150_000_000
+            {
+                state
+                    .catalog()
+                    .find_item(
+                        AccessPrincipal::new(user.id, user.is_admin),
+                        &session.item_id,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|item| {
+                        session
+                            .media_source_id
+                            .as_deref()
+                            .and_then(|sid| item.media_sources.iter().find(|s| s.id == sid))
+                            .or_else(|| item.media_sources.iter().find(|s| s.is_default))
+                            .or_else(|| item.media_sources.first())
+                            .and_then(|s| s.external_url.clone())
+                    })
+            } else {
+                None
+            };
+            let hex_state = if entering_playback {
+                "PLAYING"
+            } else if matches!(request.state, LuxPlaybackState::Playing) {
+                "PROGRESS"
+            } else {
+                request.state.as_str()
+            };
+            crate::application::hexgate_bridges::record_lux_playback_event_to_hexgate(
+                hexgate,
+                &session.user_id,
+                &session.item_id,
+                &session.play_session_id,
+                activity_remote_ip.unwrap_or(""),
+                client_user_agent(&headers).unwrap_or(""),
+                hex_state,
+                request.position_ticks,
+                external_url.as_deref(),
+            )
+            .await;
         }
         // Only invalidate this user's Home cache when the event can actually alter Home rails.
         let home_changed = playback_event_changes_home(HomeInvalidationCheck {

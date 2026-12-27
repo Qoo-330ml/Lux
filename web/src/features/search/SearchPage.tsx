@@ -424,9 +424,19 @@ export function SearchPage() {
           </div>
           <h2>没有找到与“{trimmedInitial}”相关的内容</h2>
           <p>可以试试缩短关键词、换用原名或英文别名，或者按演员与导演姓名检索。</p>
-          <button type="button" className="lux-browse-pill lux-search-empty-reset" onClick={resetSearch}>
-            清空并重新搜索
-          </button>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "center" }}>
+            {session.data?.user?.canManageServer ? (
+              <Link
+                className="lux-browse-pill"
+                to={`/admin/discover?q=${encodeURIComponent(trimmedInitial)}`}
+              >
+                去发现页订阅 / 云盘搜索“{trimmedInitial}”
+              </Link>
+            ) : null}
+            <button type="button" className="lux-browse-pill lux-search-empty-reset" onClick={resetSearch}>
+              清空并重新搜索
+            </button>
+          </div>
         </div>
       ) : null}
 

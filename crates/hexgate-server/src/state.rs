@@ -18,8 +18,10 @@ use hexgate_core::hexlog::{
     parse_hexlog_payload, HexLogEvent, HexLogFact, HEXLOG_SCHEMA_VERSION,
 };
 use hexgate_core::{
-    normalize_cloud_path, EventBus, HexError, HexgateConfig, Result, StorageDriver,
-    StreamResolution, UploadOutcome, VfsKind,
+    normalize_cloud_path, EventBus, HexError, HexgateConfig, HostCatalogLookup,
+    HostMetadataCacheBridge, HostRuntimeConfigBridge, HostSegmentsSyncCallback,
+    HostTelemetryBridge, HostUserProvisioningBridge, Result, StorageDriver, StreamResolution,
+    StrmIngestHint, UploadOutcome, VfsKind,
 };
 use hexgate_db::{
     binding_scope_for_account, binding_scope_for_strm_task, build_log_anomaly_fingerprint,
@@ -232,6 +234,7 @@ pub struct SystemTelemetrySampler {
     started_at: Instant,
     cache_ttl: Duration,
     inner: Mutex<TelemetrySamplerInner>,
+    host_telemetry: RwLock<Option<Arc<dyn HostTelemetryBridge>>>,
 }
 
 impl Default for SystemTelemetrySampler {
@@ -250,12 +253,42 @@ impl SystemTelemetrySampler {
             started_at: Instant::now(),
             cache_ttl,
             inner: Mutex::new(TelemetrySamplerInner::default()),
+            host_telemetry: RwLock::new(None),
         }
     }
 
+    /// Attach a non-blocking host telemetry bridge (e.g. Lux `ResourceMetrics`) so embedded
+    /// sampling reads cached process/host metrics directly without spawning OS subprocesses.
+    pub fn set_host_telemetry(&self, bridge: Option<Arc<dyn HostTelemetryBridge>>) {
+        *self.host_telemetry.write() = bridge;
+    }
+
     pub fn sample(&self) -> SystemTelemetrySnapshot {
-        let now = Instant::now();
         let uptime_secs = self.started_at.elapsed().as_secs();
+        if let Some(bridge) = self.host_telemetry.read().clone()
+            && let Some(snap) = bridge.sample_non_blocking()
+        {
+            let used_bytes = if snap.process_rss_bytes > 0 {
+                snap.process_rss_bytes
+            } else {
+                snap.mem_used_bytes
+            };
+            return SystemTelemetrySnapshot {
+                cpu_percent: (snap.cpu_percent * 100.0).round() / 100.0,
+                memory_used_mb: used_bytes / (1024 * 1024),
+                memory_total_mb: snap.mem_total_bytes / (1024 * 1024),
+                net_rx_bytes_per_sec: 0.0,
+                net_tx_bytes_per_sec: 0.0,
+                goroutines_or_tasks: 1,
+                uptime_secs: if snap.uptime_secs > 0 {
+                    snap.uptime_secs
+                } else {
+                    uptime_secs
+                },
+            };
+        }
+
+        let now = Instant::now();
         let mut guard = self.inner.lock();
         if let (Some(last_at), Some(last_snap)) = (guard.last_sample_at, &guard.last_snapshot)
             && now.saturating_duration_since(last_at) < self.cache_ttl
@@ -647,6 +680,7 @@ pub struct AppState {
     // Stage 3A & 4A runtime components exposed for route & scheduler waves
     pub runtime_tasks: TaskRuntimeRegistry,
     pub shutdown_tx: watch::Sender<bool>,
+    pub sse_shutdown_tx: watch::Sender<bool>,
     pub pt_keepalive: Arc<PtKeepaliveEngine>,
     pub rate_limiter: Arc<PublicRateLimiter>,
     pub cdn_guard: Arc<CdnOutboundGuard>,
@@ -715,6 +749,13 @@ pub struct AppState {
     jwt_secret: Arc<RwLock<String>>,
     strm_sign_secret: Arc<RwLock<String>>,
     embedded_in_lux: Arc<AtomicBool>,
+    // In-process Lux host bridges (wired during embedded startup before scheduler launch)
+    host_catalog: Arc<RwLock<Option<Arc<dyn HostCatalogLookup>>>>,
+    host_users: Arc<RwLock<Option<Arc<dyn HostUserProvisioningBridge>>>>,
+    host_metadata_cache: Arc<RwLock<Option<Arc<dyn HostMetadataCacheBridge>>>>,
+    host_tmdb_api_key: Arc<RwLock<String>>,
+    host_segments_callback: Arc<RwLock<Option<Arc<dyn HostSegmentsSyncCallback>>>>,
+    host_runtime_config: Arc<RwLock<Option<Arc<dyn HostRuntimeConfigBridge>>>>,
 }
 
 fn resolve_or_persist_secret_file(
@@ -2219,22 +2260,24 @@ impl PostUploadHook for ServerPostUploadHook {
             }
 
             if total_written > 0 {
-                if cfg.lux.enabled {
-                    let _ = self.notifier.notify_lux(&cfg.lux, None).await;
-                }
+                let has_in_process = self.notifier.has_in_process_trigger();
                 let has_emby = (!cfg.emby.url.trim().is_empty()
                     && !cfg.emby.api_key.trim().is_empty())
                     || cfg.emby.additional_servers.iter().any(|s| {
                         s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty()
                     });
-                if has_emby {
-                    let _ = if !local_strm_paths.is_empty() {
-                        self.notifier
+                if has_in_process || has_emby {
+                    if !local_strm_paths.is_empty() {
+                        let _ = self
+                            .notifier
                             .notify_emby_grouped(&cfg.emby, &local_strm_paths, &[])
-                            .await
-                    } else {
-                        self.notifier.notify_emby(&cfg.emby).await
-                    };
+                            .await;
+                    } else if has_emby {
+                        let _ = self.notifier.notify_emby(&cfg.emby).await;
+                    }
+                }
+                if cfg.lux.enabled && !has_in_process {
+                    let _ = self.notifier.notify_lux(&cfg.lux, None).await;
                 }
                 let ev = HexLogEvent::new("info", "strm", "upload.post_strm")
                     .narrative(format!(
@@ -2908,6 +2951,7 @@ impl AppState {
 
         let runtime_tasks = TaskRuntimeRegistry::new();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (sse_shutdown_tx, _sse_shutdown_rx) = watch::channel(false);
 
         // System proxy defaults to TMDB-only; STRM metadata downloads stay direct.
         let strm = StrmGenerator::new(store.clone(), events.clone()).with_system_proxy(None);
@@ -3199,6 +3243,7 @@ impl AppState {
             qr_sessions: Arc::new(DashMap::new()),
             runtime_tasks,
             shutdown_tx,
+            sse_shutdown_tx,
             pt_keepalive: Arc::new(PtKeepaliveEngine::new()),
             rate_limiter: Arc::new(PublicRateLimiter::new()),
             cdn_guard: Arc::new(CdnOutboundGuard::default()),
@@ -3260,6 +3305,12 @@ impl AppState {
             jwt_secret: Arc::new(RwLock::new(jwt_secret)),
             strm_sign_secret: Arc::new(RwLock::new(strm_sign_secret)),
             embedded_in_lux: Arc::new(AtomicBool::new(false)),
+            host_catalog: Arc::new(RwLock::new(None)),
+            host_users: Arc::new(RwLock::new(None)),
+            host_metadata_cache: Arc::new(RwLock::new(None)),
+            host_tmdb_api_key: Arc::new(RwLock::new(String::new())),
+            host_segments_callback: Arc::new(RwLock::new(None)),
+            host_runtime_config: Arc::new(RwLock::new(None)),
         };
 
         // Start any installed external UDS plugin binaries & hydrate custom PT adapters BEFORE
@@ -3302,15 +3353,217 @@ impl AppState {
 
     pub fn set_embedded_in_lux(&self, embedded: bool) {
         self.embedded_in_lux.store(embedded, Ordering::Relaxed);
+        self.strm.set_embedded_protocol(embedded);
+        self.services
+            .payment
+            .set_api_prefix(if embedded { "/api/hex" } else { "/api" });
     }
 
     pub fn is_embedded_in_lux(&self) -> bool {
         self.embedded_in_lux.load(Ordering::Relaxed)
     }
 
-    /// Subscribe to the server graceful-shutdown watch channel (for SSE, WebSockets, and background workers).
+    /// Returns true when embedded inside Lux and Hexgate should skip redundant NFO/poster
+    /// scraping (since Lux scrapes natively with `StrmIngestHint` TMDB/IMDb IDs).
+    /// Set `LUX_HEXGATE_FORCE_NFO_SCRAPE=1` to explicitly re-enable Hexgate NFO/poster writes.
+    pub fn should_skip_duplicate_metadata_scrape(&self) -> bool {
+        self.is_embedded_in_lux()
+            && std::env::var("LUX_HEXGATE_FORCE_NFO_SCRAPE").ok().as_deref() != Some("1")
+    }
+
+    /// Subscribe to the server graceful-shutdown watch channel (for background workers and listeners).
     pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    /// Signal open SSE streams to terminate early during HTTP drain without yet shutting down
+    /// Hexgate's background scheduler or database pool.
+    pub fn signal_sse_shutdown(&self) {
+        let _ = self.sse_shutdown_tx.send(true);
+    }
+
+    /// Subscribe to the SSE-specific shutdown channel.
+    pub fn sse_shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.sse_shutdown_tx.subscribe()
+    }
+
+    pub fn set_host_catalog(&self, bridge: Option<Arc<dyn HostCatalogLookup>>) {
+        *self.host_catalog.write() = bridge.clone();
+        self.services.segments.set_host_catalog(bridge);
+    }
+
+    pub fn host_catalog(&self) -> Option<Arc<dyn HostCatalogLookup>> {
+        self.host_catalog.read().clone()
+    }
+
+    pub fn set_host_users(&self, bridge: Option<Arc<dyn HostUserProvisioningBridge>>) {
+        *self.host_users.write() = bridge.clone();
+        self.services.monitor.set_host_users(bridge.clone());
+        self.services.economy.set_host_users(bridge.clone());
+        self.services.payment.set_host_users(bridge);
+    }
+
+    pub fn host_users(&self) -> Option<Arc<dyn HostUserProvisioningBridge>> {
+        self.host_users.read().clone()
+    }
+
+    pub fn set_host_metadata_cache(&self, bridge: Option<Arc<dyn HostMetadataCacheBridge>>) {
+        *self.host_metadata_cache.write() = bridge;
+        // Evict cached TMDB client so the next call binds the newly attached L2 host cache.
+        *self.tmdb_client.write() = None;
+    }
+
+    pub fn host_metadata_cache(&self) -> Option<Arc<dyn HostMetadataCacheBridge>> {
+        self.host_metadata_cache.read().clone()
+    }
+
+    pub fn set_host_tmdb_api_key(&self, key: String) {
+        let trimmed = key.trim().to_owned();
+        let mut guard = self.host_tmdb_api_key.write();
+        if *guard != trimmed {
+            *guard = trimmed;
+            *self.tmdb_client.write() = None;
+        }
+    }
+
+    pub async fn sync_host_tmdb_api_key(&self) {
+        if let Some(bridge) = self.host_metadata_cache()
+            && let Some(key) = bridge.tmdb_api_key().await
+        {
+            self.set_host_tmdb_api_key(key);
+        }
+    }
+
+    pub fn set_host_segments_callback(&self, bridge: Option<Arc<dyn HostSegmentsSyncCallback>>) {
+        *self.host_segments_callback.write() = bridge.clone();
+        self.services
+            .segments
+            .set_host_segments_callback(bridge);
+    }
+
+    pub fn host_segments_callback(&self) -> Option<Arc<dyn HostSegmentsSyncCallback>> {
+        self.host_segments_callback.read().clone()
+    }
+
+    pub fn set_host_runtime_config(&self, bridge: Option<Arc<dyn HostRuntimeConfigBridge>>) {
+        *self.host_runtime_config.write() = bridge;
+    }
+
+    pub fn host_runtime_config(&self) -> Option<Arc<dyn HostRuntimeConfigBridge>> {
+        self.host_runtime_config.read().clone()
+    }
+
+    /// Synchronize Lux host runtime configuration (outbound proxy URL, trusted proxy CIDRs,
+    /// and public base URL) into Hexgate's in-memory config and reload dependent clients.
+    pub async fn sync_host_runtime_config(&self) {
+        let Some(bridge) = self.host_runtime_config() else {
+            return;
+        };
+        let snapshot = bridge.runtime_config().await;
+        let old_cfg = self.config.read().clone();
+        let mut new_cfg = old_cfg.clone();
+        let mut changed = false;
+        if let Some(proxy_url) = snapshot.outbound_proxy_url {
+            let trimmed = proxy_url.trim().to_owned();
+            if new_cfg.system.proxy != trimmed {
+                new_cfg.system.proxy = trimmed;
+                changed = true;
+            }
+        }
+        if !snapshot.trusted_proxy_cidrs.is_empty() {
+            let mut merged = new_cfg.system.trusted_proxies.clone();
+            let mut cidrs_changed = false;
+            for cidr in snapshot.trusted_proxy_cidrs {
+                let trimmed = cidr.trim();
+                if !trimmed.is_empty()
+                    && !merged
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    merged.push(trimmed.to_owned());
+                    cidrs_changed = true;
+                }
+            }
+            if cidrs_changed {
+                new_cfg.system.trusted_proxies = merged;
+                changed = true;
+            }
+        }
+        if let Some(public_base) = snapshot.public_base_url {
+            let trimmed = public_base.trim().to_owned();
+            if !trimmed.is_empty() && new_cfg.system.public_host.trim().is_empty() {
+                new_cfg.system.public_host = trimmed;
+                changed = true;
+            }
+        }
+        if changed {
+            *self.config.write() = new_cfg.clone();
+            self.after_config_saved(&old_cfg, &new_cfg).await;
+        }
+    }
+
+    /// Unified media-server notification helper consolidating all STRM/organizer/upload/delete
+    /// call sites:
+    /// - Always dispatches in-process to Lux when `InProcessScanTrigger` is attached (even when
+    ///   `cfg.emby` and `cfg.lux` are disabled/unconfigured).
+    /// - Never triggers a full-library scan on targeted updates when embedded.
+    /// - Still notifies external Emby/Lux servers when configured.
+    pub async fn notify_media_servers_paths(
+        &self,
+        added_paths: &[String],
+        removed_paths: &[String],
+    ) {
+        let hints: Vec<StrmIngestHint> = added_paths
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| StrmIngestHint::from_path(p.trim()))
+            .collect();
+        self.notify_media_servers_hints(&hints, removed_paths).await;
+    }
+
+    /// Unified media-server notification helper with rich [`StrmIngestHint`] payloads.
+    pub async fn notify_media_servers_hints(
+        &self,
+        hints: &[StrmIngestHint],
+        removed_paths: &[String],
+    ) {
+        let (emby_cfg, lux_cfg) = {
+            let cfg = self.config.read();
+            (cfg.emby.clone(), cfg.lux.clone())
+        };
+        let has_in_process = self.notifier.has_in_process_trigger();
+        let has_emby = (!emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty())
+            || emby_cfg.additional_servers.iter().any(|s| {
+                s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty()
+            });
+
+        if !hints.is_empty() || !removed_paths.is_empty() {
+            if (has_in_process || has_emby)
+                && let Err(e) = self
+                    .notifier
+                    .notify_with_hints(&emby_cfg, hints, removed_paths)
+                    .await
+            {
+                warn!(error = %e, "failed to notify media servers via grouped hints");
+            }
+            if lux_cfg.enabled
+                && !has_in_process
+                && let Err(e) = self.notifier.notify_lux(&lux_cfg, None).await
+            {
+                warn!(error = %e, "failed to notify external Lux server");
+            }
+        } else if !has_in_process {
+            if has_emby
+                && let Err(e) = self.notifier.notify_emby(&emby_cfg).await
+            {
+                warn!(error = %e, "failed to notify Emby server");
+            }
+            if lux_cfg.enabled
+                && let Err(e) = self.notifier.notify_lux(&lux_cfg, None).await
+            {
+                warn!(error = %e, "failed to notify external Lux server");
+            }
+        }
     }
 
     /// Return the resolved data directory (parent of `config_path`, or `./data`).
@@ -4523,10 +4776,11 @@ impl AppState {
         None
     }
 
-    /// Return a shared cached `Arc<TmdbClient>` when `organizer.tmdb_api_key` is configured,
-    /// reusing the existing client whenever `TmdbClient::matches_config` holds and rebuilding on change.
+    /// Return a shared cached `Arc<TmdbClient>` when `organizer.tmdb_api_key` (or host Lux
+    /// `org.lux.tmdb` API key in embedded mode) is configured, reusing the existing client
+    /// whenever `TmdbClient::matches_config` holds and rebuilding on change.
     pub fn shared_tmdb_client(&self) -> Option<Arc<TmdbClient>> {
-        let (api_key, lang, region, proxy) = {
+        let (cfg_api_key, lang, region, proxy) = {
             let cfg = self.config.read();
             let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
             (
@@ -4535,6 +4789,11 @@ impl AppState {
                 cfg.organizer.region.clone(),
                 proxy,
             )
+        };
+        let api_key = if !cfg_api_key.is_empty() {
+            cfg_api_key
+        } else {
+            self.host_tmdb_api_key.read().trim().to_owned()
         };
         if api_key.is_empty() {
             *self.tmdb_client.write() = None;
@@ -4548,12 +4807,10 @@ impl AppState {
                 return Some(cached.clone());
             }
         }
-        let built = Arc::new(TmdbClient::with_options(
-            &api_key,
-            &lang,
-            &region,
-            proxy.as_deref(),
-        ));
+        let built = Arc::new(
+            TmdbClient::with_options(&api_key, &lang, &region, proxy.as_deref())
+                .with_host_cache(self.host_metadata_cache()),
+        );
         *self.tmdb_client.write() = Some(built.clone());
         Some(built)
     }
@@ -4585,16 +4842,27 @@ impl AppState {
         let _ = self.shared_douban_client();
     }
 
-    /// Build a configured `TmdbClient` honoring `organizer.tmdb_api_key`, `tmdb_language`, `region`, and `system.proxy`.
+    /// Build a configured `TmdbClient` honoring `organizer.tmdb_api_key` (falling back to Lux's
+    /// shared TMDB API key in embedded mode), `tmdb_language`, `region`, `system.proxy`, and the
+    /// shared Lux L2 metadata cache when attached.
     pub fn tmdb_client(&self) -> TmdbClient {
-        let cfg = self.config.read();
-        let proxy = (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.as_str());
-        TmdbClient::with_options(
-            &cfg.organizer.tmdb_api_key,
-            &cfg.organizer.tmdb_language,
-            &cfg.organizer.region,
-            proxy,
-        )
+        let (cfg_api_key, lang, region, proxy) = {
+            let cfg = self.config.read();
+            let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+            (
+                cfg.organizer.tmdb_api_key.trim().to_owned(),
+                cfg.organizer.tmdb_language.clone(),
+                cfg.organizer.region.clone(),
+                proxy,
+            )
+        };
+        let api_key = if !cfg_api_key.is_empty() {
+            cfg_api_key
+        } else {
+            self.host_tmdb_api_key.read().trim().to_owned()
+        };
+        TmdbClient::with_options(&api_key, &lang, &region, proxy.as_deref())
+            .with_host_cache(self.host_metadata_cache())
     }
 
     /// Build a configured `DoubanClient` (direct, does not inherit `system.proxy`).

@@ -854,13 +854,20 @@ impl PluginEmbyRoute {
 
 impl PluginRuntime {
     fn validate(&self) -> Result<(), PluginManifestError> {
-        if self.kind != "process" {
-            return Err(PluginManifestError::Invalid(format!(
-                "unsupported runtime kind: {}",
-                self.kind
-            )));
+        match self.kind.as_str() {
+            "process" => validate_relative_path("entrypoint", Path::new(&self.entrypoint)),
+            "builtin" => {
+                if self.entrypoint.trim().is_empty() {
+                    return Err(PluginManifestError::Invalid(
+                        "builtin entrypoint must not be empty".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(PluginManifestError::Invalid(format!(
+                "unsupported runtime kind: {other}"
+            ))),
         }
-        validate_relative_path("entrypoint", Path::new(&self.entrypoint))
     }
 }
 

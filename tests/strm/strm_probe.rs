@@ -1246,3 +1246,294 @@ fn make_executable(path: &Path) -> std::io::Result<()> {
     permissions.set_mode(0o700);
     fs::set_permissions(path, permissions)
 }
+
+#[tokio::test]
+async fn builtin_range_probe_extracts_mkv_hdr_media_info_without_external_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        Router,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::get,
+    };
+    use tokio::net::TcpListener;
+
+    fn ebml_vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7f {
+            vec![0x80 | (len as u8)]
+        } else if len < 0x3fff {
+            vec![0x40 | ((len >> 8) as u8), (len & 0xff) as u8]
+        } else {
+            vec![
+                0x20 | ((len >> 16) as u8),
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+            ]
+        }
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 4 + payload.len());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint_size(payload.len()));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_uint(id: &[u8], value: u64) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        ebml_elem(id, &bytes[first_nz..])
+    }
+
+    // Build a synthetic MKV with HEVC 10-bit PQ HDR10 + Dolby Vision, EAC-3 5.1, ASS subtitle.
+    let mut mkv = Vec::new();
+    let ebml_header = [ebml_elem(&[0x42, 0x82], b"matroska")].concat();
+    mkv.extend_from_slice(&ebml_elem(&[0x1a, 0x45, 0xdf, 0xa3], &ebml_header));
+
+    let info = [
+        ebml_uint(&[0x2a, 0xd7, 0xb1], 1_000_000),
+        ebml_elem(&[0x44, 0x89], &60_000.0_f64.to_be_bytes()),
+    ]
+    .concat();
+
+    let colour = [
+        ebml_uint(&[0x55, 0xb1], 9), // bt2020nc
+        ebml_uint(&[0x55, 0xb9], 1), // tv
+        ebml_uint(&[0x55, 0xba], 16), // smpte2084
+        ebml_uint(&[0x55, 0xbb], 9), // bt2020
+    ]
+    .concat();
+    let video = [
+        ebml_uint(&[0xb0], 1920),
+        ebml_uint(&[0xba], 1080),
+        ebml_elem(&[0x55, 0xb0], &colour),
+    ]
+    .concat();
+    let mut hvcc = vec![0u8; 23];
+    hvcc[0] = 1;
+    hvcc[1] = 2; // Main 10
+    hvcc[12] = 123; // level 4.1
+    hvcc[17] = 0xfa; // 10-bit luma
+    let mut dvcc = vec![0u8; 24];
+    dvcc[2] = 8 << 1; // Profile 8
+    dvcc[3] = (6 << 3) | (1 << 2) | 1; // level 6, rpu+bl
+    dvcc[4] = 1 << 4; // HDR10 compat
+    let block_add = [
+        ebml_uint(&[0x41, 0xe7], 0x6476_6343), // 'dvcC'
+        ebml_elem(&[0x41, 0xed], &dvcc),
+    ]
+    .concat();
+    let video_track = [
+        ebml_uint(&[0xd7], 1),
+        ebml_uint(&[0x83], 1),
+        ebml_uint(&[0x88], 1),
+        ebml_elem(&[0x86], b"V_MPEGH/ISO/HEVC"),
+        ebml_uint(&[0x23, 0xe3, 0x83], 41_708_333),
+        ebml_elem(&[0x63, 0xa2], &hvcc),
+        ebml_elem(&[0xe0], &video),
+        ebml_elem(&[0x41, 0xe4], &block_add),
+    ]
+    .concat();
+    let audio_track = [
+        ebml_uint(&[0xd7], 2),
+        ebml_uint(&[0x83], 2),
+        ebml_uint(&[0x88], 1),
+        ebml_elem(&[0x86], b"A_EAC3"),
+        ebml_elem(&[0x22, 0xb5, 0x9c], b"eng"),
+        ebml_elem(
+            &[0xe1],
+            &[
+                ebml_elem(&[0xb5], &48_000.0_f64.to_be_bytes()),
+                ebml_uint(&[0x9f], 6),
+            ]
+            .concat(),
+        ),
+    ]
+    .concat();
+    let subtitle_track = [
+        ebml_uint(&[0xd7], 3),
+        ebml_uint(&[0x83], 17),
+        ebml_elem(&[0x86], b"S_TEXT/ASS"),
+        ebml_elem(&[0x22, 0xb5, 0x9c], b"chi"),
+    ]
+    .concat();
+    let tracks = [
+        ebml_elem(&[0xae], &video_track),
+        ebml_elem(&[0xae], &audio_track),
+        ebml_elem(&[0xae], &subtitle_track),
+    ]
+    .concat();
+    let mut seg_body = [
+        ebml_elem(&[0x15, 0x49, 0xa9, 0x66], &info),
+        ebml_elem(&[0x16, 0x54, 0xae, 0x6b], &tracks),
+    ]
+    .concat();
+    // Pad past 512 KiB to prove Range probe only fetches header bytes.
+    seg_body.resize(600 * 1024, 0);
+    mkv.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+    mkv.extend_from_slice(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    mkv.extend_from_slice(&seg_body);
+
+    #[derive(Clone)]
+    struct RangeState {
+        data: Arc<Vec<u8>>,
+        bytes_sent: Arc<AtomicUsize>,
+    }
+
+    async fn serve_mkv(
+        State(state): State<RangeState>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        let total = state.data.len();
+        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+            && let Some(spec) = range_val.strip_prefix("bytes=")
+            && let Some((s, e)) = spec.split_once('-')
+            && let Ok(start) = s.parse::<usize>()
+        {
+            let end = e
+                .parse::<usize>()
+                .ok()
+                .map(|v| v.min(total - 1))
+                .unwrap_or(total - 1);
+            let slice = state.data[start..=end].to_vec();
+            state.bytes_sent.fetch_add(slice.len(), Ordering::SeqCst);
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total}"),
+                    ),
+                    (header::ACCEPT_RANGES, "bytes".to_owned()),
+                ],
+                slice,
+            )
+                .into_response();
+        }
+        state.bytes_sent.fetch_add(total, Ordering::SeqCst);
+        (StatusCode::OK, state.data.as_ref().clone()).into_response()
+    }
+
+    let bytes_sent = Arc::new(AtomicUsize::new(0));
+    let state = RangeState {
+        data: Arc::new(mkv.clone()),
+        bytes_sent: bytes_sent.clone(),
+    };
+    let app = Router::new()
+        .route("/secret-movie.mkv", get(serve_mkv))
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = temp_dir.path().join("config");
+    let media_root = temp_dir.path().join("Movies");
+    let movie_dir = media_root.join("Builtin Range Movie (2025)");
+    tokio::fs::create_dir_all(&movie_dir).await?;
+    let strm_path = movie_dir.join("Builtin.Range.Movie.2025.strm");
+    let secret_url = format!("http://{addr}/secret-movie.mkv?token=super-secret-token");
+    tokio::fs::write(&strm_path, secret_url.as_bytes()).await?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = luxd::application::libraries::LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Movies", LibraryKind::Movie, false)
+        .await?;
+    libraries
+        .add_root(library.id, media_root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+    LibraryScanner::new(database.clone())
+        .scan_movie_library(library.id)
+        .await?;
+
+    // No plugins directory on disk at all — uses built-in org.lux.strm-media-info automatically.
+    let plugins = PluginService::new(database.clone(), config_dir);
+    let service = StrmProbeService::new(database.clone(), plugins.clone());
+    let jobs = service
+        .create_jobs(
+            &[library.id],
+            StrmProbeOptions {
+                concurrency: 1,
+                include_ready: false,
+                write_sidecars: false,
+                media_info_enabled: true,
+                thumbnail_enabled: false,
+                thumbnail_position_percent: 30,
+            },
+        )
+        .await?;
+    assert_eq!(jobs.len(), 1);
+    service.run(&jobs[0].id).await?;
+
+    let job = service.get(&jobs[0].id).await?;
+    assert_eq!(job.status, "COMPLETED");
+    assert_eq!(job.processed_count, 1);
+    assert_eq!(job.total_count, 1);
+    assert!(job.error.is_none(), "unexpected probe job error: {:?}", job.error);
+
+    let (container, duration_ticks, size_bytes): (Option<String>, Option<i64>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT container, duration_ticks, size FROM media_sources LIMIT 1",
+        )
+        .fetch_one(database.pool())
+        .await?;
+    assert_eq!(container.as_deref(), Some("matroska"));
+    assert_eq!(duration_ticks, Some(600_000_000));
+    assert_eq!(size_bytes, Some(mkv.len() as i64));
+
+    let streams: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT stream_index, stream_type, codec, details_json
+         FROM media_streams ORDER BY stream_index ASC",
+    )
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(streams.len(), 3);
+    assert_eq!(streams[0].1, "VIDEO");
+    assert_eq!(streams[0].2, "hevc");
+    let video_details: serde_json::Value =
+        serde_json::from_str(streams[0].3.as_deref().unwrap_or("{}"))?;
+    assert_eq!(video_details["Width"], 1920);
+    assert_eq!(video_details["Height"], 1080);
+    assert_eq!(video_details["BitDepth"], 10);
+    assert_eq!(video_details["VideoRange"], "Dolby Vision");
+    assert_eq!(video_details["VideoRangeType"], "DOVIWithHDR10");
+    assert_eq!(streams[1].1, "AUDIO");
+    assert_eq!(streams[1].2, "eac3");
+    assert_eq!(streams[2].1, "SUBTITLE");
+    assert_eq!(streams[2].2, "ass");
+
+    // Verify only the Range head window was transferred (far less than full 600 KiB file).
+    let transferred = bytes_sent.load(Ordering::SeqCst);
+    assert!(
+        transferred <= 300 * 1024,
+        "expected HTTP Range probe to fetch header only, got {transferred} bytes"
+    );
+
+    // Verify diagnostic logs recorded the probe without leaking the secret URL/token.
+    let (_plugin_id, logs) = plugins.recent_logs(MEDIA_INFO_PLUGIN_ID, 20).await?;
+    assert!(
+        logs.iter().any(|entry| entry.message.contains("matroska")),
+        "expected built-in diagnostic log to mention container: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .all(|entry| !entry.message.contains("super-secret-token")),
+        "built-in diagnostic log must never leak query tokens: {logs:?}"
+    );
+
+    server.abort();
+    database.close().await;
+    Ok(())
+}

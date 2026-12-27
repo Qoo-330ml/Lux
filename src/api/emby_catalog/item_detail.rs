@@ -625,7 +625,13 @@ pub(in super::super) async fn emby_item_response(
             )
             .await
         }
-        Some(item) if resolved_from_media_source_id => {
+        Some(mut item) if resolved_from_media_source_id => {
+            if let Some(hexgate) = state.hexgate() {
+                crate::application::hexgate_bridges::enrich_item_cloud_subtitles(
+                    hexgate, &mut item,
+                )
+                .await;
+            }
             let field_set = EmbyFieldSet::parse(response_fields.as_deref());
             let user_id = principal.user_id_string();
             let item_slice = std::slice::from_ref(&item);

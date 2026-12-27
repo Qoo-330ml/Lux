@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::config::{EmbyConfig, MediaSegmentsConfig};
-use hexgate_core::{HexError, Result};
+use hexgate_core::{
+    HexError, HostCatalogLookup, HostMediaSegmentMarker, HostSegmentsSyncCallback, Result,
+};
 use hexgate_db::{
     parse_compat_timestamp, MediaSegmentRow, SegmentBackfillQueueRow,
     SegmentSourceCircuitStateRow, Store,
@@ -293,6 +295,8 @@ pub struct MediaSegmentsService {
     http: Arc<RwLock<reqwest::Client>>,
     config: Arc<RwLock<MediaSegmentsConfig>>,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    host_catalog: Arc<RwLock<Option<Arc<dyn HostCatalogLookup>>>>,
+    host_segments_callback: Arc<RwLock<Option<Arc<dyn HostSegmentsSyncCallback>>>>,
     circuits: Arc<DashMap<String, CircuitState>>,
     segment_cache: Arc<DashMap<String, (Vec<MediaSegmentRow>, Instant)>>,
 }
@@ -305,9 +309,119 @@ impl MediaSegmentsService {
             http: Arc::new(RwLock::new(http)),
             config: Arc::new(RwLock::new(MediaSegmentsConfig::default())),
             emby_cfg: Arc::new(RwLock::new(None)),
+            host_catalog: Arc::new(RwLock::new(None)),
+            host_segments_callback: Arc::new(RwLock::new(None)),
             circuits: Arc::new(DashMap::new()),
             segment_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    pub fn set_host_catalog(&self, bridge: Option<Arc<dyn HostCatalogLookup>>) {
+        if let Ok(mut g) = self.host_catalog.write() {
+            *g = bridge;
+        }
+    }
+
+    pub fn host_catalog(&self) -> Option<Arc<dyn HostCatalogLookup>> {
+        self.host_catalog.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_host_segments_callback(&self, bridge: Option<Arc<dyn HostSegmentsSyncCallback>>) {
+        if let Ok(mut g) = self.host_segments_callback.write() {
+            *g = bridge;
+        }
+    }
+
+    pub fn host_segments_callback(&self) -> Option<Arc<dyn HostSegmentsSyncCallback>> {
+        self.host_segments_callback
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    async fn load_host_item_meta(&self, item_id: &str) -> Option<SegmentItemMeta> {
+        let catalog = self.host_catalog()?;
+        let info = catalog.get_item_segment_metadata(item_id).await.ok()??;
+        let tmdb_id = info.series_tmdb_id.or(info.tmdb_id).unwrap_or(0);
+        let imdb_id = info
+            .series_imdb_id
+            .as_deref()
+            .or(info.imdb_id.as_deref())
+            .map(normalize_imdb_id)
+            .unwrap_or_default();
+        let mut meta = SegmentItemMeta {
+            item_id: info.item_id,
+            item_type: info.item_type,
+            series_id: info.series_id.unwrap_or_default(),
+            series_key: String::new(),
+            series_name: info.series_name.unwrap_or_default(),
+            episode_name: info.title,
+            imdb_id,
+            tmdb_id,
+            tvdb_id: 0,
+            season_number: info.season_number.map(i64::from).unwrap_or(0),
+            episode_number: info.episode_number.map(i64::from).unwrap_or(0),
+            run_time_ms: info
+                .runtime_ticks
+                .map(|t| t / TICKS_PER_MILLISECOND)
+                .unwrap_or(0),
+        };
+        meta.series_key = meta.canonical_series_key();
+        Some(meta)
+    }
+
+    async fn notify_host_segments_saved(
+        &self,
+        item_id: &str,
+        tmdb_id: i64,
+        season_number: Option<i32>,
+        episode_number: Option<i32>,
+        rows: &[MediaSegmentRow],
+    ) {
+        let Some(callback) = self.host_segments_callback() else {
+            return;
+        };
+        let markers: Vec<HostMediaSegmentMarker> = rows
+            .iter()
+            .filter(|r| r.status == STATUS_OK && r.end_ms > r.start_ms && r.start_ms >= 0)
+            .map(|r| HostMediaSegmentMarker {
+                segment_type: r.segment_type.clone(),
+                start_ms: r.start_ms,
+                end_ms: r.end_ms,
+                confidence: r.confidence,
+            })
+            .collect();
+        if markers.is_empty() {
+            return;
+        }
+        if let Err(err) = callback
+            .on_segments_saved(
+                Some(item_id),
+                tmdb_id,
+                season_number,
+                episode_number,
+                &markers,
+            )
+            .await
+        {
+            tracing::debug!(
+                item_id = %item_id,
+                error = %err,
+                "best-effort host segments sync callback failed"
+            );
+        }
+    }
+
+    pub async fn enqueue_backfill(
+        &self,
+        meta: &SegmentItemMeta,
+        reason: &str,
+        priority: i64,
+        force_reset: bool,
+    ) -> Result<()> {
+        MediaSegmentBackfillWorker::new(self.clone())
+            .enqueue(meta, reason, priority, force_reset)
+            .await
     }
 
     pub fn with_config(self, cfg: MediaSegmentsConfig, proxy_url: Option<&str>) -> Self {
@@ -472,27 +586,37 @@ impl MediaSegmentsService {
         let mut from_parent_series = false;
 
         let series_id = item.series_id.trim();
-        if !series_id.is_empty()
-            && let Some(emby) = self.emby_client()
-            && let Some(series) = emby.get_item_detail(series_id).await?
-        {
-            let parent_imdb =
-                normalize_imdb_id(&provider_id_ignore_case(&series.provider_ids, "Imdb"));
-            if !parent_imdb.is_empty() {
-                imdb_id = parent_imdb;
-                from_parent_series = true;
-            }
-            let parent_tmdb =
-                parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tmdb"));
-            if parent_tmdb > 0 {
-                tmdb_id = parent_tmdb;
-                from_parent_series = true;
-            }
-            let parent_tvdb =
-                parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tvdb"));
-            if parent_tvdb > 0 {
-                tvdb_id = parent_tvdb;
-                from_parent_series = true;
+        if !series_id.is_empty() {
+            if let Some(host_meta) = self.load_host_item_meta(&item.id).await {
+                if !host_meta.imdb_id.is_empty() {
+                    imdb_id = host_meta.imdb_id;
+                    from_parent_series = true;
+                }
+                if host_meta.tmdb_id > 0 {
+                    tmdb_id = host_meta.tmdb_id;
+                    from_parent_series = true;
+                }
+            } else if let Some(emby) = self.emby_client()
+                && let Some(series) = emby.get_item_detail(series_id).await?
+            {
+                let parent_imdb =
+                    normalize_imdb_id(&provider_id_ignore_case(&series.provider_ids, "Imdb"));
+                if !parent_imdb.is_empty() {
+                    imdb_id = parent_imdb;
+                    from_parent_series = true;
+                }
+                let parent_tmdb =
+                    parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tmdb"));
+                if parent_tmdb > 0 {
+                    tmdb_id = parent_tmdb;
+                    from_parent_series = true;
+                }
+                let parent_tvdb =
+                    parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tvdb"));
+                if parent_tvdb > 0 {
+                    tvdb_id = parent_tvdb;
+                    from_parent_series = true;
+                }
             }
         }
 
@@ -585,6 +709,14 @@ impl MediaSegmentsService {
             };
             self.store.upsert_media_segment(&row).await?;
             self.invalidate_item_cache(&query.item_id);
+            self.notify_host_segments_saved(
+                &query.item_id,
+                query.tmdb_id,
+                i32::try_from(query.season_number).ok(),
+                i32::try_from(query.episode_number).ok(),
+                std::slice::from_ref(&row),
+            )
+            .await;
             return Ok(vec![row]);
         }
 
@@ -908,6 +1040,14 @@ impl MediaSegmentsService {
                 .collect();
             self.store.replace_item_media_segments(item_id, &rows).await?;
             self.invalidate_item_cache(item_id);
+            self.notify_host_segments_saved(
+                item_id,
+                meta.tmdb_id,
+                i32::try_from(meta.season_number).ok(),
+                i32::try_from(meta.episode_number).ok(),
+                &rows,
+            )
+            .await;
             return Ok((true, false));
         }
 
@@ -1242,6 +1382,14 @@ impl MediaSegmentsService {
         }
         self.store.upsert_media_segment(&normalized).await?;
         self.invalidate_item_cache(&normalized.item_id);
+        self.notify_host_segments_saved(
+            &normalized.item_id,
+            normalized.tmdb_id,
+            i32::try_from(normalized.season_number).ok(),
+            i32::try_from(normalized.episode_number).ok(),
+            std::slice::from_ref(&normalized),
+        )
+        .await;
         Ok(())
     }
 
@@ -1267,6 +1415,15 @@ impl MediaSegmentsService {
         }
         self.store.replace_item_media_segments(id, &normalized).await?;
         self.invalidate_item_cache(id);
+        let first = normalized.first();
+        self.notify_host_segments_saved(
+            id,
+            first.map(|r| r.tmdb_id).unwrap_or(0),
+            first.and_then(|r| i32::try_from(r.season_number).ok()),
+            first.and_then(|r| i32::try_from(r.episode_number).ok()),
+            &normalized,
+        )
+        .await;
         Ok(())
     }
 
@@ -1336,7 +1493,36 @@ impl MediaSegmentsService {
             return Err(HexError::InvalidInput("item_id is required".into()));
         }
         let mut effective = meta.clone();
-        if let Some(emby) = self.emby_client()
+        if let Some(detail) = self.load_host_item_meta(item_id).await {
+            if !detail.item_type.is_empty() {
+                effective.item_type = detail.item_type;
+            }
+            if !detail.series_id.is_empty() {
+                effective.series_id = detail.series_id;
+            }
+            if !detail.series_name.is_empty() {
+                effective.series_name = detail.series_name;
+            }
+            if !detail.episode_name.is_empty() {
+                effective.episode_name = detail.episode_name;
+            }
+            if !detail.imdb_id.is_empty() {
+                effective.imdb_id = normalize_imdb_id(&detail.imdb_id);
+            }
+            if detail.tmdb_id > 0 {
+                effective.tmdb_id = detail.tmdb_id;
+            }
+            if detail.season_number > 0 {
+                effective.season_number = detail.season_number;
+            }
+            if detail.episode_number > 0 {
+                effective.episode_number = detail.episode_number;
+            }
+            if detail.run_time_ms > 0 {
+                effective.run_time_ms = detail.run_time_ms;
+            }
+            effective.series_key = effective.canonical_series_key();
+        } else if let Some(emby) = self.emby_client()
             && let Ok(Some(detail)) = emby.item_detail_metadata(item_id).await
         {
             if !detail.item_type.is_empty() {
@@ -1624,81 +1810,127 @@ impl MediaSegmentBackfillWorker {
         // belongs to a parent Series (or on `manual_recheck`), unconditionally overwrite
         // episode-level IMDb/TMDB/TVDB IDs with parent Series IDs regardless of enqueue reason.
         let is_manual_recheck = job.reason.eq_ignore_ascii_case("manual_recheck");
-        if (is_manual_recheck
+        if is_manual_recheck
             || !meta.series_id.is_empty()
             || !meta.can_fetch_external()
             || meta.series_name.is_empty()
             || meta.run_time_ms <= 0
-            || meta.tvdb_id <= 0)
-            && let Some(emby) = self.service.emby_client()
-            && let Ok(Some(detail)) = emby.item_detail_metadata(&meta.item_id).await
+            || meta.tvdb_id <= 0
         {
-            let prefer_series_ids =
-                is_manual_recheck || !meta.series_id.is_empty() || !detail.series_id.is_empty();
-            if prefer_series_ids {
-                if !detail.imdb_id.is_empty() {
-                    meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+            if let Some(detail) = self.service.load_host_item_meta(&meta.item_id).await {
+                let prefer_series_ids =
+                    is_manual_recheck || !meta.series_id.is_empty() || !detail.series_id.is_empty();
+                if prefer_series_ids {
+                    if !detail.imdb_id.is_empty() {
+                        meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+                    }
+                    if detail.tmdb_id > 0 {
+                        meta.tmdb_id = detail.tmdb_id;
+                    }
+                } else {
+                    if meta.imdb_id.is_empty() && !detail.imdb_id.is_empty() {
+                        meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+                    }
+                    if meta.tmdb_id <= 0 {
+                        meta.tmdb_id = detail.tmdb_id;
+                    }
                 }
-                if detail.tmdb_id > 0 {
-                    meta.tmdb_id = detail.tmdb_id;
-                }
-                if detail.tvdb_id > 0 {
-                    meta.tvdb_id = detail.tvdb_id;
-                }
-            } else {
-                if meta.imdb_id.is_empty() && !detail.imdb_id.is_empty() {
-                    meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
-                }
-                if meta.tmdb_id <= 0 {
-                    meta.tmdb_id = detail.tmdb_id;
-                }
-                if meta.tvdb_id <= 0 {
-                    meta.tvdb_id = detail.tvdb_id;
-                }
-            }
-
-            if is_manual_recheck {
-                if detail.season_number > 0 {
+                if (is_manual_recheck || meta.season_number <= 0) && detail.season_number > 0 {
                     meta.season_number = detail.season_number;
                 }
-                if detail.episode_number > 0 {
+                if (is_manual_recheck || meta.episode_number <= 0) && detail.episode_number > 0 {
                     meta.episode_number = detail.episode_number;
                 }
-                if detail.run_time_ms > 0 {
+                if (is_manual_recheck || meta.run_time_ms <= 0) && detail.run_time_ms > 0 {
                     meta.run_time_ms = detail.run_time_ms;
                 }
-                if !detail.series_id.is_empty() {
+                if (is_manual_recheck || meta.series_id.is_empty()) && !detail.series_id.is_empty()
+                {
                     meta.series_id = detail.series_id;
                 }
-                if !detail.series_name.is_empty() {
+                if (is_manual_recheck || meta.series_name.is_empty())
+                    && !detail.series_name.is_empty()
+                {
                     meta.series_name = detail.series_name;
                 }
-                if !detail.name.is_empty() {
-                    meta.episode_name = detail.name;
+                if (is_manual_recheck || meta.episode_name.is_empty())
+                    && !detail.episode_name.is_empty()
+                {
+                    meta.episode_name = detail.episode_name;
                 }
-            } else {
-                if meta.season_number <= 0 {
-                    meta.season_number = detail.season_number;
+                if prefer_series_ids {
+                    meta.series_key = meta.canonical_series_key();
                 }
-                if meta.episode_number <= 0 {
-                    meta.episode_number = detail.episode_number;
+            } else if let Some(emby) = self.service.emby_client()
+                && let Ok(Some(detail)) = emby.item_detail_metadata(&meta.item_id).await
+            {
+                let prefer_series_ids =
+                    is_manual_recheck || !meta.series_id.is_empty() || !detail.series_id.is_empty();
+                if prefer_series_ids {
+                    if !detail.imdb_id.is_empty() {
+                        meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+                    }
+                    if detail.tmdb_id > 0 {
+                        meta.tmdb_id = detail.tmdb_id;
+                    }
+                    if detail.tvdb_id > 0 {
+                        meta.tvdb_id = detail.tvdb_id;
+                    }
+                } else {
+                    if meta.imdb_id.is_empty() && !detail.imdb_id.is_empty() {
+                        meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+                    }
+                    if meta.tmdb_id <= 0 {
+                        meta.tmdb_id = detail.tmdb_id;
+                    }
+                    if meta.tvdb_id <= 0 {
+                        meta.tvdb_id = detail.tvdb_id;
+                    }
                 }
-                if meta.run_time_ms <= 0 {
-                    meta.run_time_ms = detail.run_time_ms;
-                }
-                if meta.series_id.is_empty() {
-                    meta.series_id = detail.series_id;
-                }
-                if meta.series_name.is_empty() {
-                    meta.series_name = detail.series_name;
-                }
-                if meta.episode_name.is_empty() {
-                    meta.episode_name = detail.name;
-                }
-            }
 
-            if prefer_series_ids {
-                meta.series_key = meta.canonical_series_key();
+                if is_manual_recheck {
+                    if detail.season_number > 0 {
+                        meta.season_number = detail.season_number;
+                    }
+                    if detail.episode_number > 0 {
+                        meta.episode_number = detail.episode_number;
+                    }
+                    if detail.run_time_ms > 0 {
+                        meta.run_time_ms = detail.run_time_ms;
+                    }
+                    if !detail.series_id.is_empty() {
+                        meta.series_id = detail.series_id;
+                    }
+                    if !detail.series_name.is_empty() {
+                        meta.series_name = detail.series_name;
+                    }
+                    if !detail.name.is_empty() {
+                        meta.episode_name = detail.name;
+                    }
+                } else {
+                    if meta.season_number <= 0 {
+                        meta.season_number = detail.season_number;
+                    }
+                    if meta.episode_number <= 0 {
+                        meta.episode_number = detail.episode_number;
+                    }
+                    if meta.run_time_ms <= 0 {
+                        meta.run_time_ms = detail.run_time_ms;
+                    }
+                    if meta.series_id.is_empty() {
+                        meta.series_id = detail.series_id;
+                    }
+                    if meta.series_name.is_empty() {
+                        meta.series_name = detail.series_name;
+                    }
+                    if meta.episode_name.is_empty() {
+                        meta.episode_name = detail.name;
+                    }
+                }
+
+                if prefer_series_ids {
+                    meta.series_key = meta.canonical_series_key();
+                }
             }
         }
 

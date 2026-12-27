@@ -357,6 +357,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
           <LazyDeleteDialog
             item={item}
             sourceLabel={deleteSourceLabel}
+            isStrmSource={Boolean(deleteTargetSource?.sourceKind === "STRM_URL" || itemSources.some((entry) => entry.sourceKind === "STRM_URL"))}
             onClose={closeDelete}
             onConfirm={() => api.deleteItem(item.id, deleteTargetSource?.id)}
             onDeleted={() => {

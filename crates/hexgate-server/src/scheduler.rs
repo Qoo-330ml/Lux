@@ -276,10 +276,10 @@ fn any_guest_cleanup_enabled(cfg: &HexgateConfig) -> bool {
             .any(|g| g.enabled && g.guest_cleanup_enabled)
 }
 
-pub(crate) fn emby_monitor_should_run(cfg: &HexgateConfig) -> bool {
+pub(crate) fn emby_monitor_should_run_with_state(state: &AppState, cfg: &HexgateConfig) -> bool {
     cfg.emby_monitor.enabled
-        && !cfg.emby.url.trim().is_empty()
-        && !cfg.emby.api_key.trim().is_empty()
+        && (state.host_users().is_some()
+            || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty()))
 }
 
 /// Live `SchedulerBridge` registered into `AppState` so `/api/tasks/scheduler` and
@@ -322,33 +322,22 @@ impl ServerSchedulerBridge {
 }
 
 /// Load persisted `PtRssAutofillConfig` from synchronous contexts such as `SchedulerBridge::list_jobs`
-/// without panicking or driving `sqlx` pools across foreign runtimes.
+/// without blocking Tokio core worker threads. Reads the hot in-memory `pt_rss_config_cache`
+/// populated during `AppState::initialize` / config saves, falling back to config defaults.
 fn load_pt_rss_config_sync(
     state: &AppState,
 ) -> crate::routes::hexpool_pt_mcp::PtRssAutofillConfig {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle)
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-        {
-            tokio::task::block_in_place(|| {
-                handle.block_on(crate::routes::hexpool_pt_mcp::load_pt_rss_config(state))
-            })
-        }
-        _ => {
-            if let Some(cached) = state.pt_rss_config_cache.read().clone() {
-                cached
-            } else {
-                crate::routes::hexpool_pt_mcp::PtRssAutofillConfig {
-                    poll_interval_minutes: state
-                        .config
-                        .read()
-                        .subscription
-                        .effective_feed_poll_interval_minutes()
-                        .clamp(5, 1440),
-                    ..Default::default()
-                }
-            }
-        }
+    if let Some(cached) = state.pt_rss_config_cache.read().clone() {
+        return cached;
+    }
+    crate::routes::hexpool_pt_mcp::PtRssAutofillConfig {
+        poll_interval_minutes: state
+            .config
+            .read()
+            .subscription
+            .effective_feed_poll_interval_minutes()
+            .clamp(5, 1440),
+        ..Default::default()
     }
 }
 
@@ -430,7 +419,9 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 false,
                 "每 5 分钟基于本地台账优先按高低水位自动回收 115 访客空间并支持清空回收站",
             ),
-            self.build_job_descriptor(
+        ];
+        if !self.state.is_embedded_in_lux() {
+            jobs.push(self.build_job_descriptor(
                 "emby_shadow_sync",
                 "Emby 影子库同步",
                 "emby",
@@ -438,10 +429,12 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 emby_configured,
                 false,
                 "定时同步 Emby 在库电影与剧集影子索引供订阅去重与追剧校验",
-            ),
+            ));
+        }
+        jobs.extend([
             self.build_job_descriptor(
                 "segment_backfill",
-                "Emby 片头片尾补全",
+                "片头片尾补全",
                 "emby",
                 CRON_SEGMENT_BACKFILL,
                 cfg.emby.media_segments.enabled,
@@ -455,7 +448,11 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 &sub_cron,
                 sub_enabled,
                 false,
-                "对账 Emby 影子库、恢复卡死投递、巡检固定分享并检索分发缺失剧集",
+                if self.state.is_embedded_in_lux() {
+                    "直查 Lux 媒体库、恢复卡死投递、巡检固定分享并检索分发缺失剧集"
+                } else {
+                    "对账 Emby 影子库、恢复卡死投递、巡检固定分享并检索分发缺失剧集"
+                },
             ),
             self.build_job_descriptor(
                 "subscription_metadata_refresh",
@@ -520,7 +517,7 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 false,
                 "扫描已配置 STRM 路径并同步纯净 HexPool 共享索引至联邦网关",
             ),
-        ];
+        ]);
 
         for spec in collect_plugin_scheduled_jobs_for_state(&self.state, &cfg) {
             let targets = collect_plugin_scheduled_instances(&cfg, &spec);
@@ -1043,7 +1040,8 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
     // Mark live service loops active synchronously before spawning so status endpoints never race on boot;
     // Emby monitor reflects `emby_monitor.enabled && emby_configured` (P2-10), while each worker owns a
     // `RunningFlagGuard` that resets its flag to `false` on shutdown.
-    let initial_monitor_running = emby_monitor_should_run(&state.config.read());
+    let initial_monitor_running =
+        emby_monitor_should_run_with_state(&state, &state.config.read());
     state.services.monitor.set_running(initial_monitor_running);
     state.grace_worker.set_running(true);
     state.payment_reconciler.set_running(true);
@@ -1284,12 +1282,9 @@ pub(crate) async fn notify_media_servers_if_changed(state: &AppState, reports: &
         return;
     }
 
-    let (lux_cfg, emby_cfg, strm_cfg) = {
-        let cfg = state.config.read();
-        (cfg.lux.clone(), cfg.emby.clone(), cfg.strm.clone())
-    };
+    let strm_cfg = state.config.read().strm.clone();
 
-    let mut created_local_paths = Vec::new();
+    let mut created_hints: Vec<hexgate_core::StrmIngestHint> = Vec::new();
     let mut created_seen = HashSet::new();
     let mut deleted_local_paths = Vec::new();
     let mut deleted_seen = HashSet::new();
@@ -1301,7 +1296,25 @@ pub(crate) async fn notify_media_servers_if_changed(state: &AppState, reports: &
             if !p.is_empty() {
                 had_specific_path = true;
                 if created_seen.insert(p.to_owned()) {
-                    created_local_paths.push(p.to_owned());
+                    let ext_source = if !entry.file_name.trim().is_empty() {
+                        entry.file_name.as_str()
+                    } else {
+                        entry.remote_path.as_str()
+                    };
+                    let container_ext = std::path::Path::new(ext_source)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.trim().to_ascii_lowercase())
+                        .filter(|e| !e.is_empty() && e != "strm");
+                    let mut hint = hexgate_core::StrmIngestHint::from_path(p);
+                    hint.remote_path = entry.remote_path.clone();
+                    hint.driver_name = entry.driver_name.clone();
+                    hint.pick_code = entry.pick_code.clone();
+                    hint.file_id = entry.file_id.clone();
+                    hint.sha1 = entry.sha1.clone();
+                    hint.file_size = entry.file_size;
+                    hint.container_ext = container_ext.unwrap_or_default();
+                    created_hints.push(hint);
                 }
             }
         }
@@ -1325,34 +1338,13 @@ pub(crate) async fn notify_media_servers_if_changed(state: &AppState, reports: &
     }
     for dir in fallback_dirs {
         if created_seen.insert(dir.clone()) {
-            created_local_paths.push(dir);
+            created_hints.push(hexgate_core::StrmIngestHint::from_path(dir));
         }
     }
 
-    if lux_cfg.enabled
-        && let Err(e) = state.notifier.notify_lux(&lux_cfg, None).await
-    {
-        warn!(error = %e, "failed to notify Lux after STRM update");
-    }
-
-    let has_emby = (!emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty())
-        || emby_cfg
-            .additional_servers
-            .iter()
-            .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
-    if has_emby {
-        let notify_res = if !created_local_paths.is_empty() || !deleted_local_paths.is_empty() {
-            state
-                .notifier
-                .notify_emby_grouped(&emby_cfg, &created_local_paths, &deleted_local_paths)
-                .await
-        } else {
-            state.notifier.notify_emby(&emby_cfg).await
-        };
-        if let Err(e) = notify_res {
-            warn!(error = %e, "failed to notify Emby after STRM update");
-        }
-    }
+    state
+        .notify_media_servers_hints(&created_hints, &deleted_local_paths)
+        .await;
 }
 
 // =============================================================================
@@ -1581,10 +1573,13 @@ async fn run_cron_scheduler_loop(
                     });
                 }
 
-                // 0b. Delayed startup Emby shadow sync once (30s after boot)
+                // 0b. Delayed startup Emby shadow sync once (30s after boot; skipped when embedded in Lux)
                 if !startup_shadow_done && boot_at.elapsed() >= Duration::from_secs(30) {
                     startup_shadow_done = true;
-                    if !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty() {
+                    if !state.is_embedded_in_lux()
+                        && !cfg.emby.url.trim().is_empty()
+                        && !cfg.emby.api_key.trim().is_empty()
+                    {
                         let st = state.clone();
                         let reg = registry.clone();
                         tokio::spawn(async move {
@@ -1687,8 +1682,11 @@ async fn run_cron_scheduler_loop(
                     });
                 }
 
-                // 4. Emby shadow library sync (daily 04:20 full, every 30m incremental)
-                if !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty() {
+                // 4. Emby shadow library sync (daily 04:20 full, every 30m incremental; skipped when embedded in Lux)
+                if !state.is_embedded_in_lux()
+                    && !cfg.emby.url.trim().is_empty()
+                    && !cfg.emby.api_key.trim().is_empty()
+                {
                     if let Some(ref sched) = shadow_full_sched
                         && tracker.should_fire("emby:shadow_full", sched, &now_local)
                     {
@@ -1937,6 +1935,7 @@ pub(crate) async fn execute_scheduled_strm_task(
         baseline_task_key: Some(scoped_key),
         system_host: eff_system_host,
         redirect_port: 0,
+        embedded_protocol: Some(state.is_embedded_in_lux()),
     };
 
     let report = state
@@ -2110,6 +2109,7 @@ fn spawn_scheduled_organizer_task_inner(
             );
             let opts = LocalOrganizerOptions {
                 cancel: Some(cancel_token.clone()),
+                skip_metadata_scrape: state.should_skip_duplicate_metadata_scrape(),
                 ..LocalOrganizerOptions::default()
             };
             let run_res = local_org
@@ -5829,30 +5829,10 @@ async fn notify_emby_and_lux_targeted(
     created_local_strms: &[String],
     reports: &[StrmRunReport],
 ) {
-    let (lux_cfg, emby_cfg) = {
-        let cfg = state.config.read();
-        (cfg.lux.clone(), cfg.emby.clone())
-    };
-    let has_emby = (!emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty())
-        || emby_cfg
-            .additional_servers
-            .iter()
-            .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
-
     if !created_local_strms.is_empty() {
-        if has_emby
-            && let Err(e) = state
-                .notifier
-                .notify_emby_grouped(&emby_cfg, created_local_strms, &[])
-                .await
-        {
-            warn!(error = %e, "failed to notify Emby via notify_emby_grouped");
-        }
-        if lux_cfg.enabled
-            && let Err(e) = state.notifier.notify_lux(&lux_cfg, None).await
-        {
-            warn!(error = %e, "failed to notify Lux after targeted STRM update");
-        }
+        state
+            .notify_media_servers_paths(created_local_strms, &[])
+            .await;
     } else {
         notify_media_servers_if_changed(state, reports).await;
     }
@@ -6185,6 +6165,7 @@ async fn execute_single_media_pipeline_job(
             let opts = LocalOrganizerOptions {
                 overwrite_existing: job.overwrite_existing,
                 cancel: Some(cancel_token.clone()),
+                skip_metadata_scrape: state.should_skip_duplicate_metadata_scrape(),
                 ..LocalOrganizerOptions::default()
             };
             match local_org
@@ -7230,7 +7211,7 @@ fn apply_config_reload_side_effects(
     state
         .services
         .monitor
-        .set_running(emby_monitor_should_run(&cfg));
+        .set_running(emby_monitor_should_run_with_state(state, &cfg));
     let mut need_start_upload_watcher = false;
     if let Ok(guard) = upload_watcher.lock() {
         if let Some(ref ctrl) = *guard {
@@ -11260,13 +11241,42 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let subs = match state.store.list_subscriptions().await {
+    let mut subs = match state.store.list_subscriptions().await {
         Ok(rows) => rows,
         Err(e) => {
             warn!(error = %e, "subscription sweep failed to list subscriptions");
             return 0;
         }
     };
+
+    // ADR-056 Phase 5: Prioritize subscriptions that users are actively watching in Lux.
+    if let Some(catalog) = state.host_catalog()
+        && !subs.is_empty()
+    {
+        let mut tmdb_by_media_item: HashMap<i64, i64> = HashMap::new();
+        let mut tmdb_ids: Vec<i64> = Vec::new();
+        for sub in &subs {
+            if (sub.status == "active" || (sub.status == "completed" && sub.upgrade_enabled))
+                && !tmdb_by_media_item.contains_key(&sub.media_item_id)
+                && let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await
+                && media.tmdb_id > 0
+            {
+                tmdb_by_media_item.insert(sub.media_item_id, media.tmdb_id);
+                tmdb_ids.push(media.tmdb_id);
+            }
+        }
+        if !tmdb_ids.is_empty()
+            && let Ok(activity_map) = catalog.watch_activity_by_tmdb_ids(&tmdb_ids).await
+            && !activity_map.is_empty()
+        {
+            hexgate_subscription::prioritize_subscriptions_by_watch_activity(
+                &mut subs,
+                &tmdb_by_media_item,
+                &activity_map,
+                now.timestamp(),
+            );
+        }
+    }
 
     let (_, name_by_id) = plugin_instance_name_map(&cfg);
     let pref = QualityPreference::default();
@@ -14235,20 +14245,9 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
     }
 
     if !all_removed_strms.is_empty() {
-        let has_emby = (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty())
-            || cfg
-                .emby
-                .additional_servers
-                .iter()
-                .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
-        if has_emby
-            && let Err(e) = state
-                .notifier
-                .notify_emby_grouped(&cfg.emby, &[], &all_removed_strms)
-                .await
-        {
-            warn!(error = %e, "failed to notify Emby of removed STRM files after delayed purge");
-        }
+        state
+            .notify_media_servers_paths(&[], &all_removed_strms)
+            .await;
     }
 
     if purged > 0 {
@@ -14356,7 +14355,7 @@ async fn run_emby_and_maintenance_loop(
     state
         .services
         .monitor
-        .set_running(emby_monitor_should_run(&state.config.read()));
+        .set_running(emby_monitor_should_run_with_state(&state, &state.config.read()));
     let monitor_for_drop = state.services.monitor.clone();
     let _monitor_running_guard = RunningFlagGuard::new(move || {
         monitor_for_drop.set_running(false);
@@ -14407,7 +14406,8 @@ async fn run_emby_and_maintenance_loop(
                     (
                         cfg.emby_monitor.enabled,
                         cfg.emby_monitor.poll_interval_seconds.max(10),
-                        !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty(),
+                        !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty()
+                            || state.host_users().is_some(),
                         cfg.emby.media_segments.enabled,
                         any_guest_cleanup_enabled(&cfg),
                         cfg.hexpool.enabled

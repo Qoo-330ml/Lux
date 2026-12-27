@@ -132,6 +132,13 @@ impl PluginService {
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
         self.ensure_known_plugin(&plugin_id, &catalog)?;
+        if catalog
+            .get(&plugin_id)
+            .is_some_and(DiscoveredPlugin::is_builtin)
+        {
+            let logs = self.builtin_logs.recent(&plugin_id, limit).await;
+            return Ok((plugin_id, logs));
+        }
         let logs = self.supervisor.recent_logs(&plugin_id, limit).await;
         Ok((plugin_id, logs))
     }
@@ -144,6 +151,11 @@ impl PluginService {
         let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
         self.ensure_known_plugin(&plugin_id, &catalog)?;
         let (installed, enabled) = self.plugin_state(&plugin_id).await?;
+        if let Some(plugin) = catalog.get(&plugin_id)
+            && plugin.is_builtin()
+        {
+            return Ok(builtin::builtin_health_report(plugin, enabled));
+        }
         if !installed || !enabled {
             let status = self.supervisor.status(&plugin_id).await;
             return Ok(PluginHealthReport {
@@ -442,21 +454,32 @@ impl PluginService {
 
         let select_from_tier =
             |want_installed: bool, want_enabled: bool| -> Option<DiscoveredPlugin> {
-                let mut first_match: Option<&DiscoveredPlugin> = None;
+                let mut first_external: Option<&DiscoveredPlugin> = None;
+                let mut preferred_builtin: Option<&DiscoveredPlugin> = None;
+                let mut first_builtin: Option<&DiscoveredPlugin> = None;
                 for plugin in &candidates {
                     let status = statuses.get(&plugin.manifest.id).copied();
-                    let installed = status.is_some();
-                    let enabled = status == Some(true);
+                    let (installed, enabled) =
+                        effective_plugin_installation_state(plugin.is_builtin(), status);
                     if installed == want_installed && enabled == want_enabled {
-                        if plugin.manifest.id == preferred_id {
-                            return Some((*plugin).clone());
-                        }
-                        if first_match.is_none() {
-                            first_match = Some(*plugin);
+                        if !plugin.is_builtin() {
+                            if plugin.manifest.id == preferred_id {
+                                return Some((*plugin).clone());
+                            }
+                            if first_external.is_none() {
+                                first_external = Some(*plugin);
+                            }
+                        } else if plugin.manifest.id == preferred_id {
+                            preferred_builtin = Some(*plugin);
+                        } else if first_builtin.is_none() {
+                            first_builtin = Some(*plugin);
                         }
                     }
                 }
-                first_match.cloned()
+                first_external
+                    .or(preferred_builtin)
+                    .or(first_builtin)
+                    .cloned()
             };
 
         if let Some(plugin) = select_from_tier(true, true) {

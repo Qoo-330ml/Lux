@@ -545,6 +545,9 @@ pub(crate) async fn admin_update_settings(
         // Re-run the self-test so the response and the capability flags agree immediately.
         Some(web_playback.refresh_hardware_status().await)
     };
+    if let Some(hexgate) = state.hexgate() {
+        hexgate.state().sync_host_runtime_config().await;
+    }
     record_audit_event_for_actor(
         &state,
         &actor,

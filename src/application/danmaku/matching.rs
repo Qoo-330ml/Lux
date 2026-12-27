@@ -165,6 +165,7 @@ pub(super) fn danmaku_plugin_error_code(error: &PluginServiceError) -> &'static 
             "PLUGIN_CONFIG_ERROR"
         }
         PluginServiceError::NoUpdate
+        | PluginServiceError::BuiltinPluginCannotBeUninstalled(_)
         | PluginServiceError::Store(_)
         | PluginServiceError::Storage(_) => "PLUGIN_ERROR",
     }

@@ -13718,6 +13718,7 @@ async fn dispatch_mcp_tool(
                     baseline_task_key: Some(bg_baseline_key),
                     system_host: bg_system_host,
                     redirect_port: 0,
+                    embedded_protocol: Some(bg_state.is_embedded_in_lux()),
                 };
                 let scope = binding_scope_for_strm_task(idx);
                 let scoped_gen = bg_state

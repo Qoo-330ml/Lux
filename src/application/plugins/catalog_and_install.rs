@@ -84,8 +84,10 @@ impl PluginService {
         for entry in &store_index.plugins {
             let local_plugin = catalog.get(&entry.id);
             let status = installation_statuses.get(&entry.id).copied();
-            let installed = local_plugin.is_some() && status.is_some();
-            let enabled = installed && status == Some(true);
+            let (installed, enabled) = match local_plugin {
+                Some(plugin) => effective_plugin_installation_state(plugin.is_builtin(), status),
+                None => (false, false),
+            };
             if installed_only && !installed {
                 continue;
             }
@@ -98,9 +100,14 @@ impl PluginService {
                         &mut library_options,
                     )
                     .await?;
-                view.latest_version = Some(entry.version.clone());
-                view.update_available =
-                    installed && is_newer_version(&entry.version, &plugin.manifest.version);
+                if plugin.is_builtin() {
+                    view.latest_version = None;
+                    view.update_available = false;
+                } else {
+                    view.latest_version = Some(entry.version.clone());
+                    view.update_available =
+                        installed && is_newer_version(&entry.version, &plugin.manifest.version);
+                }
                 views.push(view);
             } else {
                 views.push(remote_plugin_view(entry, installed, enabled));
@@ -112,8 +119,8 @@ impl PluginService {
                 continue;
             }
             let status = installation_statuses.get(&plugin.manifest.id).copied();
-            let installed = status.is_some();
-            let enabled = status == Some(true);
+            let (installed, enabled) =
+                effective_plugin_installation_state(plugin.is_builtin(), status);
             if !installed_only || installed {
                 views.push(
                     self.dynamic_view_with_library_options(
@@ -158,6 +165,23 @@ impl PluginService {
         } else {
             plugin_id
         };
+        if catalog
+            .get(&plugin_id)
+            .is_some_and(DiscoveredPlugin::is_builtin)
+        {
+            self.database
+                .install_plugin_with_enabled(&plugin_id, true)
+                .await?;
+            self.invalidate_installation_cache(Some(&plugin_id)).await;
+            if catalog.get(&plugin_id).is_some_and(is_media_probe_plugin) {
+                self.sync_media_info_scheduled_task().await?;
+            }
+            let plugin = self.view_for_id(&plugin_id, true, true).await?;
+            return Ok(PluginInstall {
+                plugin,
+                was_installed: true,
+            });
+        }
         let was_installed = self.database.has_plugin_installation(&plugin_id).await?;
         if catalog.get(&plugin_id).is_none() {
             let entry = self
@@ -233,10 +257,16 @@ impl PluginService {
         if plugin_id.is_empty() {
             return Ok(false);
         }
+        if let Some(enabled) = self.database.plugin_installation_status(plugin_id).await? {
+            return Ok(enabled);
+        }
+        let candidates = find_bundled_plugin_archives(&self.bundled_plugins_dir, plugin_id)
+            .await
+            .map_err(PluginServiceError::ConfigIo)?;
+        if candidates.is_empty() {
+            return Ok(false);
+        }
         if self.catalog_snapshot().await.get(plugin_id).is_none() {
-            let candidates = find_bundled_plugin_archives(&self.bundled_plugins_dir, plugin_id)
-                .await
-                .map_err(PluginServiceError::ConfigIo)?;
             let mut staged = false;
             for archive_path in candidates {
                 match self.stage_bundled_archive(plugin_id, &archive_path).await {
@@ -263,9 +293,6 @@ impl PluginService {
         let Some(plugin) = current_catalog.get(plugin_id) else {
             return Ok(false);
         };
-        if let Some(enabled) = self.database.plugin_installation_status(plugin_id).await? {
-            return Ok(enabled);
-        }
         let requires_host_api_approval = !plugin.manifest.permissions.host_api.is_empty();
         let initial_enabled = if requires_host_api_approval {
             self.database
@@ -311,7 +338,8 @@ impl PluginService {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::ConfigIo(error));
         }
-        let validation_catalog = match discover_plugin_catalog(validation_dir.clone(), None).await {
+        let validation_catalog =
+            match discover_raw_plugin_catalog(validation_dir.clone(), None).await {
             Ok(catalog) => catalog,
             Err(error) => {
                 let _ = fs::remove_dir_all(&validation_dir).await;
@@ -376,6 +404,11 @@ impl PluginService {
         let plugin = catalog
             .get(&plugin_id)
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if plugin.is_builtin() {
+            return Err(PluginServiceError::BuiltinPluginCannotBeUninstalled(
+                plugin_id,
+            ));
+        }
         if !self.database.has_plugin_installation(&plugin_id).await? {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
@@ -505,6 +538,12 @@ impl PluginService {
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
         self.ensure_known_plugin(&plugin_id, &catalog)?;
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if plugin.is_builtin() {
+            return Err(PluginServiceError::NoUpdate);
+        }
         if !self.database.has_plugin_installation(&plugin_id).await? {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
@@ -514,9 +553,6 @@ impl PluginService {
             .plugins
             .into_iter()
             .find(|entry| entry.id == plugin_id)
-            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
-        let plugin = catalog
-            .get(&plugin_id)
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
         if !is_newer_version(&entry.version, &plugin.manifest.version) {
             return Err(PluginServiceError::NoUpdate);
@@ -610,9 +646,18 @@ impl PluginService {
         } else {
             None
         };
-        self.database
-            .set_plugin_enabled_with_grants(&plugin_id, enabled, grants_to_persist.as_deref())
-            .await?;
+        let is_builtin = catalog
+            .get(&plugin_id)
+            .is_some_and(DiscoveredPlugin::is_builtin);
+        if is_builtin && grants_to_persist.is_none() {
+            self.database
+                .install_plugin_with_enabled(&plugin_id, enabled)
+                .await?;
+        } else {
+            self.database
+                .set_plugin_enabled_with_grants(&plugin_id, enabled, grants_to_persist.as_deref())
+                .await?;
+        }
         self.invalidate_installation_cache(Some(&plugin_id)).await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(&plugin_id).await;
@@ -751,7 +796,8 @@ impl PluginService {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::ConfigIo(error));
         }
-        let validation_catalog = match discover_plugin_catalog(validation_dir.clone(), None).await {
+        let validation_catalog =
+            match discover_raw_plugin_catalog(validation_dir.clone(), None).await {
             Ok(catalog) => catalog,
             Err(error) => {
                 let _ = fs::remove_dir_all(&validation_dir).await;
@@ -1050,6 +1096,9 @@ impl PluginService {
                 .any(|permission| !granted_host_api.iter().any(|entry| entry == permission));
         let enabled = installed && enabled && !disabled_by_other_ip_provider;
         let available = enabled && configured && !requires_permission_approval;
+        let is_builtin = plugin.is_builtin();
+        let running = if is_builtin { enabled } else { runtime.running };
+        let last_error = if is_builtin { None } else { runtime.last_error };
         Ok(PluginView {
             id: plugin.manifest.id.clone(),
             name: plugin.manifest.name.clone(),
@@ -1067,9 +1116,9 @@ impl PluginService {
             requires_permission_approval,
             status: if disabled_by_other_ip_provider {
                 "DISABLED".to_owned()
-            } else if runtime.running {
+            } else if running {
                 "RUNNING".to_owned()
-            } else if runtime.last_error.is_some() {
+            } else if last_error.is_some() {
                 "ERROR".to_owned()
             } else if enabled {
                 "READY".to_owned()
@@ -1078,8 +1127,8 @@ impl PluginService {
             } else {
                 "AVAILABLE".to_owned()
             },
-            running: runtime.running,
-            last_error: runtime.last_error,
+            running,
+            last_error,
             installed,
             enabled,
             configured,
@@ -1106,6 +1155,8 @@ impl PluginService {
             config_values: public_config_values,
             latest_version: None,
             update_available: false,
+            builtin: is_builtin,
+            uninstallable: !is_builtin,
         })
     }
 }
@@ -1158,6 +1209,8 @@ pub(super) fn remote_plugin_view(
         config_values: Map::new(),
         latest_version: Some(entry.version.clone()),
         update_available: false,
+        builtin: false,
+        uninstallable: true,
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
@@ -101,6 +101,10 @@ pub struct StrmRunOptions {
     pub system_host: String,
     /// Optional redirect port override (`0` defers to `task.effective_redirect_port()`, default `2083`).
     pub redirect_port: u16,
+    /// When `Some(true)`, emit host-independent `hexgate://strm/api/302?...` URLs unless an
+    /// explicit `redirect_host` is configured. When `None`, falls back to the generator's
+    /// `default_embedded_protocol` flag (set automatically in embedded Lux mode).
+    pub embedded_protocol: Option<bool>,
 }
 
 /// Alias for [`StrmRunOptions`] for caller ergonomics.
@@ -134,6 +138,11 @@ impl StrmRunOptions {
 
     pub fn with_redirect_port(mut self, redirect_port: u16) -> Self {
         self.redirect_port = redirect_port;
+        self
+    }
+
+    pub fn with_embedded_protocol(mut self, embedded_protocol: bool) -> Self {
+        self.embedded_protocol = Some(embedded_protocol);
         self
     }
 
@@ -173,9 +182,20 @@ pub struct StrmTaskCheckReport {
 /// Check whether system configuration is ready to run STRM generation (aligned with Go
 /// `Config.CheckStrmReady()`), returning exact user-facing `missing[]` items.
 pub fn check_strm_ready(cfg: &HexgateConfig, has_active_driver: bool) -> StrmReadyCheckResult {
+    check_strm_ready_with_mode(cfg, has_active_driver, false)
+}
+
+/// Embedded-aware variant of [`check_strm_ready`]: when `embedded_in_lux` is `true`, `.strm`
+/// generation defaults to `hexgate://` in-process URLs so an empty `system.host` / `redirect_host`
+/// does not block new users.
+pub fn check_strm_ready_with_mode(
+    cfg: &HexgateConfig,
+    has_active_driver: bool,
+    embedded_in_lux: bool,
+) -> StrmReadyCheckResult {
     let mut missing = Vec::new();
-    let has_host = !normalize_strm_redirect_host(&cfg.strm.redirect_host, &cfg.system.host, 0)
-        .is_empty();
+    let has_host = embedded_in_lux
+        || !normalize_strm_redirect_host(&cfg.strm.redirect_host, &cfg.system.host, 0).is_empty();
     if !has_host {
         missing.push("服务器地址未填写（请在「配置」中填写本机 IP 或域名）".to_owned());
     }
@@ -311,6 +331,7 @@ pub struct StrmGenerator {
     write_concurrency: usize,
     skip_existing_override: Option<bool>,
     default_system_host: Arc<RwLock<String>>,
+    default_embedded_protocol: Arc<AtomicBool>,
 }
 
 impl StrmGenerator {
@@ -334,7 +355,19 @@ impl StrmGenerator {
             write_concurrency: 16,
             skip_existing_override: None,
             default_system_host: Arc::new(RwLock::new(String::new())),
+            default_embedded_protocol: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Enable or disable default `hexgate://` protocol output when running embedded inside Lux.
+    pub fn set_embedded_protocol(&self, enabled: bool) {
+        self.default_embedded_protocol
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether the generator defaults to `hexgate://` protocol URLs.
+    pub fn embedded_protocol(&self) -> bool {
+        self.default_embedded_protocol.load(Ordering::Relaxed)
     }
 
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
@@ -668,12 +701,16 @@ impl StrmGenerator {
                 match resolve_strm_output_path(&output_root, &f.path, &root_path, task.strip_prefix)
                 {
                     Ok(Some((_rel, out_path))) => {
-                        let content = render_strm_content_with_system_host(
+                        let use_embedded_proto = opts
+                            .embedded_protocol
+                            .unwrap_or_else(|| self.embedded_protocol());
+                        let content = render_strm_content_with_options(
                             &f,
                             global_cfg,
                             task,
                             &effective_sys_host,
                             opts.redirect_port,
+                            use_embedded_proto,
                         );
                         expected_strm_paths.insert(out_path.clone());
                         report.observed_files.push(ObservedFile {
@@ -1085,12 +1122,13 @@ impl StrmGenerator {
             return Ok(None);
         };
         let eff_sys_host = self.resolve_system_host(system_host);
-        let content = render_strm_content_with_system_host(
+        let content = render_strm_content_with_options(
             &normalized_file,
             global_cfg,
             task,
             &eff_sys_host,
             redirect_port_override,
+            self.embedded_protocol(),
         );
         let skip_existing = self.effective_skip_existing(task);
         let refresh_pickcode = should_refresh_pickcode_in_skip_mode(task, &normalized_file);
@@ -2113,6 +2151,29 @@ pub fn render_strm_content_with_system_host(
     system_host: &str,
     redirect_port_override: u16,
 ) -> String {
+    render_strm_content_with_options(
+        file,
+        global_cfg,
+        task,
+        system_host,
+        redirect_port_override,
+        false,
+    )
+}
+
+/// Render `.strm` file URL content with full options.
+///
+/// When `embedded_protocol` is `true` and no explicit `redirect_host` override is configured on
+/// the task or global STRM config, emits host-independent `hexgate://strm/api/302?...` URLs so
+/// changing server IP/domain/port never requires regenerating `.strm` files.
+pub fn render_strm_content_with_options(
+    file: &VfsFile,
+    global_cfg: &StrmConfig,
+    task: &StrmTaskConfig,
+    system_host: &str,
+    redirect_port_override: u16,
+    embedded_protocol: bool,
+) -> String {
     let explicit_host = task
         .extra
         .get("redirect_host")
@@ -2125,7 +2186,12 @@ pub fn render_strm_content_with_system_host(
     } else {
         task.effective_redirect_port()
     };
-    let host = normalize_strm_redirect_host(explicit_host, system_host, eff_port);
+    let use_hexgate_scheme = embedded_protocol && explicit_host.trim().is_empty();
+    let host = if use_hexgate_scheme {
+        "hexgate:/".to_owned()
+    } else {
+        normalize_strm_redirect_host(explicit_host, system_host, eff_port)
+    };
     let norm_path = normalize_cloud_path(&file.path);
 
     let storage_type = task.storage_type.trim();
@@ -4346,5 +4412,47 @@ mod tests {
                 "expected StrmGenerator to route public URL through system_proxy: {public_url}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_mode_waives_system_host_and_emits_hexgate_protocol_strm() {
+        let mut cfg = HexgateConfig::default();
+        cfg.strm.tasks.push(StrmTaskConfig {
+            name: "Movies".into(),
+            path: "/Movies".into(),
+            output_dir: "/strm/movies".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        let standalone = check_strm_ready_with_mode(&cfg, true, false);
+        assert!(!standalone.ready);
+        let embedded = check_strm_ready_with_mode(&cfg, true, true);
+        assert!(
+            embedded.ready,
+            "embedded mode must not require system.host: {:?}",
+            embedded.missing
+        );
+
+        let file = VfsFile {
+            id: "f1".into(),
+            name: "Dune.mkv".into(),
+            path: "/Movies/Dune.mkv".into(),
+            pick_code: "pc123".into(),
+            ..Default::default()
+        };
+        let rendered = render_strm_content_with_options(
+            &file,
+            &cfg.strm,
+            &cfg.strm.tasks[0],
+            "",
+            0,
+            true,
+        );
+        assert!(
+            rendered.starts_with("hexgate://strm/api/302?"),
+            "expected hexgate:// protocol URL, got: {rendered}"
+        );
+        assert!(rendered.contains("pickcode=pc123"), "got: {rendered}");
+        assert!(rendered.contains("path=Movies%2FDune.mkv"), "got: {rendered}");
     }
 }

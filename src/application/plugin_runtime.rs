@@ -112,6 +112,13 @@ pub struct DiscoveredPlugin {
     pub root_path: PathBuf,
     pub entrypoint: PathBuf,
     pub is_archive: bool,
+    pub builtin: bool,
+}
+
+impl DiscoveredPlugin {
+    pub fn is_builtin(&self) -> bool {
+        self.builtin
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -202,16 +209,44 @@ impl PluginCatalog {
                 }),
             }
         }
+        catalog.rebuild_indexes();
         catalog
-            .plugins
+    }
+
+    /// Merges host-registered built-in plugins into the discovered catalog.
+    ///
+    /// Unpacked plugin directories on disk (`!is_archive`, used by local development overrides and
+    /// integration test mocks) keep precedence over a built-in plugin with the same ID, while
+    /// legacy archived `.zip` packages are replaced by the built-in implementation.
+    pub fn merge_builtin_plugins(&mut self, builtins: Vec<DiscoveredPlugin>) {
+        if builtins.is_empty() {
+            return;
+        }
+        for builtin in builtins {
+            let has_unpacked_override = self
+                .plugins
+                .iter()
+                .any(|plugin| plugin.manifest.id == builtin.manifest.id && !plugin.is_archive);
+            if has_unpacked_override {
+                continue;
+            }
+            self.plugins
+                .retain(|plugin| plugin.manifest.id != builtin.manifest.id);
+            self.plugins.push(builtin);
+        }
+        self.rebuild_indexes();
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.plugins
             .sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
-        catalog.shared_by_id = catalog
+        self.shared_by_id = self
             .plugins
             .iter()
             .map(|plugin| (plugin.manifest.id.clone(), Arc::new(plugin.clone())))
             .collect();
         let mut event_subscribers_by_type: HashMap<String, Vec<String>> = HashMap::new();
-        for plugin in &catalog.plugins {
+        for plugin in &self.plugins {
             if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
                 && plugin
                     .manifest
@@ -229,8 +264,7 @@ impl PluginCatalog {
                 }
             }
         }
-        catalog.event_subscribers_by_type = event_subscribers_by_type;
-        catalog
+        self.event_subscribers_by_type = event_subscribers_by_type;
     }
 
     /// Returns the discovered v2 plugin IDs declaring `events.subscribe` for `event_type`.
@@ -1695,6 +1729,7 @@ fn discover_directory(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryEr
         root_path: path.to_owned(),
         entrypoint,
         is_archive: false,
+        builtin: false,
     })
 }
 
@@ -1733,6 +1768,7 @@ fn discover_archive(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryErro
         root_path: extracted_root,
         entrypoint,
         is_archive: true,
+        builtin: false,
     })
 }
 
@@ -1765,6 +1801,12 @@ fn resolve_entrypoint(
     root: &Path,
     manifest: &PluginManifest,
 ) -> Result<PathBuf, PluginDiscoveryError> {
+    if manifest.runtime.kind != "process" {
+        return Err(PluginDiscoveryError::InvalidPackage(format!(
+            "unsupported runtime kind for external plugin package: {}",
+            manifest.runtime.kind
+        )));
+    }
     let entrypoint_template = manifest
         .runtime
         .entrypoint
@@ -2141,6 +2183,7 @@ wait
                 .path()
                 .join("plugins/org.lux.login-background-test/binaries/plugin"),
             is_archive: false,
+            builtin: false,
         };
         let supervisor = PluginSupervisor::new(PluginCatalog::default())
             .with_config_dir(config_dir.path().to_owned());
@@ -2175,6 +2218,7 @@ wait
                 .path()
                 .join("plugins/org.example.danmaku/binaries/plugin"),
             is_archive: false,
+            builtin: false,
         };
         assert!(matches!(
             supervisor.config_access(&danmaku_plugin, true),

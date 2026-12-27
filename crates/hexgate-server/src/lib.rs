@@ -23,6 +23,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+pub use hexgate_services;
 pub use routes::{
     build_embedded_api_router, build_embedded_compat_playback_router, build_embedded_playback_router,
     build_playback_router, build_playback_router_for_server, build_router,
@@ -500,12 +501,16 @@ pub struct EmbeddedHexgateRuntime {
     scheduler_handle: Option<SchedulerHandle>,
     playback_task: Option<JoinHandle<()>>,
     playback_addr: Option<std::net::SocketAddr>,
+    pending_playback_listen_addr: Option<String>,
 }
 
 impl EmbeddedHexgateRuntime {
-    /// Initialize `hexgate.db` + `AppState`, start the background scheduler, and optionally bind
-    /// a compatibility 302 playback listener (e.g. `:2083`).
-    pub async fn start(
+    /// Phase 1 of two-phase embedded boot: initialize `hexgate.db` + `AppState` with
+    /// `embedded_in_lux = true`, WITHOUT starting background scheduler loops or compatibility
+    /// playback listeners yet. Callers should wire all Lux host bridges onto `runtime.state()`
+    /// and then invoke [`Self::start_background_tasks`] so the very first tick already sees every
+    /// bridge.
+    pub async fn prepare(
         config_path: PathBuf,
         db_path: PathBuf,
         playback_listen_addr: Option<String>,
@@ -523,48 +528,68 @@ impl EmbeddedHexgateRuntime {
         let db = Database::connect(&db_path).await?;
         let state = AppState::initialize(config_path, db).await?;
         state.set_embedded_in_lux(true);
-        let scheduler_handle = spawn_background_scheduler(state.clone());
-
-        let (playback_task, playback_addr) =
-            if let Some(raw_addr) = playback_listen_addr.as_deref() {
-                let trimmed = raw_addr.trim();
-                if trimmed.is_empty()
-                    || matches!(
-                        trimmed.to_ascii_lowercase().as_str(),
-                        "off" | "none" | "disabled" | "false"
-                    )
-                {
-                    (None, None)
-                } else {
-                    let bind_addr = normalize_bind_addr(trimmed, "0.0.0.0");
-                    let listener = TcpListener::bind(&bind_addr).await?;
-                    let actual_addr = listener.local_addr()?;
-                    info!(
-                        playback_addr = %actual_addr,
-                        "hexgate embedded compatibility 302 playback listener started"
-                    );
-                    let app = build_embedded_compat_playback_router(state.clone());
-                    let shutdown_rx = state.shutdown_rx();
-                    let task = tokio::spawn(async move {
-                        let _ = axum::serve(
-                            listener,
-                            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                        )
-                        .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
-                        .await;
-                    });
-                    (Some(task), Some(actual_addr))
-                }
-            } else {
-                (None, None)
-            };
 
         Ok(Self {
             state,
-            scheduler_handle: Some(scheduler_handle),
-            playback_task,
-            playback_addr,
+            scheduler_handle: None,
+            playback_task: None,
+            playback_addr: None,
+            pending_playback_listen_addr: playback_listen_addr,
         })
+    }
+
+    /// Phase 2 of two-phase embedded boot: spawn the cooperative background scheduler and bind
+    /// the optional standalone `:2083` compatibility 302 playback listener. Idempotent.
+    pub async fn start_background_tasks(&mut self) -> Result<()> {
+        if self.scheduler_handle.is_none() {
+            self.scheduler_handle = Some(spawn_background_scheduler(self.state.clone()));
+        }
+
+        if self.playback_task.is_none()
+            && let Some(raw_addr) = self.pending_playback_listen_addr.take()
+        {
+            let trimmed = raw_addr.trim();
+            if !trimmed.is_empty()
+                && !matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "off" | "none" | "disabled" | "false"
+                )
+            {
+                let bind_addr = normalize_bind_addr(trimmed, "0.0.0.0");
+                let listener = TcpListener::bind(&bind_addr).await?;
+                let actual_addr = listener.local_addr()?;
+                info!(
+                    playback_addr = %actual_addr,
+                    "hexgate embedded compatibility 302 playback listener started"
+                );
+                let app = build_embedded_compat_playback_router(self.state.clone());
+                let shutdown_rx = self.state.shutdown_rx();
+                let task = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
+                    .await;
+                });
+                self.playback_task = Some(task);
+                self.playback_addr = Some(actual_addr);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Convenience one-step startup calling [`Self::prepare`] followed immediately by
+    /// [`Self::start_background_tasks`].
+    pub async fn start(
+        config_path: PathBuf,
+        db_path: PathBuf,
+        playback_listen_addr: Option<String>,
+    ) -> Result<Self> {
+        let mut rt = Self::prepare(config_path, db_path, playback_listen_addr).await?;
+        rt.start_background_tasks().await?;
+        Ok(rt)
     }
 
     /// Borrow the shared Hexgate [`AppState`] for mounting embedded API & 302 routers in Lux.
@@ -581,6 +606,7 @@ impl EmbeddedHexgateRuntime {
     /// scheduler within a single shared `drain_timeout` budget, shut down runtime plugins,
     /// flush logs, and cleanly close the `hexgate.db` SQLite pool (checkpointing WAL).
     pub async fn shutdown(&mut self, drain_timeout: Duration) {
+        self.state.signal_sse_shutdown();
         let _ = self.state.shutdown_tx.send(true);
         self.state
             .services

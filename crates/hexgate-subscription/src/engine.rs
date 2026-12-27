@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use hexgate_core::host_bridges::HostWatchActivity;
 use hexgate_core::{HexError, Result};
 use hexgate_db::{
     EmbyShadowEpisodeRow, MediaItemRow, MediaSeasonRow, OrganizerRecordQuery, Store,
@@ -45,6 +46,44 @@ use crate::upgrade::{build_wash_target_info, evaluate_upgrade, WashTargetInfo};
 pub const MAX_EPISODE_FLOOR: i64 = 2000;
 const SUB_META_USER_KEY: &str = "__subscription_meta__";
 const EMBY_SHADOW_MOVIE_IMDB_USER_KEY: &str = "__emby_shadow_movie_imdb__";
+
+/// Reorders subscriptions using host watch-state telemetry (ADR-056 Phase 5):
+/// - Tier 0 (highest): actively watched within the last 30 days and not yet fully watched.
+/// - Tier 1: has watch history or active watchers, or has not started yet.
+/// - Tier 2 (lowest): already fully watched (`all_watched == true`) and no recent activity.
+///
+/// Ties preserve the original relative order (stable sort).
+pub fn prioritize_subscriptions_by_watch_activity(
+    subs: &mut [SubscriptionRow],
+    tmdb_by_media_item: &HashMap<i64, i64>,
+    activity_by_tmdb: &HashMap<i64, HostWatchActivity>,
+    now_unix: i64,
+) {
+    const RECENT_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
+    subs.sort_by_key(|sub| {
+        let Some(&tmdb_id) = tmdb_by_media_item.get(&sub.media_item_id) else {
+            return (1_u8, i64::MAX);
+        };
+        let Some(act) = activity_by_tmdb.get(&tmdb_id) else {
+            return (1_u8, i64::MAX);
+        };
+        let recent = act
+            .last_played_at
+            .is_some_and(|ts| now_unix.saturating_sub(ts) <= RECENT_WINDOW_SECS);
+        let tier = if (recent || act.active_watchers > 0) && !act.all_watched {
+            0_u8
+        } else if act.all_watched && !recent {
+            2_u8
+        } else {
+            1_u8
+        };
+        let recency_key = act
+            .last_played_at
+            .map(|ts| -ts)
+            .unwrap_or(i64::MAX);
+        (tier, recency_key)
+    });
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeGap {
@@ -1479,6 +1518,25 @@ impl SubscriptionEngine {
         emby_lookup: Option<&dyn EmbyLibraryLookup>,
     ) -> Result<HashMap<(i64, i64), String>> {
         let mut map = HashMap::new();
+        if let Some(lookup) = emby_lookup {
+            if media.kind.eq_ignore_ascii_case("tv") {
+                if media.tmdb_id > 0
+                    && let Ok(Some(extra)) = lookup.tv_episodes_in_emby(media.tmdb_id).await
+                {
+                    for (coord, path) in extra {
+                        map.entry(coord).or_insert(path);
+                    }
+                }
+            } else if media.kind.eq_ignore_ascii_case("movie")
+                && let Ok(Some(path)) = lookup
+                    .find_movie_in_emby(media.tmdb_id, &media.imdb_id)
+                    .await
+            {
+                map.insert((0, 0), path);
+            }
+            return Ok(map);
+        }
+
         let store_shadow = StoreEmbyShadowLookup::new(self.store.clone());
         if media.kind.eq_ignore_ascii_case("tv") {
             if media.tmdb_id > 0 {
@@ -1491,33 +1549,13 @@ impl SubscriptionEngine {
                         map.insert((ep.season_number, ep.episode_number), ep.path);
                     }
                 }
-                if let Some(lookup) = emby_lookup
-                    && let Ok(Some(extra)) = lookup.tv_episodes_in_emby(media.tmdb_id).await
-                {
-                    for (coord, path) in extra {
-                        map.entry(coord).or_insert(path);
-                    }
-                }
             }
-        } else if media.kind.eq_ignore_ascii_case("movie") {
-            let mut found_path: Option<String> = None;
-            if let Some(lookup) = emby_lookup
-                && let Ok(Some(path)) = lookup
-                    .find_movie_in_emby(media.tmdb_id, &media.imdb_id)
-                    .await
-            {
-                found_path = Some(path);
-            }
-            if found_path.is_none()
-                && let Ok(Some(path)) = store_shadow
-                    .find_movie_in_emby(media.tmdb_id, &media.imdb_id)
-                    .await
-            {
-                found_path = Some(path);
-            }
-            if let Some(path) = found_path {
-                map.insert((0, 0), path);
-            }
+        } else if media.kind.eq_ignore_ascii_case("movie")
+            && let Ok(Some(path)) = store_shadow
+                .find_movie_in_emby(media.tmdb_id, &media.imdb_id)
+                .await
+        {
+            map.insert((0, 0), path);
         }
         Ok(map)
     }
@@ -4806,5 +4844,57 @@ mod tests {
             vec!["fp-src-a-sub"],
             "unlisted source_instance_id must be excluded by source_ids_json whitelist"
         );
+    }
+
+    #[test]
+    fn prioritize_subscriptions_places_recently_watched_first_and_completed_last() {
+        let now_unix = 1_800_000_000_i64;
+        let mk_sub = |id: i64, media_item_id: i64| SubscriptionRow {
+            id,
+            media_item_id,
+            status: "active".into(),
+            selection_mode: "smart".into(),
+            rule_set_id: None,
+            seasons_json: "[]".into(),
+            follow_future: false,
+            target_storage_id: String::new(),
+            playback_storage_id: String::new(),
+            organizer_task_index: None,
+            strm_task_indexes_json: "[]".into(),
+            upgrade_enabled: false,
+            source_ids_json: "[]".into(),
+            downloader_id: String::new(),
+            last_activity_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut subs = vec![mk_sub(1, 101), mk_sub(2, 102), mk_sub(3, 103)];
+        let tmdb_map = HashMap::from([(101_i64, 1001_i64), (102_i64, 1002_i64), (103_i64, 1003_i64)]);
+        let activity = HashMap::from([
+            (
+                1001_i64,
+                HostWatchActivity {
+                    tmdb_id: 1001,
+                    active_watchers: 0,
+                    total_play_events: 10,
+                    last_played_at: Some(now_unix - 90 * 86_400),
+                    all_watched: true,
+                },
+            ),
+            (
+                1003_i64,
+                HostWatchActivity {
+                    tmdb_id: 1003,
+                    active_watchers: 1,
+                    total_play_events: 4,
+                    last_played_at: Some(now_unix - 3600),
+                    all_watched: false,
+                },
+            ),
+        ]);
+
+        prioritize_subscriptions_by_watch_activity(&mut subs, &tmdb_map, &activity, now_unix);
+        let ordered_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
+        assert_eq!(ordered_ids, vec![3, 2, 1]);
     }
 }

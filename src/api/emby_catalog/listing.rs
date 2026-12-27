@@ -1322,7 +1322,10 @@ pub(in super::super) async fn emby_single_id_lookup_response(
         }
         Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => (None, None),
     };
-    let item = item?;
+    let mut item = item?;
+    if let Some(hexgate) = state.hexgate() {
+        crate::application::hexgate_bridges::enrich_item_cloud_subtitles(hexgate, &mut item).await;
+    }
     let field_set = EmbyFieldSet::parse(query.fields.as_deref());
     let work_plan = emby_item_detail_work_plan(query.fields.as_deref());
     let database = state.database();
@@ -1344,9 +1347,23 @@ pub(in super::super) async fn emby_single_id_lookup_response(
     ) = match tokio::try_join!(
         async {
             if need_chapters {
-                load_emby_source_chapters(database, item_slice)
-                    .await
-                    .map(Some)
+                let mut chapters = load_emby_source_chapters(database, item_slice).await?;
+                if chapters.is_empty()
+                    && item.item_type.eq_ignore_ascii_case("EPISODE")
+                    && let Some(hexgate) = state.hexgate()
+                {
+                    let bridge = crate::application::hexgate_bridges::LuxSegmentsBridge::new(
+                        database.clone(),
+                        Some(hexgate.clone()),
+                    );
+                    if let Ok(segs) = bridge.resolve_emby_media_segments(&item.id).await
+                        && !segs.is_empty()
+                        && let Ok(refreshed) = load_emby_source_chapters(database, item_slice).await
+                    {
+                        chapters = refreshed;
+                    }
+                }
+                Ok(Some(chapters))
             } else {
                 Ok(None)
             }

@@ -422,12 +422,14 @@ pub struct PluginService {
     database: Database,
     config_dir: PathBuf,
     bundled_plugins_dir: PathBuf,
+    proxy_url: Option<String>,
     catalog: Arc<RwLock<Arc<PluginCatalog>>>,
     runtime_cache: Arc<RwLock<PluginRuntimeCache>>,
     catalog_refresh_lock: Arc<Mutex<()>>,
     scraper_client_revision: Arc<AtomicU64>,
     dynamic_plugin_config_update_lock: Arc<Mutex<()>>,
     supervisor: PluginSupervisor,
+    builtin_logs: Arc<builtin::BuiltinPluginLogBuffer>,
     store: Option<PluginStore>,
     provider_cache: ProviderResponseCache,
     login_background_refresh_notify: Arc<Notify>,
@@ -441,6 +443,7 @@ pub struct PluginService {
     danmaku_call_timeout: Duration,
     task_tracker: Arc<host_api::PluginTaskTracker>,
     event_dispatch_semaphore: Arc<Semaphore>,
+    hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -545,6 +548,8 @@ pub struct PluginView {
     pub config_values: serde_json::Map<String, Value>,
     pub latest_version: Option<String>,
     pub update_available: bool,
+    pub builtin: bool,
+    pub uninstallable: bool,
 }
 
 #[derive(Debug)]
@@ -559,6 +564,7 @@ pub enum PluginServiceError {
     InvalidConfig,
     /// Enabling this plugin requires explicit admin confirmation of its declared `permissions.hostApi`.
     PermissionApprovalRequired(Vec<String>),
+    BuiltinPluginCannotBeUninstalled(String),
     NoUpdate,
     InvalidResponse,
     ImageAsset(LoginBackgroundAssetError),
@@ -590,6 +596,9 @@ impl fmt::Display for PluginServiceError {
                 "explicit admin approval is required for hostApi permissions: {}",
                 required.join(", ")
             ),
+            Self::BuiltinPluginCannotBeUninstalled(plugin_id) => {
+                write!(formatter, "built-in plugin cannot be uninstalled: {plugin_id}")
+            }
             Self::NoUpdate => formatter.write_str("plugin is already up to date"),
             Self::InvalidResponse => formatter.write_str("plugin returned an invalid response"),
             Self::ImageAsset(error) => error.fmt(formatter),
@@ -615,6 +624,7 @@ impl std::error::Error for PluginServiceError {
             | Self::InvalidRequest(_)
             | Self::InvalidConfig
             | Self::PermissionApprovalRequired(_)
+            | Self::BuiltinPluginCannotBeUninstalled(_)
             | Self::NoUpdate
             | Self::InvalidResponse => None,
         }
@@ -1126,6 +1136,7 @@ impl PluginService {
 
 pub mod host_api;
 pub use host_api::PluginTaskProgressSnapshot;
+mod builtin;
 mod catalog_and_install;
 mod login_background;
 mod media_capabilities;

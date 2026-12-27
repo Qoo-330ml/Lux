@@ -89,6 +89,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             "/api/v1/items/{item_id}/stream",
             get(lux_stream).head(lux_stream),
         )
+        .route(
+            "/api/v1/items/{item_id}/external-play-url",
+            post(lux_external_play_url),
+        )
         .route("/api/v1/items/{item_id}/playback", get(lux_get_playback))
         .route("/api/v1/items/{item_id}/progress", post(lux_post_progress))
         .route(

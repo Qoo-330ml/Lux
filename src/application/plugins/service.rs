@@ -46,9 +46,9 @@ impl PluginService {
         proxy_url: Option<String>,
     ) -> Self {
         let bundled_plugins_dir = default_bundled_plugins_dir();
-        let catalog = Arc::new(RwLock::new(Arc::new(PluginCatalog::discover(
-            &config_dir.join("plugins"),
-        ))));
+        let mut initial_catalog = PluginCatalog::discover(&config_dir.join("plugins"));
+        initial_catalog.merge_builtin_plugins(builtin::builtin_plugins());
+        let catalog = Arc::new(RwLock::new(Arc::new(initial_catalog)));
         let runtime_cache = Arc::new(RwLock::new(PluginRuntimeCache::default()));
         let task_tracker = Arc::new(host_api::PluginTaskTracker::default());
         let host_api_handler = Arc::new(host_api::PluginHostApiHandler::new(
@@ -64,17 +64,19 @@ impl PluginService {
             .with_proxy_bypass(proxy_bypass)
             .with_host_rpc_handler(host_api_handler);
         let danmaku_call_timeout = Duration::from_secs(60).max(supervisor.call_timeout());
-        let store = PluginStore::new(config_dir.clone(), proxy_url).ok();
+        let store = PluginStore::new(config_dir.clone(), proxy_url.clone()).ok();
         Self {
             database,
             config_dir: config_dir.clone(),
             bundled_plugins_dir,
+            proxy_url,
             catalog,
             runtime_cache,
             catalog_refresh_lock: Arc::new(Mutex::new(())),
             scraper_client_revision: Arc::new(AtomicU64::new(0)),
             dynamic_plugin_config_update_lock: Arc::new(Mutex::new(())),
             supervisor,
+            builtin_logs: Arc::new(builtin::BuiltinPluginLogBuffer::default()),
             store,
             provider_cache: ProviderResponseCache::new(Some(
                 config_dir.join("metadata/provider-responses.json"),
@@ -87,7 +89,21 @@ impl PluginService {
             danmaku_call_timeout,
             task_tracker,
             event_dispatch_semaphore: Arc::new(Semaphore::new(8)),
+            hexgate: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_hexgate(
+        &self,
+        hexgate: Option<crate::application::hexgate::EmbeddedHexgateHandle>,
+    ) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
+        }
+    }
+
+    pub(crate) fn hexgate(&self) -> Option<crate::application::hexgate::EmbeddedHexgateHandle> {
+        self.hexgate.read().ok().and_then(|guard| guard.clone())
     }
 
     pub(crate) fn provider_cache(&self) -> ProviderResponseCache {
@@ -252,8 +268,20 @@ impl PluginService {
         &self,
         plugin_id: &str,
     ) -> Result<(bool, bool), PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let is_builtin = catalog
+            .get(plugin_id)
+            .is_some_and(DiscoveredPlugin::is_builtin);
         let status = self.cached_installation_status(plugin_id).await?;
-        Ok((status.is_some(), status == Some(true)))
+        Ok(effective_plugin_installation_state(is_builtin, status))
+    }
+
+    pub async fn is_builtin_plugin(&self, plugin_id: &str) -> bool {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        catalog
+            .get(&plugin_id)
+            .is_some_and(DiscoveredPlugin::is_builtin)
     }
 
     /// Whether a background task may call this plugin right now.
@@ -305,7 +333,18 @@ pub(super) fn default_bundled_plugins_dir() -> PathBuf {
     PathBuf::from(DEFAULT_BUNDLED_PLUGINS_DIR)
 }
 
-pub(super) async fn discover_plugin_catalog(
+pub(super) fn effective_plugin_installation_state(
+    is_builtin: bool,
+    db_status: Option<bool>,
+) -> (bool, bool) {
+    if is_builtin {
+        (true, db_status.unwrap_or(true))
+    } else {
+        (db_status.is_some(), db_status == Some(true))
+    }
+}
+
+pub(super) async fn discover_raw_plugin_catalog(
     plugin_dir: PathBuf,
     preferred_plugin: Option<(String, String)>,
 ) -> Result<PluginCatalog, PluginServiceError> {
@@ -321,4 +360,13 @@ pub(super) async fn discover_plugin_catalog(
             "plugin discovery task failed: {error}"
         )))
     })
+}
+
+pub(super) async fn discover_plugin_catalog(
+    plugin_dir: PathBuf,
+    preferred_plugin: Option<(String, String)>,
+) -> Result<PluginCatalog, PluginServiceError> {
+    let mut catalog = discover_raw_plugin_catalog(plugin_dir, preferred_plugin).await?;
+    catalog.merge_builtin_plugins(builtin::builtin_plugins());
+    Ok(catalog)
 }

@@ -1206,22 +1206,79 @@ pub(crate) async fn resolve_source_with_context(
     {
         let req = StreamRequest {
             path: path.to_owned(),
-            pick_code: Some(pc),
-            user_agent,
-            client_ip,
+            pick_code: Some(pc.clone()),
+            user_agent: user_agent.clone(),
+            client_ip: client_ip.clone(),
             force_refresh,
         };
-        return state
+        match state
             .pool115
             .resolve_download_with_groups(&req, &effective_ctx, &all_groups, force_refresh)
             .await
-            .map_err(|e| match e {
-                hexgate_core::HexError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
-                hexgate_core::HexError::RateLimited(_) => {
-                    (StatusCode::TOO_MANY_REQUESTS, e.to_string())
+        {
+            Ok(res) => return Ok(res),
+            Err(hexgate_core::HexError::NotFound(orig_msg)) => {
+                // Phase 3 self-heal: if a stale pick_code returns 404 from 115, recover the
+                // cloud path from `remote_file_cache` (or the request path), re-resolve by path,
+                // and refresh `path_pickcodes` so subsequent plays succeed immediately.
+                let fallback_path = if !path.trim().is_empty() {
+                    Some(path.trim().to_owned())
+                } else {
+                    state
+                        .store
+                        .get_remote_file_by_pick_code(&pc)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|row| row.path)
+                        .filter(|p| !p.trim().is_empty())
+                };
+                if let Some(raw_fallback) = fallback_path
+                    && state.pool115.has_any_driver()
+                {
+                    let normalized = hexgate_core::normalize_cloud_path(&raw_fallback);
+                    let heal_req = StreamRequest {
+                        path: normalized.clone(),
+                        pick_code: None,
+                        user_agent,
+                        client_ip,
+                        force_refresh: true,
+                    };
+                    if let Ok((res, maybe_file)) = state
+                        .pool115
+                        .resolve_path_stream_with_context(&heal_req, &effective_ctx)
+                        .await
+                    {
+                        let fresh_pc = maybe_file
+                            .as_ref()
+                            .map(|f| f.pick_code.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(res.pick_code.as_str());
+                        if !fresh_pc.is_empty() {
+                            let _ = state
+                                .store
+                                .upsert_path_pickcodes_batch(
+                                    &[(normalized.clone(), fresh_pc.to_owned())],
+                                    binding_gen,
+                                )
+                                .await;
+                            tracing::info!(
+                                old_pick_code = %pc,
+                                new_pick_code = %fresh_pc,
+                                remote_path = %normalized,
+                                "self-healed stale 115 pick_code via remote_file_cache path lookup"
+                            );
+                        }
+                        return Ok(res);
+                    }
                 }
-                _ => (StatusCode::BAD_GATEWAY, e.to_string()),
-            });
+                return Err((StatusCode::NOT_FOUND, orig_msg));
+            }
+            Err(hexgate_core::HexError::RateLimited(msg)) => {
+                return Err((StatusCode::TOO_MANY_REQUESTS, msg));
+            }
+            Err(e) => return Err((StatusCode::BAD_GATEWAY, e.to_string())),
+        }
     }
 
     // 1b. Cold 115 path miss: use `Pool115::resolve_path_stream_with_context` with full multi-group ctx
@@ -2023,7 +2080,9 @@ fn parse_embedded_route_path(
                 match k.as_ref() {
                     "storage" if !v.trim().is_empty() => storage = v.trim().to_owned(),
                     "path" => target_path = v.trim().to_owned(),
-                    "pick_code" if !v.trim().is_empty() => pick_code = Some(v.trim().to_owned()),
+                    "pick_code" | "pickcode" if !v.trim().is_empty() => {
+                        pick_code = Some(v.trim().to_owned())
+                    }
                     "force_refresh" | "refresh" => {
                         force_refresh = matches!(v.as_ref(), "1" | "true" | "TRUE" | "yes");
                     }
@@ -2092,30 +2151,221 @@ pub fn parse_embedded_playback_target(
     parse_embedded_route_path(parsed.path(), parsed.query())
 }
 
+/// Context supplied by Lux when resolving an embedded `.strm` target in-process.
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedPlaybackContext {
+    /// Client IP already resolved by Lux's trusted-proxy ACL resolver (never re-parsed from raw XFF).
+    pub effective_ip: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub is_admin: bool,
+    pub is_disabled: bool,
+    pub emby_group_id: String,
+}
+
+/// Direct cloud download URL + required HTTP headers resolved in-process for Lux's pure-Rust
+/// container probe (bypasses playback stats, device read slots, and external HTTP round-trips).
+#[derive(Debug, Clone)]
+pub struct ResolvedProbeTarget {
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub file_name: String,
+    pub pick_code: String,
+    pub driver_type: String,
+}
+
+/// Resolves an embedded Hexgate `.strm` target (`hexgate://...`, `/d/...`, `/strm/api/302`, or
+/// matching host) directly into a cloud URL + headers for read-only container probing without
+/// emitting playback redirect logs or consuming user device read slots.
+pub async fn resolve_direct_url_for_probe(
+    state: &AppState,
+    raw_url: &str,
+    user_agent: &str,
+) -> Option<Result<ResolvedProbeTarget, String>> {
+    let system_host = state.config.read().system.host.clone();
+    let target = parse_embedded_playback_target(raw_url, &system_host)?;
+    let route_ctx = PlaybackRouteContext {
+        emby_user_id: String::new(),
+        emby_user_name: "lux-probe".to_owned(),
+        emby_group_id: String::new(),
+        client_ip: "127.0.0.1".to_owned(),
+        user_agent: if user_agent.trim().is_empty() {
+            "Mozilla/5.0".to_owned()
+        } else {
+            user_agent.trim().to_owned()
+        },
+    };
+    Some(
+        resolve_source_with_context(
+            state,
+            &target.storage,
+            &target.path,
+            target.pick_code,
+            &route_ctx,
+            target.force_refresh,
+        )
+        .await
+        .map(|res| ResolvedProbeTarget {
+            url: res.url,
+            headers: res.headers,
+            file_name: res.file_name,
+            pick_code: res.pick_code,
+            driver_type: res.driver_type,
+        })
+        .map_err(|(code, msg)| format!("hexgate resolve failed ({code}): {msg}")),
+    )
+}
+
+/// Preheats a Hexgate-managed `.strm` target into the 115 / non-115 direct URL cache without
+/// touching user playback counters or read slots. Returns `true` when resolution succeeded.
+pub async fn preheat_strm_target(
+    state: &AppState,
+    raw_url: &str,
+    user_id: &str,
+    user_agent: &str,
+    client_ip: &str,
+) -> bool {
+    let system_host = state.config.read().system.host.clone();
+    let Some(target) = parse_embedded_playback_target(raw_url, &system_host) else {
+        return false;
+    };
+    let route_ctx = PlaybackRouteContext {
+        emby_user_id: user_id.trim().to_owned(),
+        emby_user_name: String::new(),
+        emby_group_id: String::new(),
+        client_ip: if client_ip.trim().is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            client_ip.trim().to_owned()
+        },
+        user_agent: if user_agent.trim().is_empty() {
+            "Mozilla/5.0".to_owned()
+        } else {
+            user_agent.trim().to_owned()
+        },
+    };
+    resolve_source_with_context(
+        state,
+        &target.storage,
+        &target.path,
+        target.pick_code,
+        &route_ctx,
+        false,
+    )
+    .await
+    .is_ok()
+}
+
+/// Evicts any cached direct download URL for a Hexgate-managed `.strm` target (used when a
+/// playback attempt aborts within seconds or when a `.strm` item is deleted).
+pub fn evict_strm_target_direct_cache(state: &AppState, raw_url: &str) {
+    let system_host = state.config.read().system.host.clone();
+    let Some(target) = parse_embedded_playback_target(raw_url, &system_host) else {
+        return;
+    };
+    let is_115 = target.storage.is_empty()
+        || target.storage.eq_ignore_ascii_case("115")
+        || target.storage.eq_ignore_ascii_case("115open")
+        || target.storage.eq_ignore_ascii_case("dual115");
+    if is_115 {
+        if let Some(pc) = target.pick_code.as_deref().filter(|s| !s.trim().is_empty()) {
+            state.pool115.evict_direct_cache_by_pickcode(pc);
+        }
+    } else if !target.storage.is_empty() {
+        state.evict_non115_url_cache(Some(&target.storage));
+    }
+}
+
 /// Resolves a Lux `.strm` target directly in-process via Hexgate's 302 / streaming-proxy engine
-/// when `raw_url` targets the embedded Hexgate instance. Returns `None` for unrelated external
-/// URLs so Lux falls back to its standard external STRM handling.
-pub async fn resolve_embedded_strm_response(
+/// using Lux's already-validated client IP and user context.
+pub async fn resolve_embedded_strm_response_with_context(
     state: &AppState,
     raw_url: &str,
     method: &Method,
     headers: &HeaderMap,
-    client_ip: &str,
-    user_id: &str,
-    user_name: &str,
+    ctx: &EmbeddedPlaybackContext,
 ) -> Option<Response> {
-    let (system_host, trusted_proxies) = {
-        let cfg = state.config.read();
-        (cfg.system.host.clone(), cfg.system.trusted_proxies.clone())
-    };
+    let system_host = state.config.read().system.host.clone();
     let target = parse_embedded_playback_target(raw_url, &system_host)?;
-    let peer_ip = client_ip.parse::<IpAddr>().ok();
-    let effective_ip = extract_client_ip(peer_ip, headers, &trusted_proxies);
+
+    // Unified grace / disabled / group-routing enforcement for embedded Lux playback: serve
+    // Range-capable `expired-notice.mp4` when enabled, or 403 JSON when disabled.
+    let mut resolved_user_name = ctx.user_name.clone();
+    let mut resolved_group_id = ctx.emby_group_id.clone();
+    if !ctx.is_admin {
+        let mut blocked_reason: Option<PlaybackAuthRejection> = if ctx.is_disabled {
+            Some(PlaybackAuthRejection::Banned {
+                user_id: ctx.user_id.clone(),
+                user_name: ctx.user_name.clone(),
+                reason: "account_disabled".to_owned(),
+            })
+        } else {
+            None
+        };
+
+        if blocked_reason.is_none() && !ctx.user_id.trim().is_empty() {
+            match crate::auth::check_emby_user_playback_access(state, &ctx.user_id).await {
+                crate::auth::EmbyUserAccessStatus::Allowed {
+                    user_name,
+                    group_id,
+                    ..
+                } => {
+                    if !user_name.trim().is_empty() {
+                        resolved_user_name = user_name;
+                    }
+                    if !group_id.trim().is_empty() {
+                        resolved_group_id = group_id;
+                    }
+                }
+                crate::auth::EmbyUserAccessStatus::Expired {
+                    user_id,
+                    user_name,
+                    reason,
+                } => {
+                    blocked_reason = Some(PlaybackAuthRejection::Expired {
+                        user_id,
+                        user_name,
+                        reason,
+                    });
+                }
+                crate::auth::EmbyUserAccessStatus::Banned {
+                    user_id,
+                    user_name,
+                    reason,
+                } => {
+                    blocked_reason = Some(PlaybackAuthRejection::Banned {
+                        user_id,
+                        user_name,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        if let Some(rej) = blocked_reason {
+            return Some(
+                stream_rejection_to_response(
+                    state.clone(),
+                    method.clone(),
+                    headers.clone(),
+                    ctx.effective_ip.parse::<IpAddr>().ok(),
+                    rej,
+                )
+                .await,
+            );
+        }
+    }
+
+    let effective_ip = if ctx.effective_ip.trim().is_empty() {
+        "127.0.0.1".to_owned()
+    } else {
+        ctx.effective_ip.trim().to_owned()
+    };
     let identity = PlaybackAuthIdentity {
         method: "lux-embedded".to_owned(),
-        emby_user_id: user_id.to_owned(),
-        emby_user_name: user_name.to_owned(),
-        emby_group_id: String::new(),
+        emby_user_id: ctx.user_id.clone(),
+        emby_user_name: resolved_user_name,
+        emby_group_id: resolved_group_id,
         normalized_path: None,
     };
     Some(
@@ -2133,6 +2383,29 @@ pub async fn resolve_embedded_strm_response(
         )
         .await,
     )
+}
+
+/// Resolves a Lux `.strm` target directly in-process via Hexgate's 302 / streaming-proxy engine
+/// when `raw_url` targets the embedded Hexgate instance. Returns `None` for unrelated external
+/// URLs so Lux falls back to its standard external STRM handling.
+pub async fn resolve_embedded_strm_response(
+    state: &AppState,
+    raw_url: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    client_ip: &str,
+    user_id: &str,
+    user_name: &str,
+) -> Option<Response> {
+    let ctx = EmbeddedPlaybackContext {
+        effective_ip: client_ip.trim().to_owned(),
+        user_id: user_id.to_owned(),
+        user_name: user_name.to_owned(),
+        is_admin: false,
+        is_disabled: false,
+        emby_group_id: String::new(),
+    };
+    resolve_embedded_strm_response_with_context(state, raw_url, method, headers, &ctx).await
 }
 
 /// Infallible extractor for the TCP peer IP (populated when served via
@@ -3875,6 +4148,15 @@ mod tests {
         assert_eq!(strm_query.storage, "pan123");
         assert_eq!(strm_query.path, "/Shows/Ep1.mkv");
         assert_eq!(strm_query.pick_code.as_deref(), Some("pc99"));
+
+        let strm_alias = parse_embedded_playback_target(
+            "hexgate://strm/api/302?storage=115&path=/Movies/Dune.mkv&pickcode=pc_alias_1",
+            "",
+        )
+        .unwrap();
+        assert_eq!(strm_alias.storage, "115");
+        assert_eq!(strm_alias.path, "/Movies/Dune.mkv");
+        assert_eq!(strm_alias.pick_code.as_deref(), Some("pc_alias_1"));
 
         let loopback = parse_embedded_playback_target(
             "http://127.0.0.1:8097/d/mock302/Movies/Local.mp4",

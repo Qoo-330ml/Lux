@@ -267,9 +267,7 @@ impl ReadyAppState {
         hexgate -> crate::application::hexgate::EmbeddedHexgateHandle,
     }
 
-    pub(crate) fn segments_bridge(
-        &self,
-    ) -> crate::application::hexgate_bridges::LuxSegmentsBridge {
+    pub(crate) fn segments_bridge(&self) -> crate::application::hexgate_bridges::LuxSegmentsBridge {
         crate::application::hexgate_bridges::LuxSegmentsBridge::new(
             self.database.clone(),
             self.services.hexgate.clone(),
@@ -504,6 +502,13 @@ impl AppState {
         use crate::application::background_loop::ShutdownSequence;
 
         ShutdownSequence::new()
+            // Embedded Hexgate stops FIRST so its scheduler, STRM notifier, and plugins stop
+            // producing new work into Lux before Lux's scan jobs, plugins, and workers drain.
+            .push_some(
+                "hexgate",
+                self.hexgate(),
+                crate::application::hexgate::EmbeddedHexgateHandle::shutdown,
+            )
             .push_some(
                 "content_restriction_index_worker",
                 self.content_restriction_index_worker(),
@@ -576,13 +581,6 @@ impl AppState {
                 self.library_watch(),
                 LibraryWatchService::shutdown,
             )
-            // Embedded Hexgate owns its scheduler, optional playback port, plugins, logs, and
-            // `hexgate.db` pool; drain it cleanly before Lux's database closes or process restarts.
-            .push_some(
-                "hexgate",
-                self.hexgate(),
-                crate::application::hexgate::EmbeddedHexgateHandle::shutdown,
-            )
             .run()
             .await
     }
@@ -618,12 +616,14 @@ impl AppState {
         self
     }
 
-    /// Asks every open realtime connection (`/embywebsocket` and `/api/v1/ws`) to send its close
-    /// frame and exit. Both endpoints watch the same signal (ADR-054 D10).
+    /// Asks every open realtime connection (`/embywebsocket`, `/api/v1/ws`, and Hexgate SSE
+    /// `/api/hex/events`) to send its close frame and exit. Both endpoints watch the same signal
+    /// (ADR-054 D10). Note: we only signal SSE shutdown here so Hexgate's main scheduler/runtime
+    /// stays orderly until `shutdown_background_workers_checked()` drains it.
     pub fn signal_websocket_shutdown(&self) {
         self.core.websocket_shutdown.signal();
         if let Some(hexgate) = self.hexgate() {
-            hexgate.signal_shutdown();
+            hexgate.signal_sse_shutdown();
         }
     }
 
@@ -1274,13 +1274,25 @@ impl AppState {
             "with_hexgate called on a state that is not ready"
         );
         let database = self.core.database.clone();
+        let resources = self.core.resources.clone();
+        let config_dir = self.core.config_dir.clone();
         if let Some(ready) = self.ready_services_mut() {
             if let Some(database) = database {
                 crate::application::hexgate_bridges::wire_hexgate_bridges(
                     &hexgate,
                     database,
                     ready.scan_jobs.clone(),
+                    resources,
+                    ready.auth.user_store().clone(),
+                    ready.user_avatars.clone(),
+                    config_dir,
+                    Some(&ready.plugins),
                 );
+            }
+            ready.deletion.set_hexgate(Some(hexgate.clone()));
+            ready.ip_location.set_hexgate(Some(hexgate.clone()));
+            if let Some(webhooks) = ready.webhooks.as_ref() {
+                webhooks.set_hexgate(Some(hexgate.clone()));
             }
             ready.hexgate = Some(hexgate);
         }
@@ -1296,17 +1308,33 @@ impl AppState {
         };
         let config =
             crate::application::hexgate::EmbeddedHexgateConfig::from_lux_config_dir(&config_dir);
-        let handle = crate::application::hexgate::EmbeddedHexgateHandle::start(config).await?;
+        let handle = crate::application::hexgate::EmbeddedHexgateHandle::prepare(config).await?;
         let database = self.core.database.clone();
+        let resources = self.core.resources.clone();
         if let Some(ready) = self.ready_services_mut() {
             if let Some(database) = database {
                 crate::application::hexgate_bridges::wire_hexgate_bridges(
                     &handle,
                     database,
                     ready.scan_jobs.clone(),
+                    resources,
+                    ready.auth.user_store().clone(),
+                    ready.user_avatars.clone(),
+                    Some(config_dir),
+                    Some(&ready.plugins),
                 );
             }
+            handle.state().sync_host_tmdb_api_key().await;
+            handle.state().sync_host_runtime_config().await;
+            handle.start_background_tasks().await?;
+            ready.deletion.set_hexgate(Some(handle.clone()));
+            ready.ip_location.set_hexgate(Some(handle.clone()));
+            if let Some(webhooks) = ready.webhooks.as_ref() {
+                webhooks.set_hexgate(Some(handle.clone()));
+            }
             ready.hexgate = Some(handle);
+        } else {
+            handle.start_background_tasks().await?;
         }
         Ok(())
     }

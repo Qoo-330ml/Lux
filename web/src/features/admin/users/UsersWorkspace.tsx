@@ -45,6 +45,7 @@ export function UsersWorkspace({ activeView, activeSection, actions, children }:
           <button key={key} type="button" aria-current={!inPolicy && activeView === key ? "page" : undefined} onClick={() => navigate(href)}>{label}</button>
         ))}
         <span className="lux-users-tabs-spacer" aria-hidden="true" />
+        <Link className="lux-users-tabs-policy" to="/admin/hexgate?section=monitor">播放风控与分组</Link>
         <Link className="lux-users-tabs-policy" to="/admin/users/settings" aria-current={inPolicy ? "page" : undefined}>策略与安全</Link>
       </nav>
       {inPolicy ? (

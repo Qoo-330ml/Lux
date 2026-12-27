@@ -171,6 +171,14 @@ async fn admin_login(
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
+    if state.is_embedded_in_lux()
+        && std::env::var("LUX_HEXGATE_ALLOW_STANDALONE_LOGIN").as_deref() != Ok("1")
+    {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "Embedded Hexgate uses Lux SSO; standalone admin login is disabled",
+        );
+    }
     let cfg = state.config_snapshot();
     let client_ip = extract_client_ip(&cfg, &headers, peer_addr);
     if let Err(rejected) = state.rate_limiter.check_login(&client_ip) {

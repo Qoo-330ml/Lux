@@ -285,7 +285,8 @@ async fn shutdown_aware_sse_middleware(
         return resp;
     }
 
-    let shutdown_rx = state.shutdown_rx();
+    let sse_shutdown_rx = state.sse_shutdown_rx();
+    let main_shutdown_rx = state.shutdown_rx();
     let (mut parts, body) = resp.into_parts();
     parts.headers.insert(
         HeaderName::from_static("x-accel-buffering"),
@@ -296,21 +297,28 @@ async fn shutdown_aware_sse_middleware(
         .entry(CACHE_CONTROL)
         .or_insert_with(|| HeaderValue::from_static("no-cache, no-transform"));
     let stream = futures_util::stream::unfold(
-        (body.into_data_stream(), shutdown_rx),
-        |(mut inner, mut rx)| async move {
-            if *rx.borrow() {
+        (body.into_data_stream(), sse_shutdown_rx, main_shutdown_rx),
+        |(mut inner, mut sse_rx, mut main_rx)| async move {
+            if *sse_rx.borrow() || *main_rx.borrow() {
                 return None;
             }
             tokio::select! {
                 biased;
-                changed = rx.changed() => {
-                    if changed.is_err() || *rx.borrow() {
+                changed = sse_rx.changed() => {
+                    if changed.is_err() || *sse_rx.borrow() {
                         None
                     } else {
-                        inner.next().await.map(|item| (item, (inner, rx)))
+                        inner.next().await.map(|item| (item, (inner, sse_rx, main_rx)))
                     }
                 }
-                item = inner.next() => item.map(|chunk| (chunk, (inner, rx))),
+                changed = main_rx.changed() => {
+                    if changed.is_err() || *main_rx.borrow() {
+                        None
+                    } else {
+                        inner.next().await.map(|item| (item, (inner, sse_rx, main_rx)))
+                    }
+                }
+                item = inner.next() => item.map(|chunk| (chunk, (inner, sse_rx, main_rx))),
             }
         },
     );
@@ -579,23 +587,16 @@ fn build_management_routes(state: &AppState) -> Router<AppState> {
 ///
 /// Expects Lux's mount middleware to rewrite `/<rest>` -> `/api/<rest>` (or `/healthz` directly)
 /// and attach `EmbeddedAuthPrincipal` for authenticated Lux sessions/API keys.
+///
+/// Note: Intentionally omits an inner `CompressionLayer` because Lux's outer HTTP router already
+/// applies response compression (avoiding double-gzip overhead and broken ETag/Content-Length).
 pub fn build_embedded_api_router(state: AppState) -> Router {
-    let compression_predicate = DefaultPredicate::new()
-        .and(NotForContentType::new("text/event-stream"))
-        .and(NotForContentType::new("video/"))
-        .and(NotForContentType::new("audio/"));
-
     build_management_routes(&state)
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             shutdown_aware_sse_middleware,
         ))
-        .layer(
-            CompressionLayer::new()
-                .gzip(true)
-                .compress_when(compression_predicate),
-        )
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(middleware::from_fn(embedded_cors_middleware))
         .with_state(state)

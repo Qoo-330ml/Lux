@@ -465,6 +465,8 @@ impl ScanJobService {
                         )
                         .await?,
                 );
+                self.apply_strm_ingest_hints_for_paths(root, &inserted_paths)
+                    .await;
                 let targets_changed = self
                     .database
                     .record_scan_job_targets(&job.id, &root.id, &inserted_paths, "CHANGED")
@@ -522,6 +524,8 @@ impl ScanJobService {
                         )
                         .await?,
                 );
+                self.apply_strm_ingest_hints_for_paths(root, &inserted_paths)
+                    .await;
                 let targets_changed = self
                     .database
                     .record_scan_job_targets(&job.id, &root.id, &inserted_paths, "CHANGED")
@@ -656,6 +660,8 @@ impl ScanJobService {
             || report.created_items > 0
             || report.created_sources > 0
         {
+            self.apply_strm_ingest_hints_for_paths(root, std::slice::from_ref(&relative_path))
+                .await;
             let targets_changed = self
                 .database
                 .record_scan_job_targets(&job.id, &root.id, &[relative_path], "CHANGED")
@@ -665,6 +671,68 @@ impl ScanJobService {
             }
         }
         Ok(report.created_items)
+    }
+
+    async fn apply_strm_ingest_hints_for_paths(
+        &self,
+        root: &StoredLibraryRoot,
+        relative_paths: &[String],
+    ) {
+        for relative_path in relative_paths {
+            if !Path::new(relative_path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+            {
+                continue;
+            }
+            let canonical_full = Path::new(&root.canonical_path)
+                .join(relative_path)
+                .to_string_lossy()
+                .into_owned();
+            let hint = self.strm_ingest_hints.get(&canonical_full).or_else(|| {
+                let display_full = Path::new(&root.display_path)
+                    .join(relative_path)
+                    .to_string_lossy()
+                    .into_owned();
+                self.strm_ingest_hints.get(&display_full)
+            });
+            let Some(hint) = hint else {
+                continue;
+            };
+            let update = crate::storage::StrmIngestHintUpdate {
+                sha1: (!hint.sha1.trim().is_empty()).then_some(hint.sha1.as_str()),
+                file_size: (hint.file_size > 0).then_some(hint.file_size),
+                container_ext: (!hint.container_ext.trim().is_empty())
+                    .then_some(hint.container_ext.as_str()),
+                tmdb_id: hint.tmdb_id,
+                imdb_id: hint.imdb_id.as_deref(),
+            };
+            match self
+                .database
+                .apply_strm_ingest_hint_and_clone_probe(&root.id, relative_path, &update)
+                .await
+            {
+                Ok(res) if res.cloned_probe || res.seeded_provider_ids => {
+                    tracing::debug!(
+                        root_id = %root.id,
+                        relative_path = %relative_path,
+                        cloned_probe = res.cloned_probe,
+                        seeded_provider_ids = res.seeded_provider_ids,
+                        "applied embedded Hexgate STRM ingest hint"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        root_id = %root.id,
+                        relative_path = %relative_path,
+                        error = %err,
+                        "best-effort STRM ingest hint application failed"
+                    );
+                }
+            }
+        }
     }
 
     async fn process_incremental_sidecar_file(

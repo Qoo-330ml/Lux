@@ -810,13 +810,40 @@ pub(in super::super) async fn handle_emby_playback_event(
                 );
             }
             if let Some(hexgate) = state.hexgate() {
+                let external_url = if state_name == "STOPPED"
+                    && request.position_ticks > 0
+                    && request.position_ticks < 150_000_000
+                {
+                    state
+                        .catalog()
+                        .find_item(
+                            AccessPrincipal::new(user.id, user.is_admin),
+                            &internal_item_id,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|item| {
+                            media_source_id
+                                .as_deref()
+                                .and_then(|sid| item.media_sources.iter().find(|s| s.id == sid))
+                                .or_else(|| item.media_sources.iter().find(|s| s.is_default))
+                                .or_else(|| item.media_sources.first())
+                                .and_then(|s| s.external_url.clone())
+                        })
+                } else {
+                    None
+                };
                 crate::application::hexgate_bridges::record_lux_playback_event_to_hexgate(
                     hexgate,
                     &user.id.to_string(),
                     &internal_item_id,
                     &play_session_id,
                     activity_remote_ip.unwrap_or(""),
+                    client_user_agent(&headers).unwrap_or(""),
                     state_name,
+                    request.position_ticks,
+                    external_url.as_deref(),
                 )
                 .await;
             }

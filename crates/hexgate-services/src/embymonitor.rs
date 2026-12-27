@@ -20,6 +20,7 @@ use dashmap::DashMap;
 use hexgate_core::config::{
     normalize_monitor_risk_action, ClientControlRule, EmbyConfig, EmbyMonitorConfig,
 };
+use hexgate_core::host_bridges::{HostActivePlaybackSession, HostUserProvisioningBridge};
 use hexgate_core::{HexError, Result};
 use hexgate_db::{
     EmbyPlaybackSessionRow as DbPlaybackSessionRow, EmbyRiskEventRow as DbRiskEventRow,
@@ -31,7 +32,7 @@ use sqlx::FromRow;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::emby_client::{EmbyHttpClient, EmbyRawSession, StopSessionResult};
+use crate::emby_client::{EmbyHttpClient, EmbyRawSession, StopSessionAttempt, StopSessionResult};
 use crate::iplocation::IpLocationService;
 
 const USER_HANDLED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
@@ -243,11 +244,40 @@ pub struct EmbyMonitorService {
     session_ttl: Duration,
     monitor_cfg: Arc<RwLock<EmbyMonitorConfig>>,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    host_users: Arc<RwLock<Option<Arc<dyn HostUserProvisioningBridge>>>>,
     iplocation: Arc<RwLock<Option<IpLocationService>>>,
     handled_users: Arc<DashMap<String, Instant>>,
     handled_risks: Arc<DashMap<String, Instant>>,
     stop_verify_delay: Duration,
     running: Arc<AtomicBool>,
+}
+
+fn host_session_to_raw(s: HostActivePlaybackSession) -> EmbyRawSession {
+    let has_now_playing = s
+        .item_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    EmbyRawSession {
+        id: s.session_id,
+        user_id: s.user_id,
+        user_name: s.user_name,
+        client: s.client_name,
+        device_name: s.device_name,
+        remote_end_point: s.remote_ip,
+        now_playing_item_id: s.item_id.unwrap_or_default(),
+        now_playing_item_name: s.item_name.unwrap_or_default(),
+        now_playing_series_name: s.series_name.unwrap_or_default(),
+        now_playing_season: i64::from(s.season_number.unwrap_or(0)),
+        now_playing_episode: i64::from(s.episode_number.unwrap_or(0)),
+        now_playing_path: String::new(),
+        position_ticks: s.position_ticks.unwrap_or(0),
+        runtime_ticks: s.duration_ticks.unwrap_or(0),
+        has_now_playing,
+        play_method: s.play_method.unwrap_or_default(),
+        now_playing_item_type: s.item_type.unwrap_or_default(),
+        now_playing_series_id: String::new(),
+        now_playing_primary_image_tag: String::new(),
+    }
 }
 
 impl EmbyMonitorService {
@@ -258,6 +288,7 @@ impl EmbyMonitorService {
             session_ttl: Duration::from_secs(180),
             monitor_cfg: Arc::new(RwLock::new(EmbyMonitorConfig::default())),
             emby_cfg: Arc::new(RwLock::new(None)),
+            host_users: Arc::new(RwLock::new(None)),
             iplocation: Arc::new(RwLock::new(None)),
             handled_users: Arc::new(DashMap::new()),
             handled_risks: Arc::new(DashMap::new()),
@@ -359,6 +390,20 @@ impl EmbyMonitorService {
         }
     }
 
+    pub fn set_host_users(&self, bridge: Option<Arc<dyn HostUserProvisioningBridge>>) {
+        if let Ok(mut g) = self.host_users.write() {
+            *g = bridge;
+        }
+    }
+
+    fn host_users(&self) -> Option<Arc<dyn HostUserProvisioningBridge>> {
+        self.host_users.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn has_host_users(&self) -> bool {
+        self.host_users().is_some()
+    }
+
     pub fn set_iplocation(&self, svc: Option<IpLocationService>) {
         if let Ok(mut g) = self.iplocation.write() {
             *g = svc;
@@ -441,7 +486,13 @@ impl EmbyMonitorService {
             "audit" => ("audit", "audited".to_owned()),
             "stop_session" => {
                 let mut outcome = "stopped".to_owned();
-                if let Some(client) = self.build_emby_client() {
+                if let Some(host) = self.host_users() {
+                    match host.stop_playback_session(session_id, detail).await {
+                        Ok(true) => outcome = "stopped_verified:lux_host".to_owned(),
+                        Ok(false) => outcome = "stop_unverified:lux_host".to_owned(),
+                        Err(err) => outcome = format!("stop_error:{err}"),
+                    }
+                } else if let Some(client) = self.build_emby_client() {
                     match client.stop_session_verified(session_id).await {
                         Ok(res) if res.verified => {
                             let step = res
@@ -469,7 +520,15 @@ impl EmbyMonitorService {
             }
             "disable_user" => {
                 let mut outcome = "disabled".to_owned();
-                if let Some(client) = self.build_emby_client() {
+                if let Some(host) = self.host_users() {
+                    if let Err(err) = host
+                        .set_user_enabled(user_id, false, &format!("risk:{rule_type}: {detail}"))
+                        .await
+                    {
+                        outcome = format!("disable_host_error:{err}");
+                    }
+                    let _ = host.stop_playback_session(session_id, detail).await;
+                } else if let Some(client) = self.build_emby_client() {
                     if let Err(err) = client.set_user_disabled(user_id, true).await {
                         outcome = format!("disable_emby_error:{err}");
                     }
@@ -1021,14 +1080,23 @@ impl EmbyMonitorService {
         Ok(alerts)
     }
 
-    /// Poll live sessions from the configured Emby server once, updating active rows idempotently,
-    /// closing sessions that stopped playing (backfilling duration), and enforcing all policies.
+    /// Poll live sessions from Lux's in-process host bridge (preferred when embedded) or the
+    /// configured Emby server once, updating active rows idempotently, closing sessions that
+    /// stopped playing (backfilling duration), and enforcing all policies.
     pub async fn poll_sessions_once(&self) -> Result<PollSessionsSummary> {
-        let client = self
-            .build_emby_client()
-            .ok_or_else(|| HexError::Config("emby url/api_key not configured".into()))?;
         let cfg = self.monitor_config();
-        let raw_sessions = client.list_sessions().await?;
+        let raw_sessions = if let Some(host) = self.host_users() {
+            host.list_active_playback_sessions()
+                .await?
+                .into_iter()
+                .map(host_session_to_raw)
+                .collect::<Vec<_>>()
+        } else {
+            let client = self
+                .build_emby_client()
+                .ok_or_else(|| HexError::Config("emby url/api_key not configured".into()))?;
+            client.list_sessions().await?
+        };
         self.process_polled_sessions(&raw_sessions, &cfg).await
     }
 
@@ -1210,8 +1278,25 @@ impl EmbyMonitorService {
     }
 
     /// 4-step verified Emby session stop (`Playing/Stop` -> `Command/Stop` -> `Command{"Name":"Stop"}` -> `Logout`)
-    /// plus persisting session end in local SQLite.
+    /// or direct in-process Lux host session termination, plus persisting session end in local SQLite.
     pub async fn stop_session_verified(&self, session_id: &str) -> Result<StopSessionResult> {
+        if let Some(host) = self.host_users() {
+            let stopped = host
+                .stop_playback_session(session_id, "admin_stop_session")
+                .await?;
+            let _ = self.stop_session_and_persist(session_id).await;
+            return Ok(StopSessionResult {
+                ok: stopped,
+                verified: stopped,
+                session_stopped: stopped,
+                attempts: vec![StopSessionAttempt {
+                    method: "lux_host_bridge".to_owned(),
+                    ok: stopped,
+                    status: if stopped { "200" } else { "404" }.to_owned(),
+                    error: String::new(),
+                }],
+            });
+        }
         let client = self
             .build_emby_client()
             .ok_or_else(|| HexError::Config("emby url/api_key not configured".into()))?;
@@ -1533,7 +1618,15 @@ impl EmbyMonitorService {
     }
 
     pub async fn set_user_disabled(&self, emby_user_id: &str, disabled: bool) -> Result<()> {
-        if let Some(client) = self.build_emby_client() {
+        if let Some(host) = self.host_users() {
+            let reason = if disabled {
+                "disabled by admin"
+            } else {
+                "enabled by admin"
+            };
+            host.set_user_enabled(emby_user_id, !disabled, reason)
+                .await?;
+        } else if let Some(client) = self.build_emby_client() {
             client.set_user_disabled(emby_user_id, disabled).await?;
         }
         let now = Utc::now().to_rfc3339();
@@ -1767,13 +1860,31 @@ impl EmbyMonitorService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        let client = self.build_emby_client();
+        let host = self.host_users();
+        let client = if host.is_none() {
+            self.build_emby_client()
+        } else {
+            None
+        };
         let now = Utc::now().to_rfc3339();
         let ban_message = format!("disabled by admin group: {group_id}");
         let mut updated = 0u64;
 
         for (uid,) in &members {
-            if let Some(ref emby) = client
+            if let Some(ref host_bridge) = host {
+                if let Err(err) = host_bridge
+                    .set_user_enabled(uid, !disabled, &ban_message)
+                    .await
+                {
+                    warn!(
+                        user_id = %uid,
+                        group_id = %group_id,
+                        error = %err,
+                        "failed to sync Lux host user enabled state for group member"
+                    );
+                    continue;
+                }
+            } else if let Some(ref emby) = client
                 && let Err(err) = emby.set_user_disabled(uid, disabled).await
             {
                 warn!(

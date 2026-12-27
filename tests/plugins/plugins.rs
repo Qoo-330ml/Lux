@@ -408,7 +408,7 @@ async fn admin_can_install_tmdb_and_select_it_for_a_library()
     assert_eq!(managed.status(), reqwest::StatusCode::OK);
     let managed_body: Value = managed.json().await?;
     let managed_tmdb = plugin_by_id(&managed_body, "org.lux.tmdb");
-    assert_eq!(managed_body["total"], 1);
+    assert_eq!(managed_body["total"], 2);
     assert_eq!(managed_tmdb["id"], "org.lux.tmdb");
 
     let created = client
@@ -608,9 +608,10 @@ async fn admin_can_disable_an_installed_plugin_without_removing_it()
         .await?;
     assert_eq!(managed.status(), reqwest::StatusCode::OK);
     let managed_body: Value = managed.json().await?;
-    assert_eq!(managed_body["total"], 1);
-    assert_eq!(managed_body["plugins"][0]["installed"], true);
-    assert_eq!(managed_body["plugins"][0]["enabled"], false);
+    let managed_tmdb = plugin_by_id(&managed_body, "org.lux.tmdb");
+    assert_eq!(managed_body["total"], 2);
+    assert_eq!(managed_tmdb["installed"], true);
+    assert_eq!(managed_tmdb["enabled"], false);
 
     let rejected = client
         .post(format!("{base_url}/api/v1/admin/libraries"))
@@ -733,7 +734,12 @@ async fn admin_can_uninstall_an_installed_plugin_and_remove_its_package()
         .await?;
     assert_eq!(managed.status(), reqwest::StatusCode::OK);
     let managed_body: Value = managed.json().await?;
-    assert_eq!(managed_body["total"], 0);
+    assert_eq!(managed_body["total"], 1);
+    assert!(
+        managed_body["plugins"]
+            .as_array()
+            .is_some_and(|plugins| plugins.iter().all(|plugin| plugin["id"] != "org.lux.tmdb"))
+    );
 
     server.abort();
     Ok(())
@@ -1201,6 +1207,97 @@ async fn emby_route_plugin_is_only_exposed_when_installed_and_enabled()
             "{prefix}"
         );
     }
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn builtin_strm_media_info_plugin_api_exposes_flags_blocks_uninstall_and_supports_toggle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = temp_dir.path().join("config");
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir,
+    };
+    let (base_url, server) = start_server(config).await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let (cookies, csrf) = admin_session(&client, &base_url).await?;
+
+    let installed: Value = client
+        .get(format!("{base_url}/api/v1/admin/plugins/installed"))
+        .header(COOKIE, &cookies)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let builtin = installed["plugins"]
+        .as_array()
+        .and_then(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin["id"] == "org.lux.strm-media-info")
+        })
+        .ok_or("built-in org.lux.strm-media-info missing from installed list")?;
+    assert_eq!(builtin["installed"], true);
+    assert_eq!(builtin["enabled"], true);
+    assert_eq!(builtin["builtin"], true);
+    assert_eq!(builtin["uninstallable"], false);
+    assert_eq!(builtin["updateAvailable"], false);
+
+    let delete_resp = client
+        .delete(format!(
+            "{base_url}/api/v1/admin/plugins/org.lux.strm-media-info"
+        ))
+        .header(COOKIE, &cookies)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(delete_resp.status(), reqwest::StatusCode::CONFLICT);
+    let delete_body: Value = delete_resp.json().await?;
+    assert!(
+        delete_body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("内置插件不可卸载"),
+        "unexpected conflict error payload: {delete_body}"
+    );
+
+    let disable_resp: Value = client
+        .patch(format!(
+            "{base_url}/api/v1/admin/plugins/org.lux.strm-media-info/enabled"
+        ))
+        .header(COOKIE, &cookies)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"enabled": false}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(disable_resp["plugin"]["enabled"], false);
+    assert_eq!(disable_resp["plugin"]["builtin"], true);
+    assert_eq!(disable_resp["plugin"]["uninstallable"], false);
+
+    let enable_resp: Value = client
+        .patch(format!(
+            "{base_url}/api/v1/admin/plugins/org.lux.strm-media-info/enabled"
+        ))
+        .header(COOKIE, &cookies)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(enable_resp["plugin"]["enabled"], true);
+    assert_eq!(enable_resp["plugin"]["builtin"], true);
 
     server.abort();
     Ok(())

@@ -257,6 +257,7 @@ pub struct WebhookService {
     secret_lock: Arc<Mutex<()>>,
     server_id: String,
     plugins: Option<PluginService>,
+    hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
     worker: super::background_loop::BackgroundLoopHandle,
     /// Wakes the delivery worker as soon as [`Self::publish`] commits a delivery row.
     delivery_notify: Arc<tokio::sync::Notify>,
@@ -296,11 +297,21 @@ impl WebhookService {
             secret_lock: Arc::new(Mutex::new(())),
             server_id,
             plugins: None,
+            hexgate: Arc::new(std::sync::RwLock::new(None)),
             worker: super::background_loop::BackgroundLoopHandle::empty(),
             delivery_notify: Arc::new(tokio::sync::Notify::new()),
             http_clients: WebhookHttpClients::default(),
             enabled_destinations_cache: Arc::new(RwLock::new(EnabledDestinationsCache::default())),
         })
+    }
+
+    pub(crate) fn set_hexgate(
+        &self,
+        hexgate: Option<crate::application::hexgate::EmbeddedHexgateHandle>,
+    ) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
+        }
     }
 
     async fn invalidate_enabled_destinations_cache(&self) {
@@ -900,17 +911,58 @@ impl WebhookService {
             audience,
             WebhookDeliveryAudience::All | WebhookDeliveryAudience::NonEmbyOnly
         ) && (any_inserted || destination_groups_was_empty)
-            && let Some(plugins) = self.plugins.as_ref()
-            && plugins.has_event_subscribers(event_name).await
         {
-            plugins.dispatch_event_async(
-                event_name,
-                first_event_id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
-                occurred_at,
-                data,
-            );
+            let dispatch_event_id = first_event_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            if let Some(hexgate) = self.hexgate.read().ok().and_then(|guard| guard.clone())
+                && let Ok(rendered) = payloads::build_event_payload(
+                    &self.server_id,
+                    &dispatch_event_id,
+                    event_type,
+                    occurred_at,
+                    data.clone(),
+                )
+            {
+                let title = rendered
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(event_name)
+                    .to_owned();
+                let content = rendered
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(event_name)
+                    .to_owned();
+                let event_type_owned = event_name.to_owned();
+                tokio::spawn(async move {
+                    let payload = hexgate_server::hexgate_services::RichNotificationPayload::new(
+                        title, content,
+                    )
+                    .with_event_type(event_type_owned);
+                    if let Err(err) = hexgate
+                        .state()
+                        .services
+                        .notifications
+                        .send_rich_notification(&payload)
+                        .await
+                    {
+                        tracing::debug!(
+                            error = %err,
+                            "forwarding Lux notification event to Hexgate NotificationService failed"
+                        );
+                    }
+                });
+            }
+            if let Some(plugins) = self.plugins.as_ref()
+                && plugins.has_event_subscribers(event_name).await
+            {
+                plugins.dispatch_event_async(event_name, dispatch_event_id, occurred_at, data);
+            }
         }
         Ok(first_event_id)
     }

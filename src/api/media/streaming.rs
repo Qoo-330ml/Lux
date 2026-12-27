@@ -214,6 +214,103 @@ pub(in super::super) async fn lux_stream(
     .await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in super::super) struct ExternalPlayUrlResponse {
+    pub(in super::super) url: String,
+    pub(in super::super) expires_at: i64,
+}
+
+/// Issues a short-lived, cookie-free signed direct playback URL (`POST /api/v1/items/{item_id}/external-play-url`)
+/// so external players (Infuse / IINA / MPV / PotPlayer / VLC) can stream local files and
+/// `hexgate://` STRM items without browser cookies while honoring Lux auth, ACL, and expiry rules.
+pub(in super::super) async fn lux_external_play_url(
+    WebUser(user): WebUser,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<LuxStreamQuery>,
+    State(state): State<ReadyAppState>,
+) -> JsonResult<ExternalPlayUrlResponse> {
+    let source = state
+        .access()
+        .authorized_playback_source(
+            AccessPrincipal::new(user.id, user.is_admin),
+            &item_id,
+            query.source_id.as_deref(),
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let now = current_unix_timestamp();
+    let expires_at = now.saturating_add(4 * 60 * 60);
+    let play_session_id = Uuid::new_v4().simple().to_string();
+    let device_id = format!("lux-ext-{play_session_id}");
+    let client_ip = request_access_ip(&headers, state.core())
+        .await
+        .ok()
+        .flatten();
+    let device = crate::auth::emby::EmbyDeviceInfo {
+        client: "Lux External Player".to_owned(),
+        device: "External".to_owned(),
+        device_id: device_id.clone(),
+        version: "1".to_owned(),
+        user_id: None,
+    };
+    let public_item_id = super::emby_catalog::emby_public_id(&item_id);
+    let token = state
+        .emby_auth()
+        .issue_playback_token(
+            &user,
+            &public_item_id,
+            &play_session_id,
+            &device,
+            expires_at,
+            client_ip,
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let url = super::emby_catalog::emby_signed_direct_stream_url_parts(
+        state.web_playback(),
+        &item_id,
+        super::emby_catalog::EmbyStreamSourceParts {
+            id: &source.source_id,
+            kind: &source.source_kind,
+            container: source.container.as_deref(),
+        },
+        &user,
+        &play_session_id,
+        expires_at,
+        Some(&token),
+        &device_id,
+    )
+    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    if state
+        .web_playback()
+        .register_emby_direct_playback_ticket(
+            &user.id.to_string(),
+            &play_session_id,
+            Some(&device_id),
+            Some("Lux External Player"),
+            expires_at,
+            now,
+        )
+        .await
+        .is_err()
+    {
+        let _ = state
+            .emby_auth()
+            .revoke_playback_tokens(&play_session_id)
+            .await;
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+    }
+
+    Ok(Json(ExternalPlayUrlResponse { url, expires_at }))
+}
+
 pub(in super::super) async fn lux_download(
     WebUser(user): WebUser,
     headers: HeaderMap,
@@ -235,8 +332,15 @@ pub(in super::super) async fn lux_download(
     if !user.can_download {
         return Err(StatusCode::FORBIDDEN.into());
     }
-    if let Some(response) =
-        strm_download_redirect(&state, &source, &headers, &method, &user.id.to_string()).await
+    if let Some(response) = strm_download_redirect(
+        &state,
+        &source,
+        &headers,
+        &method,
+        AccessPrincipal::new(user.id, user.is_admin),
+        &user.username_normalized,
+    )
+    .await
     {
         return Ok(response);
     }
@@ -729,14 +833,8 @@ pub(in super::super) async fn emby_download(
     if !auth_principal.can_download() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(response) = strm_download_redirect(
-        &state,
-        &source,
-        &headers,
-        &method,
-        &principal.user_id_string(),
-    )
-    .await
+    if let Some(response) =
+        strm_download_redirect(&state, &source, &headers, &method, principal, "").await
     {
         return response;
     }
@@ -758,7 +856,8 @@ async fn strm_download_redirect(
     source: &crate::storage::StoredPlaybackSource,
     headers: &HeaderMap,
     method: &Method,
-    user_id: &str,
+    principal: AccessPrincipal,
+    user_name: &str,
 ) -> Option<Response> {
     if source.source_kind != "STRM_URL" {
         return None;
@@ -768,19 +867,33 @@ async fn strm_download_redirect(
     };
     match classify_strm_target(external_url).kind {
         StrmTargetKind::Url => {
-            if let Some(hexgate) = state.hexgate()
-                && let Some(response) = hexgate_server::redirect302::resolve_embedded_strm_response(
-                    hexgate.state(),
-                    external_url,
-                    method,
-                    headers,
-                    "",
-                    user_id,
-                    "",
-                )
-                .await
-            {
-                return Some(response);
+            if let Some(hexgate) = state.hexgate() {
+                let effective_ip = request_access_ip(headers, state.core())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default();
+                let ctx = hexgate_server::redirect302::EmbeddedPlaybackContext {
+                    effective_ip,
+                    user_id: principal.user_id_string(),
+                    user_name: user_name.to_owned(),
+                    is_admin: principal.is_admin,
+                    is_disabled: false,
+                    emby_group_id: String::new(),
+                };
+                if let Some(response) =
+                    hexgate_server::redirect302::resolve_embedded_strm_response_with_context(
+                        hexgate.state(),
+                        external_url,
+                        method,
+                        headers,
+                        &ctx,
+                    )
+                    .await
+                {
+                    return Some(response);
+                }
             }
             Some(redirect_emby_strm_playback(external_url))
         }
@@ -925,29 +1038,42 @@ async fn serve_media_file_internal(
         };
         match classify_strm_target(&external_url).kind {
             StrmTargetKind::Url => {
-                if let Some(hexgate) = state.hexgate()
-                    && let Some(response) =
-                        hexgate_server::redirect302::resolve_embedded_strm_response(
+                if let Some(hexgate) = state.hexgate() {
+                    let effective_ip = request_access_ip(headers, state.core())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_default();
+                    let ctx = hexgate_server::redirect302::EmbeddedPlaybackContext {
+                        effective_ip,
+                        user_id: principal.user_id_string(),
+                        user_name: String::new(),
+                        is_admin: principal.is_admin,
+                        is_disabled: false,
+                        emby_group_id: String::new(),
+                    };
+                    if let Some(response) =
+                        hexgate_server::redirect302::resolve_embedded_strm_response_with_context(
                             hexgate.state(),
                             &external_url,
                             method,
                             headers,
-                            "",
-                            &principal.user_id_string(),
-                            "",
+                            &ctx,
                         )
                         .await
-                {
-                    return admit_emby_media_response(
-                        headers,
-                        state,
-                        principal,
-                        method,
-                        request.play_session_id,
-                        response,
-                        playback_probe_source,
-                    )
-                    .await;
+                    {
+                        return admit_emby_media_response(
+                            headers,
+                            state,
+                            principal,
+                            method,
+                            request.play_session_id,
+                            response,
+                            playback_probe_source,
+                        )
+                        .await;
+                    }
                 }
                 if request.pass_through_external_url {
                     // Do not consume a load-balanced redirect with Lux's
@@ -2132,6 +2258,69 @@ pub(in super::super) async fn serve_subtitle(
         Ok(true) => {}
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+    if stream_index >= crate::application::hexgate_bridges::CLOUD_SUBTITLE_INDEX_BASE {
+        let Some(hexgate) = state.hexgate() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Ok(Some(item)) = state.catalog().find_item(principal, item_id).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let source = media_source_id
+            .and_then(|sid| item.media_sources.iter().find(|s| s.id == sid))
+            .or_else(|| item.media_sources.iter().find(|s| s.is_default))
+            .or_else(|| item.media_sources.first());
+        let Some(external_url) = source.and_then(|s| s.external_url.as_deref()) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let payload = match crate::application::hexgate_bridges::fetch_cloud_subtitle_bytes(
+            hexgate,
+            external_url,
+            stream_index,
+        )
+        .await
+        {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(error) => {
+                tracing::warn!(
+                    item_id = %item_id,
+                    stream_index,
+                    error = %error,
+                    "cloud subtitle on-demand fetch failed"
+                );
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        };
+        if if_none_match_matches(headers, &payload.etag) {
+            let mut response = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header("ETag", &payload.etag)
+                .header("Cache-Control", "private, max-age=300");
+            if let Some(language) = payload.language {
+                response = response.header("Content-Language", language);
+            }
+            return response
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        let mut response = Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", payload.content_type)
+            .header("Content-Length", payload.bytes.len())
+            .header("ETag", &payload.etag)
+            .header("Cache-Control", "private, max-age=300");
+        if let Some(language) = payload.language {
+            response = response.header("Content-Language", language);
+        }
+        let body = if method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(Bytes::from_owner(payload.bytes))
+        };
+        return response
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let subtitle = match state
         .catalog()

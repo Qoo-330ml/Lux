@@ -107,6 +107,10 @@ pub struct LocalOrganizerOptions {
     /// Optional 3-coordinate `download_episode_plans.plan_key` for per-file selection & remap.
     #[serde(default)]
     pub plan_key: Option<String>,
+    /// When true (default in embedded Lux mode), skip Hexgate's duplicate NFO/poster download
+    /// because Lux natively scrapes metadata and artwork using the ingested TMDB/IMDb hints.
+    #[serde(default)]
+    pub skip_metadata_scrape: bool,
 }
 
 impl Default for LocalOrganizerOptions {
@@ -122,6 +126,7 @@ impl Default for LocalOrganizerOptions {
             custom_video_exts: Vec::new(),
             custom_subtitle_exts: Vec::new(),
             plan_key: None,
+            skip_metadata_scrape: false,
         }
     }
 }
@@ -956,6 +961,7 @@ impl LocalOrganizer {
                     .await;
 
                     if task.metadata.enabled
+                        && !opts.skip_metadata_scrape
                         && let Some(ref m) = tmdb_match
                     {
                         let _ = self
@@ -1402,6 +1408,7 @@ impl LocalOrganizer {
                         .await;
 
                         if task.metadata.enabled
+                            && !opts.skip_metadata_scrape
                             && let Some(ref m) = tmdb_match
                         {
                             let _ = self

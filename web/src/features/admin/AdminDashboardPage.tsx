@@ -24,6 +24,21 @@ export function AdminDashboardPage() {
       ? queryRefreshIntervals.liveDashboardConnected
       : queryRefreshIntervals.liveDashboard,
   });
+  const hexgateHealth = useQuery({
+    queryKey: ["admin", "hexgate", "dashboard-summary"],
+    queryFn: async () => {
+      const response = await fetch("/api/hex/dashboard", { credentials: "same-origin" });
+      if (!response.ok) return null;
+      return response.json() as Promise<{
+        accounts?: { total?: number; online?: number };
+        subscriptions?: { active?: number; total?: number };
+        strm?: { tasks?: number; running?: boolean };
+        stats?: { movies?: number; episodes?: number; added_last_7_days?: number };
+      }>;
+    },
+    staleTime: 30_000,
+    retry: false,
+  });
   const [serverName, setServerName] = useState<string | null>(null);
   const [nameEditorOpen, setNameEditorOpen] = useState(false);
   const [draftServerName, setDraftServerName] = useState("");
@@ -233,6 +248,55 @@ export function AdminDashboardPage() {
         <div className="lux-admin-monitor-heading"><div><h2 id="now-playing-heading">正在播放</h2><p>实时查看每个账户的播放状态、播放方式和输出轨道。</p></div><span className="lux-admin-monitor-count">{nowPlaying.length} 个会话</span></div>
         <AdminDashboardNowPlaying sessions={nowPlaying} />
       </section>
+
+      {hexgateHealth.data ? (
+        <section className="lux-admin-dashboard-monitor-section" aria-labelledby="hexgate-pipeline-heading">
+          <div className="lux-admin-monitor-heading">
+            <div>
+              <h2 id="hexgate-pipeline-heading">云盘与自动化管线</h2>
+              <p>内置 Hexgate 115 号池、自动追更订阅与 STRM 实时入库状态。</p>
+            </div>
+            <div className="lux-admin-monitor-heading-actions">
+              <Link className="lux-admin-monitor-link" to="/admin/hexgate">
+                打开云盘与管线面板
+                <ArrowUpRight size={13} aria-hidden="true" />
+              </Link>
+            </div>
+          </div>
+          <div className="lux-kpi-grid" aria-label="云盘与管线健康指标">
+            <div className="lux-kpi-card">
+              <span className="lux-kpi-label">115 账号池</span>
+              <strong className="lux-kpi-value lux-admin-overview-metric-value">
+                {formatCount(hexgateHealth.data.accounts?.online ?? 0)} / {formatCount(hexgateHealth.data.accounts?.total ?? 0)}
+              </strong>
+              <span className="lux-kpi-sub">在线 / 已配置账号</span>
+            </div>
+            <div className="lux-kpi-card">
+              <span className="lux-kpi-label">自动订阅</span>
+              <strong className="lux-kpi-value lux-admin-overview-metric-value">
+                {formatCount(hexgateHealth.data.subscriptions?.active ?? 0)}
+              </strong>
+              <span className="lux-kpi-sub">共 {formatCount(hexgateHealth.data.subscriptions?.total ?? 0)} 项订阅任务</span>
+            </div>
+            <div className="lux-kpi-card">
+              <span className="lux-kpi-label">STRM 任务</span>
+              <strong className="lux-kpi-value lux-admin-overview-metric-value">
+                {formatCount(hexgateHealth.data.strm?.tasks ?? 0)}
+              </strong>
+              <span className="lux-kpi-sub">
+                {hexgateHealth.data.strm?.running ? "正在同步生成中…" : "进程内增量联动已就绪"}
+              </span>
+            </div>
+            <div className="lux-kpi-card">
+              <span className="lux-kpi-label">近 7 天新增</span>
+              <strong className="lux-kpi-value lux-admin-overview-metric-value">
+                {formatCount(hexgateHealth.data.stats?.added_last_7_days ?? 0)}
+              </strong>
+              <span className="lux-kpi-sub">已直连 Lux 媒体库统计</span>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="lux-admin-dashboard-monitor-section lux-admin-activity-section" aria-labelledby="activity-heading">
         <div className="lux-admin-monitor-heading">

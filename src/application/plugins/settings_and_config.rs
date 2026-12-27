@@ -251,9 +251,13 @@ impl PluginService {
         plugin: &DiscoveredPlugin,
     ) -> Result<MediaInfoSettings, PluginServiceError> {
         let fields = self.config_fields_for_plugin(plugin).await?;
-        let values = merge_default_config_values(
+        let values = normalize_plugin_config_for_fields(
+            plugin,
             &fields,
-            self.read_plugin_config(&plugin.manifest.id).await?,
+            merge_default_config_values(
+                &fields,
+                self.read_plugin_config(&plugin.manifest.id).await?,
+            ),
         );
         let values = validate_config_values(&fields, &values)?;
         let declares_field = |key: &str| fields.iter().any(|field| field.key == key);
@@ -516,8 +520,8 @@ impl PluginService {
                 .map(|task| task.task_type.clone())
                 .collect::<Vec<_>>();
             let status = installation_statuses.get(plugin_id).copied();
-            let installed = status.is_some();
-            let enabled = status == Some(true);
+            let (installed, enabled) =
+                effective_plugin_installation_state(plugin.is_builtin(), status);
             if !installed {
                 self.database
                     .disable_plugin_scheduled_tasks(plugin_id, &task_types)
@@ -982,6 +986,17 @@ pub(super) fn normalize_plugin_config_for_fields(
     values: Map<String, Value>,
 ) -> Map<String, Value> {
     let mut values = normalize_plugin_config(&plugin.manifest.id, values);
+    if plugin.is_builtin() && plugin.manifest.id == MEDIA_INFO_PLUGIN_ID {
+        let allowed_keys = fields
+            .iter()
+            .map(|field| field.key.as_str())
+            .collect::<HashSet<_>>();
+        for legacy_key in ["thumbnailEnabled", "thumbnailPositionPercent"] {
+            if !allowed_keys.contains(legacy_key) {
+                values.remove(legacy_key);
+            }
+        }
+    }
     if plugin.manifest.id == TMDB_PLUGIN_ID {
         normalize_tmdb_language_values(&mut values, fields);
     }

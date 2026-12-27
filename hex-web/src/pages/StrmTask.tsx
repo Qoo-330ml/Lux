@@ -17,7 +17,7 @@ import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import LifeEventsCard from "./strm/LifeEventsCard"
 import { useToast } from "@/lib/toast"
-import { apiFetch, hexRoute, isUnifiedLuxSpa } from "@/lib/utils"
+import { apiFetch, hexRoute, isEmbeddedInLux, isUnifiedLuxSpa } from "@/lib/utils"
 import {
   type ConfigData,
   type StrmTask,
@@ -75,6 +75,8 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
   const [loaded, setLoaded] = useState(false)
   const [configResetKey, setConfigResetKey] = useState(0)
   const [strmMissing, setStrmMissing] = useState<string[]>([])
+  const [luxLibraryRoots, setLuxLibraryRoots] = useState<string[]>([])
+  const inEmbeddedLux = isEmbeddedInLux()
 
   const folderBrowseDisabledReason = hasActiveCloudStorage(config)
     ? ""
@@ -114,6 +116,26 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
       })
       .catch(() => undefined)
   }, [loaded])
+
+  useEffect(() => {
+    if (!inEmbeddedLux) return
+    fetch("/api/v1/admin/libraries", { credentials: "same-origin" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        const libs = Array.isArray(data?.libraries) ? data.libraries : []
+        const roots: string[] = []
+        for (const lib of libs) {
+          if (Array.isArray(lib?.roots)) {
+            for (const root of lib.roots) {
+              const p = String(root?.canonicalPath || root?.displayPath || "").trim().replace(/\/+$/, "")
+              if (p) roots.push(p)
+            }
+          }
+        }
+        setLuxLibraryRoots(roots)
+      })
+      .catch(() => undefined)
+  }, [inEmbeddedLux])
 
   const fetchStrmStatus = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -323,11 +345,29 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                           {task.cron_expr || "定时"}
                         </Badge>
                       )}
-                      {task.redirect_port && task.redirect_port !== 2083 && (
+                      {!inEmbeddedLux && task.redirect_port && task.redirect_port !== 2083 && (
                         <Badge variant="outline" className="font-mono">
                           :{task.redirect_port}
                         </Badge>
                       )}
+                      {inEmbeddedLux && (() => {
+                        const normalizedOut = outputPreview.trim().replace(/\/+$/, "")
+                        const covered = normalizedOut.length > 0 && luxLibraryRoots.some(
+                          root => normalizedOut === root || normalizedOut.startsWith(`${root}/`) || root.startsWith(`${normalizedOut}/`),
+                        )
+                        return covered ? (
+                          <Badge variant="outline" className="border-success/40 text-success">
+                            已关联 Lux 媒体库
+                          </Badge>
+                        ) : (
+                          <Link
+                            to="/admin/libraries"
+                            className="inline-flex items-center rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-[11px] font-medium text-warning hover:underline"
+                          >
+                            未加入 Lux 媒体库 → 去添加
+                          </Link>
+                        )
+                      })()}
                       {task.hexpool_exclude && (
                         <Badge variant="outline">不共享至 HexPool</Badge>
                       )}
@@ -473,7 +513,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
 
             <AdvancedSection
               title="高级选项"
-              summary={`端口 ${editingTask.redirect_port || 2083} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
+              summary={`${inEmbeddedLux ? "内置协议 hexgate://" : `端口 ${editingTask.redirect_port || 2083}`} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
               contentClassName="space-y-4"
             >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -498,17 +538,23 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                     </SelectContent>
                   </Select>
                 </div>
-                <div className="space-y-1.5 sm:col-span-2">
-                  <Label className="text-xs">302 跳转端口（主 Emby 默认 2083）</Label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={editingTask.redirect_port || 2083}
-                    onChange={e => updateTask(editingIndex, "redirect_port", Number(e.target.value) || 2083)}
-                    className="font-mono"
-                  />
-                </div>
+                {inEmbeddedLux ? (
+                  <div className="sm:col-span-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                    当前为 Lux 内嵌模式，生成的 <span className="font-mono text-foreground">.strm</span> 自动使用零依赖内置协议 <span className="font-mono text-foreground">hexgate://</span>，无需配置独立 302 跳转端口。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <Label className="text-xs">302 跳转端口（主 Emby 默认 2083）</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={editingTask.redirect_port || 2083}
+                      onChange={e => updateTask(editingIndex, "redirect_port", Number(e.target.value) || 2083)}
+                      className="font-mono"
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-secondary/25">

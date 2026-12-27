@@ -3551,29 +3551,13 @@ async fn trigger_targeted_strm_for_paths(
 
 async fn notify_media_servers_best_effort(
     state: &AppState,
-    cfg: &HexgateConfig,
+    _cfg: &HexgateConfig,
     added_paths: &[String],
     removed_paths: &[String],
 ) {
-    if cfg.lux.enabled {
-        let _ = state.notifier.notify_lux(&cfg.lux, None).await;
-    }
-    let has_emby = (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty())
-        || cfg
-            .emby
-            .additional_servers
-            .iter()
-            .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
-    if has_emby {
-        let _ = if !added_paths.is_empty() || !removed_paths.is_empty() {
-            state
-                .notifier
-                .notify_emby_grouped(&cfg.emby, added_paths, removed_paths)
-                .await
-        } else {
-            state.notifier.notify_emby(&cfg.emby).await
-        };
-    }
+    state
+        .notify_media_servers_paths(added_paths, removed_paths)
+        .await;
 }
 
 async fn files_organize(
@@ -3666,6 +3650,7 @@ async fn files_organize(
         );
         let local_opts = LocalOrganizerOptions {
             only_source_paths: Some(only_paths),
+            skip_metadata_scrape: state.should_skip_duplicate_metadata_scrape(),
             ..Default::default()
         };
         return match local_org

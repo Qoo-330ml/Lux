@@ -3058,7 +3058,8 @@ impl ScraperFailureCause {
                 PluginServiceError::Unsupported(_) => Self::PluginUnsupported,
                 PluginServiceError::InvalidRequest(_) => Self::PluginInvalidRequest,
                 PluginServiceError::InvalidConfig => Self::PluginConfigInvalid,
-                PluginServiceError::NoUpdate => Self::PluginNotReady,
+                PluginServiceError::NoUpdate
+                | PluginServiceError::BuiltinPluginCannotBeUninstalled(_) => Self::PluginNotReady,
                 PluginServiceError::InvalidResponse => Self::PluginInvalidResponse,
                 PluginServiceError::ImageAsset(_) => Self::PluginAssetFailed,
                 PluginServiceError::ConfigIo(_) => Self::PluginConfigIoFailed,

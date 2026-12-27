@@ -152,6 +152,46 @@ impl ResourceMetrics {
         }
     }
 
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    /// Returns a lock-free/non-blocking snapshot of `(cpu_percent, memory_used_mb,
+    /// memory_total_mb, uptime_secs)` for embedded telemetry consumers (such as Hexgate's
+    /// dashboard sampler) without blocking Tokio workers. Triggers a background refresh when
+    /// the cached system snapshot is missing or stale.
+    pub fn try_cached_host_telemetry(&self) -> (f64, u64, u64, u64) {
+        let uptime_secs = self.started_at.elapsed().as_secs();
+        let now = Instant::now();
+        let mut needs_refresh = true;
+        let mut cpu_percent = 0.0;
+        let mut memory_used_mb = 0;
+        let mut memory_total_mb = 0;
+
+        if let Ok(guard) = self.system_resources.try_lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            needs_refresh = !cached.is_fresh_at(now);
+            cpu_percent = cached.cpu.usage_percent.unwrap_or(0.0).clamp(0.0, 100.0);
+            memory_used_mb = cached.memory.used_bytes.unwrap_or(0) / (1024 * 1024);
+            memory_total_mb = cached
+                .memory
+                .limit_bytes
+                .or(cached.memory.host_total_bytes)
+                .unwrap_or(0)
+                / (1024 * 1024);
+        }
+
+        if needs_refresh && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let metrics = self.clone();
+            handle.spawn(async move {
+                let _ = metrics.snapshot().await;
+            });
+        }
+
+        (cpu_percent, memory_used_mb, memory_total_mb, uptime_secs)
+    }
+
     pub fn record_home_latency(&self, duration: Duration) {
         let Ok(mut samples) = self.home_latency_samples.lock() else {
             return;

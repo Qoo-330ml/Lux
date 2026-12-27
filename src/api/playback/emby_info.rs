@@ -86,6 +86,15 @@ pub(in super::super) async fn emby_playback_info(
         )
         .await;
     }
+    if let Some(hexgate) = state.hexgate() {
+        for playback_item in &mut playback_items {
+            crate::application::hexgate_bridges::enrich_item_cloud_subtitles(
+                hexgate,
+                playback_item,
+            )
+            .await;
+        }
+    }
     let Some(sources) = emby_ordered_playback_sources(
         &playback_items,
         preferred_source_item_id.as_deref(),
@@ -95,6 +104,21 @@ pub(in super::super) async fn emby_playback_info(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(hexgate) = state.hexgate()
+        && let Some((source_item, primary_source)) = sources.first()
+        && primary_source.source_kind.eq_ignore_ascii_case("STRM_URL")
+        && let Some(external_url) = primary_source.external_url.as_deref()
+    {
+        let client_ip = request_client_ip(&headers, &state).await;
+        crate::application::hexgate_bridges::schedule_detail_preheat_for_strm(
+            hexgate,
+            &source_item.id,
+            external_url,
+            &user.id.to_string(),
+            client_ip.as_deref().unwrap_or(""),
+            client_user_agent(&headers).unwrap_or(""),
+        );
+    }
     let query_media_source_requested = query.media_source_id.is_some();
     let admission_service = state.web_playback();
     if let Err(response) =

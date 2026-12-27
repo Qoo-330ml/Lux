@@ -33,11 +33,16 @@ test("precompression build helper is inside Docker's copied Web directory", () =
     .find((stage) => /^FROM .* AS web-builder$/m.test(stage));
   assert.ok(webBuilderStage, "Dockerfile must define the web-builder stage");
   assert.match(webBuilderStage, /^WORKDIR \/src\/web$/m);
-  const copyWebIndex = webBuilderStage.indexOf("COPY web ./");
+  const helperTopDir = relativeHelperPath.split(path.sep)[0];
+  const copyWebIndex = [
+    webBuilderStage.indexOf("COPY web ./"),
+    webBuilderStage.indexOf(`COPY web/${helperTopDir} ./${helperTopDir}`),
+    webBuilderStage.indexOf(`COPY web/${relativeHelperPath} ./${relativeHelperPath}`),
+  ].find((idx) => idx >= 0) ?? -1;
   const buildIndex = webBuilderStage.indexOf("RUN pnpm build");
   assert.ok(
     copyWebIndex >= 0 && buildIndex > copyWebIndex,
-    "Docker web-builder must copy the Web sources before running the build",
+    "Docker web-builder must copy the Web build helper before running the build",
   );
 });
 

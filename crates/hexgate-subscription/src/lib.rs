@@ -15,11 +15,11 @@ pub mod upgrade;
 
 // Existing public exports (100% backward compatible)
 pub use engine::{
-    compute_expected_units, CandidateEvalOptions, CandidateEvalReport, EmbyLibraryLookup,
-    EpisodeCap, EpisodeEvidence, EpisodeGap, EpisodeHint, EpisodeSchedule, ExpectedUnit,
-    MediaIdentityMeta, NoopEmbyLibraryLookup, ReconcileReport, StoreEmbyShadowLookup,
-    SubscriptionDispatchReport, SubscriptionEngine, SubscriptionGapMeta, UnitCandidateDecision,
-    UnitEvalAction, MAX_EPISODE_FLOOR,
+    compute_expected_units, prioritize_subscriptions_by_watch_activity, CandidateEvalOptions,
+    CandidateEvalReport, EmbyLibraryLookup, EpisodeCap, EpisodeEvidence, EpisodeGap, EpisodeHint,
+    EpisodeSchedule, ExpectedUnit, MediaIdentityMeta, NoopEmbyLibraryLookup, ReconcileReport,
+    StoreEmbyShadowLookup, SubscriptionDispatchReport, SubscriptionEngine, SubscriptionGapMeta,
+    UnitCandidateDecision, UnitEvalAction, MAX_EPISODE_FLOOR,
 };
 pub use scorer::{score_candidate, CandidateInput, QualityPreference, ScoredCandidate};
 pub use upgrade::{

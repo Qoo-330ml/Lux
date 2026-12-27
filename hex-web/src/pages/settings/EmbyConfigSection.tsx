@@ -317,28 +317,36 @@ export function EmbyConfigSection({
           </div>
 
           <AdvancedSection
-            title="联动、Webhook 与附加 Emby"
-            summary={`附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}
+            title={embedded ? "删除联动与播放通知" : "联动、Webhook 与附加 Emby"}
+            summary={embedded
+              ? `远端删源${config.emby.delete_remote_115_enabled ? "已开" : "关闭"} · 播放通知${config.emby.event_notify_enabled ? "已开" : "关闭"}`
+              : `附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}
             contentClassName="space-y-4"
           >
             <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/25">
-              <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-foreground">Emby 删除同步到 STRM</div>
-                  <div className="text-xs text-muted-foreground">删除 Emby 媒体条目时自动清理本地对应 .strm 文件</div>
-                </div>
-                <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
-              </label>
+              {!embedded && (
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-foreground">Emby 删除同步到 STRM</div>
+                    <div className="text-xs text-muted-foreground">删除 Emby 媒体条目时自动清理本地对应 .strm 文件</div>
+                  </div>
+                  <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
+                </label>
+              )}
               <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
                 <div className="min-w-0 flex-1">
                   <div className="text-[13px] font-medium text-foreground">同步删除远端网盘源文件</div>
-                  <div className="text-xs text-muted-foreground">触发删除同步时一并清理 115 云端源文件（请谨慎开启）</div>
+                  <div className="text-xs text-muted-foreground">
+                    {embedded
+                      ? "在 Lux 删除 STRM 媒体条目时将对应 115 云端源文件排入延迟清理队列（默认关闭，请谨慎开启）"
+                      : "触发删除同步时一并清理 115 云端源文件（请谨慎开启）"}
+                  </div>
                 </div>
                 <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
               </label>
               <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-foreground">Emby 播放事件通知</div>
+                  <div className="text-[13px] font-medium text-foreground">{embedded ? "播放事件通知" : "Emby 播放事件通知"}</div>
                   <div className="text-xs text-muted-foreground">通过已启用的通知通道推送播放开始与结束事件</div>
                 </div>
                 <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
@@ -369,61 +377,63 @@ export function EmbyConfigSection({
               </div>
             )}
 
-            <div className="space-y-3 pt-1">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[13px] font-medium text-foreground">附加 Emby 实例</div>
-                  <div className="text-xs text-muted-foreground">为副 Emby 分配 2077–2082 独立 302 反代端口</div>
+            {!embedded && (
+              <div className="space-y-3 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">附加 Emby 实例</div>
+                    <div className="text-xs text-muted-foreground">为副 Emby 分配 2077–2082 独立 302 反代端口</div>
+                  </div>
+                  <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer} className="shrink-0">
+                    <Plus className="h-3.5 w-3.5" />添加
+                  </Button>
                 </div>
-                <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer} className="shrink-0">
-                  <Plus className="h-3.5 w-3.5" />添加
-                </Button>
-              </div>
-              {(config.emby.additional_servers ?? []).length > 0 && (
-                <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-                  {(config.emby.additional_servers ?? []).map((server, index) => (
-                    <div key={index} className="space-y-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                          <EditableAdditionalEmbyName
-                            value={server.name}
-                            fallback={`附加 Emby ${index + 1}`}
-                            onSave={name => updateAdditionalEmbyServer(index, "name", name)}
-                          />
-                          <label className="flex cursor-pointer items-center gap-1.5">
-                            <Switch checked={server.enabled} onCheckedChange={v => updateAdditionalEmbyServer(index, "enabled", v)} />
-                            <span className="whitespace-nowrap text-xs text-muted-foreground">启用</span>
-                          </label>
+                {(config.emby.additional_servers ?? []).length > 0 && (
+                  <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+                    {(config.emby.additional_servers ?? []).map((server, index) => (
+                      <div key={index} className="space-y-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                            <EditableAdditionalEmbyName
+                              value={server.name}
+                              fallback={`附加 Emby ${index + 1}`}
+                              onSave={name => updateAdditionalEmbyServer(index, "name", name)}
+                            />
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <Switch checked={server.enabled} onCheckedChange={v => updateAdditionalEmbyServer(index, "enabled", v)} />
+                              <span className="whitespace-nowrap text-xs text-muted-foreground">启用</span>
+                            </label>
+                          </div>
+                          <Button type="button" variant="ghost" size="icon-sm" className="shrink-0" onClick={() => removeAdditionalEmbyServer(index)} title="删除附加 Emby">
+                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                          </Button>
                         </div>
-                        <Button type="button" variant="ghost" size="icon-sm" className="shrink-0" onClick={() => removeAdditionalEmbyServer(index)} title="删除附加 Emby">
-                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                        </Button>
-                      </div>
-                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_104px]">
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_104px]">
+                          <Input
+                            value={server.url}
+                            onChange={e => updateAdditionalEmbyServer(index, "url", e.target.value)}
+                            placeholder="http://192.168.1.50:8096"
+                          />
+                          <Input
+                            type="number"
+                            min={2077}
+                            max={2082}
+                            value={server.port || ""}
+                            onChange={e => updateAdditionalEmbyServer(index, "port", Number(e.target.value) || 0)}
+                            placeholder={String(2077 + index)}
+                          />
+                        </div>
                         <Input
-                          value={server.url}
-                          onChange={e => updateAdditionalEmbyServer(index, "url", e.target.value)}
-                          placeholder="http://192.168.1.50:8096"
-                        />
-                        <Input
-                          type="number"
-                          min={2077}
-                          max={2082}
-                          value={server.port || ""}
-                          onChange={e => updateAdditionalEmbyServer(index, "port", Number(e.target.value) || 0)}
-                          placeholder={String(2077 + index)}
+                          value={server.api_key}
+                          onChange={e => updateAdditionalEmbyServer(index, "api_key", e.target.value)}
+                          placeholder="Emby API 密钥"
                         />
                       </div>
-                      <Input
-                        value={server.api_key}
-                        onChange={e => updateAdditionalEmbyServer(index, "api_key", e.target.value)}
-                        placeholder="Emby API 密钥"
-                      />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </AdvancedSection>
         </CardContent>
       </Card>

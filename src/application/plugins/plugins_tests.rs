@@ -82,6 +82,7 @@ mod plugin_update_tests {
             root_path: std::path::PathBuf::from("tmdb"),
             entrypoint: std::path::PathBuf::from("tmdb/binaries/plugin"),
             is_archive: false,
+            builtin: false,
         };
         let normalized = normalize_plugin_config_for_fields(&tmdb_plugin, &fields, values);
 
@@ -177,7 +178,14 @@ mod plugin_discovery_tests {
             .await
             .expect("plugin discovery should complete");
 
-        assert!(catalog.plugins.is_empty());
+        assert!(
+            catalog
+                .plugins
+                .iter()
+                .all(|plugin| plugin.is_builtin()),
+            "an empty plugin directory should only expose host built-in plugins"
+        );
+        assert!(catalog.get(super::MEDIA_INFO_PLUGIN_ID).is_some());
         assert!(catalog.failures.is_empty());
     }
 
@@ -487,7 +495,7 @@ done
         database.reset_query_count();
         let page = service.list_installed(0, 20).await?;
 
-        assert_eq!(page.plugins.len(), 2);
+        assert_eq!(page.plugins.len(), 3);
         assert_eq!(
             database.query_count(),
             3,
@@ -495,7 +503,7 @@ done
         );
         database.reset_query_count();
         let cached_page = service.list_installed(0, 20).await?;
-        assert_eq!(cached_page.plugins.len(), 2);
+        assert_eq!(cached_page.plugins.len(), 3);
         assert_eq!(
             database.query_count(),
             2,
@@ -1510,6 +1518,125 @@ done
             database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
             Some(false)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn builtin_strm_media_info_is_default_installed_enabled_and_cannot_be_uninstalled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+
+        let installed = service.list_installed(0, 20).await?;
+        let builtin = installed
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == super::MEDIA_INFO_PLUGIN_ID)
+            .expect("built-in STRM media info plugin should be installed by default");
+        assert!(builtin.installed);
+        assert!(builtin.enabled);
+        assert!(builtin.builtin);
+        assert!(!builtin.uninstallable);
+        assert!(!builtin.update_available);
+        assert!(builtin.latest_version.is_none());
+
+        let uninstall_err = service
+            .uninstall(super::MEDIA_INFO_PLUGIN_ID)
+            .await
+            .expect_err("built-in plugin must reject uninstall");
+        assert!(matches!(
+            uninstall_err,
+            super::PluginServiceError::BuiltinPluginCannotBeUninstalled(_)
+        ));
+
+        let update_err = service
+            .update(super::MEDIA_INFO_PLUGIN_ID)
+            .await
+            .expect_err("built-in plugin must reject store update");
+        assert!(matches!(update_err, super::PluginServiceError::NoUpdate));
+
+        let health = service.plugin_health(super::MEDIA_INFO_PLUGIN_ID).await?;
+        assert!(health.running);
+        assert!(health.health_supported);
+        assert_eq!(
+            health.health.as_ref().map(|item| item.status),
+            Some(crate::application::plugin_protocol::PluginHealthStatus::Ok)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn builtin_strm_media_info_disable_persists_across_restart_and_normalizes_legacy_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+
+        let disabled = service.set_enabled(super::MEDIA_INFO_PLUGIN_ID, false).await?;
+        assert!(disabled.installed);
+        assert!(!disabled.enabled);
+        assert!(disabled.builtin);
+        assert!(!disabled.uninstallable);
+
+        // Simulate an upgraded config file containing legacy FFmpeg thumbnail keys.
+        let legacy_config_path = config_dir
+            .join("plugin-config")
+            .join(format!("{}.json", super::MEDIA_INFO_PLUGIN_ID));
+        tokio::fs::create_dir_all(legacy_config_path.parent().expect("parent")).await?;
+        tokio::fs::write(
+            &legacy_config_path,
+            serde_json::to_vec_pretty(&json!({
+                "concurrency": 3,
+                "mediaInfoEnabled": true,
+                "thumbnailEnabled": true,
+                "thumbnailPositionPercent": 25,
+                "existingInfoPolicy": "SKIP",
+                "writeSidecars": true
+            }))?,
+        )
+        .await?;
+
+        let restarted = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        let page = restarted.list_installed(0, 20).await?;
+        let plugin = page
+            .plugins
+            .iter()
+            .find(|item| item.id == super::MEDIA_INFO_PLUGIN_ID)
+            .expect("built-in plugin remains listed when disabled");
+        assert!(plugin.installed);
+        assert!(!plugin.enabled);
+        assert!(plugin.builtin);
+        assert!(!plugin.uninstallable);
+
+        let reenabled = restarted
+            .set_enabled(super::MEDIA_INFO_PLUGIN_ID, true)
+            .await?;
+        assert!(reenabled.enabled);
+
+        let settings = restarted.media_info_settings().await?;
+        assert_eq!(settings.concurrency, 3);
+        assert!(settings.media_info_enabled);
+        assert!(!settings.thumbnail_enabled);
         Ok(())
     }
 }

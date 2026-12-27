@@ -264,6 +264,7 @@ pub(crate) async fn admin_uninstall_plugin(
 ) -> ApiResult<StatusCode> {
     let plugins = state.plugins();
     if plugins.is_media_probe_plugin(&plugin_id).await
+        && !plugins.is_builtin_plugin(&plugin_id).await
         && let Err(error) = state.strm_probe().cancel_active_jobs().await
     {
         tracing::error!(%error, "STRM probe jobs could not be cancelled before plugin uninstall");
@@ -365,6 +366,11 @@ pub(crate) async fn admin_update_plugin_config(
         tracing::error!(%error, "STRM probe jobs could not be cancelled after library selection changed");
     }
     plugins.reload_or_restart(&plugin_id).await;
+    if plugin_id == "org.lux.tmdb"
+        && let Some(hexgate) = state.hexgate()
+    {
+        hexgate.state().sync_host_tmdb_api_key().await;
+    }
     if selection_changed
         && plugins
             .enabled_media_info_settings()
@@ -511,6 +517,13 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
             )
             .into_response(),
         },
+        PluginServiceError::BuiltinPluginCannotBeUninstalled(_) => api_error(
+            headers,
+            StatusCode::CONFLICT,
+            lux::ApiErrorCode::InvalidRequest,
+            "内置插件不可卸载",
+        )
+        .into_response(),
         PluginServiceError::NoUpdate => api_error(
             headers,
             StatusCode::CONFLICT,
@@ -705,5 +718,7 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "configSource": plugin.config_source,
         "latestVersion": plugin.latest_version,
         "updateAvailable": plugin.update_available,
+        "builtin": plugin.builtin,
+        "uninstallable": plugin.uninstallable,
     })
 }

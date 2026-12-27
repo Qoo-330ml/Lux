@@ -736,6 +736,117 @@ impl PluginService {
         if !installed || !enabled {
             return Err(PluginServiceError::Unavailable(plugin_id.clone()));
         }
+        if plugin.is_builtin() {
+            let started = Instant::now();
+            let forwarded_ua = user_agent.filter(|value| valid_media_probe_user_agent(value));
+            let mut effective_url = url.to_owned();
+            let mut effective_ua = forwarded_ua.map(str::to_owned);
+            let mut extra_headers: Vec<(String, String)> = Vec::new();
+
+            if let Some(hexgate) = self.hexgate()
+                && let Some(resolved) =
+                    hexgate_server::redirect302::resolve_direct_url_for_probe(
+                        hexgate.state(),
+                        url,
+                        forwarded_ua.unwrap_or(""),
+                    )
+                    .await
+            {
+                match resolved {
+                    Ok(target) => {
+                        effective_url = target.url;
+                        for (k, v) in target.headers {
+                            if k.eq_ignore_ascii_case("user-agent") && !v.trim().is_empty() {
+                                effective_ua = Some(v);
+                            } else {
+                                extra_headers.push((k, v));
+                            }
+                        }
+                    }
+                    Err(detail) => {
+                        let elapsed_ms = started.elapsed().as_millis();
+                        self.builtin_logs
+                            .record(
+                                plugin_id,
+                                "stderr",
+                                format!(
+                                    "hexgate in-process probe resolution failed: detail={detail} elapsed_ms={elapsed_ms}"
+                                ),
+                            )
+                            .await;
+                        return Err(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                            code: "MEDIA_PROBE_NETWORK_ERROR".to_owned(),
+                            message: detail,
+                        }));
+                    }
+                }
+            }
+
+            let probe_result = tokio::time::timeout(
+                MEDIA_PROBE_CALL_TIMEOUT,
+                crate::application::media_container_probe::probe_media_target_with_headers(
+                    &effective_url,
+                    effective_ua.as_deref(),
+                    &extra_headers,
+                    self.proxy_url.as_deref(),
+                ),
+            )
+            .await;
+            let elapsed_ms = started.elapsed().as_millis();
+            return match probe_result {
+                Ok(Ok(media)) => {
+                    self.builtin_logs
+                        .record(
+                            plugin_id,
+                            "info",
+                            format!(
+                                "range probe ok: container={} streams={} duration_ms={} elapsed_ms={elapsed_ms}",
+                                media.container.as_deref().unwrap_or("unknown"),
+                                media.streams.len(),
+                                media.duration_ticks.unwrap_or(0) / 10_000,
+                            ),
+                        )
+                        .await;
+                    Ok(MediaProbeOutput {
+                        media,
+                        thumbnail_jpeg: None,
+                    })
+                }
+                Ok(Err(error)) => {
+                    let code = error.error_code();
+                    let detail = error.to_string();
+                    self.builtin_logs
+                        .record(
+                            plugin_id,
+                            "stderr",
+                            format!(
+                                "range probe failed: code={code} detail={detail} elapsed_ms={elapsed_ms}"
+                            ),
+                        )
+                        .await;
+                    Err(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                        code: code.to_owned(),
+                        message: detail,
+                    }))
+                }
+                Err(_) => {
+                    self.builtin_logs
+                        .record(
+                            plugin_id,
+                            "stderr",
+                            format!(
+                                "range probe timed out after {elapsed_ms}ms (limit={}s)",
+                                MEDIA_PROBE_CALL_TIMEOUT.as_secs()
+                            ),
+                        )
+                        .await;
+                    Err(PluginServiceError::Runtime(PluginRuntimeError::Plugin {
+                        code: "MEDIA_PROBE_TIMEOUT".to_owned(),
+                        message: "built-in media container probe timed out".to_owned(),
+                    }))
+                }
+            };
+        }
         let value = self
             .supervisor
             .call_with_timeout(

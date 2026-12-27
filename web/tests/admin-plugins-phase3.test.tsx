@@ -315,4 +315,45 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(dialog?.textContent).toContain("健康：未知");
     expect(dialog?.querySelector(".lux-admin-plugin-health-pill.is-idle")).not.toBeNull();
   });
+
+  it("renders 内置 badge and hides uninstall and update actions for built-in non-uninstallable plugins", () => {
+    const builtinPlugin = makeV2Plugin({
+      id: "org.lux.strm-media-info",
+      name: "strm媒体信息提取",
+      installed: true,
+      enabled: true,
+      builtin: true,
+      uninstallable: false,
+      configurable: true,
+      configFields: [
+        {
+          key: "concurrency",
+          label: "提取并发数",
+          type: "number",
+          required: false,
+          sensitive: false,
+        },
+      ],
+      updateAvailable: true,
+      latestVersion: "9.9.9",
+      requiresPermissionApproval: false,
+      grantedHostApi: [],
+    });
+
+    const { container } = mountCard(builtinPlugin);
+
+    const badge = container.querySelector(".lux-admin-plugin-builtin-badge");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("内置");
+
+    const buttons = Array.from(container.querySelectorAll("button"));
+    const buttonLabels = buttons.map((btn) =>
+      `${btn.getAttribute("aria-label") ?? ""} ${btn.textContent ?? ""}`.trim(),
+    );
+    expect(buttonLabels.some((label) => label.includes("卸载"))).toBe(false);
+    expect(buttonLabels.some((label) => label.includes("更新"))).toBe(false);
+    expect(buttonLabels.some((label) => label.includes("日志"))).toBe(true);
+    expect(buttonLabels.some((label) => label.includes("配置"))).toBe(true);
+    expect(container.querySelector('button[role="switch"]')).not.toBeNull();
+  });
 });

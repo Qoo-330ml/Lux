@@ -146,7 +146,7 @@ fn runtime_schema() -> Value {
         "additionalProperties": false,
         "required": ["kind", "entrypoint"],
         "properties": {
-            "kind": { "type": "string", "enum": ["process"] },
+            "kind": { "type": "string", "enum": ["process", "builtin"] },
             "entrypoint": {
                 "type": "string",
                 "minLength": 1,

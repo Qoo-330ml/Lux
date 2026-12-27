@@ -1,12 +1,15 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
 use crate::{
-    application::{plugin_protocol::IpLocationRpcResult, plugins::PluginService},
+    application::{
+        hexgate::EmbeddedHexgateHandle, plugin_protocol::IpLocationRpcResult,
+        plugins::PluginService,
+    },
     network::{canonical_ip, is_public_address},
 };
 
@@ -57,6 +60,7 @@ impl_display_error! {
 #[derive(Clone)]
 pub struct IpLocationService {
     plugins: Option<PluginService>,
+    hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
     cache: Arc<Mutex<CacheState>>,
 }
 
@@ -104,7 +108,14 @@ impl IpLocationService {
     pub fn new(plugins: PluginService) -> Self {
         Self {
             plugins: Some(plugins),
+            hexgate: Arc::new(RwLock::new(None)),
             cache: Arc::new(Mutex::new(CacheState::default())),
+        }
+    }
+
+    pub(crate) fn set_hexgate(&self, hexgate: Option<EmbeddedHexgateHandle>) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
         }
     }
 
@@ -152,6 +163,22 @@ impl IpLocationService {
     }
 
     async fn lookup(&self, ip: IpAddr) -> Result<IpLocation, IpLocationError> {
+        // Phase 5 (ADR-056): Prefer Hexgate's in-process offline IP location service when
+        // embedded, falling back to Lux's external IP location plugin if unavailable or empty.
+        let hexgate = self.hexgate.read().ok().and_then(|guard| guard.clone());
+        if let Some(handle) = hexgate {
+            let ip_str = ip.to_string();
+            if let Ok(info) = handle
+                .state()
+                .services
+                .iplocation
+                .lookup_info(&ip_str)
+                .await
+                && let Some(location) = ip_location_from_hexgate(&ip_str, info)
+            {
+                return Ok(location);
+            }
+        }
         let plugins = self.plugins.as_ref().ok_or(IpLocationError::LookupFailed)?;
         let result = plugins
             .lookup_ip_location(ip)
@@ -211,6 +238,7 @@ impl IpLocationService {
     fn new_for_test() -> Self {
         Self {
             plugins: None,
+            hexgate: Arc::new(RwLock::new(None)),
             cache: Arc::new(Mutex::new(CacheState::default())),
         }
     }
@@ -235,6 +263,47 @@ fn ip_location_from_rpc(result: IpLocationRpcResult) -> IpLocation {
         latitude: result.latitude,
         longitude: result.longitude,
     }
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "未知位置" || trimmed == "0" {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn ip_location_from_hexgate(
+    ip: &str,
+    info: hexgate_server::hexgate_services::IpLocationInfo,
+) -> Option<IpLocation> {
+    let parsed = info.to_ip_location();
+    let country = non_empty_trimmed(&parsed.country);
+    let province = non_empty_trimmed(&parsed.region);
+    let city = non_empty_trimmed(&parsed.city);
+    let district = non_empty_trimmed(&info.district);
+    let street = non_empty_trimmed(&info.street);
+    let isp = non_empty_trimmed(&info.isp);
+    if country.is_none()
+        && province.is_none()
+        && city.is_none()
+        && district.is_none()
+        && isp.is_none()
+    {
+        return None;
+    }
+    Some(IpLocation {
+        ip: ip.to_owned(),
+        country,
+        province,
+        city,
+        district,
+        street,
+        isp,
+        latitude: info.latitude.map(|v| v.to_string()),
+        longitude: info.longitude.map(|v| v.to_string()),
+    })
 }
 
 pub fn is_public_lookup_address(raw_ip: &str) -> bool {

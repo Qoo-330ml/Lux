@@ -33,8 +33,8 @@ use hexgate_p115::{
 use hexgate_services::{normalize_storage_id, HexPoolStmCandidate};
 use hexgate_sources::extract_magnet_info_hash;
 use hexgate_strm::{
-    check_strm_ready, resolve_effective_task_for_driver,
-    scoped_baseline_task_key_for_task, AccountSyncTarget, StrmRunOptions, StrmRunReport,
+    resolve_effective_task_for_driver, scoped_baseline_task_key_for_task, AccountSyncTarget,
+    StrmRunOptions, StrmRunReport,
 };
 use hexgate_upload::{
     is_retryable_upload_record, TaskKind, TaskStatus, UploadRetryOptions, UploadRunOptions,
@@ -3790,7 +3790,11 @@ async fn check_strm_ready_inner(state: &AppState, task_index: Option<usize>) -> 
     }
 
     let has_driver = has_active_cloud_driver(state);
-    let readiness = check_strm_ready(&cfg, has_driver);
+    let readiness = hexgate_strm::check_strm_ready_with_mode(
+        &cfg,
+        has_driver,
+        state.is_embedded_in_lux(),
+    );
     Json(json!({
         "type": "strm",
         "ready": readiness.ready,
@@ -4229,6 +4233,7 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
             baseline_task_key: Some(scoped_key),
             system_host,
             redirect_port: 0,
+            embedded_protocol: Some(bg_state.is_embedded_in_lux()),
         };
         let scope = binding_scope_for_strm_task(index);
         let scoped_gen = bg_state
@@ -4504,7 +4509,7 @@ fn matching_strm_tasks_for_organizer(
 }
 
 async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
-    let (task, org_cfg, movie_policy, tv_policy, proxy_url, strm_cfg, system_host, emby_cfg, lux_cfg) = {
+    let (task, org_cfg, movie_policy, tv_policy, proxy_url, strm_cfg, system_host, _emby_cfg, _lux_cfg) = {
         let cfg = state.config.read();
         let Some(t) = cfg.organizer.tasks.get(index).cloned() else {
             return api_err(
@@ -4589,6 +4594,7 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
             );
             let opts = LocalOrganizerOptions {
                 cancel: Some(cancel_token.clone()),
+                skip_metadata_scrape: bg_state.should_skip_duplicate_metadata_scrape(),
                 ..Default::default()
             };
             match local_org
@@ -4597,23 +4603,15 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
             {
                 Ok(rep) => {
                     if !task.dry_run && rep.succeeded > 0 {
-                        if lux_cfg.enabled {
-                            let _ = bg_state.notifier.notify_lux(&lux_cfg, None).await;
-                        }
-                        if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {
-                            let local_paths: Vec<String> = rep
-                                .items
-                                .iter()
-                                .filter(|i| i.status == "success" && !i.target_path.as_os_str().is_empty())
-                                .map(|i| i.target_path.to_string_lossy().into_owned())
-                                .collect();
-                            if !local_paths.is_empty() {
-                                let _ = bg_state
-                                    .notifier
-                                    .notify_emby_grouped(&emby_cfg, &local_paths, &[])
-                                    .await;
-                            }
-                        }
+                        let local_paths: Vec<String> = rep
+                            .items
+                            .iter()
+                            .filter(|i| {
+                                i.status == "success" && !i.target_path.as_os_str().is_empty()
+                            })
+                            .map(|i| i.target_path.to_string_lossy().into_owned())
+                            .collect();
+                        bg_state.notify_media_servers_paths(&local_paths, &[]).await;
                     }
                     Ok((
                         format!(

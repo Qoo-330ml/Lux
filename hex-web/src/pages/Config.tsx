@@ -4,7 +4,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { useToast } from "@/lib/toast"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, isEmbeddedInLux } from "@/lib/utils"
 import {
   type ConfigData,
   type ConfigValue,
@@ -93,10 +93,13 @@ function ConfigContent({
     setConfig(prev => updateConfigByPath(prev, path, value))
   }, [])
 
+  const embedded = isEmbeddedInLux()
+  const originFallback = embedded && typeof window !== "undefined" ? window.location.origin : "http://你的Hexgate地址:2084"
+  const apiPrefix = embedded ? "/api/hex" : "/api"
   const publicHost = normalizePublicHost(config.system.public_host)
   const encodedWebhookKey = config.system.webhook_api_key ? encodeURIComponent(config.system.webhook_api_key) : "<外部接口 API Key>"
-  const embyWebhookPath = `${publicHost || "http://你的Hexgate地址:2084"}/api/emby/event?key=${encodedWebhookKey}`
-  const wechatWorkCallbackPath = (index: number) => `${publicHost || "http://你的Hexgate地址:2084"}/api/wechatwork/callback/${index}?key=${encodedWebhookKey}`
+  const embyWebhookPath = `${publicHost || originFallback}${apiPrefix}/emby/event?key=${encodedWebhookKey}`
+  const wechatWorkCallbackPath = (index: number) => `${publicHost || originFallback}${apiPrefix}/wechatwork/callback/${index}?key=${encodedWebhookKey}`
 
   if (!loaded) {
     return (

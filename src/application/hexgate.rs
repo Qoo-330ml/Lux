@@ -63,21 +63,43 @@ pub struct EmbeddedHexgateHandle {
 }
 
 impl EmbeddedHexgateHandle {
-    /// Starts the embedded Hexgate database (`hexgate.db`), state, background scheduler, and
-    /// optional compatibility 302 playback listener.
-    pub async fn start(config: EmbeddedHexgateConfig) -> Result<Self, String> {
-        let runtime = EmbeddedHexgateRuntime::start(
+    /// Phase 1 of two-phase embedded boot: initializes `hexgate.db` and `AppState` with
+    /// `embedded_in_lux = true` WITHOUT spawning background scheduler loops yet. Callers should
+    /// wire all Lux host bridges first and then invoke [`Self::start_background_tasks`].
+    pub async fn prepare(config: EmbeddedHexgateConfig) -> Result<Self, String> {
+        let runtime = EmbeddedHexgateRuntime::prepare(
             config.config_path,
             config.db_path,
             config.playback_listen_addr,
         )
         .await
-        .map_err(|error| format!("failed to start embedded Hexgate runtime: {error}"))?;
+        .map_err(|error| format!("failed to prepare embedded Hexgate runtime: {error}"))?;
         let state = runtime.state().clone();
         Ok(Self {
             state,
             runtime: Arc::new(Mutex::new(Some(runtime))),
         })
+    }
+
+    /// Phase 2 of two-phase embedded boot: starts the cooperative Hexgate scheduler and optional
+    /// `:2083` compatibility playback listener after all Lux host bridges have been wired.
+    pub async fn start_background_tasks(&self) -> Result<(), String> {
+        let mut guard = self.runtime.lock().await;
+        if let Some(runtime) = guard.as_mut() {
+            runtime
+                .start_background_tasks()
+                .await
+                .map_err(|error| format!("failed to start embedded Hexgate tasks: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Starts the embedded Hexgate database (`hexgate.db`), state, background scheduler, and
+    /// optional compatibility 302 playback listener in a single step.
+    pub async fn start(config: EmbeddedHexgateConfig) -> Result<Self, String> {
+        let handle = Self::prepare(config).await?;
+        handle.start_background_tasks().await?;
+        Ok(handle)
     }
 
     /// Wraps an already-initialized Hexgate [`HexgateAppState`] (primarily for tests that inject
@@ -104,8 +126,15 @@ impl EmbeddedHexgateHandle {
             .and_then(EmbeddedHexgateRuntime::playback_addr)
     }
 
+    /// Signals open Hexgate SSE streams to close during HTTP drain without terminating
+    /// Hexgate's background scheduler or database pool prematurely.
+    pub fn signal_sse_shutdown(&self) {
+        self.state.signal_sse_shutdown();
+    }
+
     /// Signals embedded Hexgate SSE streams and workers to begin draining immediately.
     pub fn signal_shutdown(&self) {
+        self.state.signal_sse_shutdown();
         let _ = self.state.shutdown_tx.send(true);
     }
 

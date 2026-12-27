@@ -283,7 +283,8 @@
         },
         "kind": {
           "enum": [
-            "process"
+            "process",
+            "builtin"
           ],
           "type": "string"
         }

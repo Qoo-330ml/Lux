@@ -652,6 +652,7 @@
   .lux-admin-plugin-tabs button { flex: 1; justify-content: center; min-height: var(--lux-button-height-touch); }
 }
 
+.lux-admin-plugin-builtin-badge,
 .lux-admin-plugin-api-badge,
 .lux-admin-plugin-approval-badge {
   display: inline-flex;
@@ -661,6 +662,12 @@
   border-radius: 999px;
   font-size: .68rem;
   font-weight: 650;
+}
+
+.lux-admin-plugin-builtin-badge {
+  border: 1px solid color-mix(in srgb, var(--lux-status-success) 38%, transparent);
+  color: var(--lux-status-success);
+  background: color-mix(in srgb, var(--lux-status-success) 12%, transparent);
 }
 
 .lux-admin-plugin-api-badge {

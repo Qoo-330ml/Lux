@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     path::{Component, PathBuf},
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -10,6 +11,8 @@ use tokio::{fs, sync::OwnedMutexGuard};
 use crate::{
     application::{
         downloads::is_matching_sidecar,
+        hexgate::EmbeddedHexgateHandle,
+        hexgate_bridges::{DeletedStrmSource, on_lux_strm_sources_deleted},
         notification_template::bounded_display_text,
         webhooks::{WebhookEventType, WebhookService},
     },
@@ -28,6 +31,7 @@ async fn acquire_media_delete_lock(item_id: &str) -> OwnedMutexGuard<()> {
 pub struct MediaDeleteService {
     database: Database,
     webhooks: Option<WebhookService>,
+    hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
 }
 
 impl MediaDeleteService {
@@ -35,12 +39,19 @@ impl MediaDeleteService {
         Self {
             database,
             webhooks: None,
+            hexgate: Arc::new(RwLock::new(None)),
         }
     }
 
     pub fn with_webhooks(mut self, webhooks: WebhookService) -> Self {
         self.webhooks = Some(webhooks);
         self
+    }
+
+    pub(crate) fn set_hexgate(&self, hexgate: Option<EmbeddedHexgateHandle>) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
+        }
     }
 
     pub async fn delete(
@@ -213,6 +224,24 @@ impl MediaDeleteService {
                 }
             }
         }
+        let mut deleted_strm_sources = Vec::new();
+        for path in &paths {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+                && let Ok(content) = fs::read_to_string(path).await
+                && let Some(first_line) = content
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+            {
+                deleted_strm_sources.push(DeletedStrmSource {
+                    local_path: path.to_string_lossy().into_owned(),
+                    external_url: first_line.to_owned(),
+                });
+            }
+        }
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -254,6 +283,11 @@ impl MediaDeleteService {
             }
         }
         drop(deletion_guard);
+        if !deleted_strm_sources.is_empty()
+            && let Some(hexgate) = self.hexgate.read().ok().and_then(|guard| guard.clone())
+        {
+            on_lux_strm_sources_deleted(&hexgate, &deleted_strm_sources).await;
+        }
         let report = MediaDeleteReport {
             item_id: item_id.to_owned(),
             source_ids: sources

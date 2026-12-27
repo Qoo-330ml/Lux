@@ -13,6 +13,7 @@ type MediaDeleteDialogProps = {
   loading?: boolean;
   loadError?: string;
   sourceLabel?: string;
+  isStrmSource?: boolean;
 };
 
 export function MediaDeleteDialog({
@@ -23,6 +24,7 @@ export function MediaDeleteDialog({
   loading = false,
   loadError,
   sourceLabel,
+  isStrmSource = false,
 }: MediaDeleteDialogProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -84,7 +86,13 @@ export function MediaDeleteDialog({
             {isSeries ? `确定要删除“${mediaTitle(item)}”整部剧及所有分集吗？` : `确定要删除“${mediaTitle(item)}”的当前视频版本吗？`}
           </p>
           {!isSeries && sourceLabel ? <p className="lux-muted-copy">将删除版本：{sourceLabel}</p> : null}
-          <small>{isSeries ? "整部剧下所有季度和分集的视频文件，以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。" : "视频文件以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。"}</small>
+          <small>
+            {isStrmSource
+              ? "将删除本地 .strm 与同名旁车文件并清理关联缓存；云盘原文件默认保留（仅在 Hexgate 显式启用远端删除时才会入队回收）。此操作无法撤销。"
+              : isSeries
+                ? "整部剧下所有季度和分集的视频文件，以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。"
+                : "视频文件以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。"}
+          </small>
           {loading ? <p className="lux-muted-copy" role="status">正在读取视频版本信息…</p> : null}
           {displayError ? <p className="lux-editor-error" role="alert">{displayError}</p> : null}
           <div className="lux-delete-dialog-actions">

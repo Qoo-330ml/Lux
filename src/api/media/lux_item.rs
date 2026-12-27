@@ -10,7 +10,7 @@ pub(in super::super) async fn lux_get_item(
 ) -> ApiResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let catalog = state.catalog();
-    let item = catalog
+    let mut item = catalog
         .find_item(principal, &item_id)
         .await
         .map_err(|error| match error {
@@ -23,6 +23,30 @@ pub(in super::super) async fn lux_get_item(
         })?
         .ok_or_else(|| ApiError::not_found(&headers, "媒体条目不存在"))?;
     let user_id = user.id.to_string();
+    if let Some(hexgate) = state.hexgate() {
+        crate::application::hexgate_bridges::enrich_item_cloud_subtitles(hexgate, &mut item).await;
+        if let Some(default_strm) = item
+            .media_sources
+            .iter()
+            .find(|s| s.is_default && s.source_kind.eq_ignore_ascii_case("STRM_URL"))
+            .or_else(|| {
+                item.media_sources
+                    .iter()
+                    .find(|s| s.source_kind.eq_ignore_ascii_case("STRM_URL"))
+            })
+            && let Some(external_url) = default_strm.external_url.as_deref()
+        {
+            let client_ip = request_client_ip(&headers, &state).await;
+            crate::application::hexgate_bridges::schedule_detail_preheat_for_strm(
+                hexgate,
+                &item.id,
+                external_url,
+                &user_id,
+                client_ip.as_deref().unwrap_or(""),
+                client_user_agent(&headers).unwrap_or(""),
+            );
+        }
+    }
     // The local path is authorized by the same item ACL that gated the lookup
     // above; it is never logged and is absent from list/search payloads.
     let (detail, path) = tokio::try_join!(

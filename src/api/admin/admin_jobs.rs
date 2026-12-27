@@ -1132,6 +1132,7 @@ fn danmaku_plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Respo
         | PluginServiceError::Runtime(_)
         | PluginServiceError::Store(_)
         | PluginServiceError::NoUpdate
+        | PluginServiceError::BuiltinPluginCannotBeUninstalled(_)
         | PluginServiceError::ConfigIo(_)
         | PluginServiceError::ImageAsset(_)
         | PluginServiceError::Storage(_) => api_error(

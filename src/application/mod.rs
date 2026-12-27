@@ -52,6 +52,7 @@ pub(crate) mod library_deletion;
 pub mod login_background_assets;
 pub(crate) mod mail;
 pub mod mail_worker;
+pub mod media_container_probe;
 pub mod media_matching;
 pub mod metadata;
 pub mod metadata_objects;

@@ -12,6 +12,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use hexgate_core::crypto_util::{hash_portal_password, hmac_sha256};
+use hexgate_core::host_bridges::{HostProvisionUserRequest, HostUserProvisioningBridge};
 use hexgate_core::{EmbyConfig, HexError, PaymentConfig, PaymentXorPayConfig, Result};
 use hexgate_db::{PaymentEventRow, Store};
 use md5::{Digest as _, Md5};
@@ -1329,6 +1330,7 @@ struct PaymentRuntimeConfig {
     payment_cfg: PaymentConfig,
     emby_cfg: Option<EmbyConfig>,
     notify_base_url: String,
+    api_prefix: String,
     reserved_usernames: Vec<String>,
     provisioning_key: [u8; 32],
     order_limiter: SlidingWindowLimiter,
@@ -1350,6 +1352,7 @@ impl Default for PaymentRuntimeConfig {
             payment_cfg,
             emby_cfg: None,
             notify_base_url: String::new(),
+            api_prefix: "/api".to_owned(),
             reserved_usernames: Vec::new(),
             provisioning_key: fallback_key,
             notifier: None,
@@ -1362,6 +1365,7 @@ pub struct PaymentService {
     store: Store,
     runtime: Arc<RwLock<PaymentRuntimeConfig>>,
     economy: Arc<RwLock<Option<EconomyService>>>,
+    host_users: Arc<RwLock<Option<Arc<dyn HostUserProvisioningBridge>>>>,
     notify_async_fulfill: Arc<AtomicBool>,
 }
 
@@ -1371,8 +1375,19 @@ impl PaymentService {
             store,
             runtime: Arc::new(RwLock::new(PaymentRuntimeConfig::default())),
             economy: Arc::new(RwLock::new(None)),
+            host_users: Arc::new(RwLock::new(None)),
             notify_async_fulfill: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_host_users(&self, bridge: Option<Arc<dyn HostUserProvisioningBridge>>) {
+        if let Ok(mut g) = self.host_users.write() {
+            *g = bridge;
+        }
+    }
+
+    fn host_users(&self) -> Option<Arc<dyn HostUserProvisioningBridge>> {
+        self.host_users.read().ok().and_then(|g| g.clone())
     }
 
     /// Attach a shared [`EconomyService`] instance so payment fulfillment/refund hooks share
@@ -1512,6 +1527,30 @@ impl PaymentService {
         }
     }
 
+    /// Override the HTTP API mount prefix used when constructing external webhook callback URLs
+    /// (defaults to `"/api"`, set to `"/api/hex"` when embedded inside Lux).
+    pub fn set_api_prefix(&self, prefix: impl Into<String>) {
+        let raw = prefix.into();
+        let trimmed = raw.trim().trim_end_matches('/');
+        let normalized = if trimmed.is_empty() {
+            "/api".to_owned()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.api_prefix = normalized;
+        }
+    }
+
+    pub fn api_prefix(&self) -> String {
+        self.runtime
+            .read()
+            .map(|r| r.api_prefix.clone())
+            .unwrap_or_else(|_| "/api".to_owned())
+    }
+
     pub fn payment_config(&self) -> PaymentConfig {
         self.runtime
             .read()
@@ -1549,7 +1588,8 @@ impl PaymentService {
         if base.is_empty() {
             String::new()
         } else {
-            format!("{base}/api/public/pay/callback/xorpay")
+            let prefix = rt.api_prefix.trim_end_matches('/');
+            format!("{base}{prefix}/public/pay/callback/xorpay")
         }
     }
 
@@ -1558,6 +1598,34 @@ impl PaymentService {
             .read()
             .ok()
             .and_then(|r| r.emby_cfg.as_ref().and_then(EmbyHttpClient::from_config))
+    }
+
+    async fn enable_remote_user_with_retry(&self, uid: &str, reason: &str) -> Result<bool> {
+        if let Some(host) = self.host_users() {
+            match host.set_user_enabled(uid, true, reason).await {
+                Ok(()) => return Ok(true),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    host.set_user_enabled(uid, true, reason).await?;
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(client) = self.emby_client() {
+            enable_emby_user_with_retry(&client, uid).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn disable_remote_user(&self, uid: &str, reason: &str) -> Option<Result<()>> {
+        if let Some(host) = self.host_users() {
+            return Some(host.set_user_enabled(uid, false, reason).await);
+        }
+        if let Some(client) = self.emby_client() {
+            return Some(client.set_user_disabled(uid, true).await);
+        }
+        None
     }
 
     fn economy_service(&self) -> EconomyService {
@@ -2135,7 +2203,20 @@ impl PaymentService {
                     "密码长度需在 6-128 位之间".into(),
                 ));
             }
-            if let Some(client) = self.emby_client() {
+            if let Some(host) = self.host_users() {
+                let existing = host
+                    .find_user_by_name(candidate_name)
+                    .await
+                    .map_err(|e| HexError::Upstream {
+                        code: 502,
+                        message: format!("检查用户名可用性失败: {e}"),
+                    })?;
+                if existing.is_some() {
+                    return Err(HexError::InvalidInput(
+                        "该用户名已被占用，请更换用户名".into(),
+                    ));
+                }
+            } else if let Some(client) = self.emby_client() {
                 let remote_users = client.list_users().await.map_err(|e| HexError::Upstream {
                     code: 502,
                     message: format!("检查 Emby 用户名可用性失败: {e}"),
@@ -3549,41 +3630,73 @@ impl PaymentService {
         library_scope: &str,
         allowed_lib_ids: &[String],
     ) -> Result<(Value, Option<String>)> {
-        let Some(client) = self.emby_client() else {
-            return Err(HexError::Config("Emby 服务未配置，无法创建账号".into()));
+        let host = self.host_users();
+        let client = if host.is_none() {
+            self.emby_client()
+        } else {
+            None
         };
+        if host.is_none() && client.is_none() {
+            return Err(HexError::Config("Emby 服务未配置，无法创建账号".into()));
+        }
         let key = self.provisioning_key();
         let payload = decrypt_provisioning_payload(&key, prov_enc)?;
         let days = if duration_days > 0 { duration_days } else { 30 };
-
-        // Check remote duplicate username before creating
-        if let Ok(remote_users) = client.list_users().await
-            && remote_users
-                .iter()
-                .any(|u| u.name.eq_ignore_ascii_case(payload.username.trim()))
-        {
-            return Err(HexError::InvalidInput(format!(
-                "Emby 用户名已存在: {}",
-                payload.username
-            )));
-        }
-        let created = client
-            .create_user(&payload.username, &payload.password)
-            .await?;
         let enable_all = !library_scope.eq_ignore_ascii_case("selected");
-        if let Err(policy_err) = client
-            .set_user_library_policy(&created.id, enable_all, allowed_lib_ids)
-            .await
-        {
-            // Rollback half-created user so unrestricted accounts are never left behind!
-            let _ = client
-                .delete_user_for_provisioning_rollback(&created.id)
-                .await;
-            return Err(HexError::Other(format!(
-                "写入媒体库权限失败，已安全回滚 Emby 用户: {policy_err}"
-            )));
-        }
-        let (user_id, user_name) = (created.id, created.name);
+
+        let (user_id, user_name) = if let Some(ref host_bridge) = host {
+            if host_bridge
+                .find_user_by_name(payload.username.trim())
+                .await?
+                .is_some()
+            {
+                return Err(HexError::InvalidInput(format!(
+                    "用户名已存在: {}",
+                    payload.username
+                )));
+            }
+            let created = host_bridge
+                .create_user(HostProvisionUserRequest {
+                    username: payload.username.clone(),
+                    password: payload.password.clone(),
+                    display_name: Some(payload.username.clone()),
+                    is_admin: false,
+                    all_libraries_allowed: enable_all,
+                    allowed_library_ids: allowed_lib_ids.to_vec(),
+                })
+                .await?;
+            (created.id, created.username)
+        } else if let Some(ref emby_cli) = client {
+            // Check remote duplicate username before creating
+            if let Ok(remote_users) = emby_cli.list_users().await
+                && remote_users
+                    .iter()
+                    .any(|u| u.name.eq_ignore_ascii_case(payload.username.trim()))
+            {
+                return Err(HexError::InvalidInput(format!(
+                    "Emby 用户名已存在: {}",
+                    payload.username
+                )));
+            }
+            let created = emby_cli
+                .create_user(&payload.username, &payload.password)
+                .await?;
+            if let Err(policy_err) = emby_cli
+                .set_user_library_policy(&created.id, enable_all, allowed_lib_ids)
+                .await
+            {
+                // Rollback half-created user so unrestricted accounts are never left behind!
+                let _ = emby_cli
+                    .delete_user_for_provisioning_rollback(&created.id)
+                    .await;
+                return Err(HexError::Other(format!(
+                    "写入媒体库权限失败，已安全回滚 Emby 用户: {policy_err}"
+                )));
+            }
+            (created.id, created.name)
+        } else {
+            return Err(HexError::Config("Emby 服务未配置，无法创建账号".into()));
+        };
 
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
@@ -3636,11 +3749,15 @@ impl PaymentService {
         .await;
 
         if let Err(db_err) = local_persist_res {
-            let _ = client
-                .delete_user_for_provisioning_rollback(&user_id)
-                .await;
+            if let Some(ref host_bridge) = host {
+                let _ = host_bridge.rollback_provisioned_user(&user_id).await;
+            } else if let Some(ref emby_cli) = client {
+                let _ = emby_cli
+                    .delete_user_for_provisioning_rollback(&user_id)
+                    .await;
+            }
             return Err(HexError::Other(format!(
-                "写入本地账号记录失败，已安全回滚 Emby 用户: {db_err}"
+                "写入本地账号记录失败，已安全回滚用户: {db_err}"
             )));
         }
 
@@ -3699,15 +3816,13 @@ impl PaymentService {
 
             let mut emby_re_enabled = false;
             if pre_decision.allow_enable {
-                // D5-P1-8: Re-enable Emby account BEFORE committing local expiry extension so that
-                // transient Emby failures mark `grant_status = 'failed'` for reconciler retry without
+                // D5-P1-8: Re-enable user BEFORE committing local expiry extension so that
+                // transient failures mark `grant_status = 'failed'` for reconciler retry without
                 // silently locking out a paid user or double-extending expiry on retry.
-                if let Some(client) = self.emby_client() {
-                    enable_emby_user_with_retry(&client, uid)
-                        .await
-                        .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
-                    emby_re_enabled = true;
-                }
+                emby_re_enabled = self
+                    .enable_remote_user_with_retry(uid, "payment_plan_renew")
+                    .await
+                    .map_err(|e| HexError::Other(format!("恢复账号状态失败: {e}")))?;
             }
 
             let mut tx = self.store.begin_immediate().await?;
@@ -3826,18 +3941,19 @@ impl PaymentService {
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
 
-            // If we optimistically re-enabled Emby before tx, but a concurrent non-grace ban or
-            // manual disable landed before commit, re-disable Emby immediately after commit.
+            // If we optimistically re-enabled user before tx, but a concurrent non-grace ban or
+            // manual disable landed before commit, re-disable immediately after commit.
             if emby_re_enabled
                 && !allow_enable
-                && let Some(client) = self.emby_client()
-                && let Err(e) = client.set_user_disabled(uid, true).await
+                && let Some(Err(e)) = self
+                    .disable_remote_user(uid, "concurrent_ban_during_plan_renew")
+                    .await
             {
                 warn!(
                     emby_user_id = %uid,
                     reason = ?re_enable_skipped_reason,
                     error = %e,
-                    "fulfill_plan_renew failed to re-disable Emby user after concurrent ban/disable change"
+                    "fulfill_plan_renew failed to re-disable user after concurrent ban/disable change"
                 );
             }
         }
@@ -3895,13 +4011,11 @@ impl PaymentService {
 
             let mut emby_re_enabled = false;
             if pre_decision.allow_enable {
-                // D5-P1-8: Ensure Emby re-enable succeeds before marking permanent fulfillment done.
-                if let Some(client) = self.emby_client() {
-                    enable_emby_user_with_retry(&client, uid)
-                        .await
-                        .map_err(|e| HexError::Other(format!("恢复 Emby 账号状态失败: {e}")))?;
-                    emby_re_enabled = true;
-                }
+                // D5-P1-8: Ensure user re-enable succeeds before marking permanent fulfillment done.
+                emby_re_enabled = self
+                    .enable_remote_user_with_retry(uid, "payment_permanent_or_whitelist")
+                    .await
+                    .map_err(|e| HexError::Other(format!("恢复账号状态失败: {e}")))?;
             }
 
             let mut tx = self.store.begin_immediate().await?;
@@ -3998,14 +4112,15 @@ impl PaymentService {
 
             if emby_re_enabled
                 && !allow_enable
-                && let Some(client) = self.emby_client()
-                && let Err(e) = client.set_user_disabled(uid, true).await
+                && let Some(Err(e)) = self
+                    .disable_remote_user(uid, "concurrent_ban_during_permanent_fulfill")
+                    .await
             {
                 warn!(
                     emby_user_id = %uid,
                     reason = ?re_enable_skipped_reason,
                     error = %e,
-                    "fulfill_permanent_or_whitelist failed to re-disable Emby user after concurrent ban/disable change"
+                    "fulfill_permanent_or_whitelist failed to re-disable user after concurrent ban/disable change"
                 );
             }
         }
@@ -4818,15 +4933,17 @@ impl PaymentService {
                 })
             }
             "plan_new" | "new" => {
-                let Some(client) = self.emby_client() else {
-                    return Err(HexError::Config(
-                        "Emby 服务未配置，无法禁用新开账号".into(),
-                    ));
-                };
-                client
-                    .set_user_disabled(uid, true)
-                    .await
-                    .map_err(|e| HexError::Other(format!("disable emby user failed: {e}")))?;
+                match self.disable_remote_user(uid, "payment_plan_new_refund_revoked").await {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        return Err(HexError::Other(format!("disable user failed: {e}")));
+                    }
+                    None => {
+                        return Err(HexError::Config(
+                            "Emby 服务未配置，无法禁用新开账号".into(),
+                        ));
+                    }
+                }
 
                 let mut tx = self.store.begin_immediate().await?;
                 let acct_name: Option<String> = sqlx::query_scalar(

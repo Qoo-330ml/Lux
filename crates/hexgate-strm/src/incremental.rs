@@ -1016,6 +1016,7 @@ impl IncrementalSyncer {
                 baseline_task_key: Some(baseline_key.clone()),
                 system_host: self.generator.system_host(),
                 redirect_port: 0,
+                embedded_protocol: Some(self.generator.embedded_protocol()),
             };
             let r = self
                 .generator
@@ -1243,6 +1244,7 @@ impl IncrementalSyncer {
                 baseline_task_key: Some(baseline_key.clone()),
                 system_host: self.generator.system_host(),
                 redirect_port: 0,
+                embedded_protocol: Some(self.generator.embedded_protocol()),
             };
             match self
                 .generator
@@ -2571,6 +2573,7 @@ impl IncrementalSyncer {
                     baseline_task_key: Some(baseline_key.clone()),
                     system_host: self.generator.system_host(),
                     redirect_port: 0,
+                    embedded_protocol: Some(self.generator.embedded_protocol()),
                 };
                 match self
                     .generator

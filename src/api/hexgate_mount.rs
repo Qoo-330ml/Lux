@@ -274,7 +274,10 @@ mod tests {
         assert_eq!(rewrite_nested_hex_api_path("/session"), "/api/session");
         assert_eq!(rewrite_nested_hex_api_path("/config"), "/api/config");
         assert_eq!(rewrite_nested_hex_api_path("/events"), "/api/events");
-        assert_eq!(rewrite_nested_hex_api_path("/my/profile"), "/api/my/profile");
+        assert_eq!(
+            rewrite_nested_hex_api_path("/my/profile"),
+            "/api/my/profile"
+        );
         assert_eq!(rewrite_nested_hex_api_path("/healthz"), "/healthz");
         assert_eq!(
             rewrite_nested_hex_api_path("/uploads/avatars/a.png"),

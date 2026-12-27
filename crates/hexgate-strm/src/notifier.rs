@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+pub use hexgate_core::StrmIngestHint;
 use hexgate_core::{EmbyConfig, HexError, LuxIntegrationConfig, Result};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -30,6 +31,23 @@ pub trait InProcessScanTrigger: Send + Sync {
         created_or_modified: &[String],
         deleted: &[String],
     ) -> Result<()>;
+
+    /// Notify the host media server with structured [`StrmIngestHint`] payloads (carrying
+    /// `file_size`, `sha1`, `pick_code`, and optional organizer TMDB/IMDb/season/episode IDs)
+    /// alongside any deleted local paths. Defaults to extracting `local_strm_path` and calling
+    /// [`Self::trigger_paths`] so simple test doubles continue to work unchanged.
+    async fn trigger_with_hints(
+        &self,
+        hints: &[StrmIngestHint],
+        deleted: &[String],
+    ) -> Result<()> {
+        let created: Vec<String> = hints
+            .iter()
+            .map(|h| h.local_strm_path.clone())
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        self.trigger_paths(&created, deleted).await
+    }
 
     /// Trigger a full scan for one library (when `library_id` is `Some`) or all enabled libraries.
     async fn trigger_full(&self, library_id: Option<&str>) -> Result<()>;
@@ -381,6 +399,38 @@ impl MediaServerNotifier {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    /// Returns `true` when an in-process host media server trigger (e.g. Lux `LuxScanBridge`) is
+    /// registered, meaning callers should dispatch notifications even when external Emby/Lux HTTP
+    /// configs are disabled.
+    pub fn has_in_process_trigger(&self) -> bool {
+        self.in_process_trigger().is_some()
+    }
+
+    /// Send structured [`StrmIngestHint`] entries plus deleted paths to the in-process host trigger
+    /// (if installed), falling back to grouped Emby notifications in standalone mode.
+    pub async fn notify_with_hints(
+        &self,
+        emby_cfg: &EmbyConfig,
+        hints: &[StrmIngestHint],
+        deleted_local_paths: &[String],
+    ) -> Result<()> {
+        if hints.is_empty() && deleted_local_paths.is_empty() {
+            return Ok(());
+        }
+        if let Some(trigger) = self.in_process_trigger() {
+            return trigger
+                .trigger_with_hints(hints, deleted_local_paths)
+                .await;
+        }
+        let created_paths: Vec<String> = hints
+            .iter()
+            .map(|h| h.local_strm_path.clone())
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        self.notify_emby_grouped(emby_cfg, &created_paths, deleted_local_paths)
+            .await
     }
 
     fn client_for_url(&self, url: &str) -> &reqwest::Client {

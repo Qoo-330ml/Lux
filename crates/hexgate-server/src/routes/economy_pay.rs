@@ -466,6 +466,14 @@ async fn user_portal_login(
     extensions: Extensions,
     Json(req): Json<UserPortalLoginReq>,
 ) -> Response {
+    if state.is_embedded_in_lux()
+        && std::env::var("LUX_HEXGATE_ALLOW_STANDALONE_LOGIN").as_deref() != Ok("1")
+    {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "Embedded Hexgate uses Lux SSO; standalone portal login is disabled",
+        );
+    }
     let client_ip = {
         let cfg = state.config.read();
         extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions))
@@ -2722,7 +2730,8 @@ async fn public_create_order(
             .unwrap_or_default();
         if !epay_base.is_empty() && !epay_pid.is_empty() {
             let public_base = resolve_configured_public_base_url(&state);
-            let notify_url = format!("{public_base}/api/public/pay/notify/epay");
+            let api_prefix = state.services.payment.api_prefix();
+            let notify_url = format!("{public_base}{api_prefix}/public/pay/notify/epay");
             let return_url = format!(
                 "{public_base}/pay?order_id={}&token={}",
                 urlencoding::encode(&out.summary.order_id),
@@ -4131,9 +4140,33 @@ async fn admin_pay_readiness(
         "target_tab": "settings",
     }));
 
-    // 4. Emby server check
+    // 4. Emby / Lux server check
     let emby_configured = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
-    if !emby_configured {
+    if state.is_embedded_in_lux() {
+        if let Some(host_users) = state.host_users() {
+            match host_users.list_users().await {
+                Ok(users) => checks.push(json!({
+                    "key": "emby_server",
+                    "title": "Lux 账号体系对接（进程内直连）",
+                    "status": "pass",
+                    "message": format!("已直连 Lux 内置账号系统（当前共 {} 个账号）", users.len()),
+                })),
+                Err(e) => checks.push(json!({
+                    "key": "emby_server",
+                    "title": "Lux 账号体系对接（进程内直连）",
+                    "status": "fail",
+                    "message": format!("读取 Lux 账号列表失败：{e}"),
+                })),
+            }
+        } else {
+            checks.push(json!({
+                "key": "emby_server",
+                "title": "Lux 账号体系对接（进程内直连）",
+                "status": "pass",
+                "message": "已运行于 Lux 融合模式，支付开号与续期直连本地 Lux 服务",
+            }));
+        }
+    } else if !emby_configured {
         checks.push(json!({
             "key": "emby_server",
             "title": "Emby 服务对接",

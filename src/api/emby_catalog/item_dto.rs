@@ -1229,7 +1229,14 @@ fn emby_synthetic_media_source_path<'a>(
     preferred_fallback_label: Option<&str>,
 ) -> Option<Cow<'a, str>> {
     if source.source_kind != "LOCAL_FILE" {
-        return source.external_url.as_deref().map(Cow::Borrowed);
+        if let Some(external_url) = source.external_url.as_deref()
+            && !external_url
+                .trim()
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hexgate://"))
+        {
+            return Some(Cow::Borrowed(external_url));
+        }
     }
     if let Some(file_name) = source
         .file_name
@@ -1941,5 +1948,40 @@ mod tests {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         assert_eq!(emby_item_etag("item-42"), expected_etag);
+    }
+
+    #[test]
+    fn emby_synthetic_media_source_path_sanitizes_hexgate_protocol_urls() {
+        use super::emby_synthetic_media_source_path;
+        use crate::application::catalog::CatalogSource;
+
+        let make_source = |external_url: &str| CatalogSource {
+            id: "src-1".to_owned(),
+            source_kind: "STRM_URL".to_owned(),
+            file_name: Some("Dune.mkv".to_owned()),
+            container: Some("mkv".to_owned()),
+            size: None,
+            external_url: Some(external_url.to_owned()),
+            edition_name: None,
+            quality_label: None,
+            bitrate: None,
+            duration_ticks: None,
+            is_default: true,
+            probe_status: "READY".to_owned(),
+            streams: Vec::new(),
+            chapters: Vec::new(),
+        };
+
+        let internal = make_source("hexgate://strm/api/302?storage=115&pick_code=abc");
+        assert_eq!(
+            emby_synthetic_media_source_path("item-1", &internal, None).as_deref(),
+            Some("/media/item-1/Dune.mkv")
+        );
+
+        let external = make_source("https://cdn.example.com/movies/Dune.mkv");
+        assert_eq!(
+            emby_synthetic_media_source_path("item-1", &external, None).as_deref(),
+            Some("https://cdn.example.com/movies/Dune.mkv")
+        );
     }
 }

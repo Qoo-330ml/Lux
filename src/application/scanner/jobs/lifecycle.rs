@@ -41,7 +41,14 @@ impl ScanJobService {
             local_metadata_outbox_notify: Arc::new(Notify::new()),
             lite_manifest_discovery: Arc::new(Mutex::new(HashMap::new())),
             identity_merge_notify: None,
+            strm_ingest_hints: crate::application::hexgate_bridges::StrmIngestHintCache::new(),
         }
+    }
+
+    pub(crate) fn strm_ingest_hints(
+        &self,
+    ) -> crate::application::hexgate_bridges::StrmIngestHintCache {
+        self.strm_ingest_hints.clone()
     }
 
     /// Lets scan completion request an immediate duplicate-identity merge pass.

@@ -785,6 +785,11 @@ pub(crate) async fn admin_select_candidate(
     )
     .await
     .map_err(|error| metadata_selection_error(&headers, &item_id, error))?;
+    if let Some(hexgate) = state.hexgate() {
+        selection
+            .sync_manual_selection_to_hexgate(hexgate, &report.item_id)
+            .await;
+    }
     record_audit_event_for_actor(
         &state,
         &actor,

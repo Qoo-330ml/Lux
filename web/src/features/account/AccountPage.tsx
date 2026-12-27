@@ -33,6 +33,28 @@ export function AccountPage({ user }: { user: LuxUser }) {
   const accountProfile = useQuery({ queryKey: queryKeys.accountProfile, queryFn: () => api.accountProfile() });
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
   const playbackSettings = useQuery({ queryKey: queryKeys.userSettings, queryFn: () => api.userSettings() });
+  const hexMembership = useQuery({
+    queryKey: ["hex-my-profile", user.id],
+    queryFn: async () => {
+      try {
+        const res = await fetch("/api/hex/my/profile", { credentials: "same-origin" });
+        if (!res.ok) return null;
+        const json = await res.json() as {
+          data?: {
+            group_name?: string;
+            expires_at?: string;
+            status?: string;
+            points?: number;
+          };
+        };
+        return json.data ?? null;
+      } catch {
+        return null;
+      }
+    },
+    retry: false,
+    staleTime: 60_000,
+  });
   const { avatarUrl, setAvatarUrl } = useAvatar();
   const [playedPercent, setPlayedPercent] = useState("95");
   const {
@@ -652,6 +674,21 @@ export function AccountPage({ user }: { user: LuxUser }) {
             {profileNotice ? <p className={saveProfile.error ? "lux-error-copy" : "lux-account-notice"} role={saveProfile.error ? "alert" : "status"}>{profileNotice}</p> : null}
             {emailVerificationNotice ? <p className={emailVerificationNotice.kind === "error" ? "lux-error-copy" : "lux-account-notice"} role={emailVerificationNotice.kind === "error" ? "alert" : "status"}>{emailVerificationNotice.message}</p> : null}
             {resendEmailVerification.isPending ? <p className="lux-account-notice" role="status">正在发送验证邮件…</p> : null}
+            {hexMembership.data && (hexMembership.data.group_name || hexMembership.data.expires_at || typeof hexMembership.data.points === "number") ? (
+              <>
+                <div className="lux-setting-divider" />
+                <div className="lux-setting-row">
+                  <div>
+                    <strong>会员与云盘配额</strong>
+                    <p>
+                      {hexMembership.data.group_name ? `分组：${hexMembership.data.group_name}` : "默认分组"}
+                      {hexMembership.data.expires_at ? ` · 到期时间：${hexMembership.data.expires_at}` : ""}
+                      {typeof hexMembership.data.points === "number" ? ` · 积分：${hexMembership.data.points}` : ""}
+                    </p>
+                  </div>
+                </div>
+              </>
+            ) : null}
             <div className="lux-setting-divider" />
             <PasswordChangeForm usernameNormalized={user.usernameNormalized} />
           </SettingsSection>

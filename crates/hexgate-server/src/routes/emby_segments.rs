@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::config::{normalize_monitor_risk_action, ClientControlRule, EmbyConfig};
+use hexgate_core::host_bridges::HostProvisionUserRequest;
 use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
 use hexgate_db::{
     EmbyPlaybackSessionQuery, EmbyRiskEventQuery, EmbyShadowEpisodeRow, MediaSegmentQuery,
@@ -3618,6 +3619,32 @@ async fn emby_webhook_event(
 // =============================================================================
 
 async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    if let Some(host) = state.host_users() {
+        let libs = match host.list_libraries().await {
+            Ok(l) => l,
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("获取 Lux 媒体库失败: {e}"),
+                );
+            }
+        };
+        let items: Vec<Value> = libs
+            .into_iter()
+            .filter(|f| !f.id.trim().is_empty())
+            .map(|f| {
+                let first_path = f.root_paths.first().cloned().unwrap_or_default();
+                json!({
+                    "id": f.id,
+                    "name": f.name,
+                    "path": first_path,
+                    "paths": f.root_paths,
+                    "collection_type": f.collection_type,
+                })
+            })
+            .collect();
+        return Json(json!({ "items": &items, "data": &items })).into_response();
+    }
     let emby_cfg = state.config.read().emby.clone();
     let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
         return api_err(StatusCode::BAD_REQUEST, "Emby 未配置");
@@ -3867,6 +3894,29 @@ async fn proxy_emby_user_avatar(
     if uid.is_empty() {
         return api_err(StatusCode::NOT_FOUND, "user_id is required");
     }
+    if let Some(host) = state.host_users() {
+        return match host.get_user_avatar(uid).await {
+            Ok(Some(img)) if img.bytes.len() <= MAX_PROXY_IMAGE_BYTES => {
+                let ct = HeaderValue::from_str(&img.content_type)
+                    .unwrap_or_else(|_| HeaderValue::from_static("image/jpeg"));
+                (
+                    StatusCode::OK,
+                    [
+                        (CONTENT_TYPE, ct),
+                        (CACHE_CONTROL, HeaderValue::from_static("public, max-age=300")),
+                        (
+                            HeaderName::from_static("x-content-type-options"),
+                            HeaderValue::from_static("nosniff"),
+                        ),
+                    ],
+                    Bytes::from(img.bytes),
+                )
+                    .into_response()
+            }
+            Ok(_) => api_err(StatusCode::NOT_FOUND, "user avatar not found"),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("avatar error: {e}")),
+        };
+    }
     let emby_cfg = state.config.read().emby.clone();
     let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
@@ -3898,6 +3948,29 @@ async fn proxy_emby_item_poster(
     let iid = item_id.trim();
     if iid.is_empty() {
         return api_err(StatusCode::NOT_FOUND, "item_id is required");
+    }
+    if let Some(host) = state.host_users() {
+        return match host.get_item_poster(iid).await {
+            Ok(Some(img)) if img.bytes.len() <= MAX_PROXY_IMAGE_BYTES => {
+                let ct = HeaderValue::from_str(&img.content_type)
+                    .unwrap_or_else(|_| HeaderValue::from_static("image/jpeg"));
+                (
+                    StatusCode::OK,
+                    [
+                        (CONTENT_TYPE, ct),
+                        (CACHE_CONTROL, HeaderValue::from_static("public, max-age=600")),
+                        (
+                            HeaderName::from_static("x-content-type-options"),
+                            HeaderValue::from_static("nosniff"),
+                        ),
+                    ],
+                    Bytes::from(img.bytes),
+                )
+                    .into_response()
+            }
+            Ok(_) => api_err(StatusCode::NOT_FOUND, "item poster not found"),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("poster error: {e}")),
+        };
     }
     let emby_cfg = state.config.read().emby.clone();
     let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
@@ -4607,6 +4680,11 @@ const REMOTE_EMBY_STATS_FAIL_TTL: Duration = Duration::from_secs(30);
 /// Count shadow library items added within the past 7 days strictly using `emby_date_created`
 /// (falling back to `created_at` ONLY when `emby_date_created` is NULL or empty).
 pub(crate) async fn compute_seven_days_added(state: &AppState) -> i64 {
+    if let Some(catalog) = state.host_catalog()
+        && let Ok(stats) = catalog.library_stats().await
+    {
+        return stats.added_last_7_days;
+    }
     let cutoff = Utc::now() - ChronoDuration::days(7);
     let rows: Vec<(Option<String>, String)> = sqlx::query_as(
         "SELECT emby_date_created, created_at FROM emby_shadow_episodes",
@@ -4973,6 +5051,21 @@ async fn trigger_emby_shadow_sync(
 }
 
 async fn emby_shadow_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    if let Some(catalog) = state.host_catalog()
+        && let Ok(stats) = catalog.library_stats().await
+    {
+        return Json(json!({
+            "syncing": false,
+            "mode": "lux_direct",
+            "total_episodes": stats.episode_count + stats.movie_count,
+            "movies": stats.movie_count,
+            "series": stats.series_count,
+            "episodes": stats.episode_count,
+            "last_synced": Utc::now().to_rfc3339(),
+            "state": null,
+        }))
+        .into_response();
+    }
     let total_episodes = state
         .store
         .count_emby_shadow_episodes()
@@ -5001,11 +5094,12 @@ async fn emby_shadow_status(_auth: AdminAuth, State(state): State<AppState>) -> 
 async fn emby_monitor_status(_auth: AdminAuth, State(state): State<AppState>) -> Json<Value> {
     let st = state.services.monitor.status();
     let snapshots = state.services.monitor.active_session_snapshots();
+    let embedded = state.is_embedded_in_lux();
     let (mon_cfg, emby_configured) = {
         let cfg = state.config.read();
         (
             cfg.emby_monitor.clone(),
-            !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty(),
+            embedded || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty()),
         )
     };
     let sessions: Vec<Value> = snapshots
@@ -5014,10 +5108,17 @@ async fn emby_monitor_status(_auth: AdminAuth, State(state): State<AppState>) ->
             let mut val = serde_json::to_value(snap).unwrap_or(Value::Null);
             if let Some(obj) = val.as_object_mut() {
                 let poster_url = if !snap.item_id.trim().is_empty() {
-                    format!(
-                        "/api/emby/monitor/poster/{}",
-                        urlencoding::encode(snap.item_id.trim())
-                    )
+                    if embedded {
+                        format!(
+                            "/api/v1/items/{}/images/primary",
+                            urlencoding::encode(snap.item_id.trim())
+                        )
+                    } else {
+                        format!(
+                            "/api/emby/monitor/poster/{}",
+                            urlencoding::encode(snap.item_id.trim())
+                        )
+                    }
                 } else {
                     String::new()
                 };
@@ -5400,14 +5501,23 @@ async fn ensure_local_emby_user_row(state: &AppState, user_id: &str) -> Result<(
     }
 
     let (mut user_name, mut enabled) = (uid.to_owned(), true);
-    let emby_cfg = state.config.read().emby.clone();
-    if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
-        && let Ok(remote) = client.get_user(uid).await
-    {
-        if !remote.name.trim().is_empty() {
-            user_name = remote.name.trim().to_owned();
+    if let Some(host) = state.host_users() {
+        if let Ok(Some(remote)) = host.get_user(uid).await {
+            if !remote.username.trim().is_empty() {
+                user_name = remote.username.trim().to_owned();
+            }
+            enabled = !remote.is_disabled;
         }
-        enabled = !remote.is_disabled;
+    } else {
+        let emby_cfg = state.config.read().emby.clone();
+        if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
+            && let Ok(remote) = client.get_user(uid).await
+        {
+            if !remote.name.trim().is_empty() {
+                user_name = remote.name.trim().to_owned();
+            }
+            enabled = !remote.is_disabled;
+        }
     }
 
     let now_iso = Utc::now().to_rfc3339();
@@ -5456,12 +5566,28 @@ async fn ensure_local_emby_user_rows_batch(
     }
 
     let mut remote_map: HashMap<String, EmbyUser> = HashMap::new();
-    let emby_cfg = state.config.read().emby.clone();
-    if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
-        && let Ok(users) = client.list_users().await
-    {
-        for u in users {
-            remote_map.insert(u.id.trim().to_owned(), u);
+    if let Some(host) = state.host_users() {
+        if let Ok(users) = host.list_users().await {
+            for u in users {
+                remote_map.insert(
+                    u.id.trim().to_owned(),
+                    EmbyUser {
+                        id: u.id,
+                        name: u.username,
+                        is_disabled: u.is_disabled,
+                        primary_image_tag: String::new(),
+                    },
+                );
+            }
+        }
+    } else {
+        let emby_cfg = state.config.read().emby.clone();
+        if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
+            && let Ok(users) = client.list_users().await
+        {
+            for u in users {
+                remote_map.insert(u.id.trim().to_owned(), u);
+            }
         }
     }
 
@@ -5562,7 +5688,34 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
     let mut emby_connected = false;
     let mut remote_users_map: HashMap<String, EmbyUser> = HashMap::new();
     let mut remote_order: Vec<String> = Vec::new();
-    if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
+    if let Some(host) = state.host_users() {
+        match host.list_users().await {
+            Ok(users) => {
+                emby_connected = true;
+                for u in users {
+                    let uid = u.id.trim().to_owned();
+                    if uid.is_empty() {
+                        continue;
+                    }
+                    if !remote_users_map.contains_key(&uid) {
+                        remote_order.push(uid.clone());
+                    }
+                    remote_users_map.insert(
+                        uid,
+                        EmbyUser {
+                            id: u.id,
+                            name: u.username,
+                            is_disabled: u.is_disabled,
+                            primary_image_tag: String::new(),
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to fetch Lux host users; falling back to local DB rows");
+            }
+        }
+    } else if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
         match client.list_users().await {
             Ok(users) => {
                 emby_connected = true;
@@ -6355,8 +6508,13 @@ async fn set_group_disabled(
         return api_err(StatusCode::BAD_REQUEST, "用户组没有成员");
     }
 
+    let host_users = state.host_users();
     let emby_cfg = state.config.read().emby.clone();
-    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
+    let emby_client = if host_users.is_none() {
+        EmbyHttpClient::from_config(&emby_cfg)
+    } else {
+        None
+    };
     let now_iso = Utc::now().to_rfc3339();
     let ban_message = format!("disabled by admin group: {gid}");
 
@@ -6365,7 +6523,22 @@ async fn set_group_disabled(
     let mut failed_user_ids: Vec<String> = Vec::new();
 
     for uid in &members {
-        if let Some(ref client) = emby_client
+        if let Some(ref host) = host_users {
+            if let Err(err) = host
+                .set_user_enabled(uid, !req.disabled, &ban_message)
+                .await
+            {
+                warn!(
+                    user_id = %uid,
+                    group_id = %gid,
+                    error = %err,
+                    "failed to sync Lux host user enabled state for group member"
+                );
+                fail_count += 1;
+                failed_user_ids.push(uid.clone());
+                continue;
+            }
+        } else if let Some(ref client) = emby_client
             && let Err(err) = client.set_user_disabled(uid, req.disabled).await
         {
             warn!(
@@ -7001,8 +7174,16 @@ async fn register_public_invite(
         }
         (cfg.emby.clone(), reserved)
     };
-    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
-    if emby_client.is_none() && !allow_local_test_invite_provisioning(&emby_cfg) {
+    let host_users = state.host_users();
+    let emby_client = if host_users.is_none() {
+        EmbyHttpClient::from_config(&emby_cfg)
+    } else {
+        None
+    };
+    if host_users.is_none()
+        && emby_client.is_none()
+        && !allow_local_test_invite_provisioning(&emby_cfg)
+    {
         return api_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "管理员尚未配置 Emby 服务器",
@@ -7074,8 +7255,21 @@ async fn register_public_invite(
         return api_err(StatusCode::CONFLICT, "该用户名已被占用，请更换用户名");
     }
 
-    // P0-7: Fail closed with 502 Bad Gateway when Emby `list_users()` fails (NEVER silently pass).
-    if let Some(ref client) = emby_client {
+    // P0-7: Fail closed with 502 Bad Gateway when host/Emby lookup fails (NEVER silently pass).
+    if let Some(ref host) = host_users {
+        match host.find_user_by_name(username).await {
+            Ok(Some(_)) => {
+                return api_err(StatusCode::CONFLICT, "该用户名已存在，请更换用户名");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("检查用户名可用性失败: {e}"),
+                );
+            }
+        }
+    } else if let Some(ref client) = emby_client {
         let existing_users = match client.list_users().await {
             Ok(users) => users,
             Err(e) => {
@@ -7150,7 +7344,25 @@ async fn register_public_invite(
     let allowed_lib_ids = parse_string_vec_json(&inv.allowed_library_ids_json);
     let allowed_lib_names = parse_string_vec_json(&inv.allowed_library_names_json);
 
-    let created_remote_id = if let Some(ref client) = emby_client {
+    let created_remote_id = if let Some(ref host) = host_users {
+        match host
+            .create_user(HostProvisionUserRequest {
+                username: username.to_owned(),
+                password: password.to_owned(),
+                display_name: Some(username.to_owned()),
+                is_admin: false,
+                all_libraries_allowed: enable_all_folders,
+                allowed_library_ids: allowed_lib_ids.clone(),
+            })
+            .await
+        {
+            Ok(u) => Some(u.id),
+            Err(e) => {
+                release_claimed_invite_slot(&state, &inv.code).await;
+                return api_err(StatusCode::BAD_GATEWAY, format!("创建账号失败: {e}"));
+            }
+        }
+    } else if let Some(ref client) = emby_client {
         // Step 1 & 2: `/Users/New` + `/Users/{id}/Password` (auto-rolls back on password error)
         let emby_user = match client.create_user(username, password).await {
             Ok(u) => u,
@@ -7245,7 +7457,11 @@ async fn register_public_invite(
 
     if let Err(e) = persist_res {
         if let Some(ref rid) = created_remote_id {
-            rollback_provisioned_emby_user(&emby_cfg, rid).await;
+            if let Some(ref host) = host_users {
+                let _ = host.rollback_provisioned_user(rid).await;
+            } else {
+                rollback_provisioned_emby_user(&emby_cfg, rid).await;
+            }
         }
         release_claimed_invite_slot(&state, &inv.code).await;
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -7298,6 +7514,47 @@ async fn enrich_segment_meta_with_parent_ids(
     state: &AppState,
     meta: &mut SegmentItemMeta,
 ) -> bool {
+    if let Some(catalog) = state.host_catalog()
+        && !meta.item_id.trim().is_empty()
+        && let Ok(Some(host_meta)) = catalog.get_item_segment_metadata(meta.item_id.trim()).await
+    {
+        if meta.series_id.trim().is_empty()
+            && let Some(sid) = host_meta.series_id
+        {
+            meta.series_id = sid;
+        }
+        if meta.series_name.trim().is_empty()
+            && let Some(sname) = host_meta.series_name
+        {
+            meta.series_name = sname;
+        }
+        if meta.season_number <= 0
+            && let Some(sn) = host_meta.season_number
+        {
+            meta.season_number = i64::from(sn);
+        }
+        if meta.episode_number <= 0
+            && let Some(en) = host_meta.episode_number
+        {
+            meta.episode_number = i64::from(en);
+        }
+        if meta.imdb_id.trim().is_empty()
+            && let Some(imdb) = host_meta.series_imdb_id.or(host_meta.imdb_id)
+        {
+            meta.imdb_id = normalize_imdb_id(&imdb);
+        }
+        if meta.tmdb_id <= 0
+            && let Some(tmdb) = host_meta.series_tmdb_id.or(host_meta.tmdb_id)
+        {
+            meta.tmdb_id = tmdb;
+        }
+        if meta.run_time_ms <= 0
+            && let Some(ticks) = host_meta.runtime_ticks
+        {
+            meta.run_time_ms = ticks / 10_000;
+        }
+        return !meta.imdb_id.is_empty() || meta.tmdb_id > 0 || meta.tvdb_id > 0;
+    }
     let emby_cfg = state.config.read().emby.clone();
     let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
         return false;

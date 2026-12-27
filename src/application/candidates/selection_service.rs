@@ -171,6 +171,26 @@ impl MetadataSelectionService {
         self
     }
 
+    pub(crate) async fn sync_manual_selection_to_hexgate(
+        &self,
+        hexgate: &crate::application::hexgate::EmbeddedHexgateHandle,
+        item_id: &str,
+    ) {
+        crate::application::hexgate_bridges::record_lux_manual_selection_to_hexgate(
+            hexgate,
+            &self.database,
+            item_id,
+        )
+        .await;
+        crate::application::hexgate_bridges::enqueue_episode_for_segment_backfill(
+            hexgate,
+            &self.database,
+            item_id,
+            "lux_manual_selection",
+        )
+        .await;
+    }
+
     #[cfg(test)]
     pub(crate) async fn fill_missing_request_plan_for_current(
         &self,
