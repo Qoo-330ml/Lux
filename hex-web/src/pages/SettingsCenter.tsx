@@ -22,7 +22,7 @@ import { Switch } from "@/components/ui/switch"
 import { useUiModulePrefs } from "@/lib/uiModules"
 import { useLayoutContext } from "@/lib/layoutContext"
 import { useSidebarPins } from "@/lib/sidebarPins"
-import { cn } from "@/lib/utils"
+import { cn, hexRoute } from "@/lib/utils"
 
 const ConfigPage = lazy(() => import("@/pages/Config"))
 const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePluginsPanel"))
@@ -162,11 +162,11 @@ function resolveSectionId(raw?: string): { id: SettingsSectionId; explicit: bool
   return found ? { id: found.id, explicit: true } : { id: "general", explicit: false }
 }
 
-function GeneralSettingsCombined() {
+function GeneralSettingsCombined({ embeddedInLux = false }: { embeddedInLux?: boolean }) {
   return (
     <div className="space-y-6">
       <ConfigPage section="system" />
-      <AccountAndAboutPanel />
+      {!embeddedInLux && <AccountAndAboutPanel />}
     </div>
   )
 }
@@ -179,27 +179,41 @@ function parseExtensionsTab(raw: string | null | undefined, fallback: Extensions
   return fallback
 }
 
-function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpenHexPool?: boolean }) {
+function ExtensionsSettingsCombined({
+  initialOpenHexPool = false,
+  embeddedInLux = false,
+}: {
+  initialOpenHexPool?: boolean
+  embeddedInLux?: boolean
+}) {
   const [searchParams, setSearchParams] = useSearchParams()
   const [modulePrefs, updateModulePrefs] = useUiModulePrefs()
-  const [extTab, setExtTab] = useState<ExtensionsTab>(() => parseExtensionsTab(searchParams.get("tab"), "sources"))
+  const paramKey = embeddedInLux ? "extTab" : "tab"
+  const [extTab, setExtTab] = useState<ExtensionsTab>(() => parseExtensionsTab(searchParams.get(paramKey), "sources"))
   const [sourceCount, setSourceCount] = useState<number | null>(null)
   const [packageCount, setPackageCount] = useState<number | null>(null)
 
-  const shouldOpenHexPool = initialOpenHexPool || searchParams.get("tab") === "hexpool"
+  const shouldOpenHexPool = initialOpenHexPool || searchParams.get("tab") === "hexpool" || searchParams.get("hexpool") === "1"
 
   useEffect(() => {
-    const paramTab = searchParams.get("tab")
+    const paramTab = searchParams.get(paramKey)
     if (paramTab && paramTab !== "downloaders") {
       setExtTab(parseExtensionsTab(paramTab, "sources"))
     } else if (!paramTab) {
       setExtTab("sources")
     }
-  }, [searchParams])
+  }, [paramKey, searchParams])
 
   const handleTabChange = (next: ExtensionsTab) => {
     setExtTab(next)
-    setSearchParams({ tab: next }, { replace: true })
+    setSearchParams(
+      prev => {
+        const nextParams = new URLSearchParams(prev)
+        nextParams.set(paramKey, next)
+        return nextParams
+      },
+      { replace: true },
+    )
   }
 
   const handleSourceCount = useCallback((count: number) => {
@@ -210,8 +224,8 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
     setPackageCount(count)
   }, [])
 
-  if (searchParams.get("tab") === "downloaders") {
-    return <Navigate to="/downloaders?tab=config" replace />
+  if (!embeddedInLux && searchParams.get("tab") === "downloaders") {
+    return <Navigate to={hexRoute("/downloaders?tab=config")} replace />
   }
 
   const tabBar = (
@@ -244,27 +258,29 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
 
   return (
     <div className="space-y-5">
-      {/* Apple Inset Grouped Module Visibility Toggle */}
-      <section className="space-y-2">
-        <div className="px-3 text-[12px] font-medium text-muted-foreground">主导航模块显隐</div>
-        <div className="hg-inset-group divide-y divide-border">
-          <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3.5">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-[14px] font-medium text-foreground">资源订阅与追更</span>
-                <Badge variant={modulePrefs.subscriptions ? "success" : "outline"}>
-                  {modulePrefs.subscriptions ? "已显示" : "已隐藏"}
-                </Badge>
+      {/* Apple Inset Grouped Module Visibility Toggle (standalone Hexgate shell only) */}
+      {!embeddedInLux && (
+        <section className="space-y-2">
+          <div className="px-3 text-[12px] font-medium text-muted-foreground">主导航模块显隐</div>
+          <div className="hg-inset-group divide-y divide-border">
+            <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3.5">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[14px] font-medium text-foreground">资源订阅与追更</span>
+                  <Badge variant={modulePrefs.subscriptions ? "success" : "outline"}>
+                    {modulePrefs.subscriptions ? "已显示" : "已隐藏"}
+                  </Badge>
+                </div>
+                <div className="mt-0.5 text-xs text-muted-foreground">关闭后从侧边栏与移动端底栏隐藏订阅入口，不影响已有配置</div>
               </div>
-              <div className="mt-0.5 text-xs text-muted-foreground">关闭后从侧边栏与移动端底栏隐藏订阅入口，不影响已有配置</div>
-            </div>
-            <Switch
-              checked={modulePrefs.subscriptions}
-              onCheckedChange={v => updateModulePrefs({ subscriptions: v })}
-            />
-          </label>
-        </div>
-      </section>
+              <Switch
+                checked={modulePrefs.subscriptions}
+                onCheckedChange={v => updateModulePrefs({ subscriptions: v })}
+              />
+            </label>
+          </div>
+        </section>
+      )}
 
       <div className="space-y-4">
         <Suspense fallback={<SettingsPanelFallback />}>
@@ -283,7 +299,15 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
   )
 }
 
-export default function SettingsCenter({ forcedSection }: { forcedSection?: SettingsSectionId } = {}) {
+export default function SettingsCenter({
+  forcedSection,
+  embeddedInLux = false,
+  initialOpenHexPool = false,
+}: {
+  forcedSection?: SettingsSectionId
+  embeddedInLux?: boolean
+  initialOpenHexPool?: boolean
+} = {}) {
   const { section } = useParams<{ section?: string }>()
   const navigate = useNavigate()
   const layoutCtx = useLayoutContext()
@@ -292,7 +316,7 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
 
   const resolved = useMemo(() => resolveSectionId(forcedSection ?? section), [forcedSection, section])
   const activeId = resolved.id
-  const hasExplicitSection = resolved.explicit
+  const hasExplicitSection = embeddedInLux || resolved.explicit
   const activeCategory = CATEGORIES.find(c => c.id === activeId) ?? CATEGORIES[0]
 
   const matchedShortcuts = useMemo(() => {
@@ -308,12 +332,12 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
 
   const selectCategory = (id: SettingsSectionId) => {
     setSearchQuery("")
-    navigate(`/settings/${id}`)
+    navigate(hexRoute(`/settings/${id}`))
   }
 
   const openShortcut = (path: string) => {
     setSearchQuery("")
-    navigate(path)
+    navigate(hexRoute(path))
   }
 
   const isSearching = Boolean(searchQuery.trim())
@@ -581,27 +605,36 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
         /* Active Section Content (only rendered when a specific config section is selected) */
         hasExplicitSection ? (
           <section className="min-w-0 space-y-5">
-            {/* Mobile Push-View Back Bar */}
-            <div className="lg:hidden">
-              <button
-                type="button"
-                onClick={() => navigate("/settings")}
-                className="inline-flex items-center gap-0.5 text-[15px] font-medium text-primary cursor-pointer"
-              >
-                <ChevronLeft className="h-5 w-5 -ml-1" />
-                <span>系统设置</span>
-              </button>
-            </div>
+            {!embeddedInLux && (
+              <>
+                {/* Mobile Push-View Back Bar */}
+                <div className="lg:hidden">
+                  <button
+                    type="button"
+                    onClick={() => navigate(hexRoute("/settings"))}
+                    className="inline-flex items-center gap-0.5 text-[15px] font-medium text-primary cursor-pointer"
+                  >
+                    <ChevronLeft className="h-5 w-5 -ml-1" />
+                    <span>系统设置</span>
+                  </button>
+                </div>
 
-            <header className="space-y-1">
-              <h1 className="hg-page-title">{activeCategory.label}</h1>
-              <p className="text-[13px] text-muted-foreground">{activeCategory.subtitle}</p>
-            </header>
+                <header className="space-y-1">
+                  <h1 className="hg-page-title">{activeCategory.label}</h1>
+                  <p className="text-[13px] text-muted-foreground">{activeCategory.subtitle}</p>
+                </header>
+              </>
+            )}
 
             <Suspense fallback={<SettingsPanelFallback />}>
-              {activeId === "general" && <GeneralSettingsCombined />}
+              {activeId === "general" && <GeneralSettingsCombined embeddedInLux={embeddedInLux} />}
               {activeId === "notify" && <ConfigPage section="notification" />}
-              {activeId === "extensions" && <ExtensionsSettingsCombined initialOpenHexPool={Boolean(resolved.openHexPool)} />}
+              {activeId === "extensions" && (
+                <ExtensionsSettingsCombined
+                  initialOpenHexPool={initialOpenHexPool || Boolean(resolved.openHexPool)}
+                  embeddedInLux={embeddedInLux}
+                />
+              )}
             </Suspense>
           </section>
         ) : null

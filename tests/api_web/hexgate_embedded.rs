@@ -124,8 +124,8 @@ async fn ready_mode_embedded_hexgate_auth_csrf_spa_playback_and_shutdown()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
-    // 1. Dual-SPA `/hex` mount: bare `/hex` redirects cleanly to `/hex/`, SPA index serves `/hex/assets/`,
-    // and missing chunk files under `/hex/assets/*` return 404 (never HTML fallback).
+    // 1. Unified single-SPA `/hex` mount: bare `/hex` redirects cleanly to `/hex/`, SPA index
+    // serves the unified Lux SPA (`/assets/`), and missing `/hex/assets/*` chunks return 404.
     let bare_hex = client.get(format!("{base_url}/hex")).send().await?;
     assert_eq!(bare_hex.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(
@@ -140,8 +140,8 @@ async fn ready_mode_embedded_hexgate_auth_csrf_spa_playback_and_shutdown()
     assert_eq!(hex_index.status(), StatusCode::OK);
     let hex_index_body = hex_index.text().await?;
     assert!(
-        hex_index_body.contains("/hex/assets/"),
-        "expected built Hexgate SPA index with /hex/assets/ references"
+        hex_index_body.contains("/assets/"),
+        "expected unified Lux SPA index with /assets/ references"
     );
 
     let missing_chunk = client

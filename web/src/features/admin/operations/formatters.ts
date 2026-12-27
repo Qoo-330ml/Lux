@@ -11,7 +11,7 @@ import type {
   AdminStrmProbeJob,
 } from "../../../lib/api/types";
 
-export type OperationsTab = "registered" | "runs" | "logs";
+export type OperationsTab = "registered" | "runs" | "logs" | "hex-logs";
 
 export type OperationsJob =
   | (AdminJob & { kind: "scan"; jobType: string; libraryId?: string | null })

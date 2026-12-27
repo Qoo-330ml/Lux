@@ -299,7 +299,7 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               复制 /pay 链接
             </Button>
             <a
-              href="/pay"
+              href={appPath("/pay")}
               target="_blank"
               rel="noreferrer"
               className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-[var(--color-surface-hover)]"
@@ -308,12 +308,12 @@ export default function PaymentAdminPage({ embedded = false }: PaymentAdminPageP
               <ExternalLink className="h-3.5 w-3.5" />
             </a>
             <a
-              href="/my"
+              href={appPath("/my")}
               target="_blank"
               rel="noreferrer"
               className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs font-medium text-secondary-foreground transition-colors hover:bg-[var(--color-surface-hover)]"
             >
-              用户中心 /my
+              会员与积分
               <ExternalLink className="h-3.5 w-3.5" />
             </a>
           </div>

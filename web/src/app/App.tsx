@@ -14,15 +14,20 @@ import {
   adminEntryPath,
   prefetchAdminPage,
   loadAdminChangelogPage,
+  loadAdminCloudHubPage,
   loadAdminDashboardPage,
+  loadAdminDiscoverPage,
   loadAdminLibrariesPage,
   loadAdminNotificationsPage,
   loadAdminOperationsPage,
+  loadAdminPaymentsPage,
+  loadAdminPlaybackPage,
   loadAdminPluginsPage,
   loadAdminSettingsPage,
   loadAdminUsersPage,
 } from "../features/admin/admin-navigation";
 import { LuxButton } from "../components/ui";
+import { HexBridgeProvider } from "../features/hex/HexBridgeProvider";
 
 const LoginPage = lazy(() => import("../features/auth/LoginPage").then(({ LoginPage }) => ({ default: LoginPage })));
 const AcceptInvitationPage = lazy(() => import("../features/auth/AcceptInvitationPage").then(({ AcceptInvitationPage }) => ({ default: AcceptInvitationPage })));
@@ -37,9 +42,17 @@ const MediaDetailPage = lazy(() => import("../features/detail/MediaDetailPage").
 const CollectionDetailPage = lazy(() => import("../features/detail/CollectionDetailPage").then(({ CollectionDetailPage }) => ({ default: CollectionDetailPage })));
 const PersonDetailPage = lazy(() => import("../features/detail/PersonDetailPage").then(({ PersonDetailPage }) => ({ default: PersonDetailPage })));
 const AccountPage = lazy(() => import("../features/account/AccountPage").then(({ AccountPage }) => ({ default: AccountPage })));
+const PortalPage = lazy(() => import("../features/hex/PortalPage").then(({ PortalPage }) => ({ default: PortalPage })));
+const PublicPayPage = lazy(() => import("../features/hex/PublicHexPages").then(({ PublicPayPage }) => ({ default: PublicPayPage })));
+const PublicInvitePage = lazy(() => import("../features/hex/PublicHexPages").then(({ PublicInvitePage }) => ({ default: PublicInvitePage })));
+const HexLegacyRedirect = lazy(() => import("../features/hex/PublicHexPages").then(({ HexLegacyRedirect }) => ({ default: HexLegacyRedirect })));
 const AdminLayout = lazy(() => import("../features/admin/AdminLayout").then(({ AdminLayout }) => ({ default: AdminLayout })));
 const AdminDashboardPage = lazy(loadAdminDashboardPage);
 const AdminLibrariesPage = lazy(loadAdminLibrariesPage);
+const AdminDiscoverPage = lazy(loadAdminDiscoverPage);
+const AdminCloudHubPage = lazy(loadAdminCloudHubPage);
+const AdminPlaybackPage = lazy(loadAdminPlaybackPage);
+const AdminPaymentsPage = lazy(loadAdminPaymentsPage);
 const AdminPluginsPage = lazy(loadAdminPluginsPage);
 const AdminNotificationsPage = lazy(loadAdminNotificationsPage);
 const AdminUsersPage = lazy(loadAdminUsersPage);
@@ -64,6 +77,25 @@ export function App() {
     content = (
       <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
         <RegisterPage />
+      </Suspense>
+    );
+  } else if (
+    pathname === "/pay"
+    || pathname.startsWith("/pay/")
+    || pathname.startsWith("/invite/")
+    || pathname === "/hex/pay"
+    || pathname.startsWith("/hex/pay/")
+    || pathname.startsWith("/hex/invite/")
+  ) {
+    content = (
+      <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
+        <Routes>
+          <Route path="/pay" element={<PublicPayPage />} />
+          <Route path="/pay/order/:orderId" element={<PublicPayPage />} />
+          <Route path="/invite/:token" element={<PublicInvitePage />} />
+          <Route path="/hex/*" element={<HexLegacyRedirect />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
       </Suspense>
     );
   } else {
@@ -213,41 +245,50 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
   }, [queryClient, user.canManageServer]);
 
   return (
-    <RouteErrorBoundary resetKey={`${location.key}:${location.pathname}:${location.search}`}>
-      <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
-        <Routes>
-          <Route element={<LuxShell user={user} serverName={serverName} />}>
-            <Route index element={<HomePage user={user} />} />
-            <Route path="libraries" element={<SuspensePage><LibrariesPage /></SuspensePage>} />
-            <Route path="libraries/:libraryId" element={<SuspensePage><LibraryPage serverName={serverName} /></SuspensePage>} />
-            <Route path="favorites" element={<SuspensePage><FavoritesPage /></SuspensePage>} />
-            <Route path="history" element={<SuspensePage><WatchHistoryPage /></SuspensePage>} />
-            <Route path="items/:itemId" element={<SuspensePage><MediaDetailPage /></SuspensePage>} />
-            <Route path="collections/:collectionId" element={<SuspensePage><CollectionDetailPage /></SuspensePage>} />
-            <Route path="people/:personId" element={<SuspensePage><PersonDetailPage user={user} /></SuspensePage>} />
-            <Route path="search" element={<SuspensePage><SearchPage /></SuspensePage>} />
-            <Route path="account" element={<Navigate to={`/account/${encodeURIComponent(user.id)}`} replace />} />
-            <Route path="account/:userId" element={<SuspensePage><AccountRoute user={user} /></SuspensePage>} />
-            <Route path="admin" element={user.canManageServer
-              ? <SuspensePage><AdminLayout /></SuspensePage>
-              : <Navigate to="/" replace />
-            }>
-              <Route index element={<AdminDashboardPage />} />
-              <Route path="libraries" element={<AdminLibrariesPage />} />
-              <Route path="plugins" element={<AdminPluginsPage />} />
-              <Route path="notifications" element={<AdminNotificationsPage />} />
-              <Route path="users" element={<AdminUsersPage />} />
-              <Route path="users/settings" element={<AdminUserSettingsPage />} />
-              <Route path="users/:userId" element={<AdminUserDetailPage />} />
-              <Route path="jobs" element={<AdminOperationsPage />} />
-              <Route path="settings" element={<AdminSettingsPage />} />
-              <Route path="changelog" element={<AdminChangelogPage />} />
+    <HexBridgeProvider>
+      <RouteErrorBoundary resetKey={`${location.key}:${location.pathname}:${location.search}`}>
+        <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
+          <Routes>
+            <Route element={<LuxShell user={user} serverName={serverName} />}>
+              <Route index element={<HomePage user={user} />} />
+              <Route path="libraries" element={<SuspensePage><LibrariesPage /></SuspensePage>} />
+              <Route path="libraries/:libraryId" element={<SuspensePage><LibraryPage serverName={serverName} /></SuspensePage>} />
+              <Route path="favorites" element={<SuspensePage><FavoritesPage /></SuspensePage>} />
+              <Route path="history" element={<SuspensePage><WatchHistoryPage /></SuspensePage>} />
+              <Route path="portal" element={<SuspensePage><PortalPage /></SuspensePage>} />
+              <Route path="items/:itemId" element={<SuspensePage><MediaDetailPage /></SuspensePage>} />
+              <Route path="collections/:collectionId" element={<SuspensePage><CollectionDetailPage /></SuspensePage>} />
+              <Route path="people/:personId" element={<SuspensePage><PersonDetailPage user={user} /></SuspensePage>} />
+              <Route path="search" element={<SuspensePage><SearchPage /></SuspensePage>} />
+              <Route path="account" element={<Navigate to={`/account/${encodeURIComponent(user.id)}`} replace />} />
+              <Route path="account/:userId" element={<SuspensePage><AccountRoute user={user} /></SuspensePage>} />
+              <Route path="admin" element={user.canManageServer
+                ? <SuspensePage><AdminLayout /></SuspensePage>
+                : <Navigate to="/" replace />
+              }>
+                <Route index element={<AdminDashboardPage />} />
+                <Route path="libraries" element={<AdminLibrariesPage />} />
+                <Route path="discover" element={<AdminDiscoverPage />} />
+                <Route path="cloud" element={<AdminCloudHubPage />} />
+                <Route path="cloud/downloaders/:instanceId" element={<AdminCloudHubPage />} />
+                <Route path="playback" element={<AdminPlaybackPage />} />
+                <Route path="payments" element={<AdminPaymentsPage />} />
+                <Route path="plugins" element={<AdminPluginsPage />} />
+                <Route path="notifications" element={<AdminNotificationsPage />} />
+                <Route path="users" element={<AdminUsersPage />} />
+                <Route path="users/settings" element={<AdminUserSettingsPage />} />
+                <Route path="users/:userId" element={<AdminUserDetailPage />} />
+                <Route path="jobs" element={<AdminOperationsPage />} />
+                <Route path="settings" element={<AdminSettingsPage />} />
+                <Route path="changelog" element={<AdminChangelogPage />} />
+              </Route>
+              <Route path="hex/*" element={<SuspensePage><HexLegacyRedirect /></SuspensePage>} />
             </Route>
-          </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </Suspense>
-    </RouteErrorBoundary>
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </RouteErrorBoundary>
+    </HexBridgeProvider>
   );
 }
 

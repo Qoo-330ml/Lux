@@ -1,11 +1,16 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, ClipboardList, RefreshCw } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import { RegisteredPlansWorkbench } from "./RegisteredPlansWorkbench";
 import { useAdminRealtimeConnectionState } from "./useAdminEvents";
 import { LogsSection } from "./operations/AuditLogsSection";
+
+const AdminHexLogsPanel = lazy(() =>
+  import("../hex/AdminHexLogsPanel").then(({ AdminHexLogsPanel }) => ({ default: AdminHexLogsPanel })),
+);
 import {
   auditLevel,
   compareOperationsJobs,
@@ -38,7 +43,25 @@ export function AdminOperationsPage() {
   const realtimeJobsFallbackInterval = adminRealtimeState === "connected"
     ? false
     : queryRefreshIntervals.adminJobs;
-  const [tab, setTab] = useState<OperationsTab>("registered");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [tab, setTabState] = useState<OperationsTab>(() => {
+    const raw = searchParams.get("tab");
+    if (raw === "runs" || raw === "logs" || raw === "hex-logs") return raw;
+    return "registered";
+  });
+  useEffect(() => {
+    const raw = searchParams.get("tab");
+    if (raw === "runs" || raw === "logs" || raw === "hex-logs" || raw === "registered") {
+      setTabState(raw);
+    }
+  }, [searchParams]);
+  const setTab = (next: OperationsTab) => {
+    setTabState(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "registered") nextParams.delete("tab");
+    else nextParams.set("tab", next);
+    setSearchParams(nextParams, { replace: true });
+  };
   const [status, setStatus] = useState("");
   const [logLevel, setLogLevel] = useState("");
   const [logSearch, setLogSearch] = useState("");
@@ -329,6 +352,7 @@ export function AdminOperationsPage() {
         <OperationsTabButton active={tab === "registered"} onClick={() => setTab("registered")} label="已注册任务" count={usingPlans ? registeredPlanTotal : tasks.data?.total ?? 0} />
         <OperationsTabButton active={tab === "runs"} onClick={() => setTab("runs")} label="运行记录" count={allJobItems.length} />
         <OperationsTabButton active={tab === "logs"} onClick={() => setTab("logs")} label="系统日志" count={logItems.length} />
+        <OperationsTabButton active={tab === "hex-logs"} onClick={() => setTab("hex-logs")} label="云盘与管线日志" />
       </nav>
 
       {tab === "registered" ? (
@@ -392,6 +416,11 @@ export function AdminOperationsPage() {
           exportSuccess={logExportSuccess}
         />
       ) : null}
+      {tab === "hex-logs" ? (
+        <Suspense fallback={<AdminOperationsState label="正在读取云盘与管线日志…" />}>
+          <AdminHexLogsPanel />
+        </Suspense>
+      ) : null}
     </div>
   );
 }
@@ -400,8 +429,8 @@ function OperationsStat({ label, value, detail, icon, tone = "default" }: { labe
   return <div className={`lux-operations-stat${tone === "warn" ? " is-warn" : ""}`}><span className="lux-operations-stat-icon">{icon}</span><div><small>{label}</small><strong>{value.toLocaleString("zh-CN")}</strong><p>{detail}</p></div></div>;
 }
 
-function OperationsTabButton({ active, label, count, onClick }: { active: boolean; label: string; count: number; onClick: () => void }) {
-  return <button className={`lux-operations-tab${active ? " is-active" : ""}`} type="button" role="tab" aria-selected={active} onClick={onClick}><span>{label}</span><small>{count}</small></button>;
+function OperationsTabButton({ active, label, count, onClick }: { active: boolean; label: string; count?: number; onClick: () => void }) {
+  return <button className={`lux-operations-tab${active ? " is-active" : ""}`} type="button" role="tab" aria-selected={active} onClick={onClick}><span>{label}</span>{count !== undefined ? <small>{count}</small> : null}</button>;
 }
 
 function combineOperationsJobs({

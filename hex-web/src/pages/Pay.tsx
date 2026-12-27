@@ -55,7 +55,7 @@ import {
 } from "@/lib/payment"
 import { useTheme } from "@/lib/theme"
 import { useToast } from "@/lib/toast"
-import { appPath, cn, copyText } from "@/lib/utils"
+import { appPath, cn, copyText, hexRoute, isUnifiedLuxSpa } from "@/lib/utils"
 
 const ACTIVE_ORDER_STORAGE_KEY = "hexgate:public-pay:active-order"
 
@@ -648,23 +648,34 @@ export default function PayPage() {
       {/* Clean Public Header */}
       <header className="hg-glass sticky top-0 z-30 border-b border-border/80">
         <div className="mx-auto flex h-14 w-full max-w-[1080px] items-center justify-between gap-3 px-4 sm:px-6">
-          <button
-            type="button"
-            onClick={handleBackToCatalog}
-            className="flex items-center gap-2.5 text-foreground cursor-pointer"
-          >
-            <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
-              <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
-            </span>
-            <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
-            <span className="hidden sm:inline text-xs text-muted-foreground border-l border-border pl-2.5">
-              会员自助服务
-            </span>
-          </button>
+          <div className="flex items-center gap-2.5">
+            {isUnifiedLuxSpa() && (
+              <Link
+                to="/"
+                className="inline-flex h-8 items-center gap-1 rounded-full border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+              >
+                <ArrowLeft className="h-3.5 w-3.5 text-primary" />
+                <span>返回 Lux</span>
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={handleBackToCatalog}
+              className="flex items-center gap-2.5 text-foreground cursor-pointer"
+            >
+              <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
+                <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
+              </span>
+              <span className="text-[15px] font-bold tracking-[-0.025em]">{isUnifiedLuxSpa() ? "Lux" : "Hexgate"}</span>
+              <span className="hidden sm:inline text-xs text-muted-foreground border-l border-border pl-2.5">
+                会员自助服务
+              </span>
+            </button>
+          </div>
 
           <div className="flex items-center gap-2">
             <Link
-              to="/my"
+              to={hexRoute("/my")}
               className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
             >
               <Coins className="h-3.5 w-3.5 text-warning" />
@@ -1572,7 +1583,7 @@ export default function PayPage() {
               </Button>
               {order.status === "fulfilled" && (
                 <Link
-                  to="/my"
+                  to={hexRoute("/my")}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground hover:bg-secondary"
                 >
                   <Coins className="h-3.5 w-3.5 text-warning" />

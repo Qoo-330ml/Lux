@@ -1,0 +1,540 @@
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@custom-variant dark (&:where(html:not([data-lux-theme="light"]), html:not([data-lux-theme="light"]) *));
+@source "../../../../hex-web/src";
+@source "./";
+
+/* =========================================================
+   Unified Lux × Hexgate Semantic Token Bridge
+   Maps Hexgate / Tailwind v4 tokens 1:1 onto Lux's --lux-*
+   design system without touching Lux's reset or cascade.
+   ========================================================= */
+@theme {
+  --color-background: #000000;
+  --color-foreground: #f5f5f7;
+  --color-card: #1c1c1e;
+  --color-card-foreground: #f5f5f7;
+  --color-popover: #1c1c1e;
+  --color-popover-foreground: #f5f5f7;
+  --color-primary: #0a84ff;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #2c2c2e;
+  --color-secondary-foreground: #f5f5f7;
+  --color-muted: #1c1c1e;
+  --color-muted-foreground: #98989d;
+  --color-accent: rgba(10, 132, 255, 0.18);
+  --color-accent-foreground: #0a84ff;
+  --color-destructive: #ff453a;
+  --color-destructive-foreground: #ffffff;
+  --color-success: #30d158;
+  --color-success-foreground: #042516;
+  --color-info: #0a84ff;
+  --color-info-foreground: #ffffff;
+  --color-warning: #ff9f0a;
+  --color-warning-foreground: #1b170d;
+  --color-border: rgba(255, 255, 255, 0.11);
+  --color-input: rgba(255, 255, 255, 0.13);
+  --color-ring: rgba(10, 132, 255, 0.34);
+  --color-sidebar: rgba(20, 20, 22, 0.88);
+  --color-surface: #1c1c1e;
+  --color-surface-hover: rgba(255, 255, 255, 0.06);
+  --color-surface-active: rgba(10, 132, 255, 0.18);
+  --radius: 0.75rem;
+}
+
+:root {
+  --hg-brand-accent: #0a84ff;
+  --hg-brand-accent-hover: #409cff;
+  --hg-brand-accent-fg: #ffffff;
+
+  --color-background: var(--lux-bg, #000000);
+  --color-foreground: var(--lux-text, #f5f5f7);
+  --color-card: var(--lux-canvas-card, #1c1c1e);
+  --color-card-foreground: var(--lux-text, #f5f5f7);
+  --color-popover: var(--lux-canvas-card, #1c1c1e);
+  --color-popover-foreground: var(--lux-text, #f5f5f7);
+  --color-primary: var(--hg-brand-accent);
+  --color-primary-foreground: var(--hg-brand-accent-fg);
+  --color-secondary: rgba(118, 118, 128, 0.24);
+  --color-secondary-foreground: var(--lux-text, #f5f5f7);
+  --color-muted: var(--lux-canvas-card, #1c1c1e);
+  --color-muted-foreground: var(--lux-muted, rgba(235, 235, 245, 0.68));
+  --color-accent: color-mix(in srgb, var(--hg-brand-accent) 18%, transparent);
+  --color-accent-foreground: var(--hg-brand-accent);
+  --color-destructive: var(--lux-status-danger, #ff453a);
+  --color-destructive-foreground: #ffffff;
+  --color-success: var(--lux-status-success, #30d158);
+  --color-success-foreground: #042516;
+  --color-info: var(--lux-status-info, #0a84ff);
+  --color-info-foreground: #ffffff;
+  --color-warning: var(--lux-status-warning, #ff9f0a);
+  --color-warning-foreground: #1b170d;
+  --color-border: var(--lux-hairline, rgba(255, 255, 255, 0.11));
+  --color-input: var(--lux-line-soft, rgba(255, 255, 255, 0.13));
+  --color-ring: color-mix(in srgb, var(--hg-brand-accent) 34%, transparent);
+  --color-sidebar: var(--lux-sidebar-bg, rgba(20, 20, 22, 0.88));
+  --color-surface: var(--lux-canvas-card, #1c1c1e);
+  --color-surface-hover: var(--lux-surface-hover, rgba(255, 255, 255, 0.06));
+  --color-surface-active: color-mix(in srgb, var(--hg-brand-accent) 18%, transparent);
+
+  --bg-main: 0 0% 0%;
+  --bg-card: 240 8% 5%;
+  --bg-card-elevated: 240 3% 11%;
+  --bg-card-hover: 240 3% 15%;
+  --bg-input: 240 3% 11%;
+  --text-main: 0 0% 100%;
+  --text-muted: 240 3% 61%;
+  --text-subtle: 240 3% 45%;
+  --mdy-accent: var(--hg-brand-accent);
+  --mdy-accent-2: var(--hg-brand-accent-hover);
+  --mdy-btn-primary: var(--hg-brand-accent);
+  --mdy-btn-primary-hover: var(--hg-brand-accent-hover);
+  --mdy-btn-on-primary: var(--hg-brand-accent-fg);
+  --hg-settings-canvas: var(--lux-canvas-grouped, #000000);
+  --hg-settings-group: var(--lux-canvas-card, #1c1c1e);
+
+  --lg-fill: var(--lux-glass-surface, rgba(24, 24, 28, 0.76));
+  --lg-fill-strong: var(--lux-glass-surface-strong, rgba(28, 28, 32, 0.9));
+  --lg-border: var(--lux-glass-border, rgba(255, 255, 255, 0.12));
+  --hg-tabbar-bg: rgba(16, 16, 18, 0.86);
+  --dock-ink: rgba(255, 255, 255, 0.52);
+  --dock-ink-hover: rgba(255, 255, 255, 0.96);
+
+  --mobile-dock-clearance: 68px;
+  --ease-route: var(--lux-ease, cubic-bezier(0.32, 0.72, 0, 1));
+  --hg-card-pad: 1rem;
+  --hg-grid-line: rgba(255, 255, 255, 0.04);
+  --hg-hairline: var(--lux-hairline, rgba(255, 255, 255, 0.11));
+  --hg-hairline-strong: var(--lux-line, rgba(255, 255, 255, 0.18));
+  --hg-glass: var(--lux-glass-surface-strong, rgba(22, 22, 24, 0.86));
+  --hg-shadow-card: none;
+  --hg-shadow-elevated: var(--lux-shadow-floating, 0 24px 64px rgba(0, 0, 0, 0.68));
+  --hg-poster-shadow: var(--lux-poster-shadow, 0 10px 28px rgba(0, 0, 0, 0.55));
+  --hg-switch-off: #39393d;
+  --hg-heat-0: #1c1c1e;
+  --hg-heat-1: color-mix(in srgb, var(--hg-brand-accent) 26%, #1c1c1e);
+  --hg-heat-2: color-mix(in srgb, var(--hg-brand-accent) 52%, #1c1c1e);
+  --hg-heat-3: color-mix(in srgb, var(--hg-brand-accent) 78%, #1c1c1e);
+  --hg-heat-4: var(--hg-brand-accent);
+  --hg-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --hg-scrollbar-track: transparent;
+}
+
+@media (min-width: 40rem) {
+  :root {
+    --hg-card-pad: 1.25rem;
+  }
+}
+
+:root[data-lux-theme="light"] {
+  --hg-brand-accent: #007aff;
+  --hg-brand-accent-hover: #0062cc;
+  --hg-brand-accent-fg: #ffffff;
+
+  --color-background: var(--lux-bg, #ffffff);
+  --color-foreground: var(--lux-text, #1c1c1e);
+  --color-card: var(--lux-canvas-card, #ffffff);
+  --color-card-foreground: var(--lux-text, #1c1c1e);
+  --color-popover: #ffffff;
+  --color-popover-foreground: var(--lux-text, #1c1c1e);
+  --color-secondary: #f2f2f7;
+  --color-secondary-foreground: var(--lux-text, #1c1c1e);
+  --color-muted: #f2f2f7;
+  --color-muted-foreground: var(--lux-muted, #515156);
+  --color-accent: color-mix(in srgb, var(--hg-brand-accent) 11%, transparent);
+  --color-accent-foreground: var(--hg-brand-accent);
+  --color-destructive: #ff3b30;
+  --color-destructive-foreground: #ffffff;
+  --color-success: #34c759;
+  --color-success-foreground: #ffffff;
+  --color-info: #007aff;
+  --color-info-foreground: #ffffff;
+  --color-warning: #ff9500;
+  --color-warning-foreground: #ffffff;
+  --color-border: var(--lux-hairline, rgba(0, 0, 0, 0.08));
+  --color-input: rgba(0, 0, 0, 0.1);
+  --color-ring: color-mix(in srgb, var(--hg-brand-accent) 26%, transparent);
+  --color-sidebar: var(--lux-sidebar-bg, rgba(247, 247, 249, 0.88));
+  --color-surface: #ffffff;
+  --color-surface-hover: rgba(0, 0, 0, 0.04);
+  --color-surface-active: color-mix(in srgb, var(--hg-brand-accent) 11%, transparent);
+
+  --bg-main: 0 0% 100%;
+  --bg-card: 0 0% 100%;
+  --bg-card-elevated: 0 0% 100%;
+  --bg-card-hover: 240 14% 94%;
+  --bg-input: 0 0% 100%;
+  --text-main: 240 4% 12%;
+  --text-muted: 240 2% 43%;
+  --text-subtle: 240 3% 56%;
+  --hg-settings-canvas: var(--lux-canvas-grouped, #f2f2f7);
+  --hg-settings-group: var(--lux-canvas-card, #ffffff);
+  --hg-tabbar-bg: rgba(255, 255, 255, 0.86);
+  --dock-ink: rgba(29, 29, 31, 0.52);
+  --dock-ink-hover: rgba(29, 29, 31, 0.92);
+  --hg-grid-line: rgba(0, 0, 0, 0.035);
+  --hg-hairline: var(--lux-hairline, rgba(0, 0, 0, 0.08));
+  --hg-hairline-strong: rgba(0, 0, 0, 0.14);
+  --hg-switch-off: rgba(120, 120, 128, 0.28);
+  --hg-heat-0: #ebebf0;
+  --hg-heat-1: color-mix(in srgb, var(--hg-brand-accent) 24%, #ffffff);
+  --hg-heat-2: color-mix(in srgb, var(--hg-brand-accent) 48%, #ffffff);
+  --hg-heat-3: color-mix(in srgb, var(--hg-brand-accent) 74%, #ffffff);
+  --hg-heat-4: var(--hg-brand-accent);
+  --hg-scrollbar-thumb: rgba(0, 0, 0, 0.18);
+}
+
+/* Follow Lux user-selected vibrant accent presets automatically */
+html[data-lux-accent="podcast"],
+html[data-lux-accent="berry"],
+html[data-lux-accent="ocean"],
+html[data-lux-accent="amber"],
+html[data-lux-accent="mint"] {
+  --hg-brand-accent: var(--lux-accent);
+  --hg-brand-accent-hover: color-mix(in srgb, var(--lux-accent) 86%, #ffffff);
+  --hg-brand-accent-fg: var(--lux-accent-foreground, #ffffff);
+}
+
+/* Scoped Hexgate stage container inside LuxShell */
+.lux-hex-stage {
+  color: var(--color-foreground);
+  font-size: 14px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.lux-hex-stage * {
+  border-color: var(--color-border);
+}
+
+/* Portal page padding inside LuxShell main area */
+.lux-portal-page {
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: calc(var(--lux-header-height, 52px) + 18px) clamp(16px, 3vw, 34px) 72px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hg-apple-ambient,
+.hg-architect-grid {
+  background-color: var(--hg-settings-canvas);
+}
+
+.hg-glass {
+  background: var(--lg-fill-strong);
+  backdrop-filter: blur(28px) saturate(1.75);
+  -webkit-backdrop-filter: blur(28px) saturate(1.75);
+}
+
+.hg-page-title {
+  font-size: clamp(1.7rem, 2.6vw, 2.05rem);
+  font-weight: 780;
+  line-height: 1.12;
+  letter-spacing: -0.032em;
+  color: var(--color-foreground);
+}
+
+.hg-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 22px;
+  border-top: 1px solid var(--hg-hairline);
+}
+
+.hg-section-title {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.22;
+  letter-spacing: -0.025em;
+  color: var(--color-foreground);
+}
+
+.hg-rail {
+  display: flex;
+  gap: 16px;
+  overflow-x: auto;
+  overflow-y: visible;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  touch-action: manipulation;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hg-rail {
+    scroll-behavior: smooth;
+  }
+}
+
+.hg-rail > * {
+  scroll-snap-align: start;
+}
+
+.hg-poster-frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 10px;
+  background-color: var(--color-secondary);
+  box-shadow: var(--hg-poster-shadow);
+  outline: 1px solid var(--lux-poster-ring, rgba(255, 255, 255, 0.11));
+  outline-offset: -1px;
+}
+
+.hg-inset-group {
+  background: var(--hg-settings-group);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+html:not([data-lux-theme="light"]) .hg-inset-group {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage {
+  --color-card: var(--hg-settings-group);
+}
+
+.hg-settings-stage [data-ui-slot="card"] {
+  border-radius: 14px;
+  border-color: transparent;
+  background-color: var(--hg-settings-group);
+  box-shadow: none;
+}
+
+html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="card"] {
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage [data-ui-slot="card-header"] {
+  border-bottom: 1px solid var(--hg-hairline);
+  padding-top: 14px;
+  padding-bottom: 12px;
+}
+
+.hg-settings-stage [data-ui-slot="card-content"] {
+  padding-top: 16px;
+}
+
+.hg-settings-stage [data-ui-slot="table-wrap"] {
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background-color: var(--hg-settings-group);
+  overflow-x: auto;
+}
+
+html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="table-wrap"] {
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage [data-ui-slot="card"] [data-ui-slot="table-wrap"],
+.hg-settings-stage .hg-inset-group [data-ui-slot="table-wrap"] {
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  background-color: transparent;
+}
+
+.hg-settings-stage [data-ui-slot="empty-state"] {
+  border-radius: 14px;
+  border: 0;
+  background-color: var(--hg-settings-group);
+}
+
+html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="empty-state"] {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.hg-settings-stage [data-ui-slot="card"] [data-ui-slot="empty-state"],
+.hg-settings-stage .hg-inset-group [data-ui-slot="empty-state"] {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+.hg-settings-stage [data-ui-slot="segmented-control"] {
+  background-color: var(--lux-bg-pill, rgba(118, 118, 128, 0.24));
+}
+
+.hg-settings-stage [data-ui-slot="input"] {
+  background-color: var(--lux-input-bg, rgba(118, 118, 128, 0.22));
+  border-color: transparent;
+}
+
+.hg-settings-stage [data-ui-slot="input"]:focus-visible {
+  background-color: var(--lux-surface-raised, #2c2c2e);
+  border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
+}
+
+html[data-lux-theme="light"] .hg-settings-stage [data-ui-slot="input"]:focus-visible {
+  background-color: #ffffff;
+}
+
+.hg-grid-matrix {
+  display: grid;
+  gap: 16px;
+}
+
+.hg-grid-matrix > * {
+  background-color: transparent;
+  border: 1px solid var(--hg-hairline);
+  border-radius: 12px;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.hg-grid-matrix > *:hover {
+  border-color: var(--hg-hairline-strong);
+}
+
+@keyframes mdy-page-fade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.mdy-page-enter {
+  animation: mdy-page-fade 0.18s var(--ease-route) backwards;
+}
+
+.mdy-sticky-save-bar {
+  position: sticky;
+  bottom: 16px;
+  z-index: 35;
+  border-radius: 14px;
+  background: var(--lg-fill-strong);
+  backdrop-filter: blur(24px) saturate(1.65);
+  -webkit-backdrop-filter: blur(24px) saturate(1.65);
+  border: 1px solid var(--hg-hairline-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+
+.native-plugin-surface {
+  border: 1px solid var(--color-border);
+  background: var(--color-card);
+  border-radius: 14px;
+  box-shadow: var(--hg-shadow-card);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@keyframes hg-stripe-slide {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 20px 0;
+  }
+}
+
+.hg-stripe-waiting {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #0ea5e9,
+    #0ea5e9 5px,
+    #38bdf8 5px,
+    #38bdf8 10px
+  );
+  background-size: 20px 20px;
+  animation: hg-stripe-slide 1.4s linear infinite;
+}
+
+.hg-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 58px;
+}
+
+.hg-cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 156px;
+}
+
+@supports not (content-visibility: auto) {
+  .hg-cv-row,
+  .hg-cv-card {
+    contain: layout style paint;
+  }
+}
+
+/* =========================================================
+   Unified Lux Host Stage Framing
+   ========================================================= */
+.lux-hex-stage {
+  color: var(--color-foreground);
+  font-family: inherit;
+  min-width: 0;
+}
+
+.lux-hex-stage.is-portal {
+  margin: 0 auto;
+  max-width: 1120px;
+  padding: 20px clamp(16px, 3vw, 32px) 64px;
+}
+
+.lux-admin-hex-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--lux-bg-pill);
+  margin-bottom: 18px;
+}
+
+.lux-admin-hex-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lux-muted);
+  font-size: 0.82rem;
+  font-weight: 560;
+  cursor: pointer;
+  transition: color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.lux-admin-hex-switch-btn:hover {
+  color: var(--lux-text);
+  background: color-mix(in srgb, var(--lux-text) 6%, transparent);
+}
+
+.lux-admin-hex-switch-btn.is-active {
+  color: var(--lux-text);
+  background: var(--lux-canvas-card);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+}

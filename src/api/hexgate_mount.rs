@@ -54,10 +54,11 @@ pub(super) fn embedded_avatars_router(state: &ReadyAppState) -> Router {
     hexgate_server::build_uploaded_avatars_router(hexgate.state().clone())
 }
 
-/// Serves the Hexgate SPA bundle under `/hex/*` (`hex-web/dist`), redirecting bare `/hex` to
-/// `/hex/` and keeping missing `/hex/assets/*` chunks as 404 rather than serving `index.html`.
+/// Serves the unified Lux SPA bundle under `/hex/*` so legacy `/hex/*` bookmarks boot the single
+/// SPA and redirect client-side to the unified `/portal` and `/admin/*` routes, while keeping bare
+/// `/hex` -> `/hex/` redirection and missing `/hex/assets/*` chunks as 404.
 pub(super) fn hex_spa_router() -> Router {
-    let root = hex_web_root();
+    let root = web_root();
     let assets_dir = root.join("assets");
     let index_html = root.join("index.html");
     Router::new()

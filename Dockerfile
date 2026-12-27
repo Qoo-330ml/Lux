@@ -9,16 +9,8 @@ RUN corepack enable \
     && corepack prepare pnpm@11.9.0 --activate \
     && pnpm install --frozen-lockfile
 COPY web ./
+COPY hex-web/src /src/hex-web/src
 RUN pnpm build
-
-FROM node:22-bookworm-slim AS hex-web-builder
-
-WORKDIR /src/hex-web
-COPY hex-web/package.json hex-web/package-lock.json ./
-RUN npm ci
-COPY hex-web ./
-ENV HEX_WEB_BASE=/hex/
-RUN npm run build
 
 FROM rust:1.94-bookworm AS builder
 
@@ -98,13 +90,11 @@ LABEL org.opencontainers.image.title="Lux × Hexgate" \
 COPY --from=builder /src/target/release/luxd /usr/local/bin/luxd
 COPY --from=builder /src/assets/fonts/SmileySans-LICENSE.txt /usr/share/doc/lux/SmileySans-LICENSE.txt
 COPY --from=web-builder /src/web/dist /usr/local/share/lux/web
-COPY --from=hex-web-builder /src/hex-web/dist /usr/local/share/lux/hex-web
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 ENV LUX_HTTP_ADDR=0.0.0.0:8097 \
     LUX_CONFIG_DIR=/config \
     LUX_WEB_DIR=/usr/local/share/lux/web \
-    LUX_HEX_WEB_DIR=/usr/local/share/lux/hex-web \
     LUX_SCAN_CONCURRENCY=4 \
     MALLOC_ARENA_MAX=2 \
     _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:4 \

@@ -8,6 +8,7 @@ import { useShellContext } from "../../components/layout/shell-context";
 import { adminNav } from "./admin-nav-items";
 import { prefetchAdminPage } from "./admin-navigation";
 import { useAdminEvents } from "./useAdminEvents";
+import { HexAdminEventsBridge } from "../hex/HexAdminEventsBridge";
 
 export { adminNav };
 
@@ -79,6 +80,7 @@ export function AdminLayout() {
 
   return (
     <section className={hasUnifiedSidebar ? "lux-admin-layout is-shell-managed" : "lux-admin-layout"}>
+      <HexAdminEventsBridge />
       {!hasUnifiedSidebar ? (
         <aside className="lux-admin-sidebar" aria-label="管理员导航">
           <div className="lux-admin-sidebar-heading">

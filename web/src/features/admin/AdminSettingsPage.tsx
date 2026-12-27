@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Save, Settings2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Check, Cloud, Save, Server, Settings2 } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { AdminApiKeyPanel } from "./AdminApiKeyPanel";
@@ -12,6 +13,10 @@ import type {
 } from "../../lib/api/types";
 import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField } from "../../components/ui";
 
+const AdminHexSettingsPanel = lazy(() =>
+  import("../hex/AdminHexSettingsPanel").then(({ AdminHexSettingsPanel }) => ({ default: AdminHexSettingsPanel })),
+);
+
 const emptyNetworkProxy: AdminNetworkProxySettings = {
   configured: false,
   url: null,
@@ -22,6 +27,8 @@ const emptyNetworkProxy: AdminNetworkProxySettings = {
 
 export function AdminSettingsPage() {
   const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeScope = searchParams.get("tab") === "cloud" ? "cloud" : "media";
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings() });
   const plugins = useQuery({
     queryKey: queryKeys.adminPlugins,
@@ -122,31 +129,79 @@ export function AdminSettingsPage() {
     onError: () => setProxyDiagnostics(null),
   });
 
-  if (settings.isPending) return <AdminSettingsState label="正在读取服务器设置…" />;
-  if (settings.error) return <AdminSettingsState label={settings.error.message} error />;
+  const switchSettingsScope = (next: "media" | "cloud") => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "media") {
+      nextParams.delete("tab");
+      nextParams.delete("section");
+      nextParams.delete("hexpool");
+      nextParams.delete("extTab");
+    } else {
+      nextParams.set("tab", "cloud");
+      if (!nextParams.get("section")) {
+        nextParams.set("section", "general");
+      }
+    }
+    setSearchParams(nextParams, { replace: true });
+  };
 
-  const networkProxy = settings.data.networkProxy ?? emptyNetworkProxy;
+  if (activeScope === "media") {
+    if (settings.isPending) return <AdminSettingsState label="正在读取服务器设置…" />;
+    if (settings.error) return <AdminSettingsState label={settings.error.message} error />;
+  }
+
+  const networkProxy = settings.data?.networkProxy ?? emptyNetworkProxy;
   const loginBackgroundPlugins = (plugins.data?.plugins ?? []).filter((plugin) =>
     plugin.installed
     && plugin.enabled
     && plugin.available
     && plugin.capabilities?.includes("login_background.get"),
   );
-  const savedLoginBackgroundSource = settings.data.loginBackgroundSource ?? "STATIC";
+  const savedLoginBackgroundSource = settings.data?.loginBackgroundSource ?? "STATIC";
   const savedPluginIsAvailable = loginBackgroundPlugins.some(
     (plugin) => `PLUGIN:${plugin.id}` === loginBackgroundSource,
   );
   const loginBackgroundStatusMessage = loginBackgroundSource === savedLoginBackgroundSource
-    ? getLoginBackgroundStatusMessage(settings.data.loginBackgroundSourceStatus)
+    ? getLoginBackgroundStatusMessage(settings.data?.loginBackgroundSourceStatus)
     : null;
   return (
     <div className="lux-admin-page">
       <header className="lux-admin-page-heading">
         <div>
           <h1>服务器设置</h1>
-          <p>调整播放状态、网络访问和用户体验相关的全局策略。</p>
+          <p>调整播放状态、网络访问、云盘管线与扩展相关的全局策略。</p>
         </div>
       </header>
+
+      <div className="lux-admin-hex-switch" role="tablist" aria-label="服务器设置分类">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeScope === "media"}
+          className={activeScope === "media" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          onClick={() => switchSettingsScope("media")}
+        >
+          <Server size={14} aria-hidden="true" />
+          <span>媒体服务</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeScope === "cloud"}
+          className={activeScope === "cloud" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          onClick={() => switchSettingsScope("cloud")}
+        >
+          <Cloud size={14} aria-hidden="true" />
+          <span>云盘与扩展</span>
+        </button>
+      </div>
+
+      {activeScope === "cloud" ? (
+        <Suspense fallback={<AdminSettingsState label="正在读取云盘与扩展设置…" />}>
+          <AdminHexSettingsPanel />
+        </Suspense>
+      ) : (
+        <>
 
       <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="admin-api-key-heading">
         <AdminApiKeyPanel />
@@ -284,6 +339,8 @@ export function AdminSettingsPage() {
         <div className="lux-admin-panel-heading"><div><h2>服务信息</h2></div></div>
         <p>媒体扫描、元数据任务和数据库健康状态可在控制台的对应页面查看。Lux Web 与管理 API 使用同源会话和 CSRF 保护。</p>
       </section>
+        </>
+      )}
     </div>
   );
 }

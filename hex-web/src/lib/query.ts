@@ -151,12 +151,16 @@ function createQueryClient() {
   })
 }
 
-/** 应用级 QueryClient（在 main.tsx 通过 QueryClientProvider 注入） */
-export const queryClient = createQueryClient()
+/** 应用级 QueryClient（在 main.tsx 通过 QueryClientProvider 注入，单 SPA 下可绑定宿主 QueryClient） */
+export let queryClient = createQueryClient()
+
+export function bindSharedQueryClient(client: QueryClient) {
+  queryClient = client
+}
 
 /** 整体清空缓存：登出 / 切换账号时调用，避免上一个账号的数据残留 */
 export function clearApiQueryCache() {
-  queryClient.clear()
+  queryClient.removeQueries({ queryKey: [QUERY_ROOT] })
 }
 
 /**

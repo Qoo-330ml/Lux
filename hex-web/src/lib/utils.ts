@@ -26,7 +26,13 @@ export interface EmbeddedSessionInfo {
 
 let embeddedSessionPromise: Promise<EmbeddedSessionInfo> | null = null
 
+export function isUnifiedLuxSpa(): boolean {
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env
+  return env?.VITE_LUX_EMBEDDED_HEX === "1"
+}
+
 export function appBasePath(): string {
+  if (isUnifiedLuxSpa()) return ""
   const raw = (import.meta.env.BASE_URL || "/").trim()
   if (!raw || raw === "/") return ""
   const withLeading = raw.startsWith("/") ? raw : `/${raw}`
@@ -34,17 +40,71 @@ export function appBasePath(): string {
 }
 
 export function isEmbeddedBase(): boolean {
-  return appBasePath().length > 0
+  return isUnifiedLuxSpa() || appBasePath().length > 0
 }
 
 export function isEmbeddedInLux(): boolean {
   return embeddedInLuxRuntime ?? isEmbeddedBase()
 }
 
+export function hexRoute(path: string): string {
+  if (!isUnifiedLuxSpa()) return path
+  const [pathnameRaw, queryPart] = path.split("?", 2)
+  const pathname = pathnameRaw.replace(/\/+$/, "") || "/"
+  const params = new URLSearchParams(queryPart ?? "")
+  const withQuery = (target: string, extra?: Record<string, string>) => {
+    const merged = new URLSearchParams(params)
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        merged.set(k, v)
+      }
+    }
+    const qs = merged.toString()
+    return qs ? `${target}?${qs}` : target
+  }
+
+  if (pathname === "/") return withQuery("/admin")
+  if (pathname === "/my") return withQuery("/portal")
+  if (pathname === "/pay" || pathname.startsWith("/pay/")) return withQuery(pathname)
+  if (pathname.startsWith("/invite/")) return withQuery(pathname)
+  if (pathname === "/discover" || pathname === "/subscriptions") return withQuery("/admin/discover")
+  if (pathname === "/storage" || pathname === "/account") return withQuery("/admin/cloud", { section: "storage" })
+  if (pathname === "/files") return withQuery("/admin/cloud", { section: "storage", tab: "files" })
+  if (pathname === "/pipeline") return withQuery("/admin/cloud", { section: "pipeline" })
+  if (pathname === "/playback/strm") return withQuery("/admin/cloud", { section: "pipeline", tab: "strm" })
+  if (pathname === "/files/organizer") return withQuery("/admin/cloud", { section: "pipeline", tab: "organizer" })
+  if (pathname === "/upload") return withQuery("/admin/cloud", { section: "pipeline", tab: "upload" })
+  if (pathname === "/downloaders") return withQuery("/admin/cloud", { section: "downloaders" })
+  if (pathname.startsWith("/downloaders/")) {
+    const rest = pathname.slice("/downloaders/".length)
+    return withQuery(`/admin/cloud/downloaders/${rest}`, { section: "downloaders" })
+  }
+  if (pathname === "/emby" || pathname === "/monitor") return withQuery("/admin/playback")
+  if (pathname === "/users") return withQuery("/admin/users")
+  if (pathname === "/payments" || pathname === "/settings/payment" || pathname === "/settings/payments") {
+    return withQuery("/admin/payments")
+  }
+  if (pathname === "/logs" || pathname === "/settings/logs") return withQuery("/admin/jobs", { tab: "hex-logs" })
+  if (pathname === "/settings/hexpool" || pathname === "/hexpool") {
+    return withQuery("/admin/settings", { tab: "cloud", section: "extensions", hexpool: "1" })
+  }
+  if (pathname === "/settings/extensions") return withQuery("/admin/settings", { tab: "cloud", section: "extensions" })
+  if (pathname === "/settings/notify") return withQuery("/admin/settings", { tab: "cloud", section: "notify" })
+  if (pathname === "/settings/general" || pathname === "/settings" || pathname === "/config" || pathname === "/about") {
+    return withQuery("/admin/settings", { tab: "cloud", section: "general" })
+  }
+  if (pathname.startsWith("/settings/")) {
+    const sec = pathname.slice("/settings/".length)
+    return withQuery("/admin/settings", { tab: "cloud", section: sec })
+  }
+  return withQuery(pathname)
+}
+
 export function appPath(routePath: string): string {
+  const mapped = hexRoute(routePath)
   const base = appBasePath()
-  if (!routePath) return base || "/"
-  const normalized = routePath.startsWith("/") ? routePath : `/${routePath}`
+  if (!mapped) return base || "/"
+  const normalized = mapped.startsWith("/") ? mapped : `/${mapped}`
   if (!base || normalized === base || normalized.startsWith(`${base}/`)) {
     return normalized
   }

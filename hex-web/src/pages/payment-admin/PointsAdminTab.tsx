@@ -57,7 +57,7 @@ import {
 } from "@/lib/economy"
 import { formatDateTime, type EmbyUserGroupItem } from "@/lib/payment"
 import { useToast } from "@/lib/toast"
-import { cn, copyText } from "@/lib/utils"
+import { appPath, cn, copyText } from "@/lib/utils"
 import { SHOP_ITEM_TYPE_META, deriveCouponStatus, getWalletTxTypeLabel } from "@/pages/economyData"
 
 type PointsSubTab = "stats" | "items" | "campaigns" | "redeems" | "settings"
@@ -472,12 +472,12 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
           ]}
         />
         <a
-          href="/my"
+          href={appPath("/my")}
           target="_blank"
           rel="noreferrer"
           className="text-xs font-medium text-primary hover:underline"
         >
-          打开 /my 用户中心 →
+          打开会员与积分中心 →
         </a>
       </div>
 

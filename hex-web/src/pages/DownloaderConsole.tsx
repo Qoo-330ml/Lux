@@ -12,7 +12,7 @@ import {
   Replace,
   Turtle,
 } from "lucide-react"
-import { apiFetch, cn } from "@/lib/utils"
+import { apiFetch, cn, hexRoute } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { usePolling } from "@/lib/usePolling"
@@ -66,7 +66,7 @@ function ConfigPanelFallback() {
   )
 }
 
-export default function DownloaderConsole() {
+export default function DownloaderConsole({ embedded = false }: { embedded?: boolean } = {}) {
   const { instanceId } = useParams<{ instanceId?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -75,11 +75,15 @@ export default function DownloaderConsole() {
   const viewTab: DownloaderTab = searchParams.get("tab") === "config" ? "config" : "tasks"
   const setViewTab = useCallback(
     (next: DownloaderTab) => {
-      if (next === "config") {
-        setSearchParams({ tab: "config" }, { replace: true })
-      } else {
-        setSearchParams({}, { replace: true })
-      }
+      setSearchParams(
+        prev => {
+          const nextParams = new URLSearchParams(prev)
+          if (next === "config") nextParams.set("tab", "config")
+          else nextParams.delete("tab")
+          return nextParams
+        },
+        { replace: true },
+      )
     },
     [setSearchParams],
   )
@@ -365,14 +369,16 @@ export default function DownloaderConsole() {
 
   const handleInstanceChange = (nextId: string) => {
     setSelectedId(nextId)
-    navigate(`/downloaders/${encodeURIComponent(nextId)}`, { replace: true })
+    navigate(hexRoute(`/downloaders/${encodeURIComponent(nextId)}`), { replace: true })
   }
 
   const pageHeader = (
     <header className="space-y-3.5">
-      <div className="flex items-center justify-between gap-3">
-        <h1 className="hg-page-title shrink-0">下载器</h1>
-      </div>
+      {!embedded && (
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="hg-page-title shrink-0">下载器</h1>
+        </div>
+      )}
       <div className="min-w-0 max-w-full overflow-x-auto no-scrollbar">
         <SegmentedControl<DownloaderTab>
           value={viewTab}
@@ -399,7 +405,7 @@ export default function DownloaderConsole() {
             onChanged={() => void loadInstances()}
             onOpenConsole={id => {
               setSelectedId(id)
-              navigate(`/downloaders/${encodeURIComponent(id)}`, { replace: true })
+              navigate(hexRoute(`/downloaders/${encodeURIComponent(id)}`), { replace: true })
             }}
           />
         </Suspense>

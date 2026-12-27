@@ -100,6 +100,8 @@ export function orderLibraries<T extends { id: string }>(libraries: T[], savedOr
 export function applyAccountTheme(theme: LuxTheme): void {
   if (typeof document !== "undefined") {
     document.documentElement.dataset.luxTheme = theme;
+    document.documentElement.classList.toggle("dark", theme !== "light");
+    document.documentElement.style.colorScheme = theme;
     const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (favicon) favicon.href = theme === "light" ? "/favicon.svg" : "/favicon-white.svg";
     const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');

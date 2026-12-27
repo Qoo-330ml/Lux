@@ -567,17 +567,6 @@ pub(super) fn web_root() -> PathBuf {
     FsPath::new("web/dist").to_path_buf()
 }
 
-pub(super) fn hex_web_root() -> PathBuf {
-    if let Some(directory) = std::env::var_os("LUX_HEX_WEB_DIR")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("HEXGATE_WEB_DIST").filter(|value| !value.is_empty()))
-    {
-        return PathBuf::from(directory);
-    }
-
-    FsPath::new("hex-web/dist").to_path_buf()
-}
-
 pub(super) async fn web_logo() -> Response {
     static_response("image/svg+xml", include_str!("../../logo.svg"))
 }

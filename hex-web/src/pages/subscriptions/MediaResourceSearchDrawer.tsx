@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { Film, Loader2, Search, Settings, Tv } from "lucide-react"
-import { apiFetch, copyText } from "@/lib/utils"
+import { apiFetch, copyText, hexRoute } from "@/lib/utils"
 import { DEFAULT_TRANSFER_INBOX_DIR, getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import SlidePanel from "@/components/SlidePanel"
@@ -599,7 +599,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
               title="尚未配置可主动搜索的资源源"
               description="请先在设置中心启用 PanSou、TG 频道、PT 站点或动漫源插件，或接入 HexPool 协作。"
             >
-              <Button size="sm" variant="outline" onClick={() => { onClose(); navigate("/settings/extensions") }}>
+              <Button size="sm" variant="outline" onClick={() => { onClose(); navigate(hexRoute("/settings/extensions")) }}>
                 前往配置源插件
               </Button>
             </EmptyState>
@@ -655,7 +655,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
                   onCopyLink={target => void handleCopyItemLink(target)}
                   onGoConfigureExtensions={() => {
                     onClose()
-                    navigate("/settings/extensions")
+                    navigate(hexRoute("/settings/extensions"))
                   }}
                 />
               ))}

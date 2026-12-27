@@ -36,7 +36,14 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
   const tab = parseTab(searchParams.get("tab"))
 
   const setTab = (next: PipelineTab) => {
-    setSearchParams({ tab: next }, { replace: true })
+    setSearchParams(
+      prev => {
+        const nextParams = new URLSearchParams(prev)
+        nextParams.set("tab", next)
+        return nextParams
+      },
+      { replace: true },
+    )
   }
 
   return (

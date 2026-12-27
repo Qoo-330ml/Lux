@@ -12,6 +12,7 @@ import { AdminLayout } from "../src/features/admin/AdminLayout";
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 vi.mock("../src/features/admin/useAdminEvents", () => ({ useAdminEvents: () => undefined }));
+vi.mock("../src/features/hex/HexAdminEventsBridge", () => ({ HexAdminEventsBridge: () => null }));
 
 let container: HTMLDivElement;
 let root: Root;
@@ -50,7 +51,7 @@ describe("admin mobile navigation", () => {
     const bar = container.querySelector("nav.lux-admin-tabbar");
     expect(bar).not.toBeNull();
     const labels = [...bar!.querySelectorAll(".lux-admin-tab")].map((el) => el.textContent);
-    expect(labels).toEqual(["仪表盘", "媒体库", "插件库", "通知", "更多"]);
+    expect(labels).toEqual(["仪表盘", "媒体库", "资源订阅", "云盘与管线", "更多"]);
   });
 
   it("opens a sheet with the secondary destinations and closes it on selection", () => {
@@ -62,7 +63,7 @@ describe("admin mobile navigation", () => {
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const links = [...container.querySelectorAll(".lux-admin-more-sheet a")].map((el) => el.textContent);
-    expect(links).toEqual(["用户与权限", "任务与日志", "服务器设置", "更新日志"]);
+    expect(links).toEqual(["播放与直链", "支付与积分", "插件库", "通知", "用户与权限", "任务与日志", "服务器设置", "更新日志"]);
 
     act(() => container.querySelector<HTMLAnchorElement>(".lux-admin-more-sheet a")!.click());
     expect(container.querySelector(".lux-admin-more-sheet")).toBeNull();

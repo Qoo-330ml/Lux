@@ -239,6 +239,49 @@ html[data-lux-theme="light"] .lux-admin-subnav-link.is-active {
   }
 }
 
+.lux-admin-hex-switch {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--lux-bg-pill);
+  margin-bottom: 18px;
+}
+
+.lux-admin-hex-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lux-muted);
+  font-size: 0.82rem;
+  font-weight: 560;
+  cursor: pointer;
+  transition: color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.lux-admin-hex-switch-btn:hover {
+  color: var(--lux-text);
+  background: color-mix(in srgb, var(--lux-text) 6%, transparent);
+}
+
+.lux-admin-hex-switch-btn.is-active {
+  color: var(--lux-text);
+  background: var(--lux-canvas-card);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+}
+
 /* ==================== Apple Podcasts v3 Admin KPI Grid ==================== */
 
 .lux-kpi-grid {

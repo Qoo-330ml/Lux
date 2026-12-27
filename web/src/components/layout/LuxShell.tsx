@@ -2,7 +2,7 @@ import {
   ArrowLeft,
   Blocks,
   ChevronLeft,
-  Cloud,
+  Compass,
   Film,
   FolderCog,
   FolderOpen,
@@ -57,6 +57,7 @@ const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
   "/libraries": () => import("../../features/library/LibrariesPage"),
   "/favorites": () => import("../../features/favorites/FavoritesPage"),
   "/history": () => import("../../features/history/WatchHistoryPage"),
+  "/portal": () => import("../../features/hex/PortalPage"),
   "/search": () => import("../../features/search/SearchPage"),
   "/account": () => import("../../features/account/AccountPage"),
   "/admin": () => import("../../features/admin/AdminLayout"),
@@ -424,10 +425,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                 <History size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>历史</span>
               </NavLink>
-              <a className="lux-nav-link" href="/hex/my">
+              <NavLink className={navClass} to="/portal" onPointerEnter={() => preload("/portal")} onFocus={() => preload("/portal")}>
                 <Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />
-                <span>积分与会员</span>
-              </a>
+                <span>会员与积分</span>
+              </NavLink>
 
               <div className="lux-sidebar-group-label lux-sidebar-group-spaced">媒体库</div>
               <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
@@ -479,10 +480,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                     <Settings2 size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>设置</span>
                   </NavLink>
-                  <a className="lux-nav-link" href="/hex/">
-                    <Cloud size={16} strokeWidth={1.85} aria-hidden="true" />
-                    <span>云盘与订阅</span>
-                  </a>
+                  <NavLink className={navClass} to="/admin/discover" onPointerEnter={() => preload("/admin/discover")} onFocus={() => preload("/admin/discover")}>
+                    <Compass size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <span>资源订阅</span>
+                  </NavLink>
                 </>
               ) : null}
             </nav>
@@ -661,6 +662,7 @@ function isAdminConsoleRoute(pathname: string): boolean {
   if (!normalized.startsWith("/admin/")) return false;
   return !(
     normalized === "/admin/libraries" || normalized.startsWith("/admin/libraries/")
+    || normalized === "/admin/discover" || normalized.startsWith("/admin/discover/")
     || normalized === "/admin/plugins" || normalized.startsWith("/admin/plugins/")
     || normalized === "/admin/settings" || normalized.startsWith("/admin/settings/")
   );
@@ -671,6 +673,7 @@ function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): 
   if (pathname === "/libraries") return "媒体库";
   if (pathname === "/favorites") return "收藏";
   if (pathname === "/history") return "观看历史";
+  if (pathname === "/portal" || pathname.startsWith("/portal/")) return "会员与积分";
   if (pathname === "/search") return "搜索";
   if (pathname.startsWith("/account")) return "账户与偏好";
   if (pathname.startsWith("/libraries/")) {

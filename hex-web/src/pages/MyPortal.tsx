@@ -96,7 +96,7 @@ const NAV_ITEMS: { id: PortalTab; label: string; icon: typeof CalendarCheck }[] 
   { id: "orders", label: "我的订单", icon: Receipt },
 ]
 
-export default function MyPortalPage() {
+export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedInLuxShell?: boolean } = {}) {
   const { toast } = useToast()
   const { colorMode, setColorMode } = useTheme()
   const isDark =
@@ -519,36 +519,21 @@ export default function MyPortalPage() {
   const totalTxPages = Math.max(1, Math.ceil(txTotal / txPageSize))
 
   return (
-    <div className="min-h-dvh bg-background text-foreground flex flex-col">
-      {/* Clean Public Header */}
-      <header className="hg-glass sticky top-0 z-30 border-b border-border/80">
-        <div className="mx-auto flex h-14 w-full max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-6">
-          <div className="flex items-center gap-2.5">
-            {embedded && (
-              <a
-                href="/"
-                className="inline-flex h-8 items-center gap-1 rounded-full border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
-                title="返回 Lux 媒体库"
-              >
-                <ArrowLeft className="h-3.5 w-3.5 text-primary" />
-                <span>返回 Lux</span>
-              </a>
-            )}
-            <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
-              <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
-            </span>
-            <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
-            <span className="hidden sm:inline text-xs text-muted-foreground border-l border-border pl-2.5">
-              个人中心与积分
-            </span>
+    <div className={embeddedInLuxShell ? "text-foreground flex flex-col" : "min-h-dvh bg-background text-foreground flex flex-col"}>
+      {embeddedInLuxShell ? (
+        <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="hg-page-title">会员与积分</h1>
+            <p className="mt-1 text-[13px] text-muted-foreground">
+              每日签到、积分商城兑换、邀请返利与订单查询
+            </p>
           </div>
-
           <div className="flex items-center gap-2">
             {profile && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium">
                 <Coins className="h-3.5 w-3.5 text-warning" />
                 <span className="font-mono font-semibold">{profile.granules}</span>
-                <span className="text-muted-foreground hidden sm:inline">积分</span>
+                <span className="text-muted-foreground">积分</span>
               </span>
             )}
             <Link
@@ -558,32 +543,74 @@ export default function MyPortalPage() {
               <CreditCard className="h-3.5 w-3.5 text-primary" />
               会员购买
             </Link>
-            <button
-              type="button"
-              onClick={() => setColorMode(isDark ? "light" : "dark")}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
-              aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
-              title={isDark ? "切换为浅色模式" : "切换为深色模式"}
-            >
-              {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            </button>
-            {hasToken && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-8 rounded-full text-xs"
-                onClick={handleLogout}
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">退出</span>
-              </Button>
-            )}
           </div>
-        </div>
-      </header>
+        </header>
+      ) : (
+        /* Clean Public Header */
+        <header className="hg-glass sticky top-0 z-30 border-b border-border/80">
+          <div className="mx-auto flex h-14 w-full max-w-[1120px] items-center justify-between gap-3 px-4 sm:px-6">
+            <div className="flex items-center gap-2.5">
+              {embedded && (
+                <a
+                  href="/"
+                  className="inline-flex h-8 items-center gap-1 rounded-full border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+                  title="返回 Lux 媒体库"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5 text-primary" />
+                  <span>返回 Lux</span>
+                </a>
+              )}
+              <span className="flex h-7.5 w-7.5 items-center justify-center rounded-[9px] bg-primary text-primary-foreground shadow-xs">
+                <HexgateLogo className="h-[16px] w-[16px] text-primary-foreground" />
+              </span>
+              <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
+              <span className="hidden sm:inline text-xs text-muted-foreground border-l border-border pl-2.5">
+                个人中心与积分
+              </span>
+            </div>
 
-      <main className="mx-auto w-full max-w-[1120px] flex-1 px-4 py-6 sm:px-6 sm:py-8">
+            <div className="flex items-center gap-2">
+              {profile && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium">
+                  <Coins className="h-3.5 w-3.5 text-warning" />
+                  <span className="font-mono font-semibold">{profile.granules}</span>
+                  <span className="text-muted-foreground hidden sm:inline">积分</span>
+                </span>
+              )}
+              <Link
+                to="/pay"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-secondary"
+              >
+                <CreditCard className="h-3.5 w-3.5 text-primary" />
+                会员购买
+              </Link>
+              <button
+                type="button"
+                onClick={() => setColorMode(isDark ? "light" : "dark")}
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
+                title={isDark ? "切换为浅色模式" : "切换为深色模式"}
+              >
+                {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              </button>
+              {hasToken && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 rounded-full text-xs"
+                  onClick={handleLogout}
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">退出</span>
+                </Button>
+              )}
+            </div>
+          </div>
+        </header>
+      )}
+
+      <main className={embeddedInLuxShell ? "w-full flex-1" : "mx-auto w-full max-w-[1120px] flex-1 px-4 py-6 sm:px-6 sm:py-8"}>
         {!hasToken ? (
           /* UNAUTHENTICATED LOGIN VIEW */
           <section className="mx-auto max-w-md rounded-[20px] border border-border bg-card p-6 sm:p-7">

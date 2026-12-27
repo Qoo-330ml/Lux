@@ -197,7 +197,7 @@ use http_middleware::{
 };
 use http_middleware::{
     MAX_CONCURRENT_CATALOG_REQUESTS, MAX_IN_FLIGHT_CATALOG_REQUESTS, attach_peer_address,
-    header_str, hex_web_root, is_api_or_emby_namespace_path, is_catalog_aggregation_path,
+    header_str, is_api_or_emby_namespace_path, is_catalog_aggregation_path,
     login_attempt_identity_for_unknown_id, login_attempt_identity_for_unknown_name,
     login_attempt_identity_for_user, login_attempt_key, normalize_empty_api_service_unavailable,
     reject_playback_token_outside_allow_list, reject_unmatched_api_path,

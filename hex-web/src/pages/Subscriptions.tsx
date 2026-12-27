@@ -7,7 +7,7 @@ import {
   Plus,
   ShieldAlert,
 } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, hexRoute } from "@/lib/utils"
 import { useToast } from "@/lib/toast"
 import { useSyncedPreference } from "@/lib/preferences"
 import { useLayoutContext } from "@/lib/layoutContext"
@@ -124,7 +124,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                 profile={layoutCtx.profile}
                 avatarOnly
                 placement="bottom"
-                onOpenAccountSettings={() => navigate("/settings/general")}
+                onOpenAccountSettings={() => navigate(hexRoute("/settings/general"))}
               />
             </div>
           )}
@@ -412,11 +412,11 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             onOpenChange={setHealthExpanded}
             onNavigateFix={fixSection => {
               if (fixSection === "sources" || fixSection === "downloaders") {
-                navigate("/settings/extensions")
+                navigate(hexRoute("/settings/extensions"))
               } else if (fixSection === "account") {
-                navigate("/storage")
+                navigate(hexRoute("/storage"))
               } else {
-                navigate("/settings/general")
+                navigate(hexRoute("/settings/general"))
               }
             }}
           />

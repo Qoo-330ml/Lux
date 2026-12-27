@@ -45,11 +45,11 @@ const EMBY_TAB_OPTIONS: { value: EmbyTab; label: string }[] = [
   { value: "settings", label: "接入与风控" },
 ]
 
-export default function EmbyHub() {
+export default function EmbyHub({ unifiedLux = false }: { unifiedLux?: boolean } = {}) {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawTab = searchParams.get("tab")
   const tab: EmbyTab =
-    rawTab === "users"
+    rawTab === "users" && !unifiedLux
       ? "users"
       : rawTab === "cache"
         ? "cache"
@@ -59,22 +59,35 @@ export default function EmbyHub() {
             ? "settings"
             : "realtime"
 
+  const tabOptions = unifiedLux
+    ? EMBY_TAB_OPTIONS.filter(option => option.value !== "users")
+    : EMBY_TAB_OPTIONS
+
   const setTab = (next: EmbyTab) => {
-    setSearchParams({ tab: next }, { replace: true })
+    setSearchParams(
+      prev => {
+        const nextParams = new URLSearchParams(prev)
+        nextParams.set("tab", next)
+        return nextParams
+      },
+      { replace: true },
+    )
   }
 
   return (
     <div className="space-y-5">
       <header className="space-y-3.5">
-        <div className="flex items-center justify-between gap-3">
-          <h1 className="hg-page-title shrink-0">Emby</h1>
-        </div>
+        {!unifiedLux && (
+          <div className="flex items-center justify-between gap-3">
+            <h1 className="hg-page-title shrink-0">Emby</h1>
+          </div>
+        )}
         <div className="min-w-0 max-w-full overflow-x-auto no-scrollbar">
           <SegmentedControl<EmbyTab>
             value={tab}
             onChange={setTab}
             className="w-max min-w-full sm:w-fit sm:min-w-0"
-            options={EMBY_TAB_OPTIONS}
+            options={tabOptions}
           />
         </div>
       </header>
