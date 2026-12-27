@@ -17,7 +17,7 @@ import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import LifeEventsCard from "./strm/LifeEventsCard"
 import { useToast } from "@/lib/toast"
-import { apiFetch, hexRoute } from "@/lib/utils"
+import { apiFetch, hexRoute, isUnifiedLuxSpa } from "@/lib/utils"
 import {
   type ConfigData,
   type StrmTask,
@@ -259,9 +259,13 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
           </ul>
           <p className="mt-1.5 text-xs opacity-90">
             请前往{" "}
-            <Link to={hexRoute("/settings/general")} className="font-medium underline underline-offset-2">基础与 TMDB</Link>
+            <Link to={hexRoute("/settings/general")} className="font-medium underline underline-offset-2">
+              {isUnifiedLuxSpa() ? "服务器设置 · 302 与刮削网络" : "基础与 TMDB"}
+            </Link>
             {" "}或{" "}
-            <Link to={hexRoute("/storage")} className="font-medium underline underline-offset-2">存储与文件</Link>
+            <Link to={hexRoute("/storage")} className="font-medium underline underline-offset-2">
+              {isUnifiedLuxSpa() ? "115 号池 / 网盘驱动" : "存储与文件"}
+            </Link>
             {" "}完成后重试
           </p>
         </AlertBanner>

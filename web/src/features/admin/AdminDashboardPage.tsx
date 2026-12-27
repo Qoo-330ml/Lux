@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Clock3, Cpu, Database, MemoryStick, Pencil, Users, X } from "lucide-react";
+import { ArrowUpRight, Clock3, Cpu, Database, MemoryStick, Pencil, Users, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { AdminDashboardActivity } from "./AdminDashboardActivity";
 import { AdminDashboardNowPlaying } from "./AdminDashboardNowPlaying";
 import { api } from "../../lib/api/client";
@@ -234,7 +235,16 @@ export function AdminDashboardPage() {
       </section>
 
       <section className="lux-admin-dashboard-monitor-section lux-admin-activity-section" aria-labelledby="activity-heading">
-        <div className="lux-admin-monitor-heading"><div><h2 id="activity-heading">活跃状况</h2><p>开始播放、暂停和停止播放会按时间更新。</p></div><span className="lux-admin-monitor-count">最近 {recentPlaybackActivity.length} 条</span></div>
+        <div className="lux-admin-monitor-heading">
+          <div><h2 id="activity-heading">活跃状况</h2><p>开始播放、暂停和停止播放会按时间更新。</p></div>
+          <div className="lux-admin-monitor-heading-actions">
+            <span className="lux-admin-monitor-count">最近 {recentPlaybackActivity.length} 条</span>
+            <Link className="lux-admin-monitor-link" to="/admin/playback?tab=realtime">
+              完整审计与共享排查
+              <ArrowUpRight size={13} aria-hidden="true" />
+            </Link>
+          </div>
+        </div>
         <AdminDashboardActivity events={recentPlaybackActivity} />
       </section>
 

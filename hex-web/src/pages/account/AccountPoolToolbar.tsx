@@ -10,6 +10,7 @@ export type StoragePoolTab = "115" | "storages" | "files"
 
 type AccountPoolToolbarProps = {
   embedded: boolean
+  hideTabs?: boolean
   autoSaveStatus: AutoSaveStatusValue
   activePoolTab: StoragePoolTab
   onTabChange: (tab: StoragePoolTab) => void
@@ -36,6 +37,7 @@ type AccountPoolToolbarProps = {
 
 export function AccountPoolToolbar({
   embedded,
+  hideTabs = false,
   autoSaveStatus,
   activePoolTab,
   onTabChange,
@@ -76,30 +78,32 @@ export function AccountPoolToolbar({
   return (
     <section className="flex flex-wrap items-center justify-between gap-2.5">
       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
-        <div className="max-w-full overflow-x-auto no-scrollbar">
-          <SegmentedControl
-            value={activePoolTab}
-            options={[
-              { value: "115", label: `115 网盘号池 (${active115AccountCount})` },
-              { value: "storages", label: `网盘插件中心 (${pluginCount})` },
-              {
-                value: "files",
-                label: (
-                  <span className="inline-flex items-center gap-1.5">
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    文件管理
-                  </span>
-                ),
-              },
-            ]}
-            onChange={v => {
-              onTabChange(v as StoragePoolTab)
-              setAddPluginMenuOpen(false)
-            }}
-          />
-        </div>
+        {!hideTabs && (
+          <div className="max-w-full overflow-x-auto no-scrollbar">
+            <SegmentedControl
+              value={activePoolTab}
+              options={[
+                { value: "115", label: `115 网盘号池 (${active115AccountCount})` },
+                { value: "storages", label: `网盘插件中心 (${pluginCount})` },
+                {
+                  value: "files",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      文件管理
+                    </span>
+                  ),
+                },
+              ]}
+              onChange={v => {
+                onTabChange(v as StoragePoolTab)
+                setAddPluginMenuOpen(false)
+              }}
+            />
+          </div>
+        )}
 
-        <div className="hidden items-center gap-1.5 pl-1 text-xs text-muted-foreground tabular-nums sm:flex">
+        <div className={hideTabs ? "flex flex-wrap items-center gap-1.5 text-[12.5px] text-muted-foreground tabular-nums" : "hidden items-center gap-1.5 pl-1 text-xs text-muted-foreground tabular-nums sm:flex"}>
           {activePoolTab === "115" ? (
             <>
               <span>主号 <strong className="font-semibold text-foreground">{mainOnlineCount}/{mainTotalCount}</strong></span>

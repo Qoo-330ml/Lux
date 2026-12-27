@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Globe2, PackageOpen, RefreshCw, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Cloud, Globe2, PackageOpen, RefreshCw, Server, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useInRouterContext, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import "./plugin-library.css";
@@ -8,9 +9,41 @@ import { LuxButton, LuxIconButton, LuxTextField } from "../../components/ui";
 import { MAX_PLUGIN_STORE_SOURCES, validPluginStoreSource } from "./plugins/configHelpers";
 import { PluginCard } from "./plugins/PluginCard";
 
+const AdminHexPluginsPanel = lazy(() =>
+  import("../hex/AdminHexPluginsPanel").then(({ AdminHexPluginsPanel }) => ({ default: AdminHexPluginsPanel })),
+);
+
 export { pluginCategoryLabel } from "./plugins/configHelpers";
 
 export function AdminPluginsPage() {
+  const inRouter = useInRouterContext();
+  return inRouter ? <AdminPluginsPageWithRouter /> : <AdminPluginsPageStandalone />;
+}
+
+function AdminPluginsPageWithRouter() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const scope: "media" | "hex" = searchParams.get("tab") === "hex" ? "hex" : "media";
+  const setScope = useCallback((next: "media" | "hex") => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "media") nextParams.delete("tab");
+    else nextParams.set("tab", "hex");
+    setSearchParams(nextParams, { replace: true });
+  }, [searchParams, setSearchParams]);
+  return <AdminPluginsPageInner scope={scope} setScope={setScope} />;
+}
+
+function AdminPluginsPageStandalone() {
+  const [scope, setScope] = useState<"media" | "hex">("media");
+  return <AdminPluginsPageInner scope={scope} setScope={setScope} />;
+}
+
+function AdminPluginsPageInner({
+  scope,
+  setScope,
+}: {
+  scope: "media" | "hex";
+  setScope: (next: "media" | "hex") => void;
+}) {
   const queryClient = useQueryClient();
   const [mode, setMode] = useState<"store" | "installed">("store");
   const plugins = useQuery({ queryKey: queryKeys.adminPlugins, queryFn: () => api.adminPlugins() });
@@ -135,8 +168,10 @@ export function AdminPluginsPage() {
   }, [closeStoreDialog, storeDialogOpen]);
 
   const activePlugins = mode === "store" ? plugins : installedPlugins;
-  if (activePlugins.error && !activePlugins.data) return <AdminPluginsState label={activePlugins.error.message || "插件列表加载失败"} error />;
-  if (activePlugins.isPending) return <AdminPluginsState label={mode === "store" ? "正在读取插件商店…" : "正在读取已安装插件…"} />;
+  if (scope === "media") {
+    if (activePlugins.error && !activePlugins.data) return <AdminPluginsState label={activePlugins.error.message || "插件列表加载失败"} error />;
+    if (activePlugins.isPending) return <AdminPluginsState label={mode === "store" ? "正在读取插件商店…" : "正在读取已安装插件…"} />;
+  }
 
   const items = activePlugins.data?.plugins ?? [];
   const auxiliaryLoading = (mode === "store" ? installedPlugins.isPending : plugins.isPending) || store.isPending;
@@ -146,12 +181,42 @@ export function AdminPluginsPage() {
   return (
     <div className="lux-admin-page">
       <header className="lux-admin-page-heading">
-        <div><h1>插件库</h1><p>从插件商店安装经过校验的插件，再为媒体库选择刮削器。</p></div>
-        <div className="lux-admin-plugin-heading-actions">
-          <LuxButton tone="secondary" size="compact" type="button" aria-label="检查插件更新" onClick={() => checkUpdates.mutate()} disabled={checkUpdates.isPending}><RefreshCw size={15} /> {checkUpdates.isPending ? "检查中…" : "检查更新"}</LuxButton>
-          <LuxButton tone="secondary" size="compact" className="lux-admin-plugin-store-trigger" type="button" aria-label="设置插件商店来源" aria-haspopup="dialog" aria-expanded={storeDialogOpen} onClick={openStoreDialog}><Globe2 size={15} /> 插件商店来源</LuxButton>
-        </div>
+        <div><h1>插件库</h1><p>统一管理媒体刮削/通知插件，以及网盘驱动与资源源扩展包。</p></div>
+        {scope === "media" ? (
+          <div className="lux-admin-plugin-heading-actions">
+            <LuxButton tone="secondary" size="compact" type="button" aria-label="检查插件更新" onClick={() => checkUpdates.mutate()} disabled={checkUpdates.isPending}><RefreshCw size={15} /> {checkUpdates.isPending ? "检查中…" : "检查更新"}</LuxButton>
+            <LuxButton tone="secondary" size="compact" className="lux-admin-plugin-store-trigger" type="button" aria-label="设置插件商店来源" aria-haspopup="dialog" aria-expanded={storeDialogOpen} onClick={openStoreDialog}><Globe2 size={15} /> 插件商店来源</LuxButton>
+          </div>
+        ) : null}
       </header>
+      <div className="lux-admin-hex-switch" role="tablist" aria-label="插件库分类">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={scope === "media"}
+          className={scope === "media" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          onClick={() => setScope("media")}
+        >
+          <Server size={14} aria-hidden="true" />
+          <span>媒体插件</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={scope === "hex"}
+          className={scope === "hex" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          onClick={() => setScope("hex")}
+        >
+          <Cloud size={14} aria-hidden="true" />
+          <span>云盘与源扩展</span>
+        </button>
+      </div>
+      {scope === "hex" ? (
+        <Suspense fallback={<AdminPluginsState label="正在读取云盘与源扩展包…" />}>
+          <AdminHexPluginsPanel />
+        </Suspense>
+      ) : (
+        <>
       {auxiliaryLoading ? <p className="lux-admin-muted" role="status">当前列表已加载，正在读取其他插件数据…</p> : null}
       {auxiliaryError ? <p className="lux-error-copy" role="alert">部分插件数据加载失败：{auxiliaryError.message}</p> : null}
       {storeDialogOpen ? (
@@ -223,6 +288,8 @@ export function AdminPluginsPage() {
         }} onUninstall={() => uninstall.mutate(plugin.id)} onUpdate={() => update.mutate(plugin.id)} />)}
       </section>
       {pageActionError ? <p className="lux-error-copy" role="alert">{pageActionError.message}</p> : null}
+        </>
+      )}
     </div>
   );
 }

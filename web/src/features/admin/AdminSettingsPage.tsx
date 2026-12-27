@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Cloud, Save, Server, Settings2 } from "lucide-react";
+import { Check, Globe, Save, Server, Settings2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { AdminApiKeyPanel } from "./AdminApiKeyPanel";
@@ -131,19 +131,33 @@ export function AdminSettingsPage() {
 
   const switchSettingsScope = (next: "media" | "cloud") => {
     const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("section");
+    nextParams.delete("hexpool");
+    nextParams.delete("extTab");
     if (next === "media") {
       nextParams.delete("tab");
-      nextParams.delete("section");
-      nextParams.delete("hexpool");
-      nextParams.delete("extTab");
     } else {
       nextParams.set("tab", "cloud");
-      if (!nextParams.get("section")) {
-        nextParams.set("section", "general");
-      }
     }
     setSearchParams(nextParams, { replace: true });
   };
+
+  if (activeScope === "cloud") {
+    const legacySection = searchParams.get("section");
+    if (legacySection === "notify") {
+      return <Navigate to="/admin/notifications?tab=cloud" replace />;
+    }
+    if (legacySection === "hexpool" || searchParams.get("hexpool") === "1") {
+      return <Navigate to="/admin/discover?tab=hexpool" replace />;
+    }
+    if (legacySection === "extensions") {
+      const extTab = searchParams.get("extTab");
+      if (extTab === "packages" || extTab === "plugins") {
+        return <Navigate to="/admin/plugins?tab=hex" replace />;
+      }
+      return <Navigate to="/admin/discover?tab=sources" replace />;
+    }
+  }
 
   if (activeScope === "media") {
     if (settings.isPending) return <AdminSettingsState label="正在读取服务器设置…" />;
@@ -169,7 +183,7 @@ export function AdminSettingsPage() {
       <header className="lux-admin-page-heading">
         <div>
           <h1>服务器设置</h1>
-          <p>调整播放状态、网络访问、云盘管线与扩展相关的全局策略。</p>
+          <p>调整媒体服务、网络代理、302 跳转地址与 TMDB 刮削等全局配置。</p>
         </div>
       </header>
 
@@ -191,13 +205,13 @@ export function AdminSettingsPage() {
           className={activeScope === "cloud" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
           onClick={() => switchSettingsScope("cloud")}
         >
-          <Cloud size={14} aria-hidden="true" />
-          <span>云盘与扩展</span>
+          <Globe size={14} aria-hidden="true" />
+          <span>302 与刮削网络</span>
         </button>
       </div>
 
       {activeScope === "cloud" ? (
-        <Suspense fallback={<AdminSettingsState label="正在读取云盘与扩展设置…" />}>
+        <Suspense fallback={<AdminSettingsState label="正在读取 302 与刮削网络设置…" />}>
           <AdminHexSettingsPanel />
         </Suspense>
       ) : (

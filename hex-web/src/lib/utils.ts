@@ -68,16 +68,32 @@ export function hexRoute(path: string): string {
   if (pathname === "/pay" || pathname.startsWith("/pay/")) return withQuery(pathname)
   if (pathname.startsWith("/invite/")) return withQuery(pathname)
   if (pathname === "/discover" || pathname === "/subscriptions") return withQuery("/admin/discover")
-  if (pathname === "/storage" || pathname === "/account") return withQuery("/admin/cloud", { section: "storage" })
-  if (pathname === "/files") return withQuery("/admin/cloud", { section: "storage", tab: "files" })
-  if (pathname === "/pipeline") return withQuery("/admin/cloud", { section: "pipeline" })
-  if (pathname === "/playback/strm") return withQuery("/admin/cloud", { section: "pipeline", tab: "strm" })
-  if (pathname === "/files/organizer") return withQuery("/admin/cloud", { section: "pipeline", tab: "organizer" })
-  if (pathname === "/upload") return withQuery("/admin/cloud", { section: "pipeline", tab: "upload" })
-  if (pathname === "/downloaders") return withQuery("/admin/cloud", { section: "downloaders" })
+  if (pathname === "/storage" || pathname === "/account") {
+    const t = params.get("tab")
+    if (t === "storages" || t === "files") {
+      return withQuery("/admin/cloud", { tab: t })
+    }
+    return withQuery("/admin/cloud")
+  }
+  if (pathname === "/files") return withQuery("/admin/cloud", { tab: "files" })
+  if (pathname === "/pipeline") {
+    const t = params.get("tab")
+    return withQuery("/admin/cloud", { tab: t === "organizer" || t === "upload" ? t : "strm" })
+  }
+  if (pathname === "/playback/strm") return withQuery("/admin/cloud", { tab: "strm" })
+  if (pathname === "/files/organizer") return withQuery("/admin/cloud", { tab: "organizer" })
+  if (pathname === "/upload") return withQuery("/admin/cloud", { tab: "upload" })
+  if (pathname === "/downloaders") {
+    const t = params.get("tab")
+    const next = new URLSearchParams(params)
+    next.set("tab", "downloaders")
+    if (t === "config") next.set("dlTab", "config")
+    const qs = next.toString()
+    return qs ? `/admin/cloud?${qs}` : "/admin/cloud?tab=downloaders"
+  }
   if (pathname.startsWith("/downloaders/")) {
     const rest = pathname.slice("/downloaders/".length)
-    return withQuery(`/admin/cloud/downloaders/${rest}`, { section: "downloaders" })
+    return withQuery(`/admin/cloud/downloaders/${rest}`)
   }
   if (pathname === "/emby" || pathname === "/monitor") return withQuery("/admin/playback")
   if (pathname === "/users") return withQuery("/admin/users")
@@ -86,16 +102,30 @@ export function hexRoute(path: string): string {
   }
   if (pathname === "/logs" || pathname === "/settings/logs") return withQuery("/admin/jobs", { tab: "hex-logs" })
   if (pathname === "/settings/hexpool" || pathname === "/hexpool") {
-    return withQuery("/admin/settings", { tab: "cloud", section: "extensions", hexpool: "1" })
+    return withQuery("/admin/discover", { tab: "hexpool" })
   }
-  if (pathname === "/settings/extensions") return withQuery("/admin/settings", { tab: "cloud", section: "extensions" })
-  if (pathname === "/settings/notify") return withQuery("/admin/settings", { tab: "cloud", section: "notify" })
+  if (pathname === "/settings/extensions") {
+    const t = params.get("tab")
+    if (t === "packages" || t === "plugins") {
+      const next = new URLSearchParams(params)
+      next.set("tab", "hex")
+      return `/admin/plugins?${next.toString()}`
+    }
+    if (t === "hexpool") {
+      const next = new URLSearchParams(params)
+      next.set("tab", "hexpool")
+      return `/admin/discover?${next.toString()}`
+    }
+    const next = new URLSearchParams(params)
+    next.set("tab", "sources")
+    return `/admin/discover?${next.toString()}`
+  }
+  if (pathname === "/settings/notify") return withQuery("/admin/notifications", { tab: "cloud" })
   if (pathname === "/settings/general" || pathname === "/settings" || pathname === "/config" || pathname === "/about") {
-    return withQuery("/admin/settings", { tab: "cloud", section: "general" })
+    return withQuery("/admin/settings", { tab: "cloud" })
   }
   if (pathname.startsWith("/settings/")) {
-    const sec = pathname.slice("/settings/".length)
-    return withQuery("/admin/settings", { tab: "cloud", section: sec })
+    return withQuery("/admin/settings", { tab: "cloud" })
   }
   return withQuery(pathname)
 }

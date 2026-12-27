@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellRing, Link2, Plus, Search, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { BellRing, Cloud, Link2, Plus, Search, Server, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { AdminWebhookDestination } from "../../lib/api/types";
@@ -27,8 +27,20 @@ import {
 } from "./notifications/helpers";
 import { NotificationConfigFields } from "./notifications/NotificationConfigFields";
 
+const AdminHexNotificationsPanel = lazy(() =>
+  import("../hex/AdminHexNotificationsPanel").then(({ AdminHexNotificationsPanel }) => ({ default: AdminHexNotificationsPanel })),
+);
+
 export function AdminNotificationsPage() {
   const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeScope = searchParams.get("tab") === "cloud" ? "cloud" : "media";
+  const switchScope = (next: "media" | "cloud") => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "media") nextParams.delete("tab");
+    else nextParams.set("tab", "cloud");
+    setSearchParams(nextParams, { replace: true });
+  };
   const adminRealtimeState = useAdminRealtimeConnectionState();
   const providers = useQuery({ queryKey: queryKeys.adminNotificationProviders, queryFn: () => api.adminNotificationProviders() });
   const destinations = useQuery({ queryKey: queryKeys.adminWebhookDestinations, queryFn: () => api.adminWebhookDestinations() });
@@ -187,8 +199,10 @@ export function AdminNotificationsPage() {
     });
   }, [allProviderItems, destinationItems, searchQuery, statusFilter]);
 
-  if (destinations.error && !destinations.data) return <AdminNotificationsState label={destinations.error.message || "通知目标加载失败"} error />;
-  if (destinations.isPending) return <AdminNotificationsState label="正在读取通知目标…" />;
+  if (activeScope === "media") {
+    if (destinations.error && !destinations.data) return <AdminNotificationsState label={destinations.error.message || "通知目标加载失败"} error />;
+    if (destinations.isPending) return <AdminNotificationsState label="正在读取通知目标…" />;
+  }
 
   const deliveryItems = deliveries.data?.deliveries ?? [];
 
@@ -197,10 +211,38 @@ export function AdminNotificationsPage() {
       <header className="lux-admin-page-heading lux-notifications-heading">
         <div>
           <h1>通知</h1>
-          <p>选择要通知的内容，再选择一个通知器和它的配置。</p>
+          <p>统一管理媒体服务事件通知，以及云盘、订阅与风控推送通道。</p>
         </div>
         <BellRing size={20} className="lux-admin-panel-icon" />
       </header>
+
+      <div className="lux-admin-hex-switch" role="group" aria-label="通知分类">
+        <button
+          type="button"
+          aria-pressed={activeScope === "media"}
+          className={activeScope === "media" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          onClick={() => switchScope("media")}
+        >
+          <Server size={14} aria-hidden="true" />
+          <span>媒体通知</span>
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeScope === "cloud"}
+          className={activeScope === "cloud" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
+          onClick={() => switchScope("cloud")}
+        >
+          <Cloud size={14} aria-hidden="true" />
+          <span>云盘与订阅推送</span>
+        </button>
+      </div>
+
+      {activeScope === "cloud" ? (
+        <Suspense fallback={<AdminNotificationsState label="正在读取云盘与订阅推送配置…" />}>
+          <AdminHexNotificationsPanel />
+        </Suspense>
+      ) : (
+        <>
       {providers.isPending ? <p className="lux-admin-muted" role="status">通知目标已加载，正在读取通知器插件…</p> : null}
       {providers.error ? <p className="lux-error-copy" role="alert">通知器插件加载失败：{providers.error.message}</p> : null}
 
@@ -540,6 +582,8 @@ export function AdminNotificationsPage() {
       ) : null}
 
       {secretNotice ? <SecretNotice secret={secretNotice} onClose={() => setSecretNotice(null)} /> : null}
+        </>
+      )}
     </div>
   );
 }

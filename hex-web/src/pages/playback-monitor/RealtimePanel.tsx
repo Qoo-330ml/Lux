@@ -62,7 +62,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
                   <h3 className="text-base font-semibold">多 IP 风控</h3>
                   <Badge variant={monitorRunning ? "success" : "warning"}>{monitorRunning ? "运行中" : "未运行"}</Badge>
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">按同一 Emby 用户的不同网络来源计数，达到阈值后执行处置。</p>
+                <p className="mt-1 text-xs text-muted-foreground">按同一用户的不同网络来源计数，达到阈值后执行处置。</p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -102,7 +102,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
                 </button>
               ))}
               <Select value="" onValueChange={addWhitelistUser}>
-                <SelectTrigger className="h-8 w-full sm:w-[180px]"><SelectValue placeholder="添加 Emby 用户" /></SelectTrigger>
+                <SelectTrigger className="h-8 w-full sm:w-[180px]"><SelectValue placeholder="添加白名单用户" /></SelectTrigger>
                 <SelectContent>
                   {availableWhitelistUsers.map(user => {
                     const name = userDisplayName(user)

@@ -8,7 +8,8 @@
  * POST /api/emby/client-candidates/{id}/ignore 并从候选词列表移除。
  */
 import type { Dispatch, SetStateAction } from "react"
-import { Smartphone, X } from "lucide-react"
+import { ArrowUpRight, ShieldAlert, Smartphone, X } from "lucide-react"
+import { useNavigate } from "react-router-dom"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader } from "@/components/ui/card"
@@ -16,7 +17,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, isEmbeddedInLux } from "@/lib/utils"
 import { useToast } from "@/lib/toast"
 import { type ConfigData, type ConfigValue, getErrorMessage } from "@/lib/config"
 import { clientLabel, splitKeywords, toLocalDateTime, uniqueKeywords } from "./format"
@@ -33,6 +34,8 @@ type ClientsPanelProps = {
 
 export default function ClientsPanel({ config, clientCandidates, setClientCandidates, updateConfig }: ClientsPanelProps) {
   const { toast } = useToast()
+  const navigate = useNavigate()
+  const embedded = isEmbeddedInLux()
   const clientRules = config.emby_monitor.client_control.rules ?? []
   const enabledClientRules = clientRules.filter(rule => rule.enabled)
 
@@ -99,7 +102,11 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
                   <h3 className="text-base font-semibold">客户端管控</h3>
                   <Badge variant={config.emby_monitor.client_control.enabled ? "success" : "warning"}>{config.emby_monitor.client_control.enabled ? "已启用" : "未启用"}</Badge>
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">按 Emby 上报的 Client / Device 识别播放器；审计发现的新客户端会进入候选词池。</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {embedded
+                    ? "按播放器上报的 Client / Device 做关键词分组审计与动态处置；审计发现的新客户端会进入候选词池。"
+                    : "按 Emby 上报的 Client / Device 识别播放器；审计发现的新客户端会进入候选词池。"}
+                </p>
               </div>
             </div>
             <label className="flex items-center gap-2 text-sm">
@@ -108,6 +115,26 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
             </label>
           </div>
         </CardHeader>
+        {embedded && (
+          <CardContent className={config.emby_monitor.client_control.enabled ? "pb-0 pt-0" : "pt-0"}>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border/70 bg-muted/35 px-3.5 py-2.5 text-xs text-muted-foreground">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span>如需按设备 ID、客户端名或 IP/CIDR 直接封禁登录与播放，请前往 Lux「用户与权限 → 全站黑名单」。</span>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px]"
+                onClick={() => navigate("/admin/users/settings")}
+              >
+                全站黑名单
+                <ArrowUpRight className="h-3 w-3" />
+              </Button>
+            </div>
+          </CardContent>
+        )}
         {config.emby_monitor.client_control.enabled && (
         <CardContent className="space-y-4">
           <div className="grid gap-4 md:grid-cols-3">

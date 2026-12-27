@@ -45,6 +45,13 @@ const EMBY_TAB_OPTIONS: { value: EmbyTab; label: string }[] = [
   { value: "settings", label: "接入与风控" },
 ]
 
+const LUX_UNIFIED_TAB_OPTIONS: { value: EmbyTab; label: string }[] = [
+  { value: "cache", label: "直链缓存" },
+  { value: "segments", label: "片头片尾" },
+  { value: "realtime", label: "播放审计" },
+  { value: "settings", label: "302 与风控" },
+]
+
 export default function EmbyHub({ unifiedLux = false }: { unifiedLux?: boolean } = {}) {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawTab = searchParams.get("tab")
@@ -57,11 +64,13 @@ export default function EmbyHub({ unifiedLux = false }: { unifiedLux?: boolean }
           ? "segments"
           : rawTab === "settings" || rawTab === "rules" || rawTab === "config"
             ? "settings"
-            : "realtime"
+            : rawTab === "realtime" || rawTab === "audit"
+              ? "realtime"
+              : unifiedLux
+                ? "cache"
+                : "realtime"
 
-  const tabOptions = unifiedLux
-    ? EMBY_TAB_OPTIONS.filter(option => option.value !== "users")
-    : EMBY_TAB_OPTIONS
+  const tabOptions = unifiedLux ? LUX_UNIFIED_TAB_OPTIONS : EMBY_TAB_OPTIONS
 
   const setTab = (next: EmbyTab) => {
     setSearchParams(

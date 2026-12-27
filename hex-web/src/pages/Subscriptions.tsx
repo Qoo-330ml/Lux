@@ -1,5 +1,5 @@
-import { Suspense, lazy, useCallback, useState, type ReactNode } from "react"
-import { useNavigate } from "react-router-dom"
+import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react"
+import { useNavigate, useSearchParams } from "react-router-dom"
 import {
   AlertTriangle,
   Calendar,
@@ -20,9 +20,11 @@ import { SubscriptionsListToolbar } from "./subscriptions/SubscriptionsListToolb
 
 const CandidatesPanel = lazy(() => import("./subscriptions/CandidatesPanel"))
 const DiscoverMediaDrawer = lazy(() => import("./subscriptions/DiscoverMediaDrawer"))
+const HexPoolPage = lazy(() => import("@/pages/HexPool"))
 const MediaResourceSearchDrawer = lazy(() => import("./subscriptions/MediaResourceSearchDrawer"))
 const PrepareSubscriptionDialog = lazy(() => import("./subscriptions/PrepareSubscriptionDialog"))
 const SchedulePanel = lazy(() => import("./subscriptions/SchedulePanel"))
+const SourcePluginsPanel = lazy(() => import("./subscriptions/SourcePluginsPanel"))
 const StrategyAndEvalPanel = lazy(() => import("./subscriptions/StrategyAndEvalPanel"))
 const SubscriptionDetailDrawer = lazy(() => import("./subscriptions/SubscriptionDetailDrawer"))
 const DeleteSubscriptionDialog = lazy(() =>
@@ -53,12 +55,38 @@ type SubscriptionsPageProps = {
   settingsAction?: ReactNode
 }
 
+function parseWorkspaceTab(raw: string | null): WorkspaceTab {
+  if (raw === "schedule" || raw === "candidates" || raw === "strategy" || raw === "sources" || raw === "hexpool") {
+    return raw
+  }
+  return "subs"
+}
+
 export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageProps = {}) {
   const { toast } = useToast()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const layoutCtx = useLayoutContext()
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("subs")
+  const [activeTab, setActiveTabState] = useState<WorkspaceTab>(() => parseWorkspaceTab(searchParams.get("tab")))
+  useEffect(() => {
+    setActiveTabState(parseWorkspaceTab(searchParams.get("tab")))
+  }, [searchParams])
+  const setActiveTab = useCallback(
+    (next: WorkspaceTab) => {
+      setActiveTabState(next)
+      setSearchParams(
+        prev => {
+          const nextParams = new URLSearchParams(prev)
+          if (next === "subs") nextParams.delete("tab")
+          else nextParams.set("tab", next)
+          return nextParams
+        },
+        { replace: true },
+      )
+    },
+    [setSearchParams],
+  )
   const [healthExpanded, setHealthExpanded] = useState(false)
   const [discoverOpen, setDiscoverOpen] = useState(false)
   const [discoverMounted, setDiscoverMounted] = useState(false)
@@ -109,7 +137,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             资源订阅
           </h1>
           <p className="mt-1.5 text-[13.5px] text-muted-foreground">
-            管理剧集与电影追更、更新日历、候选池及自动化下载规则。
+            管理剧集与电影追更、更新日历、候选池、资源源与 HexPool 协作。
           </p>
         </div>
 
@@ -218,6 +246,8 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
                   </span>
                 ),
               },
+              { value: "sources", label: "资源源" },
+              { value: "hexpool", label: "HexPool" },
             ]}
           />
         </div>
@@ -268,6 +298,25 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             schedulerSaving={ws.schedulerSaving}
             onToggleScheduler={checked => void ws.handleToggleScheduler(checked)}
           />
+        </Suspense>
+      )}
+
+      {activeTab === "sources" && (
+        <Suspense fallback={<TabPanelFallback />}>
+          <SourcePluginsPanel
+            tabBar={
+              <p className="text-[13px] text-muted-foreground">
+                管理 PanSou、TG、PT 与动漫资源源，拖拽调整搜片顺位。
+              </p>
+            }
+            onChanged={() => void ws.loadBase(true)}
+          />
+        </Suspense>
+      )}
+
+      {activeTab === "hexpool" && (
+        <Suspense fallback={<TabPanelFallback />}>
+          <HexPoolPage onStatusChanged={() => void ws.loadBase(true)} />
         </Suspense>
       )}
 
@@ -416,8 +465,11 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             okCount={ws.healthOkCount}
             onOpenChange={setHealthExpanded}
             onNavigateFix={fixSection => {
-              if (fixSection === "sources" || fixSection === "downloaders") {
-                navigate(hexRoute("/settings/extensions"))
+              if (fixSection === "sources") {
+                setHealthExpanded(false)
+                setActiveTab("sources")
+              } else if (fixSection === "downloaders") {
+                navigate(hexRoute("/downloaders?tab=config"))
               } else if (fixSection === "account") {
                 navigate(hexRoute("/storage"))
               } else {

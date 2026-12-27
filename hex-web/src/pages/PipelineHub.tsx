@@ -18,22 +18,29 @@ function PipelineTabFallback() {
   )
 }
 
-type PipelineTab = "strm" | "organizer" | "upload"
+export type PipelineTab = "strm" | "organizer" | "upload"
 
 function parseTab(raw: string | null): PipelineTab {
   if (raw === "organizer" || raw === "upload") return raw
   return "strm"
 }
 
-interface PipelineHubProps {
-  embedded?: boolean
+const PIPELINE_DESCRIPTIONS: Record<PipelineTab, string> = {
+  strm: "批量扫描网盘目录生成本地 STRM 文件，并在写入后自动触发 Lux 增量扫描。",
+  organizer: "基于 TMDB 规则自动识别影视剧集、重命名目录结构并联动入库。",
+  upload: "监控本地已完成目录，自动上传至目标网盘并清理或归档。",
 }
 
-export default function PipelineHub({ embedded = false }: PipelineHubProps) {
+interface PipelineHubProps {
+  embedded?: boolean
+  forcedTab?: PipelineTab
+}
+
+export default function PipelineHub({ embedded = false, forcedTab }: PipelineHubProps) {
   const [searchParams, setSearchParams] = useSearchParams()
   const [defaultsOpen, setDefaultsOpen] = useState(false)
   const [configVersion, setConfigVersion] = useState(0)
-  const tab = parseTab(searchParams.get("tab"))
+  const tab = forcedTab ?? parseTab(searchParams.get("tab"))
 
   const setTab = (next: PipelineTab) => {
     setSearchParams(
@@ -58,19 +65,23 @@ export default function PipelineHub({ embedded = false }: PipelineHubProps) {
             </Button>
           </div>
         )}
-        <div className="flex items-center justify-between gap-2 min-w-0">
-          <div className="min-w-0 max-w-full flex-1 overflow-x-auto no-scrollbar">
-            <SegmentedControl<PipelineTab>
-              value={tab}
-              onChange={setTab}
-              className="w-max min-w-full sm:w-fit sm:min-w-0"
-              options={[
-                { value: "strm", label: "STRM 生成" },
-                { value: "organizer", label: "识别整理" },
-                { value: "upload", label: "上传监控" },
-              ]}
-            />
-          </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          {forcedTab ? (
+            <p className="text-[13px] text-muted-foreground">{PIPELINE_DESCRIPTIONS[tab]}</p>
+          ) : (
+            <div className="min-w-0 max-w-full flex-1 overflow-x-auto no-scrollbar">
+              <SegmentedControl<PipelineTab>
+                value={tab}
+                onChange={setTab}
+                className="w-max min-w-full sm:w-fit sm:min-w-0"
+                options={[
+                  { value: "strm", label: "STRM 生成" },
+                  { value: "organizer", label: "识别整理" },
+                  { value: "upload", label: "上传监控" },
+                ]}
+              />
+            </div>
+          )}
           {embedded && (
             <Button variant="secondary" size="sm" className="shrink-0 rounded-full" onClick={() => setDefaultsOpen(true)}>
               <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />

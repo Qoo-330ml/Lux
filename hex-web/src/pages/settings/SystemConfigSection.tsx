@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { AdvancedSection } from "@/components/ui/advanced-section"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, isEmbeddedInLux } from "@/lib/utils"
 import { type ConfigData, type ConfigValue, getErrorMessage } from "@/lib/config"
 import { generateWebhookAPIKey, type ProxyTestResult } from "./configUtils"
 
@@ -27,6 +27,7 @@ function splitTrustedProxyTokens(raw: string): string[] {
 }
 
 export function SystemConfigSection({ config, updateConfig, showMsg }: SystemConfigSectionProps) {
+  const embedded = isEmbeddedInLux()
   const [detectingHost, setDetectingHost] = useState(false)
   const [testingProxy, setTestingProxy] = useState(false)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
@@ -166,7 +167,7 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="system_proxy">出站 HTTP 代理</Label>
+            <Label htmlFor="system_proxy">{embedded ? "刮削与扩展出站代理" : "出站 HTTP 代理"}</Label>
             <div className="flex items-center gap-2">
               <Input
                 id="system_proxy"
@@ -184,7 +185,9 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">
-              默认仅用于 TMDB 刮削；其他插件、通知、CookieCloud 与片头片尾默认直连，可在各自配置中按需开启「使用系统代理」。
+              {embedded
+                ? "仅用于识别整理与订阅的 TMDB 刮削（资源源、推送与片头片尾可按需勾选复用）；媒体库与插件商店代理请在上方「媒体服务」标签配置。"
+                : "默认仅用于 TMDB 刮削；其他插件、通知、CookieCloud 与片头片尾默认直连，可在各自配置中按需开启「使用系统代理」。"}
             </p>
             {proxyTestResult && (
               <div className={`break-all rounded-xl border px-3 py-2 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>

@@ -8,7 +8,7 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { apiFetch, copyText } from "@/lib/utils"
+import { apiFetch, copyText, isUnifiedLuxSpa } from "@/lib/utils"
 import {
   type BarkNotification,
   type ConfigData,
@@ -288,7 +288,11 @@ export function NotificationConfigSection({
         <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5 sm:p-4">
           <div className="min-w-0 flex-1">
             <h4 className="text-sm font-medium">通知请求使用系统代理</h4>
-            <p className="mt-0.5 text-xs text-muted-foreground">默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「系统设置 → 出站 HTTP 代理」</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {isUnifiedLuxSpa()
+                ? "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「服务器设置 → 302 与刮削网络 → 刮削与扩展出站代理」"
+                : "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「系统设置 → 出站 HTTP 代理」"}
+            </p>
           </div>
           <Switch
             checked={Boolean(config.notification.use_proxy)}

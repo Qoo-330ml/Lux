@@ -72,20 +72,24 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
   const navigate = useNavigate()
   const { toast } = useToast()
 
-  const viewTab: DownloaderTab = searchParams.get("tab") === "config" ? "config" : "tasks"
+  const dlTabParam = embedded ? "dlTab" : "tab"
+  const viewTab: DownloaderTab =
+    searchParams.get(dlTabParam) === "config" || (!embedded && searchParams.get("tab") === "config")
+      ? "config"
+      : "tasks"
   const setViewTab = useCallback(
     (next: DownloaderTab) => {
       setSearchParams(
         prev => {
           const nextParams = new URLSearchParams(prev)
-          if (next === "config") nextParams.set("tab", "config")
-          else nextParams.delete("tab")
+          if (next === "config") nextParams.set(dlTabParam, "config")
+          else nextParams.delete(dlTabParam)
           return nextParams
         },
         { replace: true },
       )
     },
-    [setSearchParams],
+    [dlTabParam, setSearchParams],
   )
 
   const [instances, setInstances] = useState<PluginInstance[]>([])

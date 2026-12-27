@@ -1,18 +1,36 @@
-import { Cloud, Download, Workflow } from "lucide-react";
+import { Cloud, Download, FileVideo2, FolderOpen, HardDrive, Sparkles, UploadCloud } from "lucide-react";
 import { lazy, Suspense } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import type { StoragePoolTab } from "@/pages/account/AccountPoolToolbar";
+import type { PipelineTab } from "@/pages/PipelineHub";
 import { HexStage } from "./HexStage";
 
 const AccountPage = lazy(() => import("@/pages/Account"));
 const PipelineHub = lazy(() => import("@/pages/PipelineHub"));
 const DownloaderConsole = lazy(() => import("@/pages/DownloaderConsole"));
 
-type CloudSection = "storage" | "pipeline" | "downloaders";
+type CloudTab = "115" | "storages" | "files" | "strm" | "organizer" | "upload" | "downloaders";
 
-function resolveCloudSection(raw: string | null, hasInstanceId: boolean): CloudSection {
-  if (hasInstanceId || raw === "downloaders") return "downloaders";
-  if (raw === "pipeline") return "pipeline";
-  return "storage";
+const CLOUD_TABS: Array<{ id: CloudTab; label: string; icon: typeof Cloud }> = [
+  { id: "115", label: "115 号池", icon: Cloud },
+  { id: "storages", label: "网盘驱动", icon: HardDrive },
+  { id: "files", label: "文件管理", icon: FolderOpen },
+  { id: "strm", label: "STRM 生成", icon: FileVideo2 },
+  { id: "organizer", label: "识别整理", icon: Sparkles },
+  { id: "upload", label: "上传监控", icon: UploadCloud },
+  { id: "downloaders", label: "下载器", icon: Download },
+];
+
+function resolveCloudTab(searchParams: URLSearchParams, hasInstanceId: boolean): CloudTab {
+  if (hasInstanceId) return "downloaders";
+  const tab = searchParams.get("tab");
+  if (tab === "115" || tab === "storages" || tab === "files" || tab === "strm" || tab === "organizer" || tab === "upload" || tab === "downloaders") {
+    return tab;
+  }
+  const section = searchParams.get("section");
+  if (section === "downloaders") return "downloaders";
+  if (section === "pipeline") return "strm";
+  return "115";
 }
 
 function CloudSectionFallback() {
@@ -29,67 +47,61 @@ export function AdminCloudHubPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  const section = resolveCloudSection(searchParams.get("section"), Boolean(instanceId));
+  const activeTab = resolveCloudTab(searchParams, Boolean(instanceId));
 
-  const switchSection = (next: CloudSection) => {
+  const switchTab = (next: CloudTab) => {
     if (instanceId && next !== "downloaders") {
-      navigate(`/admin/cloud?section=${next}`, { replace: true });
+      navigate(next === "115" ? "/admin/cloud" : `/admin/cloud?tab=${next}`, { replace: true });
       return;
     }
     const nextParams = new URLSearchParams();
-    if (next !== "storage") {
-      nextParams.set("section", next);
+    if (next !== "115") {
+      nextParams.set("tab", next);
     }
     setSearchParams(nextParams, { replace: true });
   };
+
+  const isStorageGroup = activeTab === "115" || activeTab === "storages" || activeTab === "files";
+  const isPipelineGroup = activeTab === "strm" || activeTab === "organizer" || activeTab === "upload";
 
   return (
     <div className="lux-admin-page">
       <header className="lux-admin-page-heading">
         <div>
           <h1>云盘与管线</h1>
-          <p>管理 115 号池与网盘存储、STRM 生成、识别整理及下载器任务。</p>
+          <p>统一管理 115 号池、网盘驱动、云端文件、STRM 管线与下载器任务。</p>
         </div>
       </header>
 
-      <div className="lux-admin-hex-subtabs" role="tablist" aria-label="云盘与管线分区">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={section === "storage"}
-          className={section === "storage" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
-          onClick={() => switchSection("storage")}
-        >
-          <Cloud size={14} aria-hidden="true" />
-          <span>存储与文件</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={section === "pipeline"}
-          className={section === "pipeline" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
-          onClick={() => switchSection("pipeline")}
-        >
-          <Workflow size={14} aria-hidden="true" />
-          <span>媒体管线</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={section === "downloaders"}
-          className={section === "downloaders" ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
-          onClick={() => switchSection("downloaders")}
-        >
-          <Download size={14} aria-hidden="true" />
-          <span>下载器</span>
-        </button>
+      <div className="lux-admin-hex-subtabs" role="tablist" aria-label="云盘与管线功能视图">
+        {CLOUD_TABS.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === id}
+            className={activeTab === id ? "lux-admin-hex-subtab is-active" : "lux-admin-hex-subtab"}
+            onClick={() => switchTab(id)}
+          >
+            <Icon size={14} aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ))}
       </div>
 
       <HexStage variant="grouped">
         <Suspense fallback={<CloudSectionFallback />}>
-          {section === "storage" ? <AccountPage embedded /> : null}
-          {section === "pipeline" ? <PipelineHub embedded /> : null}
-          {section === "downloaders" ? <DownloaderConsole embedded /> : null}
+          {isStorageGroup ? (
+            <AccountPage
+              embedded
+              forcedTab={activeTab as StoragePoolTab}
+              onRequestTabChange={next => switchTab(next)}
+            />
+          ) : null}
+          {isPipelineGroup ? (
+            <PipelineHub embedded forcedTab={activeTab as PipelineTab} />
+          ) : null}
+          {activeTab === "downloaders" ? <DownloaderConsole embedded /> : null}
         </Suspense>
       </HexStage>
     </div>

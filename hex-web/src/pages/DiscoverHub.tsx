@@ -1,16 +1,8 @@
-import { Navigate, useSearchParams } from "react-router-dom"
 import { Link2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { hexRoute } from "@/lib/utils"
 import SubscriptionsPage from "@/pages/Subscriptions"
 
 export default function DiscoverHub() {
-  const [searchParams] = useSearchParams()
-
-  if (searchParams.get("tab") === "hexpool") {
-    return <Navigate to={hexRoute("/settings/hexpool")} replace />
-  }
-
   const settingsAction = (
     <Button
       variant="secondary"

@@ -7,7 +7,7 @@ export function AdminPlaybackPage() {
       <header className="lux-admin-page-heading">
         <div>
           <h1>播放与直链</h1>
-          <p>实时播放活跃审计、302 直链缓存、片头片尾标记与接入风控策略。</p>
+          <p>302 直链缓存、片头片尾标记、历史播放审计与多 IP 动态风控。</p>
         </div>
       </header>
 

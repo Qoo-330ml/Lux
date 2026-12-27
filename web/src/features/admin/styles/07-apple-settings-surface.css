@@ -241,6 +241,9 @@ html[data-lux-theme="light"] .lux-admin-subnav-link.is-active {
 
 .lux-admin-hex-switch {
   display: inline-flex;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
@@ -284,16 +287,25 @@ html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
 
 .lux-admin-hex-subtabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
   margin-bottom: 18px;
   border-bottom: 1px solid var(--lux-hairline);
+  overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.lux-admin-hex-subtabs::-webkit-scrollbar {
+  display: none;
 }
 
 .lux-admin-hex-subtab {
   position: relative;
   display: inline-flex;
+  flex-shrink: 0;
+  white-space: nowrap;
   align-items: center;
   gap: 6px;
   padding: 8px 14px 10px;
@@ -755,6 +767,31 @@ html[data-lux-theme="light"] .lux-status-pill.is-paused {
   font-size: 0.76rem;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.lux-admin-monitor-heading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lux-admin-monitor-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--lux-bg-pill);
+  color: var(--lux-accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.lux-admin-monitor-link:hover {
+  background: var(--lux-accent-soft, rgba(10, 132, 255, 0.14));
 }
 
 @media (max-width: 980px) {

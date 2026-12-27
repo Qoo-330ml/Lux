@@ -35,7 +35,15 @@ function parsePoolTab(raw: string | null | undefined): StoragePoolTab {
   return "115"
 }
 
-export default function AccountPage({ embedded = false }: { embedded?: boolean } = {}) {
+export default function AccountPage({
+  embedded = false,
+  forcedTab,
+  onRequestTabChange,
+}: {
+  embedded?: boolean
+  forcedTab?: StoragePoolTab
+  onRequestTabChange?: (next: StoragePoolTab) => void
+} = {}) {
   const [config, setConfig] = useState<ConfigData>(defaultConfigLocal)
   const { toast } = useToast()
   const [loaded, setLoaded] = useState(false)
@@ -47,22 +55,35 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
   const [embyGroups, setEmbyGroups] = useState<EmbyUserGroup[]>([])
   const [simulatorOpen, setSimulatorOpen] = useState(false)
-  const [activePoolTab, setActivePoolTab] = useState<StoragePoolTab>(() => parsePoolTab(searchParams.get("tab")))
+  const [activePoolTab, setActivePoolTab] = useState<StoragePoolTab>(() => forcedTab ?? parsePoolTab(searchParams.get("tab")))
   const [fileTarget, setFileTarget] = useState<FileManagerTarget | null>(null)
   const [fileReturnTab, setFileReturnTab] = useState<"115" | "storages" | null>(null)
   const [guestFilter, setGuestFilter] = useState<GuestFilter>("all")
 
+  const effectivePoolTab = forcedTab ?? activePoolTab
+
   useEffect(() => {
+    if (forcedTab) {
+      setActivePoolTab(forcedTab)
+      if (forcedTab !== "files") {
+        setFileReturnTab(null)
+      }
+      return
+    }
     const paramTab = searchParams.get("tab")
     if (paramTab) {
       setActivePoolTab(parsePoolTab(paramTab))
     }
-  }, [searchParams])
+  }, [forcedTab, searchParams])
 
   const handlePoolTabChange = useCallback((next: StoragePoolTab) => {
     setActivePoolTab(next)
     if (next !== "files") {
       setFileReturnTab(null)
+    }
+    if (onRequestTabChange) {
+      onRequestTabChange(next)
+      return
     }
     setSearchParams(
       prev => {
@@ -73,12 +94,16 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       },
       { replace: true },
     )
-  }, [setSearchParams])
+  }, [onRequestTabChange, setSearchParams])
 
   const openAccountFiles = useCallback((target: FileManagerTarget, fromTab: "115" | "storages") => {
     setFileTarget({ ...target, source: target.source ?? "cloud", token: Date.now() })
     setFileReturnTab(fromTab)
     setActivePoolTab("files")
+    if (onRequestTabChange) {
+      onRequestTabChange("files")
+      return
+    }
     setSearchParams(
       prev => {
         const nextParams = new URLSearchParams(prev)
@@ -87,7 +112,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
       },
       { replace: true },
     )
-  }, [setSearchParams])
+  }, [onRequestTabChange, setSearchParams])
   const [storageMeta, setStorageMeta] = useState<StoragePoolMeta>({
     availablePlugins: [],
     runningDrivers: 0,
@@ -280,8 +305,9 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
 
         <AccountPoolToolbar
           embedded={embedded}
+          hideTabs={Boolean(forcedTab)}
           autoSaveStatus={autoSaveStatus}
-          activePoolTab={activePoolTab}
+          activePoolTab={effectivePoolTab}
           onTabChange={handlePoolTabChange}
           active115AccountCount={poolSummary.activeAccountCount}
           pluginCount={pluginCount}
@@ -308,7 +334,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
           onAddStorageInstance={pluginId => storagePoolRef.current?.addInstance(pluginId)}
         />
 
-        {activePoolTab === "115" ? (
+        {effectivePoolTab === "115" ? (
           <Account115Workspace
             cookies={config.cookies}
             cookieAccountInfos={cookieAccountInfos}
@@ -349,7 +375,7 @@ export default function AccountPage({ embedded = false }: { embedded?: boolean }
             onSignInAll={() => void handleSignInAll()}
             onOpenAccountFiles={target => openAccountFiles(target, "115")}
           />
-        ) : activePoolTab === "storages" ? (
+        ) : effectivePoolTab === "storages" ? (
           <StoragePoolSection
             ref={storagePoolRef}
             instances={storagePluginInstances}

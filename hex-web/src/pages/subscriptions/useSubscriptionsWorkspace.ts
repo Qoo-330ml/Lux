@@ -15,7 +15,7 @@ import type {
   SubscriptionSummary,
 } from "./types"
 
-export type WorkspaceTab = "subs" | "schedule" | "candidates" | "strategy"
+export type WorkspaceTab = "subs" | "schedule" | "candidates" | "strategy" | "sources" | "hexpool"
 export type TriageFilter = "all" | "active" | "waiting" | "attention" | "completed"
 export type SortMode = "updated" | "missing" | "progress"
 export type SubsViewMode = "poster" | "card"

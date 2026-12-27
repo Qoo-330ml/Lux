@@ -93,7 +93,7 @@ export function HexPoolConfigTab({
   }
 
   return (
-    <Card className="max-w-2xl">
+    <Card>
       <CardHeader className="pb-3">
         <CardTitle className="text-sm">HexPool 设置</CardTitle>
         <CardDescription className="text-xs">
