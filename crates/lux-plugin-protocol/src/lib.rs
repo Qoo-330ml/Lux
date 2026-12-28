@@ -13,8 +13,17 @@ use crate::cron::validate_cron;
 use crate::danmaku_xml::validate_danmaku_xml;
 
 pub const PLUGIN_FORMAT_VERSION: u32 = 1;
+pub const PLUGIN_FORMAT_VERSION_V2: u32 = 2;
 pub const PLUGIN_API_VERSION: u32 = 1;
 pub const PLUGIN_API_VERSION_V2: u32 = 2;
+pub const PLUGIN_API_VERSION_V3: u32 = 3;
+pub const PLUGIN_TRANSPORT_STDIO_JSONRPC: &str = "stdio-jsonrpc";
+pub const PLUGIN_TRANSPORT_UDS_HTTP: &str = "uds-http";
+pub const LUX_PLUGIN_MAGIC_ENV: &str = "LUX_PLUGIN_MAGIC";
+pub const LUX_PLUGIN_MAGIC_VALUE: &str = "lux.uds.v1";
+pub const HEXGATE_PLUGIN_MAGIC_ENV: &str = "HEXGATE_PLUGIN_MAGIC";
+pub const HEXGATE_PLUGIN_MAGIC_VALUE: &str = "hexgate.vfs.v1";
+pub const LUX_HOST_CALLBACK_TOKEN_ENV: &str = "LUX_HOST_CALLBACK_TOKEN";
 pub const LUX_EDITION_STANDARD: &str = "lux";
 pub const LUX_EDITION_HEXGATE: &str = "lux-hexgate";
 pub const ALL_LUX_EDITIONS: [&str; 2] = [LUX_EDITION_STANDARD, LUX_EDITION_HEXGATE];
@@ -38,6 +47,9 @@ pub const PLUGIN_CATEGORY_MIGRATION: &str = "MIGRATION";
 pub const PLUGIN_CATEGORY_UTILITY: &str = "UTILITY";
 pub const PLUGIN_CATEGORY_AUTOMATION: &str = "AUTOMATION";
 pub const PLUGIN_CATEGORY_INTEGRATION: &str = "INTEGRATION";
+pub const PLUGIN_CATEGORY_STORAGE: &str = "STORAGE";
+pub const PLUGIN_CATEGORY_SOURCE: &str = "SOURCE";
+pub const PLUGIN_CATEGORY_DOWNLOADER: &str = "DOWNLOADER";
 pub const PLUGIN_TYPE_MEDIA_PROBE: &str = "media_probe";
 pub const PLUGIN_TYPE_IP_LOCATION: &str = "ip_location";
 pub const PLUGIN_TYPE_STRM_RESOLVER: &str = "strm_resolver";
@@ -48,6 +60,12 @@ pub const PLUGIN_TYPE_DANMAKU: &str = "danmaku";
 pub const PLUGIN_TYPE_SUBTITLE: &str = "subtitle";
 pub const PLUGIN_TYPE_LOGIN_BACKGROUND: &str = "login_background";
 pub const PLUGIN_TYPE_GENERAL: &str = "general";
+pub const PLUGIN_TYPE_VFS_STORAGE: &str = "vfs_storage";
+pub const PLUGIN_TYPE_VFS_SOURCE: &str = "vfs_source";
+pub const PLUGIN_TYPE_VFS_DOWNLOADER: &str = "vfs_downloader";
+pub const VFS_STORAGE_CAPABILITY: &str = "vfs.storage";
+pub const VFS_SOURCE_CAPABILITY: &str = "vfs.source";
+pub const VFS_DOWNLOADER_CAPABILITY: &str = "vfs.downloader";
 pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
 pub const TASKS_RUN_CAPABILITY: &str = "tasks.run";
 pub const SUBTITLE_SEARCH_CAPABILITY: &str = "subtitle.search";
@@ -248,13 +266,19 @@ impl PluginManifest {
     }
 
     pub fn validate(&self) -> Result<(), PluginManifestError> {
-        if self.format_version != PLUGIN_FORMAT_VERSION {
+        if !matches!(
+            self.format_version,
+            PLUGIN_FORMAT_VERSION | PLUGIN_FORMAT_VERSION_V2
+        ) {
             return Err(PluginManifestError::Invalid(format!(
                 "unsupported formatVersion {}",
                 self.format_version
             )));
         }
-        if !matches!(self.api_version, PLUGIN_API_VERSION | PLUGIN_API_VERSION_V2) {
+        if !matches!(
+            self.api_version,
+            PLUGIN_API_VERSION | PLUGIN_API_VERSION_V2 | PLUGIN_API_VERSION_V3
+        ) {
             return Err(PluginManifestError::Invalid(format!(
                 "unsupported apiVersion {}",
                 self.api_version
@@ -533,6 +557,54 @@ impl PluginManifest {
                 if self.capabilities.is_empty() {
                     return Err(PluginManifestError::Invalid(
                         "general plugins must declare at least one capability".to_owned(),
+                    ));
+                }
+            }
+            PLUGIN_TYPE_VFS_STORAGE => {
+                if self.category != PLUGIN_CATEGORY_STORAGE {
+                    return Err(PluginManifestError::Invalid(
+                        "vfs_storage plugins must use the STORAGE category".to_owned(),
+                    ));
+                }
+                if !self
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == VFS_STORAGE_CAPABILITY)
+                {
+                    return Err(PluginManifestError::Invalid(
+                        "vfs_storage plugins must declare vfs.storage".to_owned(),
+                    ));
+                }
+            }
+            PLUGIN_TYPE_VFS_SOURCE => {
+                if self.category != PLUGIN_CATEGORY_SOURCE {
+                    return Err(PluginManifestError::Invalid(
+                        "vfs_source plugins must use the SOURCE category".to_owned(),
+                    ));
+                }
+                if !self
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == VFS_SOURCE_CAPABILITY)
+                {
+                    return Err(PluginManifestError::Invalid(
+                        "vfs_source plugins must declare vfs.source".to_owned(),
+                    ));
+                }
+            }
+            PLUGIN_TYPE_VFS_DOWNLOADER => {
+                if self.category != PLUGIN_CATEGORY_DOWNLOADER {
+                    return Err(PluginManifestError::Invalid(
+                        "vfs_downloader plugins must use the DOWNLOADER category".to_owned(),
+                    ));
+                }
+                if !self
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == VFS_DOWNLOADER_CAPABILITY)
+                {
+                    return Err(PluginManifestError::Invalid(
+                        "vfs_downloader plugins must declare vfs.downloader".to_owned(),
                     ));
                 }
             }
@@ -851,6 +923,82 @@ fn default_plugin_category() -> String {
 pub struct PluginRuntime {
     pub kind: String,
     pub entrypoint: String,
+    /// Wire transport protocol for process plugins: `"stdio-jsonrpc"` (default for legacy v1/v2)
+    /// or `"uds-http"` (`lux-uds.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+}
+
+impl PluginRuntime {
+    /// Returns the effective transport protocol for this runtime.
+    ///
+    /// Explicit `runtime.transport` always wins. When omitted, `api_version >= 3` defaults to
+    /// `"uds-http"` and legacy `api_version` 1/2 defaults to `"stdio-jsonrpc"`.
+    pub fn effective_transport(&self, api_version: u32) -> &str {
+        if let Some(transport) = self.transport.as_deref() {
+            return transport;
+        }
+        if api_version >= PLUGIN_API_VERSION_V3 {
+            PLUGIN_TRANSPORT_UDS_HTTP
+        } else {
+            PLUGIN_TRANSPORT_STDIO_JSONRPC
+        }
+    }
+
+    pub fn is_uds_http(&self, api_version: u32) -> bool {
+        self.effective_transport(api_version) == PLUGIN_TRANSPORT_UDS_HTTP
+    }
+}
+
+/// Unified `GET /v1/health` response returned by `lux-uds.v1` and `vfs.v1` plugins.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UdsHealthResponse {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, alias = "plugin_id")]
+    pub plugin_id: String,
+    #[serde(default, alias = "protocol")]
+    pub protocol: String,
+    #[serde(default, alias = "api_version")]
+    pub api_version: Value,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, alias = "boot_id")]
+    pub boot_id: String,
+    #[serde(default)]
+    pub instances: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+/// Unified JSON response envelope for `POST /v1/rpc/{method}` and `POST /v1/host/{method}`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UdsRpcSuccessEnvelope {
+    pub result: Value,
+}
+
+/// Unified JSON error payload returned on non-2xx responses from `lux-uds.v1` plugins and host callbacks.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UdsErrorBody {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UdsErrorEnvelope {
+    pub error: UdsErrorBody,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -891,6 +1039,21 @@ impl PluginEmbyRoute {
 
 impl PluginRuntime {
     fn validate(&self) -> Result<(), PluginManifestError> {
+        if let Some(transport) = self.transport.as_deref() {
+            if !matches!(
+                transport,
+                PLUGIN_TRANSPORT_STDIO_JSONRPC | PLUGIN_TRANSPORT_UDS_HTTP
+            ) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "unsupported runtime transport: {transport}"
+                )));
+            }
+            if self.kind != "process" {
+                return Err(PluginManifestError::Invalid(
+                    "runtime transport is only valid for process plugins".to_owned(),
+                ));
+            }
+        }
         match self.kind.as_str() {
             "process" => validate_relative_path("entrypoint", Path::new(&self.entrypoint)),
             "builtin" => {
@@ -3642,5 +3805,83 @@ mod tests {
             "capabilities": ["ip.location"]
         }));
         assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn uds_http_transport_and_vfs_manifests_validate() {
+        let lux_uds = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.lux.tmdb",
+            "name": "TMDb",
+            "version": "0.2.0",
+            "apiVersion": 1,
+            "runtime": {
+                "kind": "process",
+                "transport": "uds-http",
+                "entrypoint": "bin/lux-plugin-tmdb"
+            },
+            "type": "metadata",
+            "category": "SCRAPER",
+            "compatibleEditions": ["lux", "lux-hexgate"],
+            "capabilities": ["metadata.search"]
+        }))
+        .expect("lux uds-http manifest should validate");
+        assert!(lux_uds.runtime.is_uds_http(lux_uds.api_version));
+
+        let vfs_storage = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.hexgate.webdav",
+            "aliases": ["webdav"],
+            "name": "WebDAV",
+            "version": "0.2.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "transport": "uds-http",
+                "entrypoint": "bin/hexgate-driver-webdav"
+            },
+            "type": "vfs_storage",
+            "category": "STORAGE",
+            "compatibleEditions": ["lux-hexgate"],
+            "capabilities": ["vfs.storage", "vfs.stream", "vfs.upload"]
+        }))
+        .expect("vfs_storage v2/api3 manifest should validate");
+        assert!(vfs_storage.runtime.is_uds_http(vfs_storage.api_version));
+
+        let v3_default_uds = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.hexgate.pansou",
+            "aliases": ["pansou"],
+            "name": "PanSou",
+            "version": "0.2.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "entrypoint": "bin/hexgate-source-pansou"
+            },
+            "type": "vfs_source",
+            "category": "SOURCE",
+            "compatibleEditions": ["lux-hexgate"],
+            "capabilities": ["vfs.source"]
+        }))
+        .expect("apiVersion 3 without explicit transport should default to uds-http");
+        assert!(v3_default_uds.runtime.is_uds_http(v3_default_uds.api_version));
+
+        let bad_transport = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.lux.bad-transport",
+            "name": "Bad",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "transport": "grpc",
+                "entrypoint": "bin/plugin"
+            },
+            "type": "ip_location",
+            "category": "NETWORK",
+            "capabilities": ["ip.location"]
+        }));
+        assert!(bad_transport.is_err());
     }
 }

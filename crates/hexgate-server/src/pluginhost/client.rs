@@ -20,11 +20,20 @@ use serde_json::{json, Value};
 /// Wire protocol version between Hexgate core and external `vfs.v1` plugins.
 pub const VFS_API_VERSION: &str = "vfs.v1";
 
+/// Unified `lux-uds.v1` protocol identifier reported in `/v1/health`.
+pub const LUX_UDS_PROTOCOL: &str = "lux-uds.v1";
+
 /// Environment variable injected by the supervisor when spawning external plugin binaries.
 pub const PLUGIN_MAGIC_ENV: &str = "HEXGATE_PLUGIN_MAGIC";
 
 /// Expected value of [`PLUGIN_MAGIC_ENV`].
 pub const PLUGIN_MAGIC_VALUE: &str = "hexgate.vfs.v1";
+
+/// Unified Lux UDS plugin magic env var injected alongside [`PLUGIN_MAGIC_ENV`].
+pub const LUX_PLUGIN_MAGIC_ENV: &str = "LUX_PLUGIN_MAGIC";
+
+/// Expected value of [`LUX_PLUGIN_MAGIC_ENV`].
+pub const LUX_PLUGIN_MAGIC_VALUE: &str = "lux.uds.v1";
 
 /// Maximum size of a single UI asset fetched over UDS or from disk (10 MiB).
 pub const MAX_UI_ASSET_BYTES: usize = 10 * 1024 * 1024;
@@ -39,11 +48,13 @@ const META_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct PluginHealth {
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, alias = "pluginId")]
     pub plugin_id: String,
-    #[serde(default)]
+    #[serde(default, alias = "apiVersion")]
     pub api_version: String,
     #[serde(default)]
+    pub protocol: String,
+    #[serde(default, alias = "bootId")]
     pub boot_id: String,
     #[serde(default)]
     pub instances: usize,
@@ -589,6 +600,21 @@ impl UdsPluginClient {
             None,
         )
         .await
+    }
+
+    /// Sends a best-effort `lux-uds.v1` graceful shutdown notification (`POST /v1/lifecycle/shutdown`).
+    pub async fn lifecycle_shutdown(&self, call_timeout: Duration) -> Result<()> {
+        let req = self
+            .meta_client
+            .post(self.endpoint("/v1/lifecycle/shutdown"))
+            .timeout(call_timeout)
+            .json(&json!({}));
+        let resp = req.send().await.map_err(map_transport_error)?;
+        if resp.status().is_client_error() || resp.status().is_server_error() {
+            return Err(decode_error_response(resp).await);
+        }
+        let _ = resp.bytes().await;
+        Ok(())
     }
 
     pub async fn form_options(&self, req: &Value) -> Result<Value> {

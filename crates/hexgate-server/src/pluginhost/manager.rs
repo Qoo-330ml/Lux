@@ -21,7 +21,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::client::{
-    sanitize_ui_asset_path, PluginHealth, UdsPluginClient, MAX_UI_ASSET_BYTES, PLUGIN_MAGIC_ENV,
+    sanitize_ui_asset_path, PluginHealth, UdsPluginClient, LUX_PLUGIN_MAGIC_ENV,
+    LUX_PLUGIN_MAGIC_VALUE, LUX_UDS_PROTOCOL, MAX_UI_ASSET_BYTES, PLUGIN_MAGIC_ENV,
     PLUGIN_MAGIC_VALUE, VFS_API_VERSION,
 };
 
@@ -45,9 +46,14 @@ const RESTART_RAPID_CRASH_WINDOW: Duration = Duration::from_secs(30);
 const RESTART_RAPID_CRASH_THRESHOLD: u32 = 5;
 const RESTART_RAPID_CRASH_COOLDOWN: Duration = Duration::from_secs(2);
 
-/// Canonicalizes a plugin identifier (trimmed ASCII lowercase).
+/// Canonicalizes a plugin identifier (trimmed ASCII lowercase, stripping an optional
+/// `org.hexgate.` unified catalog prefix so legacy configs and unified IDs stay aligned).
 pub fn normalize_plugin_id(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("org.hexgate.")
+        .unwrap_or(&lower)
+        .to_owned()
 }
 
 /// Validates that `id` matches `^[a-z0-9][a-z0-9_-]{0,31}$`.
@@ -609,6 +615,7 @@ impl PluginHostManager {
             .arg(&plugin_state_dir)
             .arg("-watch-stdin")
             .env(PLUGIN_MAGIC_ENV, PLUGIN_MAGIC_VALUE)
+            .env(LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE)
             .stdin(Stdio::piped())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
@@ -637,11 +644,15 @@ impl PluginHostManager {
             }
         };
 
-        if !health.api_version.trim().is_empty() && health.api_version.trim() != VFS_API_VERSION {
+        let protocol_ok = health.protocol.trim().eq_ignore_ascii_case(LUX_UDS_PROTOCOL);
+        if !protocol_ok
+            && !health.api_version.trim().is_empty()
+            && health.api_version.trim() != VFS_API_VERSION
+        {
             terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
             let _ = std::fs::remove_file(&socket_path);
             return Err(HexError::InvalidInput(format!(
-                "插件 {id} 协议版本不兼容: 期望 {VFS_API_VERSION}，实际 {}",
+                "插件 {id} 协议版本不兼容: 期望 {VFS_API_VERSION} 或 {LUX_UDS_PROTOCOL}，实际 {}",
                 health.api_version
             )));
         }
@@ -877,6 +888,10 @@ impl PluginHostManager {
         self.known_snapshots.write().remove(&id);
 
         if let Some(entry) = removed {
+            let _ = entry
+                .client
+                .lifecycle_shutdown(Duration::from_millis(400))
+                .await;
             let managed = entry.process.lock().take();
             if let Some(child) = managed {
                 terminate_child(child, grace).await;
@@ -959,6 +974,7 @@ impl PluginHostManager {
             .arg(&state_dir)
             .arg("-watch-stdin")
             .env(PLUGIN_MAGIC_ENV, PLUGIN_MAGIC_VALUE)
+            .env(LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -993,11 +1009,13 @@ impl PluginHostManager {
                 HEALTH_READY_DEADLINE,
             )
             .await?;
-            if !health.api_version.trim().is_empty()
+            let protocol_ok = health.protocol.trim().eq_ignore_ascii_case(LUX_UDS_PROTOCOL);
+            if !protocol_ok
+                && !health.api_version.trim().is_empty()
                 && health.api_version.trim() != VFS_API_VERSION
             {
                 return Err(HexError::InvalidInput(format!(
-                    "插件协议版本不兼容: 期望 {VFS_API_VERSION}，实际 {}",
+                    "插件协议版本不兼容: 期望 {VFS_API_VERSION} 或 {LUX_UDS_PROTOCOL}，实际 {}",
                     health.api_version
                 )));
             }

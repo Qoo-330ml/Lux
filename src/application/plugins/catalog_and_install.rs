@@ -71,6 +71,9 @@ impl PluginService {
         let mut status_ids = Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len());
         let mut status_id_set = HashSet::new();
         for entry in &store_index.plugins {
+            if entry.is_hexgate_vfs() {
+                continue;
+            }
             if status_id_set.insert(entry.id.clone()) {
                 status_ids.push(entry.id.clone());
             }
@@ -84,6 +87,9 @@ impl PluginService {
         let mut library_options = None;
         let mut listed_ids = HashSet::new();
         for entry in &store_index.plugins {
+            if entry.is_hexgate_vfs() {
+                continue;
+            }
             let local_plugin = catalog.get(&entry.id);
             let status = installation_statuses.get(&entry.id).copied();
             let (installed, enabled) = match local_plugin {
@@ -161,6 +167,7 @@ impl PluginService {
                 .await
                 .plugins
                 .iter()
+                .filter(|entry| !entry.is_hexgate_vfs())
                 .find(|entry| {
                     entry.id == plugin_id
                         || entry
@@ -207,6 +214,7 @@ impl PluginService {
                 .await
                 .plugins
                 .into_iter()
+                .filter(|entry| !entry.is_hexgate_vfs())
                 .find(|entry| entry.id == plugin_id)
                 .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
             if !entry.supports_edition(current_edition) {

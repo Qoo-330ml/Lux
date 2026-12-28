@@ -14,7 +14,11 @@ use tokio::fs;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::application::plugin_protocol::editions_support;
+use crate::application::plugin_protocol::{
+    PLUGIN_CATEGORY_DOWNLOADER, PLUGIN_CATEGORY_SOURCE, PLUGIN_CATEGORY_STORAGE,
+    PLUGIN_FORMAT_VERSION_V2, PLUGIN_TYPE_VFS_DOWNLOADER, PLUGIN_TYPE_VFS_SOURCE,
+    PLUGIN_TYPE_VFS_STORAGE, editions_support,
+};
 use crate::network::client_builder_from_env_or;
 
 pub const DEFAULT_PLUGIN_STORE_URL: &str = "https://github.com/Qoo-330ml/Lux-plugins";
@@ -51,9 +55,15 @@ pub struct PluginStoreEntry {
     #[serde(default)]
     pub description: String,
     pub category: String,
+    #[serde(default, rename = "type")]
+    pub plugin_type: String,
     pub version: String,
     #[serde(default)]
     pub runtime: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default, rename = "manifestUrl", alias = "manifest_url")]
+    pub manifest_url: Option<String>,
     #[serde(default, rename = "providerKey", alias = "provider_key")]
     pub provider_key: Option<String>,
     #[serde(default)]
@@ -73,6 +83,19 @@ pub struct PluginStoreEntry {
 impl PluginStoreEntry {
     pub fn supports_edition(&self, edition: &str) -> bool {
         editions_support(&self.compatible_editions, edition)
+    }
+
+    /// Returns `true` when this store entry represents a Hexgate VFS plugin (`vfs_storage`,
+    /// `vfs_source`, or `vfs_downloader`) managed by `hexgate-server`'s plugin host rather than
+    /// Lux's `PluginService`.
+    pub fn is_hexgate_vfs(&self) -> bool {
+        matches!(
+            self.plugin_type.as_str(),
+            PLUGIN_TYPE_VFS_STORAGE | PLUGIN_TYPE_VFS_SOURCE | PLUGIN_TYPE_VFS_DOWNLOADER
+        ) || matches!(
+            self.category.as_str(),
+            PLUGIN_CATEGORY_STORAGE | PLUGIN_CATEGORY_SOURCE | PLUGIN_CATEGORY_DOWNLOADER
+        ) || self.id.starts_with("org.hexgate.")
     }
 }
 
@@ -578,7 +601,9 @@ fn validate_catalog(
     index: &mut PluginStoreIndex,
     catalog_url: &Url,
 ) -> Result<(), PluginStoreError> {
-    if index.format_version != 1 || index.plugins.len() > MAX_PLUGIN_COUNT {
+    if !matches!(index.format_version, 1 | PLUGIN_FORMAT_VERSION_V2)
+        || index.plugins.len() > MAX_PLUGIN_COUNT
+    {
         return Err(PluginStoreError::InvalidCatalog);
     }
     if let Some(raw_registry) = index.hexgate_registry.as_deref() {
@@ -725,8 +750,11 @@ mod tests {
             name: format!("Plugin {id}"),
             description: String::new(),
             category: "UTILITY".to_owned(),
+            plugin_type: String::new(),
             version: version.to_owned(),
             runtime: "process".to_owned(),
+            transport: String::new(),
+            manifest_url: None,
             provider_key: None,
             aliases: Vec::new(),
             compatible_editions: Vec::new(),
@@ -769,8 +797,11 @@ mod tests {
                 name: "Example".to_owned(),
                 description: String::new(),
                 category: "UTILITY".to_owned(),
+                plugin_type: String::new(),
                 version: "1.0.0".to_owned(),
                 runtime: "process".to_owned(),
+                transport: "uds-http".to_owned(),
+                manifest_url: None,
                 provider_key: None,
                 aliases: Vec::new(),
                 compatible_editions: vec!["lux".to_owned()],
@@ -872,8 +903,11 @@ mod tests {
             name: "Example".to_owned(),
             description: String::new(),
             category: "UTILITY".to_owned(),
+            plugin_type: String::new(),
             version: "1.0.0".to_owned(),
             runtime: "process".to_owned(),
+            transport: String::new(),
+            manifest_url: None,
             provider_key: None,
             aliases: Vec::new(),
             compatible_editions: Vec::new(),

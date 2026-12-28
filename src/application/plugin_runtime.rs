@@ -26,12 +26,18 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use super::plugin_protocol::{
-    ALL_HOST_API_PERMISSIONS, EVENTS_SUBSCRIBE_CAPABILITY, HOST_RPC_BUSY_CODE,
-    HOST_RPC_NOT_ENABLED_CODE, PLUGIN_API_VERSION_V2, PLUGIN_CONFIG_CHANGED_METHOD,
-    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION,
-    PLUGIN_TYPE_NOTIFICATION, PluginConfigChangedRpcRequest, PluginHealthRpcResult,
-    PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginManifestError,
-    PluginRequest, PluginResponse, PluginRpcError, PluginWireMessage,
+    ALL_HOST_API_PERMISSIONS, EVENTS_SUBSCRIBE_CAPABILITY, HEXGATE_PLUGIN_MAGIC_ENV,
+    HEXGATE_PLUGIN_MAGIC_VALUE, HOST_RPC_BUSY_CODE, HOST_RPC_NOT_ENABLED_CODE,
+    LUX_HOST_CALLBACK_TOKEN_ENV, LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE,
+    PLUGIN_API_VERSION_V2, PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD,
+    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_NOTIFICATION,
+    PluginConfigChangedRpcRequest, PluginHealthRpcResult, PluginHelloRpcRequest,
+    PluginHelloRpcResult, PluginManifest, PluginManifestError, PluginRequest, PluginResponse,
+    PluginRpcError, PluginWireMessage,
+};
+use lux_plugin_supervisor::{
+    DEFAULT_HEALTH_READY_DEADLINE, HostCallbackDispatcher, HostCallbackFuture, HostCallbackServer,
+    HostCallbackTokenGuard, UdsRpcClient, UdsRpcError, allocate_socket_path, wait_until_healthy,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -87,6 +93,19 @@ pub trait HostRpcHandler: Send + Sync {
 
     fn granted_permissions<'a>(&'a self, _plugin_id: &'a str) -> HostPermissionsFuture<'a> {
         Box::pin(async { Vec::new() })
+    }
+}
+
+struct HostRpcHandlerBridge(Arc<dyn HostRpcHandler>);
+
+impl HostCallbackDispatcher for HostRpcHandlerBridge {
+    fn dispatch<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        method: &'a str,
+        params: serde_json::Value,
+    ) -> HostCallbackFuture<'a> {
+        self.0.handle(plugin_id, method, params)
     }
 }
 
@@ -362,6 +381,7 @@ pub struct PluginSupervisor {
     /// Plugin ids that must reach their upstream without the configured outbound proxy.
     proxy_bypass: Vec<String>,
     host_rpc_handler: Arc<OnceLock<Arc<dyn HostRpcHandler>>>,
+    host_callback_server: Arc<OnceCell<Arc<HostCallbackServer>>>,
 }
 
 impl PluginSupervisor {
@@ -380,6 +400,7 @@ impl PluginSupervisor {
             network_proxy_url: None,
             proxy_bypass: Vec::new(),
             host_rpc_handler: Arc::new(OnceLock::new()),
+            host_callback_server: Arc::new(OnceCell::new()),
         }
     }
 
@@ -394,6 +415,44 @@ impl PluginSupervisor {
 
     fn current_host_rpc_handler(&self) -> Option<Arc<dyn HostRpcHandler>> {
         self.host_rpc_handler.get().cloned()
+    }
+
+    fn uds_run_dir(&self) -> PathBuf {
+        // Keep Unix domain socket paths safely below macOS's 104-byte `sun_path` limit.
+        const MAX_RUN_DIR_BYTES: usize = 60;
+        if let Some(config_dir) = self.config_dir.as_ref() {
+            let candidate = config_dir.join("plugin-run");
+            if candidate.as_os_str().len() <= MAX_RUN_DIR_BYTES {
+                return candidate;
+            }
+        }
+        std::env::temp_dir().join("lx-run")
+    }
+
+    fn plugin_state_dir(&self, plugin_id: &str) -> PathBuf {
+        match self.config_dir.as_ref() {
+            Some(config_dir) => config_dir.join("plugin-state").join(plugin_id),
+            None => std::env::temp_dir()
+                .join("lux-plugin-state")
+                .join(plugin_id),
+        }
+    }
+
+    async fn ensure_host_callback_server(
+        &self,
+    ) -> Result<Option<Arc<HostCallbackServer>>, PluginRuntimeError> {
+        let Some(handler) = self.current_host_rpc_handler() else {
+            return Ok(None);
+        };
+        let run_dir = self.uds_run_dir();
+        let server = self
+            .host_callback_server
+            .get_or_try_init(|| async move {
+                HostCallbackServer::start(&run_dir, Arc::new(HostRpcHandlerBridge(handler)))
+                    .map_err(PluginRuntimeError::Io)
+            })
+            .await?;
+        Ok(Some(Arc::clone(server)))
     }
 
     pub fn with_call_timeout(mut self, call_timeout: Duration) -> Self {
@@ -501,6 +560,16 @@ impl PluginSupervisor {
             return Ok(Arc::clone(process));
         }
         *guard = None;
+        let host_callback_server = if plugin
+            .manifest
+            .runtime
+            .is_uds_http(plugin.manifest.api_version)
+            && !plugin.manifest.permissions.host_api.is_empty()
+        {
+            self.ensure_host_callback_server().await?
+        } else {
+            None
+        };
         let process = match spawn_process(
             plugin,
             self.config_access(plugin, allow_config_access),
@@ -508,7 +577,12 @@ impl PluginSupervisor {
             self.bypasses_proxy(plugin_id),
             Arc::clone(&self.stderr_logs),
             self.current_host_rpc_handler(),
-        ) {
+            self.uds_run_dir(),
+            self.plugin_state_dir(plugin_id),
+            host_callback_server,
+        )
+        .await
+        {
             Ok(process) => process,
             Err(error) => {
                 drop(guard);
@@ -611,6 +685,16 @@ impl PluginSupervisor {
             .await
             .get_shared(plugin_id)
             .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
+        let host_callback_server = if plugin
+            .manifest
+            .runtime
+            .is_uds_http(plugin.manifest.api_version)
+            && !plugin.manifest.permissions.host_api.is_empty()
+        {
+            self.ensure_host_callback_server().await?
+        } else {
+            None
+        };
         let process = match spawn_process(
             &plugin,
             self.config_access(&plugin, true),
@@ -618,7 +702,12 @@ impl PluginSupervisor {
             self.bypasses_proxy(plugin_id),
             Arc::clone(&self.stderr_logs),
             self.current_host_rpc_handler(),
-        ) {
+            self.uds_run_dir(),
+            self.plugin_state_dir(plugin_id),
+            host_callback_server,
+        )
+        .await
+        {
             Ok(process) => process,
             Err(error) => {
                 self.record_error(plugin_id, &error).await;
@@ -974,13 +1063,26 @@ fn should_recycle_after_acquire_timeout(available_permits: usize) -> bool {
     available_permits >= MAX_PLUGIN_INFLIGHT
 }
 
+enum PluginProcessTransport {
+    Stdio {
+        stdin: Mutex<BufWriter<ChildStdin>>,
+        pending:
+            Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, PluginRuntimeError>>>>,
+        timed_out_ids: Mutex<VecDeque<String>>,
+    },
+    Uds {
+        client: UdsRpcClient,
+        socket_path: PathBuf,
+        stdin_keepalive: Mutex<Option<ChildStdin>>,
+        host_callback_token: Mutex<Option<HostCallbackTokenGuard>>,
+    },
+}
+
 struct PluginProcess {
     plugin_id: String,
     api_version: u32,
     child: Mutex<Child>,
-    stdin: Mutex<BufWriter<ChildStdin>>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Result<serde_json::Value, PluginRuntimeError>>>>,
-    timed_out_ids: Mutex<VecDeque<String>>,
+    transport: PluginProcessTransport,
     inflight: Semaphore,
     host_rpc_handler: Option<Arc<dyn HostRpcHandler>>,
     host_rpc_inflight: Arc<Semaphore>,
@@ -994,6 +1096,9 @@ impl Drop for PluginProcess {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.try_lock() {
             let _ = child.start_kill();
+        }
+        if let PluginProcessTransport::Uds { socket_path, .. } = &self.transport {
+            let _ = fs::remove_file(socket_path);
         }
     }
 }
@@ -1023,77 +1128,156 @@ impl PluginProcess {
             drop(permit);
             return Err(PluginRuntimeError::Exited);
         }
-        let request = PluginRequest::new(Uuid::now_v7().to_string(), method, params);
-        let request_id = request.id.clone();
-        let (sender, receiver) = oneshot::channel();
-        let registered = timeout_at(deadline, async {
-            let mut pending = self.pending.lock().await;
-            if self.is_terminated() {
-                return Err(PluginRuntimeError::Exited);
-            }
-            pending.insert(request_id.clone(), sender);
-            Ok(())
-        })
-        .await;
-        match registered {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                drop(permit);
-                return Err(error);
-            }
-            Err(_) => {
-                let recycle = should_recycle_after_timeout(self.inflight.available_permits());
-                drop(permit);
-                if recycle {
-                    self.stop().await;
+        match &self.transport {
+            PluginProcessTransport::Uds { client, .. } => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    drop(permit);
+                    return Err(PluginRuntimeError::Timeout);
                 }
-                return Err(PluginRuntimeError::Timeout);
-            }
-        }
-
-        let write_result = timeout_at(deadline, async {
-            let mut line = serde_json::to_vec(&request).map_err(PluginRuntimeError::Json)?;
-            line.push(b'\n');
-            let mut stdin = self.stdin.lock().await;
-            stdin
-                .write_all(&line)
-                .await
-                .map_err(PluginRuntimeError::Io)?;
-            stdin.flush().await.map_err(PluginRuntimeError::Io)
-        })
-        .await;
-        if let Err(error) = match write_result {
-            Ok(result) => result,
-            Err(_) => Err(PluginRuntimeError::Timeout),
-        } {
-            self.pending.lock().await.remove(&request_id);
-            drop(permit);
-            self.stop().await;
-            return Err(error);
-        }
-
-        let result = match timeout_at(deadline, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(PluginRuntimeError::Exited),
-            Err(_) => {
-                let removed = self.pending.lock().await.remove(&request_id).is_some();
-                if removed {
-                    let mut timed_out = self.timed_out_ids.lock().await;
-                    if timed_out.len() >= MAX_TIMED_OUT_REQUEST_IDS {
-                        timed_out.pop_front();
+                let rpc_res = match method {
+                    PLUGIN_HELLO_METHOD => {
+                        let req = serde_json::from_value::<PluginHelloRpcRequest>(params)
+                            .unwrap_or_else(|_| PluginHelloRpcRequest {
+                                host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                protocol_version: self.api_version,
+                                plugin_id: self.plugin_id.clone(),
+                                granted_permissions: Vec::new(),
+                                host_capabilities: Vec::new(),
+                            });
+                        client.lifecycle_hello(&req, remaining).await
                     }
-                    timed_out.push_back(request_id);
+                    PLUGIN_HEALTH_METHOD => client.health(remaining).await.map(|health| {
+                        serde_json::json!({
+                            "status": if health.status.is_empty() { "ok" } else { health.status.as_str() },
+                            "details": {
+                                "protocol": health.protocol,
+                                "apiVersion": health.api_version,
+                                "pluginId": health.plugin_id,
+                                "bootId": health.boot_id,
+                            }
+                        })
+                    }),
+                    PLUGIN_CONFIG_CHANGED_METHOD => {
+                        let req = serde_json::from_value::<PluginConfigChangedRpcRequest>(params)
+                            .unwrap_or(PluginConfigChangedRpcRequest {
+                                config_path: None,
+                                revision: 0,
+                            });
+                        client.lifecycle_config_changed(&req, remaining).await
+                    }
+                    PLUGIN_SHUTDOWN_METHOD => client.lifecycle_shutdown(remaining).await,
+                    _ => client.call_rpc(method, params, remaining).await,
+                };
+                drop(permit);
+                match rpc_res {
+                    Ok(value) => Ok(value),
+                    Err(UdsRpcError::Timeout) => Err(PluginRuntimeError::Timeout),
+                    Err(UdsRpcError::ResponseTooLarge) => Err(PluginRuntimeError::Protocol(
+                        PLUGIN_RESPONSE_TOO_LARGE.to_owned(),
+                    )),
+                    Err(UdsRpcError::Protocol(msg)) => Err(PluginRuntimeError::Protocol(msg)),
+                    Err(UdsRpcError::Plugin { code, message, .. }) => {
+                        Err(PluginRuntimeError::Plugin { code, message })
+                    }
+                    Err(UdsRpcError::Transport(msg)) => {
+                        let exited = self
+                            .child
+                            .lock()
+                            .await
+                            .try_wait()
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if exited {
+                            self.terminated.store(true, Ordering::Release);
+                            Err(PluginRuntimeError::Exited)
+                        } else {
+                            Err(PluginRuntimeError::Protocol(msg))
+                        }
+                    }
                 }
-                // Recycle the plugin only when no other caller depends on it: one slow request
-                // must not fail the concurrent ones sharing this process.
-                if should_recycle_after_timeout(self.inflight.available_permits()) {
-                    self.stop().await;
-                }
-                Err(PluginRuntimeError::Timeout)
             }
-        };
-        drop(permit);
-        result
+            PluginProcessTransport::Stdio {
+                stdin,
+                pending,
+                timed_out_ids,
+            } => {
+                let request = PluginRequest::new(Uuid::now_v7().to_string(), method, params);
+                let request_id = request.id.clone();
+                let (sender, receiver) = oneshot::channel();
+                let registered = timeout_at(deadline, async {
+                    let mut pending = pending.lock().await;
+                    if self.is_terminated() {
+                        return Err(PluginRuntimeError::Exited);
+                    }
+                    pending.insert(request_id.clone(), sender);
+                    Ok(())
+                })
+                .await;
+                match registered {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        drop(permit);
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        let recycle =
+                            should_recycle_after_timeout(self.inflight.available_permits());
+                        drop(permit);
+                        if recycle {
+                            self.stop().await;
+                        }
+                        return Err(PluginRuntimeError::Timeout);
+                    }
+                }
+
+                let write_result = timeout_at(deadline, async {
+                    let mut line =
+                        serde_json::to_vec(&request).map_err(PluginRuntimeError::Json)?;
+                    line.push(b'\n');
+                    let mut stdin = stdin.lock().await;
+                    stdin
+                        .write_all(&line)
+                        .await
+                        .map_err(PluginRuntimeError::Io)?;
+                    stdin.flush().await.map_err(PluginRuntimeError::Io)
+                })
+                .await;
+                if let Err(error) = match write_result {
+                    Ok(result) => result,
+                    Err(_) => Err(PluginRuntimeError::Timeout),
+                } {
+                    pending.lock().await.remove(&request_id);
+                    drop(permit);
+                    self.stop().await;
+                    return Err(error);
+                }
+
+                let result = match timeout_at(deadline, receiver).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err(PluginRuntimeError::Exited),
+                    Err(_) => {
+                        let removed = pending.lock().await.remove(&request_id).is_some();
+                        if removed {
+                            let mut timed_out = timed_out_ids.lock().await;
+                            if timed_out.len() >= MAX_TIMED_OUT_REQUEST_IDS {
+                                timed_out.pop_front();
+                            }
+                            timed_out.push_back(request_id);
+                        }
+                        // Recycle the plugin only when no other caller depends on it: one slow request
+                        // must not fail the concurrent ones sharing this process.
+                        if should_recycle_after_timeout(self.inflight.available_permits()) {
+                            self.stop().await;
+                        }
+                        Err(PluginRuntimeError::Timeout)
+                    }
+                };
+                drop(permit);
+                result
+            }
+        }
     }
 
     async fn read_responses(weak: Weak<Self>, mut stdout: BufReader<ChildStdout>) {
@@ -1135,9 +1319,17 @@ impl PluginProcess {
             };
             match message {
                 PluginWireMessage::Response(response) => {
-                    let Some(sender) = process.pending.lock().await.remove(&response.id) else {
+                    let PluginProcessTransport::Stdio {
+                        pending,
+                        timed_out_ids,
+                        ..
+                    } = &process.transport
+                    else {
+                        return;
+                    };
+                    let Some(sender) = pending.lock().await.remove(&response.id) else {
                         let was_timed_out = {
-                            let mut timed_out = process.timed_out_ids.lock().await;
+                            let mut timed_out = timed_out_ids.lock().await;
                             if let Some(pos) = timed_out.iter().position(|id| id == &response.id) {
                                 timed_out.remove(pos);
                                 true
@@ -1223,11 +1415,14 @@ impl PluginProcess {
     }
 
     async fn write_response(&self, response: &PluginResponse) {
+        let PluginProcessTransport::Stdio { stdin, .. } = &self.transport else {
+            return;
+        };
         let Ok(mut line) = serde_json::to_vec(response) else {
             return;
         };
         line.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
+        let mut stdin = stdin.lock().await;
         if stdin.write_all(&line).await.is_ok() {
             let _ = stdin.flush().await;
         }
@@ -1292,9 +1487,11 @@ impl PluginProcess {
 
     async fn fail_pending(&self, message: String) {
         self.terminated.store(true, Ordering::Release);
-        let pending = std::mem::take(&mut *self.pending.lock().await);
-        for sender in pending.into_values() {
-            let _ = sender.send(Err(PluginRuntimeError::Protocol(message.clone())));
+        if let PluginProcessTransport::Stdio { pending, .. } = &self.transport {
+            let pending = std::mem::take(&mut *pending.lock().await);
+            for sender in pending.into_values() {
+                let _ = sender.send(Err(PluginRuntimeError::Protocol(message.clone())));
+            }
         }
     }
 
@@ -1306,6 +1503,19 @@ impl PluginProcess {
     async fn stop(&self) {
         self.terminated.store(true, Ordering::Release);
         self.fail_pending("plugin process stopped".to_owned()).await;
+        if let PluginProcessTransport::Uds {
+            stdin_keepalive,
+            host_callback_token,
+            socket_path,
+            ..
+        } = &self.transport
+        {
+            stdin_keepalive.lock().await.take();
+            host_callback_token.lock().await.take();
+            self.kill_child().await;
+            let _ = fs::remove_file(socket_path);
+            return;
+        }
         self.kill_child().await;
     }
 
@@ -1319,7 +1529,16 @@ impl PluginProcess {
                 )
                 .await;
             self.terminated.store(true, Ordering::Release);
-            if shutdown_result.is_ok() {
+            if let PluginProcessTransport::Uds {
+                stdin_keepalive, ..
+            } = &self.transport
+            {
+                // Closing stdin also wakes `--watch-stdin` even if shutdown RPC was unsupported.
+                stdin_keepalive.lock().await.take();
+            }
+            if shutdown_result.is_ok()
+                || matches!(self.transport, PluginProcessTransport::Uds { .. })
+            {
                 let mut child = self.child.lock().await;
                 if timeout(PLUGIN_SHUTDOWN_EXIT_WAIT, child.wait())
                     .await
@@ -1327,6 +1546,15 @@ impl PluginProcess {
                 {
                     drop(child);
                     self.fail_pending("plugin process stopped".to_owned()).await;
+                    if let PluginProcessTransport::Uds {
+                        host_callback_token,
+                        socket_path,
+                        ..
+                    } = &self.transport
+                    {
+                        host_callback_token.lock().await.take();
+                        let _ = fs::remove_file(socket_path);
+                    }
                     return;
                 }
             }
@@ -1449,13 +1677,17 @@ fn plugin_type_extra_env_keys(plugin_type: &str) -> &'static [&'static str] {
     }
 }
 
-fn spawn_process(
+#[allow(clippy::too_many_arguments)]
+async fn spawn_process(
     plugin: &DiscoveredPlugin,
     config_access: PluginConfigAccess,
     network_proxy_url: Option<&str>,
     bypass_proxy: bool,
     stderr_logs: PluginStderrLogStore,
     host_rpc_handler: Option<Arc<dyn HostRpcHandler>>,
+    uds_run_dir: PathBuf,
+    plugin_state_dir: PathBuf,
+    host_callback_server: Option<Arc<HostCallbackServer>>,
 ) -> Result<Arc<PluginProcess>, PluginRuntimeError> {
     let entrypoint = absolute_runtime_path(&plugin.entrypoint).map_err(PluginRuntimeError::Io)?;
     let root_path = absolute_runtime_path(&plugin.root_path).map_err(PluginRuntimeError::Io)?;
@@ -1500,6 +1732,94 @@ fn spawn_process(
         }
     }
     configure_plugin_proxy_env(&mut command, network_proxy_url, bypass_proxy);
+
+    if plugin
+        .manifest
+        .runtime
+        .is_uds_http(plugin.manifest.api_version)
+    {
+        let socket_path = allocate_socket_path(&uds_run_dir, &plugin.manifest.id)
+            .map_err(PluginRuntimeError::Io)?;
+        let _ = fs::remove_file(&socket_path);
+        fs::create_dir_all(&plugin_state_dir).map_err(PluginRuntimeError::Io)?;
+
+        command
+            .arg("--socket")
+            .arg(&socket_path)
+            .arg("--state-dir")
+            .arg(&plugin_state_dir)
+            .arg("--watch-stdin")
+            .env(LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE)
+            .env(HEXGATE_PLUGIN_MAGIC_ENV, HEXGATE_PLUGIN_MAGIC_VALUE);
+
+        let host_token_guard = if let Some(server) = host_callback_server.as_ref() {
+            let guard = server.register_process(&plugin.manifest.id).await;
+            command
+                .arg("--host-socket")
+                .arg(server.socket_path())
+                .env(LUX_HOST_CALLBACK_TOKEN_ENV, guard.token());
+            Some(guard)
+        } else {
+            None
+        };
+
+        let mut child = command.spawn().map_err(PluginRuntimeError::Io)?;
+        let stdin = child.stdin.take();
+        if let Some(stdout) = child.stdout.take() {
+            let plugin_id = plugin.manifest.id.clone();
+            let logs = Arc::clone(&stderr_logs);
+            tokio::spawn(async move {
+                capture_plugin_stderr_reader(&plugin_id, BufReader::new(stdout), &logs).await;
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let plugin_id = plugin.manifest.id.clone();
+            tokio::spawn(capture_plugin_stderr(plugin_id, stderr, stderr_logs));
+        }
+
+        let client = UdsRpcClient::new(&socket_path)
+            .map_err(|err| PluginRuntimeError::Protocol(err.to_string()))?;
+        let ready = wait_until_healthy(&client, DEFAULT_HEALTH_READY_DEADLINE, || {
+            child
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|status| format!("exit status {status}"))
+        })
+        .await;
+
+        if let Err(err) = ready {
+            drop(stdin);
+            drop(host_token_guard);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = fs::remove_file(&socket_path);
+            return Err(PluginRuntimeError::Protocol(format!(
+                "UDS plugin '{}' failed startup health check: {err}",
+                plugin.manifest.id
+            )));
+        }
+
+        return Ok(Arc::new(PluginProcess {
+            plugin_id: plugin.manifest.id.clone(),
+            api_version: plugin.manifest.api_version,
+            child: Mutex::new(child),
+            transport: PluginProcessTransport::Uds {
+                client,
+                socket_path,
+                stdin_keepalive: Mutex::new(stdin),
+                host_callback_token: Mutex::new(host_token_guard),
+            },
+            inflight: Semaphore::new(MAX_PLUGIN_INFLIGHT),
+            host_rpc_handler,
+            host_rpc_inflight: Arc::new(Semaphore::new(MAX_HOST_RPC_INFLIGHT)),
+            bidirectional_rpc_enabled: AtomicBool::new(host_callback_server.is_some()),
+            config_reload_enabled: AtomicBool::new(false),
+            v2_handshake: OnceCell::new(),
+            terminated: AtomicBool::new(false),
+        }));
+    }
+
     let mut child = command.spawn().map_err(PluginRuntimeError::Io)?;
     let stdin = child
         .stdin
@@ -1517,9 +1837,11 @@ fn spawn_process(
         plugin_id: plugin.manifest.id.clone(),
         api_version: plugin.manifest.api_version,
         child: Mutex::new(child),
-        stdin: Mutex::new(BufWriter::new(stdin)),
-        pending: Mutex::new(HashMap::new()),
-        timed_out_ids: Mutex::new(VecDeque::new()),
+        transport: PluginProcessTransport::Stdio {
+            stdin: Mutex::new(BufWriter::new(stdin)),
+            pending: Mutex::new(HashMap::new()),
+            timed_out_ids: Mutex::new(VecDeque::new()),
+        },
         inflight: Semaphore::new(MAX_PLUGIN_INFLIGHT),
         host_rpc_handler,
         host_rpc_inflight: Arc::new(Semaphore::new(MAX_HOST_RPC_INFLIGHT)),
@@ -2415,5 +2737,218 @@ wait
             &["org.example.v2-sub-a".to_owned()]
         );
         assert!(catalog.event_subscriber_ids("SCAN_COMPLETED").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_http_plugin_process_roundtrip_and_host_callback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TestHostRpc;
+        impl HostRpcHandler for TestHostRpc {
+            fn handle<'a>(
+                &'a self,
+                plugin_id: &'a str,
+                method: &'a str,
+                params: serde_json::Value,
+            ) -> HostRpcFuture<'a> {
+                let plugin_id = plugin_id.to_owned();
+                let method = method.to_owned();
+                Box::pin(async move {
+                    Ok(json!({
+                        "pluginId": plugin_id,
+                        "method": method,
+                        "key": params.get("key").cloned().unwrap_or(serde_json::Value::Null),
+                    }))
+                })
+            }
+
+            fn granted_permissions<'a>(&'a self, _plugin_id: &'a str) -> HostPermissionsFuture<'a> {
+                Box::pin(async { vec!["kv.read".to_owned()] })
+            }
+        }
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let plugin_dir = root.path().join("org.example.uds-demo");
+        let binaries_dir = plugin_dir.join("binaries");
+        fs::create_dir_all(&binaries_dir).expect("create binaries dir");
+
+        let script_path = binaries_dir.join("plugin.py");
+        let script = r#"#!/usr/bin/env python3
+import http.client
+import http.server
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+
+args = sys.argv[1:]
+def get_arg(flag):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    return ""
+
+sock_path = get_arg("--socket")
+host_sock = get_arg("--host-socket")
+host_token = os.environ.get("LUX_HOST_CALLBACK_TOKEN", "")
+magic = os.environ.get("LUX_PLUGIN_MAGIC", "")
+if magic != "lux.uds.v1":
+    sys.stderr.write(f"bad magic: {magic}\n")
+    sys.exit(2)
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost")
+        self._path = path
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self._path)
+        self.sock = s
+
+class UnixHTTPServer(socketserver.UnixStreamServer):
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/v1/health":
+            self._send(200, {
+                "status": "ok",
+                "pluginId": "org.example.uds-demo",
+                "protocol": "lux-uds.v1",
+                "apiVersion": 3,
+                "bootId": "boot-py-1"
+            })
+        else:
+            self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        data = json.loads(raw.decode("utf-8") or "{}")
+        if self.path == "/v1/lifecycle/hello":
+            self._send(200, {
+                "result": {
+                    "id": "org.example.uds-demo",
+                    "version": "1.0.0",
+                    "apiVersion": 3,
+                    "supportsBidirectionalRpc": True,
+                    "supportsConfigReload": False
+                }
+            })
+        elif self.path == "/v1/lifecycle/shutdown":
+            self._send(200, {"result": {"ok": True}})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+        elif self.path == "/v1/rpc/demo.echo":
+            self._send(200, {"result": {"echo": data, "magic": magic}})
+        elif self.path == "/v1/rpc/demo.host_kv":
+            conn = UnixHTTPConnection(host_sock)
+            conn.request(
+                "POST",
+                "/v1/host/kv.get",
+                body=json.dumps({"key": data.get("key", "")}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {host_token}",
+                },
+            )
+            resp = conn.getresponse()
+            resp_data = json.loads(resp.read().decode("utf-8"))
+            self._send(200, {"result": resp_data.get("result")})
+        elif self.path == "/v1/rpc/demo.fail":
+            self._send(400, {"error": {"code": "BAD_PARAMS", "message": "invalid input"}})
+        else:
+            self._send(404, {"error": {"code": "METHOD_NOT_FOUND", "message": self.path}})
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = UnixHTTPServer(sock_path, Handler)
+srv.serve_forever()
+"#;
+        fs::write(&script_path, script).expect("write script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "formatVersion": 2,
+                "id": "org.example.uds-demo",
+                "name": "UDS Demo",
+                "version": "1.0.0",
+                "apiVersion": 3,
+                "runtime": {
+                    "kind": "process",
+                    "transport": "uds-http",
+                    "entrypoint": "binaries/plugin.py"
+                },
+                "type": "general",
+                "category": "UTILITY",
+                "capabilities": ["metadata.search"],
+                "permissions": {
+                    "hostApi": ["kv.self"]
+                },
+                "files": []
+            }))
+            .expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let catalog = PluginCatalog::discover(root.path());
+        assert_eq!(catalog.failures.len(), 0, "{:?}", catalog.failures);
+        let supervisor = PluginSupervisor::new(catalog)
+            .with_config_dir(root.path().join("cfg"))
+            .with_host_rpc_handler(Arc::new(TestHostRpc));
+
+        let echo = supervisor
+            .call("org.example.uds-demo", "demo.echo", json!({"hello": "uds"}))
+            .await
+            .expect("uds echo call");
+        assert_eq!(echo["echo"]["hello"], "uds");
+        assert_eq!(echo["magic"], "lux.uds.v1");
+
+        let host_kv = supervisor
+            .call("org.example.uds-demo", "demo.host_kv", json!({"key": "my_key"}))
+            .await
+            .expect("reverse host callback");
+        assert_eq!(host_kv["pluginId"], "org.example.uds-demo");
+        assert_eq!(host_kv["method"], "host.kv.get");
+        assert_eq!(host_kv["key"], "my_key");
+
+        let err = supervisor
+            .call("org.example.uds-demo", "demo.fail", json!({}))
+            .await
+            .expect_err("structured plugin error");
+        match err {
+            PluginRuntimeError::Plugin { code, message } => {
+                assert_eq!(code, "BAD_PARAMS");
+                assert_eq!(message, "invalid input");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let report = supervisor
+            .inspect_health("org.example.uds-demo")
+            .await
+            .expect("inspect health");
+        assert!(report.running);
+        assert!(report.health_supported);
+        assert_eq!(
+            report.health.as_ref().map(|h| h.status),
+            Some(lux_plugin_protocol::PluginHealthStatus::Ok)
+        );
+
+        supervisor.stop_all().await;
+        assert!(!supervisor.status("org.example.uds-demo").await.running);
     }
 }

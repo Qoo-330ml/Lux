@@ -1,0 +1,839 @@
+//! Shared `lux-uds.v1` Unix Domain Socket HTTP/1.1 transport, lifecycle probing,
+//! restart backoff, and reverse Host RPC callback server shared between Lux and Hexgate.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use futures_util::StreamExt as _;
+use lux_plugin_protocol::{
+    HOST_PERMISSION_DENIED_CODE, HOST_RPC_BUSY_CODE, PluginConfigChangedRpcRequest,
+    PluginHelloRpcRequest, PluginRpcError, UdsErrorBody, UdsErrorEnvelope, UdsHealthResponse,
+    UdsRpcSuccessEnvelope,
+};
+use rand::RngCore;
+use serde_json::{Value, json};
+use tokio::{
+    net::UnixListener,
+    sync::{RwLock, Semaphore, oneshot},
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+/// Maximum JSON response body size accepted from a `lux-uds.v1` plugin RPC endpoint (32 MiB).
+pub const MAX_UDS_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Default polling interval while waiting for `/v1/health` on startup.
+pub const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(35);
+/// Default startup deadline for a `lux-uds.v1` plugin to bind and answer `/v1/health`.
+pub const DEFAULT_HEALTH_READY_DEADLINE: Duration = Duration::from_secs(8);
+/// Maximum concurrent reverse Plugin -> Host RPC calls per plugin process.
+pub const MAX_HOST_CALLBACK_INFLIGHT_PER_PLUGIN: usize = 8;
+/// Hard deadline for a single reverse Plugin -> Host RPC call.
+pub const HOST_CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+const RESTART_FAILURE_BASE_BACKOFF: Duration = Duration::from_millis(200);
+const RESTART_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(10);
+const RESTART_RAPID_CRASH_WINDOW: Duration = Duration::from_secs(30);
+const RESTART_RAPID_CRASH_THRESHOLD: u32 = 5;
+const RESTART_RAPID_CRASH_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Sanitizes a plugin ID into a short, safe filename prefix for Unix sockets.
+///
+/// macOS limits `sun_path` to 104 bytes (Linux to 108 bytes), so keeping the socket filename
+/// compact prevents `EINVAL` / path-too-long failures when `run_dir` is nested.
+pub fn sanitize_socket_stem(plugin_id: &str) -> String {
+    let mut stem = String::with_capacity(24);
+    for ch in plugin_id.chars() {
+        if stem.len() >= 20 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            stem.push(ch.to_ascii_lowercase());
+        } else if ch == '-' || ch == '_' || ch == '.' {
+            stem.push('_');
+        }
+    }
+    if stem.is_empty() {
+        stem.push_str("plugin");
+    }
+    stem
+}
+
+/// Ensures `run_dir` exists with owner-only `0700` permissions on Unix and returns a unique
+/// socket path inside it.
+pub fn allocate_socket_path(run_dir: &Path, plugin_id: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(run_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let stem = sanitize_socket_stem(plugin_id);
+    let short_id = &Uuid::new_v4().simple().to_string()[..12];
+    Ok(run_dir.join(format!("{stem}-{short_id}.sock")))
+}
+
+/// Errors produced by [`UdsRpcClient`].
+#[derive(Debug)]
+pub enum UdsRpcError {
+    Transport(String),
+    Timeout,
+    ResponseTooLarge,
+    Protocol(String),
+    Plugin {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for UdsRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(msg) => write!(f, "UDS transport error: {msg}"),
+            Self::Timeout => f.write_str("UDS plugin request timed out"),
+            Self::ResponseTooLarge => f.write_str("UDS plugin response exceeds size limit"),
+            Self::Protocol(msg) => write!(f, "UDS plugin protocol error: {msg}"),
+            Self::Plugin { code, message, .. } => write!(f, "plugin error [{code}]: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for UdsRpcError {}
+
+/// HTTP/1.1 client speaking `lux-uds.v1` over a Unix Domain Socket.
+#[derive(Clone, Debug)]
+pub struct UdsRpcClient {
+    socket_path: PathBuf,
+    http: reqwest::Client,
+}
+
+impl UdsRpcClient {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Result<Self, UdsRpcError> {
+        let socket_path = socket_path.into();
+        let http = reqwest::Client::builder()
+            .unix_socket(socket_path.clone())
+            .no_proxy()
+            .pool_max_idle_per_host(16)
+            .build()
+            .map_err(|err| UdsRpcError::Transport(err.to_string()))?;
+        Ok(Self { socket_path, http })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub async fn health(&self, call_timeout: Duration) -> Result<UdsHealthResponse, UdsRpcError> {
+        let resp = self
+            .http
+            .get("http://localhost/v1/health")
+            .timeout(call_timeout)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let bytes = read_bounded_response(resp, MAX_UDS_RPC_RESPONSE_BYTES).await?;
+        let (status, body) = bytes;
+        if !status.is_success() {
+            return Err(parse_error_response(status, &body));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|err| UdsRpcError::Protocol(format!("invalid /v1/health JSON: {err}")))
+    }
+
+    pub async fn manifest(&self, call_timeout: Duration) -> Result<Value, UdsRpcError> {
+        let resp = self
+            .http
+            .get("http://localhost/v1/manifest")
+            .timeout(call_timeout)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let (status, body) = read_bounded_response(resp, MAX_UDS_RPC_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(parse_error_response(status, &body));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|err| UdsRpcError::Protocol(format!("invalid /v1/manifest JSON: {err}")))
+    }
+
+    pub async fn lifecycle_hello(
+        &self,
+        request: &PluginHelloRpcRequest,
+        call_timeout: Duration,
+    ) -> Result<Value, UdsRpcError> {
+        self.post_json(
+            "http://localhost/v1/lifecycle/hello",
+            serde_json::to_value(request).unwrap_or_else(|_| json!({})),
+            call_timeout,
+        )
+        .await
+    }
+
+    pub async fn lifecycle_config_changed(
+        &self,
+        request: &PluginConfigChangedRpcRequest,
+        call_timeout: Duration,
+    ) -> Result<Value, UdsRpcError> {
+        self.post_json(
+            "http://localhost/v1/lifecycle/config-changed",
+            serde_json::to_value(request).unwrap_or_else(|_| json!({})),
+            call_timeout,
+        )
+        .await
+    }
+
+    pub async fn lifecycle_shutdown(&self, call_timeout: Duration) -> Result<Value, UdsRpcError> {
+        self.post_json(
+            "http://localhost/v1/lifecycle/shutdown",
+            json!({}),
+            call_timeout,
+        )
+        .await
+    }
+
+    /// Calls a Lux RPC method via `POST /v1/rpc/{method}` and unwraps the `{ "result": ... }`
+    /// response envelope (also accepting a raw JSON object when no `result`/`error` wrapper exists).
+    pub async fn call_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        call_timeout: Duration,
+    ) -> Result<Value, UdsRpcError> {
+        let trimmed = method.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains("..")
+        {
+            return Err(UdsRpcError::Protocol(format!(
+                "invalid RPC method name: {method}"
+            )));
+        }
+        let url = format!("http://localhost/v1/rpc/{trimmed}");
+        self.post_json(&url, params, call_timeout).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body_value: Value,
+        call_timeout: Duration,
+    ) -> Result<Value, UdsRpcError> {
+        let request_id = Uuid::new_v4().to_string();
+        let timeout_ms = call_timeout.as_millis().to_string();
+        let resp = self
+            .http
+            .post(url)
+            .header("X-Request-Id", request_id)
+            .header("X-Timeout-Ms", timeout_ms)
+            .json(&body_value)
+            .timeout(call_timeout)
+            .send()
+            .await
+            .map_err(map_reqwest_error)?;
+        let (status, body) = read_bounded_response(resp, MAX_UDS_RPC_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(parse_error_response(status, &body));
+        }
+        if body.is_empty() {
+            return Ok(json!({}));
+        }
+        let parsed: Value = serde_json::from_slice(&body)
+            .map_err(|err| UdsRpcError::Protocol(format!("invalid JSON response: {err}")))?;
+        if let Some(error_val) = parsed.get("error")
+            && !error_val.is_null()
+        {
+            let err = serde_json::from_value::<UdsErrorBody>(error_val.clone()).unwrap_or(
+                UdsErrorBody {
+                    code: "PLUGIN_ERROR".to_owned(),
+                    message: error_val.to_string(),
+                    retryable: false,
+                },
+            );
+            return Err(UdsRpcError::Plugin {
+                status: status.as_u16(),
+                code: err.code,
+                message: err.message,
+            });
+        }
+        if let Some(result) = parsed.get("result") {
+            return Ok(result.clone());
+        }
+        Ok(parsed)
+    }
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> UdsRpcError {
+    if err.is_timeout() {
+        UdsRpcError::Timeout
+    } else {
+        UdsRpcError::Transport(err.to_string())
+    }
+}
+
+async fn read_bounded_response(
+    resp: reqwest::Response,
+    limit: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>), UdsRpcError> {
+    let status = resp.status();
+    if let Some(len) = resp.content_length()
+        && len as usize > limit
+    {
+        return Err(UdsRpcError::ResponseTooLarge);
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(map_reqwest_error)?;
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(UdsRpcError::ResponseTooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((status, buf))
+}
+
+fn parse_error_response(status: reqwest::StatusCode, body: &[u8]) -> UdsRpcError {
+    if let Ok(env) = serde_json::from_slice::<UdsErrorEnvelope>(body) {
+        return UdsRpcError::Plugin {
+            status: status.as_u16(),
+            code: env.error.code,
+            message: env.error.message,
+        };
+    }
+    let text = String::from_utf8_lossy(body).trim().to_owned();
+    let code = match status.as_u16() {
+        400 => "INVALID_REQUEST",
+        401 | 403 => "PERMISSION_DENIED",
+        404 => "METHOD_NOT_FOUND",
+        409 => "CONFLICT",
+        429 => "RATE_LIMITED",
+        501 => "UNSUPPORTED_METHOD",
+        _ => "PLUGIN_HTTP_ERROR",
+    };
+    UdsRpcError::Plugin {
+        status: status.as_u16(),
+        code: code.to_owned(),
+        message: if text.is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else {
+            text
+        },
+    }
+}
+
+/// Polls `GET /v1/health` until the plugin reports ready, the child exits early, or `deadline`
+/// expires.
+pub async fn wait_until_healthy<F>(
+    client: &UdsRpcClient,
+    deadline: Duration,
+    mut check_child_exited: F,
+) -> Result<UdsHealthResponse, UdsRpcError>
+where
+    F: FnMut() -> Option<String>,
+{
+    let start = Instant::now();
+    let mut last_err: Option<UdsRpcError> = None;
+    loop {
+        if let Some(exit_desc) = check_child_exited() {
+            return Err(UdsRpcError::Transport(format!(
+                "plugin exited before becoming healthy ({exit_desc})"
+            )));
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
+            return Err(last_err.unwrap_or(UdsRpcError::Timeout));
+        }
+        let remaining = deadline.saturating_sub(elapsed);
+        let probe_timeout = remaining.min(Duration::from_secs(1));
+        match client.health(probe_timeout).await {
+            Ok(health) if health.status.is_empty() || health.status.eq_ignore_ascii_case("ok") => {
+                return Ok(health);
+            }
+            Ok(other) => {
+                last_err = Some(UdsRpcError::Protocol(format!(
+                    "plugin health status is {:?}",
+                    other.status
+                )));
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+        sleep(DEFAULT_HEALTH_POLL_INTERVAL).await;
+    }
+}
+
+/// Exponential backoff and rapid-crash cooldown state machine shared across supervisors.
+#[derive(Debug, Clone)]
+pub struct RestartBackoff {
+    consecutive_failures: u32,
+    rapid_crashes: u32,
+    window_started_at: Instant,
+    next_allowed_at: Option<Instant>,
+    last_started_at: Option<Instant>,
+}
+
+impl Default for RestartBackoff {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl RestartBackoff {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            consecutive_failures: 0,
+            rapid_crashes: 0,
+            window_started_at: now,
+            next_allowed_at: None,
+            last_started_at: None,
+        }
+    }
+
+    pub fn remaining_cooldown(&self, now: Instant) -> Option<Duration> {
+        self.next_allowed_at
+            .and_then(|next_at| next_at.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    pub fn record_success(&mut self, now: Instant) {
+        self.consecutive_failures = 0;
+        if now.saturating_duration_since(self.window_started_at) > RESTART_RAPID_CRASH_WINDOW {
+            self.window_started_at = now;
+            self.rapid_crashes = 0;
+        }
+        self.last_started_at = Some(now);
+        self.next_allowed_at = None;
+    }
+
+    pub fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = (self.consecutive_failures.saturating_sub(1)).min(6);
+        let backoff = RESTART_FAILURE_BASE_BACKOFF
+            .saturating_mul(1u32 << shift)
+            .min(RESTART_FAILURE_MAX_BACKOFF);
+        self.next_allowed_at = Some(now + backoff);
+    }
+
+    pub fn note_unexpected_exit(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.window_started_at) > RESTART_RAPID_CRASH_WINDOW {
+            self.window_started_at = now;
+            self.rapid_crashes = 0;
+        }
+        if let Some(started) = self.last_started_at
+            && now.saturating_duration_since(started) <= RESTART_RAPID_CRASH_WINDOW
+        {
+            self.rapid_crashes = self.rapid_crashes.saturating_add(1);
+            if self.rapid_crashes >= RESTART_RAPID_CRASH_THRESHOLD {
+                self.next_allowed_at = Some(now + RESTART_RAPID_CRASH_COOLDOWN);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Reverse Host RPC Callback Server (Plugin -> Host over dedicated UDS)
+// ============================================================================
+
+pub type HostCallbackFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Value, PluginRpcError>> + Send + 'a>>;
+
+/// Host-side handler invoked when a `lux-uds.v1` plugin calls `POST /v1/host/{method}`.
+pub trait HostCallbackDispatcher: Send + Sync + 'static {
+    fn dispatch<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> HostCallbackFuture<'a>;
+}
+
+struct RegisteredToken {
+    plugin_id: String,
+    inflight: Arc<Semaphore>,
+}
+
+struct HostCallbackState {
+    dispatcher: Arc<dyn HostCallbackDispatcher>,
+    tokens: RwLock<HashMap<String, RegisteredToken>>,
+}
+
+/// RAII token registration: dropping this guard immediately revokes the plugin process's
+/// reverse Host RPC Bearer token.
+pub struct HostCallbackTokenGuard {
+    token: String,
+    state: Arc<HostCallbackState>,
+}
+
+impl HostCallbackTokenGuard {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for HostCallbackTokenGuard {
+    fn drop(&mut self) {
+        let token = self.token.clone();
+        let state = Arc::clone(&self.state);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                state.tokens.write().await.remove(&token);
+            });
+        } else if let Ok(mut guard) = state.tokens.try_write() {
+            guard.remove(&token);
+        }
+    }
+}
+
+/// Dedicated Unix Domain Socket HTTP/1.1 server accepting reverse `POST /v1/host/{method}` calls
+/// authenticated with per-process Bearer tokens.
+pub struct HostCallbackServer {
+    socket_path: PathBuf,
+    state: Arc<HostCallbackState>,
+    shutdown_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl HostCallbackServer {
+    pub fn start(
+        run_dir: &Path,
+        dispatcher: Arc<dyn HostCallbackDispatcher>,
+    ) -> std::io::Result<Arc<Self>> {
+        let socket_path = allocate_socket_path(run_dir, "host_rpc")?;
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let state = Arc::new(HostCallbackState {
+            dispatcher,
+            tokens: RwLock::new(HashMap::new()),
+        });
+        let router = Router::new()
+            .route("/v1/host/{method}", post(handle_host_callback))
+            .with_state(Arc::clone(&state));
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            });
+            if let Err(err) = server.await {
+                tracing::warn!(error = %err, "host callback UDS server stopped with error");
+            }
+        });
+
+        Ok(Arc::new(Self {
+            socket_path,
+            state,
+            shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+        }))
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Mints a fresh 256-bit random Bearer token bound to `plugin_id`.
+    pub async fn register_process(&self, plugin_id: impl Into<String>) -> HostCallbackTokenGuard {
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let token = hex::encode(bytes);
+        let entry = RegisteredToken {
+            plugin_id: plugin_id.into(),
+            inflight: Arc::new(Semaphore::new(MAX_HOST_CALLBACK_INFLIGHT_PER_PLUGIN)),
+        };
+        self.state.tokens.write().await.insert(token.clone(), entry);
+        HostCallbackTokenGuard {
+            token,
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for HostCallbackServer {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shutdown_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+async fn handle_host_callback(
+    State(state): State<Arc<HostCallbackState>>,
+    AxumPath(method): AxumPath<String>,
+    headers: HeaderMap,
+    Json(params): Json<Value>,
+) -> Response {
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return host_error_response(
+            StatusCode::UNAUTHORIZED,
+            HOST_PERMISSION_DENIED_CODE,
+            "missing or invalid host callback bearer token",
+        );
+    };
+
+    let registered = {
+        let guard = state.tokens.read().await;
+        guard
+            .get(token)
+            .map(|entry| (entry.plugin_id.clone(), Arc::clone(&entry.inflight)))
+    };
+    let Some((plugin_id, inflight)) = registered else {
+        return host_error_response(
+            StatusCode::UNAUTHORIZED,
+            HOST_PERMISSION_DENIED_CODE,
+            "unknown or revoked host callback token",
+        );
+    };
+
+    let Ok(_permit) = inflight.try_acquire_owned() else {
+        return host_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            HOST_RPC_BUSY_CODE,
+            "too many concurrent Host RPC requests",
+        );
+    };
+
+    // Normalize both `host.kv.get` and `kv.get` forms to the canonical `host.*` method name.
+    let canonical_method = if method.starts_with("host.") {
+        method
+    } else {
+        format!("host.{method}")
+    };
+
+    match timeout(
+        HOST_CALLBACK_TIMEOUT,
+        state
+            .dispatcher
+            .dispatch(&plugin_id, &canonical_method, params),
+    )
+    .await
+    {
+        Ok(Ok(result)) => (StatusCode::OK, Json(UdsRpcSuccessEnvelope { result })).into_response(),
+        Ok(Err(err)) => {
+            let status = if err.code == HOST_PERMISSION_DENIED_CODE {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            host_error_response(status, &err.code, &err.message)
+        }
+        Err(_) => host_error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "HOST_RPC_TIMEOUT",
+            "host RPC request timed out",
+        ),
+    }
+}
+
+fn host_error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(UdsErrorEnvelope {
+            error: UdsErrorBody {
+                code: code.to_owned(),
+                message: message.to_owned(),
+                retryable: status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::GATEWAY_TIMEOUT,
+            },
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+
+    struct EchoHostDispatcher;
+
+    impl HostCallbackDispatcher for EchoHostDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            method: &'a str,
+            params: Value,
+        ) -> HostCallbackFuture<'a> {
+            let plugin_id = plugin_id.to_owned();
+            let method = method.to_owned();
+            Box::pin(async move {
+                if method == "host.denied" {
+                    return Err(PluginRpcError {
+                        code: HOST_PERMISSION_DENIED_CODE.to_owned(),
+                        message: "permission denied".to_owned(),
+                    });
+                }
+                Ok(json!({
+                    "pluginId": plugin_id,
+                    "method": method,
+                    "echo": params,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn uds_rpc_client_roundtrip_health_rpc_and_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = allocate_socket_path(dir.path(), "org.lux.demo").expect("alloc sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let router = Router::new()
+            .route(
+                "/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "pluginId": "org.lux.demo",
+                        "protocol": "lux-uds.v1",
+                        "apiVersion": 3,
+                        "bootId": "boot-1"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/rpc/{method}",
+                post(
+                    |AxumPath(method): AxumPath<String>, Json(params): Json<Value>| async move {
+                        if method == "fail.bad" {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": { "code": "BAD_INPUT", "message": "nope" }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "result": { "method": method, "params": params }
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = UdsRpcClient::new(&sock).expect("client");
+        let health = wait_until_healthy(&client, Duration::from_secs(3), || None)
+            .await
+            .expect("health");
+        assert_eq!(health.plugin_id, "org.lux.demo");
+        assert_eq!(health.protocol, "lux-uds.v1");
+
+        let ok = client
+            .call_rpc("metadata.search", json!({"q": "matrix"}), Duration::from_secs(2))
+            .await
+            .expect("rpc ok");
+        assert_eq!(ok["method"], "metadata.search");
+        assert_eq!(ok["params"]["q"], "matrix");
+
+        let err = client
+            .call_rpc("fail.bad", json!({}), Duration::from_secs(2))
+            .await
+            .expect_err("rpc error");
+        match err {
+            UdsRpcError::Plugin { status, code, message } => {
+                assert_eq!(status, 400);
+                assert_eq!(code, "BAD_INPUT");
+                assert_eq!(message, "nope");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn host_callback_server_enforces_token_and_dispatches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = HostCallbackServer::start(dir.path(), Arc::new(EchoHostDispatcher))
+            .expect("start host callback");
+        let guard = server.register_process("org.lux.test-plugin").await;
+
+        let client = reqwest::Client::builder()
+            .unix_socket(server.socket_path().to_path_buf())
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // Unauthenticated call is rejected.
+        let unauth = client
+            .post("http://localhost/v1/host/kv.get")
+            .json(&json!({"key": "k"}))
+            .send()
+            .await
+            .expect("send unauth");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated call succeeds and resolves plugin_id + canonical host.* method.
+        let ok = client
+            .post("http://localhost/v1/host/kv.get")
+            .header("Authorization", format!("Bearer {}", guard.token()))
+            .json(&json!({"key": "k"}))
+            .send()
+            .await
+            .expect("send auth");
+        assert_eq!(ok.status(), StatusCode::OK);
+        let payload: Value = ok.json().await.expect("json");
+        assert_eq!(payload["result"]["pluginId"], "org.lux.test-plugin");
+        assert_eq!(payload["result"]["method"], "host.kv.get");
+        assert_eq!(payload["result"]["echo"]["key"], "k");
+
+        // Permission error maps to 403.
+        let denied = client
+            .post("http://localhost/v1/host/denied")
+            .header("Authorization", format!("Bearer {}", guard.token()))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("send denied");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // Dropping the guard revokes the token.
+        let revoked_token = guard.token().to_owned();
+        drop(guard);
+        sleep(Duration::from_millis(20)).await;
+        let after_drop = client
+            .post("http://localhost/v1/host/kv.get")
+            .header("Authorization", format!("Bearer {revoked_token}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("send after drop");
+        assert_eq!(after_drop.status(), StatusCode::UNAUTHORIZED);
+    }
+}

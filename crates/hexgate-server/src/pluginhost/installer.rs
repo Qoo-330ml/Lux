@@ -132,6 +132,8 @@ pub struct PluginRegistryEntry {
     )]
     pub compatible_editions: Vec<String>,
     pub manifest_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artifact_sha256: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub installed: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -832,12 +834,16 @@ impl PluginInstaller {
                             })?;
                         return Ok(self.build_registry_inspect_result(&sanitized_url, reg));
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(reg) = parse_unified_lux_index_as_hexgate_registry(&val) {
+                            return Ok(self.build_registry_inspect_result(&sanitized_url, reg));
+                        }
+                    }
                 }
             }
             if content_type.contains("json") {
                 return Err(HexError::InvalidInput(format!(
-                    "无法识别的 JSON 清单格式（缺少 schema: {PLUGIN_PACKAGE_SCHEMA_V1:?} 或 {PLUGIN_REGISTRY_SCHEMA_V1:?}）"
+                    "无法识别的 JSON 清单格式（缺少 schema: {PLUGIN_PACKAGE_SCHEMA_V1:?} / {PLUGIN_REGISTRY_SCHEMA_V1:?} 或统一 index.json formatVersion）"
                 )));
             }
         }
@@ -1277,10 +1283,14 @@ impl PluginInstaller {
                             &entry.manifest_url,
                             effective_auth.as_deref(),
                         );
+                        let inherited_sha = req.sha256.or_else(|| {
+                            let s = entry.artifact_sha256.trim();
+                            (!s.is_empty()).then(|| s.to_owned())
+                        });
                         let sub_req = InstallUrlRequest {
                             url: entry.manifest_url,
-                            plugin_id: None,
-                            sha256: req.sha256,
+                            plugin_id: Some(entry.id),
+                            sha256: inherited_sha,
                             auth_header: next_auth,
                             use_proxy: req.use_proxy,
                             proxy_url: req.proxy_url,
@@ -1608,6 +1618,9 @@ fn extract_or_resolve_binary(
     }
     if is_zip || lower_name.ends_with(".zip") {
         extract_zip_safe(payload_bytes, extract_dir)?;
+        if let Some(entrypoint) = resolve_unified_zip_manifest_entrypoint(extract_dir)? {
+            return Ok(entrypoint);
+        }
         return pick_extracted_plugin_binary(extract_dir);
     }
 
@@ -1764,6 +1777,209 @@ fn is_ignored_archive_entry(rel: &str) -> bool {
         || rel.starts_with("__MACOSX/")
         || base.starts_with("._")
         || base == ".DS_Store"
+}
+
+fn parse_unified_lux_index_as_hexgate_registry(val: &Value) -> Option<PluginRegistryIndex> {
+    let fmt = val
+        .get("formatVersion")
+        .or_else(|| val.get("format_version"))
+        .and_then(Value::as_u64)?;
+    if !matches!(fmt, 1 | 2) {
+        return None;
+    }
+    let items = val.get("plugins").and_then(Value::as_array)?;
+    let cur_os = host_os();
+    let cur_arch = host_arch();
+
+    let mut plugins = Vec::new();
+    for item in items {
+        let raw_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        let plugin_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let raw_category = item
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let is_hexgate = matches!(
+            plugin_type,
+            "vfs_storage" | "vfs_source" | "vfs_downloader"
+        ) || matches!(raw_category, "STORAGE" | "SOURCE" | "DOWNLOADER")
+            || raw_id.starts_with("org.hexgate.");
+        if !is_hexgate {
+            continue;
+        }
+
+        let short_id = item
+            .get("aliases")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().filter_map(Value::as_str).next())
+            .map(normalize_plugin_id)
+            .filter(|id| is_valid_plugin_id(id))
+            .unwrap_or_else(|| normalize_plugin_id(raw_id));
+        if !is_valid_plugin_id(&short_id) {
+            continue;
+        }
+
+        let category = match (plugin_type, raw_category) {
+            ("vfs_source", _) | (_, "SOURCE") => "source",
+            ("vfs_downloader", _) | (_, "DOWNLOADER") => "downloader",
+            _ => "storage",
+        }
+        .to_owned();
+
+        let compatible_editions = item
+            .get("compatibleEditions")
+            .or_else(|| item.get("compatible_editions"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let explicit_manifest = item
+            .get("manifestUrl")
+            .or_else(|| item.get("manifest_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let (manifest_url, artifact_sha256) = if let Some(url) = explicit_manifest {
+            (url, String::new())
+        } else if let Some((url, sha)) =
+            select_unified_package_for_host(item, cur_os, cur_arch)
+        {
+            (url, sha)
+        } else {
+            continue;
+        };
+
+        plugins.push(PluginRegistryEntry {
+            id: short_id,
+            category,
+            display_name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            version: item
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            description: item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            compatible_editions,
+            manifest_url,
+            artifact_sha256,
+            installed: false,
+            installed_version: String::new(),
+            installed_source: String::new(),
+            has_update: false,
+        });
+    }
+
+    Some(PluginRegistryIndex {
+        schema: PLUGIN_REGISTRY_SCHEMA_V1.to_owned(),
+        name: "Lux Unified Plugin Store".to_owned(),
+        updated_at: String::new(),
+        plugins,
+    })
+}
+
+fn select_unified_package_for_host(
+    item: &Value,
+    cur_os: &str,
+    cur_arch: &str,
+) -> Option<(String, String)> {
+    let packages = item.get("packages").and_then(Value::as_array)?;
+    for pkg in packages {
+        let p_os = pkg.get("platform").and_then(Value::as_str).unwrap_or_default();
+        let p_arch = pkg.get("arch").and_then(Value::as_str).unwrap_or_default();
+        let os_match = p_os.eq_ignore_ascii_case(cur_os) || p_os == "*";
+        let arch_match = match cur_arch {
+            "amd64" => matches!(p_arch, "amd64" | "x86_64" | "*"),
+            "arm64" => matches!(p_arch, "arm64" | "aarch64" | "*"),
+            other => p_arch.eq_ignore_ascii_case(other) || p_arch == "*",
+        };
+        if os_match && arch_match {
+            let url = pkg
+                .get("url")
+                .or_else(|| pkg.get("package"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let sha = pkg
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            return Some((url.to_owned(), sha));
+        }
+    }
+    None
+}
+
+fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<PathBuf>> {
+    let manifest_path = extract_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&manifest_path)?;
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| HexError::InvalidInput(format!("解析插件包内 manifest.json 失败: {e}")))?;
+
+    if let Some(files) = val.get("files").and_then(Value::as_array) {
+        for file_entry in files {
+            let Some(rel_raw) = file_entry.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let rel = sanitize_archive_member_path(rel_raw)?;
+            let full = extract_dir.join(&rel);
+            if !full.is_file() {
+                return Err(HexError::InvalidInput(format!(
+                    "插件压缩包缺少 manifest.json 声明的文件: {rel}"
+                )));
+            }
+            if let Some(expected_sha) = file_entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(normalize_sha256_hex)
+                .filter(|s| !s.is_empty())
+            {
+                let (actual_sha, _) = file_sha256_and_size(&full)?;
+                if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                    return Err(HexError::InvalidInput(format!(
+                        "插件文件 {rel} SHA-256 校验失败: 期望 {expected_sha}，实际 {actual_sha}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let Some(entrypoint_raw) = val
+        .get("runtime")
+        .and_then(|r| r.get("entrypoint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let rel = sanitize_archive_member_path(entrypoint_raw)?;
+    let full = extract_dir.join(&rel);
+    if !full.is_file() {
+        return Err(HexError::InvalidInput(format!(
+            "插件压缩包缺少 runtime.entrypoint 指定的可执行文件: {rel}"
+        )));
+    }
+    Ok(Some(full))
 }
 
 fn pick_extracted_plugin_binary(extract_dir: &Path) -> Result<PathBuf> {
@@ -2874,5 +3090,127 @@ mod tests {
 
         server_a.abort();
         server_b.abort();
+    }
+
+    #[test]
+    fn parse_unified_lux_index_filters_hexgate_vfs_plugins() {
+        let cur_os = host_os();
+        let cur_arch = if host_arch() == "amd64" { "x86_64" } else { "aarch64" };
+        let val = json!({
+            "formatVersion": 1,
+            "plugins": [
+                {
+                    "id": "org.lux.tmdb",
+                    "name": "TMDb",
+                    "category": "SCRAPER",
+                    "type": "metadata",
+                    "version": "0.1.15",
+                    "transport": "uds-http",
+                    "compatibleEditions": ["lux", "lux-hexgate"],
+                    "packages": []
+                },
+                {
+                    "id": "org.hexgate.webdav",
+                    "name": "WebDAV",
+                    "category": "STORAGE",
+                    "type": "vfs_storage",
+                    "aliases": ["webdav"],
+                    "version": "0.2.0",
+                    "transport": "uds-http",
+                    "compatibleEditions": ["lux-hexgate"],
+                    "manifestUrl": "hexgate/webdav/manifest.json",
+                    "packages": []
+                },
+                {
+                    "id": "org.hexgate.hdhive",
+                    "name": "HDHive",
+                    "category": "SOURCE",
+                    "type": "vfs_source",
+                    "version": "0.2.0",
+                    "transport": "uds-http",
+                    "compatibleEditions": ["lux-hexgate"],
+                    "packages": [
+                        {
+                            "platform": cur_os,
+                            "arch": cur_arch,
+                            "url": "https://example.com/hdhive.zip",
+                            "sha256": "a".repeat(64)
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let reg = parse_unified_lux_index_as_hexgate_registry(&val)
+            .expect("unified index should parse");
+        assert_eq!(reg.plugins.len(), 2);
+        assert_eq!(reg.plugins[0].id, "webdav");
+        assert_eq!(reg.plugins[0].category, "storage");
+        assert_eq!(reg.plugins[0].manifest_url, "hexgate/webdav/manifest.json");
+        assert_eq!(reg.plugins[1].id, "hdhive");
+        assert_eq!(reg.plugins[1].category, "source");
+        assert_eq!(reg.plugins[1].manifest_url, "https://example.com/hdhive.zip");
+        assert_eq!(reg.plugins[1].artifact_sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn unified_zip_manifest_verifies_sha256_and_resolves_entrypoint() {
+        let tmp = external_tempdir();
+        let bin_bytes = make_synthetic_binary(host_os(), host_arch());
+        let bin_sha = sha256_hex(&bin_bytes);
+
+        let zip_buf = {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("bin/hexgate-driver-webdav", opts).unwrap();
+            zw.write_all(&bin_bytes).unwrap();
+            zw.start_file("manifest.json", opts).unwrap();
+            let mf = json!({
+                "formatVersion": 2,
+                "id": "org.hexgate.webdav",
+                "apiVersion": 3,
+                "runtime": {
+                    "kind": "process",
+                    "transport": "uds-http",
+                    "entrypoint": "bin/hexgate-driver-webdav"
+                },
+                "files": [
+                    { "path": "bin/hexgate-driver-webdav", "sha256": bin_sha }
+                ]
+            });
+            zw.write_all(mf.to_string().as_bytes()).unwrap();
+            zw.finish().unwrap();
+            cursor.into_inner()
+        };
+
+        let extract_dir = tmp.path().join("ok");
+        let resolved = extract_or_resolve_binary(&zip_buf, "org.hexgate.webdav.zip", &extract_dir)
+            .expect("valid unified zip");
+        assert_eq!(resolved, extract_dir.join("bin/hexgate-driver-webdav"));
+
+        // Tampered file sha256 must be rejected.
+        let bad_zip = {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("bin/hexgate-driver-webdav", opts).unwrap();
+            zw.write_all(&bin_bytes).unwrap();
+            zw.start_file("manifest.json", opts).unwrap();
+            let mf = json!({
+                "formatVersion": 2,
+                "id": "org.hexgate.webdav",
+                "runtime": { "entrypoint": "bin/hexgate-driver-webdav" },
+                "files": [
+                    { "path": "bin/hexgate-driver-webdav", "sha256": "0".repeat(64) }
+                ]
+            });
+            zw.write_all(mf.to_string().as_bytes()).unwrap();
+            zw.finish().unwrap();
+            cursor.into_inner()
+        };
+        let err = extract_or_resolve_binary(&bad_zip, "bad.zip", &tmp.path().join("bad"))
+            .expect_err("corrupted sha256 must fail");
+        assert!(err.to_string().contains("SHA-256"), "{err}");
     }
 }

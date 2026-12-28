@@ -1,0 +1,23 @@
+[package]
+name = "lux-plugin-supervisor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Shared Unix Domain Socket HTTP/1.1 plugin transport, lifecycle supervisor, and host callback server for Lux and Hexgate"
+license-file = "../../LICENSE"
+
+[dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+lux-plugin-protocol = { path = "../lux-plugin-protocol" }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

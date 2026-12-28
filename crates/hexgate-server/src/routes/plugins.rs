@@ -68,7 +68,7 @@ const PLUGIN_UI_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_UI_TICKETS: usize = 512;
 const PLUGIN_SECRET_MASK: &str = BULLET_SECRET_SENTINEL;
 const DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/registry.json";
+    "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/index.json";
 const HEXGATE_EDITION_TAG: &str = "lux-hexgate";
 const PLUGIN_SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
 
@@ -9456,7 +9456,8 @@ async fn install_builtin_package(
                 .install_from_url(InstallUrlRequest {
                     url: entry.manifest_url,
                     plugin_id: Some(plugin_id.clone()),
-                    sha256: None,
+                    sha256: (!entry.artifact_sha256.trim().is_empty())
+                        .then_some(entry.artifact_sha256),
                     auth_header: None,
                     use_proxy,
                     proxy_url,
