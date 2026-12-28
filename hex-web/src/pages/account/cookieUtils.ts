@@ -649,7 +649,7 @@ export function simulateTransferRoute(params: {
         tier,
         title,
         status: "hit",
-        detail: `命中 ${playableNames.length} 个可播 VIP 小号，将优先选用空闲 / 最久未用账号转存至 ${cookies.instant_transfer_dir || "/Hexgate"}。`,
+        detail: `命中 ${playableNames.length} 个可播 VIP 小号，将优先选用空闲 / 最久未用账号转存至 ${cookies.instant_transfer_dir || "/Lux"}。`,
         candidates: playableNames,
         skippedReasons: skippedReasons.length > 0 ? skippedReasons : undefined,
       })

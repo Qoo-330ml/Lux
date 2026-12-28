@@ -316,7 +316,7 @@ export default function AddTorrentDialog({
                   list="hexgate-dl-categories"
                   value={category}
                   onChange={e => setCategory(e.target.value)}
-                  placeholder="例如 hexgate / tv / movie"
+                  placeholder="例如 lux / tv / movie"
                   className="text-xs"
                 />
                 {existingCategories.length > 0 && (
@@ -333,7 +333,7 @@ export default function AddTorrentDialog({
               <Input
                 value={tagsText}
                 onChange={e => setTagsText(e.target.value)}
-                placeholder="例如 hexgate, 4k"
+                placeholder="例如 lux, 4k"
                 className="text-xs"
               />
             </div>

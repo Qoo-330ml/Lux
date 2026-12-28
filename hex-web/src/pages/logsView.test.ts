@@ -105,7 +105,7 @@ test("formatEntryForCopy and formatLogMetadata produce Hexgate narrative output"
   }
   assert.equal(formatLogMetadata(legacyEntry.metadata), '{\n  "code": 403\n}')
   const legacyCopied = formatEntryForCopy(legacyEntry)
-  assert.ok(legacyCopied.startsWith("◈ Hexgate · 2026-12-09 23:01:02 · 115 [WARN]\n签到失败"))
+  assert.ok(legacyCopied.startsWith("◈ Lux · 2026-12-09 23:01:02 · 115 [WARN]\n签到失败"))
   assert.ok(legacyCopied.includes('"code": 403'))
 
   const hexEntry: LogEntry = {
@@ -157,7 +157,7 @@ test("formatEntryForCopy and formatLogMetadata produce Hexgate narrative output"
   assert.equal(vm.evidence.length, 1)
 
   const hexCopied = formatEntryForCopy(hexEntry)
-  assert.ok(hexCopied.includes("◈ Hexgate · 2026-12-11 01:17:58 · 整理 [INFO]"))
+  assert.ok(hexCopied.includes("◈ Lux · 2026-12-11 01:17:58 · 整理 [INFO]"))
   assert.ok(hexCopied.includes("· 文件：无职转生 - S03E01.mkv（1.84 GB）"))
   assert.ok(hexCopied.includes("· 归档路径：未整理/无职转生 S03E01.mkv ➔ video/每日更新/tv/日番/无职转生 (2021)/Season 3"))
   assert.ok(hexCopied.includes("· 归属：任务 每日整理 (#0) · 存储 115主号 (115)"))

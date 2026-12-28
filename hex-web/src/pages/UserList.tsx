@@ -113,7 +113,7 @@ export default function UserListPage({
       mutate(
         `status:${user.emby_user_id}`,
         async () => {
-          if (!isCurrentEmbyUser(user)) throw new Error("当前 Emby 中不存在该用户，仅可删除 Hexgate 本地记录")
+          if (!isCurrentEmbyUser(user)) throw new Error("当前 Emby 中不存在该用户，仅可删除 Lux 本地记录")
           await userDataMutation.mutateAsync({
             url: `/api/users/emby/${encodeURIComponent(user.emby_user_id)}/disabled`,
             method: "PUT",
@@ -128,14 +128,14 @@ export default function UserListPage({
 
   const deleteLocalUser = useCallback(
     (user: AdminUser) => {
-      if (!confirm(`确定从 Hexgate 删除「${displayName(user)}」的本地记录吗？不会删除 Emby 用户。`)) return
+      if (!confirm(`确定从 Lux 删除「${displayName(user)}」的本地记录吗？不会删除 Emby 用户。`)) return
       void mutate(
         `delete:${user.emby_user_id}`,
         async () => {
           await userGroupMutation.mutateAsync({ url: buildEmbyUserDeleteURL(user.emby_user_id), method: "DELETE" })
           setDetailUser(cur => (cur?.emby_user_id === user.emby_user_id ? null : cur))
         },
-        "Hexgate 本地用户记录已删除"
+        "Lux 本地用户记录已删除"
       )
     },
     [mutate, userGroupMutation]

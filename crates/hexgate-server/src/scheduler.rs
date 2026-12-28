@@ -138,7 +138,7 @@ const PT_RSS_AUTOFILL_INITIAL_DELAY: Duration = Duration::from_secs(5);
 const PASSIVE_FEED_AIR_LEAD_DAYS: i64 = 1;
 const MANUAL_OFFLINE_TIMEOUT_SECS: i64 = 6 * 3600;
 const PURGE_BATCH_CHUNK: usize = 50;
-const DOWNLOAD_COMPLETE_HEXGATE_TAG: &str = "Hexgate";
+const DOWNLOAD_COMPLETE_LUX_TAGS: &[&str] = &["Lux", "Hexgate"];
 const DOWNLOAD_COMPLETE_RECENT_WINDOW_SECS: i64 = 15 * 60;
 const DOWNLOAD_COMPLETE_STATE_TTL: Duration = Duration::from_secs(48 * 3600);
 const SOURCE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -8227,11 +8227,13 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         .tags
                         .iter()
                         .any(|t| t.trim().eq_ignore_ascii_case("trial"));
-                    let has_hexgate_tag = task
-                        .tags
+                    let has_hexgate_tag = task.tags.iter().any(|t| {
+                        DOWNLOAD_COMPLETE_LUX_TAGS
+                            .iter()
+                            .any(|brand| t.trim().eq_ignore_ascii_case(brand))
+                    }) || DOWNLOAD_COMPLETE_LUX_TAGS
                         .iter()
-                        .any(|t| t.trim().eq_ignore_ascii_case("hexgate"))
-                        || task.category.trim().eq_ignore_ascii_case("hexgate");
+                        .any(|brand| task.category.trim().eq_ignore_ascii_case(brand));
                     let task_name_lc = task.name.trim().to_ascii_lowercase();
                     let name_matches = (!norm_expected.is_empty()
                         && !task_name_lc.is_empty()
@@ -8309,8 +8311,8 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
             let save_dir = state.config.read().subscription.default_save_dir.clone();
             let opts = AddTorrentOptions {
                 save_path: (!save_dir.trim().is_empty()).then_some(save_dir),
-                category: Some("hexgate".into()),
-                tags: vec!["Hexgate".into(), "subscription".into(), "trial".into()],
+                category: Some("lux".into()),
+                tags: vec!["Lux".into(), "subscription".into(), "trial".into()],
                 paused: paused_for_selection,
                 ..Default::default()
             };
@@ -12300,15 +12302,18 @@ impl DownloaderCompletionTracker {
 }
 
 fn torrent_has_hexgate_tag(tags: &[String], category: &str) -> bool {
-    if category
-        .trim()
-        .eq_ignore_ascii_case(DOWNLOAD_COMPLETE_HEXGATE_TAG)
+    if DOWNLOAD_COMPLETE_LUX_TAGS
+        .iter()
+        .any(|brand| category.trim().eq_ignore_ascii_case(brand))
     {
         return true;
     }
     tags.iter().any(|t| {
-        t.split(',')
-            .any(|seg| seg.trim().eq_ignore_ascii_case(DOWNLOAD_COMPLETE_HEXGATE_TAG))
+        t.split(',').any(|seg| {
+            DOWNLOAD_COMPLETE_LUX_TAGS
+                .iter()
+                .any(|brand| seg.trim().eq_ignore_ascii_case(brand))
+        })
     })
 }
 
@@ -24034,10 +24039,10 @@ mod tests {
         let bytes_calls = add_bytes_opts.lock().unwrap().clone();
         assert_eq!(bytes_calls.len(), 1);
         assert_eq!(bytes_calls[0].0, torrent_bytes.len());
-        assert_eq!(bytes_calls[0].1.category.as_deref(), Some("hexgate"));
+        assert_eq!(bytes_calls[0].1.category.as_deref(), Some("lux"));
         assert_eq!(
             bytes_calls[0].1.tags,
-            vec!["Hexgate".to_owned(), "subscription".to_owned(), "trial".to_owned()]
+            vec!["Lux".to_owned(), "subscription".to_owned(), "trial".to_owned()]
         );
         assert!(bytes_calls[0].1.paused, "selective trial torrent must be added paused");
 
@@ -24074,10 +24079,10 @@ mod tests {
         assert!(!mag_res.already_exists);
         let url_calls = add_url_calls.lock().unwrap().clone();
         assert_eq!(url_calls.len(), 1);
-        assert_eq!(url_calls[0].1.category.as_deref(), Some("hexgate"));
+        assert_eq!(url_calls[0].1.category.as_deref(), Some("lux"));
         assert_eq!(
             url_calls[0].1.tags,
-            vec!["Hexgate".to_owned(), "subscription".to_owned(), "trial".to_owned()]
+            vec!["Lux".to_owned(), "subscription".to_owned(), "trial".to_owned()]
         );
         assert!(!url_calls[0].1.paused);
     }
@@ -25556,5 +25561,24 @@ mod tests {
             parsed["sites"]["pt-audiences"]["last_checkin_status"],
             json!("checked_in")
         );
+    }
+
+    #[test]
+    fn torrent_has_hexgate_tag_accepts_both_lux_and_legacy_hexgate() {
+        // New Lux category / tags
+        assert!(torrent_has_hexgate_tag(&[], "lux"));
+        assert!(torrent_has_hexgate_tag(&[], "Lux"));
+        assert!(torrent_has_hexgate_tag(&["Lux".into()], ""));
+        assert!(torrent_has_hexgate_tag(&["subscription".into(), "lux".into()], "other"));
+
+        // Legacy Hexgate category / tags remain supported for pre-existing torrents
+        assert!(torrent_has_hexgate_tag(&[], "hexgate"));
+        assert!(torrent_has_hexgate_tag(&[], "Hexgate"));
+        assert!(torrent_has_hexgate_tag(&["Hexgate".into()], ""));
+        assert!(torrent_has_hexgate_tag(&["hexgate".into(), "trial".into()], "movies"));
+
+        // Unrelated category / tags are ignored
+        assert!(!torrent_has_hexgate_tag(&[], ""));
+        assert!(!torrent_has_hexgate_tag(&["movies".into()], "tv"));
     }
 }

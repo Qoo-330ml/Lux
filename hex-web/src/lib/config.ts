@@ -574,7 +574,7 @@ export const defaultServerChanNotification: ServerChanNotification = {
   enabled: true,
   sendkey: "",
   uid: "",
-  tags: "Hexgate",
+  tags: "Lux",
   short: "",
 }
 
@@ -599,7 +599,7 @@ export const defaultEmailNotification: EmailNotification = {
   from: "",
 }
 
-export const DEFAULT_TRANSFER_INBOX_DIR = "/HexGate收件箱"
+export const DEFAULT_TRANSFER_INBOX_DIR = "/Lux收件箱"
 
 export const defaultConfig: ConfigData = {
   cookies: {
@@ -609,7 +609,7 @@ export const defaultConfig: ConfigData = {
     download_qps: 1,
     sign_in_enabled: true,
     transfer_mode: "on",
-    instant_transfer_dir: "/Hexgate",
+    instant_transfer_dir: "/Lux",
     transfer_fallback_policy: "fallback_main",
     group_fallback_policies: {},
     direct_main_emby_users: [],

@@ -1373,9 +1373,9 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                         { "key": "base_url", "label": "WebUI 地址", "type": "url", "required": true, "placeholder": "http://127.0.0.1:8080" },
                         { "key": "username", "label": "用户名", "type": "text", "placeholder": "admin" },
                         { "key": "password", "label": "密码", "type": "password", "secret": true },
-                        { "key": "default_save_path", "label": "默认下载目录（qB 视角）", "type": "text", "placeholder": "/downloads/hexgate" },
+                        { "key": "default_save_path", "label": "默认下载目录（qB 视角）", "type": "text", "placeholder": "/downloads/lux" },
                         { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" },
-                        { "key": "default_category", "label": "默认分类", "type": "text", "default": "hexgate" }
+                        { "key": "default_category", "label": "默认分类", "type": "text", "default": "lux" }
                     ]
                 }
             }),
@@ -1401,7 +1401,7 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                         { "key": "base_url", "label": "RPC 地址", "type": "url", "required": true, "placeholder": "http://127.0.0.1:9091/transmission/rpc" },
                         { "key": "username", "label": "用户名", "type": "text", "placeholder": "transmission" },
                         { "key": "password", "label": "密码", "type": "password", "secret": true },
-                        { "key": "default_save_path", "label": "默认下载目录（TR 视角）", "type": "text", "placeholder": "/downloads/hexgate" },
+                        { "key": "default_save_path", "label": "默认下载目录（TR 视角）", "type": "text", "placeholder": "/downloads/lux" },
                         { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" }
                     ]
                 }

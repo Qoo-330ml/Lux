@@ -580,7 +580,7 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
             className="h-8 rounded-full px-3 text-xs"
             disabled={actions.pollingPT}
             onClick={() => void actions.pollPT()}
-            title="立即触发 Hexgate PT/BT 队列巡检与入云"
+            title="立即触发 Lux PT/BT 队列巡检与入云"
           >
             <Activity className={cn("mr-1 h-3.5 w-3.5", actions.pollingPT && "animate-pulse")} />
             {actions.pollingPT ? "巡检中" : "PT 巡检"}

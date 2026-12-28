@@ -365,7 +365,7 @@ export default function PluginAuthModal({
                 <p>
                   {externalRelayOAuth
                     ? "2. 授权成功后回到此窗口稍候，系统会自动轮询同步登录状态（免本地回调）。"
-                    : "2. 授权成功后会自动跳回 Hexgate，本弹窗会自动完成登录。"}
+                    : "2. 授权成功后会自动跳回 Lux，本弹窗会自动完成登录。"}
                 </p>
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">

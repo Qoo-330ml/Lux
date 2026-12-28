@@ -189,7 +189,7 @@ export function OrganizeTasksDialog({
                 <Input
                   value={tagsText}
                   onChange={e => setTagsText(e.target.value)}
-                  placeholder="例如 hexgate, keep, 4k"
+                  placeholder="例如 lux, keep, 4k"
                   className="text-xs"
                 />
               </div>

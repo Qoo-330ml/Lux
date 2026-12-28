@@ -222,7 +222,7 @@ export default function SmartLinkSubmitDialog({
   const [planItems, setPlanItems] = useState<EpisodePlanItem[]>([])
   const [metaLoaded, setMetaLoaded] = useState<boolean>(false)
   const [shareStorages, setShareStorages] = useState<Array<{ id: string; name?: string }>>([])
-  const [defaultInboxPath, setDefaultInboxPath] = useState<string>("/HexGate收件箱")
+  const [defaultInboxPath, setDefaultInboxPath] = useState<string>("/Lux收件箱")
   const [sharePipelineFlags, setSharePipelineFlags] = useState<{ autoOrganize: boolean; autoStrm: boolean }>({
     autoOrganize: false,
     autoStrm: false,
@@ -940,7 +940,7 @@ export default function SmartLinkSubmitDialog({
                   <div className="space-y-1">
                     <Label className="text-xs">网盘收件箱</Label>
                     <div className="flex h-9 items-center rounded-md border border-border/60 bg-muted/30 px-3 text-xs font-mono text-muted-foreground">
-                      {inspected.default_save_path || "/HexGate收件箱"}
+                      {inspected.default_save_path || "/Lux收件箱"}
                     </div>
                   </div>
                 )}

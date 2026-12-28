@@ -585,7 +585,7 @@ export default function TorrentDetailDrawer({
           {/* Footer Path Hint */}
           <div className="flex items-center gap-1.5 pt-2 text-[11px] text-muted-foreground">
             <HardDrive className="h-3.5 w-3.5 shrink-0" />
-            <span>所有操作通过 Hexgate 宿主连接池直达下载器，不会离开当前工作台</span>
+            <span>所有操作通过 Lux 宿主连接池直达下载器，不会离开当前工作台</span>
           </div>
         </div>
       )}

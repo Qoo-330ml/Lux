@@ -244,7 +244,7 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
 
             <div className="hidden sm:flex items-center justify-between border-t border-border bg-[hsl(var(--bg-main)/0.35)] px-4 py-2 text-[11.5px] text-muted-foreground">
               <span>↑↓ 选择 · Enter 直达 · ESC 关闭</span>
-              <span className="font-mono">Hexgate Command</span>
+              <span className="font-mono">Lux Command</span>
             </div>
           </div>
         </div>,

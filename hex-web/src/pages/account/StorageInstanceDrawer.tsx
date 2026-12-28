@@ -386,7 +386,7 @@ export default function StorageInstanceDrawer({
             <>
               <div className="space-y-3">
                 <div>
-                  <h4 className="text-[13px] font-semibold text-foreground">宿主统一流控（Hexgate 核心执行）</h4>
+                  <h4 className="text-[13px] font-semibold text-foreground">宿主统一流控（Lux 核心执行）</h4>
                   <p className="text-[11px] text-muted-foreground">与具体网盘插件解耦，统一约束 API 频率、取链并发与路由权重</p>
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

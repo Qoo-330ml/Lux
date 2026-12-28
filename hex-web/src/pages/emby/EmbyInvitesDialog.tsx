@@ -286,7 +286,7 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
                 value={accountValidDays}
                 onChange={e => setAccountValidDays(e.target.value)}
               />
-              <span className="text-[11px] text-muted-foreground">写入 Hexgate 账号到期时间</span>
+              <span className="text-[11px] text-muted-foreground">写入 Lux 账号到期时间</span>
             </div>
           </div>
 

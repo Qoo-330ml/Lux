@@ -832,7 +832,7 @@ export async function downloadAdminPayReconcileCSV(days = 30): Promise<string> {
   }
   const cd = res.headers.get("Content-Disposition") ?? ""
   const match = cd.match(/filename="?([^"]+)"?/i)
-  const filename = match?.[1] || `hexgate-pay-reconcile-${days}d.csv`
+  const filename = match?.[1] || `lux-pay-reconcile-${days}d.csv`
   const blob = await res.blob()
   const url = URL.createObjectURL(blob)
   try {

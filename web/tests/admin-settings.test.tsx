@@ -609,7 +609,7 @@ describe("AdminSettingsPage network proxy", () => {
     });
 
     expect(update).toHaveBeenCalledWith({ publicBaseUrl: "https://lux.example.com/" });
-    expect(container.textContent).toContain("站点公网访问地址已保存并同步到内置 Hexgate");
+    expect(container.textContent).toContain("站点公网访问地址已保存并全局生效");
   });
 
   it("merges server settings into a single view without tabs or static service note, and saves advanced Hexgate overrides", async () => {

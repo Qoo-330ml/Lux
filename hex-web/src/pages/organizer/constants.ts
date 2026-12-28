@@ -24,7 +24,7 @@ export const defaultTask: OrganizerTask = {
     disc: false,
     fanart_api_key: "",
   },
-  source_path: "/HexGate收件箱",
+  source_path: "/Lux收件箱",
   movie_dest_path: "",
   tv_dest_path: "",
   auto_generate_strm: false,
@@ -39,7 +39,7 @@ export const defaultTask: OrganizerTask = {
 
 export const defaultShareTransfer: ShareTransferConfig = {
   enabled: false,
-  save_path: "/HexGate收件箱",
+  save_path: "/Lux收件箱",
   auto_organize: true,
   auto_generate_strm: true,
 }

@@ -229,7 +229,7 @@ export default function TorrentOverviewTab({
             <Input
               value={tagsInput}
               onChange={e => onChangeTags(e.target.value)}
-              placeholder="例如 hexgate, keep"
+              placeholder="例如 lux, keep"
               className="h-8 text-xs"
             />
           </div>

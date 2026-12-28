@@ -505,7 +505,7 @@ export function useLogsStream({
       const a = document.createElement("a")
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)
       a.href = url
-      a.download = `hexgate-logs-${stamp}.${format === "json" ? "json" : "log"}`
+      a.download = `lux-logs-${stamp}.${format === "json" ? "json" : "log"}`
       document.body.appendChild(a)
       a.click()
       a.remove()

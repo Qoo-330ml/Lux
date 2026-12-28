@@ -109,7 +109,7 @@ const UserMobileRow = memo(function UserMobileRow({
             variant="ghost"
             className="text-destructive hover:text-destructive"
             disabled={deleteBusy}
-            title="删除 Hexgate 本地记录"
+            title="删除 Lux 本地记录"
             onClick={() => onDeleteLocalUser(user)}
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -194,7 +194,7 @@ const UserDesktopRow = memo(function UserDesktopRow({
             variant="ghost"
             className="text-destructive hover:text-destructive"
             disabled={deleteBusy}
-            title="删除 Hexgate 本地记录"
+            title="删除 Lux 本地记录"
             onClick={() => onDeleteLocalUser(user)}
           >
             <Trash2 className="h-3.5 w-3.5" />

@@ -2034,13 +2034,13 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     }
     assert!(recorded
         .iter()
-        .any(|r| r.method == "POST" && r.path == "/bark-push" && r.body.contains("\"group\":\"Hexgate\"")));
+        .any(|r| r.method == "POST" && r.path == "/bark-push" && r.body.contains("\"group\":\"Lux\"")));
     assert!(recorded
         .iter()
         .any(|r| r.method == "POST" && r.path == "/legacy-bark" && r.body.contains("\"title\":\"Legacy\"")));
     assert!(recorded
         .iter()
-        .any(|r| r.method == "POST" && r.path == "/hook" && r.body.contains("\"src\":\"hexgate\"")));
+        .any(|r| r.method == "POST" && r.path == "/hook" && r.body.contains("\"src\":\"lux\"")));
     assert!(recorded
         .iter()
         .any(|r| r.method == "POST" && r.path == "/88888/send/sctp88888tkey.send"));

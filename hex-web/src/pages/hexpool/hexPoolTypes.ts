@@ -153,7 +153,7 @@ export const defaultConfig: HexPoolConfig = {
   assist_max_per_day: 300,
   assist_max_concurrency: 2,
   receive_driver: "",
-  receive_dir: "/HexGate收件箱",
+  receive_dir: "/Lux收件箱",
   auto_pipeline: false,
 }
 

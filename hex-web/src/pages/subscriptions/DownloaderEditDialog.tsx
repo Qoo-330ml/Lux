@@ -145,7 +145,7 @@ export function DownloaderEditDialog({
             {editingIsNew ? `新增 ${activeDesc?.manifest.display_name || form?.type || ""}` : `编辑下载器：${form?.name}`}
           </DialogTitle>
           <DialogDescription className="text-xs">
-            所有下载器凭证保存在本机配置中，Hexgate 通过宿主连接池统一调度
+            所有下载器凭证保存在本机配置中，Lux 通过宿主连接池统一调度
           </DialogDescription>
         </DialogHeader>
         {form && (

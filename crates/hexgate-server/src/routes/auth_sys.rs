@@ -2869,7 +2869,7 @@ async fn test_notification(
         req.title.trim().to_owned()
     };
     let effective_content = if req.content.trim().is_empty() {
-        "这是一条来自 Hexgate 的测试通知".to_owned()
+        "这是一条来自 Lux 的测试通知".to_owned()
     } else {
         req.content.trim().to_owned()
     };
@@ -4354,7 +4354,7 @@ async fn execute_unified_transfer(
                         let opts = AddTorrentOptions {
                             save_path: (!input.target_dir.trim().is_empty())
                                 .then(|| input.target_dir.trim().to_owned()),
-                            tags: vec!["Hexgate".into(), origin.clone()],
+                            tags: vec!["Lux".into(), origin.clone()],
                             ..Default::default()
                         };
                         let sub_res = dl.add_url_with_options(&dl_url, &opts).await.map_err(|e| {
@@ -4404,7 +4404,7 @@ async fn execute_unified_transfer(
             let opts = AddTorrentOptions {
                 save_path: (!input.target_dir.trim().is_empty())
                     .then(|| input.target_dir.trim().to_owned()),
-                tags: vec!["Hexgate".into(), origin.clone()],
+                tags: vec!["Lux".into(), origin.clone()],
                 ..Default::default()
             };
             let sub_res = dl
@@ -4503,7 +4503,7 @@ async fn execute_unified_transfer(
         let opts = AddTorrentOptions {
             save_path: (!input.target_dir.trim().is_empty())
                 .then(|| input.target_dir.trim().to_owned()),
-            tags: vec!["Hexgate".into(), origin.clone()],
+            tags: vec!["Lux".into(), origin.clone()],
             ..Default::default()
         };
         let sub_res = dl
@@ -4791,7 +4791,7 @@ fn build_wecom_menu_payload() -> Value {
                 ]
             },
             {
-                "name": "Hexgate",
+                "name": "Lux",
                 "sub_button": [
                     btn("打开面板", "hexgate_panel"),
                     btn("用户管理", "hexgate_users"),
@@ -7751,7 +7751,7 @@ mod tests {
         assert_eq!(menu_payload["button"].as_array().unwrap().len(), 3);
         assert_eq!(menu_payload["button"][0]["name"], "资源");
         assert_eq!(menu_payload["button"][1]["name"], "管理");
-        assert_eq!(menu_payload["button"][2]["name"], "Hexgate");
+        assert_eq!(menu_payload["button"][2]["name"], "Lux");
 
         let (_dir, state, app, tok) = setup_app().await;
         // 43-char standard base64 (without trailing '=') representing 32 bytes of 0x33

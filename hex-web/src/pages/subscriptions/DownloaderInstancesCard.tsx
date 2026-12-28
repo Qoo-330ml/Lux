@@ -165,7 +165,7 @@ export function DownloaderInstancesCard({
                       className="h-7 px-2.5 text-xs"
                       disabled={detectingInstanceID === inst.id}
                       onClick={() => onQuickDetect(inst)}
-                      title="自动匹配下载器路径在 Hexgate 内的容器对应路径"
+                      title="自动匹配下载器路径在 Lux 内的容器对应路径"
                     >
                       <FolderSearch className={`mr-1 h-3.5 w-3.5 ${detectingInstanceID === inst.id ? "animate-pulse" : ""}`} />
                       {detectingInstanceID === inst.id ? "匹配中..." : "匹配路径"}

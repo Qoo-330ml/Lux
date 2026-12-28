@@ -14,7 +14,7 @@ use crate::trusted_proxy::{IpPrefix, normalize_trusted_proxies, parse_trusted_pr
 pub const MASKED_SECRET_SENTINEL: &str = "********";
 pub const BULLET_SECRET_SENTINEL: &str = "••••••••";
 pub const CLEAR_SECRET_SENTINEL: &str = "__CLEAR__";
-pub const DEFAULT_TRANSFER_INBOX_DIR: &str = "/HexGate收件箱";
+pub const DEFAULT_TRANSFER_INBOX_DIR: &str = "/Lux收件箱";
 
 pub const TRANSFER_FALLBACK_MAIN: &str = "fallback_main";
 pub const TRANSFER_FALLBACK_STRICT_NO_MAIN: &str = "strict_no_main";
@@ -4743,7 +4743,7 @@ fn default_transfer_fallback_policy() -> String {
     TRANSFER_FALLBACK_MAIN.to_owned()
 }
 fn default_instant_transfer_dir() -> String {
-    "/Hexgate".to_owned()
+    "/Lux".to_owned()
 }
 fn default_coplay_copy_dir() -> String {
     "同播复制缓存".to_owned()

@@ -75,7 +75,7 @@ export const STREAM_MODE_LABELS: Record<string, string> = {
 export const STREAM_MODE_FULL_LABELS: Record<string, string> = {
   auto: "自动判断（推荐）",
   redirect: "302 重定向直连",
-  proxy: "Hexgate 服务端代理",
+  proxy: "Lux 服务端代理",
 }
 
 const DRIVER_BADGE_COLORS: Record<string, string> = {

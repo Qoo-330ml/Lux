@@ -53,7 +53,7 @@ export function generateWebhookAPIKey() {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
   const bytes = new Uint8Array(20)
   crypto.getRandomValues(bytes)
-  return `hexgate-${Array.from(bytes, byte => chars[byte % chars.length]).join("")}`
+  return `lux-${Array.from(bytes, byte => chars[byte % chars.length]).join("")}`
 }
 
 export function normalizePublicHost(host: string) {

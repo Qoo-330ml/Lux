@@ -25,7 +25,7 @@ function generateWebhookApiKey(): string {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   const bytes = new Uint8Array(20);
   crypto.getRandomValues(bytes);
-  return `hexgate-${Array.from(bytes, (byte) => chars[byte % chars.length]).join("")}`;
+  return `lux-${Array.from(bytes, (byte) => chars[byte % chars.length]).join("")}`;
 }
 
 export function AdminSettingsPage() {
@@ -357,7 +357,7 @@ export function AdminSettingsPage() {
           <h3 id="network-proxy-heading" className="lux-admin-settings-subhead">网络代理设置</h3>
           <label>
             <span>代理地址</span>
-            <small>支持 HTTP、HTTPS、SOCKS4、SOCKS4A、SOCKS5 和 SOCKS5H，例如 http://192.168.1.2:7890。此处为全站唯一代理配置，内置 Hexgate 刮削、订阅、通知与网盘插件将自动同步复用。</small>
+            <small>支持 HTTP、HTTPS、SOCKS4、SOCKS4A、SOCKS5 和 SOCKS5H，例如 http://192.168.1.2:7890。此处为全站唯一代理配置，刮削、订阅、通知与网盘插件将自动同步复用。</small>
             <LuxTextField
               type="url"
               aria-label="网络代理地址"
@@ -389,7 +389,7 @@ export function AdminSettingsPage() {
             </LuxButton>
           </div>
         </div>
-        {proxySaved ? <p className="lux-settings-saved"><Check size={15} /> 网络代理设置已保存，内置 Hexgate 已即时同步，Lux 核心连接在重启后完全生效。</p> : null}
+        {proxySaved ? <p className="lux-settings-saved"><Check size={15} /> 网络代理设置已保存，云盘与自动化模块已即时同步，Lux 核心连接在重启后完全生效。</p> : null}
         {saveProxy.error ? <p className="lux-error-copy" role="alert">{saveProxy.error.message}</p> : null}
         {testProxy.error ? <p className="lux-error-copy" role="alert">{testProxy.error.message}</p> : null}
         {proxyDiagnostics ? <NetworkProxyDiagnosticsView diagnostics={proxyDiagnostics} /> : null}
@@ -400,7 +400,7 @@ export function AdminSettingsPage() {
           <h3 id="public-base-url-heading" className="lux-admin-settings-subhead">站点公网访问地址</h3>
           <label>
             <span>公网地址（可选）</span>
-            <small>用于生成企业微信回调、分享转存接口、支付回调与外链地址，内置 Hexgate 会自动继承；留空时将回退到「注册与邮件」中的 SMTP 站点地址。</small>
+            <small>用于生成企业微信回调、分享转存接口、支付回调与外链地址；留空时将回退到「注册与邮件」中的 SMTP 站点地址。</small>
             <LuxTextField
               type="url"
               aria-label="站点公网访问地址"
@@ -421,7 +421,7 @@ export function AdminSettingsPage() {
             </LuxButton>
           </div>
         </div>
-        {publicBaseUrlSaved ? <p className="lux-settings-saved"><Check size={15} /> 站点公网访问地址已保存并同步到内置 Hexgate。</p> : null}
+        {publicBaseUrlSaved ? <p className="lux-settings-saved"><Check size={15} /> 站点公网访问地址已保存并全局生效。</p> : null}
         {savePublicBaseUrl.error ? <p className="lux-error-copy" role="alert">{savePublicBaseUrl.error.message}</p> : null}
       </section>
 
@@ -440,7 +440,7 @@ export function AdminSettingsPage() {
           <div className="lux-admin-settings-form">
             <label>
               <span>外部回调 / 分享转存密钥</span>
-              <small>用于分享转存、企业微信回调等内置 Hexgate 外部自动化入口鉴权（与上方共享管理员 API Key 独立）。</small>
+              <small>用于分享转存、企业微信回调等外部自动化入口鉴权（与上方共享管理员 API Key 独立）。</small>
               <div className="lux-admin-settings-inline-row">
                 <LuxTextField
                   type="text"

@@ -661,7 +661,7 @@ export function formatEntryForCopy(entry: LogEntry): string {
   const catLabel = getCategoryStyle(entry.category).label
   const vm = buildLogViewModel(entry)
 
-  const lines: string[] = [`◈ Hexgate · ${ts} · ${catLabel} [${lvl}]`, vm.summary]
+  const lines: string[] = [`◈ Lux · ${ts} · ${catLabel} [${lvl}]`, vm.summary]
 
   if (vm.isHexlog) {
     if (vm.files.length > 0) {

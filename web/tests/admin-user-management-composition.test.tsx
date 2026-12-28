@@ -143,7 +143,7 @@ describe("admin user management page composition", () => {
     expect(update).toHaveBeenCalledWith({
       trustedProxyCidrs: ["10.0.0.1/32", "192.168.10.0/24"],
     });
-    expect(container.textContent).toContain("已保存 2 条可信代理规则，并已同步到内置 Hexgate");
+    expect(container.textContent).toContain("已保存 2 条可信代理规则，并已全局生效");
   });
 
   it("loads user-management.css directly from AdminUsersPage for standalone route entry", () => {

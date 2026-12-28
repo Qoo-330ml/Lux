@@ -5430,7 +5430,7 @@ async fn submit_links(
             let opts = hexgate_sources::AddTorrentOptions {
                 save_path: (!req.target_dir.trim().is_empty())
                     .then(|| req.target_dir.trim().to_owned()),
-                tags: vec!["Hexgate".into(), "link-submit".into()],
+                tags: vec!["Lux".into(), "link-submit".into()],
                 paused: req.paused || !selected_file_indices.is_empty(),
                 ..Default::default()
             };
@@ -8120,7 +8120,7 @@ async fn dispatch_source_item(
             let opts = AddTorrentOptions {
                 save_path: (!req.save_path.trim().is_empty())
                     .then(|| req.save_path.trim().to_owned()),
-                tags: vec!["Hexgate".into()],
+                tags: vec!["Lux".into()],
                 paused: req.paused,
                 ..Default::default()
             };
@@ -15924,8 +15924,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 .unwrap_or_default();
                             let mut opts = AddTorrentOptions {
                                 save_path: dl_save_dir_opt.map(str::to_owned),
-                                category: Some("hexgate".into()),
-                                tags: vec!["Hexgate".into(), "subscription".into()],
+                                category: Some("lux".into()),
+                                tags: vec!["Lux".into(), "subscription".into()],
                                 ..Default::default()
                             };
                             let submitted = if effective_url.is_empty() {

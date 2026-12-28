@@ -407,7 +407,7 @@ impl NotificationService {
                     &json!({
                         "title": safe_title,
                         "body": safe_body,
-                        "group": "Hexgate"
+                        "group": "Lux"
                     }),
                 )
                 .await?;
@@ -567,7 +567,7 @@ impl NotificationService {
                 let mut body = serde_json::Map::new();
                 body.insert("title".into(), json!(safe_title));
                 body.insert("body".into(), json!(safe_content));
-                body.insert("group".into(), json!("Hexgate"));
+                body.insert("group".into(), json!("Lux"));
                 if let Some(img) = image_url {
                     body.insert("icon".into(), json!(img));
                     body.insert("image".into(), json!(img));
@@ -613,7 +613,7 @@ impl NotificationService {
             }
             NotificationChannel::Webhook { url, secret } => {
                 let body = json!({
-                    "source": "hexgate",
+                    "source": "lux",
                     "title": safe_title,
                     "content": safe_content,
                     "body": safe_content,
@@ -718,7 +718,7 @@ impl NotificationService {
 
         let mut safe = sanitize_rich_message(msg);
         if safe.title.is_empty() {
-            safe.title = "Hexgate 通知".into();
+            safe.title = "Lux 通知".into();
         }
         if safe.content.is_empty() {
             safe.content = safe.title.clone();
@@ -807,7 +807,7 @@ impl NotificationService {
             req.title.trim().to_owned()
         };
         let content = if req.content.trim().is_empty() {
-            "这是一条来自 Hexgate 的测试通知".to_owned()
+            "这是一条来自 Lux 的测试通知".to_owned()
         } else {
             req.content.trim().to_owned()
         };
@@ -840,7 +840,7 @@ impl NotificationService {
         let mut payload = serde_json::Map::new();
         payload.insert("title".into(), json!(safe.title));
         payload.insert("body".into(), json!(safe.content));
-        payload.insert("group".into(), json!("Hexgate"));
+        payload.insert("group".into(), json!("Lux"));
         if !safe.image.is_empty() {
             payload.insert("image".into(), json!(safe.image));
         }
@@ -870,7 +870,7 @@ impl NotificationService {
             return self.post_raw_json(endpoint, raw).await;
         }
         let payload = json!({
-            "source": "hexgate",
+            "source": "lux",
             "title": safe.title,
             "content": safe.content,
             "body": safe.content,
@@ -1751,7 +1751,7 @@ pub fn render_webhook_body(
 ) -> Result<Vec<u8>> {
     let safe = sanitize_rich_message(msg);
     let replacements = [
-        ("{{source}}", json_string_content("hexgate")),
+        ("{{source}}", json_string_content("lux")),
         ("{{title}}", json_string_content(&safe.title)),
         ("{{content}}", json_string_content(&safe.content)),
         ("{{body}}", json_string_content(&safe.content)),
@@ -1813,7 +1813,7 @@ pub fn safe_wechat_work_card_description(text: &str) -> String {
     }
 
     if parts.is_empty() {
-        r#"<div class="normal">Hexgate 通知</div>"#.to_owned()
+        r#"<div class="normal">Lux 通知</div>"#.to_owned()
     } else {
         parts.join("")
     }

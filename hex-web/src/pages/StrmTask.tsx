@@ -515,7 +515,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
 
             <AdvancedSection
               title="高级选项"
-              summary={`${inEmbeddedLux ? "内置协议 hexgate://" : `端口 ${editingTask.redirect_port > 0 ? editingTask.redirect_port : `跟随主端口(${mainPlaybackPort})`}`} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
+              summary={`${inEmbeddedLux ? "内置协议 lux://" : `端口 ${editingTask.redirect_port > 0 ? editingTask.redirect_port : `跟随主端口(${mainPlaybackPort})`}`} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
               contentClassName="space-y-4"
             >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -542,7 +542,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                 </div>
                 {inEmbeddedLux ? (
                   <div className="sm:col-span-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                    当前为 Lux 内嵌模式，生成的 <span className="font-mono text-foreground">.strm</span> 自动使用零依赖内置协议 <span className="font-mono text-foreground">hexgate://</span>，无需配置独立 302 跳转端口。
+                    当前为 Lux 内嵌模式，生成的 <span className="font-mono text-foreground">.strm</span> 自动使用零依赖内置协议 <span className="font-mono text-foreground">lux://</span>，无需配置独立 302 跳转端口。
                   </div>
                 ) : (
                   <div className="space-y-1.5 sm:col-span-2">

@@ -254,7 +254,7 @@ export function AdminDashboardPage() {
           <div className="lux-admin-monitor-heading">
             <div>
               <h2 id="hexgate-pipeline-heading">云盘与自动化管线</h2>
-              <p>内置 Hexgate 115 号池、自动追更订阅与 STRM 实时入库状态。</p>
+              <p>115 号池、自动追更订阅与 STRM 实时入库状态。</p>
             </div>
             <div className="lux-admin-monitor-heading-actions">
               <Link className="lux-admin-monitor-link" to="/admin/cloud">

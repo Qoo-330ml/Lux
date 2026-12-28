@@ -148,7 +148,7 @@ export default function CustomSiteAdapterDialog({
       const url = URL.createObjectURL(blob)
       const a = document.createElement("a")
       a.href = url
-      a.download = data.filename || "Hexgate-自定义站点-AI适配说明.md"
+      a.download = data.filename || "Lux-自定义站点-AI适配说明.md"
       document.body.appendChild(a)
       a.click()
       a.remove()

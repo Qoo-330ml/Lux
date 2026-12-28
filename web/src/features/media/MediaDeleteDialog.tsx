@@ -88,7 +88,7 @@ export function MediaDeleteDialog({
           {!isSeries && sourceLabel ? <p className="lux-muted-copy">将删除版本：{sourceLabel}</p> : null}
           <small>
             {isStrmSource
-              ? "将删除本地 .strm 与同名旁车文件并清理关联缓存；云盘原文件默认保留（仅在 Hexgate 显式启用远端删除时才会入队回收）。此操作无法撤销。"
+              ? "将删除本地 .strm 与同名旁车文件并清理关联缓存；云盘原文件默认保留（仅在显式启用远端网盘删除联动时才会入队回收）。此操作无法撤销。"
               : isSeries
                 ? "整部剧下所有季度和分集的视频文件，以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。"
                 : "视频文件以及同名的字幕、NFO 和图片旁车文件都会被删除。这个操作无法撤销。"}

@@ -132,7 +132,7 @@ export function EmbyConfigSection({
           <CardTitle>{embedded ? "内置 Lux 媒体服务" : "主 Emby 服务器"}</CardTitle>
           <CardDescription>
             {embedded
-              ? "Hexgate 已内嵌运行于当前 Lux 服务端，302 直连播放、增量入库扫描、订阅去重、片头片尾与播放统计均通过进程内桥接直连，无需填写主 Emby 地址或 API 密钥。"
+              ? "云盘 302 引擎已内嵌运行于当前 Lux 服务端，302 直连播放、增量入库扫描、订阅去重、片头片尾与播放统计均通过进程内桥接直连，无需填写主 Emby 地址或 API 密钥。"
               : "连接主 Emby 实例以启用 302 直连播放与媒体库同步"}
           </CardDescription>
         </CardHeader>

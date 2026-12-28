@@ -513,12 +513,12 @@ export function Account115Workspace({
             <div className="space-y-1.5 py-2">
               <div className="flex items-center justify-between text-[11.5px]">
                 <span className="font-semibold text-foreground">小号转存目录</span>
-                <span className="text-[10px] text-muted-foreground">默认 /Hexgate</span>
+                <span className="text-[10px] text-muted-foreground">默认 /Lux</span>
               </div>
               <Input
-                value={cookies.instant_transfer_dir || "/Hexgate"}
+                value={cookies.instant_transfer_dir || "/Lux"}
                 onChange={e => onUpdateConfig(["cookies", "instant_transfer_dir"], e.target.value)}
-                placeholder="/Hexgate"
+                placeholder="/Lux"
                 className="h-7 bg-background/60 font-mono text-[11.5px]"
               />
             </div>

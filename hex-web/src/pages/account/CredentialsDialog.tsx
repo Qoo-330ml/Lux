@@ -253,7 +253,7 @@ export default function CredentialsDialog({
                 <div>
                   <h4 className="text-[13px] font-semibold text-foreground">空间达量自动清理</h4>
                   <p className="text-[11px] text-muted-foreground">
-                    达到 {primary.guest_cleanup_high ?? 90}% 后删除该账号 Hexgate 目录中最早文件，清理至 {primary.guest_cleanup_low ?? 70}%。
+                    达到 {primary.guest_cleanup_high ?? 90}% 后删除该账号 Lux 目录中最早文件，清理至 {primary.guest_cleanup_low ?? 70}%。
                   </p>
                 </div>
                 <Switch

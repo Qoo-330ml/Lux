@@ -36,7 +36,7 @@ export function TrustedProxyPlaceholder() {
     onSuccess: (data) => {
       const next = data.trustedProxyCidrs ?? [];
       setDraft(null);
-      setNotice(next.length > 0 ? `已保存 ${next.length} 条可信代理规则，并已同步到内置 Hexgate。` : "已清空自定义可信代理规则，并已同步到内置 Hexgate。");
+      setNotice(next.length > 0 ? `已保存 ${next.length} 条可信代理规则，并已全局生效。` : "已清空自定义可信代理规则，并已全局生效。");
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
     },
     onError: () => setNotice(""),
@@ -61,7 +61,7 @@ export function TrustedProxyPlaceholder() {
         </span>
       </div>
       <p className="lux-admin-muted">
-        只有来自可信代理的连接才会采用 X-Forwarded-For 判断来源 IP。Docker 部署会自动信任容器运行时的默认网关，无需手工填写；此处可补充额外的前置反向代理 IP 或 CIDR 网段（如 Nginx / Lucky / Caddy），保存后内置 Hexgate 会自动同步继承。
+        只有来自可信代理的连接才会采用 X-Forwarded-For 判断来源 IP。Docker 部署会自动信任容器运行时的默认网关，无需手工填写；此处可补充额外的前置反向代理 IP 或 CIDR 网段（如 Nginx / Lucky / Caddy），保存后全站与 302 播放链路会自动同步继承。
       </p>
       {settingsQuery.isPending ? (
         <p className="lux-admin-muted" role="status">正在读取可信代理配置…</p>

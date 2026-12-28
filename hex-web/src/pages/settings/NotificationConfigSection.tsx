@@ -334,7 +334,7 @@ export function NotificationConfigSection({
                 </div>
                 <div className="space-y-1.5">
                   <Label>发件人</Label>
-                  <Input value={config.notification.email?.from ?? ""} onChange={e => updateEmailNotification("from", e.target.value)} placeholder="Hexgate <noreply@example.com>" />
+                  <Input value={config.notification.email?.from ?? ""} onChange={e => updateEmailNotification("from", e.target.value)} placeholder="Lux <noreply@example.com>" />
                 </div>
                 <div className="space-y-1.5">
                   <Label>账号</Label>
@@ -403,7 +403,7 @@ export function NotificationConfigSection({
                       value={card.data.body}
                       onChange={e => updateWebhook(card.index, "body", e.target.value)}
                       placeholder={`{
-  "source": "hexgate",
+  "source": "lux",
   "title": "{{title}}",
   "content": "{{content}}",
   "image": "{{image}}",
@@ -460,7 +460,7 @@ export function NotificationConfigSection({
                   </div>
                   <div className="space-y-2 lg:col-start-3">
                     <Label>标签</Label>
-                    <Input value={card.data.tags} onChange={e => updateServerChan(card.index, "tags", e.target.value)} placeholder="Hexgate" />
+                    <Input value={card.data.tags} onChange={e => updateServerChan(card.index, "tags", e.target.value)} placeholder="Lux" />
                   </div>
                   <div className="space-y-2">
                     <Label>摘要</Label>

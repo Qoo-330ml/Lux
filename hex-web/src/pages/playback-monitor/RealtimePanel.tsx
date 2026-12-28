@@ -144,7 +144,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
                 <div>使用自建 IP 归属地库（hiofd 本地库）</div>
                 {embedded && (
                   <div className="text-xs text-muted-foreground">
-                    内嵌模式下 Lux 审计日志与 Hexgate 播放风控共享此处 IP 归属地查询配置与本地缓存，无需重复配置外部 IP 插件。
+                    内嵌模式下 Lux 审计日志与播放风控共享此处 IP 归属地查询配置与本地缓存，无需重复配置外部 IP 插件。
                   </div>
                 )}
               </div>

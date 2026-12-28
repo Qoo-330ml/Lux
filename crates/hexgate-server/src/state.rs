@@ -1077,7 +1077,7 @@ fn build_anomaly_notification_hook(
                 build_log_anomaly_fingerprint(&entry.category, &action, &entry.message);
 
             let prefix = if level == "success" { "✅" } else { "❌" };
-            let title = format!("{prefix} [Hexgate · {}]", entry.category);
+            let title = format!("{prefix} [Lux · {}]", entry.category);
             let mut body = entry.message.clone();
 
             // Apply 10-minute anomaly throttling strictly to `error` events so `success`
@@ -3272,7 +3272,7 @@ impl AppState {
                     ));
                 }
                 let content = lines.join("\n");
-                let title = "⚠️ [Hexgate · 宽限期巡检告警]".to_owned();
+                let title = "⚠️ [Lux · 宽限期巡检告警]".to_owned();
                 hook_logs.push_system_log(SystemLogEntry {
                     level: "warn".into(),
                     category: "emby".into(),
@@ -3327,7 +3327,7 @@ impl AppState {
                 } else {
                     format!("支付对账发现 {} 条异常：\n{}", count, details.join("\n"))
                 };
-                let title = "🚨 [Hexgate · 支付对账异常告警]".to_owned();
+                let title = "🚨 [Lux · 支付对账异常告警]".to_owned();
                 hook_logs.push_system_log(SystemLogEntry {
                     level: "error".into(),
                     category: "payment".into(),
