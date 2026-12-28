@@ -218,19 +218,24 @@ describe("account settings", () => {
     expect(favicon.href).toBe("http://localhost:3000/favicon-white.svg");
   });
 
-  it("updates the browser theme color to match the selected theme", () => {
+  it("updates the browser theme color and iOS status bar style to match the selected theme", () => {
     const themeColor = document.createElement("meta");
     themeColor.name = "theme-color";
-    document.head.append(themeColor);
+    const statusBar = document.createElement("meta");
+    statusBar.name = "apple-mobile-web-app-status-bar-style";
+    document.head.append(themeColor, statusBar);
 
     try {
       applyAccountTheme("light");
       expect(themeColor.content).toBe("#ffffff");
+      expect(statusBar.content).toBe("default");
 
       applyAccountTheme("dark");
       expect(themeColor.content).toBe("#000000");
+      expect(statusBar.content).toBe("black-translucent");
     } finally {
       themeColor.remove();
+      statusBar.remove();
     }
   });
 

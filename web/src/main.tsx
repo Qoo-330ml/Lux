@@ -7,6 +7,7 @@ import { App } from "./app/App";
 import { createAppQueryClient } from "./app/query-client";
 import { LuxConfirmProvider } from "./components/ui";
 import { applyAccountTheme, readAccountSettings } from "./features/account/account-settings";
+import { registerLuxServiceWorker } from "./lib/pwa";
 import "./react.css";
 
 const root = document.getElementById("root");
@@ -15,6 +16,7 @@ if (!root) {
 }
 
 applyAccountTheme(readAccountSettings().theme);
+registerLuxServiceWorker();
 
 const queryClient = createAppQueryClient();
 bindSharedQueryClient(queryClient);

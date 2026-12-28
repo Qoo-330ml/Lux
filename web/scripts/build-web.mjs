@@ -7,7 +7,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 const root = path.resolve(import.meta.dirname, "..", "dist");
-const extensions = new Set([".js", ".css", ".svg", ".html", ".json", ".wasm"]);
+const extensions = new Set([".js", ".css", ".svg", ".html", ".json", ".webmanifest", ".wasm"]);
 const minimumBytes = 512;
 
 function walk(directory) {
