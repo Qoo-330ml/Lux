@@ -2104,9 +2104,22 @@ fn parse_embedded_route_path(
     None
 }
 
+fn strip_embedded_scheme(value: &str) -> Option<&str> {
+    for prefix in ["lux://", "hexgate://"] {
+        if value
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            return Some(&value[prefix.len()..]);
+        }
+    }
+    None
+}
+
 /// Parses a Lux `.strm` target URL into an in-process Hexgate 302 playback target if it points to
-/// the embedded Hexgate engine (`hexgate://...`, root-relative `/d/...` or `/strm/api/302`, or a
-/// loopback / same-`system.host` HTTP(S) URL targeting `/d/...` or `/strm/api/302`).
+/// the embedded Hexgate engine (`lux://...`, legacy `hexgate://...`, root-relative `/d/...` or
+/// `/strm/api/302`, or a loopback / same-`system.host` HTTP(S) URL targeting `/d/...` or
+/// `/strm/api/302`).
 pub fn parse_embedded_playback_target(
     raw_url: &str,
     system_host: &str,
@@ -2116,10 +2129,7 @@ pub fn parse_embedded_playback_target(
         return None;
     }
 
-    if let Some(rest) = trimmed
-        .strip_prefix("hexgate://")
-        .or_else(|| trimmed.strip_prefix("HEXGATE://"))
-    {
+    if let Some(rest) = strip_embedded_scheme(trimmed) {
         let (path_part, query_part) = rest
             .split_once('?')
             .map_or((rest, None), |(p, q)| (p, Some(q)));
@@ -4124,6 +4134,24 @@ mod tests {
 
     #[test]
     fn parse_embedded_playback_target_handles_internal_and_external_urls() {
+        let lux_strm = parse_embedded_playback_target(
+            "lux://strm/api/302?storage=115&path=/Movies/Dune.mkv&pickcode=pc_lux_1",
+            "",
+        )
+        .unwrap();
+        assert_eq!(lux_strm.storage, "115");
+        assert_eq!(lux_strm.path, "/Movies/Dune.mkv");
+        assert_eq!(lux_strm.pick_code.as_deref(), Some("pc_lux_1"));
+
+        let lux_upper = parse_embedded_playback_target(
+            "LUX://d/mock302/Movies/Clip.mp4?force_refresh=1",
+            "",
+        )
+        .unwrap();
+        assert_eq!(lux_upper.storage, "mock302");
+        assert_eq!(lux_upper.path, "Movies/Clip.mp4");
+        assert!(lux_upper.force_refresh);
+
         let pickcode =
             parse_embedded_playback_target("hexgate://pickcode/abc123/Movie.mkv", "").unwrap();
         assert_eq!(pickcode.storage, "115");

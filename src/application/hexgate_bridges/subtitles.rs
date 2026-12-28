@@ -281,13 +281,13 @@ pub(crate) async fn fetch_cloud_subtitle_bytes(
         || desc.driver_name.eq_ignore_ascii_case("dual115");
     let sub_target_url = if is_115 && !desc.pick_code.trim().is_empty() {
         format!(
-            "hexgate://pickcode/{}/{}",
+            "lux://pickcode/{}/{}",
             desc.pick_code.trim(),
             percent_encode_segment(&desc.file_name)
         )
     } else {
         let trimmed = desc.remote_path.trim_start_matches('/');
-        format!("hexgate://d/{}/{}", desc.driver_name.trim(), trimmed)
+        format!("lux://d/{}/{}", desc.driver_name.trim(), trimmed)
     };
 
     let resolved = match hexgate_server::redirect302::resolve_direct_url_for_probe(

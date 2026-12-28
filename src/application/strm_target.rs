@@ -70,7 +70,7 @@ pub fn classify_strm_target(contents: &str) -> StrmTarget {
         };
     };
 
-    if is_http_url(&value) || has_scheme(&value, "hexgate") {
+    if is_http_url(&value) || has_scheme(&value, "lux") || has_scheme(&value, "hexgate") {
         return StrmTarget {
             kind: StrmTargetKind::Url,
             value: Some(encode_http_url_spaces(&value)),
@@ -314,5 +314,17 @@ mod tests {
         let file_target = classify_strm_target("file:///mnt/media/movie.mkv");
         assert_eq!(file_target.kind, StrmTargetKind::Path);
         assert_eq!(file_target.value.as_deref(), Some("/mnt/media/movie.mkv"));
+
+        let lux_target =
+            classify_strm_target("lux://strm/api/302?pickcode=pc123&path=Movies%2FDune.mkv");
+        assert_eq!(lux_target.kind, StrmTargetKind::Url);
+        assert_eq!(
+            lux_target.value.as_deref(),
+            Some("lux://strm/api/302?pickcode=pc123&path=Movies%2FDune.mkv")
+        );
+
+        let legacy_hexgate_target =
+            classify_strm_target("hexgate://strm/api/302?pickcode=pc123&path=Movies%2FDune.mkv");
+        assert_eq!(legacy_hexgate_target.kind, StrmTargetKind::Url);
     }
 }

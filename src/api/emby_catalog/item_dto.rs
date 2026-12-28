@@ -1229,12 +1229,15 @@ fn emby_synthetic_media_source_path<'a>(
     preferred_fallback_label: Option<&str>,
 ) -> Option<Cow<'a, str>> {
     if source.source_kind != "LOCAL_FILE" {
-        if let Some(external_url) = source.external_url.as_deref()
-            && !external_url
-                .trim()
+        let external_url = source.external_url.as_deref()?;
+        let trimmed = external_url.trim();
+        let is_internal_scheme = trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("lux://"))
+            || trimmed
                 .get(..10)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hexgate://"))
-        {
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hexgate://"));
+        if !is_internal_scheme {
             return Some(Cow::Borrowed(external_url));
         }
     }
@@ -1971,6 +1974,12 @@ mod tests {
             streams: Vec::new(),
             chapters: Vec::new(),
         };
+
+        let lux_internal = make_source("lux://strm/api/302?storage=115&pick_code=abc");
+        assert_eq!(
+            emby_synthetic_media_source_path("item-1", &lux_internal, None).as_deref(),
+            Some("/media/item-1/Dune.mkv")
+        );
 
         let internal = make_source("hexgate://strm/api/302?storage=115&pick_code=abc");
         assert_eq!(

@@ -4167,7 +4167,17 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
     }
     let strm_cfg = cfg.strm.clone();
     let system_host = cfg.system.host.clone();
-    if strm_cfg.redirect_host.trim().is_empty() && system_host.trim().is_empty() {
+    let task_redirect_host = task
+        .extra
+        .get("redirect_host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !state.is_embedded_in_lux()
+        && task_redirect_host.is_empty()
+        && strm_cfg.redirect_host.trim().is_empty()
+        && system_host.trim().is_empty()
+    {
         return api_err(
             StatusCode::BAD_REQUEST,
             "请先在系统设置或 STRM 设置中配置公网访问地址 (redirect_host / system.host)",
@@ -7865,6 +7875,54 @@ mod tests {
         assert!(
             ok_html.contains("evil\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\\u2028\\u2029"),
             "escaped JSON payload must remain intact for postMessage: {ok_html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_strm_task_allows_empty_host_when_embedded_in_lux() {
+        let (dir, state, _app, _tok) = setup().await;
+        state
+            .drivers
+            .register("115", Arc::new(Mock115StorageDriver::new("115")));
+        {
+            let mut cfg = state.config.write();
+            cfg.system.host.clear();
+            cfg.strm.redirect_host.clear();
+            cfg.strm.output_dir = dir.path().join("strm").to_string_lossy().into_owned();
+            cfg.strm.tasks = vec![StrmTaskConfig {
+                name: "Movies".into(),
+                path: "/Movies".into(),
+                storage_name: "115".into(),
+                storage_type: "115".into(),
+                ..Default::default()
+            }];
+        }
+
+        // Standalone Hexgate still requires redirect_host or system.host.
+        state.set_embedded_in_lux(false);
+        let standalone_resp = spawn_strm_task_inner(state.clone(), 0).await;
+        assert_eq!(standalone_resp.status(), StatusCode::BAD_REQUEST);
+        let standalone_body = axum::body::to_bytes(standalone_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let standalone_text = String::from_utf8_lossy(&standalone_body);
+        assert!(
+            standalone_text.contains("公网访问地址"),
+            "unexpected standalone response: {standalone_text}"
+        );
+
+        // Embedded Lux-Hex emits `lux://` in-process URLs and does not require a public host.
+        state.set_embedded_in_lux(true);
+        let embedded_resp = spawn_strm_task_inner(state.clone(), 0).await;
+        let embedded_status = embedded_resp.status();
+        let embedded_body = axum::body::to_bytes(embedded_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let embedded_text = String::from_utf8_lossy(&embedded_body);
+        assert_eq!(
+            embedded_status,
+            StatusCode::OK,
+            "embedded STRM run should succeed without public host, got: {embedded_text}"
         );
     }
 }

@@ -101,7 +101,7 @@ pub struct StrmRunOptions {
     pub system_host: String,
     /// Optional redirect port override (`0` defers to `task.effective_redirect_port()`, default `2083`).
     pub redirect_port: u16,
-    /// When `Some(true)`, emit host-independent `hexgate://strm/api/302?...` URLs unless an
+    /// When `Some(true)`, emit host-independent `lux://strm/api/302?...` URLs unless an
     /// explicit `redirect_host` is configured. When `None`, falls back to the generator's
     /// `default_embedded_protocol` flag (set automatically in embedded Lux mode).
     pub embedded_protocol: Option<bool>,
@@ -186,7 +186,7 @@ pub fn check_strm_ready(cfg: &HexgateConfig, has_active_driver: bool) -> StrmRea
 }
 
 /// Embedded-aware variant of [`check_strm_ready`]: when `embedded_in_lux` is `true`, `.strm`
-/// generation defaults to `hexgate://` in-process URLs so an empty `system.host` / `redirect_host`
+/// generation defaults to `lux://` in-process URLs so an empty `system.host` / `redirect_host`
 /// does not block new users.
 pub fn check_strm_ready_with_mode(
     cfg: &HexgateConfig,
@@ -361,13 +361,13 @@ impl StrmGenerator {
         }
     }
 
-    /// Enable or disable default `hexgate://` protocol output when running embedded inside Lux.
+    /// Enable or disable default `lux://` protocol output when running embedded inside Lux.
     pub fn set_embedded_protocol(&self, enabled: bool) {
         self.default_embedded_protocol
             .store(enabled, Ordering::Relaxed);
     }
 
-    /// Returns whether the generator defaults to `hexgate://` protocol URLs.
+    /// Returns whether the generator defaults to `lux://` protocol URLs.
     pub fn embedded_protocol(&self) -> bool {
         self.default_embedded_protocol.load(Ordering::Relaxed)
     }
@@ -2205,7 +2205,7 @@ pub fn render_strm_content_with_system_host(
 /// Render `.strm` file URL content with full options.
 ///
 /// When `embedded_protocol` is `true` and no explicit `redirect_host` override is configured on
-/// the task or global STRM config, emits host-independent `hexgate://strm/api/302?...` URLs so
+/// the task or global STRM config, emits host-independent `lux://strm/api/302?...` URLs so
 /// changing server IP/domain/port never requires regenerating `.strm` files.
 pub fn render_strm_content_with_options(
     file: &VfsFile,
@@ -2227,9 +2227,9 @@ pub fn render_strm_content_with_options(
     } else {
         task.effective_redirect_port()
     };
-    let use_hexgate_scheme = embedded_protocol && explicit_host.trim().is_empty();
-    let host = if use_hexgate_scheme {
-        "hexgate:/".to_owned()
+    let use_embedded_scheme = embedded_protocol && explicit_host.trim().is_empty();
+    let host = if use_embedded_scheme {
+        "lux:/".to_owned()
     } else {
         normalize_strm_redirect_host(explicit_host, system_host, eff_port)
     };
@@ -4490,8 +4490,8 @@ mod tests {
             true,
         );
         assert!(
-            rendered.starts_with("hexgate://strm/api/302?"),
-            "expected hexgate:// protocol URL, got: {rendered}"
+            rendered.starts_with("lux://strm/api/302?"),
+            "expected lux:// protocol URL, got: {rendered}"
         );
         assert!(rendered.contains("pickcode=pc123"), "got: {rendered}");
         assert!(rendered.contains("path=Movies%2FDune.mkv"), "got: {rendered}");
