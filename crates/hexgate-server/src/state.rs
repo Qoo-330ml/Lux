@@ -25,7 +25,8 @@ use hexgate_core::{
 };
 use hexgate_db::{
     binding_scope_for_account, binding_scope_for_strm_task, build_log_anomaly_fingerprint,
-    Database, LogBatcher, Store, SystemLogEntry, SystemLogHook, BINDING_GENERATION_GLOBAL_SCOPE,
+    ApiRequestLogEntry, Database, LogBatcher, Store, SystemLogEntry, SystemLogHook,
+    BINDING_GENERATION_GLOBAL_SCOPE,
 };
 use hexgate_drivers::{
     AlipanConfig, AlipanDriver, Cloud189Config, Cloud189Driver, DriverRegistry,
@@ -38,8 +39,8 @@ use hexgate_organizer::{
 };
 use hexgate_p115::{
     account_binding_fingerprint, cookie_binding_fingerprint, open115_binding_fingerprint,
-    set_debug_115_enabled, GuestFileLedger, Open115Client, Open115TokenRefreshHook,
-    Open115TokenSnapshot, Pan115Client, Pool115, QRCodeSession,
+    set_debug_115_enabled, set_debug_115_event_hook, Debug115Event, GuestFileLedger, Open115Client,
+    Open115TokenRefreshHook, Open115TokenSnapshot, Pan115Client, Pool115, QRCodeSession,
 };
 use hexgate_services::{
     canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
@@ -818,6 +819,9 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
     }
 
     if let Some(payload) = parse_hexlog_payload(&entry.metadata) {
+        if payload.action.starts_with("115.debug.") {
+            return false;
+        }
         match payload.action.as_str() {
             "config.saved"
             | "server.started"
@@ -859,6 +863,179 @@ fn notification_event_for_system_log(entry: &SystemLogEntry) -> String {
         }
     }
     canonical_notification_event(&entry.category)
+}
+
+fn truncate_debug_preview(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn build_debug_115_hexlog(ev: &Debug115Event) -> HexLogEvent {
+    let source_norm = ev.source.trim().to_ascii_lowercase();
+    let source_label = match source_norm.as_str() {
+        "sdk" => "Cookie SDK",
+        "open_api" | "115open" => "开放平台",
+        "chat" => "聊天转存",
+        "driver" => "驱动",
+        "pool" => "账号池",
+        other if !other.is_empty() => other,
+        _ => "115",
+    };
+    let action = if source_norm.is_empty() {
+        "115.debug.request".to_owned()
+    } else {
+        format!("115.debug.{source_norm}")
+    };
+    let level = if ev.ok { "info" } else { "warn" };
+    let status_text = if ev.status > 0 {
+        format!("HTTP {}", ev.status)
+    } else if ev.ok {
+        "OK".to_owned()
+    } else {
+        "失败".to_owned()
+    };
+
+    let method = ev.method.trim();
+    let endpoint = ev.endpoint.trim();
+    let account = ev.account.trim();
+    let detail = ev.detail.trim();
+
+    let mut narrative = if method.is_empty() {
+        format!(
+            "115[{source_label}] {endpoint} -> {status_text} ({}ms)",
+            ev.duration_ms
+        )
+    } else {
+        format!(
+            "115[{source_label}] {method} {endpoint} -> {status_text} ({}ms)",
+            ev.duration_ms
+        )
+    };
+    if !account.is_empty() {
+        narrative.push_str(&format!(" [{account}]"));
+    }
+    if !ev.ok && !detail.is_empty() {
+        narrative.push_str(&format!(" | {}", truncate_debug_preview(detail, 140)));
+    }
+
+    let mut log = HexLogEvent::new(level, "115", action)
+        .narrative(&narrative)
+        .metric_with_tone("结果", &status_text, if ev.ok { "ok" } else { "warn" })
+        .group(
+            "请求",
+            [
+                HexLogFact::text("来源", source_label),
+                HexLogFact::text("账号", account),
+                HexLogFact::mono("方法", method),
+                HexLogFact::mono("接口", endpoint),
+                HexLogFact::mono("状态", &status_text),
+                HexLogFact::mono("耗时", format!("{}ms", ev.duration_ms)),
+                HexLogFact::mono("序号", format!("#{}", ev.seq)),
+            ],
+        )
+        .data("source", json!(source_norm))
+        .data("account", json!(account))
+        .data("method", json!(method))
+        .data("endpoint", json!(endpoint))
+        .data("status", json!(ev.status))
+        .data("duration_ms", json!(ev.duration_ms))
+        .data("ok", json!(ev.ok))
+        .data("seq", json!(ev.seq));
+
+    if ev.duration_ms > 0 {
+        log = log.duration(Duration::from_millis(ev.duration_ms));
+    }
+    if !detail.is_empty() {
+        let (group_title, fact_label) = if ev.ok {
+            ("响应详情", "摘要")
+        } else {
+            ("诊断", "错误详情")
+        };
+        log = log
+            .group(group_title, [HexLogFact::mono(fact_label, detail)])
+            .data("detail", json!(detail));
+    }
+    log
+}
+
+fn build_debug_115_api_log(ev: &Debug115Event) -> Option<ApiRequestLogEntry> {
+    let source_norm = ev.source.trim().to_ascii_lowercase();
+    let driver_type = match source_norm.as_str() {
+        "sdk" | "chat" => "115",
+        "open_api" | "115open" => "115open",
+        _ => return None,
+    };
+    let detail = ev.detail.trim();
+    let extra = if ev.ok && !detail.is_empty() {
+        json!({
+            "source": source_norm,
+            "seq": ev.seq,
+            "detail": detail,
+        })
+        .to_string()
+    } else {
+        json!({
+            "source": source_norm,
+            "seq": ev.seq,
+        })
+        .to_string()
+    };
+    Some(ApiRequestLogEntry {
+        event_type: "api_request".into(),
+        category: "115".into(),
+        method: ev.method.trim().to_owned(),
+        url: ev.endpoint.trim().to_owned(),
+        status_code: i64::from(ev.status),
+        driver_type: driver_type.into(),
+        account_name: ev.account.trim().to_owned(),
+        duration_ms: ev.duration_ms.min(i64::MAX as u64) as i64,
+        is_success: ev.ok,
+        error_msg: if ev.ok {
+            String::new()
+        } else {
+            detail.to_owned()
+        },
+        request_size: 0,
+        response_size: 0,
+        client_ip: String::new(),
+        extra,
+    })
+}
+
+fn bind_debug_115_log_hook_for(logs: LogBatcher, events: EventBus) {
+    set_debug_115_event_hook(Some(Arc::new(move |ev: &Debug115Event| {
+        let hexlog = build_debug_115_hexlog(ev);
+        let msg = hexlog.message().to_owned();
+        if !msg.is_empty() {
+            let level = hexlog.level().to_owned();
+            let category = hexlog.category().to_owned();
+            let meta = hexlog.metadata_value().unwrap_or(Value::Null);
+            logs.push_system_log(SystemLogEntry {
+                level: level.clone(),
+                category: category.clone(),
+                message: msg.clone(),
+                metadata: hexlog.metadata_json(),
+            });
+            events.publish(
+                "logs",
+                json!({
+                    "level": level,
+                    "category": category,
+                    "message": msg,
+                    "metadata": meta,
+                }),
+            );
+        }
+        if let Some(api_entry) = build_debug_115_api_log(ev) {
+            logs.push_api_log(api_entry);
+        }
+    })));
 }
 
 fn build_anomaly_notification_hook(
@@ -2951,6 +3128,11 @@ impl AppState {
             build_anomaly_notification_hook(config_arc.clone(), services.notifications.clone());
         let logs = LogBatcher::spawn_with_hook(store.clone(), Some(log_hook));
 
+        // Bridge `hexgate-p115` runtime DEBUG_115 events into `system_logs` (category="115"),
+        // SSE `"logs"`, and `api_request_logs` so enabling 115 debug tracing surfaces every
+        // 115 API request directly in the Logs page.
+        bind_debug_115_log_hook_for(logs.clone(), events.clone());
+
         let runtime_tasks = TaskRuntimeRegistry::new();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let (sse_shutdown_tx, _sse_shutdown_rx) = watch::channel(false);
@@ -4298,6 +4480,12 @@ impl AppState {
         for related in related_topics_for_log_category(category) {
             self.emit_topic_event(related, payload.clone());
         }
+    }
+
+    /// Bind (or re-bind) the process-wide `hexgate-p115` DEBUG_115 observer to this `AppState`'s
+    /// log batcher and SSE event bus.
+    pub fn bind_debug_115_log_hook(&self) {
+        bind_debug_115_log_hook_for(self.logs.clone(), self.events.clone());
     }
 
     /// Emit a rich pre-built `hexgate.log.v1` structured narrative event.

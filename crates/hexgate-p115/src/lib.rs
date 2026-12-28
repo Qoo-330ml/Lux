@@ -18,9 +18,9 @@ pub use chat_transfer::{
 };
 pub use coplay::{CoPlayFileOperator, CoPlayManager, CoPlaySession, CoPlayStats};
 pub use debug::{
-    DEBUG_115_RING_CAPACITY, Debug115Event, clear_debug_115_events, is_debug_115_enabled,
-    list_debug_115_events, record_debug_115_event, sanitize_debug_115_text,
-    sanitize_debug_115_url, set_debug_115_enabled,
+    DEBUG_115_RING_CAPACITY, Debug115Event, Debug115EventHook, clear_debug_115_events,
+    is_debug_115_enabled, list_debug_115_events, record_debug_115_event, sanitize_debug_115_text,
+    sanitize_debug_115_url, set_debug_115_enabled, set_debug_115_event_hook,
 };
 pub use driver::Driver115;
 pub use guest_cleanup::{

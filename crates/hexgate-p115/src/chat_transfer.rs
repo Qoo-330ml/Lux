@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hexgate_core::vfs::{StorageDriver, VfsFile};
 use hexgate_core::{HexError, Result};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
 
+use crate::debug::{Debug115Event, is_debug_115_enabled, record_debug_115_event};
 use crate::driver::Driver115;
 use crate::sdk::is_deterministic_cookie_failure_code;
 
@@ -795,33 +796,68 @@ impl ChatTransferClient {
                 .body(encoded);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("115 chat request failed: {e}")))?;
+        let started = Instant::now();
+        let method_str = method.as_str().to_owned();
+        let account = driver.account_name().to_owned();
+        let record_trace = |status: u16, ok: bool, detail: String| {
+            if is_debug_115_enabled() {
+                record_debug_115_event(Debug115Event::new(
+                    "chat",
+                    account.as_str(),
+                    method_str.as_str(),
+                    url,
+                    status,
+                    started.elapsed().as_millis() as u64,
+                    ok,
+                    detail,
+                ));
+            }
+        };
+
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                record_trace(0, false, e.to_string());
+                return Err(HexError::Network(format!("115 chat request failed: {e}")));
+            }
+        };
         let status = resp.status().as_u16();
-        let raw = resp
-            .bytes()
-            .await
-            .map_err(|e| HexError::Network(format!("115 chat read body failed: {e}")))?;
+        let raw = match resp.bytes().await {
+            Ok(raw) => raw,
+            Err(e) => {
+                record_trace(status, false, format!("read body failed: {e}"));
+                return Err(HexError::Network(format!("115 chat read body failed: {e}")));
+            }
+        };
 
         // Run unified WAF / 405 / 429 / HTML block detection and per-account cooldown tracking.
-        driver.handle_upstream_error_pub(
+        if let Err(err) = driver.handle_upstream_error_pub(
             driver
                 .client()
                 .check_raw_http_status_for_client(status, &raw),
-        )?;
+        ) {
+            record_trace(status, false, err.to_string());
+            return Err(err);
+        }
 
-        let parsed: Value = serde_json::from_slice(&raw).map_err(|_| {
-            let preview = String::from_utf8_lossy(&raw[..raw.len().min(160)]);
-            HexError::Serialization(format!("115 chat returned non-JSON: {preview}"))
-        })?;
+        let parsed: Value = match serde_json::from_slice(&raw) {
+            Ok(val) => val,
+            Err(_) => {
+                let preview = String::from_utf8_lossy(&raw[..raw.len().min(160)]).into_owned();
+                record_trace(status, false, format!("non-JSON response: {preview}"));
+                return Err(HexError::Serialization(format!(
+                    "115 chat returned non-JSON: {preview}"
+                )));
+            }
+        };
 
         if parsed.get("state").and_then(Value::as_bool) == Some(false) {
+            let summary = compact_json(&parsed);
+            record_trace(status, false, summary.clone());
             if chat_send_limit_reached(&parsed) {
                 return Err(HexError::Upstream {
                     code: CHAT_SEND_LIMIT_CODE,
-                    message: format!("115 chat send daily limit reached: {}", compact_json(&parsed)),
+                    message: format!("115 chat send daily limit reached: {summary}"),
                 });
             }
             let code = parsed
@@ -838,10 +874,11 @@ impl ChatTransferClient {
             }
             return Err(HexError::Upstream {
                 code,
-                message: format!("115 chat api failed: {}", compact_json(&parsed)),
+                message: format!("115 chat api failed: {summary}"),
             });
         }
 
+        record_trace(status, true, format!("bytes={}", raw.len()));
         Ok(parsed)
     }
 }

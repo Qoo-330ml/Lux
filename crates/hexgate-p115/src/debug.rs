@@ -7,13 +7,17 @@
 //! or sensitive query parameters).
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::Utc;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+/// Process-wide observer invoked whenever a sanitized [`Debug115Event`] is recorded
+/// while `DEBUG_115` is enabled.
+pub type Debug115EventHook = Arc<dyn Fn(&Debug115Event) + Send + Sync>;
 
 /// Maximum number of recent debug trace events retained in memory.
 pub const DEBUG_115_RING_CAPACITY: usize = 256;
@@ -65,6 +69,20 @@ impl Debug115Event {
 static DEBUG_115_ENABLED: OnceLock<AtomicBool> = OnceLock::new();
 static DEBUG_115_SEQ: AtomicU64 = AtomicU64::new(1);
 static DEBUG_115_RING: OnceLock<Mutex<VecDeque<Debug115Event>>> = OnceLock::new();
+static DEBUG_115_HOOK: OnceLock<RwLock<Option<Debug115EventHook>>> = OnceLock::new();
+
+fn debug_hook_slot() -> &'static RwLock<Option<Debug115EventHook>> {
+    DEBUG_115_HOOK.get_or_init(|| RwLock::new(None))
+}
+
+/// Register or clear the process-wide observer called for every recorded [`Debug115Event`].
+///
+/// The hook is invoked after URL/text redaction and ring-buffer insertion (outside the ring lock)
+/// so callers such as `hexgate-server` can bridge 115 request traces into `system_logs` / SSE
+/// without risking lock inversion.
+pub fn set_debug_115_event_hook(hook: Option<Debug115EventHook>) {
+    *debug_hook_slot().write() = hook;
+}
 
 fn debug_flag() -> &'static AtomicBool {
     DEBUG_115_ENABLED.get_or_init(|| {
@@ -372,11 +390,22 @@ pub fn record_debug_115_event(mut event: Debug115Event) {
         "115 debug trace"
     );
 
-    let mut ring = debug_ring().lock();
-    while ring.len() >= DEBUG_115_RING_CAPACITY {
-        ring.pop_front();
+    let hook = debug_hook_slot().read().clone();
+    {
+        let mut ring = debug_ring().lock();
+        while ring.len() >= DEBUG_115_RING_CAPACITY {
+            ring.pop_front();
+        }
+        if hook.is_some() {
+            ring.push_back(event.clone());
+        } else {
+            ring.push_back(event);
+            return;
+        }
     }
-    ring.push_back(event);
+    if let Some(cb) = hook {
+        cb(&event);
+    }
 }
 
 /// List recent sanitized 115 debug trace events (newest first, up to `limit`; `0` returns all).
@@ -469,6 +498,65 @@ mod tests {
 
         clear_debug_115_events();
         assert!(list_debug_115_events(10).is_empty());
+        set_debug_115_enabled(false);
+    }
+
+    #[test]
+    fn debug_115_event_hook_receives_sanitized_events_only_when_enabled() {
+        let _guard = DEBUG_TEST_LOCK.lock();
+        clear_debug_115_events();
+        set_debug_115_enabled(false);
+
+        let seen: Arc<Mutex<Vec<Debug115Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        set_debug_115_event_hook(Some(Arc::new(move |ev: &Debug115Event| {
+            seen_clone.lock().push(ev.clone());
+        })));
+
+        // Disabled -> hook must not fire
+        record_debug_115_event(Debug115Event::new(
+            "sdk",
+            "acct1",
+            "GET",
+            "https://webapi.115.com/files?access_token=IGNORED_SECRET",
+            200,
+            10,
+            true,
+            "UID=123_A1_1",
+        ));
+        assert!(seen.lock().is_empty());
+
+        // Enabled -> hook fires with fully sanitized event
+        set_debug_115_enabled(true);
+        record_debug_115_event(Debug115Event::new(
+            "chat",
+            "acct1",
+            "POST",
+            "https://pmsg.115.com/api/1.0/web/1.0/chat/send?access_token=TOP_SECRET",
+            200,
+            42,
+            true,
+            "UID=888_A1_2; bytes=128",
+        ));
+
+        {
+            let captured = seen.lock();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].source, "chat");
+            assert_eq!(captured[0].account, "acct1");
+            assert_eq!(captured[0].method, "POST");
+            assert_eq!(captured[0].status, 200);
+            assert_eq!(captured[0].duration_ms, 42);
+            assert!(captured[0].seq > 0);
+            assert!(captured[0].timestamp_ms > 0);
+            assert!(!captured[0].endpoint.contains("TOP_SECRET"));
+            assert!(!captured[0].detail.contains("888_A1_2"));
+            assert!(captured[0].detail.contains("bytes=128"));
+        }
+
+        // Cleanup
+        set_debug_115_event_hook(None);
+        clear_debug_115_events();
         set_debug_115_enabled(false);
     }
 }

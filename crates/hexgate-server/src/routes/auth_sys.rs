@@ -3541,6 +3541,9 @@ async fn set_debug_115(
     }
 
     if let Some(enabled) = req.enabled {
+        if enabled {
+            state.bind_debug_115_log_hook();
+        }
         set_debug_115_enabled(enabled);
         let persisted_val = if enabled { "true" } else { "false" };
         if let Err(e) = state
@@ -7325,7 +7328,10 @@ mod tests {
             Some("true")
         );
 
-        // Record a trace event through hexgate_p115 and verify GET /api/debug/115 returns it sanitized
+        // Record trace events through hexgate_p115 and verify:
+        // 1) GET /api/debug/115 returns sanitized ring events
+        // 2) GET /api/logs?category=115 receives bridged hexgate.log.v1 system logs
+        // 3) GET /api/logs/requests receives bridged api_request_logs rows
         hexgate_p115::record_debug_115_event(hexgate_p115::Debug115Event::new(
             "sdk",
             "main1",
@@ -7335,6 +7341,16 @@ mod tests {
             18,
             true,
             "UID=999_A1_1; ok",
+        ));
+        hexgate_p115::record_debug_115_event(hexgate_p115::Debug115Event::new(
+            "open_api",
+            "open1",
+            "POST",
+            "https://proapi.115.com/open/ufile/downurl?access_token=OPEN_SECRET",
+            429,
+            55,
+            false,
+            "Authorization: Bearer OPEN_BEARER_SECRET; rate limited",
         ));
 
         let (st, _, bytes) = send_req(
@@ -7350,10 +7366,96 @@ mod tests {
         let got: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(got["enabled"], true);
         let events = got["events"].as_array().unwrap();
-        assert!(!events.is_empty());
-        assert_eq!(events[0]["account"], "main1");
-        assert!(!events[0]["endpoint"].as_str().unwrap().contains("SUPERSECRET"));
-        assert!(!events[0]["detail"].as_str().unwrap().contains("999_A1_1"));
+        assert!(events.len() >= 2);
+        let sdk_ev = events
+            .iter()
+            .find(|e| e["account"] == "main1")
+            .expect("sdk debug event");
+        assert!(!sdk_ev["endpoint"].as_str().unwrap().contains("SUPERSECRET"));
+        assert!(!sdk_ev["detail"].as_str().unwrap().contains("999_A1_1"));
+
+        // Verify bridged system_logs (what the frontend Logs page renders under "存储与 115")
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/logs?category=115&limit=20",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let logs_page: Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = logs_page["entries"].as_array().unwrap();
+        assert!(
+            entries.len() >= 2,
+            "expected bridged 115 request logs in system_logs, got: {logs_page}"
+        );
+        let sdk_log = entries
+            .iter()
+            .find(|row| {
+                row["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("https://webapi.115.com/files")
+            })
+            .expect("bridged Cookie SDK log entry");
+        assert_eq!(sdk_log["category"], "115");
+        assert_eq!(sdk_log["level"], "info");
+        assert!(!sdk_log["message"].as_str().unwrap().contains("SUPERSECRET"));
+        assert!(!sdk_log["metadata"].as_str().unwrap().contains("SUPERSECRET"));
+        assert!(!sdk_log["metadata"].as_str().unwrap().contains("999_A1_1"));
+        let sdk_meta: Value = serde_json::from_str(sdk_log["metadata"].as_str().unwrap()).unwrap();
+        assert_eq!(sdk_meta["schema"], "hexgate.log.v1");
+        assert_eq!(sdk_meta["action"], "115.debug.sdk");
+
+        let open_log = entries
+            .iter()
+            .find(|row| {
+                row["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("https://proapi.115.com/open/ufile/downurl")
+            })
+            .expect("bridged OpenAPI log entry");
+        assert_eq!(open_log["category"], "115");
+        assert_eq!(open_log["level"], "warn");
+        assert!(!open_log["message"].as_str().unwrap().contains("OPEN_SECRET"));
+        assert!(!open_log["message"].as_str().unwrap().contains("OPEN_BEARER_SECRET"));
+        assert!(!open_log["metadata"].as_str().unwrap().contains("OPEN_BEARER_SECRET"));
+        let open_meta: Value =
+            serde_json::from_str(open_log["metadata"].as_str().unwrap()).unwrap();
+        assert_eq!(open_meta["action"], "115.debug.open_api");
+
+        // Verify bridged api_request_logs (/api/logs/requests)
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/logs/requests?limit=20",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let req_logs: Value = serde_json::from_slice(&bytes).unwrap();
+        let req_items = req_logs["items"].as_array().unwrap();
+        let sdk_req = req_items
+            .iter()
+            .find(|row| row["account_name"] == "main1")
+            .expect("bridged sdk api_request_log");
+        assert_eq!(sdk_req["driver_type"], "115");
+        assert_eq!(sdk_req["status_code"], 200);
+        assert_eq!(sdk_req["is_success"], true);
+        assert!(!sdk_req["url"].as_str().unwrap().contains("SUPERSECRET"));
+        let open_req = req_items
+            .iter()
+            .find(|row| row["account_name"] == "open1")
+            .expect("bridged open_api api_request_log");
+        assert_eq!(open_req["driver_type"], "115open");
+        assert_eq!(open_req["status_code"], 429);
+        assert_eq!(open_req["is_success"], false);
+        assert!(!open_req["error_msg"].as_str().unwrap().contains("OPEN_BEARER_SECRET"));
 
         // Clear via POST /api/debug/115/clear
         let (st, _, bytes) = send_req(
@@ -7393,6 +7495,31 @@ mod tests {
                 .as_deref(),
             Some("false")
         );
+
+        // Once disabled, further 115 trace events must NOT be written to system_logs or api_request_logs
+        let count_before = entries.len();
+        hexgate_p115::record_debug_115_event(hexgate_p115::Debug115Event::new(
+            "sdk",
+            "disabled_acct",
+            "GET",
+            "https://webapi.115.com/should_not_record",
+            200,
+            5,
+            true,
+            "ignored",
+        ));
+        let (st, _, bytes) = send_req(
+            &app,
+            "GET",
+            "/api/logs?category=115&limit=20",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_logs: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after_logs["entries"].as_array().unwrap().len(), count_before);
     }
 
     #[tokio::test]
