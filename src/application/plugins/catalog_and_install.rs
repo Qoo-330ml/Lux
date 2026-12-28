@@ -116,14 +116,20 @@ impl PluginService {
                     view.update_available = installed
                         && entry.supports_edition(current_edition)
                         && is_newer_version(&entry.version, &plugin.manifest.version);
-                    if view.compatible_editions.is_empty() && !entry.compatible_editions.is_empty() {
+                    if view.compatible_editions.is_empty() && !entry.compatible_editions.is_empty()
+                    {
                         view.compatible_editions = entry.compatible_editions.clone();
                         view.compatible = entry.supports_edition(current_edition);
                     }
                 }
                 views.push(view);
             } else {
-                views.push(remote_plugin_view(entry, current_edition, installed, enabled));
+                views.push(remote_plugin_view(
+                    entry,
+                    current_edition,
+                    installed,
+                    enabled,
+                ));
             }
             listed_ids.insert(entry.id.clone());
         }
@@ -200,7 +206,8 @@ impl PluginService {
         let was_installed = self.database.has_plugin_installation(&plugin_id).await?;
         let current_edition = self.current_edition();
         if let Some(local_plugin) = catalog.get(&plugin_id) {
-            if !local_plugin.is_builtin() && !local_plugin.manifest.supports_edition(current_edition)
+            if !local_plugin.is_builtin()
+                && !local_plugin.manifest.supports_edition(current_edition)
             {
                 return Err(PluginServiceError::IncompatibleEdition {
                     plugin_id: plugin_id.clone(),
@@ -373,12 +380,12 @@ impl PluginService {
         }
         let validation_catalog =
             match discover_raw_plugin_catalog(validation_dir.clone(), None).await {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&validation_dir).await;
-                return Err(error);
-            }
-        };
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&validation_dir).await;
+                    return Err(error);
+                }
+            };
         let Some(validated_plugin) = validation_catalog.get(plugin_id) else {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Ok(false);
@@ -425,6 +432,13 @@ impl PluginService {
             .get(plugin_id)
             .is_some_and(|plugin| plugin.manifest.version == version)
         {
+            tracing::warn!(
+                plugin_id,
+                expected_version = %version,
+                discovered_version = catalog.get(plugin_id).map(|plugin| plugin.manifest.version.as_str()),
+                failures = ?catalog.failures,
+                "staged bundled plugin archive did not match expected version"
+            );
             let _ = fs::remove_file(&destination).await;
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
@@ -778,7 +792,10 @@ impl PluginService {
         sources: &[String],
     ) -> Result<Vec<String>, PluginServiceError> {
         let Some(store) = self.store.as_ref() else {
-            return Err(PluginServiceError::Store(PluginStoreError::InvalidSource));
+            tracing::warn!("plugin store client is unavailable; cannot save store sources");
+            return Err(PluginServiceError::Store(
+                PluginStoreError::StoreUnavailable,
+            ));
         };
         store
             .save_sources(sources)
@@ -788,6 +805,9 @@ impl PluginService {
 
     pub(super) async fn store_index(&self) -> PluginStoreIndex {
         let Some(store) = self.store.as_ref() else {
+            tracing::warn!(
+                "plugin store client is unavailable; returning empty remote store index"
+            );
             return PluginStoreIndex {
                 format_version: 1,
                 hexgate_registry: None,
@@ -801,17 +821,31 @@ impl PluginService {
         for (source, result) in results {
             match result {
                 Ok(index) => catalogs.push(index),
-                Err(_) if source == crate::application::plugin_store::DEFAULT_PLUGIN_STORE_URL => {
+                Err(error)
+                    if source == crate::application::plugin_store::DEFAULT_PLUGIN_STORE_URL =>
+                {
                     failed += 1;
+                    tracing::warn!(
+                        %source,
+                        %error,
+                        "default plugin store catalog fetch failed; falling back to embedded catalog"
+                    );
                     if let Ok(index) = PluginStore::default_index() {
                         catalogs.push(index);
                     }
                 }
-                Err(_) => failed += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(%source, %error, "plugin store catalog fetch failed");
+                }
             }
         }
         if failed > 0 {
-            tracing::warn!(failed, total, "plugin store catalog fetch failed");
+            tracing::warn!(
+                failed,
+                total,
+                "one or more plugin store catalog fetches failed"
+            );
         }
         merge_catalogs(catalogs)
     }
@@ -822,7 +856,14 @@ impl PluginService {
         stop_running: bool,
     ) -> Result<(), PluginServiceError> {
         let Some(store) = self.store.as_ref() else {
-            return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                "plugin store client is unavailable; cannot download remote package"
+            );
+            return Err(PluginServiceError::Store(
+                PluginStoreError::StoreUnavailable,
+            ));
         };
         let archive = store
             .download_package(entry)
@@ -847,13 +888,24 @@ impl PluginService {
         }
         let validation_catalog =
             match discover_raw_plugin_catalog(validation_dir.clone(), None).await {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&validation_dir).await;
-                return Err(error);
-            }
-        };
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&validation_dir).await;
+                    return Err(error);
+                }
+            };
         let Some(validated_plugin) = validation_catalog.get(&entry.id) else {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                failures = ?validation_catalog.failures,
+                discovered_ids = ?validation_catalog
+                    .plugins
+                    .iter()
+                    .map(|plugin| plugin.manifest.id.as_str())
+                    .collect::<Vec<_>>(),
+                "downloaded plugin archive failed Lux manifest validation"
+            );
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
         };
@@ -902,6 +954,13 @@ impl PluginService {
             .get(&entry.id)
             .is_some_and(|plugin| plugin.manifest.version == entry.version)
         {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                expected_version = %entry.version,
+                discovered_version = catalog.get(&entry.id).map(|plugin| plugin.manifest.version.as_str()),
+                failures = ?catalog.failures,
+                "installed plugin archive did not match expected catalog version"
+            );
             let _ = fs::remove_file(&destination).await;
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
@@ -1345,8 +1404,7 @@ async fn find_bundled_plugin_archives(
             continue;
         };
         let matches_plugin = file_name == exact_name
-            || (file_name.starts_with(&prefix)
-                && path.extension().is_some_and(|ext| ext == "zip"));
+            || (file_name.starts_with(&prefix) && path.extension().is_some_and(|ext| ext == "zip"));
         if matches_plugin {
             candidates.push(path);
         }

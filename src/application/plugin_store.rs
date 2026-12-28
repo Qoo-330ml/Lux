@@ -29,6 +29,9 @@ const MAX_STORE_URL_LENGTH: usize = 2048;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PLUGIN_COUNT: usize = 100;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PACKAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct PluginStoreIndex {
@@ -89,22 +92,29 @@ impl PluginStoreEntry {
     /// `vfs_source`, or `vfs_downloader`) managed by `hexgate-server`'s plugin host rather than
     /// Lux's `PluginService`.
     pub fn is_hexgate_vfs(&self) -> bool {
-        matches!(
-            self.plugin_type.as_str(),
-            PLUGIN_TYPE_VFS_STORAGE | PLUGIN_TYPE_VFS_SOURCE | PLUGIN_TYPE_VFS_DOWNLOADER
-        ) || matches!(
-            self.category.as_str(),
-            PLUGIN_CATEGORY_STORAGE | PLUGIN_CATEGORY_SOURCE | PLUGIN_CATEGORY_DOWNLOADER
-        ) || self.id.starts_with("org.hexgate.")
+        let plugin_type = self.plugin_type.trim();
+        let category = self.category.trim();
+        let id = self.id.trim();
+        plugin_type.eq_ignore_ascii_case(PLUGIN_TYPE_VFS_STORAGE)
+            || plugin_type.eq_ignore_ascii_case(PLUGIN_TYPE_VFS_SOURCE)
+            || plugin_type.eq_ignore_ascii_case(PLUGIN_TYPE_VFS_DOWNLOADER)
+            || category.eq_ignore_ascii_case(PLUGIN_CATEGORY_STORAGE)
+            || category.eq_ignore_ascii_case(PLUGIN_CATEGORY_SOURCE)
+            || category.eq_ignore_ascii_case(PLUGIN_CATEGORY_DOWNLOADER)
+            || id
+                .get(..12)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("org.hexgate."))
     }
 }
 
 #[derive(Debug)]
 pub enum PluginStoreError {
+    StoreUnavailable,
     InvalidSource,
     TooManySources,
     InvalidCatalog,
     InvalidPackage,
+    PackageIntegrityMismatch,
     UnsupportedPlatform,
     Http(reqwest::Error),
     Io(std::io::Error),
@@ -113,15 +123,19 @@ pub enum PluginStoreError {
 impl fmt::Display for PluginStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::StoreUnavailable => formatter.write_str("plugin store client is unavailable"),
             Self::InvalidSource => formatter.write_str("plugin store source is invalid"),
             Self::TooManySources => formatter.write_str("too many plugin store sources"),
             Self::InvalidCatalog => formatter.write_str("plugin store catalog is invalid"),
             Self::InvalidPackage => formatter.write_str("plugin package is invalid"),
+            Self::PackageIntegrityMismatch => {
+                formatter.write_str("plugin package SHA-256 checksum mismatch")
+            }
             Self::UnsupportedPlatform => {
                 formatter.write_str("plugin package is unavailable for this platform")
             }
-            Self::Http(_) => formatter.write_str("plugin store request failed"),
-            Self::Io(_) => formatter.write_str("plugin store file operation failed"),
+            Self::Http(error) => write!(formatter, "plugin store request failed: {error}"),
+            Self::Io(error) => write!(formatter, "plugin store file operation failed: {error}"),
         }
     }
 }
@@ -131,10 +145,12 @@ impl std::error::Error for PluginStoreError {
         match self {
             Self::Http(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::InvalidSource
+            Self::StoreUnavailable
+            | Self::InvalidSource
             | Self::TooManySources
             | Self::InvalidCatalog
             | Self::InvalidPackage
+            | Self::PackageIntegrityMismatch
             | Self::UnsupportedPlatform => None,
         }
     }
@@ -150,8 +166,7 @@ impl PluginStore {
     pub fn new(config_dir: PathBuf, proxy_url: Option<String>) -> Result<Self, PluginStoreError> {
         let client = client_builder_from_env_or(proxy_url.as_deref())
             .map_err(|_| PluginStoreError::InvalidSource)?
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
             .user_agent("Lux plugin store")
             .build()
             .map_err(PluginStoreError::Http)?;
@@ -249,25 +264,54 @@ impl PluginStore {
 
     async fn fetch_catalog_from(&self, source: &str) -> Result<PluginStoreIndex, PluginStoreError> {
         let catalog_url = catalog_url(source)?;
+        let safe_url = sanitize_url_for_log(catalog_url.as_str());
         let response = self
             .client
             .get(catalog_url.clone())
+            .timeout(CATALOG_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(PluginStoreError::Http)?
+            .map_err(|error| {
+                tracing::warn!(
+                    url = %safe_url,
+                    is_timeout = error.is_timeout(),
+                    is_connect = error.is_connect(),
+                    %error,
+                    "plugin store catalog HTTP request failed"
+                );
+                PluginStoreError::Http(error)
+            })?
             .error_for_status()
-            .map_err(PluginStoreError::Http)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    url = %safe_url,
+                    status = error.status().map(|s| s.as_u16()),
+                    %error,
+                    "plugin store catalog returned non-success HTTP status"
+                );
+                PluginStoreError::Http(error)
+            })?;
         if response
             .content_length()
             .is_some_and(|length| length > MAX_INDEX_BYTES as u64)
         {
+            tracing::warn!(
+                url = %safe_url,
+                content_length = response.content_length(),
+                max_bytes = MAX_INDEX_BYTES,
+                "plugin store catalog exceeds maximum size"
+            );
             return Err(PluginStoreError::InvalidCatalog);
         }
         let bytes =
             read_limited_body(response, MAX_INDEX_BYTES, PluginStoreError::InvalidCatalog).await?;
-        let mut index: PluginStoreIndex =
-            serde_json::from_slice(&bytes).map_err(|_| PluginStoreError::InvalidCatalog)?;
-        validate_catalog(&mut index, &catalog_url)?;
+        let mut index: PluginStoreIndex = serde_json::from_slice(&bytes).map_err(|error| {
+            tracing::warn!(url = %safe_url, %error, "plugin store catalog JSON parse failed");
+            PluginStoreError::InvalidCatalog
+        })?;
+        validate_catalog(&mut index, &catalog_url).inspect_err(|error| {
+            tracing::warn!(url = %safe_url, %error, "plugin store catalog validation failed");
+        })?;
         Ok(index)
     }
 
@@ -275,19 +319,59 @@ impl PluginStore {
         &self,
         entry: &PluginStoreEntry,
     ) -> Result<PathBuf, PluginStoreError> {
-        let (package_url, expected) = select_package(entry)?;
+        let (package_url, expected) = select_package(entry).inspect_err(|_| {
+            let (platform, arch) = current_platform_and_arch();
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                platform,
+                arch,
+                "plugin store entry has no package for current platform"
+            );
+        })?;
+        let safe_url = sanitize_url_for_log(package_url);
         let response = self
             .client
             .get(package_url)
+            .timeout(PACKAGE_DOWNLOAD_TIMEOUT)
             .send()
             .await
-            .map_err(PluginStoreError::Http)?
+            .map_err(|error| {
+                tracing::warn!(
+                    plugin_id = %entry.id,
+                    version = %entry.version,
+                    url = %safe_url,
+                    is_timeout = error.is_timeout(),
+                    is_connect = error.is_connect(),
+                    %error,
+                    "plugin package download HTTP request failed"
+                );
+                PluginStoreError::Http(error)
+            })?
             .error_for_status()
-            .map_err(PluginStoreError::Http)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    plugin_id = %entry.id,
+                    version = %entry.version,
+                    url = %safe_url,
+                    status = error.status().map(|s| s.as_u16()),
+                    %error,
+                    "plugin package download returned non-success HTTP status"
+                );
+                PluginStoreError::Http(error)
+            })?;
         if response
             .content_length()
             .is_some_and(|length| length > MAX_PACKAGE_BYTES as u64)
         {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                url = %safe_url,
+                content_length = response.content_length(),
+                max_bytes = MAX_PACKAGE_BYTES,
+                "plugin package exceeds maximum allowed size"
+            );
             return Err(PluginStoreError::InvalidPackage);
         }
         let bytes = read_limited_body(
@@ -295,17 +379,38 @@ impl PluginStore {
             MAX_PACKAGE_BYTES,
             PluginStoreError::InvalidPackage,
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                url = %safe_url,
+                %error,
+                "plugin package body download failed"
+            );
+        })?;
         let expected = expected.to_ascii_lowercase();
         let temporary = self
             .config_dir
             .join(format!(".lux-plugin-{}.zip", Uuid::now_v7()));
         let bytes = bytes.to_vec();
         let path = temporary.clone();
+        let plugin_id_for_log = entry.id.clone();
+        let version_for_log = entry.version.clone();
+        let safe_url_for_log = safe_url.clone();
         let result = match tokio::task::spawn_blocking(move || {
             let actual = format!("{:x}", Sha256::digest(&bytes));
             if actual != expected {
-                return Err(PluginStoreError::InvalidPackage);
+                tracing::warn!(
+                    plugin_id = %plugin_id_for_log,
+                    version = %version_for_log,
+                    url = %safe_url_for_log,
+                    expected_sha256 = %expected,
+                    actual_sha256 = %actual,
+                    bytes = bytes.len(),
+                    "plugin package SHA-256 checksum mismatch"
+                );
+                return Err(PluginStoreError::PackageIntegrityMismatch);
             }
             let mut file = std::fs::OpenOptions::new()
                 .create_new(true)
@@ -329,6 +434,15 @@ impl PluginStore {
         match result {
             Ok(path) => Ok(path),
             Err(error) => {
+                if matches!(error, PluginStoreError::Io(_)) {
+                    tracing::warn!(
+                        plugin_id = %entry.id,
+                        version = %entry.version,
+                        path = %temporary.display(),
+                        %error,
+                        "failed to write downloaded plugin archive to disk"
+                    );
+                }
                 let _ = fs::remove_file(&temporary).await;
                 Err(error)
             }
@@ -341,6 +455,19 @@ impl PluginStore {
         let base = catalog_url(DEFAULT_PLUGIN_STORE_URL)?;
         validate_catalog(&mut index, &base)?;
         Ok(index)
+    }
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw.split(['?', '#']).next().unwrap_or(raw).to_owned(),
     }
 }
 
@@ -1021,6 +1148,32 @@ mod tests {
                 ("org.lux.shared", "1.1.0"),
                 ("org.lux.beta", "2.0.0"),
             ]
+        );
+    }
+
+    #[test]
+    fn detects_hexgate_vfs_entries_case_insensitively() {
+        let mut hdhive_lower_cat = store_entry("hdhive", "0.4.3");
+        hdhive_lower_cat.category = "source".to_owned();
+        assert!(hdhive_lower_cat.is_hexgate_vfs());
+
+        let mut hdhive_upper_id = store_entry("ORG.HEXGATE.HDHIVE", "0.4.3");
+        hdhive_upper_id.category = "UTILITY".to_owned();
+        assert!(hdhive_upper_id.is_hexgate_vfs());
+
+        let mut vfs_type = store_entry("custom.plugin", "1.0.0");
+        vfs_type.plugin_type = "VFS_SOURCE".to_owned();
+        assert!(vfs_type.is_hexgate_vfs());
+
+        let regular = store_entry("org.lux.tmdb", "0.1.15");
+        assert!(!regular.is_hexgate_vfs());
+    }
+
+    #[test]
+    fn sanitizes_logged_store_urls_by_stripping_query_and_credentials() {
+        assert_eq!(
+            sanitize_url_for_log("https://user:secret@example.com/a/b.zip?token=abc#frag"),
+            "https://example.com/a/b.zip"
         );
     }
 }

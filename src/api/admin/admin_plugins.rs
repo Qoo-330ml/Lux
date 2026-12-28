@@ -571,13 +571,7 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
             "插件进程暂时不可用",
         )
         .into_response(),
-        PluginServiceError::Store(_) => api_error(
-            headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::PluginUnavailable,
-            "插件商店暂时不可用",
-        )
-        .into_response(),
+        PluginServiceError::Store(store_error) => plugin_store_error(headers, store_error),
         PluginServiceError::InvalidResponse => api_error(
             headers,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -767,4 +761,186 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "builtin": plugin.builtin,
         "uninstallable": plugin.uninstallable,
     })
+}
+
+fn plugin_store_error(
+    headers: &HeaderMap,
+    error: crate::application::plugin_store::PluginStoreError,
+) -> Response {
+    use crate::application::plugin_store::PluginStoreError;
+    match error {
+        PluginStoreError::InvalidSource => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件商店地址无效",
+        )
+        .into_response(),
+        PluginStoreError::TooManySources => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "最多可保存 10 个插件商店地址",
+        )
+        .into_response(),
+        PluginStoreError::StoreUnavailable => api_error(
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件商店客户端未初始化，请检查代理配置（LUX_PROXY_URL）后重试",
+        )
+        .into_response(),
+        PluginStoreError::UnsupportedPlatform => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::PluginUnavailable,
+            "当前系统架构暂无可用的插件安装包",
+        )
+        .into_response(),
+        PluginStoreError::InvalidCatalog => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件商店目录格式无效，请检查商店来源地址",
+        )
+        .into_response(),
+        PluginStoreError::PackageIntegrityMismatch => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件安装包 SHA-256 校验失败，可能下载不完整或源站文件已变更",
+        )
+        .into_response(),
+        PluginStoreError::InvalidPackage => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件安装包格式无效或与当前 Lux 插件运行时不兼容（若为 Hexgate 网盘/资源源扩展包，请通过右上角「安装扩展包」安装）",
+        )
+        .into_response(),
+        PluginStoreError::Io(_) => api_error(
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件安装包写入失败，请检查配置目录权限与可用空间",
+        )
+        .into_response(),
+        PluginStoreError::Http(http_error) => {
+            if http_error.is_timeout() {
+                api_error(
+                    headers,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    lux::ApiErrorCode::PluginUnavailable,
+                    "下载插件包或访问插件商店超时，请检查网络连接或配置代理",
+                )
+                .into_response()
+            } else if let Some(status) = http_error.status() {
+                let code = status.as_u16();
+                let message = if matches!(code, 401 | 403 | 404) {
+                    format!(
+                        "插件商店返回 HTTP {code}（若为私有仓库，请通过右上角「安装扩展包」并提供访问令牌或上传压缩包）"
+                    )
+                } else {
+                    format!("插件商店请求失败（HTTP {code}），请稍后重试")
+                };
+                api_error(
+                    headers,
+                    StatusCode::BAD_GATEWAY,
+                    lux::ApiErrorCode::PluginUnavailable,
+                    &message,
+                )
+                .into_response()
+            } else {
+                api_error(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::PluginUnavailable,
+                    "无法连接到插件商店或下载源，请检查容器网络、DNS 或代理设置",
+                )
+                .into_response()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::plugin_store::PluginStoreError;
+    use axum::body::to_bytes;
+
+    async fn decode_response(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn plugin_store_error_maps_variants_to_specific_messages() {
+        let headers = HeaderMap::new();
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::StoreUnavailable),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "PLUGIN_UNAVAILABLE");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("LUX_PROXY_URL"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::PackageIntegrityMismatch),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("SHA-256"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::InvalidPackage),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("安装扩展包"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::UnsupportedPlatform),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("架构"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::Io(std::io::Error::other("disk full"))),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("写入失败"))
+        );
+    }
 }
