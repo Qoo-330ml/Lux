@@ -96,6 +96,7 @@ export const queryKeys = {
   adminPlugins: ["admin", "plugins"] as const,
   adminPluginStore: ["admin", "plugin-store"] as const,
   adminInstalledPlugins: ["admin", "plugins", "installed"] as const,
+  adminHexPluginPackages: ["admin", "hex-plugin-packages"] as const,
   adminPluginLogs: (pluginId: string) => ["admin", "plugins", pluginId, "logs"] as const,
   adminPluginHealth: (pluginId: string) => ["admin", "plugins", pluginId, "health"] as const,
   adminNotificationProviders: ["admin", "notification-providers"] as const,

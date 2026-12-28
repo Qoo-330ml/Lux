@@ -2587,6 +2587,38 @@ async fn update_config(
         next.notification
             .events
             .retain(|ev| ev != "playback" && ev != "emby");
+
+        // Preserve plugin-library lifecycle state (managed via `/api/plugins/packages/*`).
+        next.plugins.installed_plugins = existing.plugins.installed_plugins.clone();
+        next.plugins.disabled_plugins = existing.plugins.disabled_plugins.clone();
+        next.plugins.uninstalled_plugins = existing.plugins.uninstalled_plugins.clone();
+
+        // Actively adding/enabling a 115 account or plugin instance automatically activates its plugin.
+        if next.count_plugin_configurations("115").1 > existing.count_plugin_configurations("115").1 {
+            next.plugins.mark_plugin_activated("115");
+        }
+        let prev_enabled_by_id: std::collections::HashMap<&str, bool> = existing
+            .plugins
+            .instances
+            .iter()
+            .map(|inst| (inst.id.as_str(), inst.enabled))
+            .collect();
+        let activated_types: Vec<String> = next
+            .plugins
+            .instances
+            .iter()
+            .filter(|inst| {
+                inst.enabled
+                    && !prev_enabled_by_id
+                        .get(inst.id.as_str())
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .map(|inst| inst.plugin_type.clone())
+            .collect();
+        for plugin_type in activated_types {
+            next.plugins.mark_plugin_activated(&plugin_type);
+        }
     }
 
     // Go `internal/server/config.go` parity: payment settings are managed via `/api/admin/pay/settings`.

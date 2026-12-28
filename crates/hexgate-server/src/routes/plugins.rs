@@ -19,8 +19,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
 use hexgate_core::config::{
-    BULLET_SECRET_SENTINEL, CLEAR_SECRET_SENTINEL, PluginInstanceConfig, is_secret_mask_sentinel,
-    restore_secret_keep_empty,
+    BULLET_SECRET_SENTINEL, CLEAR_SECRET_SENTINEL, PluginInstanceConfig, is_embedded_core_builtin,
+    is_secret_mask_sentinel, normalize_plugin_id, restore_secret_keep_empty,
 };
 use hexgate_core::{HexError, HexgateConfig, StorageDriver};
 use hexgate_drivers::guangyapan::{DEFAULT_GUANGYA_ACCOUNT_BASE, GUANGYA_CLIENT_ID};
@@ -213,6 +213,14 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/plugins/packages/install/url", post(install_package_url))
         .route(
+            "/api/plugins/packages/{id}/install",
+            post(install_builtin_package),
+        )
+        .route(
+            "/api/plugins/packages/{id}/enabled",
+            put(set_plugin_package_enabled),
+        )
+        .route(
             "/api/plugins/packages/{id}/check-update",
             post(check_package_update),
         )
@@ -247,21 +255,7 @@ pub fn routes() -> Router<AppState> {
 // =============================================================================
 
 fn normalize_plugin_type(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "guangya" | "guangyapan" => "guangyapan".into(),
-        "aliyun" | "alipan" => "alipan".into(),
-        "pan123" | "123pan" => "123pan".into(),
-        "189" | "cloud189" => "cloud189".into(),
-        "alist" | "openlist" => "openlist".into(),
-        "localfs" | "local" => "local".into(),
-        "nullbr" | "dian115" => "dian115".into(),
-        "telegram" | "tg" => "tg".into(),
-        "rss" | "mikan" | "nyaa" | "dmhy" | "anime" => "anime".into(),
-        "torznab" | "pt" => "pt".into(),
-        "qb" | "qbittorrent" => "qbittorrent".into(),
-        "tr" | "transmission" => "transmission".into(),
-        other => other.to_owned(),
-    }
+    normalize_plugin_id(raw)
 }
 
 fn infer_plugin_category(plugin_type: &str) -> &'static str {
@@ -1405,6 +1399,60 @@ fn find_builtin_manifest(plugin_id: &str) -> Option<Value> {
 struct ListPluginsQuery {
     #[serde(default)]
     category: String,
+    #[serde(default)]
+    include_uninstalled: bool,
+}
+
+fn apply_embedded_descriptor_state(
+    desc: &mut Value,
+    cfg: &HexgateConfig,
+    has_external_pkg: bool,
+    external_running: Option<bool>,
+) {
+    let Some(id) = desc.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let is_core = is_embedded_core_builtin(&id);
+    let installed = cfg.is_plugin_installed_in_embedded(&id, has_external_pkg);
+    let disabled = cfg.plugins.is_plugin_disabled(&id);
+    let (configured_count, active_count) = cfg.count_plugin_configurations(&id);
+    let configured = configured_count > 0;
+    let enabled = installed && !disabled && active_count > 0;
+    let running = if has_external_pkg {
+        external_running.unwrap_or(false) && enabled
+    } else {
+        enabled
+    };
+    let status = if !installed {
+        "not_installed"
+    } else if disabled {
+        "disabled"
+    } else if enabled {
+        if running { "ready" } else { "stopped" }
+    } else if configured {
+        "disabled"
+    } else {
+        "unconfigured"
+    };
+    if let Some(obj) = desc.as_object_mut() {
+        obj.insert("installed".into(), json!(installed));
+        obj.insert("builtin".into(), json!(is_core && !has_external_pkg));
+        obj.insert("embedded".into(), json!(is_core && !has_external_pkg));
+        obj.insert("enabled".into(), json!(enabled));
+        obj.insert("configured".into(), json!(configured));
+        obj.insert("instance_count".into(), json!(configured_count));
+        obj.insert("active_instance_count".into(), json!(active_count));
+        obj.insert("running".into(), json!(running));
+        obj.insert("ready".into(), json!(running));
+        obj.insert("status".into(), json!(status));
+        obj.insert(
+            "removable".into(),
+            json!(has_external_pkg || (installed && !is_core)),
+        );
+        if !has_external_pkg && !is_core {
+            obj.insert("source".into(), json!("catalog"));
+        }
+    }
 }
 
 async fn list_plugins(
@@ -1424,13 +1472,36 @@ async fn list_plugins(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let embedded = state.is_embedded_in_lux();
+    let existing_instance_types: HashSet<String> = raw_cfg
+        .plugins
+        .instances
+        .iter()
+        .map(|i| normalize_plugin_type(&i.plugin_type))
+        .collect();
     let catalog: Vec<Value> = merged_plugin_catalog(&state)
         .into_iter()
-        .filter(|p| {
-            !use_filter
-                || p.get("category")
+        .filter_map(|mut p| {
+            if use_filter
+                && !p
+                    .get("category")
                     .and_then(Value::as_str)
                     .is_some_and(|c| c == filter_cat)
+            {
+                return None;
+            }
+            if embedded {
+                let id = p.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                let source = p.get("source").and_then(Value::as_str).unwrap_or("builtin");
+                let has_ext = source == "external" || source == "override";
+                let ext_running = has_ext.then(|| p.get("running").and_then(Value::as_bool).unwrap_or(false));
+                apply_embedded_descriptor_state(&mut p, &raw_cfg, has_ext, ext_running);
+                let is_installed = p.get("installed").and_then(Value::as_bool).unwrap_or(false);
+                if !q.include_uninstalled && !is_installed && !existing_instance_types.contains(&id) {
+                    return None;
+                }
+            }
+            Some(p)
         })
         .collect();
     let mut instances: Vec<PluginInstanceConfig> = raw_cfg
@@ -1638,8 +1709,17 @@ async fn create_plugin_instance(
         );
     }
     let created_id = inst.id.clone();
+    let created_type = inst.plugin_type.clone();
+    let created_enabled = inst.enabled;
     let created_is_pt = inst.plugin_type == "pt" && inst.enabled;
     next.plugins.instances.push(inst);
+    if state.is_embedded_in_lux() {
+        if created_enabled {
+            next.plugins.mark_plugin_activated(&created_type);
+        } else {
+            next.plugins.mark_plugin_installed(&created_type);
+        }
+    }
     match state.persist_config(None, next.clone()) {
         Ok(mut rev) => {
             state.after_config_saved(&old_cfg, &next).await;
@@ -1723,8 +1803,13 @@ async fn update_plugin_instance(
                 .insert("auto_rss_url".into(), serde_yaml_ng::Value::String(old_auto));
         }
     }
+    let updated_type = inst.plugin_type.clone();
+    let updated_enabled = inst.enabled;
     let updated_is_pt = inst.plugin_type == "pt" && inst.enabled;
     *slot = inst;
+    if state.is_embedded_in_lux() && updated_enabled {
+        next.plugins.mark_plugin_activated(&updated_type);
+    }
     // Preserve masked passwords/tokens/extra secrets from existing config
     next.merge_secrets_from(&existing);
 
@@ -8661,6 +8746,8 @@ async fn list_plugin_packages(
         "install_root": host_info.install_root,
     });
 
+    let cfg = state.config.read().clone();
+    let embedded = state.is_embedded_in_lux();
     let slots = state.plugin_host.discover_binary_slots();
     let running_list = state.plugin_host.list_running_plugins();
     let running_map: BTreeMap<String, ExternalPluginSnapshot> = running_list
@@ -8707,6 +8794,39 @@ async fn list_plugin_packages(
             .unwrap_or("vfs.v1")
             .to_owned();
 
+        let (configured_count, active_count) = cfg.count_plugin_configurations(&id);
+        let configured = configured_count > 0;
+        let (is_builtin, installed, enabled, running, removable, source_kind, install_method, status_str) =
+            if embedded {
+                let is_core = is_embedded_core_builtin(&id);
+                let is_installed = cfg.is_plugin_installed_in_embedded(&id, false);
+                let is_disabled = cfg.plugins.is_plugin_disabled(&id);
+                let is_enabled = is_installed && !is_disabled && active_count > 0;
+                let st = if !is_installed {
+                    "not_installed"
+                } else if is_disabled {
+                    "disabled"
+                } else if is_enabled {
+                    "ready"
+                } else if configured {
+                    "disabled"
+                } else {
+                    "unconfigured"
+                };
+                (
+                    is_core,
+                    is_installed,
+                    is_enabled,
+                    is_enabled,
+                    is_installed && !is_core,
+                    if is_core { "builtin" } else { "catalog" },
+                    if is_core { "builtin" } else { "catalog" },
+                    st,
+                )
+            } else {
+                (true, true, true, true, false, "builtin", "builtin", "ready")
+            };
+
         pkg_map.insert(
             id.clone(),
             json!({
@@ -8717,25 +8837,29 @@ async fn list_plugin_packages(
                 "version": ver,
                 "api_version": api_version,
                 "description": description,
-                "source": "builtin",
+                "source": source_kind,
                 "host": mode,
                 "mode": mode,
-                "running": true,
-                "ready": true,
-                "installed": true,
-                "builtin": true,
-                "embedded": true,
-                "removable": false,
+                "running": running,
+                "ready": running,
+                "enabled": enabled,
+                "configured": configured,
+                "instance_count": configured_count,
+                "active_instance_count": active_count,
+                "installed": installed,
+                "builtin": is_builtin,
+                "embedded": is_builtin,
+                "removable": removable,
                 "has_builtin_fallback": false,
                 "can_upgrade": false,
-                "install_method": "builtin",
+                "install_method": install_method,
                 "source_url": "",
                 "sha256": "",
                 "installed_at": "",
                 "updated_at": "",
                 "binary_path": "builtin_static",
                 "socket_path": "",
-                "status": "ready",
+                "status": status_str,
                 "manifest": manifest,
             }),
         );
@@ -8772,7 +8896,6 @@ async fn list_plugin_packages(
         };
 
         let running = snap.map(|s| s.running).unwrap_or(source == "builtin");
-        let ready = running;
         let removable = snap
             .map(|s| s.removable)
             .or_else(|| slot.map(|s| s.removable))
@@ -8880,6 +9003,32 @@ async fn list_plugin_packages(
         let updated_at = rec.map(|r| r.updated_at.clone()).unwrap_or_default();
         let can_upgrade = install_method == "manifest_url" && !source_url.trim().is_empty();
 
+        let (configured_count, active_count) = cfg.count_plugin_configurations(&id);
+        let configured = configured_count > 0;
+        let (eff_enabled, eff_running, eff_status) = if embedded {
+            let is_disabled = cfg.plugins.is_plugin_disabled(&id);
+            let is_enabled = !is_disabled && active_count > 0;
+            let is_running = running && is_enabled;
+            let st = if is_disabled {
+                "disabled"
+            } else if is_enabled {
+                if is_running { "ready" } else { "stopped" }
+            } else if configured {
+                "disabled"
+            } else {
+                "unconfigured"
+            };
+            (is_enabled, is_running, st)
+        } else {
+            (running, running, if running { "ready" } else { "stopped" })
+        };
+
+        let eff_removable = if embedded && source == "builtin" {
+            !is_embedded_core_builtin(&id)
+        } else {
+            removable
+        };
+
         let mut pkg_val = json!({
             "id": id,
             "category": category,
@@ -8891,12 +9040,16 @@ async fn list_plugin_packages(
             "source": source,
             "host": mode,
             "mode": mode,
-            "running": running,
-            "ready": ready,
+            "running": eff_running,
+            "ready": eff_running,
+            "enabled": eff_enabled,
+            "configured": configured,
+            "instance_count": configured_count,
+            "active_instance_count": active_count,
             "installed": true,
-            "builtin": source == "builtin",
-            "embedded": source == "builtin",
-            "removable": removable,
+            "builtin": source == "builtin" && (!embedded || is_embedded_core_builtin(&id)),
+            "embedded": source == "builtin" && (!embedded || is_embedded_core_builtin(&id)),
+            "removable": eff_removable,
             "has_builtin_fallback": has_builtin_fallback,
             "can_upgrade": can_upgrade,
             "install_method": install_method,
@@ -8906,7 +9059,7 @@ async fn list_plugin_packages(
             "updated_at": updated_at,
             "binary_path": binary_path,
             "socket_path": socket_path,
-            "status": if running { "ready" } else { "stopped" },
+            "status": eff_status,
             "manifest": manifest,
         });
         if let Some(record) = rec
@@ -9219,6 +9372,134 @@ async fn upgrade_package(
 }
 
 #[derive(Deserialize, Default)]
+struct SetPackageEnabledBody {
+    enabled: bool,
+}
+
+async fn install_builtin_package(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+    if find_builtin_manifest(&plugin_id).is_none() {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("插件目录中未找到内置驱动插件: {plugin_id}"),
+        );
+    }
+
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
+    next.plugins.mark_plugin_installed(&plugin_id);
+    if let Err(e) = state.persist_config(None, next.clone()) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.after_config_saved(&old_cfg, &next).await;
+    state.emit_topic_event(
+        "plugins",
+        json!({
+            "scope": "plugin_packages",
+            "plugin_id": plugin_id,
+            "action": "installed",
+        }),
+    );
+
+    let (configured_count, active_count) = next.count_plugin_configurations(&plugin_id);
+    let enabled = !next.plugins.is_plugin_disabled(&plugin_id) && active_count > 0;
+    api_ok(json!({
+        "ok": true,
+        "id": plugin_id,
+        "installed": true,
+        "enabled": enabled,
+        "configured": configured_count > 0,
+        "instance_count": configured_count,
+        "active_instance_count": active_count,
+    }))
+}
+
+async fn set_plugin_package_enabled(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetPackageEnabledBody>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+
+    let has_ext = state.plugin_host.is_known_external_plugin(&plugin_id)
+        || state
+            .plugin_installer
+            .list_installed_records()
+            .contains_key(&plugin_id);
+    if !has_ext && find_builtin_manifest(&plugin_id).is_none() {
+        return api_err(StatusCode::NOT_FOUND, format!("未找到插件: {plugin_id}"));
+    }
+
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
+
+    if state.is_embedded_in_lux() && !next.is_plugin_installed_in_embedded(&plugin_id, has_ext) {
+        return api_err(StatusCode::BAD_REQUEST, "请先安装该插件后再调整启用状态");
+    }
+
+    if body.enabled {
+        let (configured_count, active_count) = next.count_plugin_configurations(&plugin_id);
+        if configured_count == 0 {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                "请先点击「配置」添加至少一个有效实例后再启用该插件",
+            );
+        }
+        if active_count == 0 {
+            if plugin_id == "115" {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    "请先在 115 号池中启用至少一个有效账号后再启用该插件",
+                );
+            }
+            for inst in &mut next.plugins.instances {
+                if normalize_plugin_type(&inst.plugin_type) == plugin_id {
+                    inst.enabled = true;
+                }
+            }
+        }
+        next.plugins.set_plugin_disabled(&plugin_id, false);
+    } else {
+        next.plugins.set_plugin_disabled(&plugin_id, true);
+    }
+
+    if let Err(e) = state.persist_config(None, next.clone()) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.after_config_saved(&old_cfg, &next).await;
+    state.emit_topic_event(
+        "plugins",
+        json!({
+            "scope": "plugin_packages",
+            "plugin_id": plugin_id,
+            "action": if body.enabled { "enabled" } else { "disabled" },
+        }),
+    );
+
+    let (configured_count, active_count) = next.count_plugin_configurations(&plugin_id);
+    let enabled = !next.plugins.is_plugin_disabled(&plugin_id) && active_count > 0;
+    api_ok(json!({
+        "ok": true,
+        "id": plugin_id,
+        "enabled": enabled,
+        "configured": configured_count > 0,
+        "instance_count": configured_count,
+        "active_instance_count": active_count,
+    }))
+}
+
+#[derive(Deserialize, Default)]
 struct UninstallPackageQuery {
     #[serde(default)]
     delete_instances: String,
@@ -9238,6 +9519,67 @@ async fn uninstall_package(
     }
     let delete_instances = parse_loose_bool(&q.delete_instances);
     let delete_state = parse_loose_bool(&q.delete_state);
+
+    let has_external_pkg = state.plugin_host.is_known_external_plugin(&plugin_id)
+        || state
+            .plugin_installer
+            .list_installed_records()
+            .contains_key(&plugin_id);
+
+    if state.is_embedded_in_lux() && !has_external_pkg {
+        if is_embedded_core_builtin(&plugin_id) {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                "核心内置插件不支持卸载，可点击开关停用",
+            );
+        }
+        if find_builtin_manifest(&plugin_id).is_none() {
+            return api_err(StatusCode::NOT_FOUND, format!("未找到插件: {plugin_id}"));
+        }
+
+        let old_cfg = state.config.read().clone();
+        let mut next = old_cfg.clone();
+        next.plugins.mark_plugin_uninstalled(&plugin_id);
+
+        let mut deleted_instance_count = 0usize;
+        if delete_instances {
+            let mut removed_ids: Vec<String> = Vec::new();
+            next.plugins.instances.retain(|inst| {
+                if normalize_plugin_type(&inst.plugin_type) == plugin_id {
+                    removed_ids.push(inst.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            deleted_instance_count = removed_ids.len();
+            if deleted_instance_count > 0 {
+                next.subscription
+                    .source_order
+                    .retain(|sid| !removed_ids.iter().any(|r| r.eq_ignore_ascii_case(sid)));
+            }
+        }
+
+        if let Err(e) = state.persist_config(None, next.clone()) {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        state.after_config_saved(&old_cfg, &next).await;
+        state.emit_topic_event(
+            "plugins",
+            json!({
+                "scope": "plugin_packages",
+                "plugin_id": plugin_id,
+                "action": "uninstalled",
+            }),
+        );
+        return api_ok(json!({
+            "ok": true,
+            "deleted_id": plugin_id,
+            "fallback_builtin": false,
+            "removed_state": false,
+            "deleted_instance_count": deleted_instance_count,
+        }));
+    }
 
     let res = match state
         .plugin_installer
@@ -16468,5 +16810,207 @@ srv.serve_forever()
         );
 
         state.plugin_host.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_lux_plugin_lifecycle_core_builtins_and_configure_to_enable() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        state.set_embedded_in_lux(true);
+
+        // 1. Fresh embedded Lux state: only 115, tg, qbittorrent are builtin+installed,
+        //    and ALL 15 plugins start disabled/unconfigured until actively configured.
+        let (st, _, raw) = send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "raw={raw}");
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        let pkgs = body["packages"].as_array().unwrap();
+        assert_eq!(pkgs.len(), 15);
+
+        let by_id: HashMap<&str, &Value> = pkgs
+            .iter()
+            .map(|p| (p["id"].as_str().unwrap(), p))
+            .collect();
+        for core_id in ["115", "tg", "qbittorrent"] {
+            let p = by_id[core_id];
+            assert_eq!(p["builtin"], true, "{core_id} should be builtin: {p}");
+            assert_eq!(p["installed"], true, "{core_id} should be installed: {p}");
+            assert_eq!(p["removable"], false, "{core_id} should not be removable: {p}");
+            assert_eq!(p["enabled"], false, "{core_id} should start disabled: {p}");
+            assert_eq!(p["running"], false, "{core_id} should not start running: {p}");
+            assert_eq!(p["configured"], false, "{core_id} should start unconfigured: {p}");
+            assert_eq!(p["status"], "unconfigured", "{core_id} status: {p}");
+        }
+        for opt_id in [
+            "webdav",
+            "openlist",
+            "alipan",
+            "123pan",
+            "cloud189",
+            "guangyapan",
+            "local",
+            "pansou",
+            "dian115",
+            "anime",
+            "pt",
+            "transmission",
+        ] {
+            let p = by_id[opt_id];
+            assert_eq!(p["builtin"], false, "{opt_id} should not be builtin: {p}");
+            assert_eq!(p["installed"], false, "{opt_id} should start uninstalled: {p}");
+            assert_eq!(p["enabled"], false, "{opt_id} should start disabled: {p}");
+            assert_eq!(p["status"], "not_installed", "{opt_id} status: {p}");
+        }
+
+        // 2. `/api/plugins?category=source` only exposes installed plugins (just `tg` initially).
+        let (st_src, _, raw_src) =
+            send_req(&app, "GET", "/api/plugins?category=source", Some(&tok), None).await;
+        assert_eq!(st_src, StatusCode::OK, "raw_src={raw_src}");
+        let src_body: Value = serde_json::from_str(&raw_src).unwrap();
+        let src_ids: Vec<&str> = src_body["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(src_ids, vec!["tg"]);
+
+        // 3. Cannot enable an unconfigured core plugin before adding an instance.
+        let (st_bad, _, raw_bad) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/packages/tg/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "raw_bad={raw_bad}");
+
+        // 4. Cannot uninstall a core built-in plugin.
+        let (st_core_del, _, raw_core_del) =
+            send_req(&app, "DELETE", "/api/plugins/packages/115", Some(&tok), None).await;
+        assert_eq!(st_core_del, StatusCode::BAD_REQUEST, "raw_core_del={raw_core_del}");
+
+        // 5. Installing an optional plugin (`pansou`) puts it in installed list, still unconfigured/disabled.
+        let (st_inst, _, raw_inst) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/pansou/install",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_inst, StatusCode::OK, "raw_inst={raw_inst}");
+        let inst_body: Value = serde_json::from_str(&raw_inst).unwrap();
+        assert_eq!(inst_body["installed"], true);
+        assert_eq!(inst_body["enabled"], false);
+        assert_eq!(inst_body["configured"], false);
+
+        // 6. Creating an enabled `pansou` instance automatically activates/enables `pansou`.
+        let (st_create, _, raw_create) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pansou/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "pansou-main",
+                "name": "PanSou 主站",
+                "type": "pansou",
+                "category": "source",
+                "enabled": true,
+                "base_url": "https://pansou.example.test"
+            })),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::OK, "raw_create={raw_create}");
+        assert!(
+            state.sources.contains_key("pansou-main"),
+            "active pansou instance should be registered in runtime"
+        );
+
+        let (_, _, raw_after_cfg) =
+            send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        let after_cfg: Value = serde_json::from_str(&raw_after_cfg).unwrap();
+        let pansou_pkg = after_cfg["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "pansou")
+            .unwrap();
+        assert_eq!(pansou_pkg["installed"], true);
+        assert_eq!(pansou_pkg["configured"], true);
+        assert_eq!(pansou_pkg["enabled"], true);
+        assert_eq!(pansou_pkg["running"], true);
+        assert_eq!(pansou_pkg["status"], "ready");
+        assert_eq!(pansou_pkg["removable"], true);
+
+        // 7. Manually disabling `pansou` removes it from runtime sources and flips enabled=false.
+        let (st_dis, _, raw_dis) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/packages/pansou/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(st_dis, StatusCode::OK, "raw_dis={raw_dis}");
+        assert!(
+            !state.sources.contains_key("pansou-main"),
+            "disabling pansou plugin must prune its runtime source"
+        );
+
+        // 8. Re-enabling `pansou` restores runtime registration.
+        let (st_en, _, raw_en) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/packages/pansou/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st_en, StatusCode::OK, "raw_en={raw_en}");
+        assert!(
+            state.sources.contains_key("pansou-main"),
+            "re-enabling pansou plugin must re-register its runtime source"
+        );
+
+        // 9. Uninstalling `pansou` with delete_instances=true returns it to not_installed and clears runtime.
+        let (st_uninst, _, raw_uninst) = send_req(
+            &app,
+            "DELETE",
+            "/api/plugins/packages/pansou?delete_instances=true",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_uninst, StatusCode::OK, "raw_uninst={raw_uninst}");
+        let uninst_body: Value = serde_json::from_str(&raw_uninst).unwrap();
+        assert_eq!(uninst_body["deleted_instance_count"], 1);
+        assert!(!state.sources.contains_key("pansou-main"));
+
+        let (_, _, raw_final) =
+            send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        let final_body: Value = serde_json::from_str(&raw_final).unwrap();
+        let pansou_final = final_body["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "pansou")
+            .unwrap();
+        assert_eq!(pansou_final["installed"], false);
+        assert_eq!(pansou_final["enabled"], false);
+        assert_eq!(pansou_final["status"], "not_installed");
+
+        // 10. Standalone mode remains untouched (all 15 builtin & running by default).
+        state.set_embedded_in_lux(false);
+        let (_, _, raw_standalone) =
+            send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        let standalone_body: Value = serde_json::from_str(&raw_standalone).unwrap();
+        assert!(
+            standalone_body["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["builtin"] == true && p["installed"] == true && p["running"] == true),
+            "standalone mode must keep legacy all-builtin running behavior"
+        );
     }
 }

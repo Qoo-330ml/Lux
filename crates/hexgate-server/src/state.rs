@@ -5743,11 +5743,17 @@ impl AppState {
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 
+        let embedded_115_disabled = self.is_embedded_in_lux() && cfg.plugins.is_plugin_disabled("115");
+
         // 1. Sync 115 Cookie pool with full Stage 2A Go V2 4-tier routing policy, daily_budget,
         //    and merged active `plugins.instances` of type `115`/`p115`.
         // Match Go (`internal/server/account115.go`): 115 is a domestic cloud drive and must connect
         // directly instead of inheriting `system.proxy` (which is for overseas services like TMDB/TG/PT).
-        let merged_cookies = Self::effective_cookies_config_with_115_plugins(&cfg);
+        let merged_cookies = if embedded_115_disabled {
+            hexgate_core::config::CookiesConfig::default()
+        } else {
+            Self::effective_cookies_config_with_115_plugins(&cfg)
+        };
         let active = self.pool115.sync_cookies_config(&merged_cookies, None)?;
 
         // Explicitly synchronize configured 115 daily_budget onto the shared budget registry,
@@ -5814,32 +5820,36 @@ impl AppState {
         //    `pool115` (so 302 playback honors UID-matched Dual115 read preference AND supports
         //    Open115-only setups) and `DualDriver115` registered under `"115"`.
         let mut active_open_keys = HashSet::new();
-        let enabled_open_clients: Vec<Arc<Open115Client>> = cfg
-            .open_platform
-            .accounts
-            .iter()
-            .filter(|a| {
-                a.enabled
-                    && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
-            })
-            .filter_map(|acc| {
-                let key = Self::open115_client_cache_key(acc, &cfg);
-                match self.get_or_build_open115_client(acc, &cfg) {
-                    Ok(client) => {
-                        active_open_keys.insert(key);
-                        Some(client)
+        let enabled_open_clients: Vec<Arc<Open115Client>> = if embedded_115_disabled {
+            Vec::new()
+        } else {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .filter(|a| {
+                    a.enabled
+                        && (!a.access_token.trim().is_empty()
+                            || !a.refresh_token.trim().is_empty())
+                })
+                .filter_map(|acc| {
+                    let key = Self::open115_client_cache_key(acc, &cfg);
+                    match self.get_or_build_open115_client(acc, &cfg) {
+                        Ok(client) => {
+                            active_open_keys.insert(key);
+                            Some(client)
+                        }
+                        Err(e) => {
+                            warn!(
+                                account = %acc.name,
+                                error = %e,
+                                "skipping invalid 115 OpenPlatform account during runtime sync"
+                            );
+                            None
+                        }
                     }
-                    Err(e) => {
-                        warn!(
-                            account = %acc.name,
-                            error = %e,
-                            "skipping invalid 115 OpenPlatform account during runtime sync"
-                        );
-                        None
-                    }
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
         self.open115_clients
             .retain(|k, _| active_open_keys.contains(k));
         self.pool115.set_open_clients(enabled_open_clients.clone());
@@ -5875,7 +5885,17 @@ impl AppState {
         let state_dir = self.plugin_host.state_dir().to_path_buf();
         let mut active_tg_ids = HashSet::new();
         let mut active_dian115_ids = HashSet::new();
+        let embedded = self.is_embedded_in_lux();
         for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
+            if embedded {
+                let norm_type = hexgate_core::config::normalize_plugin_id(&inst.plugin_type);
+                let has_ext = self.plugin_host.is_known_external_plugin(&norm_type);
+                if !cfg.is_plugin_installed_in_embedded(&norm_type, has_ext)
+                    || cfg.plugins.is_plugin_disabled(&norm_type)
+                {
+                    continue;
+                }
+            }
             self.register_plugin_instance(
                 inst,
                 &state_dir,

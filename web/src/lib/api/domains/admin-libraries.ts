@@ -17,6 +17,7 @@ import type {
   AdminEmbyMigrationPersonFavorite,
   AdminEmbyMigrationUserLink,
   AdminMetadataReidentifyStart,
+  AdminHexPluginPackagesResponse,
   AdminPlugin,
   AdminPluginConfigImageUpload,
   AdminPluginHealthReport,
@@ -301,6 +302,45 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
     return this.request<{ operationId: string; jobs: Array<Record<string, unknown>> }>(
       `/api/v1/admin/plugins/${encodeURIComponent(pluginId)}/run`,
       { method: "POST" },
+    );
+  }
+
+  adminHexPluginPackages() {
+    return this.request<AdminHexPluginPackagesResponse>("/api/hex/plugins/packages");
+  }
+
+  installAdminHexPlugin(pluginId: string) {
+    return this.request<{ ok: boolean; id: string; installed: boolean; enabled: boolean }>(
+      `/api/hex/plugins/packages/${encodeURIComponent(pluginId)}/install`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  updateAdminHexPluginEnabled(pluginId: string, enabled: boolean) {
+    return this.request<{ ok: boolean; id: string; enabled: boolean; configured: boolean }>(
+      `/api/hex/plugins/packages/${encodeURIComponent(pluginId)}/enabled`,
+      { method: "PUT", body: JSON.stringify({ enabled }) },
+    );
+  }
+
+  uninstallAdminHexPlugin(
+    pluginId: string,
+    options?: { deleteInstances?: boolean; deleteState?: boolean },
+  ) {
+    const params = new URLSearchParams();
+    if (options?.deleteInstances) params.set("delete_instances", "true");
+    if (options?.deleteState) params.set("delete_state", "true");
+    const qs = params.toString();
+    return this.request<{ ok: boolean; deleted_id: string; deleted_instance_count?: number }>(
+      `/api/hex/plugins/packages/${encodeURIComponent(pluginId)}${qs ? `?${qs}` : ""}`,
+      { method: "DELETE" },
+    );
+  }
+
+  upgradeAdminHexPlugin(pluginId: string) {
+    return this.request<Record<string, unknown>>(
+      `/api/hex/plugins/packages/${encodeURIComponent(pluginId)}/upgrade`,
+      { method: "POST", body: JSON.stringify({}) },
     );
   }
 

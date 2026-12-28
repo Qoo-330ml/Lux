@@ -202,3 +202,38 @@ export type AdminPluginConfigImageUpload = {
   contentType: string;
   configured: boolean;
 };
+
+export type AdminHexPluginPackage = {
+  id: string;
+  category: "storage" | "source" | "downloader" | string;
+  display_name: string;
+  name?: string;
+  version: string;
+  api_version?: string;
+  description: string;
+  source: "builtin" | "catalog" | "external" | "override" | string;
+  running: boolean;
+  ready: boolean;
+  enabled: boolean;
+  configured: boolean;
+  instance_count: number;
+  active_instance_count: number;
+  installed: boolean;
+  builtin: boolean;
+  removable: boolean;
+  has_builtin_fallback?: boolean;
+  can_upgrade?: boolean;
+  status: string;
+};
+
+export type AdminHexPluginPackagesResponse = {
+  packages: AdminHexPluginPackage[];
+  supports_external_install?: boolean;
+  mode?: string;
+  host?: {
+    platform?: string;
+    os?: string;
+    arch?: string;
+    install_enabled?: boolean;
+  } | null;
+};

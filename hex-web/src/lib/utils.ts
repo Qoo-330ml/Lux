@@ -108,8 +108,9 @@ export function hexRoute(path: string): string {
     const t = params.get("tab")
     if (t === "packages" || t === "plugins") {
       const next = new URLSearchParams(params)
-      next.set("tab", "hex")
-      return `/admin/plugins?${next.toString()}`
+      next.delete("tab")
+      const qs = next.toString()
+      return qs ? `/admin/plugins?${qs}` : "/admin/plugins"
     }
     if (t === "hexpool") {
       const next = new URLSearchParams(params)

@@ -159,7 +159,7 @@ export function writeStoredCsrfToken(value: string | null) {
   }
 }
 
-function readCsrfToken(): string {
+export function readCsrfToken(): string {
   return readStoredCsrfToken() || readCookie(csrfCookie) || inMemoryCsrfToken;
 }
 
@@ -230,13 +230,15 @@ export class LuxApiTransport {
 
   private async throwApiError(response: Response, preReadBody?: ApiErrorBody): Promise<never> {
     const body = preReadBody ?? (await readJson<ApiErrorBody>(response));
+    const rawError = body && "error" in body ? body.error : undefined;
+    const message = typeof rawError === "string"
+      ? rawError
+      : rawError?.message ?? "请求失败";
     throw new ApiError(
-      body && "error" in body
-        ? body.error?.message ?? "请求失败"
-        : "请求失败",
+      message,
       {
-        code: body && "error" in body ? body.error?.code : undefined,
-        requestId: body && "error" in body ? body.error?.requestId : undefined,
+        code: typeof rawError === "object" && rawError ? rawError.code : undefined,
+        requestId: typeof rawError === "object" && rawError ? rawError.requestId : undefined,
         status: response.status,
       },
     );

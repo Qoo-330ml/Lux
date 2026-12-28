@@ -170,7 +170,7 @@ export function AdminSettingsPage() {
     if (legacySection === "extensions") {
       const extTab = searchParams.get("extTab");
       if (extTab === "packages" || extTab === "plugins") {
-        return <Navigate to="/admin/plugins?tab=hex" replace />;
+        return <Navigate to="/admin/plugins" replace />;
       }
       return <Navigate to="/admin/discover?tab=sources" replace />;
     }

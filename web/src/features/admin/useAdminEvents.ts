@@ -54,6 +54,7 @@ const queryKeysByScope: Record<Exclude<AdminEventScope, "all">, QueryKey[]> = {
     queryKeys.adminPlugins,
     queryKeys.adminInstalledPlugins,
     queryKeys.adminPluginStore,
+    queryKeys.adminHexPluginPackages,
     queryKeys.adminLibraries,
     queryKeys.adminNotificationProviders,
     queryKeys.adminWebhookDestinations,

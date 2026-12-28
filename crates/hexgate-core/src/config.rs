@@ -1657,12 +1657,201 @@ impl SubscriptionConfig {
     }
 }
 
+/// Core built-in Hexgate plugin IDs pre-installed by default when embedded inside Lux.
+/// All other built-in driver catalog entries appear in the unified Plugin Store for on-demand install.
+pub const EMBEDDED_CORE_BUILTIN_PLUGINS: &[&str] = &["115", "tg", "qbittorrent"];
+
+/// Canonicalize Hexgate plugin type aliases to their primary catalog ID.
+pub fn normalize_plugin_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "p115" | "115" => "115".into(),
+        "guangya" | "guangyapan" => "guangyapan".into(),
+        "aliyun" | "alipan" => "alipan".into(),
+        "pan123" | "123pan" => "123pan".into(),
+        "189" | "cloud189" => "cloud189".into(),
+        "alist" | "openlist" => "openlist".into(),
+        "localfs" | "local" => "local".into(),
+        "nullbr" | "dian115" => "dian115".into(),
+        "telegram" | "tg" => "tg".into(),
+        "rss" | "mikan" | "nyaa" | "dmhy" | "anime" => "anime".into(),
+        "torznab" | "pt" => "pt".into(),
+        "qb" | "qbittorrent" => "qbittorrent".into(),
+        "tr" | "transmission" => "transmission".into(),
+        other => other.to_owned(),
+    }
+}
+
+pub fn is_embedded_core_builtin(plugin_id: &str) -> bool {
+    let norm = normalize_plugin_id(plugin_id);
+    EMBEDDED_CORE_BUILTIN_PLUGINS.contains(&norm.as_str())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginsConfig {
     #[serde(default)]
     pub instances: Vec<PluginInstanceConfig>,
+    /// Embedded Lux mode: optional built-in driver plugins explicitly installed from the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_plugins: Vec<String>,
+    /// Embedded Lux mode: plugin types explicitly disabled by the administrator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_plugins: Vec<String>,
+    /// Embedded Lux mode: optional built-in driver plugins explicitly uninstalled by the administrator
+    /// (prevents auto-reinstalling when dormant instances were kept on uninstall).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uninstalled_plugins: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+impl PluginsConfig {
+    fn contains_plugin_id(list: &[String], plugin_id: &str) -> bool {
+        let norm = normalize_plugin_id(plugin_id);
+        !norm.is_empty() && list.iter().any(|item| normalize_plugin_id(item) == norm)
+    }
+
+    fn insert_plugin_id(list: &mut Vec<String>, plugin_id: &str) {
+        let norm = normalize_plugin_id(plugin_id);
+        if norm.is_empty() {
+            return;
+        }
+        if !Self::contains_plugin_id(list, &norm) {
+            list.push(norm);
+        }
+    }
+
+    fn remove_plugin_id(list: &mut Vec<String>, plugin_id: &str) {
+        let norm = normalize_plugin_id(plugin_id);
+        if norm.is_empty() {
+            return;
+        }
+        list.retain(|item| normalize_plugin_id(item) != norm);
+    }
+
+    pub fn is_plugin_disabled(&self, plugin_id: &str) -> bool {
+        Self::contains_plugin_id(&self.disabled_plugins, plugin_id)
+    }
+
+    pub fn is_plugin_explicitly_installed(&self, plugin_id: &str) -> bool {
+        Self::contains_plugin_id(&self.installed_plugins, plugin_id)
+    }
+
+    pub fn is_plugin_explicitly_uninstalled(&self, plugin_id: &str) -> bool {
+        Self::contains_plugin_id(&self.uninstalled_plugins, plugin_id)
+    }
+
+    /// Install an optional plugin (clears any previous uninstalled marker; does not auto-enable).
+    pub fn mark_plugin_installed(&mut self, plugin_id: &str) {
+        let norm = normalize_plugin_id(plugin_id);
+        if norm.is_empty() {
+            return;
+        }
+        Self::remove_plugin_id(&mut self.uninstalled_plugins, &norm);
+        if !is_embedded_core_builtin(&norm) {
+            Self::insert_plugin_id(&mut self.installed_plugins, &norm);
+        }
+    }
+
+    /// Mark a plugin installed and active (called when user configures/enables an instance).
+    pub fn mark_plugin_activated(&mut self, plugin_id: &str) {
+        self.mark_plugin_installed(plugin_id);
+        Self::remove_plugin_id(&mut self.disabled_plugins, plugin_id);
+    }
+
+    /// Explicitly disable or re-enable a plugin type.
+    pub fn set_plugin_disabled(&mut self, plugin_id: &str, disabled: bool) {
+        if disabled {
+            Self::insert_plugin_id(&mut self.disabled_plugins, plugin_id);
+        } else {
+            Self::remove_plugin_id(&mut self.disabled_plugins, plugin_id);
+        }
+    }
+
+    /// Uninstall an optional plugin (core built-ins are ignored).
+    pub fn mark_plugin_uninstalled(&mut self, plugin_id: &str) {
+        let norm = normalize_plugin_id(plugin_id);
+        if norm.is_empty() || is_embedded_core_builtin(&norm) {
+            return;
+        }
+        Self::remove_plugin_id(&mut self.installed_plugins, &norm);
+        Self::remove_plugin_id(&mut self.disabled_plugins, &norm);
+        Self::insert_plugin_id(&mut self.uninstalled_plugins, &norm);
+    }
+}
+
+impl HexgateConfig {
+    /// Returns `(configured_count, active_count)` for a given Hexgate plugin ID.
+    pub fn count_plugin_configurations(&self, plugin_id: &str) -> (usize, usize) {
+        let norm = normalize_plugin_id(plugin_id);
+        if norm.is_empty() {
+            return (0, 0);
+        }
+        let mut configured = 0usize;
+        let mut active = 0usize;
+
+        if norm == "115" {
+            for acc in self
+                .cookies
+                .main_cookies
+                .iter()
+                .chain(self.cookies.guest_cookies.iter())
+            {
+                if !acc.cookie.trim().is_empty() {
+                    configured += 1;
+                    if acc.enabled {
+                        active += 1;
+                    }
+                }
+            }
+            for acc in &self.open_platform.accounts {
+                if !acc.access_token.trim().is_empty() || !acc.refresh_token.trim().is_empty() {
+                    configured += 1;
+                    if acc.enabled {
+                        active += 1;
+                    }
+                }
+            }
+        }
+
+        for inst in &self.plugins.instances {
+            if normalize_plugin_id(&inst.plugin_type) == norm {
+                configured += 1;
+                if inst.enabled {
+                    active += 1;
+                }
+            }
+        }
+
+        (configured, active)
+    }
+
+    pub fn is_plugin_installed_in_embedded(&self, plugin_id: &str, has_external_pkg: bool) -> bool {
+        let norm = normalize_plugin_id(plugin_id);
+        if norm.is_empty() {
+            return false;
+        }
+        if is_embedded_core_builtin(&norm)
+            || has_external_pkg
+            || self.plugins.is_plugin_explicitly_installed(&norm)
+        {
+            return true;
+        }
+        if self.plugins.is_plugin_explicitly_uninstalled(&norm) {
+            return false;
+        }
+        // Upgrade compatibility: existing configured instances keep the plugin installed.
+        self.count_plugin_configurations(&norm).0 > 0
+    }
+
+    pub fn is_plugin_enabled_in_embedded(&self, plugin_id: &str, has_external_pkg: bool) -> bool {
+        if !self.is_plugin_installed_in_embedded(plugin_id, has_external_pkg) {
+            return false;
+        }
+        if self.plugins.is_plugin_disabled(plugin_id) {
+            return false;
+        }
+        self.count_plugin_configurations(plugin_id).1 > 0
+    }
 }
 
 /// Complete 9-field host-enforced scheduling & routing policy matching Go's `PluginHostPolicy`.

@@ -1,0 +1,309 @@
+// @vitest-environment jsdom
+
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { AdminPluginsPage } from "../src/features/admin/AdminPluginsPage";
+import { hexPluginConfigRoute } from "../src/features/admin/plugins/HexPluginCard";
+import { api } from "../src/lib/api/client";
+import type { AdminHexPluginPackage, AdminPlugin } from "../src/lib/api/types";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function LocationProbe() {
+  const loc = useLocation();
+  return createElement("div", { "data-testid": "route-probe" }, `${loc.pathname}${loc.search}`);
+}
+
+const sampleLuxPlugin: AdminPlugin = {
+  id: "org.lux.tmdb",
+  name: "TMDb 元数据插件",
+  description: "补全影视元数据与海报。",
+  category: "SCRAPER",
+  version: "0.1.14",
+  runtime: "process",
+  capabilities: ["metadata.search"],
+  status: "READY",
+  running: true,
+  lastError: null,
+  installed: true,
+  enabled: true,
+  configured: true,
+  available: true,
+  configurable: true,
+  configFields: [],
+};
+
+function makeHexPkg(overrides: Partial<AdminHexPluginPackage> & { id: string; category: string }): AdminHexPluginPackage {
+  return {
+    name: overrides.id,
+    display_name: overrides.display_name ?? overrides.id,
+    description: overrides.description ?? "",
+    version: "1.0.0",
+    source: "builtin",
+    builtin: true,
+    installed: true,
+    enabled: false,
+    configured: false,
+    status: "unconfigured",
+    removable: false,
+    has_builtin_fallback: false,
+    running: false,
+    instance_count: 0,
+    can_upgrade: false,
+    ...overrides,
+  };
+}
+
+describe("Unified AdminPluginsPage (Lux + Hexgate)", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let hexPackages: AdminHexPluginPackage[];
+
+  beforeEach(() => {
+    hexPackages = [
+      makeHexPkg({
+        id: "115",
+        display_name: "115 网盘",
+        category: "storage",
+        builtin: true,
+        installed: true,
+        enabled: false,
+        configured: false,
+        status: "unconfigured",
+        removable: false,
+        instance_count: 0,
+      }),
+      makeHexPkg({
+        id: "tg",
+        display_name: "Telegram 频道",
+        category: "source",
+        builtin: true,
+        installed: true,
+        enabled: true,
+        configured: true,
+        running: true,
+        status: "running",
+        removable: false,
+        instance_count: 2,
+      }),
+      makeHexPkg({
+        id: "qbittorrent",
+        display_name: "qBittorrent",
+        category: "downloader",
+        builtin: true,
+        installed: true,
+        enabled: false,
+        configured: false,
+        status: "unconfigured",
+        removable: false,
+        instance_count: 0,
+      }),
+      makeHexPkg({
+        id: "webdav",
+        display_name: "WebDAV 网盘",
+        category: "storage",
+        source: "catalog",
+        builtin: false,
+        installed: false,
+        enabled: false,
+        configured: false,
+        status: "not_installed",
+        removable: true,
+        instance_count: 0,
+      }),
+    ];
+
+    vi.spyOn(api, "adminPlugins").mockResolvedValue({ plugins: [sampleLuxPlugin], total: 1 });
+    vi.spyOn(api, "adminInstalledPlugins").mockResolvedValue({ plugins: [sampleLuxPlugin], total: 1 });
+    vi.spyOn(api, "adminPluginStore").mockResolvedValue({
+      urls: ["https://github.com/Qoo-330ml/Lux-plugins"],
+      url: "https://github.com/Qoo-330ml/Lux-plugins",
+      defaultUrl: "https://github.com/Qoo-330ml/Lux-plugins",
+    });
+    vi.spyOn(api, "adminHexPluginPackages").mockImplementation(async () => ({
+      packages: hexPackages,
+      supports_external_install: true,
+      platform: "linux/amd64",
+    }));
+    vi.spyOn(api, "installAdminHexPlugin").mockResolvedValue({
+      ok: true,
+      id: "webdav",
+      installed: true,
+      enabled: false,
+    });
+    vi.spyOn(api, "updateAdminHexPluginEnabled").mockImplementation(async (id, enabled) => ({
+      ok: true,
+      id,
+      enabled,
+      running: enabled,
+    }));
+    vi.spyOn(api, "uninstallAdminHexPlugin").mockResolvedValue({
+      ok: true,
+      id: "webdav",
+      uninstalled: true,
+      deleted_instances: 0,
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    vi.restoreAllMocks();
+  });
+
+  async function renderPage() {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        createElement(
+          QueryClientProvider,
+          { client: queryClient },
+          createElement(
+            MemoryRouter,
+            { initialEntries: ["/admin/plugins"] },
+            createElement(
+              Routes,
+              null,
+              createElement(Route, { path: "/admin/plugins", element: createElement(AdminPluginsPage) }),
+              createElement(Route, { path: "*", element: createElement(LocationProbe) }),
+            ),
+          ),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  it("renders a single merged plugin library without split Media/Cloud top-level tabs and supports category filtering", async () => {
+    await renderPage();
+
+    expect(container.textContent).not.toContain("媒体插件");
+    expect(container.textContent).not.toContain("云盘与源扩展");
+
+    // Store tab shows 1 Lux + 4 Hex = 5 total; Installed tab shows 1 Lux + 3 core Hex = 4 total
+    const viewTabs = Array.from(container.querySelectorAll<HTMLButtonElement>(".lux-admin-plugin-tabs button"));
+    expect(viewTabs[0]?.textContent).toContain("插件商店");
+    expect(viewTabs[0]?.textContent).toContain("5");
+    expect(viewTabs[1]?.textContent).toContain("已安装管理");
+    expect(viewTabs[1]?.textContent).toContain("4");
+
+    // Filter to 网盘存储 -> only 115 + webdav
+    const storageTab = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      .find((btn) => btn.textContent?.includes("网盘存储"));
+    expect(storageTab).toBeTruthy();
+
+    await act(async () => {
+      storageTab?.click();
+    });
+
+    const cards = Array.from(container.querySelectorAll<HTMLElement>(".lux-admin-plugin-card"));
+    expect(cards.map((card) => card.querySelector("h2")?.textContent)).toEqual([
+      "115 网盘",
+      "WebDAV 网盘",
+    ]);
+
+    // Install optional catalog plugin (webdav) directly from unified store
+    const installBtn = container.querySelector<HTMLButtonElement>('button[aria-label="安装 WebDAV 网盘"]');
+    expect(installBtn).not.toBeNull();
+    await act(async () => {
+      installBtn?.click();
+      await Promise.resolve();
+    });
+    expect(api.installAdminHexPlugin).toHaveBeenCalledWith("webdav");
+  });
+
+  it("keeps unconfigured built-ins disabled as 待配置 and allows toggling configured plugins in 已安装管理", async () => {
+    await renderPage();
+
+    const installedTab = container.querySelector<HTMLButtonElement>('[aria-pressed="false"]');
+    await act(async () => {
+      installedTab?.click();
+    });
+
+    // Uninstalled webdav should NOT appear in 已安装管理
+    expect(container.querySelector('[data-plugin-id="webdav"]')).toBeNull();
+
+    // Unconfigured 115 core built-in: disabled switch labeled 待配置, no uninstall button
+    const card115 = container.querySelector<HTMLElement>('[data-plugin-id="115"]');
+    expect(card115).not.toBeNull();
+    expect(card115?.textContent).toContain("内置");
+    expect(card115?.textContent).toContain("待配置");
+    const switch115 = card115?.querySelector<HTMLButtonElement>('button[role="switch"]');
+    expect(switch115?.disabled).toBe(true);
+    expect(switch115?.getAttribute("aria-checked")).toBe("false");
+    expect(card115?.querySelector('button[aria-label="卸载 115 网盘"]')).toBeNull();
+
+    // Configured TG core built-in: enabled switch can be toggled off
+    const cardTg = container.querySelector<HTMLElement>('[data-plugin-id="tg"]');
+    expect(cardTg?.textContent).toContain("已配置 2 项");
+    const switchTg = cardTg?.querySelector<HTMLButtonElement>('button[role="switch"]');
+    expect(switchTg?.disabled).toBe(false);
+    expect(switchTg?.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      switchTg?.click();
+      await Promise.resolve();
+    });
+    expect(api.updateAdminHexPluginEnabled).toHaveBeenCalledWith("tg", false);
+  });
+
+  it("allows uninstalling an optional installed Hexgate plugin via confirmation dialog", async () => {
+    hexPackages = hexPackages.map((pkg) =>
+      pkg.id === "webdav"
+        ? { ...pkg, installed: true, status: "unconfigured" }
+        : pkg,
+    );
+    await renderPage();
+
+    const installedTab = container.querySelector<HTMLButtonElement>('[aria-pressed="false"]');
+    await act(async () => {
+      installedTab?.click();
+    });
+
+    const uninstallTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="卸载 WebDAV 网盘"]');
+    expect(uninstallTrigger).not.toBeNull();
+    await act(async () => {
+      uninstallTrigger?.click();
+    });
+
+    const confirmBtn = document.querySelector<HTMLButtonElement>(".lux-admin-plugin-uninstall-confirm");
+    expect(confirmBtn).not.toBeNull();
+    await act(async () => {
+      confirmBtn?.click();
+      await Promise.resolve();
+    });
+
+    expect(api.uninstallAdminHexPlugin).toHaveBeenCalledWith("webdav", {
+      deleteInstances: false,
+      deleteState: false,
+    });
+  });
+
+  it("routes Hexgate configure actions to their dedicated Lux configuration tabs", async () => {
+    expect(hexPluginConfigRoute({ id: "115", category: "storage" })).toBe("/admin/cloud?tab=115");
+    expect(hexPluginConfigRoute({ id: "webdav", category: "storage" })).toBe("/admin/cloud?tab=storages");
+    expect(hexPluginConfigRoute({ id: "tg", category: "source" })).toBe("/admin/discover?tab=sources");
+    expect(hexPluginConfigRoute({ id: "qbittorrent", category: "downloader" })).toBe("/admin/cloud?tab=downloaders&dlTab=config");
+
+    await renderPage();
+    const config115 = container.querySelector<HTMLButtonElement>('button[aria-label="配置 115 网盘"]');
+    expect(config115).not.toBeNull();
+    await act(async () => {
+      config115?.click();
+    });
+    expect(container.querySelector('[data-testid="route-probe"]')?.textContent).toBe("/admin/cloud?tab=115");
+  });
+});
