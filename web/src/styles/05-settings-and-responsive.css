@@ -450,3 +450,19 @@
 @media (max-width: 720px) {
   .lux-avatar-crop-controls { width: 100%; }
 }
+
+@media (display-mode: standalone) {
+  html,
+  body {
+    overscroll-behavior-y: none;
+  }
+
+  .lux-header,
+  .lux-mobile-tabbar-wrap,
+  .lux-mobile-tab,
+  .lux-mobile-search-orb {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+}

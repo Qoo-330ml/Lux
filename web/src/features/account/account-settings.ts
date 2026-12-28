@@ -104,6 +104,8 @@ export function applyAccountTheme(theme: LuxTheme): void {
     if (favicon) favicon.href = theme === "light" ? "/favicon.svg" : "/favicon-white.svg";
     const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     if (themeColor) themeColor.content = theme === "light" ? "#ffffff" : "#000000";
+    const statusBar = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusBar) statusBar.content = theme === "light" ? "default" : "black-translucent";
   }
 }
 
