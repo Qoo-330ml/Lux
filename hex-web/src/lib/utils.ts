@@ -123,10 +123,10 @@ export function hexRoute(path: string): string {
   }
   if (pathname === "/settings/notify") return withQuery("/admin/notifications", { tab: "cloud" })
   if (pathname === "/settings/general" || pathname === "/settings" || pathname === "/config" || pathname === "/about") {
-    return withQuery("/admin/settings", { tab: "cloud" })
+    return withQuery("/admin/settings")
   }
   if (pathname.startsWith("/settings/")) {
-    return withQuery("/admin/settings", { tab: "cloud" })
+    return withQuery("/admin/settings")
   }
   return withQuery(pathname)
 }

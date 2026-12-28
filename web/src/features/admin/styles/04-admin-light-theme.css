@@ -140,7 +140,10 @@ html[data-lux-theme="light"] .lux-admin-root-form input:not([type="checkbox"]):n
 html[data-lux-theme="light"] .lux-admin-password-row input:not([type="checkbox"]):not([type="radio"]),
 html[data-lux-theme="light"] .lux-admin-input-with-suffix,
 html[data-lux-theme="light"] .lux-admin-settings-form > label > input[type="url"],
+html[data-lux-theme="light"] .lux-admin-settings-form input[type="text"],
 html[data-lux-theme="light"] .lux-admin-settings-form select { color: var(--lux-text); background: var(--lux-bg-pill); }
+
+html[data-lux-theme="light"] .lux-admin-settings-disclosure input[type="text"] { background: var(--lux-canvas-card); }
 
 html[data-lux-theme="light"] .lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus,
 html[data-lux-theme="light"] .lux-admin-form select:focus,

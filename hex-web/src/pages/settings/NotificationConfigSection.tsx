@@ -300,7 +300,7 @@ export function NotificationConfigSection({
             <h4 className="text-sm font-medium">通知请求使用系统代理</h4>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {unified
-                ? "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                ? "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走 Lux「服务器设置 → 网络代理设置」"
                 : "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「系统设置 → 出站 HTTP 代理」"}
             </p>
           </div>

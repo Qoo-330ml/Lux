@@ -284,7 +284,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
           <p className="mt-1.5 text-xs opacity-90">
             请前往{" "}
             <Link to={hexRoute("/settings/general")} className="font-medium underline underline-offset-2">
-              {isUnifiedLuxSpa() ? "服务器设置 · 302 与刮削网络" : "基础与 TMDB"}
+              {isUnifiedLuxSpa() ? "服务器设置" : "基础与 TMDB"}
             </Link>
             {" "}或{" "}
             <Link to={hexRoute("/storage")} className="font-medium underline underline-offset-2">

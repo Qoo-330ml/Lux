@@ -22,7 +22,7 @@ describe("unified Lux × Hexgate SPA routing & API mapping", () => {
     expect(hexRoute("/emby?tab=segments")).toBe("/admin/playback?tab=segments");
     expect(hexRoute("/payments")).toBe("/admin/payments");
     expect(hexRoute("/logs")).toBe("/admin/jobs?tab=hex-logs");
-    expect(hexRoute("/settings/general")).toBe("/admin/settings?tab=cloud");
+    expect(hexRoute("/settings/general")).toBe("/admin/settings");
     expect(hexRoute("/settings/notify")).toBe("/admin/notifications?tab=cloud");
     expect(hexRoute("/settings/extensions")).toBe("/admin/discover?tab=sources");
     expect(hexRoute("/settings/extensions?tab=packages")).toBe("/admin/plugins");

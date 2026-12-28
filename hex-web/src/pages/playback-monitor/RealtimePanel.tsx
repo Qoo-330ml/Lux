@@ -155,7 +155,7 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
                 <div>IP 归属地在线查询使用系统代理</div>
                 <div className="text-xs text-muted-foreground">
                   {unified
-                    ? "默认直连；开启后外部 IP 查询接口走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                    ? "默认直连；开启后外部 IP 查询接口走 Lux「服务器设置 → 网络代理设置」"
                     : "默认直连；开启后外部 IP 查询接口走「系统设置 → 出站 HTTP 代理」"}
                 </div>
               </div>

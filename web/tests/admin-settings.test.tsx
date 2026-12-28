@@ -79,6 +79,14 @@ describe("AdminSettingsPage network proxy", () => {
   beforeEach(() => {
     vi.spyOn(api, "adminSettings").mockResolvedValue(settings);
     vi.spyOn(api, "adminPlugins").mockResolvedValue({ plugins: [] });
+    vi.spyOn(api, "adminHexConfig").mockResolvedValue({
+      data: {
+        system: { webhook_api_key: "", proxy: "http://192.168.1.2:7890/" },
+        organizer: { tmdb_api_key: "", language: "zh-CN" },
+        strm: { tasks: [] },
+      },
+      revision: "rev-1",
+    });
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -602,5 +610,65 @@ describe("AdminSettingsPage network proxy", () => {
 
     expect(update).toHaveBeenCalledWith({ publicBaseUrl: "https://lux.example.com/" });
     expect(container.textContent).toContain("站点公网访问地址已保存并同步到内置 Hexgate");
+  });
+
+  it("merges server settings into a single view without tabs or static service note, and saves advanced Hexgate overrides", async () => {
+    vi.mocked(api.adminHexConfig).mockResolvedValue({
+      data: {
+        system: { webhook_api_key: "hexgate-oldkey", proxy: "http://192.168.1.2:7890/" },
+        organizer: { tmdb_api_key: "tmdb-old", language: "zh-CN" },
+        strm: { tasks: [{ id: "t1" }] },
+      },
+      revision: "rev-42",
+    });
+    const updateHex = vi.spyOn(api, "updateAdminHexConfig").mockResolvedValue({});
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/admin/settings"]}>
+            <AdminSettingsPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(container.querySelector('[role="tablist"]')).toBeNull();
+    expect(container.textContent).not.toContain("302 与刮削网络");
+    expect(container.textContent).not.toContain("服务信息");
+    expect(container.textContent).toContain("高级扩展设置");
+    expect(container.textContent).toContain("回调密钥已配置 · TMDB 独立覆盖");
+
+    const webhookInput = container.querySelector<HTMLInputElement>("input[aria-label='外部回调与分享转存密钥']");
+    const tmdbInput = container.querySelector<HTMLInputElement>("input[aria-label='TMDB API Key 可选覆盖']");
+    expect(webhookInput?.value).toBe("hexgate-oldkey");
+    expect(tmdbInput?.value).toBe("tmdb-old");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(webhookInput, "hexgate-newkey");
+      webhookInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(tmdbInput, "");
+      tmdbInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存高级设置"))
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(updateHex).toHaveBeenCalledWith({
+      revision: "rev-42",
+      data: {
+        system: { webhook_api_key: "hexgate-newkey", proxy: "http://192.168.1.2:7890/" },
+        organizer: { tmdb_api_key: "", language: "zh-CN" },
+        strm: { tasks: [{ id: "t1" }] },
+      },
+    });
+    expect(container.textContent).toContain("高级扩展配置已保存并生效");
   });
 });

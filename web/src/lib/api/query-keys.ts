@@ -166,6 +166,7 @@ export const queryKeys = {
   adminUserInvitations: (status?: string, page = 1) => ["admin", "user-invitations", status ?? "all", page] as const,
   adminLogs: ["admin", "logs"] as const,
   adminSettings: ["admin", "settings"] as const,
+  adminHexConfig: ["admin", "hex-config"] as const,
   adminRegistrationSettings: ["admin", "settings", "registration"] as const,
   adminMailSettings: ["admin", "settings", "mail"] as const,
   adminTranscodingSessions: ["admin", "transcoding", "sessions"] as const,

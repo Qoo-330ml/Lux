@@ -503,6 +503,22 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-settings-form > label > input[type="url"]:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
 
+.lux-admin-settings-form input[type="text"] { min-height: 42px; padding: 0 var(--lux-control-padding-x); border: 1px solid var(--lux-hairline); border-radius: 11px; outline: 0; color: var(--lux-text); background: var(--lux-input-bg); transition: border-color .16s ease, box-shadow .16s ease; }
+
+.lux-admin-settings-form input[type="text"]:focus { border-color: var(--lux-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--lux-accent) 18%, transparent); }
+
+.lux-admin-settings-inline-row { display: flex; align-items: center; gap: 8px; }
+
+.lux-admin-settings-inline-row > input { min-width: 0; flex: 1 1 auto; }
+
+.lux-admin-settings-divider { height: 1px; margin: 22px 0; background: var(--lux-line-soft); }
+
+.lux-admin-settings-subhead { margin: 0 0 14px; color: var(--lux-text); font-size: .92rem; font-weight: 600; }
+
+.lux-admin-settings-disclosure { max-width: 760px; margin-top: 16px; }
+
+.lux-admin-settings-disclosure .lux-disclosure-body { padding-top: 4px; }
+
 .lux-admin-settings-note { max-width: 760px; margin-top: 16px; }
 
 .lux-admin-settings-note p { margin: 0; color: var(--lux-muted); font-size: .8rem; line-height: 1.7; }

@@ -195,7 +195,7 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
         <CardTitle>{embedded ? "刮削与扩展网络" : "网络与刮削接入"}</CardTitle>
         <CardDescription>
           {embedded
-            ? "内嵌模式下系统代理、站点公网地址与可信代理均由 Lux「服务器设置 → 媒体服务」和「用户与权限 → 访问安全」统一接管并实时同步。"
+            ? "内嵌模式下系统代理、站点公网地址与可信代理均由 Lux「服务器设置」和「用户与权限 → 访问安全」统一接管并实时同步。"
             : "配置本机 302 跳转地址、外网访问域名、代理与 TMDB API Key"}
         </CardDescription>
       </CardHeader>

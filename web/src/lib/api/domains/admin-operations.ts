@@ -359,6 +359,23 @@ export class AdminOperationsApiClient extends AdminUsersApiClient {
     });
   }
 
+  adminHexConfig() {
+    return this.request<{
+      data: Record<string, unknown> & {
+        system?: { webhook_api_key?: string; [key: string]: unknown };
+        organizer?: { tmdb_api_key?: string; [key: string]: unknown };
+      };
+      revision?: string;
+    }>("/api/hex/config");
+  }
+
+  updateAdminHexConfig(payload: { data: Record<string, unknown>; revision?: string }) {
+    return this.request<{ reload_error?: string }>("/api/hex/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
   adminRegistrationSettings() {
     return this.request<AdminRegistrationSettings>("/api/v1/admin/settings/registration");
   }

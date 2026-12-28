@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Globe, Save, Server, Settings2 } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Check, RefreshCw, Save, Settings2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Navigate, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
@@ -11,11 +11,7 @@ import type {
   NetworkProxyDiagnostics,
   NetworkProxyProbe,
 } from "../../lib/api/types";
-import { LuxButton, LuxSelectField, LuxSwitch, LuxTextField } from "../../components/ui";
-
-const AdminHexSettingsPanel = lazy(() =>
-  import("../hex/AdminHexSettingsPanel").then(({ AdminHexSettingsPanel }) => ({ default: AdminHexSettingsPanel })),
-);
+import { LuxButton, LuxDisclosure, LuxSelectField, LuxSwitch, LuxTextField } from "../../components/ui";
 
 const emptyNetworkProxy: AdminNetworkProxySettings = {
   configured: false,
@@ -25,15 +21,26 @@ const emptyNetworkProxy: AdminNetworkProxySettings = {
   restartRequired: true,
 };
 
+function generateWebhookApiKey(): string {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  return `hexgate-${Array.from(bytes, (byte) => chars[byte % chars.length]).join("")}`;
+}
+
 export function AdminSettingsPage() {
   const queryClient = useQueryClient();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeScope = searchParams.get("tab") === "cloud" ? "cloud" : "media";
+  const [searchParams] = useSearchParams();
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings() });
   const plugins = useQuery({
     queryKey: queryKeys.adminPlugins,
     queryFn: () => api.adminPlugins(),
     staleTime: 30_000,
+  });
+  const hexConfig = useQuery({
+    queryKey: queryKeys.adminHexConfig,
+    queryFn: () => api.adminHexConfig(),
+    retry: false,
   });
   const [minimumMinutes, setMinimumMinutes] = useState("2");
   const [showMetadataPending, setShowMetadataPending] = useState(true);
@@ -42,15 +49,20 @@ export function AdminSettingsPage() {
   const [loginBackgroundSource, setLoginBackgroundSource] = useState<LoginBackgroundSource>("STATIC");
   const [proxyUrl, setProxyUrl] = useState("");
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
+  const [webhookApiKey, setWebhookApiKey] = useState("");
+  const [tmdbApiKeyOverride, setTmdbApiKeyOverride] = useState("");
   const [saved, setSaved] = useState(false);
   const [loginBackgroundSaved, setLoginBackgroundSaved] = useState(false);
   const [proxySaved, setProxySaved] = useState(false);
   const [publicBaseUrlSaved, setPublicBaseUrlSaved] = useState(false);
+  const [hexAdvancedSaved, setHexAdvancedSaved] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(() => searchParams.get("tab") === "cloud");
   const [proxyDiagnostics, setProxyDiagnostics] = useState<NetworkProxyDiagnostics | null>(null);
   const playbackDirtyRef = useRef(false);
   const loginBackgroundDirtyRef = useRef(false);
   const proxyDirtyRef = useRef(false);
   const publicBaseUrlDirtyRef = useRef(false);
+  const hexAdvancedDirtyRef = useRef(false);
 
   useEffect(() => {
     if (!settings.data) return;
@@ -69,6 +81,13 @@ export function AdminSettingsPage() {
       setPublicBaseUrl(settings.data.publicBaseUrl ?? "");
     }
   }, [settings.data]);
+
+  useEffect(() => {
+    const raw = hexConfig.data?.data;
+    if (!raw || hexAdvancedDirtyRef.current) return;
+    setWebhookApiKey(typeof raw.system?.webhook_api_key === "string" ? raw.system.webhook_api_key : "");
+    setTmdbApiKeyOverride(typeof raw.organizer?.tmdb_api_key === "string" ? raw.organizer.tmdb_api_key : "");
+  }, [hexConfig.data]);
 
   const save = useMutation({
     mutationFn: (minutes: number) => api.updateAdminSettings({
@@ -140,46 +159,72 @@ export function AdminSettingsPage() {
     onError: () => setLoginBackgroundSaved(false),
   });
 
+  const saveHexAdvanced = useMutation({
+    mutationFn: async () => {
+      const latest = await api.adminHexConfig().catch(() => hexConfig.data);
+      if (!latest?.data) {
+        throw new Error("无法读取高级扩展配置，请刷新后重试。");
+      }
+      const nextWebhookKey = webhookApiKey.trim();
+      const nextTmdbKey = tmdbApiKeyOverride.trim();
+      const nextData = {
+        ...latest.data,
+        system: {
+          ...(latest.data.system ?? {}),
+          webhook_api_key: nextWebhookKey,
+        },
+        organizer: {
+          ...(latest.data.organizer ?? {}),
+          tmdb_api_key: nextTmdbKey,
+        },
+      };
+      const result = await api.updateAdminHexConfig({
+        data: nextData,
+        revision: latest.revision,
+      });
+      return {
+        webhookApiKey: nextWebhookKey,
+        tmdbApiKeyOverride: nextTmdbKey,
+        reloadError: result?.reload_error,
+      };
+    },
+    onSuccess: (result) => {
+      hexAdvancedDirtyRef.current = false;
+      setWebhookApiKey(result.webhookApiKey);
+      setTmdbApiKeyOverride(result.tmdbApiKeyOverride);
+      setHexAdvancedSaved(
+        result.reloadError
+          ? `高级扩展配置已保存，但热加载失败：${result.reloadError}`
+          : "高级扩展配置已保存并生效。",
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminHexConfig });
+    },
+    onError: () => setHexAdvancedSaved(null),
+  });
+
   const testProxy = useMutation({
     mutationFn: () => api.testAdminNetworkProxy(proxyUrl.trim() || undefined),
     onSuccess: (data) => setProxyDiagnostics(data),
     onError: () => setProxyDiagnostics(null),
   });
 
-  const switchSettingsScope = (next: "media" | "cloud") => {
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.delete("section");
-    nextParams.delete("hexpool");
-    nextParams.delete("extTab");
-    if (next === "media") {
-      nextParams.delete("tab");
-    } else {
-      nextParams.set("tab", "cloud");
+  const legacySection = searchParams.get("section");
+  if (legacySection === "notify") {
+    return <Navigate to="/admin/notifications?tab=cloud" replace />;
+  }
+  if (legacySection === "hexpool" || searchParams.get("hexpool") === "1") {
+    return <Navigate to="/admin/discover?tab=hexpool" replace />;
+  }
+  if (legacySection === "extensions") {
+    const extTab = searchParams.get("extTab");
+    if (extTab === "packages" || extTab === "plugins") {
+      return <Navigate to="/admin/plugins" replace />;
     }
-    setSearchParams(nextParams, { replace: true });
-  };
-
-  if (activeScope === "cloud") {
-    const legacySection = searchParams.get("section");
-    if (legacySection === "notify") {
-      return <Navigate to="/admin/notifications?tab=cloud" replace />;
-    }
-    if (legacySection === "hexpool" || searchParams.get("hexpool") === "1") {
-      return <Navigate to="/admin/discover?tab=hexpool" replace />;
-    }
-    if (legacySection === "extensions") {
-      const extTab = searchParams.get("extTab");
-      if (extTab === "packages" || extTab === "plugins") {
-        return <Navigate to="/admin/plugins" replace />;
-      }
-      return <Navigate to="/admin/discover?tab=sources" replace />;
-    }
+    return <Navigate to="/admin/discover?tab=sources" replace />;
   }
 
-  if (activeScope === "media") {
-    if (settings.isPending) return <AdminSettingsState label="正在读取服务器设置…" />;
-    if (settings.error) return <AdminSettingsState label={settings.error.message} error />;
-  }
+  if (settings.isPending) return <AdminSettingsState label="正在读取服务器设置…" />;
+  if (settings.error) return <AdminSettingsState label={settings.error.message} error />;
 
   const networkProxy = settings.data?.networkProxy ?? emptyNetworkProxy;
   const loginBackgroundPlugins = (plugins.data?.plugins ?? []).filter((plugin) =>
@@ -195,44 +240,26 @@ export function AdminSettingsPage() {
   const loginBackgroundStatusMessage = loginBackgroundSource === savedLoginBackgroundSource
     ? getLoginBackgroundStatusMessage(settings.data?.loginBackgroundSourceStatus)
     : null;
+  const savedWebhookApiKey = typeof hexConfig.data?.data?.system?.webhook_api_key === "string"
+    ? hexConfig.data.data.system.webhook_api_key.trim()
+    : "";
+  const savedTmdbApiKeyOverride = typeof hexConfig.data?.data?.organizer?.tmdb_api_key === "string"
+    ? hexConfig.data.data.organizer.tmdb_api_key.trim()
+    : "";
+  const hexAdvancedHint = hexConfig.isPending
+    ? "读取中…"
+    : hexConfig.error
+      ? "暂时不可用"
+      : `${savedWebhookApiKey ? "回调密钥已配置" : "回调密钥未配置"} · ${savedTmdbApiKeyOverride ? "TMDB 独立覆盖" : "TMDB 跟随内置插件"}`;
+
   return (
     <div className="lux-admin-page">
       <header className="lux-admin-page-heading">
         <div>
           <h1>服务器设置</h1>
-          <p>调整媒体服务、网络代理、302 跳转地址与 TMDB 刮削等全局配置。</p>
+          <p>调整 API 密钥、播放与登录展示、全局网络与公网访问及高级扩展配置。</p>
         </div>
       </header>
-
-      <div className="lux-admin-hex-switch" role="tablist" aria-label="服务器设置分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeScope === "media"}
-          className={activeScope === "media" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
-          onClick={() => switchSettingsScope("media")}
-        >
-          <Server size={14} aria-hidden="true" />
-          <span>媒体服务</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeScope === "cloud"}
-          className={activeScope === "cloud" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
-          onClick={() => switchSettingsScope("cloud")}
-        >
-          <Globe size={14} aria-hidden="true" />
-          <span>302 与刮削网络</span>
-        </button>
-      </div>
-
-      {activeScope === "cloud" ? (
-        <Suspense fallback={<AdminSettingsState label="正在读取 302 与刮削网络设置…" />}>
-          <AdminHexSettingsPanel />
-        </Suspense>
-      ) : (
-        <>
 
       <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="admin-api-key-heading">
         <AdminApiKeyPanel />
@@ -321,11 +348,13 @@ export function AdminSettingsPage() {
         {saveLoginBackground.error ? <p className="lux-error-copy" role="alert">{saveLoginBackground.error.message}</p> : null}
       </section>
 
-      <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="network-proxy-heading">
+      <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="network-access-heading">
         <div className="lux-admin-panel-heading">
-          <div><h2 id="network-proxy-heading">网络代理设置</h2></div>
+          <div><h2 id="network-access-heading">网络与公网访问</h2></div>
         </div>
+
         <div className="lux-admin-settings-form">
+          <h3 id="network-proxy-heading" className="lux-admin-settings-subhead">网络代理设置</h3>
           <label>
             <span>代理地址</span>
             <small>支持 HTTP、HTTPS、SOCKS4、SOCKS4A、SOCKS5 和 SOCKS5H，例如 http://192.168.1.2:7890。此处为全站唯一代理配置，内置 Hexgate 刮削、订阅、通知与网盘插件将自动同步复用。</small>
@@ -364,13 +393,11 @@ export function AdminSettingsPage() {
         {saveProxy.error ? <p className="lux-error-copy" role="alert">{saveProxy.error.message}</p> : null}
         {testProxy.error ? <p className="lux-error-copy" role="alert">{testProxy.error.message}</p> : null}
         {proxyDiagnostics ? <NetworkProxyDiagnosticsView diagnostics={proxyDiagnostics} /> : null}
-      </section>
 
-      <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="public-base-url-heading">
-        <div className="lux-admin-panel-heading">
-          <div><h2 id="public-base-url-heading">站点公网访问地址</h2></div>
-        </div>
+        <div className="lux-admin-settings-divider" role="separator" />
+
         <div className="lux-admin-settings-form">
+          <h3 id="public-base-url-heading" className="lux-admin-settings-subhead">站点公网访问地址</h3>
           <label>
             <span>公网地址（可选）</span>
             <small>用于生成企业微信回调、分享转存接口、支付回调与外链地址，内置 Hexgate 会自动继承；留空时将回退到「注册与邮件」中的 SMTP 站点地址。</small>
@@ -398,12 +425,86 @@ export function AdminSettingsPage() {
         {savePublicBaseUrl.error ? <p className="lux-error-copy" role="alert">{savePublicBaseUrl.error.message}</p> : null}
       </section>
 
-      <section className="lux-admin-panel lux-admin-settings-note">
-        <div className="lux-admin-panel-heading"><div><h2>服务信息</h2></div></div>
-        <p>媒体扫描、元数据任务和数据库健康状态可在控制台的对应页面查看。Lux Web 与管理 API 使用同源会话和 CSRF 保护。</p>
-      </section>
-        </>
-      )}
+      <LuxDisclosure
+        className="lux-admin-settings-disclosure"
+        summary="高级扩展设置"
+        hint={hexAdvancedHint}
+        open={advancedOpen}
+        onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+      >
+        {hexConfig.isPending ? (
+          <p className="lux-network-proxy-status" role="status">正在读取高级扩展设置…</p>
+        ) : hexConfig.error ? (
+          <p className="lux-error-copy" role="alert">高级扩展设置暂时无法读取：{hexConfig.error.message}</p>
+        ) : (
+          <div className="lux-admin-settings-form">
+            <label>
+              <span>外部回调 / 分享转存密钥</span>
+              <small>用于分享转存、企业微信回调等内置 Hexgate 外部自动化入口鉴权（与上方共享管理员 API Key 独立）。</small>
+              <div className="lux-admin-settings-inline-row">
+                <LuxTextField
+                  type="text"
+                  aria-label="外部回调与分享转存密钥"
+                  autoComplete="off"
+                  placeholder="留空则禁用需要密钥的外部回调接口"
+                  value={webhookApiKey}
+                  onChange={(event) => {
+                    hexAdvancedDirtyRef.current = true;
+                    setHexAdvancedSaved(null);
+                    saveHexAdvanced.reset();
+                    setWebhookApiKey(event.target.value);
+                  }}
+                />
+                <LuxButton
+                  tone="secondary"
+                  size="compact"
+                  type="button"
+                  onClick={() => {
+                    hexAdvancedDirtyRef.current = true;
+                    setHexAdvancedSaved(null);
+                    saveHexAdvanced.reset();
+                    setWebhookApiKey(generateWebhookApiKey());
+                  }}
+                >
+                  <RefreshCw size={14} /> 生成
+                </LuxButton>
+              </div>
+            </label>
+
+            <label>
+              <span>TMDB API Key（可选覆盖）</span>
+              <small>默认自动复用 Lux 内置 TMDB 刮削插件密钥、语言/地区与缓存；仅需为整理与订阅指定独立密钥时填写。</small>
+              <LuxTextField
+                type="text"
+                aria-label="TMDB API Key 可选覆盖"
+                autoComplete="off"
+                placeholder="留空自动复用 Lux TMDB 插件的 API Key 与语言/地区设置"
+                value={tmdbApiKeyOverride}
+                onChange={(event) => {
+                  hexAdvancedDirtyRef.current = true;
+                  setHexAdvancedSaved(null);
+                  saveHexAdvanced.reset();
+                  setTmdbApiKeyOverride(event.target.value);
+                }}
+              />
+            </label>
+
+            <div className="lux-network-proxy-actions">
+              <LuxButton
+                tone="primary"
+                className="lux-settings-save"
+                type="button"
+                disabled={saveHexAdvanced.isPending}
+                onClick={() => saveHexAdvanced.mutate()}
+              >
+                <Save size={16} /> {saveHexAdvanced.isPending ? "保存中…" : "保存高级设置"}
+              </LuxButton>
+            </div>
+            {hexAdvancedSaved ? <p className="lux-settings-saved"><Check size={15} /> {hexAdvancedSaved}</p> : null}
+            {saveHexAdvanced.error ? <p className="lux-error-copy" role="alert">{saveHexAdvanced.error.message}</p> : null}
+          </div>
+        )}
+      </LuxDisclosure>
     </div>
   );
 }

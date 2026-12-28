@@ -159,7 +159,7 @@ export function DownloaderEditDialog({
                 <div className="text-xs font-medium text-foreground">使用系统代理</div>
                 <div className="text-[11px] text-muted-foreground">
                   {isUnifiedLuxSpa()
-                    ? "默认直连；开启后连接该下载器时走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                    ? "默认直连；开启后连接该下载器时走 Lux「服务器设置 → 网络代理设置」"
                     : "默认直连；开启后连接该下载器时走「系统设置 → 出站 HTTP 代理」"}
                 </div>
               </div>

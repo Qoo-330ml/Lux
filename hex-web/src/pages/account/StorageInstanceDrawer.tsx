@@ -318,7 +318,7 @@ export default function StorageInstanceDrawer({
                     <div className="text-xs font-semibold text-foreground">使用系统代理</div>
                     <div className="text-[11px] text-muted-foreground">
                       {isUnifiedLuxSpa()
-                        ? "默认直连；开启后该存储插件请求走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                        ? "默认直连；开启后该存储插件请求走 Lux「服务器设置 → 网络代理设置」"
                         : "默认直连；开启后该存储插件请求走「系统设置 → 出站 HTTP 代理」"}
                     </div>
                   </div>

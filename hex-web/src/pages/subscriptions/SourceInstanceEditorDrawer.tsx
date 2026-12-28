@@ -478,7 +478,7 @@ export default function SourceInstanceEditorDrawer({
               <div className="font-medium text-foreground">使用系统代理</div>
               <div className="text-[11px] text-muted-foreground">
                 {isUnifiedLuxSpa()
-                  ? "默认直连；开启后该资源源走 Lux「服务器设置 → 媒体服务 → 网络代理设置」（若填写了独立代理地址则优先使用独立代理）"
+                  ? "默认直连；开启后该资源源走 Lux「服务器设置 → 网络代理设置」（若填写了独立代理地址则优先使用独立代理）"
                   : "默认直连；开启后该资源源走「系统设置 → 出站 HTTP 代理」（若填写了独立代理地址则优先使用独立代理）"}
               </div>
             </div>
