@@ -385,6 +385,7 @@ export interface ConfigData {
   system: {
     host: string
     public_host: string
+    playback_port: number
     proxy: string
     trusted_proxies: string[]
     webhook_api_key: string
@@ -505,6 +506,21 @@ export function isStoragePluginInstance(inst: Pick<PluginInstance, "category" | 
   return !NON_STORAGE_PLUGIN_TYPES.has(t)
 }
 
+export const DEFAULT_PLAYBACK_PORT = 2083
+
+export function normalizePortValue(raw: unknown): number {
+  const num = Number(raw)
+  if (Number.isInteger(num) && num >= 1 && num <= 65535) {
+    return num
+  }
+  return 0
+}
+
+export function effectivePlaybackPort(config?: { system?: { playback_port?: number } }): number {
+  const port = normalizePortValue(config?.system?.playback_port)
+  return port > 0 ? port : DEFAULT_PLAYBACK_PORT
+}
+
 const defaultStrmTask: StrmTask = {
   name: "",
   enabled: true,
@@ -516,7 +532,7 @@ const defaultStrmTask: StrmTask = {
   output_dir: "",
   strm_format: "pickcode",
   media_type: "auto",
-  redirect_port: 2083,
+  redirect_port: 0,
   download_metadata: false,
   hexpool_exclude: false,
 }
@@ -616,6 +632,7 @@ export const defaultConfig: ConfigData = {
   system: {
     host: "",
     public_host: "",
+    playback_port: 0,
     proxy: "",
     trusted_proxies: [],
     webhook_api_key: "",
@@ -815,6 +832,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       ...((data?.system ?? {}) as Record<string, unknown>),
       host: data?.system?.host ?? defaultConfig.system.host,
       public_host: data?.system?.public_host ?? defaultConfig.system.public_host,
+      playback_port: normalizePortValue(data?.system?.playback_port),
       proxy: data?.system?.proxy ?? defaultConfig.system.proxy,
       trusted_proxies: Array.isArray(data?.system?.trusted_proxies)
         ? data.system.trusted_proxies.map(item => String(item).trim()).filter(Boolean)
@@ -892,7 +910,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
           hexpool_exclude: Boolean(task.hexpool_exclude),
           strm_format: task?.strm_format || "pickcode",
           media_type: task?.media_type || "auto",
-          redirect_port: task?.redirect_port || 2083,
+          redirect_port: normalizePortValue(task?.redirect_port),
           cron_expr: task?.cron_expr || "0 */6 * * *",
         }
       }) ?? [],

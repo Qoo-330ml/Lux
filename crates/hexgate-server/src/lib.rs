@@ -87,6 +87,252 @@ pub fn resolve_additional_emby_targets(
         .collect()
 }
 
+struct RunningPrimaryPlaybackListener {
+    desired_addr: String,
+    bound_addr: std::net::SocketAddr,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+/// Dynamic manager for the primary 302 playback + Emby reverse-proxy listener:
+/// - Supports startup bind (fail-fast) and live hot-reload when `system.playback_port`
+///   or `server.playback_listen_addr` changes via `PUT /api/config`.
+/// - When switching ports, binds the new port first before stopping the old listener
+///   so an already-in-use target port never tears down active playback.
+#[derive(Clone)]
+pub struct PrimaryPlaybackListenerManager {
+    state: AppState,
+    active: Arc<tokio::sync::Mutex<Option<RunningPrimaryPlaybackListener>>>,
+}
+
+impl PrimaryPlaybackListenerManager {
+    pub fn new(state: AppState) -> Self {
+        Self {
+            state,
+            active: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    pub async fn active_port(&self) -> Option<u16> {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| r.bound_addr.port())
+    }
+
+    pub async fn bind_initial(&self, desired_addr: Option<String>) -> Result<Option<u16>> {
+        let Some(addr) = desired_addr else {
+            return Ok(None);
+        };
+        let listener = TcpListener::bind(&addr).await?;
+        let bound_addr = listener.local_addr()?;
+        let port = bound_addr.port();
+        info!(
+            playback_addr = %bound_addr,
+            "hexgate-rs isolated 302 playback + Emby proxy listener started"
+        );
+        let running = self.spawn_listener(addr, listener, bound_addr);
+        *self.active.lock().await = Some(running);
+        Ok(Some(port))
+    }
+
+    fn spawn_listener(
+        &self,
+        desired_addr: String,
+        listener: TcpListener,
+        bound_addr: std::net::SocketAddr,
+    ) -> RunningPrimaryPlaybackListener {
+        let playback_app = build_playback_router(self.state.clone());
+        let (local_shutdown_tx, local_shutdown_rx) = tokio::sync::watch::channel(false);
+        let global_shutdown_rx = self.state.shutdown_rx();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                playback_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = wait_for_shutdown_watch(local_shutdown_rx) => {},
+                    _ = wait_for_shutdown_watch(global_shutdown_rx) => {},
+                }
+            })
+            .await;
+        });
+        RunningPrimaryPlaybackListener {
+            desired_addr,
+            bound_addr,
+            shutdown_tx: local_shutdown_tx,
+            task,
+        }
+    }
+
+    pub async fn reconcile(&self, desired_addr: Option<String>) -> Option<u16> {
+        let mut active = self.active.lock().await;
+        let current_desired = active.as_ref().map(|r| r.desired_addr.clone());
+        if current_desired == desired_addr {
+            return active.as_ref().map(|r| r.bound_addr.port());
+        }
+
+        let Some(new_addr) = desired_addr else {
+            if let Some(old) = active.take() {
+                Self::stop_running(old, Duration::from_secs(2)).await;
+            }
+            return None;
+        };
+
+        // If the bind host changes on the exact same port, stop old first so bind succeeds;
+        // otherwise bind new port first so a busy target port preserves the active listener.
+        let same_port = active
+            .as_ref()
+            .is_some_and(|r| extract_port_from_addr(&new_addr) == Some(r.bound_addr.port()));
+        let stopped_old = if same_port {
+            if let Some(old) = active.take() {
+                Self::stop_running(old, Duration::from_secs(2)).await;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        match TcpListener::bind(&new_addr).await {
+            Ok(listener) => {
+                let bound_addr = match listener.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        warn!(
+                            playback_addr = %new_addr,
+                            error = %e,
+                            "failed to query bound address for reloaded primary playback listener"
+                        );
+                        return active.as_ref().map(|r| r.bound_addr.port());
+                    }
+                };
+                if !stopped_old && let Some(old) = active.take() {
+                    Self::stop_running(old, Duration::from_secs(2)).await;
+                }
+                info!(
+                    playback_addr = %bound_addr,
+                    "hexgate-rs primary 302 playback + Emby proxy listener reloaded"
+                );
+                let port = bound_addr.port();
+                *active = Some(self.spawn_listener(new_addr, listener, bound_addr));
+                Some(port)
+            }
+            Err(e) => {
+                warn!(
+                    playback_addr = %new_addr,
+                    error = %e,
+                    "failed to bind reloaded primary 302 playback listener; keeping previous listener"
+                );
+                active.as_ref().map(|r| r.bound_addr.port())
+            }
+        }
+    }
+
+    async fn stop_running(running: RunningPrimaryPlaybackListener, drain_timeout: Duration) {
+        let _ = running.shutdown_tx.send(true);
+        let mut task = running.task;
+        if tokio::time::timeout(drain_timeout, &mut task)
+            .await
+            .is_err()
+        {
+            warn!(
+                playback_addr = %running.bound_addr,
+                timeout_secs = drain_timeout.as_secs_f64(),
+                "primary playback listener did not drain within timeout; aborting task"
+            );
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut task).await;
+        } else {
+            info!(
+                playback_addr = %running.bound_addr,
+                "hexgate-rs primary 302 playback listener stopped"
+            );
+        }
+    }
+
+    pub async fn shutdown_with_timeout(&self, drain_timeout: Duration) {
+        let running = self.active.lock().await.take();
+        if let Some(running) = running {
+            Self::stop_running(running, drain_timeout).await;
+        }
+    }
+}
+
+/// Resolve the primary 302 playback bind address from env + config:
+/// 1. `HEXGATE_PLAYBACK_ADDR` env var (empty/`off`/`none`/`disabled`/`false` disables listener)
+/// 2. `system.playback_port` (`> 0`, preserving any custom bind host in `server.playback_listen_addr`)
+/// 3. `server.playback_listen_addr` (if non-empty)
+/// 4. Default `0.0.0.0:2083` (unless management port is `2083`)
+pub fn resolve_primary_playback_bind_addr(
+    cfg: &hexgate_core::HexgateConfig,
+    mgmt_listen_addr: &str,
+) -> Option<String> {
+    let mgmt_port = extract_port_from_addr(mgmt_listen_addr);
+    match std::env::var("HEXGATE_PLAYBACK_ADDR") {
+        Ok(env_val) => {
+            let trimmed = env_val.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "off" | "none" | "disabled" | "false"
+                )
+            {
+                None
+            } else {
+                let norm = normalize_bind_addr(trimmed, "0.0.0.0");
+                let same_port = mgmt_port.is_some() && extract_port_from_addr(&norm) == mgmt_port;
+                (norm != mgmt_listen_addr && !same_port).then_some(norm)
+            }
+        }
+        Err(_) => {
+            if cfg.system.playback_port > 0 {
+                let port = cfg.system.playback_port;
+                if mgmt_port == Some(port) {
+                    return None;
+                }
+                let host = extract_bind_host(&cfg.server.playback_listen_addr)
+                    .unwrap_or("0.0.0.0");
+                return Some(format!("{host}:{port}"));
+            }
+            let trimmed = cfg.server.playback_listen_addr.trim();
+            if trimmed.is_empty() {
+                let default_pb = format!("0.0.0.0:{}", hexgate_core::DEFAULT_PLAYBACK_PORT);
+                (mgmt_port != Some(hexgate_core::DEFAULT_PLAYBACK_PORT)).then_some(default_pb)
+            } else if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "none" | "disabled" | "false"
+            ) {
+                None
+            } else {
+                let norm = normalize_bind_addr(trimmed, "0.0.0.0");
+                let same_port = mgmt_port.is_some() && extract_port_from_addr(&norm) == mgmt_port;
+                (norm != mgmt_listen_addr && !same_port).then_some(norm)
+            }
+        }
+    }
+}
+
+fn extract_bind_host(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "off" | "none" | "disabled" | "false") {
+        return None;
+    }
+    if trimmed.starts_with(':') || trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (host, _) = trimmed.rsplit_once(':')?;
+    let host = host.trim();
+    (!host.is_empty()).then_some(host)
+}
+
 struct RunningAdditionalListener {
     server_id: String,
     slot: Arc<parking_lot::RwLock<AdditionalServerBinding>>,
@@ -102,7 +348,7 @@ struct RunningAdditionalListener {
 #[derive(Clone)]
 pub struct AdditionalEmbyListenerManager {
     state: AppState,
-    base_bound_ports: Arc<HashSet<u16>>,
+    base_bound_ports: Arc<parking_lot::RwLock<HashSet<u16>>>,
     bind_host: Arc<String>,
     active: Arc<tokio::sync::Mutex<HashMap<u16, RunningAdditionalListener>>>,
 }
@@ -115,10 +361,14 @@ impl AdditionalEmbyListenerManager {
     ) -> Self {
         Self {
             state,
-            base_bound_ports: Arc::new(base_bound_ports),
+            base_bound_ports: Arc::new(parking_lot::RwLock::new(base_bound_ports)),
             bind_host: Arc::new(bind_host.into()),
             active: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn update_base_bound_ports(&self, base_bound_ports: HashSet<u16>) {
+        *self.base_bound_ports.write() = base_bound_ports;
     }
 
     pub async fn active_ports(&self) -> Vec<u16> {
@@ -129,8 +379,9 @@ impl AdditionalEmbyListenerManager {
     }
 
     pub async fn reconcile(&self, servers: &[EmbyAdditionalServerConfig]) {
+        let base_ports = self.base_bound_ports.read().clone();
         let desired: HashMap<u16, ResolvedAdditionalEmbyTarget> =
-            resolve_additional_emby_targets(servers, &self.base_bound_ports)
+            resolve_additional_emby_targets(servers, &base_ports)
                 .into_iter()
                 .map(|t| (t.port, t))
                 .collect();
@@ -676,14 +927,9 @@ async fn run_server_with_shutdown_timeout<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let (cfg_listen_addr, cfg_playback_addr, additional_servers) = {
-        let cfg = state.config.read();
-        (
-            cfg.server.listen_addr.clone(),
-            cfg.server.playback_listen_addr.clone(),
-            cfg.emby.additional_servers.clone(),
-        )
-    };
+    let initial_cfg = state.config.read().clone();
+    let cfg_listen_addr = initial_cfg.server.listen_addr.clone();
+    let additional_servers = initial_cfg.emby.additional_servers.clone();
 
     let listen_addr = std::env::var("SERVER_PORT")
         .ok()
@@ -699,46 +945,16 @@ where
             }
         });
 
-    let playback_addr: Option<String> = match std::env::var("HEXGATE_PLAYBACK_ADDR") {
-        Ok(env_val) => {
-            let trimmed = env_val.trim();
-            if trimmed.is_empty()
-                || matches!(
-                    trimmed.to_ascii_lowercase().as_str(),
-                    "off" | "none" | "disabled" | "false"
-                )
-            {
-                None
-            } else {
-                let norm = normalize_bind_addr(trimmed, "0.0.0.0");
-                (norm != listen_addr).then_some(norm)
-            }
-        }
-        Err(_) => {
-            let trimmed = cfg_playback_addr.trim();
-            if trimmed.is_empty() {
-                let default_pb = "0.0.0.0:2083".to_owned();
-                (extract_port_from_addr(&listen_addr) != Some(2083)).then_some(default_pb)
-            } else if matches!(
-                trimmed.to_ascii_lowercase().as_str(),
-                "off" | "none" | "disabled" | "false"
-            ) {
-                None
-            } else {
-                let norm = normalize_bind_addr(trimmed, "0.0.0.0");
-                (norm != listen_addr).then_some(norm)
-            }
-        }
-    };
-
     let scheduler_handle = spawn_background_scheduler(state.clone());
     let management_app = build_router(state.clone());
     let listener = TcpListener::bind(&listen_addr).await?;
     let actual_mgmt_addr = listener.local_addr()?;
+    let actual_mgmt_port = actual_mgmt_addr.port();
+    let actual_mgmt_listen_str = actual_mgmt_addr.to_string();
     info!(listen_addr = %actual_mgmt_addr, "hexgate-rs management API + SPA listening");
 
     let mut bound_ports = HashSet::new();
-    bound_ports.insert(actual_mgmt_addr.port());
+    bound_ports.insert(actual_mgmt_port);
 
     let mgmt_shutdown_rx = state.shutdown_rx();
     let mut mgmt_task = tokio::spawn(async move {
@@ -750,37 +966,28 @@ where
         .await
     });
 
-    // Primary playback & Emby reverse-proxy listener (strict P0-03 isolation)
-    let mut playback_task: Option<JoinHandle<()>> = if let Some(pb_addr) = playback_addr {
-        let playback_listener = TcpListener::bind(&pb_addr).await?;
-        let actual_pb = playback_listener.local_addr()?;
-        bound_ports.insert(actual_pb.port());
-        info!(playback_addr = %actual_pb, "hexgate-rs isolated 302 playback + Emby proxy listener started");
-        let playback_app = build_playback_router(state.clone());
-        let shutdown_rx = state.shutdown_rx();
-        Some(tokio::spawn(async move {
-            let _ = axum::serve(
-                playback_listener,
-                playback_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(wait_for_shutdown_watch(shutdown_rx))
-            .await;
-        }))
-    } else {
-        None
-    };
+    // Primary playback & Emby reverse-proxy listener (strict P0-03 isolation + live hot-reload)
+    let playback_addr = resolve_primary_playback_bind_addr(&initial_cfg, &actual_mgmt_listen_str);
+    let playback_manager = PrimaryPlaybackListenerManager::new(state.clone());
+    if let Some(pb_port) = playback_manager.bind_initial(playback_addr.clone()).await? {
+        bound_ports.insert(pb_port);
+    }
 
     // Additional Emby server listeners (`emby.additional_servers`, P1-02 dynamic hot-reload manager)
     let additional_manager =
         AdditionalEmbyListenerManager::new(state.clone(), bound_ports.clone(), "0.0.0.0");
     additional_manager.reconcile(&additional_servers).await;
 
-    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(additional_servers);
+    let (reload_tx, mut reload_rx) =
+        tokio::sync::watch::channel((playback_addr, additional_servers));
+    let reload_mgmt_addr = actual_mgmt_listen_str.clone();
     state.register_additional_emby_reload_hook(Arc::new(
         move |cfg: &hexgate_core::HexgateConfig| {
-            let _ = reload_tx.send(cfg.emby.additional_servers.clone());
+            let next_pb = resolve_primary_playback_bind_addr(cfg, &reload_mgmt_addr);
+            let _ = reload_tx.send((next_pb, cfg.emby.additional_servers.clone()));
         },
     ));
+    let playback_manager_bg = playback_manager.clone();
     let manager_bg = additional_manager.clone();
     let mut manager_shutdown_rx = state.shutdown_rx();
     let mut reload_task = tokio::spawn(async move {
@@ -798,8 +1005,15 @@ where
                     if changed.is_err() || *manager_shutdown_rx.borrow() {
                         break;
                     }
-                    let latest = reload_rx.borrow_and_update().clone();
-                    manager_bg.reconcile(&latest).await;
+                    let (next_pb, latest_servers) = reload_rx.borrow_and_update().clone();
+                    let active_pb_port = playback_manager_bg.reconcile(next_pb).await;
+                    let mut next_base_ports = HashSet::new();
+                    next_base_ports.insert(actual_mgmt_port);
+                    if let Some(p) = active_pb_port {
+                        next_base_ports.insert(p);
+                    }
+                    manager_bg.update_base_bound_ports(next_base_ports);
+                    manager_bg.reconcile(&latest_servers).await;
                 }
             }
         }
@@ -854,18 +1068,8 @@ where
     };
 
     let playback_drain = async {
-        if let Some(mut pb_task) = playback_task.take()
-            && tokio::time::timeout_at(deadline, &mut pb_task)
-                .await
-                .is_err()
-        {
-            warn!(
-                timeout_secs = mgmt_drain_timeout.as_secs_f64(),
-                "playback HTTP server did not drain active connections within timeout; aborting listener task to proceed with cleanup"
-            );
-            pb_task.abort();
-            let _ = tokio::time::timeout(Duration::from_millis(200), &mut pb_task).await;
-        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        playback_manager.shutdown_with_timeout(remaining).await;
     };
 
     let additional_drain = async {
@@ -4432,5 +4636,71 @@ mod tests {
 
         pb_client.abort();
         drop(mgmt_stream);
+    }
+
+    #[tokio::test]
+    async fn primary_playback_listener_manager_hot_reloads_custom_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db_path = dir.path().join("hexgate.db");
+        let db = Database::connect(&db_path).await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+
+        let p1 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let p2 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert_ne!(p1, p2);
+
+        let mut cfg = state.config.read().clone();
+        cfg.server.playback_listen_addr = format!("127.0.0.1:{p1}");
+        cfg.system.playback_port = p1;
+        assert_eq!(
+            resolve_primary_playback_bind_addr(&cfg, "127.0.0.1:2084"),
+            Some(format!("127.0.0.1:{p1}"))
+        );
+
+        let manager = PrimaryPlaybackListenerManager::new(state.clone());
+        let bound1 = manager
+            .bind_initial(Some(format!("127.0.0.1:{p1}")))
+            .await
+            .unwrap();
+        assert_eq!(bound1, Some(p1));
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp1 = http
+            .get(format!("http://127.0.0.1:{p1}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), reqwest::StatusCode::OK);
+
+        // Hot-reload primary playback listener to p2
+        cfg.system.playback_port = p2;
+        let next_addr = resolve_primary_playback_bind_addr(&cfg, "127.0.0.1:2084");
+        assert_eq!(next_addr, Some(format!("127.0.0.1:{p2}")));
+        let bound2 = manager.reconcile(next_addr).await;
+        assert_eq!(bound2, Some(p2));
+
+        let resp2 = http
+            .get(format!("http://127.0.0.1:{p2}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+
+        // Old port p1 should no longer accept connections
+        let old_res = http
+            .get(format!("http://127.0.0.1:{p1}/healthz"))
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await;
+        assert!(old_res.is_err(), "old playback port {p1} should be closed after hot-reload");
+
+        manager.shutdown_with_timeout(Duration::from_secs(2)).await;
     }
 }

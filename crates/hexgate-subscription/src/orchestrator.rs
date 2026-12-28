@@ -1556,6 +1556,34 @@ pub async fn load_wanted_selection_state(
     }
 }
 
+pub async fn load_wanted_selection_states_batch(
+    store: &Store,
+    wanted_ids: &[i64],
+) -> Result<HashMap<i64, WantedSelectionState>> {
+    let mut out = HashMap::new();
+    if wanted_ids.is_empty() {
+        return Ok(out);
+    }
+    let keys: Vec<String> = wanted_ids
+        .iter()
+        .map(|id| format!("wanted:{id}:state"))
+        .collect();
+    let rows = store
+        .list_user_preferences_by_keys(WANTED_STATE_USER_KEY, &keys)
+        .await?;
+    for &id in wanted_ids {
+        let key = format!("wanted:{id}:state");
+        if let Some(row) = rows.get(&key) {
+            let parsed: WantedSelectionState =
+                serde_json::from_str(&row.value_json).unwrap_or_default();
+            if !parsed.is_effectively_empty() {
+                out.insert(id, parsed);
+            }
+        }
+    }
+    Ok(out)
+}
+
 // =============================================================================
 // 4. Full Post-Delivery Closed-Loop Orchestrator
 // =============================================================================

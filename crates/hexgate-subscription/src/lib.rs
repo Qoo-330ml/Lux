@@ -15,9 +15,10 @@ pub mod upgrade;
 
 // Existing public exports (100% backward compatible)
 pub use engine::{
-    compute_expected_units, prioritize_subscriptions_by_watch_activity, CandidateEvalOptions,
-    CandidateEvalReport, EmbyLibraryLookup, EpisodeCap, EpisodeEvidence, EpisodeGap, EpisodeHint,
-    EpisodeSchedule, ExpectedUnit, MediaIdentityMeta, NoopEmbyLibraryLookup, ReconcileReport,
+    compute_expected_units, compute_pending_hints, prioritize_subscriptions_by_watch_activity,
+    CandidateEvalOptions, CandidateEvalReport, EmbyLibraryLookup, EpisodeCap, EpisodeEvidence,
+    EpisodeGap, EpisodeHint, EpisodeSchedule, ExpectedUnit, MediaIdentityMeta,
+    NoopEmbyLibraryLookup, ReconcileReport,
     StoreEmbyShadowLookup, SubscriptionDispatchReport, SubscriptionEngine, SubscriptionGapMeta,
     UnitCandidateDecision, UnitEvalAction, MAX_EPISODE_FLOOR,
 };
@@ -84,7 +85,7 @@ pub use orchestrator::{
     candidate_input_to_resource_row, classify_resource_link, effective_delivery_order,
     episode_claim_scope_key, extract_hexpool_sha1, is_115_storage_provider,
     is_locked_dian115_reference, is_third_party_cloud_share, load_wanted_selection_state,
-    normalize_storage_provider, rank_cloud_first_candidates, route_candidate_delivery,
+    load_wanted_selection_states_batch, normalize_storage_provider, rank_cloud_first_candidates, route_candidate_delivery,
     route_candidate_input, save_wanted_selection_state, select_pt_torrent_files_for_wanted, DeliveryCapabilities,
     DeliveryDispatchRecordInput, DeliveryDispatchRecordResult, DeliveryRoute, LandingCheckResult,
     OfflinePollReport, OfflinePoller, OfflineTaskState, OfflineTaskStatus, OrganizingPollReport,

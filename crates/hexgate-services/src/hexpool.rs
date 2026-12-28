@@ -2177,34 +2177,16 @@ impl HexPoolService {
     }
 
     pub async fn stats(&self) -> Result<HexPoolStats> {
-        let (published_total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM hexpool_published_files")
-                .fetch_one(self.store.pool())
-                .await
-                .map_err(|e| HexError::Other(e.to_string()))?;
-        let (published_enabled,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM hexpool_published_files WHERE enabled = 1 AND user_disabled = 0",
-        )
-        .fetch_one(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-        let (assist_logs,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'assist'",
-        )
-        .fetch_one(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-        let (receive_logs,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'receive'",
-        )
-        .fetch_one(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        let db_stats = self
+            .store
+            .count_hexpool_status_db_stats("")
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(HexPoolStats {
-            published_total,
-            published_enabled,
-            assist_logs,
-            receive_logs,
+            published_total: db_stats.published_total,
+            published_enabled: db_stats.published_enabled,
+            assist_logs: db_stats.assist_logs,
+            receive_logs: db_stats.receive_logs,
         })
     }
 

@@ -11,6 +11,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -30,6 +32,8 @@ use crate::pool::Pool115;
 pub const DEFAULT_GUEST_CLEANUP_LOW_PCT: u32 = 70;
 pub const DEFAULT_GUEST_CLEANUP_HIGH_PCT: u32 = 85;
 pub const DEFAULT_GUEST_CLEANUP_BATCH_SIZE: usize = 100;
+pub const GUEST_CLEANUP_IDLE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+pub const GUEST_CLEANUP_NEAR_WATERMARK_MARGIN_PCT: f64 = 10.0;
 const MAX_GUEST_LEDGER_ENTRIES: usize = 100_000;
 
 /// Single transferred guest file entry persisted in `guest_files.json`
@@ -69,6 +73,7 @@ fn ledger_record_key(driver_name: &str, cloud_path: &str) -> String {
 pub struct GuestFileLedger {
     path: Option<PathBuf>,
     records: Arc<RwLock<HashMap<String, GuestFileRecord>>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl GuestFileLedger {
@@ -77,6 +82,7 @@ impl GuestFileLedger {
         Self {
             path: None,
             records: Arc::new(RwLock::new(HashMap::new())),
+            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -103,6 +109,7 @@ impl GuestFileLedger {
         Ok(Self {
             path: Some(path),
             records: Arc::new(RwLock::new(records)),
+            revision: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -116,6 +123,12 @@ impl GuestFileLedger {
 
     pub fn is_empty(&self) -> bool {
         self.records.read().is_empty()
+    }
+
+    /// Monotonically increasing counter incremented whenever a new transferred guest file is recorded.
+    /// Used by [`GuestCleanupPollTracker`] to wake up idle accounts immediately after a new transfer.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
     }
 
     /// Upsert a transferred guest file record in memory (pruning oldest entries if over capacity).
@@ -140,6 +153,7 @@ impl GuestFileLedger {
         let key = ledger_record_key(&rec.driver_name, &rec.path);
         let mut guard = self.records.write();
         guard.insert(key, rec);
+        self.revision.fetch_add(1, Ordering::Relaxed);
         if guard.len() > MAX_GUEST_LEDGER_ENTRIES {
             let target = MAX_GUEST_LEDGER_ENTRIES * 3 / 4;
             let mut by_age: Vec<(String, i64)> = guard
@@ -525,6 +539,134 @@ pub fn select_oldest_files_to_delete(
         remaining = remaining.saturating_sub(sz);
     }
     selected
+}
+
+#[derive(Debug, Clone)]
+struct GuestPollState {
+    last_checked_at: Instant,
+    last_used_pct: f64,
+    last_ledger_rev: u64,
+    last_high_watermark_pct: u32,
+    keep_active: bool,
+}
+
+/// Adaptive per-account cadence tracker for periodic guest watermark cleanup.
+///
+/// Avoids hammering `GET /files/index_info` every 5 minutes (288 calls/day) on idle guest
+/// accounts whose space usage is safely below `high_watermark_pct - 10%` and that have received
+/// no new transferred files, backing off to 60 minutes (24 calls/day, -92%) while waking up
+/// immediately on the next 5-minute tick whenever a new transfer lands, watermarks change,
+/// usage approaches the watermark, or the prior check triggered cleanup / errored.
+#[derive(Clone, Default)]
+pub struct GuestCleanupPollTracker {
+    states: Arc<RwLock<HashMap<String, GuestPollState>>>,
+}
+
+impl GuestCleanupPollTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        self.states.write().clear();
+    }
+
+    pub fn should_poll(
+        &self,
+        account_key: &str,
+        high_watermark_pct: u32,
+        ledger_rev: u64,
+        force: bool,
+    ) -> bool {
+        self.should_poll_at(
+            account_key,
+            Instant::now(),
+            high_watermark_pct,
+            ledger_rev,
+            force,
+        )
+    }
+
+    pub fn should_poll_at(
+        &self,
+        account_key: &str,
+        now: Instant,
+        high_watermark_pct: u32,
+        ledger_rev: u64,
+        force: bool,
+    ) -> bool {
+        if force {
+            return true;
+        }
+        let norm_key = account_key.trim().to_ascii_lowercase();
+        let guard = self.states.read();
+        let Some(state) = guard.get(&norm_key) else {
+            return true;
+        };
+        if state.keep_active
+            || state.last_ledger_rev != ledger_rev
+            || state.last_high_watermark_pct != high_watermark_pct
+        {
+            return true;
+        }
+        let near_threshold =
+            (high_watermark_pct as f64 - GUEST_CLEANUP_NEAR_WATERMARK_MARGIN_PCT).max(0.0);
+        if state.last_used_pct >= near_threshold {
+            return true;
+        }
+        now.saturating_duration_since(state.last_checked_at) >= GUEST_CLEANUP_IDLE_INTERVAL
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_result(
+        &self,
+        account_key: &str,
+        high_watermark_pct: u32,
+        ledger_rev: u64,
+        used_pct: f64,
+        total_bytes: u64,
+        triggered: bool,
+        had_error: bool,
+    ) {
+        self.record_result_at(
+            account_key,
+            Instant::now(),
+            high_watermark_pct,
+            ledger_rev,
+            used_pct,
+            total_bytes,
+            triggered,
+            had_error,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_result_at(
+        &self,
+        account_key: &str,
+        now: Instant,
+        high_watermark_pct: u32,
+        ledger_rev: u64,
+        used_pct: f64,
+        total_bytes: u64,
+        triggered: bool,
+        had_error: bool,
+    ) {
+        let norm_key = account_key.trim().to_ascii_lowercase();
+        if norm_key.is_empty() {
+            return;
+        }
+        self.states.write().insert(
+            norm_key,
+            GuestPollState {
+                last_checked_at: now,
+                last_used_pct: used_pct,
+                last_ledger_rev: ledger_rev,
+                last_high_watermark_pct: high_watermark_pct,
+                keep_active: triggered || had_error || total_bytes == 0,
+            },
+        );
+    }
 }
 
 /// Space-based high/low watermark cleanup orchestrator for 115 guest accounts.
@@ -1201,5 +1343,74 @@ mod tests {
         let after = GuestFileLedger::load(&ledger_path).unwrap();
         assert_eq!(after.len(), 1);
         assert!(after.get("uid:2001", "/Hexgate秒传缓存/new.mkv").is_some());
+    }
+
+    #[test]
+    fn poll_tracker_throttles_idle_accounts_and_wakes_on_activity_or_near_watermark() {
+        let tracker = GuestCleanupPollTracker::new();
+        let ledger = GuestFileLedger::in_memory();
+        let t0 = Instant::now();
+
+        // 1. First poll after startup always runs.
+        assert!(tracker.should_poll_at("uid:1182480", t0, 85, ledger.revision(), false));
+
+        // 2. Account is at 40% (< 85% - 10% = 75%), no trigger, no error -> backs off to 60m.
+        tracker.record_result_at("uid:1182480", t0, 85, ledger.revision(), 40.0, 1000, false, false);
+        assert!(
+            !tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(300), 85, ledger.revision(), false),
+            "idle account well below watermark must skip 5-minute poll"
+        );
+        assert!(
+            !tracker.should_poll_at(
+                "uid:1182480",
+                t0 + GUEST_CLEANUP_IDLE_INTERVAL - Duration::from_secs(1),
+                85,
+                ledger.revision(),
+                false
+            )
+        );
+        // After 60 minutes, idle account polls again.
+        assert!(tracker.should_poll_at(
+            "uid:1182480",
+            t0 + GUEST_CLEANUP_IDLE_INTERVAL,
+            85,
+            ledger.revision(),
+            false
+        ));
+
+        // 3. Force=true always bypasses idle throttle.
+        assert!(tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(10), 85, ledger.revision(), true));
+
+        // 4. Watermark config change wakes immediately.
+        assert!(tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(300), 80, ledger.revision(), false));
+
+        // 5. New transferred file in GuestFileLedger bumps revision and wakes immediately.
+        let rev_before = ledger.revision();
+        ledger.record(GuestFileRecord {
+            driver_name: "uid:1182480".into(),
+            parent_path: "/Hexgate秒传缓存".into(),
+            path: "/Hexgate秒传缓存/new.mkv".into(),
+            file_id: "f1".into(),
+            name: "new.mkv".into(),
+            size: 123,
+            ..Default::default()
+        });
+        assert_eq!(ledger.revision(), rev_before + 1);
+        assert!(
+            tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(300), 85, ledger.revision(), false),
+            "new ledger transfer must wake idle guest account immediately"
+        );
+
+        // 6. Usage approaching watermark (>= high - 10%, i.e. 76% >= 75%) stays on active 5-min cadence.
+        let t1 = t0 + Duration::from_secs(300);
+        tracker.record_result_at("uid:1182480", t1, 85, ledger.revision(), 76.0, 1000, false, false);
+        assert!(tracker.should_poll_at("uid:1182480", t1 + Duration::from_secs(300), 85, ledger.revision(), false));
+
+        // 7. Prior trigger or error keeps active cadence on next tick.
+        let t2 = t1 + Duration::from_secs(300);
+        tracker.record_result_at("uid:1182480", t2, 85, ledger.revision(), 40.0, 1000, true, false);
+        assert!(tracker.should_poll_at("uid:1182480", t2 + Duration::from_secs(300), 85, ledger.revision(), false));
+        tracker.record_result_at("uid:1182480", t2, 85, ledger.revision(), 0.0, 0, false, true);
+        assert!(tracker.should_poll_at("uid:1182480", t2 + Duration::from_secs(300), 85, ledger.revision(), false));
     }
 }

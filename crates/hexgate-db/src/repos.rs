@@ -1,11 +1,11 @@
 //! High-performance async SQLite repositories with batch transactions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use hexgate_core::{HexError, Result};
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::*;
 use crate::repos_organizer::{normalize_organizer_correction_title, BINDING_GENERATION_GLOBAL_SCOPE};
@@ -1046,6 +1046,33 @@ impl Store {
             .map_err(db_err)
     }
 
+    pub async fn list_media_items_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, MediaItemRow>> {
+        let mut out = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut unique: Vec<i64> = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for chunk in unique.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM media_items WHERE id IN (");
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(")");
+            let rows: Vec<MediaItemRow> = qb
+                .build_query_as()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                out.insert(row.id, row);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn list_wanted_items(
         &self,
         subscription_id: i64,
@@ -1057,6 +1084,40 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    pub async fn list_wanted_items_by_subscription_ids(
+        &self,
+        subscription_ids: &[i64],
+    ) -> Result<HashMap<i64, Vec<SubscriptionWantedItemRow>>> {
+        let mut out: HashMap<i64, Vec<SubscriptionWantedItemRow>> = HashMap::new();
+        if subscription_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut unique: Vec<i64> = subscription_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        for chunk in unique.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM subscription_wanted_items WHERE subscription_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(*id);
+            }
+            sep.push_unseparated(
+                ") ORDER BY subscription_id ASC, season_number ASC, episode_number ASC",
+            );
+            let rows: Vec<SubscriptionWantedItemRow> = qb
+                .build_query_as()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                out.entry(row.subscription_id).or_default().push(row);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn mark_wanted_item_grabbed(
@@ -2287,6 +2348,57 @@ impl Store {
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)
+    }
+
+    pub async fn list_user_preferences_by_user_keys(
+        &self,
+        user_keys: &[&str],
+    ) -> Result<Vec<UserPreferenceRow>> {
+        if user_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM user_preferences WHERE user_key IN (");
+        let mut sep = qb.separated(", ");
+        for key in user_keys {
+            sep.push_bind(*key);
+        }
+        sep.push_unseparated(")");
+        qb.build_query_as()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn list_user_preferences_by_keys(
+        &self,
+        user_key: &str,
+        pref_keys: &[String],
+    ) -> Result<HashMap<String, UserPreferenceRow>> {
+        let mut out = HashMap::new();
+        if pref_keys.is_empty() {
+            return Ok(out);
+        }
+        for chunk in pref_keys.chunks(400) {
+            let mut qb =
+                QueryBuilder::<Sqlite>::new("SELECT * FROM user_preferences WHERE user_key = ");
+            qb.push_bind(user_key);
+            qb.push(" AND pref_key IN (");
+            let mut sep = qb.separated(", ");
+            for key in chunk {
+                sep.push_bind(key.as_str());
+            }
+            sep.push_unseparated(")");
+            let rows: Vec<UserPreferenceRow> = qb
+                .build_query_as()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                out.insert(row.pref_key.clone(), row);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn put_user_preference(

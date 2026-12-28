@@ -851,7 +851,8 @@ fn extract_115_uid_key(cookie: &str) -> Option<String> {
 }
 
 fn extract_points_from_signin(val: &Value) -> i64 {
-    val.pointer("/data/points")
+    val.pointer("/data/points_num")
+        .or_else(|| val.pointer("/data/points"))
         .or_else(|| val.pointer("/data/sign_points"))
         .or_else(|| val.pointer("/points"))
         .and_then(|v| {

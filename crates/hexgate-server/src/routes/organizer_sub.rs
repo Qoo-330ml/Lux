@@ -24,7 +24,7 @@ use hexgate_db::{
     binding_scope_for_strm_task, normalize_organizer_correction_title, DownloadEpisodePlanRow,
     MediaCandidateFilter, MediaItemRow, MediaPipelineJobRow, MediaSeasonRow,
     OrganizerCorrectionRow, OrganizerRecordQuery, ResourceCandidateRow, ShareTransferSnapshotRow,
-    SubscriptionActivityRow, SubscriptionAttemptRow, SubscriptionRuleSetRow,
+    SubscriptionActivityRow, SubscriptionAttemptRow, SubscriptionRow, SubscriptionRuleSetRow,
 };
 use hexgate_organizer::parser::{is_ignored_sample_or_extra, is_video_file};
 use hexgate_organizer::{
@@ -45,12 +45,13 @@ use hexgate_strm::{
     scoped_baseline_task_key_for_task, StrmRunOptions,
 };
 use hexgate_subscription::{
-    build_cloud_offline_batches, candidate_input_to_resource_row, decode_rule_set_row,
-    detect_episode_part_from_title, detect_identity_twins, effective_delivery_order,
-    estimate_import_lead_time, evaluate_rule_set_for_media, evaluate_upgrade,
-    extract_115_share_code, extract_ed2k_info_hash, extract_hexpool_sha1, inspect_resource_links,
-    is_115_storage_provider, is_backfill_release, is_locked_dian115_reference, load_pinned_shares,
-    load_smart_memory, load_wanted_selection_state, match_prepared_identity,
+    build_cloud_offline_batches, candidate_input_to_resource_row, compute_pending_hints,
+    decode_rule_set_row, detect_episode_part_from_title, detect_identity_twins,
+    effective_delivery_order, estimate_import_lead_time, evaluate_rule_set_for_media,
+    evaluate_upgrade, extract_115_share_code, extract_ed2k_info_hash, extract_hexpool_sha1,
+    inspect_resource_links, is_115_storage_provider, is_backfill_release,
+    is_locked_dian115_reference, load_pinned_shares, load_smart_memory,
+    load_wanted_selection_state, load_wanted_selection_states_batch, match_prepared_identity,
     match_share_files_to_wanted_with_satisfied_parts, merge_unique_parts,
     normalize_storage_provider, normalize_title, parse_candidate, pick_rule_set,
     prepare_media_identity, quality_vector, route_candidate_input, save_pinned_shares,
@@ -62,8 +63,8 @@ use hexgate_subscription::{
     PinnedShareWatcher, PostDeliveryOrchestrator, PreparedMediaIdentity, PtTorrentFile,
     QualityPreference, QualitySnapshot, ReleaseFact, RuleScope, RuleSetSpec, ShareCacheManager,
     ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
-    ShareTransferOutcome, ShareTransferRequest, SmartMemoryView, SmartPolicy, UnitEvalAction,
-    DEFAULT_DELIVERY_ORDER,
+    ShareTransferOutcome, ShareTransferRequest, SmartMemoryView, SmartPolicy, SubscriptionGapMeta,
+    UnitEvalAction, WantedSelectionState, DEFAULT_DELIVERY_ORDER,
 };
 use hexgate_upload::TaskKind;
 use serde::Deserialize;
@@ -8607,16 +8608,12 @@ async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Va
     let pinned_shares = load_pinned_shares(&state.store, sub_id)
         .await
         .unwrap_or_default();
-    let episode_hints = state
-        .subscription
-        .pending_episode_hints(sub_id)
-        .await
-        .unwrap_or_default();
     let gap_meta = state
         .subscription
         .load_gap_meta(sub_id)
         .await
         .unwrap_or_default();
+    let episode_hints = compute_pending_hints(&seasons, &gap_meta);
     let ident_meta = state
         .subscription
         .load_subscription_identity_meta(sub_id)
@@ -8682,11 +8679,13 @@ async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Va
     let mut next_expected_import_at: Option<chrono::DateTime<Utc>> = None;
     let mut next_episode: Option<(String, i64, i64, String)> = None;
 
+    let wanted_ids: Vec<i64> = wanted.iter().map(|w| w.id).collect();
+    let sel_by_wanted = load_wanted_selection_states_batch(&state.store, &wanted_ids)
+        .await
+        .unwrap_or_default();
+
     for w in &wanted {
-        let sel = load_wanted_selection_state(&state.store, w.id)
-            .await
-            .ok()
-            .flatten();
+        let sel = sel_by_wanted.get(&w.id).cloned();
         let ep_name = ep_names
             .get(&(w.season_number, w.episode_number))
             .cloned()
@@ -8811,6 +8810,238 @@ async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Va
     Some(obj)
 }
 
+fn lookup_episode_name_in_seasons(
+    seasons: &[MediaSeasonRow],
+    season_number: i64,
+    episode_number: i64,
+) -> String {
+    if season_number < 0 || episode_number <= 0 {
+        return String::new();
+    }
+    let Some(sc) = seasons.iter().find(|s| s.season_number == season_number) else {
+        return String::new();
+    };
+    if sc.episodes_json.trim().is_empty() {
+        return String::new();
+    }
+    serde_json::from_str::<Vec<hexgate_organizer::TmdbSubscriptionEpisode>>(&sc.episodes_json)
+        .ok()
+        .and_then(|eps| {
+            eps.into_iter()
+                .find(|ep| ep.number as i64 == episode_number)
+                .map(|ep| ep.name.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// Fast batch summary hydrator for `GET /api/subscriptions` (constant ~5 SQL queries instead of
+/// N×M serial queries, and omits megabytes of detail-only `wanted_items` / `season_details` JSON).
+async fn hydrate_subscription_summaries(
+    state: &AppState,
+    rows: &[SubscriptionRow],
+    searching_ids: &[i64],
+) -> Vec<Value> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let cfg = state.config_snapshot();
+    let sub_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let media_ids: Vec<i64> = rows.iter().map(|r| r.media_item_id).collect();
+
+    let (media_res, wanted_res, seasons_res, rules_res, prefs_res) = tokio::join!(
+        state.store.list_media_items_by_ids(&media_ids),
+        state.store.list_wanted_items_by_subscription_ids(&sub_ids),
+        state.store.list_media_seasons_by_media_ids(&media_ids),
+        state.store.list_subscription_rule_sets(),
+        state
+            .store
+            .list_user_preferences_by_user_keys(&["__subscription_meta__", "sub_delivery_order"]),
+    );
+
+    let media_by_id = media_res.unwrap_or_default();
+    let wanted_by_sub = wanted_res.unwrap_or_default();
+    let seasons_by_media = seasons_res.unwrap_or_default();
+    let rule_names: HashMap<i64, String> = rules_res
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.id, r.name))
+        .collect();
+
+    let mut sel_by_wanted: HashMap<i64, WantedSelectionState> = HashMap::new();
+    let mut gap_by_sub: HashMap<i64, SubscriptionGapMeta> = HashMap::new();
+    let mut order_by_sub: HashMap<i64, Vec<String>> = HashMap::new();
+
+    for pref in prefs_res.unwrap_or_default() {
+        if pref.user_key == "sub_delivery_order" {
+            if let Ok(sub_id) = pref.pref_key.parse::<i64>()
+                && let Ok(order) = serde_json::from_str::<Vec<String>>(&pref.value_json)
+            {
+                order_by_sub.insert(sub_id, order);
+            }
+            continue;
+        }
+        if pref.user_key == "__subscription_meta__" {
+            if let Some(rest) = pref.pref_key.strip_prefix("wanted:")
+                && let Some(id_str) = rest.strip_suffix(":state")
+                && let Ok(wid) = id_str.parse::<i64>()
+                && let Ok(parsed) = serde_json::from_str::<WantedSelectionState>(&pref.value_json)
+                && !parsed.is_effectively_empty()
+            {
+                sel_by_wanted.insert(wid, parsed);
+            } else if let Some(rest) = pref.pref_key.strip_prefix("sub:")
+                && let Some(id_str) = rest.strip_suffix(":gap_meta")
+                && let Ok(sid) = id_str.parse::<i64>()
+                && let Ok(meta) = serde_json::from_str::<SubscriptionGapMeta>(&pref.value_json)
+            {
+                gap_by_sub.insert(sid, meta);
+            }
+        }
+    }
+
+    let searching_set: HashSet<i64> = searching_ids.iter().copied().collect();
+    let today_str = Utc::now().format("%Y-%m-%d").to_string();
+    let mut items = Vec::with_capacity(rows.len());
+
+    for sub in rows {
+        let media = media_by_id.get(&sub.media_item_id);
+        let wanted = wanted_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
+        let seasons = seasons_by_media
+            .get(&sub.media_item_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let episode_hints = gap_by_sub
+            .get(&sub.id)
+            .map(|meta| compute_pending_hints(seasons, meta))
+            .unwrap_or_default();
+
+        let rule_set_name = sub
+            .rule_set_id
+            .and_then(|rid| rule_names.get(&rid))
+            .cloned()
+            .unwrap_or_default();
+
+        let mut selected_seasons: Vec<i64> = serde_json::from_str::<Vec<i64>>(&sub.seasons_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&s| s >= 0)
+            .collect();
+        selected_seasons.sort_unstable();
+        selected_seasons.dedup();
+
+        let source_ids: Vec<String> = serde_json::from_str::<Vec<String>>(&sub.source_ids_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let sub_order = order_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
+        let delivery_order = effective_delivery_order(sub_order, &cfg.subscription.delivery_order);
+
+        let mut total_units = 0usize;
+        let mut fulfilled_count = 0usize;
+        let mut waiting_units = 0usize;
+        let mut missing_units = 0usize;
+        let mut upgrading_units = 0usize;
+        let mut next_expected_import_at: Option<chrono::DateTime<Utc>> = None;
+        let mut next_episode: Option<(String, i64, i64)> = None;
+
+        for w in wanted {
+            if !w.in_scope || w.status == "skipped" {
+                continue;
+            }
+            let sel = sel_by_wanted.get(&w.id);
+            total_units += 1;
+            if sel.is_some_and(|s| s.upgrade_pending) {
+                upgrading_units += 1;
+            }
+            if matches!(w.status.as_str(), "waiting" | "awaiting_subtitles")
+                && let Some(exp) = sel.and_then(|s| s.expected_import_at)
+                && next_expected_import_at.is_none_or(|cur| exp < cur)
+            {
+                next_expected_import_at = Some(exp);
+            }
+            let air = w.air_date.trim();
+            if w.status != "fulfilled" && !air.is_empty() && air >= today_str.as_str() {
+                let candidate = (air.to_owned(), w.season_number, w.episode_number);
+                let is_earlier = match &next_episode {
+                    None => true,
+                    Some((cur_air, cur_s, cur_e)) => {
+                        candidate.0 < *cur_air
+                            || (candidate.0 == *cur_air
+                                && (candidate.1 < *cur_s
+                                    || (candidate.1 == *cur_s && candidate.2 < *cur_e)))
+                    }
+                };
+                if is_earlier {
+                    next_episode = Some(candidate);
+                }
+            }
+            match w.status.as_str() {
+                "fulfilled" => fulfilled_count += 1,
+                "waiting" | "awaiting_subtitles" => waiting_units += 1,
+                _ => missing_units += 1,
+            }
+        }
+
+        let next_episode_val = next_episode.map(|(air_date, season_number, episode_number)| {
+            let name = lookup_episode_name_in_seasons(seasons, season_number, episode_number);
+            json!({
+                "season_number": season_number,
+                "episode_number": episode_number,
+                "name": name,
+                "air_date": air_date,
+            })
+        });
+
+        let selection_mode = if sub.selection_mode.trim().is_empty() {
+            "smart".to_owned()
+        } else {
+            sub.selection_mode.clone()
+        };
+        let is_searching = searching_set.contains(&sub.id);
+
+        let mut obj = serde_json::to_value(sub).unwrap_or_else(|_| json!({}));
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(m) = media {
+                map.insert("kind".into(), json!(m.kind));
+                map.insert("tmdb_id".into(), json!(m.tmdb_id));
+                map.insert("title".into(), json!(m.title));
+                map.insert("original_title".into(), json!(m.original_title));
+                map.insert("year".into(), json!(m.year));
+                map.insert("poster_path".into(), json!(m.poster_path));
+                map.insert("backdrop_path".into(), json!(m.backdrop_path));
+                map.insert("media_status".into(), json!(m.status));
+                map.insert("release_date".into(), json!(m.release_date));
+            }
+            map.insert("selection_mode".into(), json!(selection_mode));
+            map.insert("rule_set_name".into(), json!(rule_set_name));
+            map.insert("seasons".into(), json!(selected_seasons));
+            map.insert("source_ids".into(), json!(source_ids));
+            map.insert("delivery_order".into(), json!(delivery_order));
+            map.insert("searching".into(), json!(is_searching));
+            map.insert("wanted_count".into(), json!(total_units));
+            map.insert("total_units".into(), json!(total_units));
+            map.insert("fulfilled_count".into(), json!(fulfilled_count));
+            map.insert("fulfilled_units".into(), json!(fulfilled_count));
+            map.insert("waiting_units".into(), json!(waiting_units));
+            map.insert("missing_units".into(), json!(missing_units));
+            map.insert("upgrading_units".into(), json!(upgrading_units));
+            if let Some(exp) = next_expected_import_at {
+                map.insert("next_expected_import_at".into(), json!(exp.to_rfc3339()));
+            }
+            if let Some(ne) = next_episode_val {
+                map.insert("next_episode".into(), ne);
+            }
+            map.insert("episode_hints".into(), json!(episode_hints));
+            map.insert("pending_hints".into(), json!(episode_hints));
+        }
+        items.push(obj);
+    }
+
+    items
+}
+
 #[derive(Deserialize, Default)]
 struct ListSubsQuery {
     #[serde(default)]
@@ -8827,21 +9058,19 @@ async fn list_subscriptions(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let status_filter = q.status.trim().to_ascii_lowercase();
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        if !status_filter.is_empty()
-            && status_filter != "all"
-            && !row.status.eq_ignore_ascii_case(&status_filter)
-        {
-            continue;
-        }
-        if let Some(detail) = hydrate_subscription_detail(&state, row.id).await {
-            items.push(detail);
-        }
-    }
+    let filtered: Vec<SubscriptionRow> = rows
+        .into_iter()
+        .filter(|row| {
+            status_filter.is_empty()
+                || status_filter == "all"
+                || row.status.eq_ignore_ascii_case(&status_filter)
+        })
+        .collect();
+    let searching_ids = state.searching_subscription_ids();
+    let items = hydrate_subscription_summaries(&state, &filtered, &searching_ids).await;
     api_ok(json!({
         "subscriptions": items,
-        "searching_ids": state.searching_subscription_ids(),
+        "searching_ids": searching_ids,
     }))
 }
 
@@ -11891,24 +12120,33 @@ async fn get_subscription_feed_demand(_auth: AdminAuth, State(state): State<AppS
         })
         .collect();
 
-    for sub in subs {
-        let is_active = sub.status.trim().eq_ignore_ascii_case("active");
-        let is_paused = sub.status.trim().eq_ignore_ascii_case("paused");
-        if is_paused || (!is_active && !sub.upgrade_enabled) {
-            continue;
-        }
-        let Some(media) = state
+    let eligible_subs: Vec<SubscriptionRow> = subs
+        .into_iter()
+        .filter(|sub| {
+            let is_active = sub.status.trim().eq_ignore_ascii_case("active");
+            let is_paused = sub.status.trim().eq_ignore_ascii_case("paused");
+            !is_paused && (is_active || sub.upgrade_enabled)
+        })
+        .collect();
+    let eligible_media_ids: Vec<i64> = eligible_subs.iter().map(|s| s.media_item_id).collect();
+    let eligible_sub_ids: Vec<i64> = eligible_subs.iter().map(|s| s.id).collect();
+    let (media_res, wanted_res) = tokio::join!(
+        state.store.list_media_items_by_ids(&eligible_media_ids),
+        state
             .store
-            .get_media_item(sub.media_item_id)
-            .await
-            .ok()
-            .flatten()
-        else {
+            .list_wanted_items_by_subscription_ids(&eligible_sub_ids),
+    );
+    let media_by_id = media_res.unwrap_or_default();
+    let mut wanted_by_sub = wanted_res.unwrap_or_default();
+
+    for sub in eligible_subs {
+        let is_active = sub.status.trim().eq_ignore_ascii_case("active");
+        let Some(media) = media_by_id.get(&sub.media_item_id) else {
             continue;
         };
         participating_sub_count += 1;
 
-        let wanted_rows = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
+        let wanted_rows = wanted_by_sub.remove(&sub.id).unwrap_or_default();
         let in_scope: Vec<_> = wanted_rows.into_iter().filter(|w| w.in_scope).collect();
         let open_wanted: Vec<_> = in_scope
             .iter()
@@ -25908,5 +26146,86 @@ mod tests {
             vec![e01.to_owned(), e02.to_owned()],
             "manual cloud_offline dispatch must split multi-line ed2k before calling 115 driver"
         );
+    }
+
+    #[tokio::test]
+    async fn list_subscriptions_returns_lightweight_summary_without_bloated_detail_arrays() {
+        let (_dir, state, app, tok) = setup().await;
+        let future_air = (Utc::now() + ChronoDuration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+        let media = test_media_row("tv", 991234, "Perf Summary Show", 2026, &future_air);
+        let sub_id = state
+            .subscription
+            .subscribe_media(&media, &[(1, 2)], "115")
+            .await
+            .unwrap();
+        let sub_row = state.store.get_subscription(sub_id).await.unwrap().unwrap();
+        state
+            .store
+            .upsert_media_seasons(
+                sub_row.media_item_id,
+                &[MediaSeasonRow {
+                    id: 0,
+                    media_item_id: sub_row.media_item_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    air_date: future_air.clone(),
+                    episode_count: 2,
+                    episodes_json: serde_json::to_string(&vec![
+                        json!({ "number": 1, "name": "Pilot", "air_date": "2026-01-01" }),
+                        json!({ "number": 2, "name": "Second Ep", "air_date": future_air }),
+                    ])
+                    .unwrap(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(wanted.len(), 2);
+        sqlx::query("UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE id = ?")
+            .bind(wanted[0].id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscription_wanted_items SET air_date = ? WHERE id = ?")
+            .bind(&future_air)
+            .bind(wanted[1].id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        let (st_list, list_res) =
+            call_api(&app, "GET", "/api/subscriptions?status=all", &tok, None).await;
+        assert_eq!(st_list, StatusCode::OK, "list_res={list_res}");
+        let subs = list_res["subscriptions"].as_array().unwrap();
+        assert_eq!(subs.len(), 1);
+        let summary = &subs[0];
+        assert_eq!(summary["id"], sub_id);
+        assert_eq!(summary["title"], "Perf Summary Show");
+        assert_eq!(summary["total_units"], 2);
+        assert_eq!(summary["fulfilled_units"], 1);
+        assert_eq!(summary["missing_units"], 1);
+        assert_eq!(summary["next_episode"]["episode_number"], 2);
+        assert_eq!(summary["next_episode"]["name"], "Second Ep");
+        assert!(summary.get("wanted").is_none());
+        assert!(summary.get("wanted_items").is_none());
+        assert!(summary.get("season_details").is_none());
+        assert!(summary.get("available_seasons").is_none());
+
+        // Detail endpoint still returns full wanted_items + season_details
+        let (st_det, det_res) = call_api(
+            &app,
+            "GET",
+            &format!("/api/subscriptions/{sub_id}"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_det, StatusCode::OK, "det_res={det_res}");
+        assert_eq!(det_res["subscription"]["wanted_items"].as_array().unwrap().len(), 2);
+        assert_eq!(det_res["subscription"]["season_details"].as_array().unwrap().len(), 1);
     }
 }

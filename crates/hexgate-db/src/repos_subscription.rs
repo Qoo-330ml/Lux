@@ -2579,6 +2579,53 @@ impl Store {
         })
     }
 
+    /// Single-pass aggregate for `/api/hexpool/status`, using covering index
+    /// `idx_hexpool_pub_enabled_user_disabled(enabled, user_disabled)` and
+    /// `idx_hexpool_log_dir_created(direction, created_at)` instead of 6 separate scans.
+    pub async fn count_hexpool_status_db_stats(
+        &self,
+        today_start: &str,
+    ) -> Result<HexPoolStatusDbStats> {
+        let (published_total, published_enabled_raw, published_enabled, user_disabled_count): (
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
+            r#"SELECT
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN enabled = 1 AND user_disabled = 0 THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN user_disabled = 1 THEN 1 ELSE 0 END), 0)
+               FROM hexpool_published_files"#,
+        )
+        .fetch_one(self.pool())
+        .await
+        .map_err(db_err)?;
+
+        let (assist_logs, receive_logs, today_assists): (i64, i64, i64) = sqlx::query_as(
+            r#"SELECT
+                 COALESCE(SUM(CASE WHEN direction = 'assist' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN direction = 'receive' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN direction = 'assist' AND created_at >= ? THEN 1 ELSE 0 END), 0)
+               FROM hexpool_transfer_logs"#,
+        )
+        .bind(today_start)
+        .fetch_one(self.pool())
+        .await
+        .map_err(db_err)?;
+
+        Ok(HexPoolStatusDbStats {
+            published_total,
+            published_enabled_raw,
+            published_enabled,
+            user_disabled_count,
+            assist_logs,
+            receive_logs,
+            today_assists,
+        })
+    }
+
     pub async fn insert_hexpool_transfer_log(&self, entry: &HexPoolTransferLogRow) -> Result<i64> {
         let now = now_iso();
         let res = sqlx::query(

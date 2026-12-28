@@ -40,6 +40,43 @@ pub const MAX_DIR_PAGE_LIMIT: usize = 1150;
 pub const DOWNFOLDERS_PER_PAGE: usize = 5000;
 const MD5_SALT: &str = "Qclm8MGWUv59TnrR0XPg";
 const DEFAULT_APP_VER: &str = "30.5.1";
+const APP_VER_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+const APP_VER_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const APP_VER_FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Default)]
+struct AppVerCacheState {
+    ver: Option<String>,
+    fetched_at: Option<std::time::Instant>,
+    failed_at: Option<std::time::Instant>,
+}
+
+impl AppVerCacheState {
+    fn cached_if_fresh(&self, now: std::time::Instant, force: bool) -> Option<&str> {
+        if let (Some(ver), Some(ts)) = (self.ver.as_deref(), self.fetched_at) {
+            let ttl = if force {
+                APP_VER_FORCE_REFRESH_COOLDOWN
+            } else {
+                APP_VER_CACHE_TTL
+            };
+            if now.saturating_duration_since(ts) < ttl {
+                return Some(ver);
+            }
+        }
+        None
+    }
+
+    fn is_in_failure_backoff(&self, now: std::time::Instant) -> bool {
+        self.failed_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) < APP_VER_FAILURE_BACKOFF)
+    }
+}
+
+static GLOBAL_APP_VER_CACHE: RwLock<AppVerCacheState> = RwLock::new(AppVerCacheState {
+    ver: None,
+    fetched_at: None,
+    failed_at: None,
+});
 
 // 115 API endpoints (strictly aligned with Hexgate docs/115-api-reference.md)
 pub const API_LOGIN_CHECK: &str = "https://passportapi.115.com/app/1.0/web/1.0/check/sso";
@@ -104,6 +141,23 @@ pub fn is_deterministic_cookie_failure_code(errno: i64) -> bool {
     matches!(
         errno,
         99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
+    )
+}
+
+/// Synthetic `HexError::Upstream { code, .. }` code returned when `proapi.115.com/android/2.0/user/points_sign`
+/// rejects the current login terminal (e.g. Web `A1` cookie) with an auth error while `cookie_check()`
+/// confirms the Cookie session itself is still valid.
+pub const ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL: i64 = -11599;
+
+/// Returns `true` if `err` indicates that 115's Android `points_sign` endpoint rejected an
+/// incompatible login terminal (such as Web `A1`) for a Cookie whose session is still valid.
+pub fn is_points_sign_unsupported_terminal_error(err: &HexError) -> bool {
+    matches!(
+        err,
+        HexError::Upstream {
+            code: ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL,
+            ..
+        }
     )
 }
 
@@ -520,6 +574,7 @@ pub struct Pan115Client {
     upload_meta: Arc<RwLock<UploadSessionMeta>>,
     app_ver: Arc<RwLock<String>>,
     app_ver_fetched_at: Arc<RwLock<Option<std::time::Instant>>>,
+    app_ver_failed_at: Arc<RwLock<Option<std::time::Instant>>>,
     use_internal_oss: bool,
     account_name: Arc<RwLock<String>>,
     cookie_failure_hook: Arc<RwLock<Option<CookieFailureHook>>>,
@@ -566,6 +621,7 @@ impl Pan115Client {
             upload_meta: Arc::new(RwLock::new(UploadSessionMeta::default())),
             app_ver: Arc::new(RwLock::new(DEFAULT_APP_VER.to_owned())),
             app_ver_fetched_at: Arc::new(RwLock::new(None)),
+            app_ver_failed_at: Arc::new(RwLock::new(None)),
             use_internal_oss: false,
             account_name: Arc::new(RwLock::new(String::new())),
             cookie_failure_hook: Arc::new(RwLock::new(None)),
@@ -625,6 +681,7 @@ impl Pan115Client {
         if !trimmed.is_empty() {
             *self.app_ver.write() = trimmed;
             *self.app_ver_fetched_at.write() = Some(std::time::Instant::now());
+            *self.app_ver_failed_at.write() = None;
         }
     }
 
@@ -677,19 +734,19 @@ impl Pan115Client {
                 message: "115 app version response contained no version_code".into(),
             })?;
         self.set_app_ver(&resolved);
+        if url == API_GET_VERSION {
+            let mut global = GLOBAL_APP_VER_CACHE.write();
+            global.ver = Some(resolved.clone());
+            global.fetched_at = Some(std::time::Instant::now());
+            global.failed_at = None;
+        }
         Ok(resolved)
     }
 
-    /// Ensure `app_ver` is refreshed (24h TTL) before `initupload.php` calls.
+    /// Ensure `app_ver` is refreshed (24h TTL, process-global cache for the default endpoint,
+    /// 15-minute cooldown on forced refresh, and 5-minute failure backoff) before `initupload.php` calls.
     /// Avoids hitting live `appversion.115.com` when a test overrides `upload_init` without overriding `app_version`.
     async fn ensure_latest_app_ver(&self, force: bool) -> String {
-        const APP_VER_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
-        if !force
-            && let Some(ts) = *self.app_ver_fetched_at.read()
-            && ts.elapsed() < APP_VER_CACHE_TTL
-        {
-            return self.app_ver();
-        }
         let (upload_init_ep, app_ver_ep) = {
             let eps = self.endpoints.read();
             (eps.upload_init.clone(), eps.app_version.clone())
@@ -697,9 +754,50 @@ impl Pan115Client {
         if upload_init_ep != API_UPLOAD_INIT && app_ver_ep == API_GET_VERSION {
             return self.app_ver();
         }
+
+        let now = std::time::Instant::now();
+        let ttl = if force {
+            APP_VER_FORCE_REFRESH_COOLDOWN
+        } else {
+            APP_VER_CACHE_TTL
+        };
+        if let Some(ts) = *self.app_ver_fetched_at.read()
+            && now.saturating_duration_since(ts) < ttl
+        {
+            return self.app_ver();
+        }
+
+        let use_global = app_ver_ep == API_GET_VERSION;
+        if use_global {
+            let global = GLOBAL_APP_VER_CACHE.read();
+            if let Some(ver) = global.cached_if_fresh(now, force) {
+                let ver = ver.to_owned();
+                let ts = global.fetched_at;
+                drop(global);
+                *self.app_ver.write() = ver.clone();
+                *self.app_ver_fetched_at.write() = ts;
+                *self.app_ver_failed_at.write() = None;
+                return ver;
+            }
+            if global.is_in_failure_backoff(now) {
+                return self.app_ver();
+            }
+        } else if self
+            .app_ver_failed_at
+            .read()
+            .is_some_and(|ts| now.saturating_duration_since(ts) < APP_VER_FAILURE_BACKOFF)
+        {
+            return self.app_ver();
+        }
+
         match self.fetch_latest_app_ver().await {
             Ok(v) => v,
             Err(e) => {
+                let failed_now = std::time::Instant::now();
+                *self.app_ver_failed_at.write() = Some(failed_now);
+                if use_global {
+                    GLOBAL_APP_VER_CACHE.write().failed_at = Some(failed_now);
+                }
                 tracing::warn!(error = %e, fallback = %self.app_ver(), "failed to fetch latest 115 app version; keeping fallback");
                 self.app_ver()
             }
@@ -2679,7 +2777,27 @@ impl Pan115Client {
         hex::encode(Sha1::digest(raw.as_bytes()))
     }
 
+    /// Return the uppercased terminal/device SSOEnt tag (e.g. `A1`, `R1`, `F1`) of the current cookie.
+    pub fn cookie_sso_ent(&self) -> String {
+        self.cred
+            .read()
+            .as_ref()
+            .and_then(|c| parse_sso_ent_from_uid(&c.uid))
+            .unwrap_or_default()
+    }
+
     /// Perform real 115 daily points check-in (`POST proapi.115.com/android/2.0/user/points_sign`).
+    ///
+    /// Note: 115's Android `proapi` sign-in endpoint rejects Web (`A1`) cookies with
+    /// `errno=99 ("请重新登录")` even when the Cookie session itself is completely valid.
+    /// Therefore, auth errors from `points_sign` are ALWAYS cross-checked via `cookie_check()`
+    /// before triggering protective cookie auto-disable:
+    /// - `cookie_check() == Ok(())`: cookie is healthy; withhold `notify_cookie_failure` and
+    ///   return `ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL`.
+    /// - `cookie_check() == Err(HexError::Auth(_))`: cookie is genuinely invalid (`cookie_check()`
+    ///   already fired `notify_cookie_failure`); propagate the auth error.
+    /// - `cookie_check()` hits a transient network/rate/risk error: withhold `notify_cookie_failure`
+    ///   to avoid disabling a healthy account on transient failures.
     pub async fn points_sign_in(&self) -> Result<Value> {
         let user_id = self.ensure_user_id().await?;
         if user_id <= 0 {
@@ -2692,17 +2810,73 @@ impl Pan115Client {
         headers.insert(ORIGIN, HeaderValue::from_static("https://proapi.115.com"));
         headers.insert(REFERER, HeaderValue::from_static("https://proapi.115.com/"));
         let url = self.endpoints.read().points_sign_in.clone();
-        let resp = self
+        let req = self
             .http
             .post(&url)
             .headers(headers)
-            .form(&[("token", token.as_str()), ("token_time", ts_str.as_str())])
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        self.parse_checked_json_for_client(status, &body)
+            .form(&[("token", token.as_str()), ("token_time", ts_str.as_str())]);
+        let (status, body) = self.send_traced("POST", &url, req).await?;
+
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
+            let err = HexError::Upstream {
+                code: status as i64,
+                message: format!("115 points sign-in returned empty response body (HTTP {status})"),
+            };
+            self.observe_client_error(&err);
+            return Err(err);
+        }
+
+        // Go parity: treat `state=false, errno=0, data.is_sign=1` ("今日已签到") as success.
+        if status < 400
+            && let Ok(raw_json) = serde_json::from_slice::<Value>(&body)
+        {
+            let errno = json_i64(&raw_json, &["errno", "errNo", "errcode", "code"]).unwrap_or(0);
+            let is_sign = raw_json
+                .pointer("/data/is_sign")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .unwrap_or(0);
+            if errno == 0 && is_sign == 1 {
+                return Ok(raw_json);
+            }
+        }
+
+        match Self::parse_checked_json(status, &body) {
+            Ok(json) => Ok(json),
+            Err(err) if matches!(err, HexError::Auth(_)) => match self.cookie_check().await {
+                Ok(()) => {
+                    let ssoent = self.cookie_sso_ent();
+                    let terminal_desc = if ssoent.is_empty() {
+                        "当前登录端".to_owned()
+                    } else {
+                        format!("登录端 {ssoent}")
+                    };
+                    Err(HexError::Upstream {
+                        code: ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL,
+                        message: format!(
+                            "115 签到接口不支持{terminal_desc}（Cookie 仍有效，未停用）；如需自动签到请改用小程序/Android/TV 端 Cookie（上游返回: {err}）"
+                        ),
+                    })
+                }
+                Err(HexError::Auth(_)) => {
+                    // `cookie_check()` already observed the auth error and fired
+                    // `notify_cookie_failure`; return the original points_sign auth error.
+                    Err(err)
+                }
+                Err(transient_err) => Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "115 签到返回鉴权异常但二次校验遇到临时错误，已暂缓停用 Cookie（签到错误: {err}；二次校验: {transient_err}）"
+                    ),
+                }),
+            },
+            Err(err) => {
+                self.observe_client_error(&err);
+                Err(err)
+            }
+        }
     }
 
     // ---- Upload (Rapid SHA-1 + Range Challenge + Aliyun OSS PutObject / Multipart) ----
@@ -2823,6 +2997,48 @@ impl Pan115Client {
         hex::encode(Md5::digest(raw.as_bytes()))
     }
 
+    /// Encode `initupload.php` form body with strictly sorted keys (matching Go `url.Values.Encode()`).
+    ///
+    /// 115's `uplb.115.com/4.0/initupload.php` rejects unsorted form payloads with
+    /// `status=4, statuscode=400, statusmsg="token invalid"`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_upload_init_form(
+        user_id: i64,
+        app_ver: &str,
+        file_name: &str,
+        file_size_str: &str,
+        sha1_hex: &str,
+        target: &str,
+        sig: &str,
+        t_str: &str,
+        token: &str,
+        sign_key: &str,
+        sign_val: &str,
+    ) -> String {
+        let user_id_str = user_id.to_string();
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("appid", "0"),
+            ("appversion", app_ver),
+            ("fileid", sha1_hex),
+            ("filename", file_name),
+            ("filesize", file_size_str),
+            ("sig", sig),
+            ("t", t_str),
+            ("target", target),
+            ("token", token),
+            ("topupload", "true"),
+            ("userid", &user_id_str),
+        ];
+        if !sign_key.is_empty() && !sign_val.is_empty() {
+            pairs.push(("sign_key", sign_key));
+            pairs.push(("sign_val", sign_val));
+        }
+        pairs.sort_by_key(|(k, _)| *k);
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+    }
+
     /// Execute a single-shot 115 v4.0 ECDH-encrypted `initupload.php` call with explicit
     /// `(sign_key, sign_val)` (used by cross-account InstantTransfer `status=7` handshake).
     pub async fn rapid_upload_init_single(
@@ -2862,26 +3078,19 @@ impl Pan115Client {
                 &app_ver,
             );
 
-            let mut pairs = vec![
-                ("appid", "0".to_owned()),
-                ("appversion", app_ver.clone()),
-                ("userid", user_id.to_string()),
-                ("filename", file_name.to_owned()),
-                ("filesize", file_size_str.clone()),
-                ("fileid", sha1_hex.to_owned()),
-                ("target", target.clone()),
-                ("sig", sig.clone()),
-                ("topupload", "true".to_owned()),
-                ("t", t_str),
-                ("token", token),
-            ];
-            if !sign_key.is_empty() && !sign_val.is_empty() {
-                pairs.push(("sign_key", sign_key.to_owned()));
-                pairs.push(("sign_val", sign_val.to_owned()));
-            }
-            let form_encoded = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs)
-                .finish();
+            let form_encoded = Self::encode_upload_init_form(
+                user_id,
+                &app_ver,
+                file_name,
+                &file_size_str,
+                sha1_hex,
+                &target,
+                &sig,
+                &t_str,
+                &token,
+                sign_key,
+                sign_val,
+            );
             let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
 
             let disk_ua = format!("Mozilla/5.0 115disk/{app_ver}");
@@ -2979,26 +3188,19 @@ impl Pan115Client {
                 &app_ver,
             );
 
-            let mut pairs = vec![
-                ("appid", "0".to_owned()),
-                ("appversion", app_ver.clone()),
-                ("userid", user_id.to_string()),
-                ("filename", file_name.to_owned()),
-                ("filesize", file_size_str.clone()),
-                ("fileid", sha1_hex.to_owned()),
-                ("target", target.clone()),
-                ("sig", sig.clone()),
-                ("topupload", "true".to_owned()),
-                ("t", t_str),
-                ("token", token),
-            ];
-            if !sign_key.is_empty() && !sign_val.is_empty() {
-                pairs.push(("sign_key", sign_key.clone()));
-                pairs.push(("sign_val", sign_val.clone()));
-            }
-            let form_encoded = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs)
-                .finish();
+            let form_encoded = Self::encode_upload_init_form(
+                user_id,
+                &app_ver,
+                file_name,
+                &file_size_str,
+                sha1_hex,
+                &target,
+                &sig,
+                &t_str,
+                &token,
+                &sign_key,
+                &sign_val,
+            );
             let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
 
             let disk_ua = format!("Mozilla/5.0 115disk/{app_ver}");
@@ -4137,6 +4339,336 @@ mod tests {
             "expected existed error, got {batch_err:?}"
         );
         assert!(matches!(batch_err, HexError::Upstream { code: 10008, .. }));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn points_sign_in_cross_checks_cookie_and_avoids_false_disable() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let sign_mode = Arc::new(Mutex::new("errno99"));
+        let status_mode = Arc::new(Mutex::new("ok"));
+
+        let sm = sign_mode.clone();
+        let stm = status_mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/android/2.0/user/points_sign",
+                post(move || {
+                    let sm = sm.clone();
+                    async move {
+                        let mode = *sm.lock();
+                        match mode {
+                            "errno99" => (
+                                StatusCode::OK,
+                                r#"{"state":false,"error":"请重新登录","errno":99,"request":"/android/2.0/user/points_sign","data":[]}"#,
+                            ),
+                            "already_signed" => (
+                                StatusCode::OK,
+                                r#"{"state":false,"errno":0,"error":"今日已签到","data":{"is_sign":1,"points_num":0}}"#,
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                r#"{"state":true,"code":0,"data":{"points_num":1,"continuous_day":1}}"#,
+                            ),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/status_check",
+                get(move || {
+                    let stm = stm.clone();
+                    async move {
+                        let mode = *stm.lock();
+                        match mode {
+                            "ok" => (StatusCode::OK, r#"{"state":true}"#),
+                            "expired" => (
+                                StatusCode::OK,
+                                r#"{"state":false,"errno":99,"error":"请重新登录"}"#,
+                            ),
+                            _ => (StatusCode::INTERNAL_SERVER_ERROR, "upstream temporary 500"),
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hh = hook_hits.clone();
+
+        let cli = Pan115Client::from_cookie(
+            "UID=1182480_A1_1797901524; CID=cid_a1; SEID=seid_a1; KID=kid_a1",
+            None,
+        )
+        .unwrap();
+        cli.set_account_name("Qoo小号");
+        cli.set_api_endpoints(ApiEndpoints {
+            points_sign_in: format!("{base}/android/2.0/user/points_sign"),
+            status_check: format!("{base}/status_check"),
+            ..Default::default()
+        });
+        cli.set_cookie_failure_hook(Some(Arc::new(move |_acct, _reason| {
+            hh.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // 1. Healthy Web A1 cookie rejected by proapi points_sign with errno=99 ->
+        //    secondary cookie_check succeeds -> NO cookie failure hook, non-Auth unsupported-terminal error.
+        let err_a1 = cli.points_sign_in().await.unwrap_err();
+        assert!(
+            is_points_sign_unsupported_terminal_error(&err_a1),
+            "expected unsupported-terminal error, got {err_a1:?}"
+        );
+        assert!(!err_a1.is_auth(), "must not be classified as Auth error");
+        assert!(err_a1.to_string().contains("A1"));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            0,
+            "healthy A1 cookie must NOT trigger cookie failure hook"
+        );
+        assert_eq!(cli.debug_snapshot()["auth_failures"], 0);
+
+        // 2. Transient HTTP 500 on secondary cookie_check -> still withhold protective disable.
+        *status_mode.lock() = "transient_500";
+        let err_transient = cli.points_sign_in().await.unwrap_err();
+        assert!(
+            !err_transient.is_auth(),
+            "transient secondary check failure must not return Auth: {err_transient:?}"
+        );
+        assert!(!is_points_sign_unsupported_terminal_error(&err_transient));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            0,
+            "transient check error must NOT trigger cookie failure hook"
+        );
+
+        // 3. Already signed in (`state=false, errno=0, data.is_sign=1`) treated as success.
+        *sign_mode.lock() = "already_signed";
+        let already = cli.points_sign_in().await.unwrap();
+        assert_eq!(already.pointer("/data/is_sign").and_then(Value::as_i64), Some(1));
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Normal sign-in success.
+        *sign_mode.lock() = "ok";
+        let ok_val = cli.points_sign_in().await.unwrap();
+        assert_eq!(ok_val.pointer("/data/points_num").and_then(Value::as_i64), Some(1));
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        // 5. Genuinely expired cookie: points_sign returns errno=99 AND cookie_check fails ->
+        //    MUST still fire cookie failure hook and return Auth error.
+        *sign_mode.lock() = "errno99";
+        *status_mode.lock() = "expired";
+        let err_expired = cli.points_sign_in().await.unwrap_err();
+        assert!(
+            err_expired.is_auth(),
+            "genuinely expired cookie must return Auth error, got {err_expired:?}"
+        );
+        assert!(!is_points_sign_unsupported_terminal_error(&err_expired));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            1,
+            "genuinely expired cookie MUST trigger cookie failure hook"
+        );
+
+        srv.abort();
+    }
+
+    #[test]
+    fn upload_init_form_keys_are_sorted_alphabetically_with_and_without_challenge() {
+        let encoded_no_challenge = Pan115Client::encode_upload_init_form(
+            123456,
+            "39.1.1",
+            "My Movie 2025.mkv",
+            "1048576",
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            "U_1_0",
+            "SIGHEX",
+            "1770000000000",
+            "tokenhex",
+            "",
+            "",
+        );
+        let keys_no_challenge: Vec<&str> = encoded_no_challenge
+            .split('&')
+            .map(|kv| kv.split_once('=').unwrap().0)
+            .collect();
+        assert_eq!(
+            keys_no_challenge,
+            vec![
+                "appid",
+                "appversion",
+                "fileid",
+                "filename",
+                "filesize",
+                "sig",
+                "t",
+                "target",
+                "token",
+                "topupload",
+                "userid",
+            ]
+        );
+        assert!(encoded_no_challenge.contains("filename=My+Movie+2025.mkv"));
+
+        let encoded_with_challenge = Pan115Client::encode_upload_init_form(
+            123456,
+            "39.1.1",
+            "demo.mkv",
+            "1048576",
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            "U_1_0",
+            "SIGHEX",
+            "1770000000000",
+            "tokenhex",
+            "sk_123",
+            "SV_456",
+        );
+        let keys_with_challenge: Vec<&str> = encoded_with_challenge
+            .split('&')
+            .map(|kv| kv.split_once('=').unwrap().0)
+            .collect();
+        assert_eq!(
+            keys_with_challenge,
+            vec![
+                "appid",
+                "appversion",
+                "fileid",
+                "filename",
+                "filesize",
+                "sig",
+                "sign_key",
+                "sign_val",
+                "t",
+                "target",
+                "token",
+                "topupload",
+                "userid",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn app_ver_cache_enforces_force_refresh_cooldown_and_failure_backoff() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Unit-test AppVerCacheState TTL, forced-refresh cooldown, and failure backoff.
+        let t0 = std::time::Instant::now();
+        let state = AppVerCacheState {
+            ver: Some("39.1.1".into()),
+            fetched_at: Some(t0),
+            failed_at: None,
+        };
+        assert_eq!(state.cached_if_fresh(t0 + Duration::from_secs(60), false), Some("39.1.1"));
+        assert_eq!(
+            state.cached_if_fresh(t0 + Duration::from_secs(60), true),
+            Some("39.1.1"),
+            "force refresh within 15m cooldown must reuse cached version"
+        );
+        assert_eq!(
+            state.cached_if_fresh(t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1), true),
+            None,
+            "force refresh after 15m cooldown should allow refetch"
+        );
+        assert_eq!(
+            state.cached_if_fresh(t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1), false),
+            Some("39.1.1"),
+            "non-forced lookup stays valid for 24h"
+        );
+        assert_eq!(
+            state.cached_if_fresh(t0 + APP_VER_CACHE_TTL + Duration::from_secs(1), false),
+            None
+        );
+
+        let failed_state = AppVerCacheState {
+            ver: None,
+            fetched_at: None,
+            failed_at: Some(t0),
+        };
+        assert!(failed_state.is_in_failure_backoff(t0 + Duration::from_secs(60)));
+        assert!(!failed_state.is_in_failure_backoff(t0 + APP_VER_FAILURE_BACKOFF + Duration::from_secs(1)));
+
+        // 2. End-to-end client test: repeated ensure_latest_app_ver(true) within cooldown makes only 1 HTTP request.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let h = hits.clone();
+        let fm = fail_mode.clone();
+
+        let app = Router::new().route(
+            "/api/chrome",
+            get(move || {
+                let h = h.clone();
+                let fm = fm.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if fm.load(Ordering::SeqCst) {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "temporary error")
+                    } else {
+                        (
+                            StatusCode::OK,
+                            r#"{"state":true,"data":{"android":{"version_code":"39.1.1"}}}"#,
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cli = Pan115Client::new(None).unwrap();
+        cli.set_api_endpoints(ApiEndpoints {
+            app_version: format!("{base}/api/chrome"),
+            upload_init: format!("{base}/4.0/initupload.php"),
+            ..Default::default()
+        });
+
+        assert_eq!(cli.ensure_latest_app_ver(false).await, "39.1.1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Forced refresh immediately after (e.g. on status=4) must NOT spam /api/chrome.
+        assert_eq!(cli.ensure_latest_app_ver(true).await, "39.1.1");
+        assert_eq!(cli.ensure_latest_app_ver(true).await, "39.1.1");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "forced app_ver refresh within cooldown must not re-request /api/chrome"
+        );
+
+        // Failure backoff on a fresh client: 2nd attempt within 5m does not re-hit failing endpoint.
+        fail_mode.store(true, Ordering::SeqCst);
+        let cli_fail = Pan115Client::new(None).unwrap();
+        cli_fail.set_api_endpoints(ApiEndpoints {
+            app_version: format!("{base}/api/chrome"),
+            upload_init: format!("{base}/4.0/initupload.php"),
+            ..Default::default()
+        });
+        assert_eq!(cli_fail.ensure_latest_app_ver(false).await, DEFAULT_APP_VER);
+        assert_eq!(cli_fail.ensure_latest_app_ver(false).await, DEFAULT_APP_VER);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "failing appversion endpoint must back off for 5 minutes"
+        );
 
         srv.abort();
     }

@@ -22,6 +22,7 @@ import {
   type ConfigData,
   type StrmTask,
   defaultConfig,
+  effectivePlaybackPort,
   formatCloudDriverDisplayName,
   getErrorMessage,
   hasActiveCloudStorage,
@@ -43,7 +44,7 @@ const defaultStrmTask: StrmTask = {
   output_dir: "",
   strm_format: "pickcode",
   media_type: "auto",
-  redirect_port: 2083,
+  redirect_port: 0,
   download_metadata: false,
   hexpool_exclude: false,
 }
@@ -255,6 +256,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
 
   const editingTask = editingIndex !== null ? config.strm.tasks[editingIndex] ?? null : null
   const defaultOutRoot = config.strm.output_dir || "/strm"
+  const mainPlaybackPort = effectivePlaybackPort(config)
 
   return (
     <div className="space-y-4">
@@ -345,7 +347,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                           {task.cron_expr || "定时"}
                         </Badge>
                       )}
-                      {!inEmbeddedLux && task.redirect_port && task.redirect_port !== 2083 && (
+                      {!inEmbeddedLux && task.redirect_port > 0 && task.redirect_port !== mainPlaybackPort && (
                         <Badge variant="outline" className="font-mono">
                           :{task.redirect_port}
                         </Badge>
@@ -513,7 +515,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
 
             <AdvancedSection
               title="高级选项"
-              summary={`${inEmbeddedLux ? "内置协议 hexgate://" : `端口 ${editingTask.redirect_port || 2083}`} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
+              summary={`${inEmbeddedLux ? "内置协议 hexgate://" : `端口 ${editingTask.redirect_port > 0 ? editingTask.redirect_port : `跟随主端口(${mainPlaybackPort})`}`} · ${editingTask.mode === "overwrite" ? "覆盖" : "跳过"} · ${editingTask.schedule ? "已定时" : "手动"}${editingTask.hexpool_exclude ? " · 不入 HexPool" : ""}`}
               contentClassName="space-y-4"
             >
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -544,15 +546,29 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                   </div>
                 ) : (
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label className="text-xs">302 跳转端口（主 Emby 默认 2083）</Label>
+                    <Label className="text-xs">302 跳转端口（留空跟随主端口 {mainPlaybackPort}）</Label>
                     <Input
                       type="number"
                       min={1}
                       max={65535}
-                      value={editingTask.redirect_port || 2083}
-                      onChange={e => updateTask(editingIndex, "redirect_port", Number(e.target.value) || 2083)}
+                      value={editingTask.redirect_port > 0 ? editingTask.redirect_port : ""}
+                      placeholder={`跟随主端口（当前 ${mainPlaybackPort}）`}
+                      onChange={e => {
+                        const raw = e.target.value.trim()
+                        if (!raw) {
+                          updateTask(editingIndex, "redirect_port", 0)
+                          return
+                        }
+                        const parsed = Math.trunc(Number(raw))
+                        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535) {
+                          updateTask(editingIndex, "redirect_port", parsed)
+                        }
+                      }}
                       className="font-mono"
                     />
+                    <p className="text-[11px] text-muted-foreground">
+                      留空时自动跟随系统「主 302 播放端口」（当前 {mainPlaybackPort}）；仅需为附加 Emby 等场景单独指定端口时填写。
+                    </p>
                   </div>
                 )}
               </div>

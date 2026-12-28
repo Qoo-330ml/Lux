@@ -21,11 +21,12 @@ use hexgate_core::config::{
 };
 use hexgate_core::{HexError, StorageDriver, VfsKind};
 use hexgate_db::{
-    binding_scope_for_strm_task, CustomPtAdapterRow, HexPoolPublishedFileRow, MediaItemRow,
-    MediaPipelineJobRow, MediaSeasonRow, ShareTransferSnapshotRow, SystemLogQuery,
+    binding_scope_for_strm_task, CustomPtAdapterRow, HexPoolPublishedFileRow,
+    HexPoolPublishedStats, MediaItemRow, MediaPipelineJobRow, MediaSeasonRow,
+    ShareTransferSnapshotRow, SystemLogQuery,
 };
 use hexgate_organizer::MEDIA_ERROR_SNAPSHOT_MISSING;
-use hexgate_services::hexpool::{HexPoolPurityFilter, ERR_CODE_ASSIST_DISABLED};
+use hexgate_services::hexpool::{HexPoolPurityFilter, HexPoolStats, ERR_CODE_ASSIST_DISABLED};
 use hexgate_services::{
     build_ws_url, builtin_pt_site_catalog, fetch_cookiecloud, find_pt_preset_by_id,
     match_pt_preset_by_host, sync_cookies_to_pt_instances, verify_webhook_signature,
@@ -662,21 +663,74 @@ fn spawn_hexpool_async_sync(state: AppState) {
     });
 }
 
+const HEXPOOL_POOL_COUNTS_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolCountsFetchMode {
+    Skip,
+    CachedOrAsync,
+    CachedOrColdBootSync,
+    ForceSync,
+}
+
+async fn fetch_hexpool_remote_counts_once(
+    raw_hp: &HexPoolConfig,
+    timeout: Duration,
+) -> (Option<i64>, Option<i64>) {
+    let gateway = HexPoolGatewayClient::from_config(raw_hp);
+    let total_q = HpBrowseQuery {
+        page: 1,
+        page_size: 1,
+        ..Default::default()
+    };
+    let online_q = HpBrowseQuery {
+        online_only: true,
+        page: 1,
+        page_size: 1,
+        ..Default::default()
+    };
+    let total_fut = tokio::time::timeout(timeout, gateway.browse_remote(&total_q));
+    let online_fut = tokio::time::timeout(timeout, gateway.browse_remote(&online_q));
+    let (total_res, online_res) = tokio::join!(total_fut, online_fut);
+    let fetched_total = total_res.ok().and_then(|r| r.ok()).map(|r| r.total);
+    let fetched_online = online_res.ok().and_then(|r| r.ok()).map(|r| r.total);
+    (fetched_total, fetched_online)
+}
+
+fn spawn_hexpool_pool_counts_refresh(state: AppState, raw_hp: HexPoolConfig) {
+    tokio::spawn(async move {
+        let (fetched_total, fetched_online) =
+            fetch_hexpool_remote_counts_once(&raw_hp, Duration::from_millis(2500)).await;
+        state.finish_hexpool_pool_counts_refresh(fetched_total, fetched_online);
+    });
+}
+
 async fn build_hexpool_status_bundle(
     state: &AppState,
-    fetch_pool_counts: bool,
+    fetch_mode: PoolCountsFetchMode,
 ) -> Result<(Value, Value, Vec<Value>, Value), String> {
     let cfg = state.config.read().clone();
     let mut masked_hp = cfg.masked_for_api().hexpool;
     masked_hp.assist_enabled = true;
     let raw_hp = &cfg.hexpool;
-    let stats = state
-        .services
-        .hexpool
-        .stats()
+    let today_start = Utc::now().format("%Y-%m-%dT00:00:00").to_string();
+    let db_stats = state
+        .store
+        .count_hexpool_status_db_stats(&today_start)
         .await
         .map_err(|e| e.to_string())?;
-    let pub_stats = state.store.count_hexpool_published_stats().await.ok();
+    let stats = HexPoolStats {
+        published_total: db_stats.published_total,
+        published_enabled: db_stats.published_enabled,
+        assist_logs: db_stats.assist_logs,
+        receive_logs: db_stats.receive_logs,
+    };
+    let pub_stats = Some(HexPoolPublishedStats {
+        enabled_count: db_stats.published_enabled_raw,
+        user_disabled_count: db_stats.user_disabled_count,
+        total_count: db_stats.published_total,
+    });
+    let today_assists = db_stats.today_assists;
     let quota = state.services.hexpool.assist_quota_snapshot().await;
     let telemetry = state.hexpool_telemetry_snapshot();
     let ws_connected = state.services.hexpool.ws_connected() || telemetry.ws_connected;
@@ -687,49 +741,51 @@ async fn build_hexpool_status_bundle(
 
     let mut pool_total_resources = telemetry.pool_total_resources;
     let mut pool_online_resources = telemetry.pool_online_resources;
-    if fetch_pool_counts
-        && raw_hp.enabled
+    let can_fetch_remote = raw_hp.enabled
         && !raw_hp.pool_url.trim().is_empty()
         && has_node_token
-    {
-        let gateway = HexPoolGatewayClient::from_config(raw_hp);
-        let total_q = HpBrowseQuery {
-            page: 1,
-            page_size: 1,
-            ..Default::default()
-        };
-        let online_q = HpBrowseQuery {
-            online_only: true,
-            page: 1,
-            page_size: 1,
-            ..Default::default()
-        };
-        let total_fut = tokio::time::timeout(
-            Duration::from_millis(2500),
-            gateway.browse_remote(&total_q),
-        );
-        let online_fut = tokio::time::timeout(
-            Duration::from_millis(2500),
-            gateway.browse_remote(&online_q),
-        );
-        let (total_res, online_res) = tokio::join!(total_fut, online_fut);
-        let fetched_total = total_res.ok().and_then(|r| r.ok()).map(|r| r.total);
-        let fetched_online = online_res.ok().and_then(|r| r.ok()).map(|r| r.total);
-        if fetched_total.is_some() || fetched_online.is_some() {
-            pool_total_resources = fetched_total.or(pool_total_resources);
-            pool_online_resources = fetched_online.or(pool_online_resources);
-            state.set_hexpool_pool_counts(pool_total_resources, pool_online_resources);
+        && fetch_mode != PoolCountsFetchMode::Skip;
+
+    if can_fetch_remote {
+        match fetch_mode {
+            PoolCountsFetchMode::Skip => {}
+            PoolCountsFetchMode::CachedOrAsync => {
+                if state.try_begin_hexpool_pool_counts_refresh(HEXPOOL_POOL_COUNTS_TTL, false) {
+                    spawn_hexpool_pool_counts_refresh(state.clone(), raw_hp.clone());
+                }
+            }
+            PoolCountsFetchMode::CachedOrColdBootSync => {
+                if telemetry.pool_counts_attempted_at.is_none() {
+                    if state.try_begin_hexpool_pool_counts_refresh(HEXPOOL_POOL_COUNTS_TTL, true) {
+                        let (fetched_total, fetched_online) = fetch_hexpool_remote_counts_once(
+                            raw_hp,
+                            Duration::from_millis(800),
+                        )
+                        .await;
+                        state.finish_hexpool_pool_counts_refresh(fetched_total, fetched_online);
+                        pool_total_resources = fetched_total.or(pool_total_resources);
+                        pool_online_resources = fetched_online.or(pool_online_resources);
+                    }
+                } else if state
+                    .try_begin_hexpool_pool_counts_refresh(HEXPOOL_POOL_COUNTS_TTL, false)
+                {
+                    spawn_hexpool_pool_counts_refresh(state.clone(), raw_hp.clone());
+                }
+            }
+            PoolCountsFetchMode::ForceSync => {
+                if state.try_begin_hexpool_pool_counts_refresh(HEXPOOL_POOL_COUNTS_TTL, true) {
+                    let (fetched_total, fetched_online) = fetch_hexpool_remote_counts_once(
+                        raw_hp,
+                        Duration::from_millis(2500),
+                    )
+                    .await;
+                    state.finish_hexpool_pool_counts_refresh(fetched_total, fetched_online);
+                    pool_total_resources = fetched_total.or(pool_total_resources);
+                    pool_online_resources = fetched_online.or(pool_online_resources);
+                }
+            }
         }
     }
-
-    let today_start = Utc::now().format("%Y-%m-%dT00:00:00").to_string();
-    let today_assists: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM hexpool_transfer_logs WHERE direction = 'assist' AND created_at >= ?",
-    )
-    .bind(&today_start)
-    .fetch_one(state.store.pool())
-    .await
-    .unwrap_or(0);
 
     let (share_scopes, excluded_scopes) = build_hexpool_share_scopes(&cfg);
     let accounts_115 = build_hexpool_accounts_115(state, &cfg);
@@ -839,8 +895,35 @@ async fn build_hexpool_status_bundle(
     Ok((status_obj, config_val, accounts_115, legacy_data))
 }
 
-async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match build_hexpool_status_bundle(&state, true).await {
+#[derive(Deserialize, Default)]
+struct HexPoolStatusQuery {
+    #[serde(default)]
+    cached_only: Option<String>,
+    #[serde(default)]
+    fast: Option<String>,
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+fn query_flag_truthy(v: &Option<String>) -> bool {
+    v.as_deref()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+async fn hexpool_status(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<HexPoolStatusQuery>,
+) -> Response {
+    let fetch_mode = if query_flag_truthy(&q.refresh) {
+        PoolCountsFetchMode::ForceSync
+    } else if query_flag_truthy(&q.cached_only) || query_flag_truthy(&q.fast) {
+        PoolCountsFetchMode::CachedOrAsync
+    } else {
+        PoolCountsFetchMode::CachedOrColdBootSync
+    };
+    match build_hexpool_status_bundle(&state, fetch_mode).await {
         Ok((status_obj, config_val, accounts_115, legacy_data)) => {
             let ws_connected = status_obj
                 .get("ws_connected")
@@ -903,10 +986,14 @@ async fn hexpool_status(_auth: AdminAuth, State(state): State<AppState>) -> Resp
 }
 
 async fn hexpool_stats(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    match state.services.hexpool.stats().await {
+    match state.store.count_hexpool_status_db_stats("").await {
         Ok(st) => {
             let quota = state.services.hexpool.assist_quota_snapshot().await;
-            let pub_stats = state.store.count_hexpool_published_stats().await.ok();
+            let pub_stats = Some(HexPoolPublishedStats {
+                enabled_count: st.published_enabled_raw,
+                user_disabled_count: st.user_disabled_count,
+                total_count: st.published_total,
+            });
             api_ok(json!({
                 "published_total": st.published_total,
                 "published_enabled": st.published_enabled,
@@ -1041,7 +1128,7 @@ async fn hexpool_update_config(
             if should_sync {
                 spawn_hexpool_async_sync(state.clone());
             }
-            let status_obj = build_hexpool_status_bundle(&state, false)
+            let status_obj = build_hexpool_status_bundle(&state, PoolCountsFetchMode::Skip)
                 .await
                 .map(|(st, _, _, _)| st)
                 .unwrap_or_else(|_| json!({}));
@@ -1077,7 +1164,7 @@ async fn hexpool_disconnect(_auth: AdminAuth, State(state): State<AppState>) -> 
             state.services.hexpool.update_config(hp_for_svc).await;
             state.set_hexpool_pool_counts(None, None);
             state.record_hexpool_ws_status(false, Some(""));
-            let status_obj = build_hexpool_status_bundle(&state, false)
+            let status_obj = build_hexpool_status_bundle(&state, PoolCountsFetchMode::Skip)
                 .await
                 .map(|(st, _, _, _)| st)
                 .unwrap_or_else(|_| json!({}));
@@ -16990,6 +17077,21 @@ function download(ctx) {
         assert!(s["last_sync_at"].as_str().is_some_and(|v| !v.is_empty()));
         assert_eq!(s["last_sync_error"], "transient warn");
         assert_eq!(s["last_sync_summary"]["scanned"], 10);
+
+        // 3. GET /api/hexpool/status?cached_only=1 returns cached counts immediately without blocking
+        let started = Instant::now();
+        let (st_fast, hp_fast) = call_json(
+            &app,
+            "GET",
+            "/api/hexpool/status?cached_only=1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_fast, StatusCode::OK, "hp_fast={hp_fast}");
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert_eq!(hp_fast["status"]["pool_total_resources"], 120);
+        assert_eq!(hp_fast["status"]["pool_online_resources"], 85);
     }
 
     struct MockExternalDownloader {

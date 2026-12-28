@@ -1038,6 +1038,17 @@ pub struct HexPoolPublishedStats {
     pub total_count: i64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HexPoolStatusDbStats {
+    pub published_total: i64,
+    pub published_enabled_raw: i64,
+    pub published_enabled: i64,
+    pub user_disabled_count: i64,
+    pub assist_logs: i64,
+    pub receive_logs: i64,
+    pub today_assists: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct PaymentEventRow {
     pub id: i64,

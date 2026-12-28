@@ -276,8 +276,8 @@ async fn main() -> anyhow::Result<()> {
         });
 
     let server_port = first_non_empty_env(&["SERVER_PORT"]).unwrap_or_else(|| "2084".to_owned());
-    let playback_addr =
-        first_non_empty_env(&["HEXGATE_PLAYBACK_ADDR"]).unwrap_or_else(|| ":2083".to_owned());
+    let playback_addr = first_non_empty_env(&["HEXGATE_PLAYBACK_ADDR"])
+        .unwrap_or_else(|| "auto (config system.playback_port / :2083)".to_owned());
     info!(
         config_path = %config_path.display(),
         db_path = %db_path.display(),

@@ -9,7 +9,13 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { apiFetch, isEmbeddedInLux } from "@/lib/utils"
-import { type ConfigData, type ConfigValue, getErrorMessage } from "@/lib/config"
+import {
+  DEFAULT_PLAYBACK_PORT,
+  type ConfigData,
+  type ConfigValue,
+  effectivePlaybackPort,
+  getErrorMessage,
+} from "@/lib/config"
 import { generateWebhookAPIKey, type ProxyTestResult } from "./configUtils"
 
 type SystemConfigSectionProps = {
@@ -33,6 +39,63 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
   const [detectingHost, setDetectingHost] = useState(false)
   const [testingProxy, setTestingProxy] = useState(false)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
+  const configuredPlaybackPort = config.system.playback_port > 0 ? config.system.playback_port : 0
+  const currentEffectivePlaybackPort = effectivePlaybackPort(config)
+  const [playbackPortText, setPlaybackPortText] = useState(
+    configuredPlaybackPort > 0 ? String(configuredPlaybackPort) : "",
+  )
+
+  useEffect(() => {
+    setPlaybackPortText(configuredPlaybackPort > 0 ? String(configuredPlaybackPort) : "")
+  }, [configuredPlaybackPort])
+
+  const commitPlaybackPort = () => {
+    const trimmed = playbackPortText.trim()
+    if (!trimmed) {
+      if (configuredPlaybackPort !== 0) {
+        updateConfig(["system", "playback_port"], 0)
+      }
+      return
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      showMsg("error", "主 302 播放端口必须是 1–65535 的整数")
+      setPlaybackPortText(configuredPlaybackPort > 0 ? String(configuredPlaybackPort) : "")
+      return
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      showMsg("error", "主 302 播放端口范围必须为 1–65535")
+      setPlaybackPortText(configuredPlaybackPort > 0 ? String(configuredPlaybackPort) : "")
+      return
+    }
+    if (parsed !== configuredPlaybackPort) {
+      updateConfig(["system", "playback_port"], parsed)
+    }
+    setPlaybackPortText(String(parsed))
+  }
+
+  const playbackPortDirty = (() => {
+    const trimmed = playbackPortText.trim()
+    if (!trimmed) return configuredPlaybackPort !== 0
+    if (!/^\d+$/.test(trimmed)) return true
+    return Number(trimmed) !== configuredPlaybackPort
+  })()
+
+  const legacyPinnedStrmTasksCount =
+    currentEffectivePlaybackPort !== DEFAULT_PLAYBACK_PORT
+      ? (config.strm?.tasks ?? []).filter(t => t.redirect_port === DEFAULT_PLAYBACK_PORT).length
+      : 0
+
+  const migrateLegacyStrmTasksToFollowMainPort = () => {
+    const nextTasks = (config.strm?.tasks ?? []).map(task =>
+      task.redirect_port === DEFAULT_PLAYBACK_PORT ? { ...task, redirect_port: 0 } : task,
+    )
+    updateConfig(["strm", "tasks"], nextTasks)
+    showMsg(
+      "success",
+      `已将 ${legacyPinnedStrmTasksCount} 个旧端口 STRM 任务切换为跟随主端口（:${currentEffectivePlaybackPort}），请重新生成对应 STRM`,
+    )
+  }
 
   const trustedProxies = Array.isArray(config.system.trusted_proxies) ? config.system.trusted_proxies : []
   const trustPrivateRanges = trustedProxies.some(item => {
@@ -210,6 +273,51 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
                   onChange={e => updateConfig(["system", "public_host"], e.target.value)}
                   placeholder="可选，如 https://example.com:2084"
                 />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="system_playback_port">主 302 播放 / STRM 端口</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="system_playback_port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={playbackPortText}
+                    onChange={e => setPlaybackPortText(e.target.value)}
+                    onBlur={commitPlaybackPort}
+                    onKeyDown={e => {
+                      if (e.key === "Enter") {
+                        e.preventDefault()
+                        commitPlaybackPort()
+                      }
+                    }}
+                    placeholder={`留空默认 ${DEFAULT_PLAYBACK_PORT}`}
+                    className="min-w-0 flex-1 font-mono"
+                  />
+                  {playbackPortDirty && (
+                    <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={commitPlaybackPort}>
+                      应用
+                    </Button>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  当前生效端口 <span className="font-mono text-foreground">{currentEffectivePlaybackPort}</span>；留空默认 {DEFAULT_PLAYBACK_PORT}，修改后自动热加载生效（Docker 部署需同步映射对应端口）。
+                </p>
+                {legacyPinnedStrmTasksCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-secondary/35 px-3 py-2 text-xs">
+                    <span className="text-muted-foreground">
+                      检测到 {legacyPinnedStrmTasksCount} 个 STRM 任务仍固定在旧默认端口 :{DEFAULT_PLAYBACK_PORT}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={migrateLegacyStrmTasksToFollowMainPort}
+                    >
+                      改为跟随主端口
+                    </Button>
+                  </div>
+                )}
               </div>
             </>
           )}

@@ -499,12 +499,48 @@ impl OpenPlatformAccount {
     }
 }
 
+pub const DEFAULT_PLAYBACK_PORT: u16 = 2083;
+
+/// Extract a valid TCP port (`1..=65535`) from strings like `"2083"`, `":2083"`,
+/// `"0.0.0.0:2083"`, `"[::]:2083"`, or `"http://127.0.0.1:2083"`.
+pub fn parse_port_from_addr(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "off" | "none" | "disabled" | "false") {
+        return None;
+    }
+    let (_, without_scheme) = strip_http_schemes(trimmed);
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    if authority.is_empty() {
+        return None;
+    }
+    if let Ok(port) = authority.parse::<u16>() {
+        return (port > 0).then_some(port);
+    }
+    if let Some((_, port_str)) = authority.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (port > 0).then_some(port);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemConfig {
     #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub public_host: String,
+    #[serde(default)]
+    pub playback_port: u16,
     #[serde(default)]
     pub proxy: String,
     #[serde(default)]
@@ -902,7 +938,7 @@ pub struct StrmTaskConfig {
     pub cron_expr: String,
     #[serde(default = "default_strm_media_type")]
     pub media_type: String,
-    #[serde(default = "default_strm_redirect_port")]
+    #[serde(default)]
     pub redirect_port: u16,
     #[serde(default)]
     pub hexpool_exclude: bool,
@@ -928,7 +964,7 @@ impl Default for StrmTaskConfig {
             schedule: false,
             cron_expr: String::new(),
             media_type: default_strm_media_type(),
-            redirect_port: default_strm_redirect_port(),
+            redirect_port: 0,
             hexpool_exclude: false,
             extra: BTreeMap::new(),
         }
@@ -2806,22 +2842,66 @@ fn strip_authority_port(authority: &str) -> &str {
 }
 
 impl HexgateConfig {
-    /// Return Go-compatible default STRM redirect host (`http://<system.host>:2083`).
+    /// Return the configured main 302 playback port from config:
+    /// `system.playback_port` > `server.playback_listen_addr` > default `2083`.
+    pub fn effective_playback_port(&self) -> u16 {
+        if self.system.playback_port > 0 {
+            return self.system.playback_port;
+        }
+        if let Some(port) = parse_port_from_addr(&self.server.playback_listen_addr) {
+            return port;
+        }
+        DEFAULT_PLAYBACK_PORT
+    }
+
+    /// Return the runtime-effective main 302 playback port, honoring `HEXGATE_PLAYBACK_ADDR`
+    /// env var when explicitly set to a valid port, otherwise falling back to
+    /// [`Self::effective_playback_port`].
+    pub fn effective_playback_port_with_env(&self) -> u16 {
+        if let Ok(env_val) = std::env::var("HEXGATE_PLAYBACK_ADDR")
+            && let Some(port) = parse_port_from_addr(&env_val)
+        {
+            return port;
+        }
+        self.effective_playback_port()
+    }
+
+    /// Resolve the effective STRM redirect port for `task`:
+    /// explicit `task.redirect_port` (`> 0`), otherwise [`Self::effective_playback_port_with_env`].
+    pub fn effective_strm_task_redirect_port(&self, task: &StrmTaskConfig) -> u16 {
+        if task.redirect_port > 0 {
+            task.redirect_port
+        } else {
+            self.effective_playback_port_with_env()
+        }
+    }
+
+    /// Return Go-compatible default STRM redirect host (`http://<system.host>:<playback_port>`).
     pub fn redirect_host(&self) -> String {
-        self.redirect_host_for_port(default_strm_redirect_port())
+        self.redirect_host_for_port(self.effective_playback_port_with_env())
     }
 
     /// Return Go-compatible STRM redirect host for `port` (`http://<system.host>:<port>`),
+    /// defaulting `port == 0` to [`Self::effective_playback_port_with_env`],
     /// returning `""` if `system.host` is empty or a placeholder.
     pub fn redirect_host_for_port(&self, port: u16) -> String {
-        normalize_strm_redirect_host("", &self.system.host, port)
+        let eff_port = if port > 0 {
+            port
+        } else {
+            self.effective_playback_port_with_env()
+        };
+        normalize_strm_redirect_host("", &self.system.host, eff_port)
     }
 
     /// Resolve the effective STRM redirect host for `task`:
     /// prefers explicit `strm.redirect_host` when configured, otherwise falls back to
-    /// `http://<system.host>:<task.effective_redirect_port()>` (default port `2083`).
+    /// `http://<system.host>:<effective_strm_task_redirect_port>`.
     pub fn effective_strm_redirect_host(&self, task: &StrmTaskConfig) -> String {
-        task.effective_redirect_host(&self.strm.redirect_host, &self.system.host)
+        normalize_strm_redirect_host(
+            &self.strm.redirect_host,
+            &self.system.host,
+            self.effective_strm_task_redirect_port(task),
+        )
     }
 
     /// Return the configured payment signing secret: prefers `payment.xorpay.app_secret`,
@@ -3052,9 +3132,6 @@ impl HexgateConfig {
                 "tv" => "tv".to_owned(),
                 _ => "auto".to_owned(),
             };
-            if task.redirect_port == 0 {
-                task.redirect_port = default_strm_redirect_port();
-            }
         }
 
         // Upload normalization
@@ -4910,7 +4987,8 @@ mod tests {
         assert!(NotificationChannelConfig::default().enabled);
         assert_eq!(StrmTaskConfig::default().mode, "skip");
         assert_eq!(StrmTaskConfig::default().strm_format, "pickcode");
-        assert_eq!(StrmTaskConfig::default().redirect_port, 2083);
+        assert_eq!(StrmTaskConfig::default().redirect_port, 0);
+        assert_eq!(StrmTaskConfig::default().effective_redirect_port(), 2083);
         assert!(StrmTaskConfig::default().clean_orphans);
         assert_eq!(UploadTaskConfig::default().conflict_mode, "skip");
         assert!(UploadTaskConfig::default().enabled);
@@ -5758,7 +5836,24 @@ upload:
             "http://10.0.0.5:2099"
         );
 
+        // Custom system.playback_port automatically applies to default STRM tasks (redirect_port == 0)
+        cfg.strm.redirect_host.clear();
+        cfg.system.host = "192.168.1.10".into();
+        cfg.system.playback_port = 9083;
+        assert_eq!(cfg.effective_playback_port(), 9083);
+        assert_eq!(cfg.redirect_host(), "http://192.168.1.10:9083");
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&default_task),
+            "http://192.168.1.10:9083"
+        );
+        // Explicit per-task redirect_port still overrides system.playback_port
+        assert_eq!(
+            cfg.effective_strm_redirect_host(&custom_port_task),
+            "http://192.168.1.10:2077"
+        );
+
         // Empty or placeholder system.host with empty redirect_host returns ""
+        cfg.system.playback_port = 0;
         cfg.strm.redirect_host.clear();
         cfg.system.host.clear();
         assert_eq!(cfg.effective_strm_redirect_host(&default_task), "");

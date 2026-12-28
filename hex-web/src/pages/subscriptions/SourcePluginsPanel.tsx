@@ -62,6 +62,26 @@ function normalizeSourceIdKey(raw: string): string {
   return lower === "hexpool_rapid" ? "hexpool" : lower
 }
 
+type SourcePanelCache = {
+  loaded: boolean
+  plugins: PluginDescriptor[]
+  instances: PluginInstance[]
+  sourceOrder: string[]
+  feedDemands: SourceFeedDemand[]
+  hexpoolStatus: HexPoolStatus | null
+  hexpoolConfig: HexPoolConfig | null
+}
+
+const sourcePanelCache: SourcePanelCache = {
+  loaded: false,
+  plugins: [],
+  instances: [],
+  sourceOrder: [],
+  feedDemands: [],
+  hexpoolStatus: null,
+  hexpoolConfig: null,
+}
+
 export default function SourcePluginsPanel({
   tabBar,
   initialOpenHexPool = false,
@@ -69,13 +89,13 @@ export default function SourcePluginsPanel({
   onTotalCountChange,
 }: Props) {
   const { toast } = useToast()
-  const [plugins, setPlugins] = useState<PluginDescriptor[]>([])
-  const [instances, setInstances] = useState<PluginInstance[]>([])
-  const [sourceOrder, setSourceOrder] = useState<string[]>([])
-  const [feedDemands, setFeedDemands] = useState<SourceFeedDemand[]>([])
-  const [hexpoolStatus, setHexpoolStatus] = useState<HexPoolStatus | null>(null)
-  const [hexpoolConfig, setHexpoolConfig] = useState<HexPoolConfig | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [plugins, setPlugins] = useState<PluginDescriptor[]>(() => sourcePanelCache.plugins)
+  const [instances, setInstances] = useState<PluginInstance[]>(() => sourcePanelCache.instances)
+  const [sourceOrder, setSourceOrder] = useState<string[]>(() => sourcePanelCache.sourceOrder)
+  const [feedDemands, setFeedDemands] = useState<SourceFeedDemand[]>(() => sourcePanelCache.feedDemands)
+  const [hexpoolStatus, setHexpoolStatus] = useState<HexPoolStatus | null>(() => sourcePanelCache.hexpoolStatus)
+  const [hexpoolConfig, setHexpoolConfig] = useState<HexPoolConfig | null>(() => sourcePanelCache.hexpoolConfig)
+  const [loading, setLoading] = useState(() => !sourcePanelCache.loaded)
   const [reordering, setReordering] = useState(false)
   const [togglingId, setTogglingId] = useState("")
   const [removingHexPool, setRemovingHexPool] = useState(false)
@@ -112,40 +132,61 @@ export default function SourcePluginsPanel({
     }
   }, [initialOpenHexPool])
 
-  const loadSources = useCallback(async () => {
-    setLoading(true)
+  const loadSources = useCallback(async (silent = sourcePanelCache.loaded) => {
+    const showSpinner = !silent && !sourcePanelCache.loaded
+    if (showSpinner) setLoading(true)
+
+    // Non-blocking secondary fetches so slow demand/HexPool telemetry never stalls the source list.
+    const demandPromise = apiFetch("/api/subscriptions/feed-demand")
+      .then(async demandRes => {
+        if (!demandRes.ok) return
+        const demandData = await demandRes.json().catch(() => ({}))
+        const nextDemands = Array.isArray(demandData.sources) ? demandData.sources : []
+        sourcePanelCache.feedDemands = nextDemands
+        setFeedDemands(nextDemands)
+      })
+      .catch(() => undefined)
+
+    const hpPromise = apiFetch("/api/hexpool/status?cached_only=1")
+      .then(async hpRes => {
+        if (!hpRes.ok) return
+        const hpData = await hpRes.json().catch(() => ({}))
+        const nextStatus = hpData.status || null
+        const nextConfig = hpData.config ? { ...defaultHexPoolConfig, ...hpData.config } : null
+        sourcePanelCache.hexpoolStatus = nextStatus
+        sourcePanelCache.hexpoolConfig = nextConfig
+        setHexpoolStatus(nextStatus)
+        setHexpoolConfig(nextConfig)
+      })
+      .catch(() => undefined)
+
     try {
-      const [res, demandRes, hpRes] = await Promise.all([
-        apiFetch("/api/plugins?category=source"),
-        apiFetch("/api/subscriptions/feed-demand").catch(() => null),
-        apiFetch("/api/hexpool/status").catch(() => null),
-      ])
+      const res = await apiFetch("/api/plugins?category=source")
       const data = await res.json().catch(() => ({}))
       if (!res.ok) {
         throw new Error(data.error || `加载资源源插件失败 (HTTP ${res.status})`)
       }
-      setPlugins(data.plugins || [])
-      setInstances(data.instances || [])
-      setSourceOrder(Array.isArray(data.source_order) ? data.source_order : [])
-
-      if (demandRes && demandRes.ok) {
-        const demandData = await demandRes.json().catch(() => ({}))
-        setFeedDemands(Array.isArray(demandData.sources) ? demandData.sources : [])
-      }
-      if (hpRes && hpRes.ok) {
-        const hpData = await hpRes.json().catch(() => ({}))
-        setHexpoolStatus(hpData.status || null)
-        setHexpoolConfig(hpData.config ? { ...defaultHexPoolConfig, ...hpData.config } : null)
-      }
+      const nextPlugins = data.plugins || []
+      const nextInstances = data.instances || []
+      const nextOrder = Array.isArray(data.source_order) ? data.source_order : []
+      sourcePanelCache.plugins = nextPlugins
+      sourcePanelCache.instances = nextInstances
+      sourcePanelCache.sourceOrder = nextOrder
+      sourcePanelCache.loaded = true
+      setPlugins(nextPlugins)
+      setInstances(nextInstances)
+      setSourceOrder(nextOrder)
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "加载资源源插件失败") })
     } finally {
-      setLoading(false)
+      if (showSpinner) setLoading(false)
     }
+
+    await Promise.allSettled([demandPromise, hpPromise])
   }, [toast])
 
   useEffect(() => {
-    void loadSources()
+    void loadSources(sourcePanelCache.loaded)
   }, [loadSources])
 
   const feedDemandById = useMemo(() => {

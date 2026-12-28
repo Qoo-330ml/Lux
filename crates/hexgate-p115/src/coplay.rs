@@ -267,7 +267,58 @@ impl CoPlayManager {
         if source.id.trim().is_empty() {
             return Err(HexError::InvalidInput("source file id is empty".into()));
         }
+        let cloned = source.clone();
+        self.assign_session_inner(
+            drv,
+            path115,
+            client_ip,
+            &source.pick_code,
+            &source.name,
+            || async move { Ok(cloned) },
+        )
+        .await
+    }
 
+    /// Assign or reuse a CoPlay playback slot for `(path115, client_ip)`, lazily resolving
+    /// source file metadata via `load_source` **only** when a 2nd+ concurrent viewer IP claims
+    /// `slot > 0` and actually needs a cloud copy.
+    ///
+    /// Single-viewer playback (`slot == 0`) reserves its slot purely in memory with **0**
+    /// upstream metadata (`GET /category/get`) requests.
+    pub async fn assign_session_with_loader<D, F, Fut>(
+        &self,
+        drv: &D,
+        path115: &str,
+        client_ip: &str,
+        source_pick_code: &str,
+        load_source: F,
+    ) -> Result<CoPlaySession>
+    where
+        D: CoPlayFileOperator + ?Sized,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<VfsFile>>,
+    {
+        if source_pick_code.trim().is_empty() {
+            return Err(HexError::InvalidInput("source pick_code is empty".into()));
+        }
+        self.assign_session_inner(drv, path115, client_ip, source_pick_code, "", load_source)
+            .await
+    }
+
+    async fn assign_session_inner<D, F, Fut>(
+        &self,
+        drv: &D,
+        path115: &str,
+        client_ip: &str,
+        source_pick_code: &str,
+        source_file_name: &str,
+        load_source: F,
+    ) -> Result<CoPlaySession>
+    where
+        D: CoPlayFileOperator + ?Sized,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<VfsFile>>,
+    {
         let clean_source_path = clean_115_path(path115);
         let entry_name = drv.account_name().to_owned();
         let session_key = coplay_session_key(&entry_name, &clean_source_path, client_ip);
@@ -294,10 +345,30 @@ impl CoPlayManager {
                     }
                 } else {
                     guard.remove(&session_key);
-                    Self::allocate_new_slot(&mut guard, now, ttl, &session_key, &clean_source_path, client_ip, &entry_name, source)
+                    Self::allocate_new_slot(
+                        &mut guard,
+                        now,
+                        ttl,
+                        &session_key,
+                        &clean_source_path,
+                        client_ip,
+                        &entry_name,
+                        source_pick_code,
+                        source_file_name,
+                    )
                 }
             } else {
-                Self::allocate_new_slot(&mut guard, now, ttl, &session_key, &clean_source_path, client_ip, &entry_name, source)
+                Self::allocate_new_slot(
+                    &mut guard,
+                    now,
+                    ttl,
+                    &session_key,
+                    &clean_source_path,
+                    client_ip,
+                    &entry_name,
+                    source_pick_code,
+                    source_file_name,
+                )
             }
         };
 
@@ -323,7 +394,7 @@ impl CoPlayManager {
                 notify,
                 result_slot,
             } => {
-                // RAII cancellation guard: if this task is dropped/cancelled mid-copy,
+                // RAII cancellation guard: if this task is dropped/cancelled mid-load or mid-copy,
                 // evict the Initializing placeholder and wake all waiting requests.
                 struct CoPlayInitGuard {
                     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
@@ -355,9 +426,14 @@ impl CoPlayManager {
                     disarmed: false,
                 };
 
-                let copy_res = self
-                    .ensure_copy(drv, &clean_source_path, slot, source)
-                    .await;
+                let copy_res = match load_source().await {
+                    Ok(source) if !source.id.trim().is_empty() => {
+                        self.ensure_copy(drv, &clean_source_path, slot, &source)
+                            .await
+                    }
+                    Ok(_) => Err(HexError::InvalidInput("source file id is empty".into())),
+                    Err(err) => Err(err),
+                };
                 match copy_res {
                     Ok((clone_path, clone_file)) => {
                         let ready = CoPlaySession {
@@ -399,7 +475,8 @@ impl CoPlayManager {
         clean_source_path: &str,
         client_ip: &str,
         entry_name: &str,
-        source: &VfsFile,
+        source_pick_code: &str,
+        source_file_name: &str,
     ) -> SlotAction {
         // Evict expired sessions and collect used slots for this (account, path).
         let mut used_slots = HashSet::new();
@@ -425,8 +502,8 @@ impl CoPlayManager {
                 entry_name: entry_name.to_owned(),
                 slot: 0,
                 clone_path: String::new(),
-                pick_code: source.pick_code.clone(),
-                file_name: source.name.clone(),
+                pick_code: source_pick_code.to_owned(),
+                file_name: source_file_name.to_owned(),
                 expires_at: now + ttl,
             };
             guard.insert(session_key.to_owned(), SessionEntry::Ready(session.clone()));
@@ -978,5 +1055,86 @@ mod tests {
             "all expired copies for the same account must be deleted in a single batch call"
         );
         assert_eq!(mgr.stats().scheduled_cleanups, 0);
+    }
+
+    #[tokio::test]
+    async fn assign_session_with_loader_skips_metadata_fetch_for_single_viewer() {
+        let mgr = CoPlayManager::new(DEFAULT_COPLAY_COPY_DIR, Duration::from_secs(3600))
+            .with_poll_delay(Duration::from_millis(1));
+        let drv = Arc::new(MockCoPlayDriver::new("acc1"));
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. First viewer IP (slot 0) must NOT invoke load_source (0 category/get calls).
+        let lc = loader_calls.clone();
+        let s0 = mgr
+            .assign_session_with_loader(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.1", "pc_orig", move || {
+                let lc = lc.clone();
+                async move {
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    Ok(VfsFile {
+                        id: "1".into(),
+                        name: "Movie.mkv".into(),
+                        size: 1024,
+                        sha1: "aabbccdd".into(),
+                        pick_code: "pc_orig".into(),
+                        ..Default::default()
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(s0.slot, 0);
+        assert_eq!(s0.pick_code, "pc_orig");
+        assert_eq!(
+            loader_calls.load(Ordering::SeqCst),
+            0,
+            "single-viewer slot 0 must not call metadata loader"
+        );
+        assert_eq!(drv.copy_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Loader failure for 2nd concurrent IP must fail cleanly without leaving stuck session.
+        let lc_err = loader_calls.clone();
+        let err = mgr
+            .assign_session_with_loader(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.2", "pc_orig", move || {
+                let lc = lc_err.clone();
+                async move {
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    Err(HexError::Network("simulated category/get failure".into()))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated category/get failure"));
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            mgr.lookup_ready_session("acc1", "/Movies/Movie.mkv", "10.0.0.2")
+                .is_none(),
+            "failed slot initialization must be evicted"
+        );
+
+        // 3. Retry for 2nd concurrent IP succeeds: calls loader once and creates CoPlay clone.
+        let lc_ok = loader_calls.clone();
+        let s1 = mgr
+            .assign_session_with_loader(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.2", "pc_orig", move || {
+                let lc = lc_ok.clone();
+                async move {
+                    lc.fetch_add(1, Ordering::SeqCst);
+                    Ok(VfsFile {
+                        id: "1".into(),
+                        name: "Movie.mkv".into(),
+                        size: 1024,
+                        sha1: "aabbccdd".into(),
+                        pick_code: "pc_orig".into(),
+                        ..Default::default()
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(s1.slot, 1);
+        assert_ne!(s1.pick_code, "pc_orig");
+        assert_eq!(s1.file_name, "Movie 复制1.mkv");
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(drv.copy_calls.load(Ordering::SeqCst), 1);
     }
 }

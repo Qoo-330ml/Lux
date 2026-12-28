@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, isEmbeddedInLux } from "@/lib/utils"
 import { useToast } from "@/lib/toast"
 import { useServerEvent } from "@/lib/sse"
 import { getErrorMessage } from "@/lib/config"
@@ -418,7 +418,11 @@ export default function DirectCachePanel() {
           <EmptyState
             icon={<Server className="h-5 w-5" />}
             title="302 播放网关暂不可达"
-            description="请确认 302 播放服务已启动并正常运行。"
+            description={
+              isEmbeddedInLux()
+                ? "请确认 302 播放服务已启动并正常运行。"
+                : "请确认 302 播放网关服务已启动（监听系统设置的主 302 播放端口，默认 2083）。"
+            }
             className="border-0"
           />
         ) : filteredItems.length === 0 ? (

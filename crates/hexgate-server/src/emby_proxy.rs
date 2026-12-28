@@ -157,14 +157,7 @@ struct UpstreamTarget {
 
 fn default_reserved_base_ports(cfg: &HexgateConfig) -> HashSet<u16> {
     let mut reserved = HashSet::new();
-    let playback_port = parse_port_from_addr(&cfg.server.playback_listen_addr)
-        .or_else(|| {
-            std::env::var("HEXGATE_PLAYBACK_ADDR")
-                .ok()
-                .and_then(|v| parse_port_from_addr(&v))
-        })
-        .unwrap_or(2083);
-    reserved.insert(playback_port);
+    reserved.insert(cfg.effective_playback_port_with_env());
     let mgmt_port = std::env::var("SERVER_PORT")
         .ok()
         .and_then(|v| parse_port_from_addr(&v))
@@ -865,13 +858,7 @@ fn push_normalized_strm_host(raw: &str, default_port: u16, push: &mut impl FnMut
 /// Only falls back to loopback on Hexgate's own playback port when NO host is configured at all.
 fn resolve_standard_strm_hosts(state: &AppState, target: &EmbyProxyTarget) -> Vec<String> {
     let cfg = state.config.read();
-    let playback_port = parse_port_from_addr(&cfg.server.playback_listen_addr)
-        .or_else(|| {
-            std::env::var("HEXGATE_PLAYBACK_ADDR")
-                .ok()
-                .and_then(|v| parse_port_from_addr(&v))
-        })
-        .unwrap_or(2083);
+    let playback_port = cfg.effective_playback_port_with_env();
 
     let target_port = resolve_target_listen_port(&cfg, target, playback_port);
 
@@ -923,12 +910,11 @@ fn resolve_standard_strm_hosts(state: &AppState, target: &EmbyProxyTarget) -> Ve
         push_normalized_strm_host(&norm, target_port, &mut |h| push_unique(&mut hosts, h));
     }
     for task in &cfg.strm.tasks {
-        if task.redirect_port > 0 {
-            let eff = task.effective_redirect_host(&cfg.strm.redirect_host, &cfg.system.host);
-            push_normalized_strm_host(&eff, task.effective_redirect_port(), &mut |h| {
-                push_unique(&mut hosts, h)
-            });
-        }
+        let task_port = cfg.effective_strm_task_redirect_port(task);
+        let eff = cfg.effective_strm_redirect_host(task);
+        push_normalized_strm_host(&eff, task_port, &mut |h| {
+            push_unique(&mut hosts, h)
+        });
     }
 
     if hosts.is_empty() {

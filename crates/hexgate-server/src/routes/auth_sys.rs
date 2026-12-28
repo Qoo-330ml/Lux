@@ -1703,10 +1703,14 @@ fn collect_system_stats(
 }
 
 fn is_native_playback_proxy_enabled(cfg: &HexgateConfig) -> bool {
-    let raw = std::env::var("HEXGATE_PLAYBACK_ADDR")
-        .ok()
-        .unwrap_or_else(|| cfg.server.playback_listen_addr.clone());
-    let low = raw.trim().to_ascii_lowercase();
+    if let Ok(env_val) = std::env::var("HEXGATE_PLAYBACK_ADDR") {
+        let low = env_val.trim().to_ascii_lowercase();
+        return !low.is_empty() && !matches!(low.as_str(), "off" | "none" | "disabled" | "false");
+    }
+    if cfg.system.playback_port > 0 {
+        return true;
+    }
+    let low = cfg.server.playback_listen_addr.trim().to_ascii_lowercase();
     !matches!(low.as_str(), "off" | "none" | "disabled" | "false")
 }
 
@@ -2559,6 +2563,12 @@ async fn update_config(
         );
     }
 
+    if !state.is_embedded_in_lux()
+        && let Err(msg) = validate_playback_ports(&next)
+    {
+        return api_err(StatusCode::BAD_REQUEST, msg);
+    }
+
     // Resolve masked ("********") secrets BEFORE normalization so explicit "" clears a secret
     // and explicit server.admin_password updates are never shadowed by legacy admin.password.
     next.merge_secrets_from(&existing);
@@ -2571,6 +2581,7 @@ async fn update_config(
         next.system.proxy = existing.system.proxy.clone();
         next.system.trusted_proxies = existing.system.trusted_proxies.clone();
         next.system.public_host = existing.system.public_host.clone();
+        next.system.playback_port = existing.system.playback_port;
         next.notification.email = Default::default();
         next.emby.event_notify_enabled = false;
         next.notification
@@ -3133,7 +3144,20 @@ async fn get_system_host(
 ) -> Response {
     let cfg = state.config_snapshot();
     let listen_addr = cfg.server.listen_addr.clone();
-    let playback_addr = cfg.server.playback_listen_addr.clone();
+    let effective_playback_port = cfg.effective_playback_port_with_env();
+    let playback_addr = std::env::var("HEXGATE_PLAYBACK_ADDR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg.system.playback_port > 0 {
+                format!("0.0.0.0:{}", cfg.system.playback_port)
+            } else if !cfg.server.playback_listen_addr.trim().is_empty() {
+                cfg.server.playback_listen_addr.clone()
+            } else {
+                format!("0.0.0.0:{effective_playback_port}")
+            }
+        });
     let configured_host = {
         let h = cfg.system.host.trim();
         if h.is_empty() || h.contains("请填写") {
@@ -3181,9 +3205,46 @@ async fn get_system_host(
         "listen_addr": listen_addr,
         "port": parse_port_from_addr(&listen_addr),
         "playback_listen_addr": playback_addr,
-        "playback_port": parse_port_from_addr(&playback_addr),
+        "playback_port": effective_playback_port,
         "uptime_seconds": process_uptime_secs(),
     }))
+}
+
+fn validate_playback_ports(cfg: &HexgateConfig) -> std::result::Result<(), String> {
+    let mgmt_port = std::env::var("SERVER_PORT")
+        .ok()
+        .and_then(|v| hexgate_core::parse_port_from_addr(&v))
+        .or_else(|| hexgate_core::parse_port_from_addr(&cfg.server.listen_addr))
+        .unwrap_or(2084);
+    let main_port = cfg.effective_playback_port_with_env();
+    if cfg.system.playback_port > 0 && cfg.system.playback_port == mgmt_port {
+        return Err(format!(
+            "302 播放端口 {} 不能与管理面板端口 {} 相同",
+            cfg.system.playback_port, mgmt_port
+        ));
+    }
+    let mut seen_additional = std::collections::HashSet::new();
+    for srv in &cfg.emby.additional_servers {
+        if !srv.enabled || srv.port == 0 {
+            continue;
+        }
+        if srv.port == main_port {
+            return Err(format!(
+                "附加 Emby 端口 {} 不能与主 302 播放端口相同",
+                srv.port
+            ));
+        }
+        if srv.port == mgmt_port {
+            return Err(format!(
+                "附加 Emby 端口 {} 不能与管理面板端口相同",
+                srv.port
+            ));
+        }
+        if !seen_additional.insert(srv.port) {
+            return Err(format!("附加 Emby 存在重复端口 {}", srv.port));
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================

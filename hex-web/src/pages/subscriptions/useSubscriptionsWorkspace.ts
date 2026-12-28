@@ -41,25 +41,49 @@ export type TriageStats = {
   earliestEta: string
 }
 
+type SubscriptionsWorkspaceCache = {
+  loaded: boolean
+  health: HealthReport | null
+  subscriptions: SubscriptionSummary[]
+  storages: StorageOption[]
+  defaultStorageId: string
+  availableSources: PrepareSourceOption[]
+  globalSourceOrder: string[]
+  rules: RuleSetView[]
+  schedulerEnabled: boolean
+}
+
+const workspaceCache: SubscriptionsWorkspaceCache = {
+  loaded: false,
+  health: null,
+  subscriptions: [],
+  storages: [],
+  defaultStorageId: "",
+  availableSources: [],
+  globalSourceOrder: [],
+  rules: [],
+  schedulerEnabled: true,
+}
+
 export function useSubscriptionsWorkspace(
   activeTab: WorkspaceTab,
   notify: (variant: "success" | "error", text: string) => void,
   onSubscriptionCreated?: () => void,
 ) {
   const [scheduleRefreshSignal, setScheduleRefreshSignal] = useState(0)
-  const [health, setHealth] = useState<HealthReport | null>(null)
-  const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
+  const [health, setHealth] = useState<HealthReport | null>(() => workspaceCache.health)
+  const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>(() => workspaceCache.subscriptions)
   const [statusFilter, setStatusFilter] = useState<TriageFilter>("all")
   const [localQuery, setLocalQuery] = useState("")
   const [sortMode, setSortMode] = useState<SortMode>("updated")
-  const [loading, setLoading] = useState(true)
-  const [storages, setStorages] = useState<StorageOption[]>([])
-  const [defaultStorageId, setDefaultStorageId] = useState("")
-  const [availableSources, setAvailableSources] = useState<PrepareSourceOption[]>([])
-  const [globalSourceOrder, setGlobalSourceOrder] = useState<string[]>([])
-  const [rules, setRules] = useState<RuleSetView[]>([])
+  const [loading, setLoading] = useState(() => !workspaceCache.loaded)
+  const [storages, setStorages] = useState<StorageOption[]>(() => workspaceCache.storages)
+  const [defaultStorageId, setDefaultStorageId] = useState(() => workspaceCache.defaultStorageId)
+  const [availableSources, setAvailableSources] = useState<PrepareSourceOption[]>(() => workspaceCache.availableSources)
+  const [globalSourceOrder, setGlobalSourceOrder] = useState<string[]>(() => workspaceCache.globalSourceOrder)
+  const [rules, setRules] = useState<RuleSetView[]>(() => workspaceCache.rules)
   const [memory, setMemory] = useState<SmartMemoryView | null>(null)
-  const [schedulerEnabled, setSchedulerEnabled] = useState(true)
+  const [schedulerEnabled, setSchedulerEnabled] = useState(() => workspaceCache.schedulerEnabled)
   const [schedulerSaving, setSchedulerSaving] = useState(false)
 
   // Batch & card-level quick actions
@@ -116,50 +140,65 @@ export function useSubscriptionsWorkspace(
   const [deleting, setDeleting] = useState(false)
 
   const loadBase = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true)
+    const showSpinner = !silent && !workspaceCache.loaded
+    if (showSpinner) setLoading(true)
     const requestedAt = Date.now()
     try {
-      const [subRes, healthRes, ruleRes, storageRes, settingsRes] = await Promise.all([
-        apiFetch("/api/subscriptions?status=all"),
-        apiFetch("/api/subscriptions/health"),
-        apiFetch("/api/subscription-rules"),
-        apiFetch("/api/storages"),
-        apiFetch("/api/subscriptions/settings"),
-      ])
-      if (subRes.ok) {
-        const d = await subRes.json()
-        setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
-        syncSearchingIdsFromServer(d.searching_ids, requestedAt)
-        setScheduleRefreshSignal(n => n + 1)
-      }
-      if (healthRes.ok) {
-        setHealth(await healthRes.json())
-      }
-      if (ruleRes.ok) {
-        const d = await ruleRes.json()
-        setRules(Array.isArray(d.rules) ? d.rules : [])
-      }
-      if (settingsRes.ok) {
-        const d = await settingsRes.json()
-        if (typeof d?.data?.scheduler_enabled === "boolean") {
-          setSchedulerEnabled(d.data.scheduler_enabled)
-        }
-        const resolvedDef = String(d?.data?.resolved_default_storage_id || d?.data?.default_storage_id || "").trim()
-        setDefaultStorageId(resolvedDef)
-        if (Array.isArray(d?.data?.available_sources)) {
-          setAvailableSources(d.data.available_sources as PrepareSourceOption[])
-        }
-        if (Array.isArray(d?.data?.source_order)) {
-          setGlobalSourceOrder(d.data.source_order.map((x: unknown) => String(x || "").trim()).filter(Boolean))
-        } else {
-          setGlobalSourceOrder([])
-        }
-      }
-      if (storageRes.ok) {
-        const d = await storageRes.json()
-        const raw = Array.isArray(d.storages) ? d.storages : Array.isArray(d.data) ? d.data : []
-        setStorages(
-          raw
+      const subPromise = apiFetch("/api/subscriptions?status=all")
+        .then(async subRes => {
+          if (!subRes.ok) return
+          const d = await subRes.json()
+          const nextSubs = Array.isArray(d.subscriptions) ? d.subscriptions : []
+          workspaceCache.subscriptions = nextSubs
+          workspaceCache.loaded = true
+          setSubscriptions(nextSubs)
+          syncSearchingIdsFromServer(d.searching_ids, requestedAt)
+          setScheduleRefreshSignal(n => n + 1)
+        })
+        .finally(() => {
+          if (showSpinner) setLoading(false)
+        })
+
+      const secondaryPromises = Promise.allSettled([
+        apiFetch("/api/subscriptions/health").then(async healthRes => {
+          if (!healthRes.ok) return
+          const h = await healthRes.json()
+          workspaceCache.health = h
+          setHealth(h)
+        }),
+        apiFetch("/api/subscription-rules").then(async ruleRes => {
+          if (!ruleRes.ok) return
+          const d = await ruleRes.json()
+          const nextRules = Array.isArray(d.rules) ? d.rules : []
+          workspaceCache.rules = nextRules
+          setRules(nextRules)
+        }),
+        apiFetch("/api/subscriptions/settings").then(async settingsRes => {
+          if (!settingsRes.ok) return
+          const d = await settingsRes.json()
+          if (typeof d?.data?.scheduler_enabled === "boolean") {
+            workspaceCache.schedulerEnabled = d.data.scheduler_enabled
+            setSchedulerEnabled(d.data.scheduler_enabled)
+          }
+          const resolvedDef = String(d?.data?.resolved_default_storage_id || d?.data?.default_storage_id || "").trim()
+          workspaceCache.defaultStorageId = resolvedDef
+          setDefaultStorageId(resolvedDef)
+          if (Array.isArray(d?.data?.available_sources)) {
+            const nextSources = d.data.available_sources as PrepareSourceOption[]
+            workspaceCache.availableSources = nextSources
+            setAvailableSources(nextSources)
+          }
+          const nextOrder = Array.isArray(d?.data?.source_order)
+            ? d.data.source_order.map((x: unknown) => String(x || "").trim()).filter(Boolean)
+            : []
+          workspaceCache.globalSourceOrder = nextOrder
+          setGlobalSourceOrder(nextOrder)
+        }),
+        apiFetch("/api/storages").then(async storageRes => {
+          if (!storageRes.ok) return
+          const d = await storageRes.json()
+          const raw = Array.isArray(d.storages) ? d.storages : Array.isArray(d.data) ? d.data : []
+          const nextStorages = raw
             .map((s: Record<string, unknown>) => ({
               id: String(s.id || s.name || ""),
               name: String(s.name || s.id || ""),
@@ -176,13 +215,17 @@ export function useSubscriptionsWorkspace(
                 ? s.aliases.map(item => String(item || "").trim()).filter(Boolean)
                 : undefined,
             }))
-            .filter((s: StorageOption) => s.id && s.enabled),
-        )
-      }
+            .filter((s: StorageOption) => s.id && s.enabled)
+          workspaceCache.storages = nextStorages
+          setStorages(nextStorages)
+        }),
+      ])
+
+      await Promise.all([subPromise, secondaryPromises])
     } catch (err: unknown) {
       if (!silent) notify("error", getErrorMessage(err))
     } finally {
-      if (!silent) setLoading(false)
+      if (showSpinner) setLoading(false)
     }
   }, [notify, syncSearchingIdsFromServer])
 
@@ -198,7 +241,10 @@ export function useSubscriptionsWorkspace(
       if (subRes.ok) {
         const d = await subRes.json()
         if (!signal?.aborted) {
-          setSubscriptions(Array.isArray(d.subscriptions) ? d.subscriptions : [])
+          const nextSubs = Array.isArray(d.subscriptions) ? d.subscriptions : []
+          workspaceCache.subscriptions = nextSubs
+          workspaceCache.loaded = true
+          setSubscriptions(nextSubs)
           syncSearchingIdsFromServer(d.searching_ids, requestedAt)
           if (activeTab === "schedule") {
             setScheduleRefreshSignal(n => n + 1)
@@ -207,7 +253,10 @@ export function useSubscriptionsWorkspace(
       }
       if (healthRes.ok) {
         const h = await healthRes.json()
-        if (!signal?.aborted) setHealth(h)
+        if (!signal?.aborted) {
+          workspaceCache.health = h
+          setHealth(h)
+        }
       }
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === "AbortError") return
@@ -219,7 +268,7 @@ export function useSubscriptionsWorkspace(
   const detailState = useSubscriptionDetail(notify, refreshBaseSilent, registerBgSearch)
 
   useEffect(() => {
-    void loadBase()
+    void loadBase(workspaceCache.loaded)
   }, [loadBase])
 
   // Fallback silent poll every 30s (paused while the 3s active-search poll is running to avoid duplicate requests)

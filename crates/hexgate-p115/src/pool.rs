@@ -25,7 +25,7 @@ use url::Url;
 use crate::coplay::{CoPlayManager, DEFAULT_COPLAY_COPY_DIR};
 use crate::debug::{Debug115Event, is_debug_115_enabled, list_debug_115_events, record_debug_115_event};
 use crate::driver::Driver115;
-use crate::guest_cleanup::GuestFileLedger;
+use crate::guest_cleanup::{GuestCleanupPollTracker, GuestFileLedger};
 use crate::instant_transfer::{
     DEFAULT_INSTANT_TARGET_DIR, GuestAccountSpec, GuestRoutingTable, InstantTransferAdapter,
     InstantTransferManager, InstantTransferOptions, RapidTransferOutcome, cut_pickcode_ref,
@@ -905,6 +905,7 @@ pub struct Pool115 {
     transfer_mode: Arc<RwLock<String>>,
     instant_transfer_dir: Arc<RwLock<String>>,
     instant_transfer: InstantTransferManager,
+    guest_cleanup_tracker: GuestCleanupPollTracker,
     v2_routing: Arc<RwLock<V2RoutingPolicy>>,
     routing_counters: Arc<PoolRoutingCounters>,
     disable_lock: Arc<Mutex<()>>,
@@ -963,6 +964,7 @@ impl Pool115 {
             transfer_mode: Arc::new(RwLock::new("off".to_owned())),
             instant_transfer_dir: Arc::new(RwLock::new(DEFAULT_INSTANT_TARGET_DIR.to_owned())),
             instant_transfer,
+            guest_cleanup_tracker: GuestCleanupPollTracker::new(),
             v2_routing: Arc::new(RwLock::new(V2RoutingPolicy::default())),
             routing_counters,
             disable_lock,
@@ -1026,6 +1028,10 @@ impl Pool115 {
 
     pub fn guest_ledger(&self) -> Option<GuestFileLedger> {
         self.instant_transfer.guest_ledger()
+    }
+
+    pub fn guest_cleanup_tracker(&self) -> &GuestCleanupPollTracker {
+        &self.guest_cleanup_tracker
     }
 
     /// Inspect the last issued CDN URL tracked for `cache_key` (if still retained).
@@ -2084,6 +2090,7 @@ impl Pool115 {
         self.path_failure_cache.clear();
         self.coplay.clear_caches();
         self.instant_transfer.invalidate_cache();
+        self.guest_cleanup_tracker.clear();
     }
 
     pub fn stats(&self) -> PoolCacheStats {
@@ -2718,7 +2725,6 @@ impl Pool115 {
                 } else {
                     format!("pc:{pick_code}")
                 };
-                let base_cache_key = direct_cache_key(&entry.name, pick_code, &norm_ua);
                 if let Some(existing) =
                     self.coplay
                         .lookup_ready_session(&entry.name, &coplay_key, eff_client_ip)
@@ -2732,37 +2738,32 @@ impl Pool115 {
                             ));
                         }
                     }
-                } else {
-                    let can_fast_hit = !req.force_refresh
-                        && self.coplay.active_sessions(&coplay_key) == 0
-                        && self
-                            .url_cache
-                            .get(&base_cache_key)
-                            .is_some_and(|c| Instant::now() < c.expires_at);
-                    if !can_fast_hit
-                        && let Ok(source_file) = entry
-                            .driver
-                            .get_file_info_by_pick_code_with_priority(pick_code, priority)
-                            .await
-                        && !source_file.id.is_empty()
-                        && let Ok(session) = self
-                            .coplay
-                            .assign_session(
-                                entry.driver.as_ref(),
-                                &coplay_key,
-                                eff_client_ip,
-                                &source_file,
-                            )
-                            .await
-                        && !session.pick_code.is_empty()
-                    {
-                        effective_pick_code = session.pick_code;
-                        if session.slot > 0 {
-                            coplay_trace = Some(format!(
-                                "pool:{}:coplay-slot{}",
-                                entry.name, session.slot
-                            ));
-                        }
+                } else if let Ok(session) = self
+                    .coplay
+                    .assign_session_with_loader(
+                        entry.driver.as_ref(),
+                        &coplay_key,
+                        eff_client_ip,
+                        pick_code,
+                        || {
+                            let driver = entry.driver.clone();
+                            let pc = pick_code.to_owned();
+                            async move {
+                                driver
+                                    .get_file_info_by_pick_code_with_priority(&pc, priority)
+                                    .await
+                            }
+                        },
+                    )
+                    .await
+                    && !session.pick_code.is_empty()
+                {
+                    effective_pick_code = session.pick_code;
+                    if session.slot > 0 {
+                        coplay_trace = Some(format!(
+                            "pool:{}:coplay-slot{}",
+                            entry.name, session.slot
+                        ));
                     }
                 }
             }

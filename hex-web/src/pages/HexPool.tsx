@@ -80,7 +80,7 @@ export default function HexPoolPage({
 
   const loadStatus = useCallback(async (syncConfig = true) => {
     try {
-      const res = await apiFetch("/api/hexpool/status")
+      const res = await apiFetch("/api/hexpool/status?cached_only=1")
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "加载状态失败")
       setStatus(data.status)

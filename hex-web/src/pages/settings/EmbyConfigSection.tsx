@@ -401,7 +401,7 @@ export function EmbyConfigSection({
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="text-[13px] font-medium text-foreground">附加 Emby 实例</div>
-                    <div className="text-xs text-muted-foreground">为副 Emby 分配 2077–2082 独立 302 反代端口</div>
+                    <div className="text-xs text-muted-foreground">为副 Emby 分配独立 302 反代端口（留空自动分配 2077–2082，也可手动指定任意 1–65535 端口）</div>
                   </div>
                   <Button type="button" variant="outline" size="xs" onClick={addAdditionalEmbyServer} className="shrink-0">
                     <Plus className="h-3.5 w-3.5" />添加
@@ -435,11 +435,21 @@ export function EmbyConfigSection({
                           />
                           <Input
                             type="number"
-                            min={2077}
-                            max={2082}
+                            min={1}
+                            max={65535}
                             value={server.port || ""}
-                            onChange={e => updateAdditionalEmbyServer(index, "port", Number(e.target.value) || 0)}
-                            placeholder={String(2077 + index)}
+                            onChange={e => {
+                              const raw = e.target.value.trim()
+                              if (!raw) {
+                                updateAdditionalEmbyServer(index, "port", 0)
+                                return
+                              }
+                              const parsed = Math.trunc(Number(raw))
+                              if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535) {
+                                updateAdditionalEmbyServer(index, "port", parsed)
+                              }
+                            }}
+                            placeholder={`自动(${2077 + index})`}
                           />
                         </div>
                         <Input

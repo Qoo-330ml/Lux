@@ -2660,7 +2660,7 @@ fn fallback_delivery_rank_for_source_kind(sk_lower: &str, order: &[String]) -> u
         .unwrap_or(order.len() * 2 + 1)
 }
 
-fn compute_pending_hints(
+pub fn compute_pending_hints(
     seasons: &[MediaSeasonRow],
     meta: &SubscriptionGapMeta,
 ) -> Vec<EpisodeHint> {

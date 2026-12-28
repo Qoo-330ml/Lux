@@ -1822,12 +1822,17 @@ pub(crate) async fn execute_scheduled_strm_task(
     let scope = binding_scope_for_strm_task(idx);
     let scoped_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
     let effective_gen = state.strm.resolve_binding_generation(scoped_gen).await;
-    let eff_system_host = if !system_host.trim().is_empty() {
-        system_host.trim().to_owned()
-    } else {
-        state.config.read().system.host.clone()
+    let (eff_system_host, eff_playback_port) = {
+        let cfg = state.config.read();
+        let host = if !system_host.trim().is_empty() {
+            system_host.trim().to_owned()
+        } else {
+            cfg.system.host.clone()
+        };
+        (host, cfg.effective_playback_port_with_env())
     };
     state.strm.set_system_host(eff_system_host.clone());
+    state.strm.set_redirect_port(eff_playback_port);
 
     let account_key = {
         let full_cfg = state.config.read();
@@ -2465,6 +2470,21 @@ async fn run_115_sign_in_inner(state: &AppState, force: bool) -> (usize, usize, 
                         "account": label,
                         "quota_key": qk,
                         "result": val,
+                    })),
+                );
+            }
+            Err(e) if hexgate_p115::is_points_sign_unsupported_terminal_error(&e) => {
+                let msg = format!("115 账号「{label}」已跳过每日自动签到: {e}");
+                state.emit_system_log(
+                    "warn",
+                    "115",
+                    msg,
+                    Some(json!({
+                        "action": "p115.daily_sign_in_skipped",
+                        "account": label,
+                        "quota_key": qk,
+                        "reason": "unsupported_terminal",
+                        "error": e.to_string(),
                     })),
                 );
             }
@@ -4952,6 +4972,8 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
     }
 
     let ledger = state.pool115.guest_ledger();
+    let ledger_rev = ledger.as_ref().map_or(0, |l| l.revision());
+    let poll_tracker = state.pool115.guest_cleanup_tracker();
     let targets = state.pool115.collect_guest_cleanup_targets();
     let svc = GuestCleanupService::new();
     let mut summary = GuestCleanupReport::default();
@@ -4972,6 +4994,14 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
         if !acct_cfg.enabled {
             continue;
         }
+        if !poll_tracker.should_poll(
+            &target.account_key,
+            acct_cfg.high_watermark_pct,
+            ledger_rev,
+            force,
+        ) {
+            continue;
+        }
 
         summary.accounts_checked += 1;
         match svc
@@ -4979,6 +5009,15 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
             .await
         {
             Ok(acct_report) => {
+                poll_tracker.record_result(
+                    &target.account_key,
+                    acct_cfg.high_watermark_pct,
+                    ledger_rev,
+                    acct_report.used_pct_before,
+                    acct_report.total_bytes,
+                    acct_report.triggered,
+                    false,
+                );
                 if acct_report.triggered {
                     summary.accounts_triggered += 1;
                 }
@@ -4992,6 +5031,15 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
                 summary.accounts.push(acct_report);
             }
             Err(err) => {
+                poll_tracker.record_result(
+                    &target.account_key,
+                    acct_cfg.high_watermark_pct,
+                    ledger_rev,
+                    0.0,
+                    0,
+                    false,
+                    true,
+                );
                 warn!(
                     account = %target.account_name,
                     account_key = %target.account_key,
@@ -19154,6 +19202,153 @@ mod tests {
             3,
             "missing distinct-UID account must not fall back to primary_driver"
         );
+    }
+
+    #[tokio::test]
+    async fn daily_115_sign_in_skips_healthy_a1_without_auto_disable_and_disables_truly_expired() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use hexgate_core::config::CookieAccount;
+        use hexgate_p115::ApiEndpoints;
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/ok/points_sign",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        r#"{"state":true,"code":0,"data":{"points_num":1}}"#,
+                    )
+                }),
+            )
+            .route(
+                "/a1/points_sign",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        r#"{"state":false,"error":"请重新登录","errno":99,"request":"/android/2.0/user/points_sign","data":[]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/a1/status_check",
+                get(|| async { (StatusCode::OK, r#"{"state":true}"#) }),
+            )
+            .route(
+                "/dead/points_sign",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        r#"{"state":false,"error":"请重新登录","errno":99,"data":[]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/dead/status_check",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        r#"{"state":false,"errno":99,"error":"请重新登录"}"#,
+                    )
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.sign_in_enabled = true;
+            cfg.cookies.main_cookies = vec![
+                CookieAccount {
+                    name: "正常主号".into(),
+                    enabled: true,
+                    cookie: "UID=4577361_R1_1785416734; CID=cm1; SEID=sm1".into(),
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: "过期主号".into(),
+                    enabled: true,
+                    cookie: "UID=4577362_R1_1785416735; CID=cm2; SEID=sm2".into(),
+                    ..Default::default()
+                },
+            ];
+            cfg.cookies.guest_cookies = vec![CookieAccount {
+                name: "Qoo小号".into(),
+                enabled: true,
+                cookie: "UID=1182480_A1_1797901524; CID=cg; SEID=sg".into(),
+                ..Default::default()
+            }];
+        }
+        let cookies_cfg = state.config.read().cookies.clone();
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+
+        state
+            .pool115
+            .driver_by_name("正常主号")
+            .unwrap()
+            .client()
+            .set_api_endpoints(ApiEndpoints {
+                points_sign_in: format!("{base}/ok/points_sign"),
+                ..Default::default()
+            });
+        state
+            .pool115
+            .driver_by_name("Qoo小号")
+            .unwrap()
+            .client()
+            .set_api_endpoints(ApiEndpoints {
+                points_sign_in: format!("{base}/a1/points_sign"),
+                status_check: format!("{base}/a1/status_check"),
+                ..Default::default()
+            });
+        state
+            .pool115
+            .driver_by_name("过期主号")
+            .unwrap()
+            .client()
+            .set_api_endpoints(ApiEndpoints {
+                points_sign_in: format!("{base}/dead/points_sign"),
+                status_check: format!("{base}/dead/status_check"),
+                ..Default::default()
+            });
+
+        let (attempted, succeeded, failed) = run_115_sign_in_inner(&state, true).await;
+        assert_eq!(attempted, 3);
+        assert_eq!(succeeded, 1);
+        // Only the genuinely expired account counts as failed; healthy A1 is skipped cleanly.
+        assert_eq!(failed, 1);
+
+        let persisted = state.persist_disabled_115_accounts().await;
+        assert_eq!(persisted, 1, "only the genuinely expired account must be auto-disabled");
+
+        let cfg_after = state.config.read().cookies.clone();
+        assert!(
+            cfg_after.main_cookies[0].enabled,
+            "healthy main account must remain enabled"
+        );
+        assert!(
+            !cfg_after.main_cookies[1].enabled,
+            "genuinely expired account must be persisted as disabled"
+        );
+        assert!(
+            cfg_after.guest_cookies[0].enabled,
+            "healthy Web A1 guest account must remain enabled"
+        );
+
+        srv.abort();
     }
 
     #[tokio::test]
