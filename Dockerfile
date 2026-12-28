@@ -62,8 +62,12 @@ FROM rust:1.94-bookworm AS builder
 
 WORKDIR /src
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev \
+    && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev lld \
     && rm -rf /var/lib/apt/lists/*
+
+# Use lld instead of single-threaded GNU ld to speed up ThinLTO final linking on amd64 & arm64.
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/lux-plugin-protocol/Cargo.toml crates/lux-plugin-protocol/Cargo.toml
@@ -81,6 +85,8 @@ COPY crates/hexgate-subscription/Cargo.toml crates/hexgate-subscription/Cargo.to
 COPY crates/hexgate-server/Cargo.toml crates/hexgate-server/Cargo.toml
 
 # Tier 1 cache: third-party dependencies only (changes only when Cargo.toml / Cargo.lock changes).
+# Build `luxd` as `--lib` to preserve exact workspace feature unification while skipping
+# wasted ThinLTO binary linking of the placeholder `luxd` executable.
 RUN mkdir -p src/bin \
         crates/lux-plugin-protocol/src \
         crates/lux-plugin-cli/src \
@@ -103,22 +109,55 @@ RUN mkdir -p src/bin \
          printf 'pub fn placeholder() {}\n' > "crates/${crate}/src/lib.rs"; \
        done \
     && printf 'fn main() {}\n' > crates/hexgate-server/src/main.rs \
-    && cargo build --profile release-docker --locked --bin luxd
+    && cargo build --profile release-docker --locked --lib
 
-# Tier 2 cache: compile internal workspace crates (11 hexgate-* + lux-plugin-*) independently of src/.
-COPY crates ./crates
-RUN find crates -type f -name '*.rs' -exec touch {} + \
-    && cargo build --profile release-docker --locked --bin luxd
+# Tier 2a cache: foundation & domain workspace crates (everything except high-churn hexgate-server).
+COPY crates/lux-plugin-protocol ./crates/lux-plugin-protocol
+COPY crates/hexgate-core ./crates/hexgate-core
+COPY crates/hexgate-db ./crates/hexgate-db
+COPY crates/hexgate-p115 ./crates/hexgate-p115
+COPY crates/hexgate-drivers ./crates/hexgate-drivers
+COPY crates/hexgate-organizer ./crates/hexgate-organizer
+COPY crates/hexgate-strm ./crates/hexgate-strm
+COPY crates/hexgate-upload ./crates/hexgate-upload
+COPY crates/hexgate-services ./crates/hexgate-services
+COPY crates/hexgate-subscription ./crates/hexgate-subscription
+COPY crates/hexgate-sources ./crates/hexgate-sources
+RUN find \
+        crates/lux-plugin-protocol \
+        crates/hexgate-core \
+        crates/hexgate-db \
+        crates/hexgate-p115 \
+        crates/hexgate-drivers \
+        crates/hexgate-organizer \
+        crates/hexgate-strm \
+        crates/hexgate-upload \
+        crates/hexgate-services \
+        crates/hexgate-subscription \
+        crates/hexgate-sources \
+        -type f -name '*.rs' -exec touch {} + \
+    && cargo build --profile release-docker --locked --lib
 
-# Tier 3 cache: compile Lux main binary (src/) reusing cached third-party + hexgate-* rlibs.
+# Tier 2b cache: high-churn hexgate-server crate (route/scheduler/state edits reuse Tier 1 + 2a).
+COPY crates/hexgate-server ./crates/hexgate-server
+RUN find crates/hexgate-server -type f -name '*.rs' -exec touch {} + \
+    && cargo build --profile release-docker --locked --lib
+
+# Tier 3 cache: compile Lux main binary (src/) reusing cached third-party + all workspace rlibs.
+# Move the final stripped binary to /out/luxd and drop single-use target/ intermediates from this
+# final builder layer so GHA cache export stays small and fast (Tier 1/2a/2b layers retain target/).
 COPY build.rs ./build.rs
 COPY src ./src
 COPY assets ./assets
 COPY migrations ./migrations
 COPY migrations-postgres ./migrations-postgres
 COPY logo.svg ./logo.svg
-RUN find src -type f -name '*.rs' -exec touch {} + \
-    && cargo build --profile release-docker --locked --bin luxd
+RUN touch build.rs \
+    && find src -type f -name '*.rs' -exec touch {} + \
+    && cargo build --profile release-docker --locked --bin luxd \
+    && mkdir -p /out \
+    && mv target/release-docker/luxd /out/luxd \
+    && rm -rf target
 
 # Final zero-shell Distroless Debian 12 image (ordered least-changing -> most-changing).
 FROM ${LUX_RUNTIME_IMAGE}
@@ -136,7 +175,7 @@ COPY --from=bundled-plugins /out-bundled-plugins /usr/local/share/lux/bundled-pl
 COPY --from=web-builder /out-static /usr/local/share/lux/web
 
 # Layer 2 (changes on backend updates): stripped ThinLTO luxd binary
-COPY --from=builder /src/target/release-docker/luxd /usr/local/bin/luxd
+COPY --from=builder /out/luxd /usr/local/bin/luxd
 
 # Layer 3 (changes on frontend updates): hashed JS/CSS SPA bundles (~5.8 MB)
 COPY --from=web-builder /out-app /usr/local/share/lux/web

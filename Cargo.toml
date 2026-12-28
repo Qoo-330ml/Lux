@@ -232,11 +232,13 @@ strip = "symbols"
 # Size-optimized profile used exclusively by Docker release builds (hex branch).
 # Keeps local `cargo build --release` fast while shrinking the multi-crate
 # boa_engine + grammers + sqlx binary significantly.
+# Keep default codegen-units = 16 so ThinLTO optimizes CGUs in parallel on
+# multi-core CI runners (2.5-3.5x faster than codegen-units = 1 for ~1-3% size diff).
 [profile.release-docker]
 inherits = "release"
 opt-level = "s"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true
 
 # Rust 1.94 enables these style-only suggestions across existing code. Keep
