@@ -1,6 +1,11 @@
 use super::super::names::DirectoryRegularFilesCache;
 use super::*;
 
+enum IncrementalPathOutcome {
+    Processed { created_items: usize },
+    SilentlyUpdatedStrm,
+}
+
 #[derive(Clone, Copy)]
 struct IncrementalPathContext<'a> {
     library_kind: &'a str,
@@ -162,7 +167,7 @@ impl ScanJobService {
             if cancellation.load(Ordering::Acquire) {
                 return self.cancel_running_job(&job.id).await;
             }
-            let created = match self
+            let outcome = match self
                 .process_incremental_path(
                     library_kind,
                     job,
@@ -174,7 +179,7 @@ impl ScanJobService {
                 )
                 .await
             {
-                Ok(created) => created,
+                Ok(outcome) => outcome,
                 Err(error) => {
                     self.database
                         .finish_scan_job(&job.id, "FAILED", Some(&error.to_string()))
@@ -191,13 +196,28 @@ impl ScanJobService {
                     return Err(error.into());
                 }
             };
-            created_items = created_items.saturating_add(created);
             if cancellation.load(Ordering::Acquire) {
                 return self.cancel_running_job(&job.id).await;
             }
-            self.database
-                .mark_scan_job_path_processed(&job.id, &path.library_root_id, &path.relative_path)
-                .await?;
+            match outcome {
+                IncrementalPathOutcome::Processed {
+                    created_items: added,
+                } => {
+                    created_items = created_items.saturating_add(added);
+                    self.database
+                        .mark_scan_job_path_processed(
+                            &job.id,
+                            &path.library_root_id,
+                            &path.relative_path,
+                        )
+                        .await?;
+                }
+                IncrementalPathOutcome::SilentlyUpdatedStrm => {
+                    self.database
+                        .delete_scan_job_path(&job.id, &path.library_root_id, &path.relative_path)
+                        .await?;
+                }
+            }
         }
         let processed = paths.len();
         let next_count = job
@@ -233,7 +253,7 @@ impl ScanJobService {
         classification_cache: &mut MixedClassificationCache,
         regular_files_cache: &DirectoryRegularFilesCache,
         cancellation: &AtomicBool,
-    ) -> Result<usize, ScannerError> {
+    ) -> Result<IncrementalPathOutcome, ScannerError> {
         let root = root.ok_or(ScannerError::LibraryNotFound)?;
         let root_path = Path::new(&root.canonical_path);
         let media_path = root_path.join(&path.relative_path);
@@ -267,10 +287,10 @@ impl ScanJobService {
             self.database
                 .mark_filesystem_entry_missing_by_path(&root.id, &path.relative_path)
                 .await?;
-            return Ok(0);
+            return Ok(IncrementalPathOutcome::Processed { created_items: 0 });
         }
         let Some(metadata) = metadata else {
-            return Ok(0);
+            return Ok(IncrementalPathOutcome::Processed { created_items: 0 });
         };
         let context = IncrementalPathContext {
             library_kind,
@@ -286,7 +306,7 @@ impl ScanJobService {
                 .with_regular_files_cache(regular_files_cache.clone());
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
                 if cancellation.load(Ordering::Acquire) {
-                    return Ok(created_items);
+                    return Ok(IncrementalPathOutcome::Processed { created_items });
                 }
                 created_items = created_items.saturating_add(
                     Box::pin(self.process_incremental_directory_page(
@@ -298,24 +318,32 @@ impl ScanJobService {
                     .await?,
                 );
             }
-            Ok(created_items)
+            Ok(IncrementalPathOutcome::Processed { created_items })
         } else if is_supported_movie_file(&media_path) {
             if cancellation.load(Ordering::Acquire) {
-                return Ok(0);
+                return Ok(IncrementalPathOutcome::Processed { created_items: 0 });
             }
-            self.process_incremental_file(
-                context,
-                &media_path,
-                classification_cache,
-                regular_files_cache,
-            )
-            .await
+            if self
+                .try_silently_update_existing_strm(job, root, root_path, &media_path)
+                .await?
+            {
+                return Ok(IncrementalPathOutcome::SilentlyUpdatedStrm);
+            }
+            let created_items = self
+                .process_incremental_file(
+                    context,
+                    &media_path,
+                    classification_cache,
+                    regular_files_cache,
+                )
+                .await?;
+            Ok(IncrementalPathOutcome::Processed { created_items })
         } else if super::super::library::is_supported_incremental_sidecar_file(&media_path) {
             self.process_incremental_sidecar_file(job, root, root_path, &media_path)
                 .await?;
-            Ok(0)
+            Ok(IncrementalPathOutcome::Processed { created_items: 0 })
         } else {
-            Ok(0)
+            Ok(IncrementalPathOutcome::Processed { created_items: 0 })
         }
     }
 
@@ -536,6 +564,12 @@ impl ScanJobService {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(created_items);
             }
+            if self
+                .try_silently_update_existing_strm(job, root, root_path, &file)
+                .await?
+            {
+                continue;
+            }
             created_items = created_items.saturating_add(
                 self.process_incremental_file(
                     context,
@@ -563,6 +597,69 @@ impl ScanJobService {
         }
 
         Ok(created_items)
+    }
+
+    /// Silently refreshes an active, already-indexed non-empty `.strm` file's stored target URL
+    /// and filesystem fingerprint without resetting probe status or queuing metadata/probe work.
+    async fn try_silently_update_existing_strm(
+        &self,
+        job: &StoredScanJob,
+        root: &StoredLibraryRoot,
+        root_path: &Path,
+        file: &Path,
+    ) -> Result<bool, ScannerError> {
+        if !is_strm_file(file) {
+            return Ok(false);
+        }
+        let relative_path = file
+            .strip_prefix(root_path)
+            .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
+            .to_str()
+            .ok_or(ScannerError::NonUtf8Path)?;
+        let Some(existing_entry) = self
+            .database
+            .find_active_non_empty_strm_entry(&root.id, relative_path)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let strm_target = super::super::library::read_strm_target(file).await?;
+        if strm_target.kind == StrmTargetKind::Empty {
+            return Ok(false);
+        }
+        let Some(external_url) = strm_target.value.as_deref() else {
+            return Ok(false);
+        };
+        let strm_target_kind = super::super::library::strm_target_kind_name(&strm_target);
+        let observation = current_file_observation(root_path, file).await?;
+        let fingerprint = LibraryScanner::resolve_or_compute_fingerprint(
+            file,
+            &observation,
+            Some(&existing_entry),
+        )
+        .await?;
+        let device = observation
+            .device
+            .and_then(|value| i64::try_from(value).ok());
+        let inode = observation
+            .inode
+            .and_then(|value| i64::try_from(value).ok());
+        self.database
+            .silently_update_strm_content(
+                FilesystemEntryUpdate {
+                    id: &existing_entry.id,
+                    size: observation.size,
+                    modified_at: observation.modified_at,
+                    fingerprint: &fingerprint,
+                    device,
+                    inode,
+                    last_seen_generation: &job.generation,
+                },
+                strm_target_kind,
+                external_url,
+            )
+            .await?;
+        Ok(true)
     }
 
     async fn process_incremental_file(
@@ -920,6 +1017,239 @@ mod tests {
             unresolved, 1,
             "Extra.Clip.mkv under tvshow.nfo must stay unresolved, not movie"
         );
+
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn existing_strm_content_edit_silently_updates_target_without_followups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp.path().join("config"),
+        })
+        .await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("STRM Movies", LibraryKind::Movie, true)
+            .await?;
+        let root = temp.path().join("Strm");
+        tokio::fs::create_dir_all(&root).await?;
+        let strm_path = root.join("Alpha.2024.strm");
+        tokio::fs::write(&strm_path, b"https://cdn.example/old.mkv\n").await?;
+        let root_record = libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+            .await?
+            .root;
+
+        let jobs = ScanJobService::new(database.clone());
+        let initial_job = jobs
+            .enqueue_incremental_changes(
+                library.id,
+                vec![IncrementalScanChange {
+                    root_id: root_record.id.to_string(),
+                    relative_path: "Alpha.2024.strm".to_owned(),
+                    kind: ChangeKind::Create,
+                }],
+            )
+            .await?;
+        jobs.run_to_completion(&initial_job.id, 100, None).await?;
+
+        let source_id: String = sqlx::query_scalar(
+            "SELECT ms.id
+             FROM media_sources ms
+             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             WHERE fe.relative_path = 'Alpha.2024.strm'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        sqlx::query("UPDATE media_sources SET probe_status = 'READY' WHERE id = ?")
+            .bind(&source_id)
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO media_chapters (
+                 id, media_source_id, start_position_ticks, name, marker_type,
+                 chapter_index, provider_id, confidence
+             ) VALUES ('chap-1', ?, 0, 'Intro', 'INTRO_START', 0, 'test-provider', 1.0)",
+        )
+        .bind(&source_id)
+        .execute(database.pool())
+        .await?;
+
+        // Modify the .strm content (different URL and file size).
+        tokio::fs::write(
+            &strm_path,
+            b"https://cdn.example/new-updated-direct-link.mkv\n",
+        )
+        .await?;
+        let modify_job = jobs
+            .enqueue_incremental_changes(
+                library.id,
+                vec![IncrementalScanChange {
+                    root_id: root_record.id.to_string(),
+                    relative_path: "Alpha.2024.strm".to_owned(),
+                    kind: ChangeKind::Modify,
+                }],
+            )
+            .await?;
+        jobs.run_batch(&modify_job.id, 100).await?;
+
+        let updated: (Option<String>, Option<String>, String) = sqlx::query_as(
+            "SELECT external_url, strm_target_kind, probe_status
+             FROM media_sources WHERE id = ?",
+        )
+        .bind(&source_id)
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(
+            updated.0.as_deref(),
+            Some("https://cdn.example/new-updated-direct-link.mkv")
+        );
+        assert_eq!(updated.1.as_deref(), Some("URL"));
+        assert_eq!(updated.2, "READY", "probe_status must stay READY");
+
+        let chapter_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM media_chapters WHERE media_source_id = ?")
+                .bind(&source_id)
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(chapter_count, 1, "existing chapters must not be cleared");
+
+        let target_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scan_job_targets WHERE job_id = ?")
+                .bind(&modify_job.id)
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(
+            target_count, 0,
+            "silent STRM edit must not queue local metadata or auto-match targets"
+        );
+        let probe_count = database
+            .count_strm_media_sources_for_incremental_scan(&modify_job.id)
+            .await?;
+        assert_eq!(
+            probe_count, 0,
+            "silent STRM edit must not schedule automatic STRM probe"
+        );
+        let affected_items = database
+            .list_media_item_ids_for_incremental_scan(&modify_job.id)
+            .await?;
+        assert!(
+            affected_items.is_empty(),
+            "silent STRM edit must not trigger fallback online metadata match"
+        );
+        jobs.run_to_completion(&modify_job.id, 100, None).await?;
+        let completed_status: String =
+            sqlx::query_scalar("SELECT status FROM scan_jobs WHERE id = ?")
+                .bind(&modify_job.id)
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(completed_status, "COMPLETED");
+
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_strm_populated_later_and_new_strm_still_queue_followups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp.path().join("config"),
+        })
+        .await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("STRM Followups", LibraryKind::Movie, true)
+            .await?;
+        let root = temp.path().join("Strm");
+        tokio::fs::create_dir_all(&root).await?;
+        let empty_strm = root.join("Empty.2024.strm");
+        tokio::fs::write(&empty_strm, b"").await?;
+        let root_record = libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+            .await?
+            .root;
+
+        let jobs = ScanJobService::new(database.clone());
+        let initial_job = jobs
+            .enqueue_incremental_changes(
+                library.id,
+                vec![IncrementalScanChange {
+                    root_id: root_record.id.to_string(),
+                    relative_path: "Empty.2024.strm".to_owned(),
+                    kind: ChangeKind::Create,
+                }],
+            )
+            .await?;
+        jobs.run_to_completion(&initial_job.id, 100, None).await?;
+        let initial_kind: Option<String> = sqlx::query_scalar(
+            "SELECT ms.strm_target_kind
+             FROM media_sources ms
+             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             WHERE fe.relative_path = 'Empty.2024.strm'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(initial_kind.as_deref(), Some("EMPTY"));
+
+        // Populating a previously EMPTY .strm must still run the normal incremental pipeline.
+        tokio::fs::write(&empty_strm, b"https://cdn.example/populated.mkv\n").await?;
+        let populate_job = jobs
+            .enqueue_incremental_changes(
+                library.id,
+                vec![IncrementalScanChange {
+                    root_id: root_record.id.to_string(),
+                    relative_path: "Empty.2024.strm".to_owned(),
+                    kind: ChangeKind::Modify,
+                }],
+            )
+            .await?;
+        jobs.run_batch(&populate_job.id, 100).await?;
+        let populate_targets: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scan_job_targets WHERE job_id = ?")
+                .bind(&populate_job.id)
+                .fetch_one(database.pool())
+                .await?;
+        assert!(populate_targets > 0);
+        let populate_probe_count = database
+            .count_strm_media_sources_for_incremental_scan(&populate_job.id)
+            .await?;
+        assert_eq!(populate_probe_count, 1);
+        jobs.run_to_completion(&populate_job.id, 100, None).await?;
+
+        // A brand-new .strm file must also run the normal incremental pipeline.
+        tokio::fs::write(
+            root.join("BrandNew.2024.strm"),
+            b"https://cdn.example/new.mkv\n",
+        )
+        .await?;
+        let create_job = jobs
+            .enqueue_incremental_changes(
+                library.id,
+                vec![IncrementalScanChange {
+                    root_id: root_record.id.to_string(),
+                    relative_path: "BrandNew.2024.strm".to_owned(),
+                    kind: ChangeKind::Create,
+                }],
+            )
+            .await?;
+        jobs.run_batch(&create_job.id, 100).await?;
+        let create_targets: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scan_job_targets WHERE job_id = ?")
+                .bind(&create_job.id)
+                .fetch_one(database.pool())
+                .await?;
+        assert!(create_targets > 0);
+        let create_probe_count = database
+            .count_strm_media_sources_for_incremental_scan(&create_job.id)
+            .await?;
+        assert_eq!(create_probe_count, 1);
+        jobs.run_to_completion(&create_job.id, 100, None).await?;
 
         database.close().await;
         Ok(())

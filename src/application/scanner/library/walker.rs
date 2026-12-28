@@ -214,7 +214,7 @@ pub(in crate::application::scanner) async fn read_strm_target(
     Ok(classify_strm_target(&contents))
 }
 
-pub(super) fn strm_target_kind_name(target: &StrmTarget) -> &'static str {
+pub(in crate::application::scanner) fn strm_target_kind_name(target: &StrmTarget) -> &'static str {
     match target.kind {
         StrmTargetKind::Empty => "EMPTY",
         StrmTargetKind::Url => "URL",
