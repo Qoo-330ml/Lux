@@ -68,6 +68,8 @@ export type AdminPlugin = {
   apiVersion?: number;
   version?: string | null;
   runtime?: string | null;
+  compatibleEditions?: string[];
+  compatible?: boolean;
   capabilities?: string[];
   subscribedEvents?: string[];
   permissions?: {
@@ -211,6 +213,8 @@ export type AdminHexPluginPackage = {
   version: string;
   api_version?: string;
   description: string;
+  compatible_editions?: string[];
+  compatible?: boolean;
   source: "builtin" | "catalog" | "external" | "override" | string;
   running: boolean;
   ready: boolean;
@@ -227,6 +231,7 @@ export type AdminHexPluginPackage = {
 };
 
 export type AdminHexPluginPackagesResponse = {
+  edition?: string;
   packages: AdminHexPluginPackage[];
   supports_external_install?: boolean;
   mode?: string;

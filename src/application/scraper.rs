@@ -3055,7 +3055,8 @@ impl ScraperFailureCause {
                 PluginServiceError::UnknownPlugin(_) => Self::PluginNotInstalled,
                 PluginServiceError::Unavailable(_)
                 | PluginServiceError::PermissionApprovalRequired(_) => Self::PluginDisabled,
-                PluginServiceError::Unsupported(_) => Self::PluginUnsupported,
+                PluginServiceError::Unsupported(_)
+                | PluginServiceError::IncompatibleEdition { .. } => Self::PluginUnsupported,
                 PluginServiceError::InvalidRequest(_) => Self::PluginInvalidRequest,
                 PluginServiceError::InvalidConfig => Self::PluginConfigInvalid,
                 PluginServiceError::NoUpdate

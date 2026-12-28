@@ -106,6 +106,14 @@ impl PluginService {
         self.hexgate.read().ok().and_then(|guard| guard.clone())
     }
 
+    pub fn current_edition(&self) -> &'static str {
+        if self.hexgate().is_some() {
+            LUX_EDITION_HEXGATE
+        } else {
+            LUX_EDITION_STANDARD
+        }
+    }
+
     pub(crate) fn provider_cache(&self) -> ProviderResponseCache {
         self.provider_cache.clone()
     }

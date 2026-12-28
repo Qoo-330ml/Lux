@@ -15,6 +15,21 @@ use crate::danmaku_xml::validate_danmaku_xml;
 pub const PLUGIN_FORMAT_VERSION: u32 = 1;
 pub const PLUGIN_API_VERSION: u32 = 1;
 pub const PLUGIN_API_VERSION_V2: u32 = 2;
+pub const LUX_EDITION_STANDARD: &str = "lux";
+pub const LUX_EDITION_HEXGATE: &str = "lux-hexgate";
+pub const ALL_LUX_EDITIONS: [&str; 2] = [LUX_EDITION_STANDARD, LUX_EDITION_HEXGATE];
+
+pub fn is_valid_lux_edition(value: &str) -> bool {
+    ALL_LUX_EDITIONS.contains(&value)
+}
+
+/// Returns whether a plugin declaring `compatible_editions` can run on `edition`.
+///
+/// An omitted/empty list means universal compatibility with every Lux edition so legacy
+/// manifests and store entries stay backward-compatible.
+pub fn editions_support(compatible_editions: &[String], edition: &str) -> bool {
+    compatible_editions.is_empty() || compatible_editions.iter().any(|entry| entry == edition)
+}
 pub const PLUGIN_CATEGORY_SCRAPER: &str = "SCRAPER";
 pub const PLUGIN_CATEGORY_MEDIA: &str = "MEDIA";
 pub const PLUGIN_CATEGORY_NETWORK: &str = "NETWORK";
@@ -187,6 +202,10 @@ pub struct PluginManifest {
     pub supported_item_types: Vec<String>,
     #[serde(default)]
     pub supported_media_source_kinds: Vec<String>,
+    /// Lux editions this plugin is compatible with (`"lux"`, `"lux-hexgate"`).
+    /// Empty or omitted means universal compatibility across all editions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatible_editions: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -222,6 +241,10 @@ impl PluginManifest {
         self.config_fields
             .iter()
             .find(|field| field.key == SECRET_CONFIG_FIELD_KEY)
+    }
+
+    pub fn supports_edition(&self, edition: &str) -> bool {
+        editions_support(&self.compatible_editions, edition)
     }
 
     pub fn validate(&self) -> Result<(), PluginManifestError> {
@@ -595,13 +618,27 @@ impl PluginManifest {
         }
         if self.supported_item_types.len() > 32
             || self.supported_media_source_kinds.len() > 8
+            || self.compatible_editions.len() > 8
             || self.capabilities.len() > 64
             || self.aliases.len() > 16
         {
             return Err(PluginManifestError::Invalid(
-                "manifest declares too many item types, media source kinds, capabilities or aliases"
+                "manifest declares too many item types, media source kinds, compatible editions, capabilities or aliases"
                     .to_owned(),
             ));
+        }
+        let mut seen_editions = std::collections::HashSet::new();
+        for edition in &self.compatible_editions {
+            if !is_valid_lux_edition(edition) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "unsupported compatible edition: {edition}"
+                )));
+            }
+            if !seen_editions.insert(edition.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate compatible edition: {edition}"
+                )));
+            }
         }
         for source_kind in &self.supported_media_source_kinds {
             if !matches!(
@@ -3099,9 +3136,9 @@ mod tests {
         HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_GET_METHOD,
         HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
         HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
-        NotificationSendRpcRequest, NotificationSendRpcResult, NotificationSendStatus,
-        PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_SUBTITLE, PluginManifest, PluginWireMessage,
-        required_host_api_permission,
+        LUX_EDITION_HEXGATE, LUX_EDITION_STANDARD, NotificationSendRpcRequest,
+        NotificationSendRpcResult, NotificationSendStatus, PLUGIN_TYPE_GENERAL,
+        PLUGIN_TYPE_SUBTITLE, PluginManifest, PluginWireMessage, required_host_api_permission,
     };
     use serde_json::json;
 
@@ -3542,5 +3579,68 @@ mod tests {
             required_host_api_permission(HOST_ITEM_UPSERT_RATINGS_METHOD),
             Some(HOST_API_METADATA_RATINGS_WRITE)
         );
+    }
+
+    #[test]
+    fn compatible_editions_validate_and_default_to_universal() {
+        let legacy = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.lux.legacy",
+            "name": "Legacy",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "ip_location",
+            "category": "NETWORK",
+            "capabilities": ["ip.location"]
+        }))
+        .expect("legacy manifest without compatibleEditions should validate");
+        assert!(legacy.compatible_editions.is_empty());
+        assert!(legacy.supports_edition(LUX_EDITION_STANDARD));
+        assert!(legacy.supports_edition(LUX_EDITION_HEXGATE));
+
+        let standard_only = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.lux.ffmpeg-only",
+            "name": "FFmpeg Only",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "media_probe",
+            "category": "MEDIA",
+            "compatibleEditions": ["lux"],
+            "capabilities": ["media.probe"]
+        }))
+        .expect("standard-only manifest should validate");
+        assert!(standard_only.supports_edition(LUX_EDITION_STANDARD));
+        assert!(!standard_only.supports_edition(LUX_EDITION_HEXGATE));
+
+        let invalid = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.lux.bad-edition",
+            "name": "Bad Edition",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "ip_location",
+            "category": "NETWORK",
+            "compatibleEditions": ["unknown-edition"],
+            "capabilities": ["ip.location"]
+        }));
+        assert!(invalid.is_err());
+
+        let duplicate = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.lux.dup-edition",
+            "name": "Dup Edition",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "ip_location",
+            "category": "NETWORK",
+            "compatibleEditions": ["lux", "lux"],
+            "capabilities": ["ip.location"]
+        }));
+        assert!(duplicate.is_err());
     }
 }

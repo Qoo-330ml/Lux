@@ -24,6 +24,8 @@ const sampleLuxPlugin: AdminPlugin = {
   category: "SCRAPER",
   version: "0.1.14",
   runtime: "process",
+  compatibleEditions: ["lux", "lux-hexgate"],
+  compatible: true,
   capabilities: ["metadata.search"],
   status: "READY",
   running: true,
@@ -305,5 +307,53 @@ describe("Unified AdminPluginsPage (Lux + Hexgate)", () => {
       config115?.click();
     });
     expect(container.querySelector('[data-testid="route-probe"]')?.textContent).toBe("/admin/cloud?tab=115");
+  });
+
+  it("displays edition compatibility badges and disables install for standard-only plugins on Hexgate edition", async () => {
+    const standardOnlyPlugin: AdminPlugin = {
+      id: "org.lux.intro-outro-detector",
+      name: "片头片尾检测",
+      description: "依赖 FFmpeg 与 Chromaprint 指纹。",
+      category: "MEDIA",
+      version: "0.2.0",
+      runtime: "process",
+      compatibleEditions: ["lux"],
+      compatible: false,
+      capabilities: ["chapters.detect"],
+      status: "INCOMPATIBLE",
+      running: false,
+      lastError: null,
+      installed: false,
+      enabled: false,
+      configured: true,
+      available: false,
+      unavailableReason: "INCOMPATIBLE_EDITION",
+      configurable: false,
+      configFields: [],
+      configSource: "NONE",
+    };
+    vi.spyOn(api, "adminPlugins").mockResolvedValue({
+      edition: "lux-hexgate",
+      plugins: [sampleLuxPlugin, standardOnlyPlugin],
+      total: 2,
+    });
+
+    await renderPage();
+
+    const cards = Array.from(container.querySelectorAll<HTMLElement>(".lux-admin-plugin-card"));
+    const tmdbCard = cards.find((card) => card.querySelector("h2")?.textContent === "TMDb 元数据插件");
+    const introCard = cards.find((card) => card.querySelector("h2")?.textContent === "片头片尾检测");
+    const webdavCard = container.querySelector<HTMLElement>('[data-plugin-id="webdav"]');
+
+    expect(tmdbCard?.textContent).toContain("通用");
+    expect(introCard?.textContent).toContain("仅普通版");
+    expect(webdavCard?.textContent).toContain("仅融合版");
+
+    const incompatibleBtn = introCard?.querySelector<HTMLButtonElement>(
+      'button[aria-label="片头片尾检测 与当前版本不兼容"]',
+    );
+    expect(incompatibleBtn).not.toBeNull();
+    expect(incompatibleBtn?.disabled).toBe(true);
+    expect(incompatibleBtn?.textContent).toContain("当前版本不适用");
   });
 });

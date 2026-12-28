@@ -102,6 +102,13 @@ pub struct PluginPackageManifest {
     pub description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub released_at: String,
+    #[serde(
+        default,
+        rename = "compatibleEditions",
+        alias = "compatible_editions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub compatible_editions: Vec<String>,
     #[serde(default)]
     pub artifacts: BTreeMap<String, PackageArtifactSpec>,
 }
@@ -117,6 +124,13 @@ pub struct PluginRegistryEntry {
     pub version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(
+        default,
+        rename = "compatibleEditions",
+        alias = "compatible_editions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub compatible_editions: Vec<String>,
     pub manifest_url: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub installed: bool,

@@ -66,6 +66,7 @@ fn builtin_media_info_plugin() -> Option<DiscoveredPlugin> {
         },
         "type": PLUGIN_TYPE_MEDIA_PROBE,
         "category": PLUGIN_CATEGORY_MEDIA,
+        "compatibleEditions": [LUX_EDITION_HEXGATE],
         "capabilities": [MEDIA_PROBE_CAPABILITY],
         "configFields": [
             {

@@ -1111,6 +1111,13 @@ fn danmaku_plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Respo
             "弹幕插件不支持手动匹配",
         )
         .into_response(),
+        PluginServiceError::IncompatibleEdition { .. } => api_error(
+            headers,
+            StatusCode::CONFLICT,
+            lux::ApiErrorCode::PluginUnavailable,
+            "该插件不兼容当前 Lux 版本",
+        )
+        .into_response(),
         PluginServiceError::UnknownPlugin(_)
         | PluginServiceError::Unavailable(_)
         | PluginServiceError::InvalidConfig

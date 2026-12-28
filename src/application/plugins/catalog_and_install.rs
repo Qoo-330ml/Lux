@@ -50,6 +50,7 @@ impl PluginService {
         let start = offset.max(0).min(total) as usize;
         let end = offset.max(0).saturating_add(limit.max(0)).min(total) as usize;
         Ok(PluginPage {
+            edition: self.current_edition().to_owned(),
             plugins: views[start..end].to_vec(),
             total,
             offset,
@@ -63,6 +64,7 @@ impl PluginService {
         limit: i64,
         installed_only: bool,
     ) -> Result<PluginPage, PluginServiceError> {
+        let current_edition = self.current_edition();
         let catalog = self.catalog_snapshot().await;
         let store_index = self.store_index().await;
         let mut views = Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len() + 1);
@@ -105,12 +107,17 @@ impl PluginService {
                     view.update_available = false;
                 } else {
                     view.latest_version = Some(entry.version.clone());
-                    view.update_available =
-                        installed && is_newer_version(&entry.version, &plugin.manifest.version);
+                    view.update_available = installed
+                        && entry.supports_edition(current_edition)
+                        && is_newer_version(&entry.version, &plugin.manifest.version);
+                    if view.compatible_editions.is_empty() && !entry.compatible_editions.is_empty() {
+                        view.compatible_editions = entry.compatible_editions.clone();
+                        view.compatible = entry.supports_edition(current_edition);
+                    }
                 }
                 views.push(view);
             } else {
-                views.push(remote_plugin_view(entry, installed, enabled));
+                views.push(remote_plugin_view(entry, current_edition, installed, enabled));
             }
             listed_ids.insert(entry.id.clone());
         }
@@ -137,6 +144,7 @@ impl PluginService {
         let start = offset.max(0).min(total) as usize;
         let end = (offset.max(0).saturating_add(limit.max(0))).min(total) as usize;
         Ok(PluginPage {
+            edition: current_edition.to_owned(),
             plugins: views[start..end].to_vec(),
             total,
             offset,
@@ -183,7 +191,17 @@ impl PluginService {
             });
         }
         let was_installed = self.database.has_plugin_installation(&plugin_id).await?;
-        if catalog.get(&plugin_id).is_none() {
+        let current_edition = self.current_edition();
+        if let Some(local_plugin) = catalog.get(&plugin_id) {
+            if !local_plugin.is_builtin() && !local_plugin.manifest.supports_edition(current_edition)
+            {
+                return Err(PluginServiceError::IncompatibleEdition {
+                    plugin_id: plugin_id.clone(),
+                    current_edition: current_edition.to_owned(),
+                    required_editions: local_plugin.manifest.compatible_editions.clone(),
+                });
+            }
+        } else {
             let entry = self
                 .store_index()
                 .await
@@ -191,6 +209,13 @@ impl PluginService {
                 .into_iter()
                 .find(|entry| entry.id == plugin_id)
                 .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+            if !entry.supports_edition(current_edition) {
+                return Err(PluginServiceError::IncompatibleEdition {
+                    plugin_id: plugin_id.clone(),
+                    current_edition: current_edition.to_owned(),
+                    required_editions: entry.compatible_editions.clone(),
+                });
+            }
             self.install_remote_package(&entry, false).await?;
         }
         let current_catalog = self.catalog_snapshot().await;
@@ -350,6 +375,13 @@ impl PluginService {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Ok(false);
         };
+        if !validated_plugin
+            .manifest
+            .supports_edition(self.current_edition())
+        {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Ok(false);
+        }
         let version = validated_plugin.manifest.version.clone();
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
         if self.catalog.read().await.get(plugin_id).is_some() {
@@ -554,6 +586,14 @@ impl PluginService {
             .into_iter()
             .find(|entry| entry.id == plugin_id)
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        let current_edition = self.current_edition();
+        if !entry.supports_edition(current_edition) {
+            return Err(PluginServiceError::IncompatibleEdition {
+                plugin_id: plugin_id.clone(),
+                current_edition: current_edition.to_owned(),
+                required_editions: entry.compatible_editions.clone(),
+            });
+        }
         if !is_newer_version(&entry.version, &plugin.manifest.version) {
             return Err(PluginServiceError::NoUpdate);
         }
@@ -742,6 +782,7 @@ impl PluginService {
         let Some(store) = self.store.as_ref() else {
             return PluginStoreIndex {
                 format_version: 1,
+                hexgate_registry: None,
                 plugins: Vec::new(),
             };
         };
@@ -804,9 +845,18 @@ impl PluginService {
                 return Err(error);
             }
         };
-        if validation_catalog.get(&entry.id).is_none() {
+        let Some(validated_plugin) = validation_catalog.get(&entry.id) else {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
+        };
+        let current_edition = self.current_edition();
+        if !validated_plugin.manifest.supports_edition(current_edition) {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::IncompatibleEdition {
+                plugin_id: entry.id.clone(),
+                current_edition: current_edition.to_owned(),
+                required_editions: validated_plugin.manifest.compatible_editions.clone(),
+            });
         }
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
         if stop_running {
@@ -1097,6 +1147,8 @@ impl PluginService {
         let enabled = installed && enabled && !disabled_by_other_ip_provider;
         let available = enabled && configured && !requires_permission_approval;
         let is_builtin = plugin.is_builtin();
+        let current_edition = self.current_edition();
+        let compatible = is_builtin || plugin.manifest.supports_edition(current_edition);
         let running = if is_builtin { enabled } else { runtime.running };
         let last_error = if is_builtin { None } else { runtime.last_error };
         Ok(PluginView {
@@ -1108,6 +1160,8 @@ impl PluginService {
             version: Some(plugin.manifest.version.clone()),
             runtime: Some(plugin.manifest.runtime.kind.clone()),
             provider_key: plugin.manifest.provider_key.clone(),
+            compatible_editions: plugin.manifest.compatible_editions.clone(),
+            compatible,
             capabilities: plugin.manifest.capabilities.clone(),
             subscribed_events: plugin.manifest.subscribed_events.clone(),
             declared_network_permissions: plugin.manifest.permissions.network.clone(),
@@ -1135,6 +1189,8 @@ impl PluginService {
             available,
             unavailable_reason: if disabled_by_other_ip_provider {
                 Some("OTHER_IP_LOCATION_PLUGIN_INSTALLED".to_owned())
+            } else if !installed && !compatible {
+                Some("INCOMPATIBLE_EDITION".to_owned())
             } else if !installed {
                 Some("NOT_INSTALLED".to_owned())
             } else if !enabled {
@@ -1163,10 +1219,12 @@ impl PluginService {
 
 pub(super) fn remote_plugin_view(
     entry: &PluginStoreEntry,
+    current_edition: &str,
     installed: bool,
     enabled: bool,
 ) -> PluginView {
     let enabled = installed && enabled;
+    let compatible = entry.supports_edition(current_edition);
     PluginView {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -1176,6 +1234,8 @@ pub(super) fn remote_plugin_view(
         version: Some(entry.version.clone()),
         runtime: (!entry.runtime.is_empty()).then(|| entry.runtime.clone()),
         provider_key: entry.provider_key.clone(),
+        compatible_editions: entry.compatible_editions.clone(),
+        compatible,
         capabilities: entry.capabilities.clone(),
         subscribed_events: Vec::new(),
         declared_network_permissions: Vec::new(),
@@ -1186,6 +1246,8 @@ pub(super) fn remote_plugin_view(
             "READY".to_owned()
         } else if installed {
             "DISABLED".to_owned()
+        } else if !compatible {
+            "INCOMPATIBLE".to_owned()
         } else {
             "AVAILABLE".to_owned()
         },
@@ -1195,7 +1257,9 @@ pub(super) fn remote_plugin_view(
         enabled,
         configured: true,
         available: enabled,
-        unavailable_reason: if !installed {
+        unavailable_reason: if !installed && !compatible {
+            Some("INCOMPATIBLE_EDITION".to_owned())
+        } else if !installed {
             Some("NOT_INSTALLED".to_owned())
         } else if !enabled {
             Some("DISABLED".to_owned())

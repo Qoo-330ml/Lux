@@ -67,7 +67,35 @@ const OAUTH_CALLBACK_RESULT_TTL: Duration = Duration::from_secs(15 * 60);
 const PLUGIN_UI_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_UI_TICKETS: usize = 512;
 const PLUGIN_SECRET_MASK: &str = BULLET_SECRET_SENTINEL;
+const DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/registry.json";
+const HEXGATE_EDITION_TAG: &str = "lux-hexgate";
 const PLUGIN_SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
+
+fn configured_hexgate_plugin_registry_url() -> Option<String> {
+    match std::env::var("HEXGATE_PLUGIN_REGISTRY_URL") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off" | "none" | "disabled"
+                )
+            {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Err(_) => {
+            if cfg!(test) {
+                None
+            } else {
+                Some(DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL.to_owned())
+            }
+        }
+    }
+}
 
 // =============================================================================
 // In-Memory Auth / OAuth / UI-Ticket Registries
@@ -8837,6 +8865,8 @@ async fn list_plugin_packages(
                 "version": ver,
                 "api_version": api_version,
                 "description": description,
+                "compatible_editions": [HEXGATE_EDITION_TAG],
+                "compatible": true,
                 "source": source_kind,
                 "host": mode,
                 "mode": mode,
@@ -9037,6 +9067,8 @@ async fn list_plugin_packages(
             "version": version,
             "api_version": api_version,
             "description": description,
+            "compatible_editions": [HEXGATE_EDITION_TAG],
+            "compatible": true,
             "source": source,
             "host": mode,
             "mode": mode,
@@ -9086,6 +9118,7 @@ async fn list_plugin_packages(
         .collect();
 
     api_ok(json!({
+        "edition": HEXGATE_EDITION_TAG,
         "host": host,
         "mode": mode,
         "supports_external_install": host_info.install_enabled,
@@ -9392,6 +9425,59 @@ async fn install_builtin_package(
         );
     }
 
+    let mut installed_via = "embedded_catalog";
+    if state.is_embedded_in_lux()
+        && !is_embedded_core_builtin(&plugin_id)
+        && state.plugin_installer.host_info().install_enabled
+        && !state.plugin_host.is_known_external_plugin(&plugin_id)
+        && let Some(registry_url) = configured_hexgate_plugin_registry_url()
+    {
+        let sys_proxy = state.config.read().system.proxy.trim().to_owned();
+        let use_proxy = !sys_proxy.is_empty();
+        let proxy_url = use_proxy.then_some(sys_proxy);
+        if let Ok(inspect) = state
+            .plugin_installer
+            .inspect_url(InspectUrlRequest {
+                url: registry_url,
+                auth_header: None,
+                use_proxy,
+                proxy_url: proxy_url.clone(),
+            })
+            .await
+            && let Some(registry) = inspect.registry
+            && let Some(entry) = registry
+                .plugins
+                .into_iter()
+                .find(|entry| normalize_plugin_type(&entry.id) == plugin_id)
+            && !entry.manifest_url.trim().is_empty()
+        {
+            match state
+                .plugin_installer
+                .install_from_url(InstallUrlRequest {
+                    url: entry.manifest_url,
+                    plugin_id: Some(plugin_id.clone()),
+                    sha256: None,
+                    auth_header: None,
+                    use_proxy,
+                    proxy_url,
+                    allow_overwrite: true,
+                })
+                .await
+            {
+                Ok(_) => {
+                    installed_via = "external_registry";
+                }
+                Err(err) => {
+                    tracing::info!(
+                        plugin_id = %plugin_id,
+                        error = %err,
+                        "remote Hexgate vfs.v1 package unavailable for current host; activating embedded catalog fallback"
+                    );
+                }
+            }
+        }
+    }
+
     let old_cfg = state.config.read().clone();
     let mut next = old_cfg.clone();
     next.plugins.mark_plugin_installed(&plugin_id);
@@ -9414,6 +9500,7 @@ async fn install_builtin_package(
         "ok": true,
         "id": plugin_id,
         "installed": true,
+        "installed_via": installed_via,
         "enabled": enabled,
         "configured": configured_count > 0,
         "instance_count": configured_count,

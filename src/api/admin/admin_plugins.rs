@@ -524,6 +524,32 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
             "内置插件不可卸载",
         )
         .into_response(),
+        PluginServiceError::IncompatibleEdition {
+            current_edition,
+            required_editions,
+            ..
+        } => {
+            let message = if required_editions.iter().any(|e| e == "lux")
+                && !required_editions.iter().any(|e| e == "lux-hexgate")
+                && current_edition == "lux-hexgate"
+            {
+                "该插件仅适用于普通版 Lux，与当前 Hexgate 融合版不兼容"
+            } else if required_editions.iter().any(|e| e == "lux-hexgate")
+                && !required_editions.iter().any(|e| e == "lux")
+                && current_edition == "lux"
+            {
+                "该插件仅适用于 Hexgate 融合版 Lux，与当前普通版不兼容"
+            } else {
+                "该插件与当前 Lux 版本不兼容"
+            };
+            api_error(
+                headers,
+                StatusCode::BAD_REQUEST,
+                lux::ApiErrorCode::InvalidRequest,
+                message,
+            )
+            .into_response()
+        }
         PluginServiceError::NoUpdate => api_error(
             headers,
             StatusCode::CONFLICT,
@@ -571,6 +597,7 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
 
 pub(crate) fn plugin_page_json(page: &PluginPage) -> Value {
     json!({
+        "edition": page.edition,
         "plugins": page.plugins.iter().map(plugin_json).collect::<Vec<_>>(),
         "total": page.total,
         "page": page.offset / page.limit + 1,
@@ -663,6 +690,46 @@ pub(crate) async fn admin_plugin_health(
 }
 
 pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> Value {
+    let secret_field = plugin.secret_field.as_ref().map(|field| {
+        json!({
+            "key": field.key,
+            "label": field.label,
+            "type": field.input_type,
+            "required": field.required,
+            "sensitive": field.sensitive,
+            "description": field.description,
+        })
+    });
+    let config_fields: Vec<Value> = plugin
+        .config_fields
+        .iter()
+        .map(|field| {
+            let options: Vec<Value> = field
+                .options
+                .iter()
+                .map(|option| {
+                    json!({
+                        "value": option.value,
+                        "label": option.label,
+                    })
+                })
+                .collect();
+            json!({
+                "key": field.key,
+                "label": field.label,
+                "type": field.input_type,
+                "required": field.required,
+                "sensitive": field.sensitive,
+                "description": field.description,
+                "multiple": field.multiple,
+                "optionsSource": field.options_source,
+                "defaultValue": field.default_value,
+                "minimum": field.minimum,
+                "maximum": field.maximum,
+                "options": options,
+            })
+        })
+        .collect();
     json!({
         "id": plugin.id,
         "name": plugin.name,
@@ -672,6 +739,8 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "version": plugin.version,
         "runtime": plugin.runtime,
         "providerKey": plugin.provider_key,
+        "compatibleEditions": plugin.compatible_editions,
+        "compatible": plugin.compatible,
         "capabilities": plugin.capabilities,
         "subscribedEvents": plugin.subscribed_events,
         "permissions": {
@@ -689,31 +758,8 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "available": plugin.available,
         "unavailableReason": plugin.unavailable_reason,
         "configurable": plugin.configurable,
-        "secretField": plugin.secret_field.as_ref().map(|field| json!({
-            "key": field.key,
-            "label": field.label,
-            "type": field.input_type,
-            "required": field.required,
-            "sensitive": field.sensitive,
-            "description": field.description,
-        })),
-        "configFields": plugin.config_fields.iter().map(|field| json!({
-            "key": field.key,
-            "label": field.label,
-            "type": field.input_type,
-            "required": field.required,
-            "sensitive": field.sensitive,
-            "description": field.description,
-            "multiple": field.multiple,
-            "optionsSource": field.options_source,
-            "defaultValue": field.default_value,
-            "minimum": field.minimum,
-            "maximum": field.maximum,
-            "options": field.options.iter().map(|option| json!({
-                "value": option.value,
-                "label": option.label,
-            })).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+        "secretField": secret_field,
+        "configFields": config_fields,
         "configValues": plugin.config_values,
         "configSource": plugin.config_source,
         "latestVersion": plugin.latest_version,

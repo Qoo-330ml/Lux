@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AdminHexPluginPackage } from "../../../lib/api/types";
 import { LuxButton } from "../../../components/ui";
+import { pluginEditionBadge } from "./configHelpers";
 
 export function hexPluginCategoryLabel(category: string): string {
   const normalized = category.trim().toLowerCase();
@@ -64,6 +65,7 @@ export function HexPluginCard({
   const displayName = pkg.display_name || pkg.name || pkg.id;
   const isBuiltin = pkg.builtin === true;
   const isExternal = pkg.source === "external" || pkg.source === "override";
+  const editionBadge = pluginEditionBadge(pkg.compatible_editions?.length ? pkg.compatible_editions : ["lux-hexgate"]);
   const canUninstall = pkg.removable === true && (!isBuiltin || pkg.source === "override");
   const configRoute = hexPluginConfigRoute(pkg);
 
@@ -111,6 +113,9 @@ export function HexPluginCard({
           <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
             <span className="lux-admin-plugin-version">{pkg.version ? `v${pkg.version}` : "版本未知"}</span>
             <span className="lux-admin-plugin-category">{hexPluginCategoryLabel(pkg.category)}</span>
+            <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>
+              {editionBadge.label}
+            </span>
             {isBuiltin ? <span className="lux-admin-plugin-builtin-badge">内置</span> : null}
             {isExternal ? (
               <span className="lux-admin-plugin-api-badge">
