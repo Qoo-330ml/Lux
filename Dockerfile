@@ -71,6 +71,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld" \
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/lux-plugin-protocol/Cargo.toml crates/lux-plugin-protocol/Cargo.toml
+COPY crates/lux-plugin-supervisor/Cargo.toml crates/lux-plugin-supervisor/Cargo.toml
 COPY crates/lux-plugin-cli/Cargo.toml crates/lux-plugin-cli/Cargo.toml
 COPY crates/hexgate-core/Cargo.toml crates/hexgate-core/Cargo.toml
 COPY crates/hexgate-db/Cargo.toml crates/hexgate-db/Cargo.toml
@@ -89,6 +90,7 @@ COPY crates/hexgate-server/Cargo.toml crates/hexgate-server/Cargo.toml
 # wasted ThinLTO binary linking of the placeholder `luxd` executable.
 RUN mkdir -p src/bin \
         crates/lux-plugin-protocol/src \
+        crates/lux-plugin-supervisor/src \
         crates/lux-plugin-cli/src \
         crates/hexgate-core/src \
         crates/hexgate-db/src \
@@ -104,6 +106,7 @@ RUN mkdir -p src/bin \
     && printf 'pub fn placeholder() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf 'pub fn placeholder() {}\n' > crates/lux-plugin-protocol/src/lib.rs \
+    && printf 'pub fn placeholder() {}\n' > crates/lux-plugin-supervisor/src/lib.rs \
     && printf 'fn main() {}\n' > crates/lux-plugin-cli/src/main.rs \
     && for crate in hexgate-core hexgate-db hexgate-p115 hexgate-drivers hexgate-sources hexgate-services hexgate-strm hexgate-upload hexgate-organizer hexgate-subscription hexgate-server; do \
          printf 'pub fn placeholder() {}\n' > "crates/${crate}/src/lib.rs"; \
@@ -113,6 +116,7 @@ RUN mkdir -p src/bin \
 
 # Tier 2a cache: foundation & domain workspace crates (everything except high-churn hexgate-server).
 COPY crates/lux-plugin-protocol ./crates/lux-plugin-protocol
+COPY crates/lux-plugin-supervisor ./crates/lux-plugin-supervisor
 COPY crates/hexgate-core ./crates/hexgate-core
 COPY crates/hexgate-db ./crates/hexgate-db
 COPY crates/hexgate-p115 ./crates/hexgate-p115
@@ -125,6 +129,7 @@ COPY crates/hexgate-subscription ./crates/hexgate-subscription
 COPY crates/hexgate-sources ./crates/hexgate-sources
 RUN find \
         crates/lux-plugin-protocol \
+        crates/lux-plugin-supervisor \
         crates/hexgate-core \
         crates/hexgate-db \
         crates/hexgate-p115 \
