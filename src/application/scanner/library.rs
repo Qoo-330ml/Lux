@@ -10,11 +10,10 @@ pub(in crate::application::scanner) use tasks::{
     EpisodeQuickResult, MovieQuickScanResult, ReconciliationRegularWork, ReconciliationScanWork,
     reconciliation_regular_group_key, unwrap_scanner_task,
 };
-use walker::strm_target_kind_name;
 pub(super) use walker::{
     FileBatchWalker, is_file_change_only_sidecar, is_strm_file,
     is_supported_incremental_sidecar_file, is_supported_movie_file, is_supported_sidecar_file,
-    read_strm_target,
+    read_strm_target, strm_target_kind_name,
 };
 
 #[derive(Clone)]
@@ -65,7 +64,7 @@ impl LibraryScanner {
         Ok(true)
     }
 
-    async fn resolve_or_compute_fingerprint(
+    pub(in crate::application::scanner) async fn resolve_or_compute_fingerprint(
         path: &Path,
         observation: &CurrentFileObservation,
         existing_entry: Option<&StoredFilesystemEntry>,

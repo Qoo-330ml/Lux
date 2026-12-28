@@ -54,6 +54,49 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    /// Returns the filesystem entry for an active, already-indexed `.strm` source whose stored
+    /// target is non-empty. Callers use this to update changed `.strm` contents in place during
+    /// incremental scans without resetting probe state or queuing metadata/probe follow-ups.
+    pub(crate) async fn find_active_non_empty_strm_entry(
+        &self,
+        library_root_id: &str,
+        relative_path: &str,
+    ) -> Result<Option<StoredFilesystemEntry>, StorageError> {
+        self.query(
+            "SELECT fe.id, fe.relative_path, fe.entry_kind, fe.size, fe.modified_at,
+                    fe.device, fe.inode, fe.fingerprint, fe.last_seen_generation,
+                    fe.is_missing, ms.item_id,
+                    CASE WHEN parent.removed_at IS NULL THEN parent.identity_key END
+                        AS parent_identity_key,
+                    item.item_type AS item_type,
+                    CASE WHEN item.removed_at IS NULL THEN item.identity_key END
+                        AS item_identity_key,
+                    series.provider_ids_json AS series_provider_ids_json
+             FROM filesystem_entries fe
+             JOIN media_sources ms ON ms.filesystem_entry_id = fe.id
+             JOIN media_items item ON item.id = ms.item_id
+             LEFT JOIN media_items parent ON parent.id = item.parent_id
+             LEFT JOIN media_items series ON series.id = item.series_id
+             WHERE fe.library_root_id = ?
+               AND fe.relative_path = ?
+               AND fe.entry_kind = 'FILE'
+               AND fe.is_missing = 0
+               AND item.removed_at IS NULL
+               AND ms.source_kind = 'STRM_URL'
+               AND ms.external_url IS NOT NULL
+               AND ms.strm_target_kind IS NOT NULL
+               AND ms.strm_target_kind <> 'EMPTY'",
+        )
+        .bind(library_root_id)
+        .bind(relative_path)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())?
+        .map(stored_filesystem_entry)
+        .transpose()
+        .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn list_filesystem_entries_for_paths(
         &self,
         library_root_id: &str,
@@ -421,6 +464,54 @@ impl Database {
             restored.max(u64::from(strm_target_kind.is_some())),
         );
         Ok(())
+    }
+
+    /// Updates an existing `.strm` entry's file fingerprint and target URL in place without
+    /// resetting `media_sources.probe_status` or deleting chapters.
+    ///
+    /// Returns `true` if `external_url` or `strm_target_kind` changed.
+    pub(crate) async fn silently_update_strm_content(
+        &self,
+        update: FilesystemEntryUpdate<'_>,
+        strm_target_kind: &str,
+        strm_target: &str,
+    ) -> Result<bool, StorageError> {
+        let mut transaction = self.begin_scan_write_transaction().await?;
+        self.query(
+            "UPDATE filesystem_entries
+             SET size = ?, modified_at = ?, fingerprint = ?, device = ?, inode = ?,
+                 last_seen_generation = ?, updated_at = unixepoch()
+             WHERE id = ?",
+        )
+        .bind(update.size)
+        .bind(update.modified_at)
+        .bind(update.fingerprint)
+        .bind(update.device)
+        .bind(update.inode)
+        .bind(update.last_seen_generation)
+        .bind(update.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        let changed = self
+            .query(
+                "UPDATE media_sources
+                 SET external_url = ?, strm_target_kind = ?, updated_at = unixepoch()
+                 WHERE filesystem_entry_id = ?
+                   AND (external_url IS DISTINCT FROM ? OR strm_target_kind IS DISTINCT FROM ?)",
+            )
+            .bind(strm_target)
+            .bind(strm_target_kind)
+            .bind(update.id)
+            .bind(strm_target)
+            .bind(strm_target_kind)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.signal_outbox_consumers_if_changed(changed);
+        Ok(changed > 0)
     }
 
     /// Marks an unchanged incremental file as seen and updates its STRM target

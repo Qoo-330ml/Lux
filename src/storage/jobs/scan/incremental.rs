@@ -152,6 +152,27 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    /// Removes a queued incremental path without marking it processed so post-scan follow-ups
+    /// (automatic STRM probing and fallback online metadata matching) exclude it.
+    pub(crate) async fn delete_scan_job_path(
+        &self,
+        job_id: &str,
+        library_root_id: &str,
+        relative_path: &str,
+    ) -> Result<(), StorageError> {
+        self.query(
+            "DELETE FROM scan_job_paths
+             WHERE job_id = ? AND library_root_id = ? AND relative_path = ?",
+        )
+        .bind(job_id)
+        .bind(library_root_id)
+        .bind(relative_path)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn list_media_item_ids_for_incremental_scan(
         &self,
         job_id: &str,
