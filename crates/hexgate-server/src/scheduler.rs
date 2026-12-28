@@ -13990,7 +13990,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
         );
         state.emit_system_log("error", "filemanager", msg.clone(), None);
         let alert = NotificationMessage {
-            title: "Hexgate 延迟删片触发安全熔断".into(),
+            title: "Lux 延迟删片触发安全熔断".into(),
             body: msg.clone(),
             throttle_key: Some("pending_deletion_guard_files".into()),
             throttle_secs: 3600,
@@ -14008,7 +14008,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
         );
         state.emit_system_log("error", "filemanager", msg.clone(), None);
         let alert = NotificationMessage {
-            title: "Hexgate 延迟删片触发安全熔断".into(),
+            title: "Lux 延迟删片触发安全熔断".into(),
             body: msg.clone(),
             throttle_key: Some("pending_deletion_guard".into()),
             throttle_secs: 3600,

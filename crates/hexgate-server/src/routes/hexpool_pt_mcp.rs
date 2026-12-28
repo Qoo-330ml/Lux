@@ -5884,8 +5884,8 @@ async fn pt_ext_ping(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
     api_ok(json!({
         "ok": true,
-        "app": "Hexgate",
-        "engine": "hexgate-rs",
+        "app": "Lux",
+        "engine": "lux-hex",
         "version": env!("CARGO_PKG_VERSION"),
         "time": Utc::now().to_rfc3339(),
     }))
@@ -6743,7 +6743,7 @@ async fn custom_pt_adapter_ai_guide(
 ) -> Response {
     if q.format.trim().eq_ignore_ascii_case("json") {
         return api_ok(json!({
-            "filename": "Hexgate-自定义站点-AI适配说明.md",
+            "filename": "Lux-自定义站点-AI适配说明.md",
             "content": AI_GUIDE_MARKDOWN,
         }));
     }
@@ -6752,7 +6752,7 @@ async fn custom_pt_adapter_ai_guide(
         .header(header::CONTENT_TYPE, "text/markdown; charset=utf-8")
         .header(
             header::CONTENT_DISPOSITION,
-            r#"attachment; filename="Hexgate-PT-AI-Guide.md"; filename*=UTF-8''Hexgate-%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AB%99%E7%82%B9-AI%E9%80%82%E9%85%8D%E8%AF%B4%E6%98%8E.md"#,
+            r#"attachment; filename="Lux-PT-AI-Guide.md"; filename*=UTF-8''Lux-%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AB%99%E7%82%B9-AI%E9%80%82%E9%85%8D%E8%AF%B4%E6%98%8E.md"#,
         )
         .body(Body::from(AI_GUIDE_MARKDOWN))
         .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -8617,7 +8617,7 @@ async fn evaluate_downloader_landing_health(state: &AppState) -> Value {
             (
                 "error",
                 if auto_same_path {
-                    format!("Hexgate 无法直接访问 {local_pref}；若容器挂载路径不同，请在下载器设置中填写「本机对应路径」")
+                    format!("Lux 无法直接访问 {local_pref}；若容器挂载路径不同，请在下载器设置中填写「本机对应路径」")
                 } else {
                     format!("宿主机目录不可见或非目录: {local_pref}")
                 },
@@ -11071,7 +11071,7 @@ const HEX_MCP_TOOL_CATALOG: &[McpToolSpec] = &[
         method: "get",
         path: "/api/dashboard/overview",
         tag: "dashboard",
-        summary: "获取 Hexgate 系统概览与运行状态",
+        summary: "获取 Lux 系统概览与运行状态",
         description: "返回 115 配置就绪状态、Emby 连通配置以及定时任务数量概览。",
         read_only: true,
         destructive: false,
@@ -11515,7 +11515,7 @@ const OPENAPI_EXTRA_OPS: &[OpenApiOpSpec] = &[
         method: "get",
         operation_id: "getConfig",
         tag: "config",
-        summary: "Read masked Hexgate configuration with ETag revision",
+        summary: "Read masked Lux configuration with ETag revision",
         public: false,
         path_params: &[],
         query_params: &[],
@@ -11527,7 +11527,7 @@ const OPENAPI_EXTRA_OPS: &[OpenApiOpSpec] = &[
         method: "put",
         operation_id: "updateConfig",
         tag: "config",
-        summary: "Update Hexgate configuration (supports If-Match optimistic locking)",
+        summary: "Update Lux configuration (supports If-Match optimistic locking)",
         public: false,
         path_params: &[],
         query_params: &[],
@@ -12899,11 +12899,11 @@ fn build_openapi_3_0_3_spec() -> Value {
     json!({
         "openapi": "3.0.3",
         "info": {
-            "title": "Hexgate Management & Agent API",
+            "title": "Lux Management & Agent API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Hexgate Rust Management REST API, 302 Direct Engine, and 16-Tool MCP Agent Specification"
+            "description": "Lux Rust Management REST API, 302 Direct Engine, and 16-Tool MCP Agent Specification"
         },
-        "servers": [{ "url": "/", "description": "Current Hexgate server" }],
+        "servers": [{ "url": "/", "description": "Current Lux server" }],
         "security": [{ "bearerAuth": [] }],
         "tags": [
             { "name": "auth", "description": "Authentication, session, health, and SSE stream" },
@@ -15739,8 +15739,8 @@ function download(ctx) {
             .get(header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert!(disp.contains(r#"filename="Hexgate-PT-AI-Guide.md""#), "disp={disp}");
-        assert!(disp.contains("filename*=UTF-8''Hexgate-"), "disp={disp}");
+        assert!(disp.contains(r#"filename="Lux-PT-AI-Guide.md""#), "disp={disp}");
+        assert!(disp.contains("filename*=UTF-8''Lux-"), "disp={disp}");
         assert_eq!(std::str::from_utf8(&raw_md).unwrap(), AI_GUIDE_MARKDOWN);
 
         let (st, ai_json) = call_json(
@@ -15752,7 +15752,7 @@ function download(ctx) {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(ai_json["filename"], "Hexgate-自定义站点-AI适配说明.md");
+        assert_eq!(ai_json["filename"], "Lux-自定义站点-AI适配说明.md");
         assert_eq!(ai_json["content"], AI_GUIDE_MARKDOWN);
 
         // 2. Import v1 package -> enabled=false, replaced=false, returns view with package_json

@@ -879,7 +879,7 @@ fn format_narrative_entry_with_time(
     let lvl = normalize_level_label(level);
     let cat_label = category_label(category);
 
-    let mut out = format!("◈ Hexgate · {time_text} · {cat_label} [{lvl}]\n");
+    let mut out = format!("◈ Lux · {time_text} · {cat_label} [{lvl}]\n");
 
     if let Some(payload) = parse_hexlog_payload(metadata_json) {
         out.push_str(message.trim());
@@ -1079,8 +1079,8 @@ mod tests {
                 metadata_json: "",
             },
         ]);
-        assert!(exported.contains("◈ Hexgate · 2026-12-26 10:20:30 · 整理 [INFO]"));
-        assert!(exported.contains("\n\n◈ Hexgate · "));
+        assert!(exported.contains("◈ Lux · 2026-12-26 10:20:30 · 整理 [INFO]"));
+        assert!(exported.contains("\n\n◈ Lux · "));
         assert!(exported.contains("STRM [WARN]"));
         assert!(exported.contains("  · 明细：原因 多任务共用目录"));
         assert!(exported.ends_with('\n'));

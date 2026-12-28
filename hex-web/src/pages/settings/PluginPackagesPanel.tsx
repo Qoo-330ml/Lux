@@ -572,7 +572,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
       {installDisabled && (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>当前运行环境已设置 HEXGATE_ALLOW_PLUGIN_INSTALL=false，已禁用在线上传、链接安装与卸载。</span>
+          <span>当前运行环境已通过环境变量禁用在线插件安装（LUX_ALLOW_PLUGIN_INSTALL=false），已禁用在线上传、链接安装与卸载。</span>
         </div>
       )}
 

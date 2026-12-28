@@ -24,7 +24,7 @@ use crate::pool::{
 use crate::sdk::UA_115_DISK;
 
 pub const PICKCODE_REF_PREFIX: &str = "pickcode:";
-pub const DEFAULT_INSTANT_TARGET_DIR: &str = "Hexgate秒传缓存";
+pub const DEFAULT_INSTANT_TARGET_DIR: &str = "Lux秒传缓存";
 const MAX_REDIRECT_CACHE_ENTRIES: usize = 4096;
 const MAX_SOURCE_INFO_CACHE_ENTRIES: usize = 4096;
 const SOURCE_INFO_CACHE_TTL: Duration = Duration::from_secs(300);

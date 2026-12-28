@@ -223,7 +223,7 @@ export default function AccountMenu({
             />
           )}
           <MenuItem icon={UserRound} label="管理员资料与密码" onClick={openUnifiedAccount} />
-          <MenuItem icon={Info} label="关于 Hexgate" onClick={openUnifiedAccount} />
+          <MenuItem icon={Info} label="关于 Lux" onClick={openUnifiedAccount} />
         </div>
         <div className="border-t border-border pt-1">
           <MenuItem icon={LogOut} label="退出登录" destructive onClick={handleLogout} />

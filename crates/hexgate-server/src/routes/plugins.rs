@@ -1269,7 +1269,7 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                                 "type": "text",
                                 "default": "",
                                 "placeholder": "留空默认直连（开启「使用系统代理」后走全局代理）；填 direct 强制直连；或填 http://IP:端口 / socks5://IP:端口",
-                                "help": "留空时默认直连，开启实例「使用系统代理」开关后走 Hexgate「系统设置 → 代理」；填写完整代理地址可单独覆盖；填 direct 可强制直连。同时作用于网页预览抓取与 MTProto 登录连接"
+                                "help": "留空时默认直连，开启实例「使用系统代理」开关后走 Lux「服务器设置 → 网络代理设置」；填写完整代理地址可单独覆盖；填 direct 可强制直连。同时作用于网页预览抓取与 MTProto 登录连接"
                             },
                             {
                                 "key": "timeout_sec",
@@ -5184,7 +5184,7 @@ async fn handle_external_uds_oauth_callback(
             StatusCode::BAD_REQUEST,
             false,
             "授权参数不完整",
-            "缺少授权会话标识，请返回 Hexgate 重新点击登录。",
+            "缺少授权会话标识，请返回 Lux 重新点击登录。",
             false,
             json!({ "ok": false, "status": "failed", "plugin_id": plugin_id, "error": "missing_session_id" }),
         ));
@@ -5277,7 +5277,7 @@ async fn handle_external_uds_oauth_callback(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("{display_name} 授权未完成，请返回 Hexgate 重试。"));
+            .unwrap_or_else(|| format!("{display_name} 授权未完成，请返回 Lux 重试。"));
         let payload = json!({
             "ok": false,
             "status": "failed",
@@ -5567,7 +5567,7 @@ async fn handle_oauth_callback(
             StatusCode::BAD_REQUEST,
             false,
             "授权参数不完整",
-            "缺少 OAuth state 防伪参数，请返回 Hexgate 重新发起授权。",
+            "缺少 OAuth state 防伪参数，请返回 Lux 重新发起授权。",
             false,
             json!({ "ok": false, "status": "failed", "error": "missing_state" }),
         );
@@ -5579,7 +5579,7 @@ async fn handle_oauth_callback(
             StatusCode::BAD_REQUEST,
             false,
             "OAuth 状态校验失败",
-            "OAuth state 无效、已使用或已过期（CSRF 防护），请返回 Hexgate 重新发起授权。",
+            "OAuth state 无效、已使用或已过期（CSRF 防护），请返回 Lux 重新发起授权。",
             false,
             json!({ "ok": false, "status": "failed", "error": "invalid_or_expired_state", "state": oauth_state }),
         );
@@ -5599,7 +5599,7 @@ async fn handle_oauth_callback(
             StatusCode::BAD_REQUEST,
             false,
             "授权会话已过期",
-            "OAuth 授权会话已超过 10 分钟有效期，请返回 Hexgate 重新发起授权。",
+            "OAuth 授权会话已超过 10 分钟有效期，请返回 Lux 重新发起授权。",
             false,
             payload,
         );
@@ -5674,7 +5674,7 @@ async fn handle_oauth_callback(
             StatusCode::BAD_REQUEST,
             false,
             &format!("{display_name} 授权参数不完整"),
-            "回调缺少 authorization code，请返回 Hexgate 重新点击授权。",
+            "回调缺少 authorization code，请返回 Lux 重新点击授权。",
             false,
             payload,
         );
@@ -5829,9 +5829,9 @@ fn render_plugin_oauth_result_page(
             "#10b981",
             "rgba(16, 185, 129, 0.12)",
             if auto_saved {
-                "授权信息已自动回传并保存到当前实例，可以关闭此页面返回 Hexgate。"
+                "授权信息已自动回传并保存到当前实例，可以关闭此页面返回 Lux。"
             } else {
-                "授权信息已自动回传给 Hexgate，请切回原页面点击「保存实例」生效。"
+                "授权信息已自动回传给 Lux，请切回原页面点击「保存实例」生效。"
             },
         )
     } else {
@@ -5839,7 +5839,7 @@ fn render_plugin_oauth_result_page(
             "✕",
             "#ef4444",
             "rgba(239, 68, 68, 0.12)",
-            "请返回 Hexgate 页面重试授权。",
+            "请返回 Lux 页面重试授权。",
         )
     };
     let json_payload = serde_json::to_string(&post_payload)
@@ -5857,7 +5857,7 @@ fn render_plugin_oauth_result_page(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>{esc_title} - Hexgate</title>
+<title>{esc_title} - Lux</title>
 <style>
   :root {{ color-scheme: light dark; }}
   * {{ box-sizing: border-box; }}

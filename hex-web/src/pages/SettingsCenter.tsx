@@ -500,7 +500,7 @@ export default function SettingsCenter({
                 )}
                 <div className="min-w-0">
                   <div className="truncate text-[16px] font-semibold text-foreground">{profileName}</div>
-                  <div className="truncate text-[12.5px] text-muted-foreground">管理员凭据 · 外观主题 · 关于 Hexgate</div>
+                  <div className="truncate text-[12.5px] text-muted-foreground">管理员凭据 · 外观主题 · 关于 Lux</div>
                 </div>
               </div>
               <ChevronRight className="h-4.5 w-4.5 shrink-0 text-muted-foreground/60" />

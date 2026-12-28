@@ -380,7 +380,7 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
                   <div className="space-y-1">
                     <Label htmlFor="system_trust_private_proxies">信任私网前置代理（private_ranges）</Label>
                     <p className="text-xs text-muted-foreground">
-                      仅当直连来源命中可信代理时，Hexgate 才从右向左剥离 X-Forwarded-For 并将单一真实客户端 IP 注入下游（Lux / Emby / Jellyfin）；未命中时忽略请求自带的 XFF，直接使用 remote_ip。
+                      仅当直连来源命中可信代理时，系统才从右向左剥离 X-Forwarded-For 并将单一真实客户端 IP 注入下游（Lux / Emby / Jellyfin）；未命中时忽略请求自带的 XFF，直接使用 remote_ip。
                     </p>
                   </div>
                   <Switch
@@ -406,13 +406,13 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
               </div>
             )}
             <div className="space-y-1.5 sm:col-span-2">
-              <Label htmlFor="system_webhook_key">{embedded ? "Hexgate 回调 / 分享转存密钥" : "外部接口 API Key"}</Label>
+              <Label htmlFor="system_webhook_key">{embedded ? "外部回调 / 分享转存密钥" : "外部接口 API Key"}</Label>
               <div className="flex items-center gap-2">
                 <Input
                   id="system_webhook_key"
                   value={config.system.webhook_api_key}
                   onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
-                  placeholder={embedded ? "仅用于分享转存、企业微信回调等 Hexgate 外部入口鉴权（与 Lux 共享管理员 API Key 独立）" : "Emby Webhook 与分享转存公开接口共用"}
+                  placeholder={embedded ? "仅用于分享转存、企业微信回调等外部入口鉴权（与管理员 API Key 独立）" : "Emby Webhook 与分享转存公开接口共用"}
                   className="min-w-0 flex-1"
                 />
                 <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>

@@ -106,21 +106,20 @@ fn ensure_non_symlink_dir(path: &Path, label: &str) -> Result<(), BoxError> {
 
 fn ensure_runtime_directories(
     config_dir: &Path,
-    hexgate_data_dir_override: Option<PathBuf>,
+    hex_data_dir_override: Option<PathBuf>,
 ) -> Result<(), BoxError> {
     ensure_non_symlink_dir(config_dir, "config")?;
     fs::create_dir_all(config_dir.join("plugins"))?;
-    let hexgate_dir = hexgate_data_dir_override.unwrap_or_else(|| config_dir.join("hexgate"));
-    ensure_non_symlink_dir(&hexgate_dir, "hexgate data")?;
+    let hex_dir =
+        luxd::application::hexgate::resolve_embedded_data_dir(config_dir, hex_data_dir_override);
+    ensure_non_symlink_dir(&hex_dir, "hex data")?;
     Ok(())
 }
 
 async fn async_main() -> Result<(), BoxError> {
     let config = Config::from_env()?;
-    let hexgate_data_dir_override = std::env::var_os("HEXGATE_DATA_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    ensure_runtime_directories(&config.config_dir, hexgate_data_dir_override)?;
+    let hex_data_dir_override = luxd::application::hexgate::embedded_data_dir_env_override();
+    ensure_runtime_directories(&config.config_dir, hex_data_dir_override)?;
     let discovery_config = DiscoveryConfig::from_env(config.http_addr)?;
     let (_logging_guard, _log_store) = observability::init(&config.config_dir).await;
     // Resolve the container runtime gateway once, off the request path: the access-IP resolver
@@ -364,7 +363,7 @@ async fn build_app_state(
         if let Err(error) = app_state.start_embedded_hexgate().await {
             return Err(std::io::Error::other(error).into());
         }
-        info!("embedded Hexgate runtime started");
+        info!("embedded cloud hub runtime started");
         app_state.rebuild_people_index().await;
         app_state.start_local_metadata_worker().await;
         app_state.resume_interrupted_metadata_scraping();
@@ -649,7 +648,15 @@ mod tests {
         ensure_runtime_directories(&config_dir, None).expect("create directories");
         assert!(config_dir.is_dir());
         assert!(config_dir.join("plugins").is_dir());
-        assert!(config_dir.join("hexgate").is_dir());
+        assert!(config_dir.join("hex").is_dir());
+        assert!(!config_dir.join("hexgate").exists());
+
+        // Legacy `/config/hexgate` directory is preserved when `/config/hex` does not exist yet.
+        let legacy_config_dir = temp_dir.path().join("legacy-config");
+        std::fs::create_dir_all(legacy_config_dir.join("hexgate")).expect("create legacy dir");
+        ensure_runtime_directories(&legacy_config_dir, None).expect("keep legacy dir");
+        assert!(legacy_config_dir.join("hexgate").is_dir());
+        assert!(!legacy_config_dir.join("hex").exists());
 
         #[cfg(unix)]
         {

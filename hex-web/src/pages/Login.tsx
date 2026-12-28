@@ -141,7 +141,7 @@ export default function LoginPage() {
             <HexgateLogo className="h-6.5 w-6.5 text-primary-foreground" />
           </span>
           <h1 className="mt-5 text-[24px] font-bold tracking-[-0.035em] text-foreground">
-            登录 Hexgate
+            登录 Lux
           </h1>
           <p className="mt-1.5 text-[13px] text-muted-foreground">
             {isUserMode

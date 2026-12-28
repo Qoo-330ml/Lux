@@ -5067,7 +5067,7 @@ async fn wecom_status_summary(state: &AppState, cfg: &HexgateConfig) -> String {
         "已停用"
     };
     format!(
-        "Hexgate：{}\n302 代理：{}\nEmby：{}\n115 活跃账号：{} 个 | 存储驱动：{} 个\n正在播放：{} 路\nCPU：{:.1}% | 内存：{}/{} MB",
+        "Lux：{}\n302 代理：{}\nEmby：{}\n115 活跃账号：{} 个 | 存储驱动：{} 个\n正在播放：{} 路\nCPU：{:.1}% | 内存：{}/{} MB",
         if configured { "正常" } else { "未就绪" },
         proxy_label,
         if emby_configured { "已配置" } else { "未配置" },
@@ -5846,7 +5846,7 @@ async fn dispatch_wecom_message(
                 wecom_errors_summary(state).await,
                 String::new(),
             ),
-            "hexgate_panel" => make_link("Hexgate 面板", "/"),
+            "hexgate_panel" => make_link("Lux 面板", "/"),
             "hexgate_users" => make_link("用户管理", "/monitor?section=management&tab=users"),
             "hexgate_invites" => make_link("邀请码", "/monitor?section=management&tab=invites"),
             "hexgate_strm" | "strm" => {
@@ -7071,7 +7071,7 @@ mod tests {
             .unwrap()
             .contains("text/plain"));
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("◈ Hexgate · "));
+        assert!(text.contains("◈ Lux · "));
         assert!(text.contains("整理 [SUCCESS]"));
         assert!(text.contains("已整理电影《沙丘》"));
         assert!(text.contains("  · 路径：/inbox/Dune.mkv ➔ /Movies/Dune (2021)/Dune.mkv"));

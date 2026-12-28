@@ -5983,7 +5983,7 @@ async fn delete_emby_user(
                 "ok": true,
                 "deleted": deleted,
                 "local_only": true,
-                "message": "Hexgate 用户记录已删除",
+                "message": "本地用户记录已删除",
             }))
             .into_response()
         }

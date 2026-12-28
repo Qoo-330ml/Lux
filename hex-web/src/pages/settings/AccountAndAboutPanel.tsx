@@ -271,7 +271,7 @@ export default function AccountAndAboutPanel() {
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="text-[14.5px] font-semibold tracking-[-0.015em] text-foreground">Hexgate</span>
+                  <span className="text-[14.5px] font-semibold tracking-[-0.015em] text-foreground">Lux</span>
                   <Badge variant="primary" className="font-mono">v{CURRENT_VERSION}</Badge>
                 </div>
                 <div className="text-xs text-muted-foreground">多网盘存储 · Emby 302 直连与自动化媒体控制中心</div>
@@ -283,7 +283,7 @@ export default function AccountAndAboutPanel() {
               </DialogTrigger>
               <DialogContent className="max-w-xl">
                 <DialogHeader>
-                  <DialogTitle>Hexgate 更新日志</DialogTitle>
+                  <DialogTitle>Lux 更新日志</DialogTitle>
                   <DialogDescription>当前运行版本 v{CURRENT_VERSION}</DialogDescription>
                 </DialogHeader>
                 {visibleVersionHistory.length > 0 ? (

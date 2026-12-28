@@ -327,14 +327,14 @@ export function pluginEditionBadge(compatibleEditions?: string[] | null): {
     return {
       label: "通用",
       tone: "universal",
-      title: "适用于普通版 Lux 与 Hexgate 融合版 Lux",
+      title: "适用于标准版 Lux 与融合版 Lux",
     };
   }
   if (supportsHexgate && !supportsStandard) {
     return {
       label: "仅融合版",
       tone: "hexgate",
-      title: "仅适用于 Hexgate 融合版 Lux",
+      title: "仅适用于融合版 Lux",
     };
   }
   return {

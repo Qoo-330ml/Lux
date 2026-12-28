@@ -67,7 +67,7 @@ function getRouteLabel(pathname: string) {
       return item.label
     }
   }
-  return "Hexgate"
+  return "Lux"
 }
 
 export default function Layout() {
@@ -229,7 +229,7 @@ export default function Layout() {
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-primary text-primary-foreground shadow-xs transition-transform duration-150 group-hover:scale-[1.04]">
               <HexgateLogo className="h-[15px] w-[15px] text-primary-foreground" />
             </span>
-            <span className="text-[15px] font-bold tracking-[-0.025em]">Hexgate</span>
+            <span className="text-[15px] font-bold tracking-[-0.025em]">Lux</span>
           </NavLink>
           {isEmbeddedInLux() && (
             <a

@@ -20,32 +20,70 @@ pub struct EmbeddedHexgateConfig {
     pub playback_listen_addr: Option<String>,
 }
 
+/// Resolves the embedded engine data directory under Lux's `config_dir`.
+///
+/// Precedence:
+/// 1. Explicit override (`LUX_HEX_DATA_DIR` / legacy `HEXGATE_DATA_DIR`).
+/// 2. Existing legacy `<config_dir>/hexgate` when `<config_dir>/hex` does not exist yet,
+///    preserving existing unified installs transparently.
+/// 3. Default `<config_dir>/hex` for fresh installs and standard Lux upgrades.
+pub fn resolve_embedded_data_dir(config_dir: &Path, explicit_override: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit_override {
+        return dir;
+    }
+    let default_dir = config_dir.join("hex");
+    let legacy_dir = config_dir.join("hexgate");
+    if !default_dir.exists() && legacy_dir.exists() {
+        return legacy_dir;
+    }
+    default_dir
+}
+
+/// Reads the explicit embedded data directory override from environment variables
+/// (`LUX_HEX_DATA_DIR` preferred, falling back to legacy `HEXGATE_DATA_DIR`).
+pub fn embedded_data_dir_env_override() -> Option<PathBuf> {
+    first_non_empty_env(&["LUX_HEX_DATA_DIR", "HEXGATE_DATA_DIR"]).map(PathBuf::from)
+}
+
 impl EmbeddedHexgateConfig {
-    /// Derives the embedded Hexgate paths from Lux's `config_dir`, honoring explicit `HEXGATE_*`
-    /// environment overrides (`HEXGATE_DATA_DIR`, `HEXGATE_CONFIG`, `HEXGATE_DB`,
-    /// `HEXGATE_PLAYBACK_ADDR`).
+    /// Derives the embedded engine paths from Lux's `config_dir`, honoring explicit
+    /// `LUX_HEX_*` environment overrides (with legacy `HEXGATE_*` fallback).
     pub fn from_lux_config_dir(config_dir: &Path) -> Self {
-        let data_dir = non_empty_env("HEXGATE_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| config_dir.join("hexgate"));
-        let config_path = non_empty_env("HEXGATE_CONFIG")
+        let data_dir = resolve_embedded_data_dir(config_dir, embedded_data_dir_env_override());
+        let config_path = first_non_empty_env(&["LUX_HEX_CONFIG", "HEXGATE_CONFIG"])
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("config.yaml"));
-        let db_path = non_empty_env("HEXGATE_DB")
+        let db_path = first_non_empty_env(&["LUX_HEX_DB", "HEXGATE_DB"])
             .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("hexgate.db"));
-        let playback_listen_addr = non_empty_env("HEXGATE_PLAYBACK_ADDR").filter(|value| {
-            !matches!(
-                value.to_ascii_lowercase().as_str(),
-                "off" | "none" | "disabled" | "false"
-            )
-        });
+            .unwrap_or_else(|| resolve_default_db_path(&data_dir));
+        let playback_listen_addr =
+            first_non_empty_env(&["LUX_HEX_PLAYBACK_ADDR", "HEXGATE_PLAYBACK_ADDR"]).filter(
+                |value| {
+                    !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "off" | "none" | "disabled" | "false"
+                    )
+                },
+            );
         Self {
             config_path,
             db_path,
             playback_listen_addr,
         }
     }
+}
+
+fn resolve_default_db_path(data_dir: &Path) -> PathBuf {
+    let default_db = data_dir.join("hex.db");
+    let legacy_db = data_dir.join("hexgate.db");
+    if !default_db.exists() && legacy_db.exists() {
+        return legacy_db;
+    }
+    default_db
+}
+
+fn first_non_empty_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| non_empty_env(name))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -151,5 +189,54 @@ impl EmbeddedHexgateHandle {
             self.state.logs.flush().await;
             self.state.db.pool().close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_embedded_data_dir_defaults_to_hex_and_preserves_legacy_hexgate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Fresh install / standard Lux upgrade: uses `<config_dir>/hex` and `hex.db`.
+        let fresh_cfg = temp.path().join("fresh");
+        std::fs::create_dir_all(&fresh_cfg).expect("mkdir fresh");
+        let resolved_fresh = resolve_embedded_data_dir(&fresh_cfg, None);
+        assert_eq!(resolved_fresh, fresh_cfg.join("hex"));
+        assert_eq!(
+            resolve_default_db_path(&resolved_fresh),
+            fresh_cfg.join("hex").join("hex.db")
+        );
+
+        // Existing unified instance with `<config_dir>/hexgate`: preserves legacy dir & db.
+        let legacy_cfg = temp.path().join("legacy");
+        let legacy_dir = legacy_cfg.join("hexgate");
+        std::fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        std::fs::write(legacy_dir.join("hexgate.db"), b"").expect("touch legacy db");
+        let resolved_legacy = resolve_embedded_data_dir(&legacy_cfg, None);
+        assert_eq!(resolved_legacy, legacy_dir);
+        assert_eq!(
+            resolve_default_db_path(&resolved_legacy),
+            legacy_dir.join("hexgate.db")
+        );
+
+        // Manually renamed `<config_dir>/hex` still containing `hexgate.db`: keeps opening it.
+        let migrated_cfg = temp.path().join("migrated");
+        let migrated_dir = migrated_cfg.join("hex");
+        std::fs::create_dir_all(&migrated_dir).expect("mkdir migrated");
+        std::fs::write(migrated_dir.join("hexgate.db"), b"").expect("touch db");
+        assert_eq!(
+            resolve_default_db_path(&migrated_dir),
+            migrated_dir.join("hexgate.db")
+        );
+
+        // Explicit override always wins.
+        let custom = temp.path().join("custom");
+        assert_eq!(
+            resolve_embedded_data_dir(&legacy_cfg, Some(custom.clone())),
+            custom
+        );
     }
 }

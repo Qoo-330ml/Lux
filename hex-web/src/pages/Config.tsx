@@ -94,7 +94,7 @@ function ConfigContent({
   }, [])
 
   const embedded = isEmbeddedInLux()
-  const originFallback = embedded && typeof window !== "undefined" ? window.location.origin : "http://你的Hexgate地址:2084"
+  const originFallback = embedded && typeof window !== "undefined" ? window.location.origin : "http://你的Lux地址:8097"
   const apiPrefix = embedded ? "/api/hex" : "/api"
   const publicHost = normalizePublicHost(config.system.public_host)
   const encodedWebhookKey = config.system.webhook_api_key ? encodeURIComponent(config.system.webhook_api_key) : "<外部接口 API Key>"

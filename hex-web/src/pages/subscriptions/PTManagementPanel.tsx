@@ -288,7 +288,7 @@ export function PTPolicyDrawer({
     }
   }
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "http://your-hexgate"
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://your-lux"
   const pushCurlExample = `curl -X POST "${origin}/api/pt/extension/cookies" \\
   -H "X-Sync-Token: ${freshExtToken || "<你的扩展同步令牌>"}" \\
   -H "Content-Type: application/json" \\

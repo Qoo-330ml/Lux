@@ -1692,7 +1692,7 @@ async fn handle_emby_proxy(
     if is_forgot_password_path(&path) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "password reset is disabled by Hexgate" })),
+            Json(json!({ "error": "password reset is disabled" })),
         )
             .into_response();
     }

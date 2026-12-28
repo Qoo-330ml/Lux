@@ -169,10 +169,10 @@ FROM ${LUX_RUNTIME_IMAGE}
 
 ARG LUX_VERSION=dev
 ARG LUX_REVISION=unknown
-LABEL org.opencontainers.image.title="Lux × Hexgate" \
+LABEL org.opencontainers.image.title="Lux" \
       org.opencontainers.image.version="$LUX_VERSION" \
       org.opencontainers.image.revision="$LUX_REVISION" \
-      org.opencontainers.image.description="Pure-Rust zero-FFmpeg Distroless unified Lux media server with embedded Hexgate"
+      org.opencontainers.image.description="Pure-Rust zero-FFmpeg Distroless unified Lux media server with built-in cloud, STRM, and subscription engine"
 
 # Layer 1 (rarely changes): font license, bundled default plugins (~2.7 MB), and static brand assets (~1.6 MB)
 COPY --from=builder /src/assets/fonts/SmileySans-LICENSE.txt /usr/share/doc/lux/SmileySans-LICENSE.txt

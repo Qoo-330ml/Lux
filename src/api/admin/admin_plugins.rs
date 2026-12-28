@@ -533,12 +533,12 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
                 && !required_editions.iter().any(|e| e == "lux-hexgate")
                 && current_edition == "lux-hexgate"
             {
-                "该插件仅适用于普通版 Lux，与当前 Hexgate 融合版不兼容"
+                "该插件仅适用于标准版 Lux，与当前融合版不兼容"
             } else if required_editions.iter().any(|e| e == "lux-hexgate")
                 && !required_editions.iter().any(|e| e == "lux")
                 && current_edition == "lux"
             {
-                "该插件仅适用于 Hexgate 融合版 Lux，与当前普通版不兼容"
+                "该插件仅适用于融合版 Lux，与当前标准版不兼容"
             } else {
                 "该插件与当前 Lux 版本不兼容"
             };
@@ -815,7 +815,7 @@ fn plugin_store_error(
             headers,
             StatusCode::BAD_GATEWAY,
             lux::ApiErrorCode::PluginUnavailable,
-            "插件安装包格式无效或与当前 Lux 插件运行时不兼容（若为 Hexgate 网盘/资源源扩展包，请通过右上角「安装扩展包」安装）",
+            "插件安装包格式无效或与当前 Lux 插件运行时不兼容（若为网盘/资源源扩展包，请通过右上角「安装扩展包」安装）",
         )
         .into_response(),
         PluginStoreError::Io(_) => api_error(

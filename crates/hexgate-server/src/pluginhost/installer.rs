@@ -47,13 +47,21 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
-const INSTALLER_USER_AGENT: &str = "Hexgate-PluginInstaller/1.0";
+const INSTALLER_USER_AGENT: &str = "Lux-PluginInstaller/1.0";
 
 /// Reports whether runtime external plugin package installation is enabled.
-/// Controlled by `HEXGATE_ALLOW_PLUGIN_INSTALL` (defaults to `true`; disabled on
-/// `0`, `false`, `no`, `off`, `disabled`).
+/// Controlled by `LUX_ALLOW_PLUGIN_INSTALL` (with legacy `HEXGATE_ALLOW_PLUGIN_INSTALL`
+/// fallback; defaults to `true`; disabled on `0`, `false`, `no`, `off`, `disabled`).
 pub fn is_install_enabled() -> bool {
-    let Ok(raw) = std::env::var("HEXGATE_ALLOW_PLUGIN_INSTALL") else {
+    let raw = std::env::var("LUX_ALLOW_PLUGIN_INSTALL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HEXGATE_ALLOW_PLUGIN_INSTALL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    let Some(raw) = raw else {
         return true;
     };
     !matches!(
@@ -963,7 +971,7 @@ impl PluginInstaller {
     ) -> std::result::Result<InstallResult, InstallError> {
         if !is_install_enabled() {
             return Err(InstallError::Hex(HexError::RiskBlocked(
-                "当前环境已禁用在线插件安装（HEXGATE_ALLOW_PLUGIN_INSTALL=false）".into(),
+                "当前环境已禁用在线插件安装（LUX_ALLOW_PLUGIN_INSTALL=false）".into(),
             )));
         }
         if bytes.is_empty() {
@@ -1230,7 +1238,7 @@ impl PluginInstaller {
         Box::pin(async move {
             if !is_install_enabled() {
                 return Err(InstallError::Hex(HexError::RiskBlocked(
-                    "当前环境已禁用在线插件安装（HEXGATE_ALLOW_PLUGIN_INSTALL=false）".into(),
+                    "当前环境已禁用在线插件安装（LUX_ALLOW_PLUGIN_INSTALL=false）".into(),
                 )));
             }
             if depth > 2 {
@@ -1534,7 +1542,7 @@ impl PluginInstaller {
     pub async fn uninstall_plugin(&self, id: &str, delete_state: bool) -> Result<UninstallResult> {
         if !is_install_enabled() {
             return Err(HexError::RiskBlocked(
-                "当前环境已禁用在线插件管理（HEXGATE_ALLOW_PLUGIN_INSTALL=false）".into(),
+                "当前环境已禁用在线插件管理（LUX_ALLOW_PLUGIN_INSTALL=false）".into(),
             ));
         }
         let plugin_id = normalize_plugin_id(id);
