@@ -101,6 +101,12 @@ describe("admin mobile navigation", () => {
     expect(document.activeElement).toBe(more);
   });
 
+  it("hides the admin mobile tabbar on /admin/discover so the unified 3+1 shell bar stays active", () => {
+    render("/admin/discover");
+    expect(container.querySelector("nav.lux-admin-tabbar")).toBeNull();
+    expect(container.querySelector(".lux-admin-layout.is-mobile-discover-route")).not.toBeNull();
+  });
+
   it("excludes checkbox and radio inputs from light-theme text input selectors", () => {
     const lightThemeCss = readFileSync(
       resolve(process.cwd(), "src/features/admin/styles/04-admin-light-theme.css"),

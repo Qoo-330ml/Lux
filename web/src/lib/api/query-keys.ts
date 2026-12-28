@@ -18,6 +18,8 @@ export const queryKeys = {
   search: (query: string) => ["search", query] as const,
   peopleSearchRoot: ["people-search"] as const,
   peopleSearch: (query: string) => ["people-search", query] as const,
+  discoverSearchRoot: ["discover-search"] as const,
+  discoverSearch: (query: string) => ["discover-search", query] as const,
   libraries: ["libraries"] as const,
   libraryRoot: ["library"] as const,
   libraryPrefix: (libraryId: string) => ["library", libraryId] as const,

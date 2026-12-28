@@ -46,9 +46,9 @@
   .lux-sidebar-toggle-button { display: none; }
   .lux-header { left: 0; padding-top: max(10px, env(safe-area-inset-top)); padding-right: max(16px, env(safe-area-inset-right)); padding-bottom: 10px; padding-left: max(16px, env(safe-area-inset-left)); }
   .lux-header-mobile-brand { display: flex; }
-  .lux-mobile-admin-button { display: inline-grid; }
   .lux-mobile-tabbar-wrap { display: flex; }
-  .lux-app:not(.is-admin-route) .lux-main { padding-bottom: calc(88px + env(safe-area-inset-bottom)); }
+  .lux-app:not(.is-admin-route) .lux-main,
+  .lux-app.is-mobile-discover-route .lux-main { padding-bottom: calc(88px + env(safe-area-inset-bottom)); }
   .lux-hero { min-height: 460px; }
   .lux-hero-copy { margin-bottom: 10px; }
   .lux-home-content { padding: 14px 18px 40px; }

@@ -72,14 +72,21 @@ export function AdminLayout() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [closeMoreSheet, moreOpen]);
 
+  const isDiscoverRoute = pathname === "/admin/discover" || pathname.startsWith("/admin/discover/");
   const secondaryActive = secondaryNav.some(({ to }) => pathname === to || pathname.startsWith(`${to}/`));
 
   const preload = (to: string) => {
     prefetchAdminPage(queryClient, to);
   };
 
+  const layoutClassName = [
+    "lux-admin-layout",
+    hasUnifiedSidebar ? "is-shell-managed" : "",
+    isDiscoverRoute ? "is-mobile-discover-route" : "",
+  ].filter(Boolean).join(" ");
+
   return (
-    <section className={hasUnifiedSidebar ? "lux-admin-layout is-shell-managed" : "lux-admin-layout"}>
+    <section className={layoutClassName}>
       <HexAdminEventsBridge />
       {!hasUnifiedSidebar ? (
         <aside className="lux-admin-sidebar" aria-label="管理员导航">
@@ -127,57 +134,61 @@ export function AdminLayout() {
           <Outlet />
         </Suspense>
       </div>
-      <nav className="lux-admin-tabbar" aria-label="管理员导航（手机）">
-        {primaryNav.map(({ to, label, icon: Icon, end }) => (
-          <NavLink
-            key={to}
-            to={to}
-            end={end}
-            className={tabClass}
-            onPointerDown={() => preload(to)}
-          >
-            <Icon size={21} strokeWidth={1.8} /><span>{label}</span>
-          </NavLink>
-        ))}
-        <button
-          ref={moreButtonRef}
-          type="button"
-          className={`lux-admin-tab lux-admin-tab-more${moreOpen || secondaryActive ? " is-active" : ""}`}
-          aria-expanded={moreOpen}
-          aria-controls="lux-admin-more-sheet"
-          aria-haspopup="dialog"
-          onClick={() => setMoreOpen((open) => !open)}
-        >
-          <MoreHorizontal size={21} strokeWidth={1.8} /><span>更多</span>
-        </button>
-      </nav>
-      {moreOpen ? (
+      {!isDiscoverRoute ? (
         <>
-          <div className="lux-admin-more-scrim" role="presentation" onClick={() => closeMoreSheet(true)} />
-          <div
-            ref={moreSheetRef}
-            id="lux-admin-more-sheet"
-            className="lux-admin-more-sheet"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="lux-admin-more-sheet-title"
-            tabIndex={-1}
-          >
-            <span className="lux-admin-more-grab" aria-hidden="true" />
-            <h2 id="lux-admin-more-sheet-title">更多管理</h2>
-            <div className="lux-admin-more-grid">
-              {secondaryNav.map(({ to, label, icon: Icon }) => (
-                <NavLink
-                  key={to}
-                  to={to}
-                  className={({ isActive }) => (isActive ? "lux-admin-more-item is-active" : "lux-admin-more-item")}
-                  onPointerDown={() => preload(to)}
-                >
-                  <Icon size={22} strokeWidth={1.8} /><span>{label}</span>
-                </NavLink>
-              ))}
-            </div>
-          </div>
+          <nav className="lux-admin-tabbar" aria-label="管理员导航（手机）">
+            {primaryNav.map(({ to, label, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                className={tabClass}
+                onPointerDown={() => preload(to)}
+              >
+                <Icon size={21} strokeWidth={1.8} /><span>{label}</span>
+              </NavLink>
+            ))}
+            <button
+              ref={moreButtonRef}
+              type="button"
+              className={`lux-admin-tab lux-admin-tab-more${moreOpen || secondaryActive ? " is-active" : ""}`}
+              aria-expanded={moreOpen}
+              aria-controls="lux-admin-more-sheet"
+              aria-haspopup="dialog"
+              onClick={() => setMoreOpen((open) => !open)}
+            >
+              <MoreHorizontal size={21} strokeWidth={1.8} /><span>更多</span>
+            </button>
+          </nav>
+          {moreOpen ? (
+            <>
+              <div className="lux-admin-more-scrim" role="presentation" onClick={() => closeMoreSheet(true)} />
+              <div
+                ref={moreSheetRef}
+                id="lux-admin-more-sheet"
+                className="lux-admin-more-sheet"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="lux-admin-more-sheet-title"
+                tabIndex={-1}
+              >
+                <span className="lux-admin-more-grab" aria-hidden="true" />
+                <h2 id="lux-admin-more-sheet-title">更多管理</h2>
+                <div className="lux-admin-more-grid">
+                  {secondaryNav.map(({ to, label, icon: Icon }) => (
+                    <NavLink
+                      key={to}
+                      to={to}
+                      className={({ isActive }) => (isActive ? "lux-admin-more-item is-active" : "lux-admin-more-item")}
+                      onPointerDown={() => preload(to)}
+                    >
+                      <Icon size={22} strokeWidth={1.8} /><span>{label}</span>
+                    </NavLink>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : null}
         </>
       ) : null}
     </section>

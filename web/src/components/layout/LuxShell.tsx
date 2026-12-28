@@ -87,6 +87,9 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const [theme, setTheme] = useState<LuxTheme>(() => readAccountSettings(user.id).theme);
 
   const isAdminRoute = adminEntryPath(location.pathname) !== null;
+  const isMobileDiscoverRoute =
+    location.pathname === "/admin/discover" || location.pathname.startsWith("/admin/discover/");
+  const isMobileAdminShellRoute = isAdminRoute && !isMobileDiscoverRoute;
   const isAccountRoute = location.pathname === "/account" || location.pathname.startsWith("/account/");
   const isMediaDetail = location.pathname.startsWith("/items/")
     || location.pathname.startsWith("/collections/")
@@ -359,6 +362,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     isHome ? "is-home-route" : "",
     isImmersiveRoute ? "is-immersive-route" : "",
     isAdminRoute ? "is-admin-route" : "",
+    isMobileDiscoverRoute ? "is-mobile-discover-route" : "",
     isAccountRoute ? "is-account-route" : "",
     sidebarCollapsed ? "is-sidebar-collapsed" : "",
   ].filter(Boolean).join(" ");
@@ -539,7 +543,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
             ) : null}
 
             <div className="lux-header-mobile-brand">
-              {isAdminRoute ? (
+              {isMobileAdminShellRoute ? (
                 <NavLink className="lux-mobile-back-link" to="/">
                   <ArrowLeft size={16} strokeWidth={2} aria-hidden="true" />
                   <span>返回媒体库</span>
@@ -566,18 +570,6 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
             >
               {theme === "light" ? <Moon size={16} strokeWidth={1.9} /> : <Sun size={16} strokeWidth={1.9} />}
             </LuxIconButton>
-            {user.canManageServer && !isAdminRoute ? (
-              <LuxIconButton
-                className="lux-mobile-admin-button"
-                type="button"
-                aria-label="打开管理控制台"
-                onPointerEnter={() => preload("/admin")}
-                onFocus={() => preload("/admin")}
-                onClick={() => navigate("/admin")}
-              >
-                <Settings2 size={17} />
-              </LuxIconButton>
-            ) : null}
             <button
               className="lux-user-button"
               type="button"
@@ -597,25 +589,56 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
           </div>
         </header>
 
-        {!isAdminRoute ? (
+        {!isMobileAdminShellRoute ? (
           <nav className="lux-mobile-tabbar-wrap" aria-label="移动端导航">
             <div className="lux-mobile-tabbar-pill">
               <NavLink className={mobileTabClass} to="/" end>
                 <Home size={19} strokeWidth={1.9} aria-hidden="true" />
                 <span>首页</span>
               </NavLink>
-              <NavLink className={mobileTabClass} to="/libraries" onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
-                <Library size={19} strokeWidth={1.9} aria-hidden="true" />
-                <span>媒体库</span>
-              </NavLink>
-              <NavLink className={mobileTabClass} to="/favorites" onPointerEnter={() => preload("/favorites")} onFocus={() => preload("/favorites")}>
-                <Heart size={19} strokeWidth={1.9} aria-hidden="true" />
-                <span>收藏</span>
-              </NavLink>
-              <NavLink className={mobileTabClass} to="/history" onPointerEnter={() => preload("/history")} onFocus={() => preload("/history")}>
-                <History size={19} strokeWidth={1.9} aria-hidden="true" />
-                <span>历史</span>
-              </NavLink>
+              {user.canManageServer ? (
+                <>
+                  <NavLink
+                    className={mobileTabClass}
+                    to="/admin/discover"
+                    onPointerEnter={() => preload("/admin/discover")}
+                    onFocus={() => preload("/admin/discover")}
+                  >
+                    <Compass size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>订阅</span>
+                  </NavLink>
+                  <NavLink
+                    className={() => (isMobileAdminShellRoute ? "lux-mobile-tab is-active" : "lux-mobile-tab")}
+                    to="/admin"
+                    onPointerEnter={() => preload("/admin")}
+                    onFocus={() => preload("/admin")}
+                  >
+                    <Settings2 size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>设置</span>
+                  </NavLink>
+                </>
+              ) : (
+                <>
+                  <NavLink
+                    className={mobileTabClass}
+                    to="/libraries"
+                    onPointerEnter={() => preload("/libraries")}
+                    onFocus={() => preload("/libraries")}
+                  >
+                    <Library size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>媒体库</span>
+                  </NavLink>
+                  <NavLink
+                    className={() => (isAccountRoute ? "lux-mobile-tab is-active" : "lux-mobile-tab")}
+                    to={`/account/${encodeURIComponent(user.id)}`}
+                    onPointerEnter={() => preload("/account")}
+                    onFocus={() => preload("/account")}
+                  >
+                    <Settings2 size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>设置</span>
+                  </NavLink>
+                </>
+              )}
             </div>
             <NavLink
               className={mobileSearchOrbClass}

@@ -279,8 +279,48 @@ describe("LuxShell user control", () => {
 
     expect(container.querySelector('.lux-desktop-nav a[href="/favorites"]')?.textContent).toBe("收藏");
     expect(container.querySelector('.lux-desktop-nav a[href="/search"]')).toBeNull();
-    expect(container.querySelector('.lux-mobile-tabbar-wrap a[href="/favorites"]')?.textContent).toBe("收藏");
+    const mobileTabs = [...container.querySelectorAll(".lux-mobile-tabbar-pill a")].map((el) => ({
+      href: el.getAttribute("href"),
+      label: el.textContent,
+    }));
+    expect(mobileTabs).toEqual([
+      { href: "/", label: "首页" },
+      { href: "/libraries", label: "媒体库" },
+      { href: "/account/user-1", label: "设置" },
+    ]);
     expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();
+  });
+
+  it("renders a 3+1 mobile tabbar (home, subscriptions, settings + search) for admins across foreground and /admin/discover, and hands off to the admin bar on /admin", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/admin/discover"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }} />}>
+              <Route path="admin/*" element={<div>discover-outlet</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    const mobileTabs = [...container.querySelectorAll(".lux-mobile-tabbar-pill a")].map((el) => ({
+      href: el.getAttribute("href"),
+      label: el.textContent,
+      active: el.classList.contains("is-active"),
+    }));
+    expect(mobileTabs).toEqual([
+      { href: "/", label: "首页", active: false },
+      { href: "/admin/discover", label: "订阅", active: true },
+      { href: "/admin", label: "设置", active: false },
+    ]);
+    expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();
+    expect(container.querySelector(".lux-mobile-back-link")).toBeNull();
+    expect(container.querySelector(".lux-app.is-mobile-discover-route")).not.toBeNull();
   });
 
   it("focuses the sidebar search on Cmd/Ctrl+K and navigates to /search?q= on submit", () => {
