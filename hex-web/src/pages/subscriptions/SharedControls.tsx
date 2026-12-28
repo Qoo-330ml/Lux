@@ -1,5 +1,5 @@
 import { Zap } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -85,7 +85,7 @@ export function SeasonChipsPicker({
                 S{String(s.season_number).padStart(2, "0")} · {s.name || defaultLabel}
               </div>
               <div className="text-[10px] text-muted-foreground">
-                共 {s.episode_count} 集 · Emby 已有 {s.emby_owned} 集
+                共 {s.episode_count} 集 · {isEmbeddedInLux() ? "库内已有" : "Emby 已有"} {s.emby_owned} 集
               </div>
             </button>
           )

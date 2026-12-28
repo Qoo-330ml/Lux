@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { Calendar, Clock, RefreshCw, RotateCcw, Zap } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -309,7 +309,7 @@ export function SubscriptionEpisodesTab({
                       : "追更后续分段中"}
                   </Badge>
                 )}
-                {selectedWanted.emby_synced && <Badge variant="success">Emby 已对齐</Badge>}
+                {selectedWanted.emby_synced && <Badge variant="success">{isEmbeddedInLux() ? "媒体库已对齐" : "Emby 已对齐"}</Badge>}
               </div>
               {selectedWanted.air_date && (
                 <span className="text-[11px] text-muted-foreground tabular-nums">

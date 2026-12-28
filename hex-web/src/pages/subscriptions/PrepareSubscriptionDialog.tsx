@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { Zap } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -139,20 +139,20 @@ export default function PrepareSubscriptionDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{prepareData ? `新建订阅预检：${prepareData.title}` : "正在预检 TMDB 与 Emby 影子库..."}</DialogTitle>
+          <DialogTitle>{prepareData ? `新建订阅预检：${prepareData.title}` : isEmbeddedInLux() ? "正在预检 TMDB 与媒体库..." : "正在预检 TMDB 与 Emby 影子库..."}</DialogTitle>
           <DialogDescription>
             建单时即可微调清晰度、等待预算与追踪季数，并支持创建后立即搜源
           </DialogDescription>
         </DialogHeader>
 
         {preparing || !prepareData ? (
-          <div className="py-8 text-center text-xs text-muted-foreground">正在拉取季集与 Emby 对账信息...</div>
+          <div className="py-8 text-center text-xs text-muted-foreground">{isEmbeddedInLux() ? "正在拉取季集与媒体库对账信息..." : "正在拉取季集与 Emby 对账信息..."}</div>
         ) : (
           <div className="space-y-4 text-xs">
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
               <div className="font-medium text-foreground">
                 {prepareData.emby_owned_total > 0
-                  ? `Emby 影子库已有 ${prepareData.emby_owned_total} 集，建单后自动跳过`
+                  ? `${isEmbeddedInLux() ? "媒体库" : "Emby 影子库"}已有 ${prepareData.emby_owned_total} 集，建单后自动跳过`
                   : "已自动匹配最佳默认策略"}
               </div>
               <p className="mt-1 text-muted-foreground">{prepareData.smart_explanation}</p>

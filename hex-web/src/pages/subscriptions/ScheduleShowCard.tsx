@@ -1,5 +1,5 @@
 import { Clock, Film, Tv } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
 import { wantedStatusMeta } from "./constants"
 import {
@@ -131,7 +131,7 @@ export function ScheduleShowCard({
         </span>
         {allEmby && (
           <span className="text-[10px] font-medium text-emerald-600/85 dark:text-emerald-400/85">
-            Emby
+            {isEmbeddedInLux() ? "库内" : "Emby"}
           </span>
         )}
       </div>

@@ -9075,14 +9075,20 @@ async fn list_subscriptions(
 }
 
 async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    if state.is_embedded_in_lux() {
+        state.sync_host_tmdb_api_key().await;
+    }
     let cfg = state.config_snapshot();
     let subs = state.store.list_subscriptions().await.unwrap_or_default();
     let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
     let source_count = state.sources.len();
     let downloader_count = state.downloaders.len();
     let has_storage = !state.drivers.list().is_empty() || state.pool115.primary_driver().is_some();
-    let has_tmdb = !cfg.organizer.tmdb_api_key.trim().is_empty();
-    let has_emby = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let has_explicit_tmdb = !cfg.organizer.tmdb_api_key.trim().is_empty();
+    let has_tmdb = has_explicit_tmdb || state.has_effective_tmdb_api_key();
+    let embedded_lux_catalog = state.is_embedded_in_lux() || state.host_catalog().is_some();
+    let has_emby = embedded_lux_catalog
+        || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty());
     let scheduler_enabled = cfg.subscription.effective_scheduler_enabled();
 
     let mut checks: Vec<Value> = Vec::new();
@@ -9133,7 +9139,11 @@ async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) ->
             "tmdb",
             "TMDB 元数据",
             "ok",
-            "TMDB API Key 已配置，可正常检索、拉取季集与按需孪生消歧".into(),
+            if has_explicit_tmdb {
+                "TMDB API Key 已配置，可正常检索、拉取季集与按需孪生消歧".into()
+            } else {
+                "已复用 Lux 内置 TMDB 插件凭据，可正常检索、拉取季集与按需孪生消歧".into()
+            },
             None,
         );
     } else {
@@ -9174,7 +9184,15 @@ async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) ->
         );
     }
 
-    if has_emby {
+    if embedded_lux_catalog {
+        record_check(
+            "emby_shadow",
+            "Lux 媒体库直连对账",
+            "ok",
+            "已内置直连 Lux 媒体库，创建与调度订阅将自动跳过库内已有集数".into(),
+            None,
+        );
+    } else if has_emby {
         record_check(
             "emby_shadow",
             "Emby 影子库对账",
@@ -19684,6 +19702,45 @@ mod tests {
             matches!(h_status, "ok" | "warn" | "error"),
             "health status must be ok|warn|error, got: {h_status}"
         );
+        // Standalone mode without Emby / TMDB reports warn on `emby_shadow` and error on `tmdb`.
+        let standalone_checks = health["checks"].as_array().unwrap();
+        let standalone_emby = standalone_checks
+            .iter()
+            .find(|c| c["key"] == "emby_shadow")
+            .unwrap();
+        assert_eq!(standalone_emby["status"], "warn");
+        let standalone_tmdb = standalone_checks
+            .iter()
+            .find(|c| c["key"] == "tmdb")
+            .unwrap();
+        assert_eq!(standalone_tmdb["status"], "error");
+
+        // Embedded Lux mode with host TMDB key: both `emby_shadow` and `tmdb` are ok without external Emby config.
+        state.set_embedded_in_lux(true);
+        state.set_host_tmdb_api_key("lux-host-tmdb-key".into());
+        let (st_emb, health_emb) =
+            call_api(&app, "GET", "/api/subscriptions/health", &tok, None).await;
+        assert_eq!(st_emb, StatusCode::OK, "health_emb={health_emb}");
+        let embedded_checks = health_emb["checks"].as_array().unwrap();
+        let embedded_emby = embedded_checks
+            .iter()
+            .find(|c| c["key"] == "emby_shadow")
+            .unwrap();
+        assert_eq!(embedded_emby["status"], "ok");
+        assert_eq!(embedded_emby["label"], "Lux 媒体库直连对账");
+        assert!(
+            !embedded_emby["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Emby")
+        );
+        let embedded_tmdb = embedded_checks
+            .iter()
+            .find(|c| c["key"] == "tmdb")
+            .unwrap();
+        assert_eq!(embedded_tmdb["status"], "ok");
+        state.set_embedded_in_lux(false);
+        state.set_host_tmdb_api_key(String::new());
 
         // Seed subscription for ingest, poll-feeds, feed-demand, reselect, and discover enrichment
         let media = test_media_row("movie", 693134, "Dune: Part Two", 2024, "2024-03-01");

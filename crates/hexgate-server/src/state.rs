@@ -5040,6 +5040,15 @@ impl AppState {
         None
     }
 
+    /// Returns true when either `organizer.tmdb_api_key` or the host Lux `org.lux.tmdb`
+    /// plugin API key (in embedded mode) is configured.
+    pub fn has_effective_tmdb_api_key(&self) -> bool {
+        if !self.config.read().organizer.tmdb_api_key.trim().is_empty() {
+            return true;
+        }
+        self.is_embedded_in_lux() && !self.host_tmdb_api_key.read().trim().is_empty()
+    }
+
     /// Return a shared cached `Arc<TmdbClient>` when `organizer.tmdb_api_key` (or host Lux
     /// `org.lux.tmdb` API key in embedded mode) is configured, reusing the existing client
     /// whenever `TmdbClient::matches_config` holds and rebuilding on change.

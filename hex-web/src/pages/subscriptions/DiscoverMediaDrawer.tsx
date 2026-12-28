@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { Film, Plus, Search, Tv, X } from "lucide-react"
-import { apiFetch, cn } from "@/lib/utils"
+import { apiFetch, cn, isEmbeddedInLux } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -175,7 +175,7 @@ export default function DiscoverMediaDrawer({
 
                     {item.emby_episode_count ? (
                       <span className="absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/85 px-1.5 sm:px-2 py-0.5 text-[9.5px] sm:text-[10px] font-semibold text-white backdrop-blur-md">
-                        Emby {item.emby_episode_count}集
+                        {isEmbeddedInLux() ? "库内" : "Emby"} {item.emby_episode_count}集
                       </span>
                     ) : null}
 

@@ -1,4 +1,4 @@
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -105,7 +105,7 @@ export function DeleteSubscriptionDialog({
         <DialogHeader>
           <DialogTitle>确认删除订阅？</DialogTitle>
           <DialogDescription>
-            确认移除《{target?.title}》？删除后将停止该作品的自动追更与补搜，但不会删除云盘或 Emby 中已入库的媒体文件。
+            确认移除《{target?.title}》？删除后将停止该作品的自动追更与补搜，但不会删除云盘或{isEmbeddedInLux() ? "媒体库" : " Emby "}中已入库的媒体文件。
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

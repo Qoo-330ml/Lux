@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { Film, Loader2, Search, Settings, Tv } from "lucide-react"
-import { apiFetch, copyText, hexRoute } from "@/lib/utils"
+import { apiFetch, copyText, hexRoute, isEmbeddedInLux } from "@/lib/utils"
 import { DEFAULT_TRANSFER_INBOX_DIR, getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import SlidePanel from "@/components/SlidePanel"
@@ -505,7 +505,7 @@ export default function MediaResourceSearchDrawer({ media, open, onClose }: Prop
           {media.emby_episode_count ? (
             <>
               <span>·</span>
-              <span className="text-emerald-600 dark:text-emerald-400">Emby 已有 {media.emby_episode_count} 集</span>
+              <span className="text-emerald-600 dark:text-emerald-400">{isEmbeddedInLux() ? "库内已有" : "Emby 已有"} {media.emby_episode_count} 集</span>
             </>
           ) : null}
         </div>

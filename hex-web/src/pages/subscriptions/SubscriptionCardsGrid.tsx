@@ -12,7 +12,7 @@ import {
   Tv,
   Zap,
 } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -357,7 +357,7 @@ const SubscriptionCardItem = memo(function SubscriptionCardItem({
               </span>
             ) : (
               <span className="truncate text-[11.5px] text-muted-foreground">
-                Cloud STRM 与 Emby 影子库就绪
+                {isEmbeddedInLux() ? "云端 STRM 与媒体库已就绪" : "Cloud STRM 与 Emby 影子库就绪"}
               </span>
             )}
           </div>

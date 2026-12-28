@@ -13866,9 +13866,11 @@ async fn dispatch_mcp_tool(
             let has_115 =
                 state.drivers.default_115().is_some() || state.pool115.primary_driver().is_some();
             let has_storage = !state.drivers.list().is_empty() || has_115;
-            let has_tmdb = !cfg.organizer.tmdb_api_key.trim().is_empty();
-            let has_emby =
-                !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+            let has_tmdb = state.has_effective_tmdb_api_key();
+            let embedded_lux_catalog =
+                state.is_embedded_in_lux() || state.host_catalog().is_some();
+            let has_emby = embedded_lux_catalog
+                || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty());
             let scheduler_enabled = cfg.subscription.effective_scheduler_enabled();
 
             let mut checks: Vec<Value> = Vec::new();
@@ -13902,7 +13904,14 @@ async fn dispatch_mcp_tool(
             } else {
                 record_check("storage", "目标云盘落点", "error", "尚未启用任何云盘存储实例".into());
             }
-            if has_emby {
+            if embedded_lux_catalog {
+                record_check(
+                    "emby_shadow",
+                    "Lux 媒体库直连对账",
+                    "ok",
+                    "已内置直连 Lux 媒体库".into(),
+                );
+            } else if has_emby {
                 record_check("emby_shadow", "Emby 影子库对账", "ok", "已接入 Emby 影子库".into());
             } else {
                 record_check("emby_shadow", "Emby 影子库对账", "warn", "未配置 Emby 连接".into());

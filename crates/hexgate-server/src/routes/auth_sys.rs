@@ -5059,18 +5059,27 @@ async fn wecom_status_summary(state: &AppState, cfg: &HexgateConfig) -> String {
     let pool = state.pool115.stats();
     let drivers_count = state.drivers.list().len();
     let active_sessions = state.services.monitor.active_session_snapshots().len();
-    let emby_configured = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let embedded_lux = state.is_embedded_in_lux() || state.host_catalog().is_some();
+    let emby_configured =
+        embedded_lux || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty());
     let configured = pool.active_accounts > 0 || drivers_count > 0;
     let proxy_label = if is_native_playback_proxy_enabled(cfg) {
         "运行中 (Native Axum)"
     } else {
         "已停用"
     };
+    let media_server_status = if embedded_lux {
+        "媒体库：内置 Lux 直连"
+    } else if emby_configured {
+        "Emby：已配置"
+    } else {
+        "Emby：未配置"
+    };
     format!(
-        "Lux：{}\n302 代理：{}\nEmby：{}\n115 活跃账号：{} 个 | 存储驱动：{} 个\n正在播放：{} 路\nCPU：{:.1}% | 内存：{}/{} MB",
+        "Lux：{}\n302 代理：{}\n{}\n115 活跃账号：{} 个 | 存储驱动：{} 个\n正在播放：{} 路\nCPU：{:.1}% | 内存：{}/{} MB",
         if configured { "正常" } else { "未就绪" },
         proxy_label,
-        if emby_configured { "已配置" } else { "未配置" },
+        media_server_status,
         pool.active_accounts,
         drivers_count,
         active_sessions,
@@ -5274,8 +5283,10 @@ async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig
     let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
     let source_count = state.sources.len();
     let has_storage = !state.drivers.list().is_empty() || state.pool115.primary_driver().is_some();
-    let has_tmdb = !cfg.organizer.tmdb_api_key.trim().is_empty();
-    let has_emby = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
+    let has_tmdb = state.has_effective_tmdb_api_key();
+    let embedded_lux_catalog = state.is_embedded_in_lux() || state.host_catalog().is_some();
+    let has_emby = embedded_lux_catalog
+        || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty());
     let scheduler_enabled = cfg.subscription.effective_scheduler_enabled();
 
     let mut worst = "ok";
@@ -5321,7 +5332,9 @@ async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig
     } else {
         push_check("error", "目标云盘落点", "尚未启用云盘存储实例".into());
     }
-    if has_emby {
+    if embedded_lux_catalog {
+        push_check("ok", "Lux 媒体库直连对账", "已内置直连 Lux 媒体库".into());
+    } else if has_emby {
         push_check("ok", "Emby 影子库对账", "已接入 Emby".into());
     } else {
         push_check("warn", "Emby 影子库对账", "未配置 Emby 连接".into());
