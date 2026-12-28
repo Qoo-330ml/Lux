@@ -74,7 +74,7 @@ import {
 import { DISPLAY_STATUS_LABELS, formatDateOnly, formatDateTime, formatYuan, type DisplayStatus } from "@/lib/payment"
 import { useTheme } from "@/lib/theme"
 import { useToast } from "@/lib/toast"
-import { cn, copyText, isEmbeddedBase, logoutEmbeddedLux } from "@/lib/utils"
+import { cn, copyText, isEmbeddedBase, isEmbeddedInLux, logoutEmbeddedLux } from "@/lib/utils"
 import {
   WALLET_TX_TYPE_LABELS,
   computeGraceProgress,
@@ -107,6 +107,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
 
   // Auth & Profile state
   const embedded = isEmbeddedBase()
+  const brand = embedded || embeddedInLuxShell || isEmbeddedInLux() ? "Lux" : "Emby"
   const [hasToken, setHasToken] = useState<boolean>(() => embedded || Boolean(getUserToken()))
   const [profile, setProfile] = useState<MyPortalProfile | null>(null)
   const [loadingProfile, setLoadingProfile] = useState<boolean>(() => embedded || Boolean(getUserToken()))
@@ -339,10 +340,10 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
   // Login form validation
   const loginFieldErrors = useMemo(() => {
     const errs: { username?: string; password?: string } = {}
-    if (!loginUsername.trim()) errs.username = "请输入您的 Emby 用户名"
-    if (!loginPassword) errs.password = "请输入 Emby 账号密码"
+    if (!loginUsername.trim()) errs.username = `请输入您的 ${brand} 用户名`
+    if (!loginPassword) errs.password = `请输入 ${brand} 账号密码`
     return errs
-  }, [loginUsername, loginPassword])
+  }, [loginUsername, loginPassword, brand])
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -652,14 +653,14 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
             <div className="mb-5">
               <h1 className="text-lg font-bold tracking-[-0.02em]">登录个人中心</h1>
               <p className="mt-1 text-[13px] text-muted-foreground">
-                使用您的 Emby 账号登录，进行每日签到、积分商城兑换、邀请返利与订单查询。
+                使用您的 {brand} 账号登录，进行每日签到、积分商城兑换、邀请返利与订单查询。
               </p>
             </div>
 
             <form onSubmit={handleLogin} noValidate className="space-y-4">
               <div className="space-y-1.5">
                 <Label htmlFor="my-login-username">
-                  Emby 用户名 <span className="text-destructive" aria-hidden="true">*</span>
+                  {brand} 用户名 <span className="text-destructive" aria-hidden="true">*</span>
                 </Label>
                 <Input
                   ref={loginUsernameRef}
@@ -668,7 +669,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                   value={loginUsername}
                   onChange={e => setLoginUsername(e.target.value)}
                   onBlur={() => setLoginTouched(t => ({ ...t, username: true }))}
-                  placeholder="请输入您的 Emby 用户名"
+                  placeholder={`请输入您的 ${brand} 用户名`}
                   autoComplete="username"
                   autoCorrect="off"
                   autoCapitalize="none"
@@ -690,7 +691,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
 
               <div className="space-y-1.5">
                 <Label htmlFor="my-login-password">
-                  Emby 密码 <span className="text-destructive" aria-hidden="true">*</span>
+                  {brand} 密码 <span className="text-destructive" aria-hidden="true">*</span>
                 </Label>
                 <div className="relative">
                   <Input
@@ -701,7 +702,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                     value={loginPassword}
                     onChange={e => setLoginPassword(e.target.value)}
                     onBlur={() => setLoginTouched(t => ({ ...t, password: true }))}
-                    placeholder="请输入 Emby 登录密码"
+                    placeholder={`请输入 ${brand} 登录密码`}
                     autoComplete="current-password"
                     enterKeyHint="done"
                     required
@@ -748,7 +749,7 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
             <div className="mt-5 space-y-2 border-t border-border/80 pt-4 text-xs text-muted-foreground">
               <p>如因会员到期宽限期耗尽被自动封禁，仍可使用原密码登录此处进行积分解封或续费。</p>
               <p>
-                还没有 Emby 账号？前往{" "}
+                还没有 {brand} 账号？前往{" "}
                 <Link to="/pay" className="font-medium text-primary hover:underline">
                   会员自助服务页
                 </Link>{" "}

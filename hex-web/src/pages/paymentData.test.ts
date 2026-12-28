@@ -57,7 +57,8 @@ test("parses JSON string arrays defensively", () => {
 test("validates new Emby usernames according to backend rules", () => {
   assert.equal(validateNewUsername("alice_01"), null)
   assert.equal(validateNewUsername("bob.test-2"), null)
-  assert.ok(validateNewUsername("")?.includes("请输入"))
+  assert.ok(validateNewUsername("")?.includes("Emby"))
+  assert.ok(validateNewUsername("", true)?.includes("Lux"))
   assert.ok(validateNewUsername("ab")?.includes("3~32"))
   assert.ok(validateNewUsername("a".repeat(33))?.includes("3~32"))
   assert.ok(validateNewUsername("用户123")?.includes("英文字母"))

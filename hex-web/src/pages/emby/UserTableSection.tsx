@@ -14,6 +14,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Pagination } from "@/components/ui/pagination"
 import { useIsDesktop } from "@/lib/useMediaQuery"
+import { isEmbeddedInLux } from "@/lib/utils"
 import { isCurrentEmbyUser, type AdminUser } from "../userListData"
 import {
   avatarLabel,
@@ -300,7 +301,7 @@ export function UserTableSection({
             <Input
               value={searchQuery}
               onChange={e => onSearchQueryChange(e.target.value)}
-              placeholder="搜索用户名或 Emby ID..."
+              placeholder={isEmbeddedInLux() ? "搜索用户名或用户 ID..." : "搜索用户名或 Emby ID..."}
               className="pl-8"
             />
           </div>
@@ -312,7 +313,7 @@ export function UserTableSection({
         {loading ? (
           <div className="h-44 animate-pulse bg-muted/30" />
         ) : users.length === 0 ? (
-          <EmptyState title="未找到匹配的 Emby 用户" className="border-0" />
+          <EmptyState title={isEmbeddedInLux() ? "未找到匹配的 Lux 用户" : "未找到匹配的 Emby 用户"} className="border-0" />
         ) : (
           <>
             {isDesktop ? (

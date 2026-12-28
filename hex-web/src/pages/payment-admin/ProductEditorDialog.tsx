@@ -27,6 +27,7 @@ import {
   type EmbyUserGroupItem,
   type PaymentProductType,
 } from "@/lib/payment"
+import { isEmbeddedInLux } from "@/lib/utils"
 
 interface ProductEditorDialogProps {
   open: boolean
@@ -50,6 +51,8 @@ export function ProductEditorDialog({
   const isEdit = Boolean(product)
 
   const [id, setId] = useState("")
+  const embedded = isEmbeddedInLux()
+  const brand = embedded ? "Lux" : "Emby"
   const [name, setName] = useState("")
   const [productType, setProductType] = useState<PaymentProductType>("plan_renew")
   const [priceYuan, setPriceYuan] = useState("15.00")
@@ -310,7 +313,7 @@ export function ProductEditorDialog({
 
           {supportsGroup && (
             <div className="space-y-1.5">
-              <Label htmlFor="prod-group">自动加入 Emby 用户组（选填）</Label>
+              <Label htmlFor="prod-group">自动加入 {brand} 用户组（选填）</Label>
               {groups.length > 0 ? (
                 <Select
                   value={groupId || "__none__"}
@@ -333,7 +336,7 @@ export function ProductEditorDialog({
                   id="prod-group"
                   value={groupId}
                   onChange={e => setGroupId(e.target.value)}
-                  placeholder="输入 Emby 用户组 ID（留空则不加入）"
+                  placeholder={`输入 ${brand} 用户组 ID（留空则不加入）`}
                 />
               )}
             </div>
@@ -392,7 +395,9 @@ export function ProductEditorDialog({
                     </div>
                   ) : (
                     <p className="text-xs text-muted-foreground">
-                      未拉取到 Emby 媒体库列表，请先确认 Emby 配置或切回“全部媒体库”。
+                      {embedded
+                        ? "当前 Lux 尚未创建媒体库，请先在媒体库管理中新建或切回“全部媒体库”。"
+                        : "未拉取到 Emby 媒体库列表，请先确认 Emby 配置或切回“全部媒体库”。"}
                     </p>
                   )}
                 </div>

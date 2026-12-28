@@ -113,7 +113,13 @@ export default function UserListPage({
       mutate(
         `status:${user.emby_user_id}`,
         async () => {
-          if (!isCurrentEmbyUser(user)) throw new Error("当前 Emby 中不存在该用户，仅可删除 Lux 本地记录")
+          if (!isCurrentEmbyUser(user)) {
+            throw new Error(
+              embeddedInLux
+                ? "当前 Lux 账号库中不存在该用户，仅可删除历史扩展记录"
+                : "当前 Emby 中不存在该用户，仅可删除 Lux 本地记录"
+            )
+          }
           await userDataMutation.mutateAsync({
             url: `/api/users/emby/${encodeURIComponent(user.emby_user_id)}/disabled`,
             method: "PUT",
@@ -123,12 +129,15 @@ export default function UserListPage({
         },
         user.is_disabled ? "用户已解封" : "用户已封号"
       ),
-    [mutate, userDataMutation]
+    [embeddedInLux, mutate, userDataMutation]
   )
 
   const deleteLocalUser = useCallback(
     (user: AdminUser) => {
-      if (!confirm(`确定从 Lux 删除「${displayName(user)}」的本地记录吗？不会删除 Emby 用户。`)) return
+      const confirmMsg = embeddedInLux
+        ? `确定删除「${displayName(user)}」的扩展台账记录吗？不会删除 Lux 主账号。`
+        : `确定从 Lux 删除「${displayName(user)}」的本地记录吗？不会删除 Emby 用户。`
+      if (!confirm(confirmMsg)) return
       void mutate(
         `delete:${user.emby_user_id}`,
         async () => {
@@ -138,7 +147,7 @@ export default function UserListPage({
         "Lux 本地用户记录已删除"
       )
     },
-    [mutate, userGroupMutation]
+    [embeddedInLux, mutate, userGroupMutation]
   )
 
   return (
@@ -190,9 +199,11 @@ export default function UserListPage({
       ) : (
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">Emby 用户管理</h1>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">
+              {embeddedInLux ? "Lux 用户管理" : "Emby 用户管理"}
+            </h1>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              统一管理 Emby 用户的到期时间、并发 IP 阈值、用户组、启停封禁与播放历史
+              统一管理 {embeddedInLux ? "Lux" : "Emby"} 用户的到期时间、并发 IP 阈值、用户组、启停封禁与播放历史
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">

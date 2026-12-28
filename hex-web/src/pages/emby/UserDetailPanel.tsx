@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import SlidePanel from "@/components/SlidePanel"
 import { apiQuery, queryKeys, useApiMutation, useApiQuery } from "@/lib/query"
+import { isEmbeddedInLux } from "@/lib/utils"
 import {
   buildPlaybackClientInfo,
   buildUserPlaybackURL,
@@ -182,7 +183,7 @@ export function UserDetailPanel({
             <div className="space-y-5">
               <div className="divide-y divide-border/70 rounded-xl border border-border bg-card">
                 <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
-                  <span className="text-muted-foreground">Emby 启用状态</span>
+                  <span className="text-muted-foreground">{isEmbeddedInLux() ? "账号启用状态" : "Emby 启用状态"}</span>
                   <div className="flex flex-wrap items-center gap-2">
                     <Switch
                       checked={!user.is_disabled}

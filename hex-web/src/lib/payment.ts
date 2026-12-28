@@ -374,6 +374,21 @@ export const PRODUCT_TYPE_META: Record<
   },
 }
 
+export function getProductTypeMeta(
+  type: PaymentProductType,
+  embeddedInLux = isEmbeddedInLux()
+): { label: string; shortLabel: string; description: string; badgeVariant: "primary" | "blue" | "success" | "warning" } {
+  const base = PRODUCT_TYPE_META[type]
+  if (!embeddedInLux) return base
+  if (type === "plan_renew") {
+    return { ...base, description: "为现有 Lux 账号延长有效观看天数" }
+  }
+  if (type === "plan_new") {
+    return { ...base, description: "自助创建全新 Lux 账号并开通初始会员时长" }
+  }
+  return base
+}
+
 export const PAY_STATUS_LABELS: Record<PayStatus, { label: string; tone: "neutral" | "success" | "warning" | "danger" }> = {
   unpaid: { label: "待支付", tone: "warning" },
   paid: { label: "已支付", tone: "success" },

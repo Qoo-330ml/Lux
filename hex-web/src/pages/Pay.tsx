@@ -44,6 +44,7 @@ import {
   formatDateTime,
   formatPerDayPrice,
   formatYuan,
+  getProductTypeMeta,
   previewPublicPayDiscount,
   refreshPublicPayOrder,
   validateNewUsername,
@@ -55,7 +56,7 @@ import {
 } from "@/lib/payment"
 import { useTheme } from "@/lib/theme"
 import { useToast } from "@/lib/toast"
-import { appPath, cn, copyText, hexRoute, isUnifiedLuxSpa } from "@/lib/utils"
+import { appPath, cn, copyText, hexRoute, isEmbeddedInLux, isUnifiedLuxSpa } from "@/lib/utils"
 
 const ACTIVE_ORDER_STORAGE_KEY = "hexgate:public-pay:active-order"
 
@@ -227,6 +228,8 @@ function PayOrderCountdownDetails({
 }
 
 export default function PayPage() {
+  const embedded = isEmbeddedInLux()
+  const brand = embedded ? "Lux" : "Emby"
   const { orderId: routeOrderId = "" } = useParams<{ orderId?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
   const { colorMode, setColorMode } = useTheme()
@@ -383,8 +386,8 @@ export default function PayPage() {
   )
 
   const activeCategoryMeta = useMemo(
-    () => (activeCategory ? PRODUCT_TYPE_META[activeCategory] : null),
-    [activeCategory]
+    () => (activeCategory ? getProductTypeMeta(activeCategory, embedded) : null),
+    [activeCategory, embedded]
   )
 
   // Field validation (shown only after blur or submit attempt)
@@ -394,7 +397,7 @@ export default function PayPage() {
     const errs: Record<string, string> = {}
     if (!selectedProduct) return errs
     if (isNewAccount) {
-      const uErr = validateNewUsername(username)
+      const uErr = validateNewUsername(username, embedded)
       if (uErr) errs.username = uErr
       if (password.length < 6) errs.password = "密码长度至少需要 6 位字符"
       if (confirmPassword !== password) errs.confirmPassword = "两次输入的密码不一致"
@@ -402,11 +405,11 @@ export default function PayPage() {
         errs.email = "邮箱格式不正确，例如 you@example.com"
       }
     } else if (!useSessionAuth) {
-      if (!username.trim()) errs.username = "请输入您的 Emby 用户名"
-      if (!password) errs.password = "请输入 Emby 账号密码以核验身份"
+      if (!username.trim()) errs.username = `请输入您的 ${brand} 用户名`
+      if (!password) errs.password = `请输入 ${brand} 账号密码以核验身份`
     }
     return errs
-  }, [selectedProduct, isNewAccount, useSessionAuth, username, password, confirmPassword, email])
+  }, [selectedProduct, isNewAccount, useSessionAuth, username, password, confirmPassword, email, embedded, brand])
 
   const effectivePointsUsed = useMemo(() => {
     if (!applyPoints || !discountQuote || !discountQuote.enabled) return 0
@@ -1039,8 +1042,8 @@ export default function PayPage() {
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
                     {isNewAccount
-                      ? "请设置您的新 Emby 账号与登录密码，支付完成后自动创建。"
-                      : "请输入现有的 Emby 账号与密码以核验归属，密码仅作核验，绝不保存。"}
+                      ? `请设置您的新 ${brand} 账号与登录密码，支付完成后自动创建。`
+                      : `请输入现有的 ${brand} 账号与密码以核验归属，密码仅作核验，绝不保存。`}
                   </p>
                 </div>
                 <div className="text-right">
@@ -1082,7 +1085,7 @@ export default function PayPage() {
                   <>
                     <div className="space-y-1.5">
                       <Label htmlFor="pay-username">
-                        {isNewAccount ? "设置 Emby 用户名" : "Emby 用户名"}{" "}
+                        {isNewAccount ? `设置 ${brand} 用户名` : `${brand} 用户名`}{" "}
                         <span className="text-destructive" aria-hidden="true">*</span>
                       </Label>
                       {isNewAccount && (
@@ -1097,7 +1100,7 @@ export default function PayPage() {
                         value={username}
                         onChange={e => setUsername(e.target.value)}
                         onBlur={() => setTouched(t => ({ ...t, username: true }))}
-                        placeholder={isNewAccount ? "例如 alice_2026" : "请输入已有 Emby 用户名"}
+                        placeholder={isNewAccount ? "例如 alice_2026" : `请输入已有 ${brand} 用户名`}
                         autoComplete="username"
                         autoCorrect="off"
                         autoCapitalize="none"
@@ -1124,7 +1127,7 @@ export default function PayPage() {
 
                     <div className="space-y-1.5">
                       <Label htmlFor="pay-password">
-                        {isNewAccount ? "设置登录密码" : "Emby 账号密码"}{" "}
+                        {isNewAccount ? "设置登录密码" : `${brand} 账号密码`}{" "}
                         <span className="text-destructive" aria-hidden="true">*</span>
                       </Label>
                       {isNewAccount && (
@@ -1444,7 +1447,7 @@ export default function PayPage() {
                 </h1>
                 <p className="mt-1 text-[13px] text-muted-foreground">
                   {order.status === "fulfilled"
-                    ? order.grant_result?.summary || "您的权益已自动发放生效，现在即可登录 Emby 使用。"
+                    ? order.grant_result?.summary || `您的权益已自动发放生效，现在即可登录 ${brand} 使用。`
                     : order.status === "paid"
                       ? "已确认收款，正在为您自动开通权益，请稍候片刻…"
                       : order.status === "failed"
@@ -1501,7 +1504,7 @@ export default function PayPage() {
                 </div>
               )}
               <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Emby 账号</dt>
+                <dt className="text-muted-foreground">{brand} 账号</dt>
                 <dd className="font-mono font-medium">{order.emby_user_name}</dd>
               </div>
               {order.status === "fulfilled" && order.grant_result && (
@@ -1535,7 +1538,7 @@ export default function PayPage() {
               )}
               {order.status === "fulfilled" && order.emby_url && (
                 <div className="flex items-center justify-between gap-3">
-                  <dt className="text-muted-foreground">Emby 地址</dt>
+                  <dt className="text-muted-foreground">{brand} 地址</dt>
                   <dd className="flex items-center gap-1.5 font-mono text-xs">
                     <a
                       href={order.emby_url}
@@ -1547,9 +1550,9 @@ export default function PayPage() {
                     </a>
                     <button
                       type="button"
-                      onClick={() => void handleCopy("emby_url", order.emby_url || "", "Emby 地址")}
+                      onClick={() => void handleCopy("emby_url", order.emby_url || "", `${brand} 地址`)}
                       className="text-muted-foreground hover:text-foreground cursor-pointer"
-                      aria-label="复制 Emby 地址"
+                      aria-label={`复制 ${brand} 地址`}
                     >
                       {copiedKey === "emby_url" ? (
                         <Check className="h-3.5 w-3.5 text-success" />
@@ -1564,7 +1567,7 @@ export default function PayPage() {
 
             {order.status === "fulfilled" && order.product_type === "plan_new" && (
               <div className="mt-4 rounded-xl border border-success/25 bg-success/8 px-3.5 py-2.5 text-xs text-foreground">
-                新账号已创建完成，请使用您刚才自行设置的密码直接登录 Emby 客户端。
+                新账号已创建完成，请使用您刚才自行设置的密码直接登录 {brand} {embedded ? "网页或客户端" : "客户端"}。
               </div>
             )}
 

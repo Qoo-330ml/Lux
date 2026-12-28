@@ -39,7 +39,7 @@ import {
   type AdminOrderDetail,
 } from "@/lib/payment"
 import { useToast } from "@/lib/toast"
-import { copyText } from "@/lib/utils"
+import { copyText, isEmbeddedInLux } from "@/lib/utils"
 
 interface OrderDetailPanelProps {
   orderId: string | null
@@ -331,7 +331,7 @@ export function OrderDetailPanel({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-muted-foreground">Emby 用户</dt>
+                  <dt className="text-muted-foreground">{isEmbeddedInLux() ? "Lux 用户" : "Emby 用户"}</dt>
                   <dd className="mt-0.5 font-mono text-foreground">
                     {order.emby_user_name}
                     {order.emby_user_id ? ` (${order.emby_user_id})` : ""}

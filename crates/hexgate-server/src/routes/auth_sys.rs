@@ -1984,7 +1984,7 @@ async fn build_playback_heatmap(state: &AppState) -> Value {
     })
 }
 
-fn build_scheduled_tasks_summary(cfg: &HexgateConfig) -> Vec<Value> {
+fn build_scheduled_tasks_summary(cfg: &HexgateConfig, embedded_in_lux: bool) -> Vec<Value> {
     let mut tasks = Vec::new();
     let now_utc = Utc::now();
 
@@ -2011,7 +2011,7 @@ fn build_scheduled_tasks_summary(cfg: &HexgateConfig) -> Vec<Value> {
         && !cfg.hexpool.node_token.trim().is_empty();
 
     // Built-in scheduled jobs matching `scheduler.rs`
-    let builtins: Vec<(&str, &str, &str, String, bool)> = vec![
+    let mut builtins: Vec<(&str, &str, &str, String, bool)> = vec![
         (
             "db_cleanup",
             "每日数据库清理",
@@ -2034,13 +2034,17 @@ fn build_scheduled_tasks_summary(cfg: &HexgateConfig) -> Vec<Value> {
             cfg.cookies.guest_cleanup_enabled
                 || cfg.cookies.guest_cookies.iter().any(|c| c.enabled && c.guest_cleanup_enabled),
         ),
-        (
+    ];
+    if !embedded_in_lux {
+        builtins.push((
             "emby_shadow_sync",
             "Emby 影子库同步",
             "emby",
             next_for_cron("*/30 * * * *"),
             emby_configured,
-        ),
+        ));
+    }
+    builtins.extend([
         (
             "subscription_sweep",
             "追剧订阅巡检",
@@ -2070,7 +2074,7 @@ fn build_scheduled_tasks_summary(cfg: &HexgateConfig) -> Vec<Value> {
             next_for_cron("0 */6 * * *"),
             hexpool_enabled,
         ),
-    ];
+    ]);
 
     for (id, name, kind, next_at, enabled) in builtins {
         tasks.push(json!({
@@ -2360,7 +2364,7 @@ async fn dashboard_overview(
         && (state.services.monitor.is_running() || scheduler_bridge.is_none());
     let scheduled_tasks = scheduler_bridge
         .map(|bridge| bridge.list_jobs())
-        .unwrap_or_else(|| build_scheduled_tasks_summary(&cfg));
+        .unwrap_or_else(|| build_scheduled_tasks_summary(&cfg, embedded));
 
     let strm_running = state
         .runtime_tasks
@@ -5196,7 +5200,7 @@ async fn wecom_tasks_summary(state: &AppState, cfg: &HexgateConfig) -> String {
     let jobs = state
         .scheduler_bridge()
         .map(|b| b.list_jobs())
-        .unwrap_or_else(|| build_scheduled_tasks_summary(cfg));
+        .unwrap_or_else(|| build_scheduled_tasks_summary(cfg, state.is_embedded_in_lux()));
     if jobs.is_empty() {
         return "暂无计划任务。".to_owned();
     }
@@ -9114,5 +9118,22 @@ mod tests {
         let res2: Value = serde_json::from_slice(&bytes2).unwrap();
         assert_eq!(res2["configured"], true);
         assert_eq!(res2["masked"], MASKED_SECRET_SENTINEL);
+    }
+
+    #[test]
+    fn build_scheduled_tasks_summary_hides_emby_shadow_sync_when_embedded() {
+        let cfg = HexgateConfig::default();
+
+        let standalone = build_scheduled_tasks_summary(&cfg, false);
+        assert!(
+            standalone.iter().any(|t| t["id"] == "emby_shadow_sync"),
+            "standalone summary should include emby_shadow_sync"
+        );
+
+        let embedded = build_scheduled_tasks_summary(&cfg, true);
+        assert!(
+            !embedded.iter().any(|t| t["id"] == "emby_shadow_sync"),
+            "embedded Lux summary should hide emby_shadow_sync"
+        );
     }
 }

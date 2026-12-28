@@ -21,7 +21,7 @@ import { apiQuery, useApiMutation, useApiQuery } from "@/lib/query"
 import { useServerEvent } from "@/lib/sse"
 import { useToast } from "@/lib/toast"
 import { getErrorMessage } from "@/lib/config"
-import { appPath } from "@/lib/utils"
+import { appPath, isEmbeddedInLux } from "@/lib/utils"
 
 interface EmbyLibraryItem {
   id: string
@@ -78,6 +78,8 @@ function statusBadge(status: EmbyInviteRecord["status"]) {
 
 export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
   const { toast } = useToast()
+  const embedded = isEmbeddedInLux()
+  const brand = embedded ? "Lux" : "Emby"
 
   const invitesQuery = useApiQuery<{ items?: EmbyInviteRecord[] }>("/api/emby/invites", {
     key: INVITES_QUERY_KEY,
@@ -197,7 +199,7 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
     <SlidePanel
       open={open}
       onClose={onClose}
-      title="Emby 一次性邀请链接"
+      title={`${brand} 一次性邀请链接`}
       description="按媒体库授权范围生成自助注册链接，数据库仅存 SHA-256 哈希"
       width="672px"
     >
@@ -323,11 +325,13 @@ export default function EmbyInvitesDialog({ open, onClose, groups }: Props) {
                 {librariesQuery.isPending ? (
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    正在读取 Emby 媒体库...
+                    正在读取 {brand} 媒体库...
                   </div>
                 ) : libraries.length === 0 ? (
                   <div className="text-xs text-muted-foreground">
-                    未读取到 Emby 媒体库，请确认 Emby 地址与 API Key 已配置
+                    {embedded
+                      ? "当前 Lux 尚未创建媒体库，请先在媒体库管理中新建或选择“全部媒体库”"
+                      : "未读取到 Emby 媒体库，请确认 Emby 地址与 API Key 已配置"}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-1.5">

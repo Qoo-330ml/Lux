@@ -13,7 +13,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { Skeleton } from "@/components/ui/skeleton"
 import AccountMenu from "@/components/AccountMenu"
 import { useToast } from "@/lib/toast"
-import { apiFetch, cn } from "@/lib/utils"
+import { apiFetch, cn, isEmbeddedInLux } from "@/lib/utils"
 import { usePolling } from "@/lib/usePolling"
 import { useServerEvent } from "@/lib/sse"
 import { useLayoutContext } from "@/lib/layoutContext"
@@ -312,6 +312,7 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
 })
 
 export default function DashboardPage() {
+  const embedded = isEmbeddedInLux()
   const { toast } = useToast()
   const navigate = useNavigate()
   const layoutCtx = useLayoutContext()
@@ -463,7 +464,7 @@ export default function DashboardPage() {
             className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
           >
             <span className={`h-2 w-2 shrink-0 rounded-full ${embyStats?.available ? "bg-success" : "bg-muted-foreground/50"}`} />
-            <span>Emby</span>
+            <span>{embedded ? "媒体库" : "Emby"}</span>
             <span className="font-medium text-foreground">{embyStats?.available ? "在线" : "未连接"}</span>
           </Link>
 
@@ -514,7 +515,7 @@ export default function DashboardPage() {
             <Skeleton className="h-[104px] w-[310px] shrink-0 rounded-[12px]" />
             <Skeleton className="h-[104px] w-[310px] shrink-0 rounded-[12px]" />
           </div>
-        ) : !embyMonitor?.emby_configured ? (
+        ) : !embyMonitor?.emby_configured && !embedded ? (
           <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13.5px] text-muted-foreground">
             <span>尚未配置 Emby 服务器，接入后这里将展示实时播放海报与进度。</span>
             <Link to="/emby?tab=settings" className="shrink-0 font-medium text-primary hover:underline">

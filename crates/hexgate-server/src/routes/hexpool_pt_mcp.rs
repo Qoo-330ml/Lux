@@ -13379,9 +13379,11 @@ async fn dispatch_mcp_tool(
                 || !cfg.open_platform.accounts.is_empty()
                 || state.pool115.primary_driver().is_some()
                 || !state.drivers.list().is_empty();
+            let embedded = state.is_embedded_in_lux();
             Ok(json!({
                 "configured": configured,
-                "emby_configured": !cfg.emby.url.trim().is_empty(),
+                "embedded_in_lux": embedded,
+                "emby_configured": embedded || !cfg.emby.url.trim().is_empty(),
                 "strm_tasks": cfg.strm.tasks.len(),
                 "organizer_tasks": cfg.organizer.tasks.len(),
                 "delayed_delete": cfg.emby.delayed_delete_enabled,
@@ -21599,5 +21601,24 @@ function download(ctx) {
             .expect("OpenNoUid in accounts_budget_status");
         assert_eq!(acc_no_uid["quota_key"], "open:OpenNoUid");
         assert_eq!(acc_no_uid["daily_budget"], 888);
+    }
+
+    #[tokio::test]
+    async fn embedded_lux_mcp_system_overview_reports_emby_configured() {
+        let (_dir, state, _app, _tok) = setup_test_app().await;
+
+        let standalone = dispatch_mcp_tool(&state, "system_overview", &json!({}))
+            .await
+            .expect("standalone overview");
+        assert_eq!(standalone["embedded_in_lux"], false);
+        assert_eq!(standalone["emby_configured"], false);
+
+        state.set_embedded_in_lux(true);
+
+        let embedded = dispatch_mcp_tool(&state, "system_overview", &json!({}))
+            .await
+            .expect("embedded overview");
+        assert_eq!(embedded["embedded_in_lux"], true);
+        assert_eq!(embedded["emby_configured"], true);
     }
 }

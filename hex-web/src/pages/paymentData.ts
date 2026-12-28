@@ -76,9 +76,9 @@ export function parseJSONStringArray(raw?: string | null): string[] {
   }
 }
 
-export function validateNewUsername(raw: string): string | null {
+export function validateNewUsername(raw: string, embeddedInLux = false): string | null {
   const s = raw.trim()
-  if (!s) return "请输入希望注册的 Emby 用户名"
+  if (!s) return embeddedInLux ? "请输入希望注册的 Lux 用户名" : "请输入希望注册的 Emby 用户名"
   if (s.length < 3 || s.length > 32) return "用户名长度需为 3~32 个字符"
   if (!/^[a-zA-Z0-9._-]+$/.test(s)) return "用户名仅支持英文字母、数字及 . _ -"
   return null

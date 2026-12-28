@@ -21,7 +21,7 @@ import { Label } from "@/components/ui/label"
 import { HexgateLogo } from "@/components/HexgateLogo"
 import { getErrorMessage } from "@/lib/config"
 import { useTheme } from "@/lib/theme"
-import { apiUrl, withCsrfHeader } from "@/lib/utils"
+import { apiUrl, isEmbeddedInLux, withCsrfHeader } from "@/lib/utils"
 
 interface InviteInspectInfo {
   valid: boolean
@@ -69,6 +69,8 @@ function statusText(status?: string) {
 }
 
 export default function EmbyInviteRegisterPage() {
+  const embedded = isEmbeddedInLux()
+  const brand = embedded ? "Lux" : "Emby"
   const { token = "" } = useParams<{ token: string }>()
   const { colorMode, setColorMode } = useTheme()
   const isDark =
@@ -187,10 +189,10 @@ export default function EmbyInviteRegisterPage() {
             <HexgateLogo className="h-7 w-7 text-primary-foreground" />
           </span>
           <h1 className="mt-5 text-[22px] font-bold tracking-[-0.03em] text-foreground">
-            Emby 邀请注册
+            {brand} 邀请注册
           </h1>
           <p className="mt-1.5 text-[13px] text-muted-foreground">
-            使用管理员签发的专属邀请链接自助开通 Emby 媒体账号
+            使用管理员签发的专属邀请链接自助开通 {brand} 媒体账号
           </p>
         </div>
 
@@ -210,7 +212,7 @@ export default function EmbyInviteRegisterPage() {
               <CheckCircle2 className="mx-auto h-8 w-8 text-success" />
               <div className="mt-2 text-sm font-semibold text-foreground">账号开通成功</div>
               <p className="mt-1 text-xs text-muted-foreground">
-                你现在可以使用刚才设置的用户名和密码登录 Emby 客户端
+                你现在可以使用刚才设置的用户名和密码登录 {brand} {embedded ? "网页或客户端" : "客户端"}
               </p>
             </div>
 
@@ -322,7 +324,7 @@ export default function EmbyInviteRegisterPage() {
             <form onSubmit={handleSubmit} className="mt-5 space-y-3.5">
               <div className="space-y-1.5">
                 <Label htmlFor="invite-username" className="text-xs font-medium text-muted-foreground">
-                  Emby 用户名
+                  {brand} 用户名
                 </Label>
                 <div className="relative">
                   <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/75" />

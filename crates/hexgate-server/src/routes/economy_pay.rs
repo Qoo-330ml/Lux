@@ -2547,13 +2547,15 @@ async fn public_create_order(
     Json(req): Json<PublicCreateOrderReq>,
 ) -> Response {
     sync_payment_runtime_if_needed(&state);
+    let embedded = state.is_embedded_in_lux();
     let (client_ip, pay_cfg, emby_url, emby_configured, epay_secret) = {
         let cfg = state.config.read();
         (
             extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions)),
             cfg.payment.clone(),
             normalize_emby_base_url(&cfg.emby.url),
-            !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty(),
+            embedded
+                || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty()),
             cfg.system.effective_payment_secret().to_owned(),
         )
     };
@@ -4538,7 +4540,31 @@ async fn admin_test_pay_settings(_auth: AdminAuth, State(state): State<AppState>
         }));
     }
 
-    if cfg.emby.url.trim().is_empty() || cfg.emby.api_key.trim().is_empty() {
+    if state.is_embedded_in_lux() {
+        if let Some(host_users) = state.host_users() {
+            match host_users.list_users().await {
+                Ok(users) => checks.push(json!({
+                    "name": "emby",
+                    "ok": true,
+                    "message": format!("已直连 Lux 内置账号系统（当前共 {} 个账号）", users.len()),
+                })),
+                Err(e) => {
+                    ok_all = false;
+                    checks.push(json!({
+                        "name": "emby",
+                        "ok": false,
+                        "message": format!("读取 Lux 账号列表失败: {e}"),
+                    }));
+                }
+            }
+        } else {
+            checks.push(json!({
+                "name": "emby",
+                "ok": true,
+                "message": "已运行于 Lux 融合模式，支付开号与核身直连本地 Lux 服务",
+            }));
+        }
+    } else if cfg.emby.url.trim().is_empty() || cfg.emby.api_key.trim().is_empty() {
         ok_all = false;
         checks.push(json!({
             "name": "emby",
@@ -5417,5 +5443,127 @@ mod tests {
         )
         .await;
         assert_eq!(st_rdm_404, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn embedded_lux_pay_settings_test_and_plan_new_do_not_require_external_emby() {
+        let (_dir, state, app, admin_tok) = setup_pay_test_app().await;
+
+        // Enable payment + configure a dummy EPay channel so public order reaches Emby check.
+        {
+            let mut cfg = state.config_snapshot();
+            cfg.payment.enabled = true;
+            cfg.payment.provider = "epay".into();
+            cfg.payment.extra.insert(
+                "epay_url".into(),
+                serde_yaml_ng::Value::String("https://epay.example.test".into()),
+            );
+            cfg.payment.extra.insert(
+                "epay_pid".into(),
+                serde_yaml_ng::Value::String("10001".into()),
+            );
+            cfg.system.payment_secret = "test_epay_secret_123456".into();
+            cfg.payment.xorpay.notify_base_url = "https://pay.example.test".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // Create a plan_new product via admin API.
+        let (st_prod, prod_resp) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/products",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "新开号月卡",
+                "product_type": "plan_new",
+                "price_cents": 1990,
+                "duration_days": 30,
+                "enabled": true,
+            })),
+        )
+        .await;
+        assert_eq!(st_prod, StatusCode::OK, "prod_resp={prod_resp}");
+        let prod_id = prod_resp["data"]["id"].as_str().unwrap().to_owned();
+
+        // 1. Standalone mode without Emby configured: test fails on emby and plan_new returns 503.
+        let (st_test_standalone, test_standalone) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/settings/test",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_test_standalone, StatusCode::OK, "{test_standalone}");
+        let emby_chk_standalone = test_standalone["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "emby")
+            .unwrap();
+        assert_eq!(emby_chk_standalone["ok"], false, "{test_standalone}");
+
+        let (st_ord_standalone, ord_standalone) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            None,
+            Some(json!({
+                "product_id": prod_id,
+                "username": "alice_2026",
+                "password": "password123",
+            })),
+        )
+        .await;
+        assert_eq!(
+            st_ord_standalone,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{ord_standalone}"
+        );
+
+        // 2. Embedded Lux mode without external Emby: settings test passes emby check and plan_new succeeds.
+        state.set_embedded_in_lux(true);
+
+        let (st_test_embedded, test_embedded) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/settings/test",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_test_embedded, StatusCode::OK, "{test_embedded}");
+        let emby_chk_embedded = test_embedded["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "emby")
+            .unwrap();
+        assert_eq!(emby_chk_embedded["ok"], true, "{test_embedded}");
+        assert!(
+            emby_chk_embedded["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Lux"),
+            "expected Lux message: {emby_chk_embedded}"
+        );
+
+        let (st_ord_embedded, ord_embedded) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            None,
+            Some(json!({
+                "product_id": prod_id,
+                "username": "alice_2026",
+                "password": "password123",
+            })),
+        )
+        .await;
+        assert_eq!(st_ord_embedded, StatusCode::OK, "{ord_embedded}");
+        assert!(
+            !ord_embedded["order_id"].as_str().unwrap_or_default().is_empty(),
+            "expected created order_id: {ord_embedded}"
+        );
     }
 }

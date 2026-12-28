@@ -364,7 +364,7 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
       return
     }
     if (airdropScope === "single" && !airdropUserName.trim()) {
-      toast({ text: "请输入目标 Emby 用户名", variant: "error" })
+      toast({ text: `请输入目标 ${isEmbeddedInLux() ? "Lux" : "Emby"} 用户名`, variant: "error" })
       return
     }
     if (airdropScope === "group" && !airdropGroupId) {
@@ -768,12 +768,12 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
 
                 {airdropScope === "single" && (
                   <div className="space-y-1">
-                    <Label htmlFor="ad-user">Emby 用户名</Label>
+                    <Label htmlFor="ad-user">{embedded ? "Lux 用户名" : "Emby 用户名"}</Label>
                     <Input
                       id="ad-user"
                       value={airdropUserName}
                       onChange={e => setAirdropUserName(e.target.value)}
-                      placeholder="请输入准确 Emby 用户名"
+                      placeholder={`请输入准确 ${embedded ? "Lux" : "Emby"} 用户名`}
                       required
                     />
                   </div>
