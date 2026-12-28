@@ -170,6 +170,14 @@ pub trait HostCatalogLookup: Send + Sync {
 // 3. Host Metadata Cache & Correction Sync (Lux ProviderResponseCache <-> Hexgate)
 // =============================================================================
 
+/// Host TMDB configuration snapshot resolved from Lux (`org.lux.tmdb` plugin + media strategy).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTmdbConfig {
+    pub api_key: Option<String>,
+    pub language: Option<String>,
+    pub region: Option<String>,
+}
+
 /// Shared persistent metadata cache and TMDB API key provider backed by Lux.
 #[async_trait]
 pub trait HostMetadataCacheBridge: Send + Sync {
@@ -183,6 +191,15 @@ pub trait HostMetadataCacheBridge: Send + Sync {
     /// is empty, so administrators only configure TMDB once.
     async fn tmdb_api_key(&self) -> Option<String> {
         None
+    }
+
+    /// Returns the host's full TMDB config (API key + metadata language & region).
+    async fn tmdb_config(&self) -> HostTmdbConfig {
+        HostTmdbConfig {
+            api_key: self.tmdb_api_key().await,
+            language: None,
+            region: None,
+        }
     }
 
     /// Notifies the host that an administrator manually corrected a media match in Hexgate so

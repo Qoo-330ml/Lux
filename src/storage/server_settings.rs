@@ -302,6 +302,34 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn public_base_url(&self) -> Result<Option<String>, StorageError> {
+        self.cached_hot_server_setting("public_base_url").await
+    }
+
+    pub(crate) async fn set_public_base_url(&self, value: Option<&str>) -> Result<(), StorageError> {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(url) => {
+                self.query(
+                    "INSERT INTO server_settings (key, value)
+                     VALUES ('public_base_url', ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()",
+                )
+                .bind(url)
+                .execute(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?;
+            }
+            None => {
+                self.query("DELETE FROM server_settings WHERE key = 'public_base_url'")
+                    .execute(&self.pool)
+                    .await
+                    .map_err(self.sqlx_err())?;
+            }
+        }
+        self.server_settings_cache.invalidate_key("public_base_url");
+        Ok(())
+    }
+
     pub(crate) async fn media_strategy_settings(&self) -> Result<Option<String>, StorageError> {
         self.cached_hot_server_setting("media_strategy").await
     }

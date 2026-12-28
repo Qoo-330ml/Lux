@@ -162,6 +162,10 @@ pub(crate) async fn admin_update_mail_settings(
                 StatusCode::SERVICE_UNAVAILABLE.into()
             }
         })?;
+    if let Some(hexgate) = state.hexgate() {
+        hexgate.state().sync_host_runtime_config().await;
+        hexgate.state().sync_host_tmdb_api_key().await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -282,6 +286,7 @@ pub(crate) fn admin_settings_json(
 ) -> Value {
     json!({
         "serverName": settings.server_name,
+        "publicBaseUrl": settings.public_base_url,
         "resumePlayedPercent": settings.resume_played_percent,
         "resumeMinTicks": settings.resume_min_ticks,
         "forceAdminLibraryOrder": settings.force_admin_library_order,
@@ -476,6 +481,14 @@ pub(crate) async fn admin_update_settings(
         }
         Some(_) => crate::application::settings::NetworkProxyChange::Invalid,
     };
+    let public_base_url = match request.extra.get("publicBaseUrl") {
+        None => crate::application::settings::PublicBaseUrlChange::Unchanged,
+        Some(Value::Null) => crate::application::settings::PublicBaseUrlChange::Set(None),
+        Some(Value::String(value)) => {
+            crate::application::settings::PublicBaseUrlChange::Set(Some(value.clone()))
+        }
+        Some(_) => crate::application::settings::PublicBaseUrlChange::Invalid,
+    };
     let settings = crate::application::settings::update_admin_settings(
         database,
         Some(state.home()),
@@ -483,6 +496,7 @@ pub(crate) async fn admin_update_settings(
         state.config_dir.as_deref(),
         crate::application::settings::AdminSettingsUpdate {
             server_name: request.server_name,
+            public_base_url,
             resume_played_percent: request.resume_played_percent,
             resume_min_ticks: request.resume_min_ticks,
             force_admin_library_order: request.force_admin_library_order,
@@ -508,6 +522,9 @@ pub(crate) async fn admin_update_settings(
                 ApiError::bad_request(&headers, "登录页背景插件不可用")
             }
             AdminSettingsError::InvalidServerName => StatusCode::BAD_REQUEST.into(),
+            AdminSettingsError::InvalidPublicBaseUrl => {
+                ApiError::bad_request(&headers, "站点公网访问地址无效")
+            }
             AdminSettingsError::InvalidGlobalSettings => {
                 ApiError::bad_request(&headers, "全局媒体策略无效")
             }
@@ -547,6 +564,7 @@ pub(crate) async fn admin_update_settings(
     };
     if let Some(hexgate) = state.hexgate() {
         hexgate.state().sync_host_runtime_config().await;
+        hexgate.state().sync_host_tmdb_api_key().await;
     }
     record_audit_event_for_actor(
         &state,

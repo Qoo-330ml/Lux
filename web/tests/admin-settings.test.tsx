@@ -558,4 +558,49 @@ describe("AdminSettingsPage network proxy", () => {
     expect(container.textContent).not.toContain("保存设置失败");
     expect(container.textContent).not.toContain("代理检测失败");
   });
+
+  it("loads and saves the site public base URL for Lux and embedded Hexgate", async () => {
+    vi.mocked(api.adminSettings).mockResolvedValue({
+      ...settings,
+      publicBaseUrl: "https://old.example.com",
+    });
+    const update = vi.spyOn(api, "updateAdminSettings").mockResolvedValue({
+      ...settings,
+      publicBaseUrl: "https://lux.example.com",
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AdminSettingsPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const input = container.querySelector<HTMLInputElement>("input[aria-label='站点公网访问地址']");
+    expect(input?.value).toBe("https://old.example.com");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        "https://lux.example.com/",
+      );
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存站点公网地址"))
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(update).toHaveBeenCalledWith({ publicBaseUrl: "https://lux.example.com/" });
+    expect(container.textContent).toContain("站点公网访问地址已保存并同步到内置 Hexgate");
+  });
 });

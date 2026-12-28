@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { Check, Copy, ExternalLink, ListFilter, QrCode, Rss, Trash2 } from "lucide-react"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, isUnifiedLuxSpa } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { AdvancedSection } from "@/components/ui/advanced-section"
@@ -476,7 +476,11 @@ export default function SourceInstanceEditorDrawer({
           <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
             <div>
               <div className="font-medium text-foreground">使用系统代理</div>
-              <div className="text-[11px] text-muted-foreground">默认直连；开启后该资源源走「系统设置 → 出站 HTTP 代理」（若填写了独立代理地址则优先使用独立代理）</div>
+              <div className="text-[11px] text-muted-foreground">
+                {isUnifiedLuxSpa()
+                  ? "默认直连；开启后该资源源走 Lux「服务器设置 → 媒体服务 → 网络代理设置」（若填写了独立代理地址则优先使用独立代理）"
+                  : "默认直连；开启后该资源源走「系统设置 → 出站 HTTP 代理」（若填写了独立代理地址则优先使用独立代理）"}
+              </div>
             </div>
             <Switch checked={useProxy} onCheckedChange={setUseProxy} />
           </label>

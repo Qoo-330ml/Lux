@@ -127,7 +127,7 @@ export default function ClientsPanel({ config, clientCandidates, setClientCandid
                 variant="outline"
                 size="xs"
                 className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px]"
-                onClick={() => navigate("/admin/users/settings")}
+                onClick={() => navigate("/admin/users/settings?section=blocklist")}
               >
                 全站黑名单
                 <ArrowUpRight className="h-3 w-3" />

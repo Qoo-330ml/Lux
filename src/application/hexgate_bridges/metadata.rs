@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hexgate_core::{HexError, HostMetadataCacheBridge, Result as HexResult};
+use hexgate_core::{HexError, HostMetadataCacheBridge, HostTmdbConfig, Result as HexResult};
 use serde_json::Value;
 
 use super::catalog::extract_provider_i64;
@@ -73,6 +73,26 @@ impl HostMetadataCacheBridge for LuxMetadataCacheBridge {
             }
         }
         None
+    }
+
+    async fn tmdb_config(&self) -> HostTmdbConfig {
+        let api_key = self.tmdb_api_key().await;
+        let strategy = crate::application::settings::read_media_strategy_settings(&self.database)
+            .await
+            .ok();
+        let language = strategy
+            .as_ref()
+            .map(|s| s.metadata_language.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let region = strategy
+            .as_ref()
+            .map(|s| s.region.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        HostTmdbConfig {
+            api_key,
+            language,
+            region,
+        }
     }
 
     async fn on_organizer_correction(

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
-import { Loader2 } from "lucide-react"
+import { ArrowUpRight, Loader2, ShieldCheck } from "lucide-react"
+import { useNavigate } from "react-router-dom"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -28,6 +29,7 @@ function splitTrustedProxyTokens(raw: string): string[] {
 
 export function SystemConfigSection({ config, updateConfig, showMsg }: SystemConfigSectionProps) {
   const embedded = isEmbeddedInLux()
+  const navigate = useNavigate()
   const [detectingHost, setDetectingHost] = useState(false)
   const [testingProxy, setTestingProxy] = useState(false)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null)
@@ -130,11 +132,57 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
         <CardTitle>{embedded ? "刮削与扩展网络" : "网络与刮削接入"}</CardTitle>
         <CardDescription>
           {embedded
-            ? "内嵌模式下本机 302 协议、外网域名与可信代理均自动复用 Lux 服务端全局设置；留空 TMDB API Key 或代理将自动继承 Lux 配置。"
+            ? "内嵌模式下系统代理、站点公网地址与可信代理均由 Lux「服务器设置 → 媒体服务」和「用户与权限 → 访问安全」统一接管并实时同步。"
             : "配置本机 302 跳转地址、外网访问域名、代理与 TMDB API Key"}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        {embedded && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
+                  <span>全局出站代理（继承自 Lux）</span>
+                </div>
+                <div className="truncate font-mono text-xs text-muted-foreground">
+                  {config.system.proxy?.trim() || "未配置（直连）"}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px]"
+                onClick={() => navigate("/admin/settings")}
+              >
+                前往配置
+                <ArrowUpRight className="h-3 w-3" />
+              </Button>
+            </div>
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" />
+                  <span>站点公网访问地址（继承自 Lux）</span>
+                </div>
+                <div className="truncate font-mono text-xs text-muted-foreground">
+                  {config.system.public_host?.trim() || "未配置（使用当前访问地址）"}
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px]"
+                onClick={() => navigate("/admin/settings")}
+              >
+                前往配置
+                <ArrowUpRight className="h-3 w-3" />
+              </Button>
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {!embedded && (
             <>
@@ -165,56 +213,56 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
               </div>
             </>
           )}
-          <div className="space-y-1.5">
-            <Label htmlFor="tmdb_api_key_inline">TMDB API Key</Label>
+          <div className={embedded ? "space-y-1.5 sm:col-span-2" : "space-y-1.5"}>
+            <Label htmlFor="tmdb_api_key_inline">{embedded ? "TMDB API Key（可选覆盖）" : "TMDB API Key"}</Label>
             <Input
               id="tmdb_api_key_inline"
               value={config.organizer?.tmdb_api_key ?? ""}
               onChange={e => updateConfig(["organizer", "tmdb_api_key"], e.target.value)}
-              placeholder={embedded ? "留空自动复用 Lux TMDB 插件的 API Key" : "用于识别整理与订阅海报抓取"}
+              placeholder={embedded ? "留空自动复用 Lux TMDB 插件的 API Key 与语言/地区设置" : "用于识别整理与订阅海报抓取"}
             />
             {embedded && (
               <p className="text-xs text-muted-foreground">
-                未单独填写时自动读取 Lux 内置 TMDB 刮削插件密钥，且与 Lux 共享持久化元数据缓存。
+                默认自动复用 Lux 内置 TMDB 刮削插件密钥及元数据语言/地区，并与 Lux 共享持久化元数据缓存；仅需为整理/订阅指定独立密钥时再填写。
               </p>
             )}
           </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="system_proxy">{embedded ? "刮削与扩展出站代理（可选覆盖）" : "出站 HTTP 代理"}</Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="system_proxy"
-                value={config.system.proxy}
-                onChange={e => {
-                  updateConfig(["system", "proxy"], e.target.value)
-                  setProxyTestResult(null)
-                }}
-                placeholder={embedded ? "留空自动继承 Lux 出站代理" : "留空直连，如 http://127.0.0.1:7890"}
-                className="min-w-0 flex-1"
-              />
-              <Button type="button" variant="outline" size="sm" onClick={testProxyLatency} disabled={testingProxy} className="h-9 shrink-0">
-                {testingProxy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
-                测速
-              </Button>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {embedded
-                ? "留空将自动复用 Lux「媒体服务」配置的全局出站代理；单独填写时仅覆盖识别整理与订阅网络。"
-                : "默认仅用于 TMDB 刮削；其他插件、通知、CookieCloud 与片头片尾默认直连，可在各自配置中按需开启「使用系统代理」。"}
-            </p>
-            {proxyTestResult && (
-              <div className={`break-all rounded-xl border px-3 py-2 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
-                {proxyTestResult.error ? `检测失败：${proxyTestResult.error}` : `代理可用，延迟 ${proxyTestResult.latency} ms`}
-                {proxyTestResult.status_code ? ` (HTTP ${proxyTestResult.status_code})` : ""}
+          {!embedded && (
+            <div className="space-y-1.5">
+              <Label htmlFor="system_proxy">出站 HTTP 代理</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="system_proxy"
+                  value={config.system.proxy}
+                  onChange={e => {
+                    updateConfig(["system", "proxy"], e.target.value)
+                    setProxyTestResult(null)
+                  }}
+                  placeholder="留空直连，如 http://127.0.0.1:7890"
+                  className="min-w-0 flex-1"
+                />
+                <Button type="button" variant="outline" size="sm" onClick={testProxyLatency} disabled={testingProxy} className="h-9 shrink-0">
+                  {testingProxy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+                  测速
+                </Button>
               </div>
-            )}
-          </div>
+              <p className="text-xs text-muted-foreground">
+                默认仅用于 TMDB 刮削；其他插件、通知、CookieCloud 与片头片尾默认直连，可在各自配置中按需开启「使用系统代理」。
+              </p>
+              {proxyTestResult && (
+                <div className={`break-all rounded-xl border px-3 py-2 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
+                  {proxyTestResult.error ? `检测失败：${proxyTestResult.error}` : `代理可用，延迟 ${proxyTestResult.latency} ms`}
+                  {proxyTestResult.status_code ? ` (HTTP ${proxyTestResult.status_code})` : ""}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <AdvancedSection
           title="高级参数"
           summary={embedded
-            ? `外部接口密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB ${config.organizer?.language || "zh-CN"} / ${config.organizer?.region || "CN"}`
+            ? `回调密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB 语言与地区跟随 Lux 媒体策略`
             : `${trustedProxySummary} · 外部接口密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB ${config.organizer?.language || "zh-CN"} / ${config.organizer?.region || "CN"}`}
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -250,36 +298,40 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
               </div>
             )}
             <div className="space-y-1.5 sm:col-span-2">
-              <Label htmlFor="system_webhook_key">外部接口 API Key</Label>
+              <Label htmlFor="system_webhook_key">{embedded ? "Hexgate 回调 / 分享转存密钥" : "外部接口 API Key"}</Label>
               <div className="flex items-center gap-2">
                 <Input
                   id="system_webhook_key"
                   value={config.system.webhook_api_key}
                   onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
-                  placeholder={embedded ? "用于分享转存等外部 Webhook 触发鉴权" : "Emby Webhook 与分享转存公开接口共用"}
+                  placeholder={embedded ? "仅用于分享转存、企业微信回调等 Hexgate 外部入口鉴权（与 Lux 共享管理员 API Key 独立）" : "Emby Webhook 与分享转存公开接口共用"}
                   className="min-w-0 flex-1"
                 />
                 <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
               </div>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="tmdb_language_inline">TMDB 语言</Label>
-              <Input
-                id="tmdb_language_inline"
-                value={config.organizer?.language ?? "zh-CN"}
-                onChange={e => updateConfig(["organizer", "language"], e.target.value)}
-                placeholder="zh-CN"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="tmdb_region_inline">TMDB 地区</Label>
-              <Input
-                id="tmdb_region_inline"
-                value={config.organizer?.region ?? "CN"}
-                onChange={e => updateConfig(["organizer", "region"], e.target.value)}
-                placeholder="CN"
-              />
-            </div>
+            {!embedded && (
+              <>
+                <div className="space-y-1.5">
+                  <Label htmlFor="tmdb_language_inline">TMDB 语言</Label>
+                  <Input
+                    id="tmdb_language_inline"
+                    value={config.organizer?.language ?? "zh-CN"}
+                    onChange={e => updateConfig(["organizer", "language"], e.target.value)}
+                    placeholder="zh-CN"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="tmdb_region_inline">TMDB 地区</Label>
+                  <Input
+                    id="tmdb_region_inline"
+                    value={config.organizer?.region ?? "CN"}
+                    onChange={e => updateConfig(["organizer", "region"], e.target.value)}
+                    placeholder="CN"
+                  />
+                </div>
+              </>
+            )}
           </div>
         </AdvancedSection>
       </CardContent>

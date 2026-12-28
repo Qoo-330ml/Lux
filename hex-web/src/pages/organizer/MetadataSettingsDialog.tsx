@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { isEmbeddedInLux } from "@/lib/utils"
 import { defaultTask } from "./constants"
 import type { LocalMetadataConfig, OrganizerTask } from "./types"
 
@@ -34,6 +35,7 @@ type MetadataSettingsDialogProps = {
 }
 
 export default function MetadataSettingsDialog({ taskIndex, tasks, onUpdateTaskMetadata, onClose }: MetadataSettingsDialogProps) {
+  const embedded = isEmbeddedInLux()
   return (
 <Dialog open={taskIndex !== null} onOpenChange={open => !open && onClose()}>
   <DialogContent>
@@ -43,6 +45,11 @@ export default function MetadataSettingsDialog({ taskIndex, tasks, onUpdateTaskM
         NFO、海报、背景图和 Logo 来自 TMDB；横幅、缩略图和光盘图需要 Fanart.tv API Key。
       </DialogDescription>
     </DialogHeader>
+    {embedded && (
+      <div className="rounded-lg border border-primary/25 bg-primary/8 px-3 py-2.5 text-xs text-muted-foreground">
+        当前运行于 Lux 内嵌模式：Lux 媒体库已内置统一的 TMDB 刮削与图片缓存策略，通常无需在此重复生成本地 NFO 与海报；仅在需要额外导出本地伴随文件时再勾选。
+      </div>
+    )}
     {taskIndex !== null && tasks[taskIndex] && (() => {
       const metadata = { ...defaultTask.metadata, ...tasks[taskIndex].metadata }
       return (

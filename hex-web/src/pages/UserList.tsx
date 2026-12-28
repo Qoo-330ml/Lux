@@ -14,6 +14,7 @@ import {
 } from "@/pages/emby/userListViewUtils"
 import { useToast } from "@/lib/toast"
 import { apiQuery, queryKeys, useApiMutation, useApiQuery } from "@/lib/query"
+import { isEmbeddedInLux } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import {
   buildEmbyUserDeleteURL,
@@ -28,8 +29,15 @@ import {
 const USER_DATA_KEYS = [queryKeys.users.emby()] as const
 const USER_GROUP_KEYS = [queryKeys.users.root] as const
 
-export default function UserListPage({ embedded = false }: { embedded?: boolean } = {}) {
-  const [tab, setTab] = useState<UserTab>("users")
+export default function UserListPage({
+  embedded = false,
+  defaultTab = "users",
+}: {
+  embedded?: boolean
+  defaultTab?: UserTab
+} = {}) {
+  const embeddedInLux = isEmbeddedInLux()
+  const [tab, setTab] = useState<UserTab>(defaultTab)
   const [statusFilter, setStatusFilter] = useState<UserStatusFilter>("all")
   const [searchQuery, setSearchQuery] = useState("")
   const embyUsersQuery = useApiQuery<{ data?: EmbyUser[] }>("/api/users/emby", {
@@ -140,16 +148,6 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
           <div className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/40 p-0.5 text-xs">
             <button
               type="button"
-              onClick={() => setTab("users")}
-              className={`rounded-full px-3 py-1 font-medium transition-colors ${
-                tab === "users" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              用户列表
-              <span className="ml-1 text-[11px] opacity-75 tabular-nums">{stats.total}</span>
-            </button>
-            <button
-              type="button"
               onClick={() => setTab("groups")}
               className={`rounded-full px-3 py-1 font-medium transition-colors ${
                 tab === "groups" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
@@ -158,12 +156,24 @@ export default function UserListPage({ embedded = false }: { embedded?: boolean 
               用户组
               <span className="ml-1 text-[11px] opacity-75 tabular-nums">{groups.length}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setTab("users")}
+              className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                tab === "users" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {embeddedInLux ? "到期与 IP 阈值" : "用户列表"}
+              <span className="ml-1 text-[11px] opacity-75 tabular-nums">{stats.total}</span>
+            </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button size="xs" variant="outline" onClick={() => setInvitesOpen(true)}>
-              <Link2 className="h-3.5 w-3.5" />
-              邀请链接
-            </Button>
+            {!embeddedInLux && (
+              <Button size="xs" variant="outline" onClick={() => setInvitesOpen(true)}>
+                <Link2 className="h-3.5 w-3.5" />
+                邀请链接
+              </Button>
+            )}
             <Button
               size="xs"
               variant="outline"

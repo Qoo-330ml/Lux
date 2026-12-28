@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
+import { isUnifiedLuxSpa } from "@/lib/utils"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
   DOWNLOADER_TOP_LEVEL_KEYS,
@@ -156,7 +157,11 @@ export function DownloaderEditDialog({
             <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
               <div>
                 <div className="text-xs font-medium text-foreground">使用系统代理</div>
-                <div className="text-[11px] text-muted-foreground">默认直连；开启后连接该下载器时走「系统设置 → 出站 HTTP 代理」</div>
+                <div className="text-[11px] text-muted-foreground">
+                  {isUnifiedLuxSpa()
+                    ? "默认直连；开启后连接该下载器时走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                    : "默认直连；开启后连接该下载器时走「系统设置 → 出站 HTTP 代理」"}
+                </div>
               </div>
               <Switch checked={form.use_proxy} onCheckedChange={v => onFormChange(prev => (prev ? { ...prev, use_proxy: v } : prev))} />
             </label>

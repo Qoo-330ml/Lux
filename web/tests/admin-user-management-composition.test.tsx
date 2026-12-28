@@ -96,6 +96,56 @@ describe("admin user management page composition", () => {
     expect(container.querySelectorAll("#lux-admin-mail-settings-title, #lux-admin-mail-credentials-title, #lux-admin-mail-connection-title")).toHaveLength(3);
   });
 
+  it("edits and saves trusted proxy CIDRs from the blocklist settings section", async () => {
+    mockSettingsApis();
+    vi.spyOn(api, "adminSettings").mockResolvedValue({
+      ...makeAdminSettings(),
+      trustedProxyCidrs: ["192.168.1.1/32"],
+    });
+    const update = vi.spyOn(api, "updateAdminSettings").mockResolvedValue({
+      ...makeAdminSettings(),
+      trustedProxyCidrs: ["10.0.0.1/32", "192.168.10.0/24"],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    act(() => root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin/users/settings?section=blocklist"]}>
+          <AdminUserSettingsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ));
+
+    await act(async () => {
+      await vi.waitFor(() => {
+        const textarea = container.querySelector<HTMLTextAreaElement>("textarea[aria-label='可信代理 IP 或 CIDR 列表']");
+        expect(textarea?.value).toBe("192.168.1.1/32");
+      });
+    });
+
+    const textarea = container.querySelector<HTMLTextAreaElement>("textarea[aria-label='可信代理 IP 或 CIDR 列表']")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+        textarea,
+        "10.0.0.1/32, 192.168.10.0/24\n10.0.0.1/32",
+      );
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存可信代理"))
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(update).toHaveBeenCalledWith({
+      trustedProxyCidrs: ["10.0.0.1/32", "192.168.10.0/24"],
+    });
+    expect(container.textContent).toContain("已保存 2 条可信代理规则，并已同步到内置 Hexgate");
+  });
+
   it("loads user-management.css directly from AdminUsersPage for standalone route entry", () => {
     const source = readFileSync(
       resolve(__dirname, "../src/features/admin/AdminUsersPage.tsx"),

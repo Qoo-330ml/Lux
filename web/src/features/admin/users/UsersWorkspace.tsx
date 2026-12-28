@@ -1,7 +1,7 @@
 import { Link, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 
-export type UsersViewKey = "users" | "pending" | "invitations" | "deleted";
+export type UsersViewKey = "users" | "pending" | "invitations" | "groups" | "deleted";
 
 export type PolicySectionKey = "registration" | "mail" | "defaults" | "presets" | "blocklist" | "retention" | "proxy";
 
@@ -9,6 +9,7 @@ const VIEW_TABS: Array<{ key: UsersViewKey; label: string; href: string }> = [
   { key: "users", label: "用户", href: "/admin/users" },
   { key: "pending", label: "待审批", href: "/admin/users?view=pending" },
   { key: "invitations", label: "邀请", href: "/admin/users?view=invitations" },
+  { key: "groups", label: "分组与配额", href: "/admin/users?view=groups" },
   { key: "deleted", label: "回收站", href: "/admin/users?view=deleted" },
 ];
 
@@ -45,7 +46,7 @@ export function UsersWorkspace({ activeView, activeSection, actions, children }:
           <button key={key} type="button" aria-current={!inPolicy && activeView === key ? "page" : undefined} onClick={() => navigate(href)}>{label}</button>
         ))}
         <span className="lux-users-tabs-spacer" aria-hidden="true" />
-        <Link className="lux-users-tabs-policy" to="/admin/hexgate?section=monitor">播放风控与分组</Link>
+        <Link className="lux-users-tabs-policy" to="/admin/playback?tab=settings">播放风控</Link>
         <Link className="lux-users-tabs-policy" to="/admin/users/settings" aria-current={inPolicy ? "page" : undefined}>策略与安全</Link>
       </nav>
       {inPolicy ? (

@@ -149,6 +149,11 @@ export default function MediaSegmentsPanel() {
     return () => window.clearTimeout(timer)
   }, [searchQuery])
 
+  // TheIntroDB v4 optional endpoint / API key state
+  const [todbBaseUrl, setTodbBaseUrl] = useState("")
+  const [todbApiKey, setTodbApiKey] = useState("")
+  const [todbDirty, setTodbDirty] = useState(false)
+
   // Manual mark form state
   const [seriesName, setSeriesName] = useState("")
   const [seriesKey, setSeriesKey] = useState("")
@@ -203,7 +208,7 @@ export default function MediaSegmentsPanel() {
   )
 
   const updateConfigMutation = useApiMutation(
-    (payload: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled" | "use_proxy">>) =>
+    (payload: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled" | "todb_base_url" | "use_proxy">> & { todb_api_key?: string }) =>
       apiQuery<{ config?: SegmentConfigView }>("/api/emby/segments/config", {
         method: "PUT",
         body: JSON.stringify(payload),
@@ -253,6 +258,28 @@ export default function MediaSegmentsPanel() {
   }
   const items = itemsQuery.data?.items || []
   const marks = marksQuery.data?.items || []
+
+  useEffect(() => {
+    if (todbDirty) return
+    setTodbBaseUrl(segConfig.todb_base_url || "https://api.theintrodb.org")
+  }, [segConfig.todb_base_url, todbDirty])
+
+  const handleSaveTodbSettings = async () => {
+    const patch: { todb_base_url: string; todb_api_key?: string } = {
+      todb_base_url: todbBaseUrl.trim() || "https://api.theintrodb.org",
+    }
+    if (todbApiKey.trim()) {
+      patch.todb_api_key = todbApiKey.trim()
+    }
+    try {
+      await updateConfigMutation.mutateAsync(patch)
+      setTodbDirty(false)
+      setTodbApiKey("")
+      toast({ variant: "success", text: "TheIntroDB 辅源设置已保存" })
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "保存 TheIntroDB 设置失败") })
+    }
+  }
 
   const handleToggleConfig = async (
     patch: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled" | "use_proxy">>,
@@ -496,6 +523,49 @@ export default function MediaSegmentsPanel() {
           />
           <span className="text-foreground">使用系统代理</span>
         </label>
+        {segConfig.enabled && segConfig.todb_enabled && (
+          <div className="mt-1 grid w-full grid-cols-1 gap-2.5 border-t border-border/60 pt-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+            <div className="space-y-1">
+              <Label htmlFor="segments_todb_base_url" className="text-[11px] text-muted-foreground">TheIntroDB 地址</Label>
+              <Input
+                id="segments_todb_base_url"
+                className="h-8 text-xs font-mono"
+                value={todbBaseUrl}
+                onChange={e => {
+                  setTodbDirty(true)
+                  setTodbBaseUrl(e.target.value)
+                }}
+                placeholder="https://api.theintrodb.org"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="segments_todb_api_key" className="text-[11px] text-muted-foreground">
+                TheIntroDB API Key（{segConfig.todb_api_key_set ? "已配置，留空保持不变" : "可选"}）
+              </Label>
+              <Input
+                id="segments_todb_api_key"
+                type="password"
+                className="h-8 text-xs font-mono"
+                value={todbApiKey}
+                onChange={e => {
+                  setTodbDirty(true)
+                  setTodbApiKey(e.target.value)
+                }}
+                placeholder={segConfig.todb_api_key_set ? "已配置（输入新密钥可覆盖）" : "留空走公共接口"}
+              />
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              className="h-8 shrink-0"
+              disabled={updateConfigMutation.isPending || (!todbDirty && !todbApiKey.trim())}
+              onClick={() => void handleSaveTodbSettings()}
+            >
+              保存辅源
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* 子视图切换 */}

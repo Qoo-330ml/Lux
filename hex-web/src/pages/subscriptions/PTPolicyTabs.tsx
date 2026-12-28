@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
+import { isUnifiedLuxSpa } from "@/lib/utils"
 import type { PTCookieSyncConfigView, PTCookieSyncReport } from "./types"
 
 export function PTSearchPolicyTab({
@@ -199,7 +200,11 @@ export function PTCookieCloudTab({
         <label className="flex items-center justify-between gap-3 p-3.5 cursor-pointer">
           <div>
             <div className="font-medium text-foreground">使用系统代理</div>
-            <p className="text-[11px] text-muted-foreground">默认直连；开启后拉取 CookieCloud 时走「系统设置 → 出站 HTTP 代理」</p>
+            <p className="text-[11px] text-muted-foreground">
+              {isUnifiedLuxSpa()
+                ? "默认直连；开启后拉取 CookieCloud 时走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                : "默认直连；开启后拉取 CookieCloud 时走「系统设置 → 出站 HTTP 代理」"}
+            </p>
           </div>
           <Switch checked={ccUseProxy} onCheckedChange={onCcUseProxyChange} />
         </label>

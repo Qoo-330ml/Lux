@@ -107,6 +107,7 @@ export type AdminTranscodingOptions = {
 
 export type AdminSettings = {
   serverName?: string;
+  publicBaseUrl?: string | null;
   resumePlayedPercent: number;
   resumeMinTicks: number;
   forceAdminLibraryOrder?: boolean;

@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { AdvancedSection } from "@/components/ui/advanced-section"
+import { isEmbeddedInLux, isUnifiedLuxSpa } from "@/lib/utils"
 import type { ConfigData, ConfigValue } from "@/lib/config"
 import { userDisplayName } from "./format"
 import { playbackPanelClass } from "./constants"
@@ -29,6 +30,8 @@ type RealtimePanelProps = {
 }
 
 const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sortedUsers, updateConfig }: RealtimePanelProps) {
+  const embedded = isEmbeddedInLux()
+  const unified = isUnifiedLuxSpa()
   const whitelist = config.emby_monitor.whitelist ?? []
 
   const availableWhitelistUsers = sortedUsers.filter(user => {
@@ -137,19 +140,37 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
               </div>
             </div>
             <label className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/35 px-3 py-2.5 text-sm">
-              <span>使用自建 IP 归属地库（hiofd 本地库）</span>
+              <div>
+                <div>使用自建 IP 归属地库（hiofd 本地库）</div>
+                {embedded && (
+                  <div className="text-xs text-muted-foreground">
+                    内嵌模式下 Lux 审计日志与 Hexgate 播放风控共享此处 IP 归属地查询配置与本地缓存，无需重复配置外部 IP 插件。
+                  </div>
+                )}
+              </div>
               <Switch checked={config.ip_location.use_geocache} onCheckedChange={v => updateConfig(["ip_location", "use_geocache"], v)} />
             </label>
             <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/35 px-3 py-2.5 text-sm">
               <div>
                 <div>IP 归属地在线查询使用系统代理</div>
-                <div className="text-xs text-muted-foreground">默认直连；开启后外部 IP 查询接口走「系统设置 → 出站 HTTP 代理」</div>
+                <div className="text-xs text-muted-foreground">
+                  {unified
+                    ? "默认直连；开启后外部 IP 查询接口走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                    : "默认直连；开启后外部 IP 查询接口走「系统设置 → 出站 HTTP 代理」"}
+                </div>
               </div>
               <Switch checked={Boolean(config.ip_location.use_proxy)} onCheckedChange={v => updateConfig(["ip_location", "use_proxy"], v)} />
             </label>
             <div className="space-y-3 rounded-lg border border-border/60 bg-background/35 p-3">
               <label className="flex items-center justify-between gap-2 text-sm font-medium">
-                <span>同播会话数限制</span>
+                <div>
+                  <div>{embedded ? "动态同播风控审计（可选叠加）" : "同播会话数限制"}</div>
+                  {embedded && (
+                    <div className="text-xs font-normal text-muted-foreground">
+                      硬性单用户最大同时播放数已由 Lux「用户与权限」实时拦截；此处仅用于在超限时触发风控日志、自动停播或封禁联动。
+                    </div>
+                  )}
+                </div>
                 <Switch checked={config.emby_monitor.concurrent_stream.enabled} onCheckedChange={v => updateConfig(["emby_monitor", "concurrent_stream", "enabled"], v)} />
               </label>
               {config.emby_monitor.concurrent_stream.enabled && (

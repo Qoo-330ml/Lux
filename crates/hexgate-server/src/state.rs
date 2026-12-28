@@ -754,6 +754,8 @@ pub struct AppState {
     host_users: Arc<RwLock<Option<Arc<dyn HostUserProvisioningBridge>>>>,
     host_metadata_cache: Arc<RwLock<Option<Arc<dyn HostMetadataCacheBridge>>>>,
     host_tmdb_api_key: Arc<RwLock<String>>,
+    host_tmdb_language: Arc<RwLock<String>>,
+    host_tmdb_region: Arc<RwLock<String>>,
     host_segments_callback: Arc<RwLock<Option<Arc<dyn HostSegmentsSyncCallback>>>>,
     host_runtime_config: Arc<RwLock<Option<Arc<dyn HostRuntimeConfigBridge>>>>,
 }
@@ -2017,20 +2019,16 @@ impl PostUploadHook for ServerPostUploadHook {
                                 .cloned()
                         });
                     if let Some(org_task) = selected_org {
-                        let proxy = (!cfg.system.proxy.trim().is_empty())
-                            .then_some(cfg.system.proxy.as_str());
-                        let tmdb = self
-                            .tmdb_client
-                            .read()
-                            .clone()
-                            .unwrap_or_else(|| {
-                                Arc::new(TmdbClient::with_options(
-                                    &cfg.organizer.tmdb_api_key,
-                                    &cfg.organizer.tmdb_language,
-                                    &cfg.organizer.region,
-                                    proxy,
-                                ))
-                            });
+                        let tmdb = self.tmdb_client.read().clone().unwrap_or_else(|| {
+                            let proxy = (!cfg.system.proxy.trim().is_empty())
+                                .then_some(cfg.system.proxy.as_str());
+                            Arc::new(TmdbClient::with_options(
+                                &cfg.organizer.tmdb_api_key,
+                                &cfg.organizer.tmdb_language,
+                                &cfg.organizer.region,
+                                proxy,
+                            ))
+                        });
                         let douban = self
                             .douban_client
                             .read()
@@ -3309,6 +3307,8 @@ impl AppState {
             host_users: Arc::new(RwLock::new(None)),
             host_metadata_cache: Arc::new(RwLock::new(None)),
             host_tmdb_api_key: Arc::new(RwLock::new(String::new())),
+            host_tmdb_language: Arc::new(RwLock::new(String::new())),
+            host_tmdb_region: Arc::new(RwLock::new(String::new())),
             host_segments_callback: Arc::new(RwLock::new(None)),
             host_runtime_config: Arc::new(RwLock::new(None)),
         };
@@ -3427,10 +3427,48 @@ impl AppState {
     }
 
     pub async fn sync_host_tmdb_api_key(&self) {
-        if let Some(bridge) = self.host_metadata_cache()
-            && let Some(key) = bridge.tmdb_api_key().await
+        let Some(bridge) = self.host_metadata_cache() else {
+            return;
+        };
+        let tmdb = bridge.tmdb_config().await;
+        let next_key = tmdb
+            .api_key
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let next_lang = tmdb
+            .language
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let next_region = tmdb
+            .region
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+
+        let mut changed = false;
         {
-            self.set_host_tmdb_api_key(key);
+            let mut guard = self.host_tmdb_api_key.write();
+            if *guard != next_key {
+                *guard = next_key;
+                changed = true;
+            }
+        }
+        {
+            let mut guard = self.host_tmdb_language.write();
+            if *guard != next_lang {
+                *guard = next_lang;
+                changed = true;
+            }
+        }
+        {
+            let mut guard = self.host_tmdb_region.write();
+            if *guard != next_region {
+                *guard = next_region;
+                changed = true;
+            }
+        }
+        if changed {
+            *self.tmdb_client.write() = None;
+            let _ = self.shared_tmdb_client();
         }
     }
 
@@ -3455,6 +3493,10 @@ impl AppState {
 
     /// Synchronize Lux host runtime configuration (outbound proxy URL, trusted proxy CIDRs,
     /// and public base URL) into Hexgate's in-memory config and reload dependent clients.
+    ///
+    /// In embedded mode Lux is the single source of truth for these three networking settings:
+    /// clearing the proxy, removing a CIDR, or changing the public base URL in Lux immediately
+    /// replaces Hexgate's in-memory value rather than leaving stale entries behind.
     pub async fn sync_host_runtime_config(&self) {
         let Some(bridge) = self.host_runtime_config() else {
             return;
@@ -3463,24 +3505,43 @@ impl AppState {
         let old_cfg = self.config.read().clone();
         let mut new_cfg = old_cfg.clone();
         let mut changed = false;
-        if let Some(proxy_url) = snapshot.outbound_proxy_url {
-            let trimmed = proxy_url.trim().to_owned();
-            if new_cfg.system.proxy != trimmed {
-                new_cfg.system.proxy = trimmed;
-                changed = true;
+
+        let desired_proxy = snapshot
+            .outbound_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if new_cfg.system.proxy != desired_proxy {
+            new_cfg.system.proxy = desired_proxy;
+            changed = true;
+        }
+
+        let mut normalized_cidrs = Vec::with_capacity(snapshot.trusted_proxy_cidrs.len());
+        for cidr in snapshot.trusted_proxy_cidrs {
+            let trimmed = cidr.trim();
+            if !trimmed.is_empty()
+                && !normalized_cidrs
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                normalized_cidrs.push(trimmed.to_owned());
             }
         }
-        if !snapshot.trusted_proxy_cidrs.is_empty() {
+        if self.is_embedded_in_lux() {
+            if new_cfg.system.trusted_proxies != normalized_cidrs {
+                new_cfg.system.trusted_proxies = normalized_cidrs;
+                changed = true;
+            }
+        } else if !normalized_cidrs.is_empty() {
             let mut merged = new_cfg.system.trusted_proxies.clone();
             let mut cidrs_changed = false;
-            for cidr in snapshot.trusted_proxy_cidrs {
-                let trimmed = cidr.trim();
-                if !trimmed.is_empty()
-                    && !merged
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            for cidr in normalized_cidrs {
+                if !merged
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&cidr))
                 {
-                    merged.push(trimmed.to_owned());
+                    merged.push(cidr);
                     cidrs_changed = true;
                 }
             }
@@ -3489,13 +3550,23 @@ impl AppState {
                 changed = true;
             }
         }
-        if let Some(public_base) = snapshot.public_base_url {
-            let trimmed = public_base.trim().to_owned();
-            if !trimmed.is_empty() && new_cfg.system.public_host.trim().is_empty() {
-                new_cfg.system.public_host = trimmed;
+
+        let desired_public_base = snapshot
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if self.is_embedded_in_lux() {
+            if new_cfg.system.public_host != desired_public_base {
+                new_cfg.system.public_host = desired_public_base;
                 changed = true;
             }
+        } else if !desired_public_base.is_empty() && new_cfg.system.public_host.trim().is_empty() {
+            new_cfg.system.public_host = desired_public_base;
+            changed = true;
         }
+
         if changed {
             *self.config.write() = new_cfg.clone();
             self.after_config_saved(&old_cfg, &new_cfg).await;
@@ -4780,7 +4851,7 @@ impl AppState {
     /// `org.lux.tmdb` API key in embedded mode) is configured, reusing the existing client
     /// whenever `TmdbClient::matches_config` holds and rebuilding on change.
     pub fn shared_tmdb_client(&self) -> Option<Arc<TmdbClient>> {
-        let (cfg_api_key, lang, region, proxy) = {
+        let (cfg_api_key, cfg_lang, cfg_region, proxy) = {
             let cfg = self.config.read();
             let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
             (
@@ -4794,6 +4865,26 @@ impl AppState {
             cfg_api_key
         } else {
             self.host_tmdb_api_key.read().trim().to_owned()
+        };
+        let lang = if self.is_embedded_in_lux() {
+            let host_lang = self.host_tmdb_language.read().trim().to_owned();
+            if !host_lang.is_empty() {
+                host_lang
+            } else {
+                cfg_lang
+            }
+        } else {
+            cfg_lang
+        };
+        let region = if self.is_embedded_in_lux() {
+            let host_region = self.host_tmdb_region.read().trim().to_owned();
+            if !host_region.is_empty() {
+                host_region
+            } else {
+                cfg_region
+            }
+        } else {
+            cfg_region
         };
         if api_key.is_empty() {
             *self.tmdb_client.write() = None;
@@ -4846,7 +4937,7 @@ impl AppState {
     /// shared TMDB API key in embedded mode), `tmdb_language`, `region`, `system.proxy`, and the
     /// shared Lux L2 metadata cache when attached.
     pub fn tmdb_client(&self) -> TmdbClient {
-        let (cfg_api_key, lang, region, proxy) = {
+        let (cfg_api_key, cfg_lang, cfg_region, proxy) = {
             let cfg = self.config.read();
             let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
             (
@@ -4860,6 +4951,26 @@ impl AppState {
             cfg_api_key
         } else {
             self.host_tmdb_api_key.read().trim().to_owned()
+        };
+        let lang = if self.is_embedded_in_lux() {
+            let host_lang = self.host_tmdb_language.read().trim().to_owned();
+            if !host_lang.is_empty() {
+                host_lang
+            } else {
+                cfg_lang
+            }
+        } else {
+            cfg_lang
+        };
+        let region = if self.is_embedded_in_lux() {
+            let host_region = self.host_tmdb_region.read().trim().to_owned();
+            if !host_region.is_empty() {
+                host_region
+            } else {
+                cfg_region
+            }
+        } else {
+            cfg_region
         };
         TmdbClient::with_options(&api_key, &lang, &region, proxy.as_deref())
             .with_host_cache(self.host_metadata_cache())
@@ -11711,5 +11822,110 @@ UnixServer(sock, Handler).serve_forever()
             Some("proxy")
         );
         assert_eq!(state.budgets.snapshot("uid:50111").daily_budget, 350);
+    }
+
+    #[tokio::test]
+    async fn embedded_host_runtime_config_and_tmdb_sync_replace_and_clear_fields() {
+        use hexgate_core::host_bridges::{
+            HostMetadataCacheBridge, HostRuntimeConfigBridge, HostRuntimeConfigSnapshot,
+            HostTmdbConfig,
+        };
+
+        struct MockRuntimeBridge(parking_lot::RwLock<HostRuntimeConfigSnapshot>);
+        #[async_trait::async_trait]
+        impl HostRuntimeConfigBridge for MockRuntimeBridge {
+            async fn runtime_config(&self) -> HostRuntimeConfigSnapshot {
+                self.0.read().clone()
+            }
+        }
+
+        struct MockMetadataBridge(parking_lot::RwLock<HostTmdbConfig>);
+        #[async_trait::async_trait]
+        impl HostMetadataCacheBridge for MockMetadataBridge {
+            async fn get_json(&self, _cache_key: &str) -> Option<serde_json::Value> {
+                None
+            }
+            async fn set_json(&self, _cache_key: &str, _value: serde_json::Value, _ttl_secs: u64) {}
+            async fn tmdb_api_key(&self) -> Option<String> {
+                self.0.read().api_key.clone()
+            }
+            async fn tmdb_config(&self) -> HostTmdbConfig {
+                self.0.read().clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.set_embedded_in_lux(true);
+
+        let rt_bridge = Arc::new(MockRuntimeBridge(parking_lot::RwLock::new(
+            HostRuntimeConfigSnapshot {
+                public_base_url: Some("https://lux.example.com".into()),
+                outbound_proxy_url: Some("http://127.0.0.1:7890".into()),
+                trusted_proxy_cidrs: vec!["10.0.0.1/32".into(), "192.168.1.0/24".into()],
+            },
+        )));
+        state.set_host_runtime_config(Some(rt_bridge.clone()));
+        state.sync_host_runtime_config().await;
+        {
+            let cfg = state.config.read();
+            assert_eq!(cfg.system.proxy, "http://127.0.0.1:7890");
+            assert_eq!(cfg.system.public_host, "https://lux.example.com");
+            assert_eq!(
+                cfg.system.trusted_proxies,
+                vec!["10.0.0.1/32".to_owned(), "192.168.1.0/24".to_owned()]
+            );
+        }
+
+        // Clearing proxy / public_host and shrinking trusted proxies must replace rather than retain stale values.
+        *rt_bridge.0.write() = HostRuntimeConfigSnapshot {
+            public_base_url: None,
+            outbound_proxy_url: None,
+            trusted_proxy_cidrs: vec!["10.0.0.2/32".into()],
+        };
+        state.sync_host_runtime_config().await;
+        {
+            let cfg = state.config.read();
+            assert_eq!(cfg.system.proxy, "");
+            assert_eq!(cfg.system.public_host, "");
+            assert_eq!(cfg.system.trusted_proxies, vec!["10.0.0.2/32".to_owned()]);
+        }
+
+        // TMDB key + language + region sync and clearing
+        let md_bridge = Arc::new(MockMetadataBridge(parking_lot::RwLock::new(HostTmdbConfig {
+            api_key: Some("host-tmdb-key-1".into()),
+            language: Some("en-US".into()),
+            region: Some("US".into()),
+        })));
+        state.set_host_metadata_cache(Some(md_bridge.clone()));
+        state.sync_host_tmdb_api_key().await;
+        let client1 = state
+            .shared_tmdb_client()
+            .expect("host TMDB key must produce shared client");
+
+        *md_bridge.0.write() = HostTmdbConfig {
+            api_key: Some("host-tmdb-key-1".into()),
+            language: Some("ja-JP".into()),
+            region: Some("JP".into()),
+        };
+        state.sync_host_tmdb_api_key().await;
+        let client2 = state
+            .shared_tmdb_client()
+            .expect("updated host TMDB language must rebuild shared client");
+        assert!(!Arc::ptr_eq(&client1, &client2));
+
+        *md_bridge.0.write() = HostTmdbConfig {
+            api_key: None,
+            language: None,
+            region: None,
+        };
+        state.sync_host_tmdb_api_key().await;
+        assert!(
+            state.shared_tmdb_client().is_none(),
+            "clearing host TMDB key must drop cached shared client when local key is empty"
+        );
     }
 }

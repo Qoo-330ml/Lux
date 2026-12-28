@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { useToast } from "@/lib/toast"
-import { apiFetch, copyText } from "@/lib/utils"
+import { apiFetch, copyText, isEmbeddedInLux } from "@/lib/utils"
 import {
   type ConfigData,
   type ConfigValue,
@@ -86,10 +86,13 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
     }
   }
 
+  const embedded = isEmbeddedInLux()
   const webhookKey = config.system.webhook_api_key
   const encodedKey = webhookKey ? encodeURIComponent(webhookKey) : "<外部接口 API Key>"
   const publicHost = normalizePublicHost(config.system.public_host)
-  const shareTransferAPIPath = `${publicHost || ""}/api/share-transfer?key=${encodedKey}&link=<分享链接>`
+  const originFallback = embedded && typeof window !== "undefined" ? window.location.origin : ""
+  const apiPrefix = embedded ? "/api/hex" : "/api"
+  const shareTransferAPIPath = `${publicHost || originFallback}${apiPrefix}/share-transfer?key=${encodedKey}&link=<分享链接>`
 
   const copyShareTransferAPIPath = async () => {
     try {

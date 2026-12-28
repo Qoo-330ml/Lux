@@ -1,5 +1,6 @@
 import { useState, type Dispatch, type SetStateAction } from "react"
-import { Check, Copy, DatabaseZap, Loader2, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react"
+import { ArrowUpRight, Check, Copy, DatabaseZap, Loader2, Pencil, Plus, ShieldCheck, Trash2 } from "lucide-react"
+import { useNavigate } from "react-router-dom"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -63,6 +64,7 @@ export function EmbyConfigSection({
   const [embyWebhookCopied, setEmbyWebhookCopied] = useState(false)
   const [syncingEmbyShadow, setSyncingEmbyShadow] = useState(false)
   const embedded = isEmbeddedInLux()
+  const navigate = useNavigate()
 
   const addAdditionalEmbyServer = () => {
     setConfig(prev => ({
@@ -235,91 +237,106 @@ export function EmbyConfigSection({
             )}
           </div>
 
-          <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/30">
-            <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+          {embedded ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/75 bg-secondary/30 px-4 py-3">
               <div>
                 <div className="text-[13.5px] font-medium text-foreground">片头片尾跳过</div>
                 <div className="text-xs text-muted-foreground">
-                  {embedded
-                    ? "通过 302 网关按需拉取片头片尾并自动注入播放响应，无需安装额外插件"
-                    : "通过 302 网关按需拉取片头片尾并透明注入 Emby，无需安装 Emby 插件"}
+                  片头片尾开关、Chapters 注入、IntroDB / TheIntroDB 源与手工季标已统一收口至「片头片尾」标签页管理。
                 </div>
               </div>
-              <Switch
-                checked={config.emby.media_segments.enabled}
-                onCheckedChange={v => updateConfig(["emby", "media_segments", "enabled"], v)}
-              />
-            </label>
-            {config.emby.media_segments.enabled && (
-              <>
-                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-foreground">
-                      {embedded ? "Chapters 章节标记注入（第三方客户端兼容）" : "Chapters 章节标记注入（Emby 客户端必需）"}
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      {embedded
-                        ? "将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Infuse / VidHub 等客户端依赖此项"
-                        : "将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Emby 官方端 / Infuse / VidHub 等依赖此项"}
-                    </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px]"
+                onClick={() => navigate("/admin/playback?tab=segments")}
+              >
+                前往片头片尾
+                <ArrowUpRight className="h-3 w-3" />
+              </Button>
+            </div>
+          ) : (
+            <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/30">
+              <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                <div>
+                  <div className="text-[13.5px] font-medium text-foreground">片头片尾跳过</div>
+                  <div className="text-xs text-muted-foreground">
+                    通过 302 网关按需拉取片头片尾并透明注入 Emby，无需安装 Emby 插件
                   </div>
-                  <Switch
-                    checked={config.emby.media_segments.merge_chapters}
-                    onCheckedChange={v => updateConfig(["emby", "media_segments", "merge_chapters"], v)}
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-foreground">IntroDB 主源</div>
-                    <div className="text-xs text-muted-foreground">免费公共源（api.introdb.app），使用剧集 IMDb ID 查询</div>
-                  </div>
-                  <Switch
-                    checked={config.emby.media_segments.introdb_enabled}
-                    onCheckedChange={v => updateConfig(["emby", "media_segments", "introdb_enabled"], v)}
-                  />
-                </label>
-                <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-foreground">TheIntroDB v4 辅源</div>
-                    <div className="text-xs text-muted-foreground">支持 TVDB / TMDB / IMDb 查询，可在 IntroDB 未命中或剧集缺少 IMDb ID 时补全</div>
-                  </div>
-                  <Switch
-                    checked={config.emby.media_segments.todb_enabled}
-                    onCheckedChange={v => updateConfig(["emby", "media_segments", "todb_enabled"], v)}
-                  />
-                </label>
-                {config.emby.media_segments.todb_enabled && (
-                  <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-2">
-                    <div className="space-y-1">
-                      <Label htmlFor="todb_base_url" className="text-xs text-muted-foreground">TheIntroDB 地址</Label>
-                      <Input
-                        id="todb_base_url"
-                        className="h-8 text-xs font-mono"
-                        value={config.emby.media_segments.todb_base_url}
-                        onChange={e => updateConfig(["emby", "media_segments", "todb_base_url"], e.target.value)}
-                        placeholder="https://api.theintrodb.org"
-                      />
+                </div>
+                <Switch
+                  checked={config.emby.media_segments.enabled}
+                  onCheckedChange={v => updateConfig(["emby", "media_segments", "enabled"], v)}
+                />
+              </label>
+              {config.emby.media_segments.enabled && (
+                <>
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-foreground">Chapters 章节标记注入（Emby 客户端必需）</div>
+                      <div className="text-xs text-muted-foreground">
+                        将 IntroStart / IntroEnd / CreditsStart 注入剧集详情与列表响应，Emby 官方端 / Infuse / VidHub 等依赖此项
+                      </div>
                     </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="todb_api_key" className="text-xs text-muted-foreground">TheIntroDB API Key（可选）</Label>
-                      <Input
-                        id="todb_api_key"
-                        className="h-8 text-xs font-mono"
-                        value={config.emby.media_segments.todb_api_key}
-                        onChange={e => updateConfig(["emby", "media_segments", "todb_api_key"], e.target.value)}
-                        placeholder="留空走公共接口"
-                      />
+                    <Switch
+                      checked={config.emby.media_segments.merge_chapters}
+                      onCheckedChange={v => updateConfig(["emby", "media_segments", "merge_chapters"], v)}
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-foreground">IntroDB 主源</div>
+                      <div className="text-xs text-muted-foreground">免费公共源（api.introdb.app），使用剧集 IMDb ID 查询</div>
                     </div>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+                    <Switch
+                      checked={config.emby.media_segments.introdb_enabled}
+                      onCheckedChange={v => updateConfig(["emby", "media_segments", "introdb_enabled"], v)}
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-foreground">TheIntroDB v4 辅源</div>
+                      <div className="text-xs text-muted-foreground">支持 TVDB / TMDB / IMDb 查询，可在 IntroDB 未命中或剧集缺少 IMDb ID 时补全</div>
+                    </div>
+                    <Switch
+                      checked={config.emby.media_segments.todb_enabled}
+                      onCheckedChange={v => updateConfig(["emby", "media_segments", "todb_enabled"], v)}
+                    />
+                  </label>
+                  {config.emby.media_segments.todb_enabled && (
+                    <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="todb_base_url" className="text-xs text-muted-foreground">TheIntroDB 地址</Label>
+                        <Input
+                          id="todb_base_url"
+                          className="h-8 text-xs font-mono"
+                          value={config.emby.media_segments.todb_base_url}
+                          onChange={e => updateConfig(["emby", "media_segments", "todb_base_url"], e.target.value)}
+                          placeholder="https://api.theintrodb.org"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="todb_api_key" className="text-xs text-muted-foreground">TheIntroDB API Key（可选）</Label>
+                        <Input
+                          id="todb_api_key"
+                          className="h-8 text-xs font-mono"
+                          value={config.emby.media_segments.todb_api_key}
+                          onChange={e => updateConfig(["emby", "media_segments", "todb_api_key"], e.target.value)}
+                          placeholder="留空走公共接口"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           <AdvancedSection
-            title={embedded ? "删除联动与播放通知" : "联动、Webhook 与附加 Emby"}
+            title={embedded ? "删除联动" : "联动、Webhook 与附加 Emby"}
             summary={embedded
-              ? `远端删源${config.emby.delete_remote_115_enabled ? "已开" : "关闭"} · 播放通知${config.emby.event_notify_enabled ? "已开" : "关闭"}`
+              ? `远端删源${config.emby.delete_remote_115_enabled ? "已开" : "关闭"}`
               : `附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}
             contentClassName="space-y-4"
           >
@@ -344,13 +361,15 @@ export function EmbyConfigSection({
                 </div>
                 <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
               </label>
-              <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-foreground">{embedded ? "播放事件通知" : "Emby 播放事件通知"}</div>
-                  <div className="text-xs text-muted-foreground">通过已启用的通知通道推送播放开始与结束事件</div>
-                </div>
-                <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
-              </label>
+              {!embedded && (
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-foreground">Emby 播放事件通知</div>
+                    <div className="text-xs text-muted-foreground">通过已启用的通知通道推送播放开始与结束事件</div>
+                  </div>
+                  <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
+                </label>
+              )}
               {!embedded && (
                 <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-3 sm:flex-nowrap sm:gap-3 sm:px-4">
                   <div className="min-w-0 flex-1">

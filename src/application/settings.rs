@@ -341,6 +341,7 @@ pub(crate) struct NetworkProxySettings {
 
 pub(crate) struct AdminSettingsSnapshot {
     pub(crate) server_name: String,
+    pub(crate) public_base_url: Option<String>,
     pub(crate) resume_played_percent: i64,
     pub(crate) resume_min_ticks: i64,
     pub(crate) force_admin_library_order: bool,
@@ -361,8 +362,15 @@ pub(crate) enum NetworkProxyChange {
     Invalid,
 }
 
+pub(crate) enum PublicBaseUrlChange {
+    Unchanged,
+    Set(Option<String>),
+    Invalid,
+}
+
 pub(crate) struct AdminSettingsUpdate {
     pub(crate) server_name: Option<String>,
+    pub(crate) public_base_url: PublicBaseUrlChange,
     pub(crate) resume_played_percent: Option<i64>,
     pub(crate) resume_min_ticks: Option<i64>,
     pub(crate) force_admin_library_order: Option<bool>,
@@ -382,6 +390,7 @@ pub(crate) enum AdminSettingsError {
     InvalidLoginBackgroundSource,
     LoginBackgroundPluginUnavailable,
     InvalidServerName,
+    InvalidPublicBaseUrl,
     InvalidGlobalSettings,
     InvalidUserDeletionGraceDays,
     InvalidUserActivityRetentionDays,
@@ -395,6 +404,7 @@ pub(crate) enum AdminSettingsError {
 
 struct StoredAdminSettings {
     server_name: String,
+    public_base_url: Option<String>,
     resume_played_percent: i64,
     resume_min_ticks: i64,
     force_admin_library_order: bool,
@@ -407,7 +417,7 @@ struct StoredAdminSettings {
     transcoding: TranscodingSettings,
 }
 
-const ADMIN_SETTINGS_KEYS: [&str; 11] = [
+const ADMIN_SETTINGS_KEYS: [&str; 12] = [
     "resume_played_percent",
     "resume_min_ticks",
     "media_strategy",
@@ -418,6 +428,7 @@ const ADMIN_SETTINGS_KEYS: [&str; 11] = [
     "new_user_permissions",
     "login_background_source",
     "server_name",
+    "public_base_url",
     "transcoding",
 ];
 
@@ -433,6 +444,7 @@ pub(crate) async fn read_admin_settings(
         login_background_source_status(plugins, &stored.login_background_source).await;
     Ok(AdminSettingsSnapshot {
         server_name: stored.server_name,
+        public_base_url: stored.public_base_url,
         resume_played_percent: stored.resume_played_percent,
         resume_min_ticks: stored.resume_min_ticks,
         force_admin_library_order: stored.force_admin_library_order,
@@ -492,6 +504,12 @@ pub(crate) async fn update_admin_settings(
     let server_name = match update.server_name {
         Some(name) => normalize_server_name(&name).ok_or(AdminSettingsError::InvalidServerName)?,
         None => current.server_name,
+    };
+    let public_base_url = match update.public_base_url {
+        PublicBaseUrlChange::Unchanged => current.public_base_url,
+        PublicBaseUrlChange::Invalid => return Err(AdminSettingsError::InvalidPublicBaseUrl),
+        PublicBaseUrlChange::Set(None) => None,
+        PublicBaseUrlChange::Set(Some(raw)) => normalize_public_base_url(&raw)?,
     };
     let resume_played_percent = update
         .resume_played_percent
@@ -597,6 +615,7 @@ pub(crate) async fn update_admin_settings(
             new_user_permissions_json: &new_user_permissions_json,
             login_background_source: &login_background_source,
             server_name: &server_name,
+            public_base_url: public_base_url.as_deref(),
             refresh_login_background: login_background_source_changed
                 && login_background_plugin_id(&login_background_source).is_some(),
         },
@@ -611,6 +630,7 @@ pub(crate) async fn update_admin_settings(
     let network_proxy = network_proxy_settings(config_dir).await;
     Ok(AdminSettingsSnapshot {
         server_name,
+        public_base_url,
         resume_played_percent,
         resume_min_ticks,
         force_admin_library_order,
@@ -692,6 +712,9 @@ fn parse_stored_admin_settings(
         Some(name) if !name.trim().is_empty() => name.clone(),
         _ => DEFAULT_SERVER_NAME.to_owned(),
     };
+    let public_base_url = values
+        .get("public_base_url")
+        .and_then(|raw| normalize_public_base_url(raw).ok().flatten());
     let transcoding = match values.get("transcoding") {
         Some(stored) => match serde_json::from_str::<TranscodingSettings>(stored)
             .ok()
@@ -707,6 +730,7 @@ fn parse_stored_admin_settings(
     };
     Ok(StoredAdminSettings {
         server_name,
+        public_base_url,
         resume_played_percent,
         resume_min_ticks,
         force_admin_library_order,
@@ -936,6 +960,74 @@ pub(crate) fn normalize_server_name(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+pub(crate) fn normalize_public_base_url(value: &str) -> Result<Option<String>, AdminSettingsError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(AdminSettingsError::InvalidPublicBaseUrl);
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| AdminSettingsError::InvalidPublicBaseUrl)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AdminSettingsError::InvalidPublicBaseUrl);
+    }
+    let normalized = trimmed.trim_end_matches('/').to_owned();
+    Ok(Some(normalized))
+}
+
+pub(crate) async fn read_public_base_url(
+    database: &Database,
+    config_dir: Option<&Path>,
+) -> Option<String> {
+    if let Ok(Some(raw)) = database.public_base_url().await
+        && let Ok(Some(normalized)) = normalize_public_base_url(&raw)
+    {
+        return Some(normalized);
+    }
+    if let Some(dir) = config_dir
+        && let Ok(Some(mail_settings)) = crate::application::mail::read_mail_settings(dir).await
+        && let Ok(Some(normalized)) = normalize_public_base_url(&mail_settings.site_url)
+    {
+        return Some(normalized);
+    }
+    None
+}
+
+pub(crate) async fn resolve_effective_outbound_proxy_url(
+    config_dir: Option<&Path>,
+) -> Option<String> {
+    if let Some(dir) = config_dir
+        && let Some(configured) = read_network_proxy_url_async(dir).await
+    {
+        return Some(configured);
+    }
+    if let Ok(Some(env_proxy)) = proxy_url_from_env() {
+        return Some(env_proxy);
+    }
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name)
+            && let Ok(normalized) = normalize_proxy_url(&value)
+        {
+            return Some(normalized);
+        }
+    }
+    None
+}
+
 pub(crate) fn validate_media_strategy(settings: &MediaStrategySettings) -> bool {
     valid_strategy_code(&settings.metadata_language, 32)
         && valid_optional_strategy_code(&settings.image_language, 32)
@@ -1018,6 +1110,7 @@ pub(crate) struct AdminSettingsWrite<'a> {
     pub(crate) new_user_permissions_json: &'a str,
     pub(crate) login_background_source: &'a str,
     pub(crate) server_name: &'a str,
+    pub(crate) public_base_url: Option<&'a str>,
     pub(crate) refresh_login_background: bool,
 }
 
@@ -1060,6 +1153,10 @@ pub(crate) async fn write_admin_settings(
     }
     database
         .set_server_name(settings.server_name)
+        .await
+        .map_err(|_| ())?;
+    database
+        .set_public_base_url(settings.public_base_url)
         .await
         .map_err(|_| ())?;
     if let Some(home) = home {
@@ -1548,5 +1645,29 @@ mod batched_admin_settings_tests {
 
         database.close().await;
         Ok(())
+    }
+
+    #[test]
+    fn normalize_public_base_url_validates_and_trims_trailing_slash() {
+        assert_eq!(
+            normalize_public_base_url("https://lux.example.com/").expect("valid https url"),
+            Some("https://lux.example.com".to_owned())
+        );
+        assert_eq!(
+            normalize_public_base_url("  http://192.168.1.5:8096///  ").expect("valid http url"),
+            Some("http://192.168.1.5:8096".to_owned())
+        );
+        assert_eq!(
+            normalize_public_base_url("https://lux.example.com/sub/").expect("valid subpath url"),
+            Some("https://lux.example.com/sub".to_owned())
+        );
+        assert_eq!(
+            normalize_public_base_url("   ").expect("blank clears"),
+            None
+        );
+        assert!(normalize_public_base_url("ftp://example.com").is_err());
+        assert!(normalize_public_base_url("https://user:pass@example.com").is_err());
+        assert!(normalize_public_base_url("https://example.com/?a=1").is_err());
+        assert!(normalize_public_base_url("https://example.com/#frag").is_err());
     }
 }

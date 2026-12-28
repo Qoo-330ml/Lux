@@ -257,7 +257,7 @@ export function AdminDashboardPage() {
               <p>内置 Hexgate 115 号池、自动追更订阅与 STRM 实时入库状态。</p>
             </div>
             <div className="lux-admin-monitor-heading-actions">
-              <Link className="lux-admin-monitor-link" to="/admin/hexgate">
+              <Link className="lux-admin-monitor-link" to="/admin/cloud">
                 打开云盘与管线面板
                 <ArrowUpRight size={13} aria-hidden="true" />
               </Link>

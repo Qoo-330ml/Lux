@@ -8,7 +8,7 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { apiFetch, copyText, isUnifiedLuxSpa } from "@/lib/utils"
+import { apiFetch, copyText, isEmbeddedInLux, isUnifiedLuxSpa } from "@/lib/utils"
 import {
   type BarkNotification,
   type ConfigData,
@@ -114,6 +114,8 @@ export function NotificationConfigSection({
   wechatWorkCallbackPath,
   showMsg,
 }: NotificationConfigSectionProps) {
+  const embedded = isEmbeddedInLux()
+  const unified = isUnifiedLuxSpa()
   const [testingNotification, setTestingNotification] = useState(false)
   const [notificationTest, setNotificationTest] = useState({
     title: "测试通知",
@@ -259,12 +261,20 @@ export function NotificationConfigSection({
     ...config.notification.wechat_work_apps.map((data, index) => ({ kind: "wechat_work_app" as const, index, data })),
   ]
 
+  const visibleEventOptions = embedded
+    ? notificationEventOptions.filter(opt => opt.key !== "playback" && opt.key !== "emby")
+    : notificationEventOptions
+
   return (
     <Card>
       <CardHeader className="flex flex-col gap-3 space-y-0 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1">
-          <CardTitle>全局通知与推送通道</CardTitle>
-          <CardDescription>统一管理 Bark、Webhook、Server酱、企业微信应用及 SMTP 邀请邮件</CardDescription>
+          <CardTitle>{embedded ? "云盘与自动化通知通道" : "全局通知与推送通道"}</CardTitle>
+          <CardDescription>
+            {embedded
+              ? "管理云盘 STRM、整理、上传、115 账号与系统事件的 Bark / Webhook / Server酱 / 企业微信推送（媒体库入库、播放通知与 SMTP 邮件已由 Lux 统一管理）"
+              : "统一管理 Bark、Webhook、Server酱、企业微信应用及 SMTP 邀请邮件"}
+          </CardDescription>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-3">
           <label className="flex cursor-pointer items-center gap-2 whitespace-nowrap text-[13px] font-medium">
@@ -280,7 +290,7 @@ export function NotificationConfigSection({
       <CardContent className="space-y-4">
         <EventSelector
           label="通知事件"
-          options={notificationEventOptions}
+          options={visibleEventOptions}
           value={config.notification.events ?? []}
           onChange={events => updateConfig(["notification", "events"], events)}
         />
@@ -289,8 +299,8 @@ export function NotificationConfigSection({
           <div className="min-w-0 flex-1">
             <h4 className="text-sm font-medium">通知请求使用系统代理</h4>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              {isUnifiedLuxSpa()
-                ? "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「服务器设置 → 302 与刮削网络 → 刮削与扩展出站代理」"
+              {unified
+                ? "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
                 : "默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「系统设置 → 出站 HTTP 代理」"}
             </p>
           </div>
@@ -300,42 +310,44 @@ export function NotificationConfigSection({
           />
         </label>
 
-        <div className="rounded-xl border border-border/75 bg-secondary/30 p-3.5 sm:p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <h4 className="text-sm font-medium">邀请邮件 SMTP</h4>
-              <p className="mt-0.5 text-xs text-muted-foreground">仅用于向新用户发送邀请注册链接，未启用时自动收起</p>
+        {!embedded && (
+          <div className="rounded-xl border border-border/75 bg-secondary/30 p-3.5 sm:p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <h4 className="text-sm font-medium">邀请邮件 SMTP</h4>
+                <p className="mt-0.5 text-xs text-muted-foreground">仅用于向新用户发送邀请注册链接，未启用时自动收起</p>
+              </div>
+              <label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-sm">
+                <Switch checked={config.notification.email?.enabled ?? false} onCheckedChange={v => updateEmailNotification("enabled", v)} />
+                启用
+              </label>
             </div>
-            <label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap text-sm">
-              <Switch checked={config.notification.email?.enabled ?? false} onCheckedChange={v => updateEmailNotification("enabled", v)} />
-              启用
-            </label>
+            {config.notification.email?.enabled && (
+              <div className="mt-3.5 grid grid-cols-1 gap-3 border-t border-border/70 pt-3.5 md:grid-cols-2 xl:grid-cols-3">
+                <div className="space-y-1.5">
+                  <Label>SMTP 主机</Label>
+                  <Input value={config.notification.email?.host ?? ""} onChange={e => updateEmailNotification("host", e.target.value)} placeholder="smtp.example.com" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>端口</Label>
+                  <Input value={config.notification.email?.port ?? "587"} onChange={e => updateEmailNotification("port", e.target.value)} placeholder="587" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>发件人</Label>
+                  <Input value={config.notification.email?.from ?? ""} onChange={e => updateEmailNotification("from", e.target.value)} placeholder="Hexgate <noreply@example.com>" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>账号</Label>
+                  <Input value={config.notification.email?.username ?? ""} onChange={e => updateEmailNotification("username", e.target.value)} placeholder="SMTP 用户名" />
+                </div>
+                <div className="space-y-1.5 md:col-span-2">
+                  <Label>密码 / 授权码</Label>
+                  <Input type="password" value={config.notification.email?.password ?? ""} onChange={e => updateEmailNotification("password", e.target.value)} placeholder="SMTP 密码或授权码" />
+                </div>
+              </div>
+            )}
           </div>
-          {config.notification.email?.enabled && (
-            <div className="mt-3.5 grid grid-cols-1 gap-3 border-t border-border/70 pt-3.5 md:grid-cols-2 xl:grid-cols-3">
-              <div className="space-y-1.5">
-                <Label>SMTP 主机</Label>
-                <Input value={config.notification.email?.host ?? ""} onChange={e => updateEmailNotification("host", e.target.value)} placeholder="smtp.example.com" />
-              </div>
-              <div className="space-y-1.5">
-                <Label>端口</Label>
-                <Input value={config.notification.email?.port ?? "587"} onChange={e => updateEmailNotification("port", e.target.value)} placeholder="587" />
-              </div>
-              <div className="space-y-1.5">
-                <Label>发件人</Label>
-                <Input value={config.notification.email?.from ?? ""} onChange={e => updateEmailNotification("from", e.target.value)} placeholder="Hexgate <noreply@example.com>" />
-              </div>
-              <div className="space-y-1.5">
-                <Label>账号</Label>
-                <Input value={config.notification.email?.username ?? ""} onChange={e => updateEmailNotification("username", e.target.value)} placeholder="SMTP 用户名" />
-              </div>
-              <div className="space-y-1.5 md:col-span-2">
-                <Label>密码 / 授权码</Label>
-                <Input type="password" value={config.notification.email?.password ?? ""} onChange={e => updateEmailNotification("password", e.target.value)} placeholder="SMTP 密码或授权码" />
-              </div>
-            </div>
-          )}
-        </div>
+        )}
 
         {notificationCards.length === 0 && (
           <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">还没有通知通道，点击右上角「新增通道」添加</div>

@@ -41,13 +41,16 @@ export function AdminSettingsPage() {
   const [playbackError, setPlaybackError] = useState("");
   const [loginBackgroundSource, setLoginBackgroundSource] = useState<LoginBackgroundSource>("STATIC");
   const [proxyUrl, setProxyUrl] = useState("");
+  const [publicBaseUrl, setPublicBaseUrl] = useState("");
   const [saved, setSaved] = useState(false);
   const [loginBackgroundSaved, setLoginBackgroundSaved] = useState(false);
   const [proxySaved, setProxySaved] = useState(false);
+  const [publicBaseUrlSaved, setPublicBaseUrlSaved] = useState(false);
   const [proxyDiagnostics, setProxyDiagnostics] = useState<NetworkProxyDiagnostics | null>(null);
   const playbackDirtyRef = useRef(false);
   const loginBackgroundDirtyRef = useRef(false);
   const proxyDirtyRef = useRef(false);
+  const publicBaseUrlDirtyRef = useRef(false);
 
   useEffect(() => {
     if (!settings.data) return;
@@ -61,6 +64,9 @@ export function AdminSettingsPage() {
     }
     if (!proxyDirtyRef.current) {
       setProxyUrl(settings.data.networkProxy?.url ?? "");
+    }
+    if (!publicBaseUrlDirtyRef.current) {
+      setPublicBaseUrl(settings.data.publicBaseUrl ?? "");
     }
   }, [settings.data]);
 
@@ -110,6 +116,17 @@ export function AdminSettingsPage() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
     },
     onError: () => setProxySaved(false),
+  });
+
+  const savePublicBaseUrl = useMutation({
+    mutationFn: () => api.updateAdminSettings({ publicBaseUrl: publicBaseUrl.trim() || null }),
+    onSuccess: (data) => {
+      publicBaseUrlDirtyRef.current = false;
+      setPublicBaseUrl(data.publicBaseUrl ?? "");
+      setPublicBaseUrlSaved(true);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminSettings });
+    },
+    onError: () => setPublicBaseUrlSaved(false),
   });
 
   const saveLoginBackground = useMutation({
@@ -311,7 +328,7 @@ export function AdminSettingsPage() {
         <div className="lux-admin-settings-form">
           <label>
             <span>代理地址</span>
-            <small>支持 HTTP、HTTPS、SOCKS4、SOCKS4A、SOCKS5 和 SOCKS5H，例如 http://192.168.1.2:7890。</small>
+            <small>支持 HTTP、HTTPS、SOCKS4、SOCKS4A、SOCKS5 和 SOCKS5H，例如 http://192.168.1.2:7890。此处为全站唯一代理配置，内置 Hexgate 刮削、订阅、通知与网盘插件将自动同步复用。</small>
             <LuxTextField
               type="url"
               aria-label="网络代理地址"
@@ -343,10 +360,42 @@ export function AdminSettingsPage() {
             </LuxButton>
           </div>
         </div>
-        {proxySaved ? <p className="lux-settings-saved"><Check size={15} /> 网络代理设置已保存，重启 Lux 后生效。</p> : null}
+        {proxySaved ? <p className="lux-settings-saved"><Check size={15} /> 网络代理设置已保存，内置 Hexgate 已即时同步，Lux 核心连接在重启后完全生效。</p> : null}
         {saveProxy.error ? <p className="lux-error-copy" role="alert">{saveProxy.error.message}</p> : null}
         {testProxy.error ? <p className="lux-error-copy" role="alert">{testProxy.error.message}</p> : null}
         {proxyDiagnostics ? <NetworkProxyDiagnosticsView diagnostics={proxyDiagnostics} /> : null}
+      </section>
+
+      <section className="lux-admin-panel lux-admin-settings-panel" aria-labelledby="public-base-url-heading">
+        <div className="lux-admin-panel-heading">
+          <div><h2 id="public-base-url-heading">站点公网访问地址</h2></div>
+        </div>
+        <div className="lux-admin-settings-form">
+          <label>
+            <span>公网地址（可选）</span>
+            <small>用于生成企业微信回调、分享转存接口、支付回调与外链地址，内置 Hexgate 会自动继承；留空时将回退到「注册与邮件」中的 SMTP 站点地址。</small>
+            <LuxTextField
+              type="url"
+              aria-label="站点公网访问地址"
+              autoComplete="off"
+              placeholder="https://lux.example.com"
+              value={publicBaseUrl}
+              onChange={(event) => {
+                publicBaseUrlDirtyRef.current = true;
+                setPublicBaseUrlSaved(false);
+                savePublicBaseUrl.reset();
+                setPublicBaseUrl(event.target.value);
+              }}
+            />
+          </label>
+          <div className="lux-network-proxy-actions">
+            <LuxButton tone="primary" className="lux-settings-save" type="button" disabled={savePublicBaseUrl.isPending} onClick={() => savePublicBaseUrl.mutate()}>
+              <Save size={16} /> {savePublicBaseUrl.isPending ? "保存中…" : "保存站点公网地址"}
+            </LuxButton>
+          </div>
+        </div>
+        {publicBaseUrlSaved ? <p className="lux-settings-saved"><Check size={15} /> 站点公网访问地址已保存并同步到内置 Hexgate。</p> : null}
+        {savePublicBaseUrl.error ? <p className="lux-error-copy" role="alert">{savePublicBaseUrl.error.message}</p> : null}
       </section>
 
       <section className="lux-admin-panel lux-admin-settings-note">

@@ -568,6 +568,14 @@ async fn put_profile(
     State(state): State<AppState>,
     Json(req): Json<PutProfileReq>,
 ) -> Response {
+    if state.is_embedded_in_lux()
+        && std::env::var("LUX_HEXGATE_ALLOW_STANDALONE_LOGIN").as_deref() != Ok("1")
+    {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "内嵌模式下管理员账户资料由 Lux 统一管理，请前往 Lux 账户设置修改",
+        );
+    }
     let mut cfg = state.config_snapshot();
     let patch = req.data.unwrap_or(ProfilePatchData {
         display_name: req.display_name.or(req.nickname),
@@ -673,6 +681,14 @@ async fn upload_profile_avatar(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if state.is_embedded_in_lux()
+        && std::env::var("LUX_HEXGATE_ALLOW_STANDALONE_LOGIN").as_deref() != Ok("1")
+    {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "内嵌模式下管理员头像由 Lux 统一管理，请前往 Lux 账户设置修改",
+        );
+    }
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -755,6 +771,14 @@ async fn update_profile_password(
     State(state): State<AppState>,
     Json(req): Json<UpdatePasswordReq>,
 ) -> Response {
+    if state.is_embedded_in_lux()
+        && std::env::var("LUX_HEXGATE_ALLOW_STANDALONE_LOGIN").as_deref() != Ok("1")
+    {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "内嵌模式下管理员密码由 Lux 统一管理，请前往 Lux 账户设置修改",
+        );
+    }
     // P1-41: Strictly require non-empty verified `current_password` before changing admin password.
     let current_pw = req.current_password.as_deref().unwrap_or("");
     if current_pw.is_empty() {
@@ -1704,10 +1728,11 @@ async fn collect_dashboard_warnings(
         .count();
     let active_drivers = state.drivers.list().len();
 
+    let embedded = state.is_embedded_in_lux();
     if main_enabled == 0 && active_drivers == 0 {
         warnings.push("还没有可用的 115 Cookie 账号或 WebDAV/OpenList 存储".to_owned());
     }
-    if cfg.system.host.trim().is_empty() || cfg.system.host.contains("请填写") {
+    if !embedded && (cfg.system.host.trim().is_empty() || cfg.system.host.contains("请填写")) {
         warnings.push("本机 IP 或域名未填写".to_owned());
     }
     if !cfg
@@ -1778,19 +1803,22 @@ async fn collect_dashboard_warnings(
         }
     }
 
-    // Emby configuration / connectivity status
-    let has_emby_url =
-        !cfg.emby.url.trim().is_empty() && !cfg.emby.url.contains("请填写");
-    let has_emby_key =
-        !cfg.emby.api_key.trim().is_empty() && !cfg.emby.api_key.contains("请填写");
-    if !emby_configured {
-        if has_emby_url || has_emby_key {
-            warnings.push("Emby 配置不完整（请同时填写服务器地址与 API Key）".to_owned());
-        } else {
-            warnings.push("尚未配置 Emby 服务器地址或 API Key".to_owned());
+    // Emby configuration / connectivity status (skipped in Lux embedded mode where in-process
+    // bridges replace external Emby HTTP calls)
+    if !embedded {
+        let has_emby_url =
+            !cfg.emby.url.trim().is_empty() && !cfg.emby.url.contains("请填写");
+        let has_emby_key =
+            !cfg.emby.api_key.trim().is_empty() && !cfg.emby.api_key.contains("请填写");
+        if !emby_configured {
+            if has_emby_url || has_emby_key {
+                warnings.push("Emby 配置不完整（请同时填写服务器地址与 API Key）".to_owned());
+            } else {
+                warnings.push("尚未配置 Emby 服务器地址或 API Key".to_owned());
+            }
+        } else if !emby_avail {
+            warnings.push("Emby 服务器当前连接异常，请检查服务器地址或 API Key".to_owned());
         }
-    } else if !emby_avail {
-        warnings.push("Emby 服务器当前连接异常，请检查服务器地址或 API Key".to_owned());
     }
 
     // High pending deletions alert
@@ -2107,12 +2135,22 @@ async fn dashboard_system(
 async fn get_system_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let cfg = state.config_snapshot();
     let drivers = state.drivers.list();
-    let emby_configured = !cfg.emby.url.trim().is_empty()
-        && !cfg.emby.url.contains("请填写")
-        && !cfg.emby.api_key.trim().is_empty()
-        && !cfg.emby.api_key.contains("请填写");
-    let (emby_avail, _, _, _) =
-        fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key).await;
+    let embedded = state.is_embedded_in_lux();
+    let emby_configured = if embedded {
+        true
+    } else {
+        !cfg.emby.url.trim().is_empty()
+            && !cfg.emby.url.contains("请填写")
+            && !cfg.emby.api_key.trim().is_empty()
+            && !cfg.emby.api_key.contains("请填写")
+    };
+    let emby_avail = if embedded {
+        true
+    } else {
+        fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key)
+            .await
+            .0
+    };
     let stats = collect_system_stats(&state, &cfg, "");
     let warnings = collect_dashboard_warnings(
         &state,
@@ -2133,7 +2171,11 @@ async fn get_system_status(_auth: AdminAuth, State(state): State<AppState>) -> R
     let strm_running = state
         .runtime_tasks
         .is_kind_running(hexgate_upload::TaskKind::Strm);
-    let host_configured = !cfg.system.host.trim().is_empty() && !cfg.system.host.contains("请填写");
+    let host_configured = if embedded {
+        true
+    } else {
+        !cfg.system.host.trim().is_empty() && !cfg.system.host.contains("请填写")
+    };
     let proxy_enabled = is_native_playback_proxy_enabled(&cfg);
 
     api_ok(json!({
@@ -2177,16 +2219,42 @@ async fn dashboard_overview(
     let drivers = state.drivers.list();
     let hexpool = state.services.hexpool.stats().await.ok();
     let subscriptions = state.store.list_subscriptions().await.unwrap_or_default();
-    let emby_configured = !cfg.emby.url.trim().is_empty()
-        && !cfg.emby.url.contains("请填写")
-        && !cfg.emby.api_key.trim().is_empty()
-        && !cfg.emby.api_key.contains("请填写");
+    let embedded = state.is_embedded_in_lux();
+    let emby_configured = if embedded {
+        true
+    } else {
+        !cfg.emby.url.trim().is_empty()
+            && !cfg.emby.url.contains("请填写")
+            && !cfg.emby.api_key.trim().is_empty()
+            && !cfg.emby.api_key.contains("请填写")
+    };
 
-    let (emby_avail, movies, series, users) =
-        fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key).await;
+    let (emby_avail, movies, series, users, host_seven_days_added) = if embedded {
+        if let Some(catalog) = state.host_catalog() {
+            match catalog.library_stats().await {
+                Ok(s) => (
+                    true,
+                    s.movie_count,
+                    s.series_count,
+                    s.user_count,
+                    Some(s.added_last_7_days),
+                ),
+                Err(_) => (true, 0, 0, 0, None),
+            }
+        } else {
+            (true, 0, 0, 0, None)
+        }
+    } else {
+        let (avail, m, s, u) =
+            fetch_emby_stats_cached(&state, &cfg.emby.url, &cfg.emby.api_key).await;
+        (avail, m, s, u, None)
+    };
 
     // P1-35: Align `seven_days_added` (`emby_date_created`) and `watch_calendar` with `/api/emby/stats`.
-    let seven_days_added = crate::routes::emby_segments::compute_seven_days_added(&state).await;
+    let seven_days_added = match host_seven_days_added {
+        Some(v) => v,
+        None => crate::routes::emby_segments::compute_seven_days_added(&state).await,
+    };
     let (watch_calendar_events, watch_calendar_total) =
         crate::routes::emby_segments::build_watch_calendar_data(&state, 30, None, None, None, 200)
             .await;
@@ -2494,6 +2562,21 @@ async fn update_config(
     // Resolve masked ("********") secrets BEFORE normalization so explicit "" clears a secret
     // and explicit server.admin_password updates are never shadowed by legacy admin.password.
     next.merge_secrets_from(&existing);
+
+    // Embedded-in-Lux single-source-of-truth guard:
+    // Outbound proxy, trusted proxy CIDRs, public base URL, SMTP mail, and Emby playback/media
+    // notifications are managed exclusively by Lux. Never let a stale Hexgate full-config payload
+    // overwrite the host-synced networking fields or re-enable duplicate legacy toggles.
+    if state.is_embedded_in_lux() {
+        next.system.proxy = existing.system.proxy.clone();
+        next.system.trusted_proxies = existing.system.trusted_proxies.clone();
+        next.system.public_host = existing.system.public_host.clone();
+        next.notification.email = Default::default();
+        next.emby.event_notify_enabled = false;
+        next.notification
+            .events
+            .retain(|ev| ev != "playback" && ev != "emby");
+    }
 
     // Go `internal/server/config.go` parity: payment settings are managed via `/api/admin/pay/settings`.
     // Never let a general `PUT /api/config` wipe `payment.xorpay.app_secret` when omitted or empty.

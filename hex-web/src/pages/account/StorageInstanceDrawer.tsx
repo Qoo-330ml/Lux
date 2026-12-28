@@ -17,6 +17,7 @@ import { Label } from "@/components/ui/label"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+import { isUnifiedLuxSpa } from "@/lib/utils"
 import {
   defaultPluginHostPolicy,
   normalizePluginType,
@@ -315,7 +316,11 @@ export default function StorageInstanceDrawer({
                 <label className="flex cursor-pointer items-center justify-between rounded-xl bg-muted/40 px-3 py-2.5">
                   <div>
                     <div className="text-xs font-semibold text-foreground">使用系统代理</div>
-                    <div className="text-[11px] text-muted-foreground">默认直连；开启后该存储插件请求走「系统设置 → 出站 HTTP 代理」</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {isUnifiedLuxSpa()
+                        ? "默认直连；开启后该存储插件请求走 Lux「服务器设置 → 媒体服务 → 网络代理设置」"
+                        : "默认直连；开启后该存储插件请求走「系统设置 → 出站 HTTP 代理」"}
+                    </div>
                   </div>
                   <Switch
                     checked={Boolean(instance.use_proxy)}

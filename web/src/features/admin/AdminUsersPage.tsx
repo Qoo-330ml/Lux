@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Plus, RotateCcw, Search, Trash2 } from "lucide-react";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import "./user-management.css";
 import { api } from "../../lib/api/client";
@@ -21,10 +21,15 @@ import { UsersWorkspace, type UsersViewKey } from "./users/UsersWorkspace";
 import { formatRelativeTime, formatTimestamp } from "./users/format";
 import { LuxButton, LuxSelectField, LuxTextField, luxButtonClass } from "../../components/ui";
 
+const AdminHexUserGroupsPanel = lazy(() =>
+  import("../hex/AdminHexUserGroupsPanel").then(({ AdminHexUserGroupsPanel }) => ({ default: AdminHexUserGroupsPanel })),
+);
+
 const VIEW_LABELS: Record<UsersViewKey, string> = {
   users: "全部用户",
   pending: "待审批",
   invitations: "邀请",
+  groups: "分组与配额",
   deleted: "回收站",
 };
 
@@ -50,7 +55,13 @@ type CopyDialogState = {
 export function AdminUsersPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedView = searchParams.get("view");
-  const view: UsersViewKey = requestedView === "pending" || requestedView === "invitations" || requestedView === "deleted" ? requestedView : "users";
+  const view: UsersViewKey =
+    requestedView === "pending"
+    || requestedView === "invitations"
+    || requestedView === "groups"
+    || requestedView === "deleted"
+      ? requestedView
+      : "users";
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [searchInput, setSearchInput] = useState("");
@@ -276,7 +287,15 @@ export function AdminUsersPage() {
           </>
         ) : undefined}
       >
-        {view === "pending" ? <AdminUserRegistrationsPanel /> : view === "invitations" ? <AdminUserInvitationsPanel /> : (
+        {view === "pending" ? (
+          <AdminUserRegistrationsPanel />
+        ) : view === "invitations" ? (
+          <AdminUserInvitationsPanel />
+        ) : view === "groups" ? (
+          <Suspense fallback={<p className="lux-admin-muted" role="status">正在加载用户分组与配额…</p>}>
+            <AdminHexUserGroupsPanel />
+          </Suspense>
+        ) : (
           <>
             <section className="lux-users-toolbar" aria-label={`${VIEW_LABELS[view]}筛选`}>
               <label className="lux-users-search">
