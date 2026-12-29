@@ -241,6 +241,30 @@ fn de_flex_string<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String
     })
 }
 
+fn de_null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn de_flex_string_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(match val {
+        Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 fn de_flex_i32_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<i32>, D::Error> {
     let val = Value::deserialize(d)?;
     Ok(parse_flex_int_vec(&val))
@@ -379,109 +403,109 @@ fn parse_portal_tag_decoded(val: &Value) -> PortalTagDecoded {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalPolicy {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub turnstile_enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub turnstile_site_key: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i64")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub nickname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub email: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub points: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub vip: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub vip_until: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub consecutive_signin: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalMeResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub msg: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub user: PortalUser,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub unlock_count: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalEntitlementsGrowth {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub signin_days: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub contribution_xp: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub share_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub bounty_count: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub contribution_days: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub age_days: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub xp: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub elder: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub level: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub name: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalEntitlementsQuota {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub api_daily: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub api_minute: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub unlock_daily: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub big_package_daily: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalEntitlementsUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub api_calls: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub unlocks: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub big_package_unlocks: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalEntitlements {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub growth: PortalEntitlementsGrowth,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub membership: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub benefits: PortalEntitlementsQuota,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub usage: PortalEntitlementsUsage,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub remaining: PortalEntitlementsQuota,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string_vec")]
     pub permissions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub resets_at: String,
 }
 
@@ -632,9 +656,9 @@ pub struct PortalResource {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalResourceDetailData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub resource: PortalResource,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub shares: Vec<PortalShare>,
     #[serde(default, deserialize_with = "de_flex_i32_vec")]
     pub available_seasons: Vec<i32>,
@@ -646,9 +670,9 @@ pub struct PortalResourceDetailResponse {
     pub code: String,
     #[serde(default, deserialize_with = "de_flex_string")]
     pub msg: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub resource: PortalResource,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub shares: Vec<PortalShare>,
     #[serde(default, deserialize_with = "de_flex_i32_vec")]
     pub available_seasons: Vec<i32>,
@@ -658,21 +682,33 @@ pub struct PortalResourceDetailResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalUnlockResult {
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub url: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub receive_code: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub share_kind: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub offline_type: String,
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub cost_points: i32,
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub already: bool,
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub owner: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortalSigninResult {
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub already_signed: bool,
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub points_delta: i32,
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub points_balance: i32,
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub consecutive_signin: i32,
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub message: String,
 }
 
@@ -899,53 +935,63 @@ fn extract_turnstile_token(obj: &Value) -> Option<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UnlockedShareRecord {
+    #[serde(default, deserialize_with = "de_flex_i64")]
     pub share_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i64")]
     pub resource_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub account: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub share_kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub offline_type: String,
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     pub receive_code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i32")]
     pub cost_points: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_bool")]
     pub already_unlocked: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_i64")]
     pub unlocked_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AccountCheckinState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     result: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     unlocked: BTreeMap<String, UnlockedShareRecord>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     daily_spent: BTreeMap<String, i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     account_daily_unlocks: BTreeMap<String, BTreeMap<String, i32>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     account_checkins: BTreeMap<String, AccountCheckinState>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     last_checkin_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_flex_string")]
     last_checkin_result: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_flex_string",
+        skip_serializing_if = "String::is_empty"
+    )]
     auth_email: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "de_flex_string",
+        skip_serializing_if = "String::is_empty"
+    )]
     auth_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     auth_tokens: BTreeMap<String, String>,
 }
 
@@ -5788,6 +5834,48 @@ mod tests {
         .unwrap();
         assert_eq!(specs.len(), 2);
         assert_eq!(extract_portal_token(&specs[1].token), "eyJabc");
+    }
+
+    #[test]
+    fn parses_portal_responses_with_explicit_null_fields() {
+        // Real `/api/portal/me` response shape from m.dian115.com where non-VIP accounts
+        // return `"vip_until": null` (and optional fields may be null).
+        let me_raw = r#"{"code":"ok","unlock_count":75,"unread_msg":18,"user":{"avatar_updated_at":null,"avatar_url":"","consecutive_signin":13,"email":"u@example.com","id":5046,"nickname":"demo","nickname_updated_at":null,"points":802,"role":"user","username":"u_586396cb","vip":false,"vip_source":"","vip_until":null}}"#;
+        let me: PortalMeResponse = serde_json::from_str(me_raw).unwrap();
+        assert_eq!(me.code, "ok");
+        assert_eq!(me.unlock_count, 75);
+        assert_eq!(me.user.id, 5046);
+        assert_eq!(me.user.points, 802);
+        assert_eq!(me.user.consecutive_signin, 13);
+        assert!(!me.user.vip);
+        assert_eq!(me.user.vip_until, "");
+
+        let me_null_user: PortalMeResponse =
+            serde_json::from_str(r#"{"code":"error","msg":null,"user":null,"unlock_count":null}"#)
+                .unwrap();
+        assert_eq!(me_null_user.code, "error");
+        assert_eq!(me_null_user.user.id, 0);
+
+        let ent: PortalEntitlements = serde_json::from_str(
+            r#"{"growth":null,"membership":null,"benefits":null,"usage":null,"remaining":null,"permissions":null,"resets_at":null}"#,
+        )
+        .unwrap();
+        assert!(ent.permissions.is_empty());
+        assert_eq!(ent.resets_at, "");
+
+        let pol: PortalPolicy = serde_json::from_str(
+            r#"{"turnstile_enabled":null,"turnstile_site_key":null}"#,
+        )
+        .unwrap();
+        assert!(!pol.turnstile_enabled);
+        assert_eq!(pol.turnstile_site_key, "");
+
+        let detail: PortalResourceDetailResponse = serde_json::from_str(
+            r#"{"code":"ok","msg":null,"resource":null,"shares":null,"available_seasons":null}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.code, "ok");
+        assert!(detail.shares.is_empty());
     }
 
     #[test]
