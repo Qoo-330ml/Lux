@@ -1,6 +1,6 @@
 services:
   lux:
-    image: ${LUX_IMAGE:-lux-hex:latest}
+    image: ${LUX_IMAGE:-pdzhou/lux:latest}
     build:
       context: .
       dockerfile: Dockerfile

@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 # A push can be delivered more than once. Serialize registry writes for the
 # same ref so concurrent runs cannot overwrite architecture tags while a
@@ -20,15 +21,17 @@ env:
   # namespace for metadata while keeping publishing disabled.
   IMAGE_NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME || 'local' }}
   IMAGE_NAME: lux
-  # The runtime image is immutable by convention. Bump this tag only when the
-  # Debian/FFmpeg runtime dependencies change; application builds reuse the
-  # existing per-architecture image and pin it by digest.
+  # Isolated Distroless zero-FFmpeg runtime image for main (never shares the
+  # ffmpeg branch's FFmpeg runtime tag or Buildx cache scope).
   RUNTIME_IMAGE_NAME: lux-runtime
-  RUNTIME_IMAGE_TAG: trixie-jellyfin-ffmpeg7-v1
+  RUNTIME_IMAGE_TAG: hex-distroless-v1
 
 jobs:
   build:
     name: Build ${{ matrix.arch }} image
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.base_ref == 'main')
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +54,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Expose ACTIONS_RESULTS_URL / ACTIONS_CACHE_URL / ACTIONS_RUNTIME_TOKEN to
+      # subsequent bash steps so `docker buildx build/bake --cache-{from,to} type=gha`
+      # actually reads and writes the GitHub Actions cache instead of silently skipping it.
+      - name: Expose GitHub Actions runtime for Buildx GHA cache
+        uses: crazy-max/ghaction-github-runtime@v4
+
       - name: Log in to Docker Hub
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -70,7 +79,7 @@ jobs:
             type=ref,event=pr
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
-      - name: Resolve immutable runtime image
+      - name: Resolve immutable zero-FFmpeg runtime image
         id: runtime
         shell: bash
         env:
@@ -95,14 +104,14 @@ jobs:
               cat "$runtime_inspect" >&2
               exit 1
             fi
-            echo "Runtime image $runtime_image is missing; building it once for this runtime version."
+            echo "Runtime image $runtime_image is missing; building it once for this zero-FFmpeg runtime version."
             docker buildx build \
               --platform "$APP_PLATFORM" \
               --file ./runtime/Dockerfile \
               --tag "$runtime_image" \
               --build-arg "LUX_RUNTIME_VERSION=$RUNTIME_IMAGE_TAG" \
-              --cache-from "type=gha,scope=lux-runtime-$APP_ARCH" \
-              --cache-to "type=gha,mode=max,scope=lux-runtime-$APP_ARCH" \
+              --cache-from "type=gha,scope=lux-runtime-hex-distroless-$APP_ARCH" \
+              --cache-to "type=gha,mode=max,scope=lux-runtime-hex-distroless-$APP_ARCH" \
               --provenance=mode=max \
               --sbom=true \
               --push \
@@ -154,6 +163,12 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [[ -n "${ACTIONS_RUNTIME_TOKEN:-}" && ( -n "${ACTIONS_RESULTS_URL:-}" || -n "${ACTIONS_CACHE_URL:-}" ) ]]; then
+            echo "GHA Buildx cache runtime detected (scope=lux-hex-$APP_ARCH)."
+          else
+            echo "::warning::GHA Buildx cache runtime variables are missing; type=gha cache will be skipped."
+          fi
+
           app_tags="$(printf '%s\n' "$APP_TAGS" | paste -sd, -)"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             app_output="app.output=type=docker"
@@ -161,6 +176,8 @@ jobs:
             app_output="app.output=type=registry"
           fi
 
+          # Keep the Distroless Buildx cache scope distinct from the ffmpeg branch's
+          # `lux-$APP_ARCH` cache so the two toolchains never evict each other.
           bake_args=(
             --file ./docker-bake.hcl
             --set "runtime.platform=$APP_PLATFORM"
@@ -170,14 +187,14 @@ jobs:
             --set "app.args.LUX_REVISION=$APP_REVISION"
             --set "app.args.LUX_RUNTIME_IMAGE=$RUNTIME_IMAGE"
             --set "app.contexts.lux-runtime=$RUNTIME_CONTEXT"
-            --set "app.cache-from=type=gha,scope=lux-$APP_ARCH"
-            --set "app.cache-to=type=gha,mode=max,scope=lux-$APP_ARCH"
+            --set "app.cache-from=type=gha,scope=lux-hex-$APP_ARCH"
+            --set "app.cache-to=type=gha,mode=max,scope=lux-hex-$APP_ARCH"
             --set "$app_output"
           )
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             bake_args+=(
-              --set "runtime.cache-from=type=gha,scope=lux-runtime-$APP_ARCH"
-              --set "runtime.cache-to=type=gha,mode=max,scope=lux-runtime-$APP_ARCH"
+              --set "runtime.cache-from=type=gha,scope=lux-runtime-hex-distroless-$APP_ARCH"
+              --set "runtime.cache-to=type=gha,mode=max,scope=lux-runtime-hex-distroless-$APP_ARCH"
             )
           fi
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
@@ -195,6 +212,7 @@ jobs:
     if: >-
       !cancelled() &&
       github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
       needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
