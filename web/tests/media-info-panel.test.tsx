@@ -180,4 +180,97 @@ describe("MediaInfoPanel stream details", () => {
     expect(summary?.textContent).toContain("状态Ended");
     expect(summary?.textContent).toContain("原始语言英语");
   });
+
+  it("decodes percent-encoded STRM path for display while copying the raw encoded URL", async () => {
+    const rawUrl =
+      "lux://strm/api/302?pickcode=ctlmji4rzs07mdzoy&path=video%2F每日更新%2Ftv%2F日韩剧%2F信号%20%282016%29%2FSeason%202%2F信号%20-%20S02E08%20-%201080p%20-%20WEB-DL%20-%20SDR%20-%20H.264%20-%20DDP%20-%20CHS%20-%20CHT.mkv";
+    const expectedDisplayUrl =
+      "lux://strm/api/302?pickcode=ctlmji4rzs07mdzoy&path=video/每日更新/tv/日韩剧/信号 (2016)/Season 2/信号 - S02E08 - 1080p - WEB-DL - SDR - H.264 - DDP - CHS - CHT.mkv";
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <MediaInfoPanel
+          source={{
+            id: "source-strm-encoded",
+            sourceKind: "STRM_URL",
+            externalUrl: rawUrl,
+          }}
+        />,
+      );
+    });
+
+    expect(container.querySelector("#media-url-display")?.textContent).toBe(expectedDisplayUrl);
+
+    const copiedValues: string[] = [];
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: (value: string) => {
+          copiedValues.push(value);
+          return Promise.resolve();
+        },
+      },
+    });
+
+    try {
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>(".lux-media-details-toggle")?.click();
+      });
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>(".lux-media-address-copy")?.click();
+        await Promise.resolve();
+      });
+      expect(copiedValues).toEqual([rawUrl]);
+      expect(container.querySelector(".lux-media-address-copy")?.textContent).toBe("已复制");
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("decodes path in compact disclosure, keeps other query params encoded, preserves literal plus, and falls back on malformed escapes", () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    const signedUrl =
+      "https://cdn.example.invalid/Movies%2FDune.mkv?token=a%2Bb%3Dc&path=root%2F%E6%80%92%E7%81%AB%20%2B%20final.mkv#frag%201";
+    act(() => {
+      root.render(
+        <MediaInfoPanel
+          collapseTechnicalDetails
+          source={{
+            id: "source-compact-encoded",
+            sourceKind: "STRM_URL",
+            externalUrl: signedUrl,
+          }}
+        />,
+      );
+    });
+
+    expect(container.querySelector(".lux-media-info-address code")?.textContent).toBe(
+      "https://cdn.example.invalid/Movies/Dune.mkv?token=a%2Bb%3Dc&path=root/怒火 + final.mkv#frag%201",
+    );
+
+    const malformedUrl = "lux://strm/api/302?pickcode=abc&path=broken%ZZvalue";
+    act(() => {
+      root.render(
+        <MediaInfoPanel
+          collapseTechnicalDetails
+          source={{
+            id: "source-malformed",
+            sourceKind: "STRM_URL",
+            externalUrl: malformedUrl,
+          }}
+        />,
+      );
+    });
+
+    expect(container.querySelector(".lux-media-info-address code")?.textContent).toBe(malformedUrl);
+  });
 });

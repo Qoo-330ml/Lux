@@ -104,6 +104,7 @@ export function MediaInfoContent({
   }, [source.externalUrl]);
 
   const streams = source.streams ?? [];
+  const displayUrl = source.externalUrl ? formatMediaAddressForDisplay(source.externalUrl) : undefined;
   const compactSummaryValues = [
     mediaTypeLabel(itemType),
     includeSourceRow ? (source.sourceKind === "STRM_URL" ? "STRM 网络媒体" : "本地媒体文件") : undefined,
@@ -218,7 +219,7 @@ export function MediaInfoContent({
               id="media-url-display"
               className="lux-media-address-value"
             >
-              {source.externalUrl}
+              {displayUrl}
             </code>
             <button
               type="button"
@@ -235,7 +236,7 @@ export function MediaInfoContent({
       {source.externalUrl && collapseTechnicalDetails ? (
         <details className="lux-media-info-address">
           <summary>媒体地址</summary>
-          <code>{source.externalUrl}</code>
+          <code>{displayUrl}</code>
         </details>
       ) : null}
 
@@ -600,4 +601,43 @@ function stripTrailingZeros(value: number) {
 function InfoRow({ label, value }: { label: string; value?: string }) {
   if (!value) return null;
   return <span className="lux-media-nfo-row lux-media-file-summary-meta"><span>{label}</span><strong>{value}</strong></span>;
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function formatMediaAddressForDisplay(rawUrl: string): string {
+  const queryIndex = rawUrl.indexOf("?");
+  if (queryIndex === -1) {
+    return safeDecodeURIComponent(rawUrl);
+  }
+
+  const base = safeDecodeURIComponent(rawUrl.slice(0, queryIndex));
+  const afterQuery = rawUrl.slice(queryIndex + 1);
+  const hashIndex = afterQuery.indexOf("#");
+  const query = hashIndex === -1 ? afterQuery : afterQuery.slice(0, hashIndex);
+  const hash = hashIndex === -1 ? "" : afterQuery.slice(hashIndex);
+
+  const decodedQuery = query
+    .split("&")
+    .map((part) => {
+      const eqIndex = part.indexOf("=");
+      if (eqIndex === -1) {
+        return part;
+      }
+      const key = part.slice(0, eqIndex);
+      const value = part.slice(eqIndex + 1);
+      if (safeDecodeURIComponent(key).toLowerCase() === "path") {
+        return `${key}=${safeDecodeURIComponent(value)}`;
+      }
+      return part;
+    })
+    .join("&");
+
+  return `${base}?${decodedQuery}${hash}`;
 }
