@@ -511,6 +511,32 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
             )
             .into_response(),
         },
+        PluginServiceError::IncompatibleEdition {
+            current_edition,
+            required_editions,
+            ..
+        } => {
+            let message = if required_editions.iter().any(|e| e == "lux")
+                && !required_editions.iter().any(|e| e == "lux-hexgate")
+                && current_edition == "lux-hexgate"
+            {
+                "该插件仅适用于普通版 Lux，与当前 Hexgate 融合版不兼容"
+            } else if required_editions.iter().any(|e| e == "lux-hexgate")
+                && !required_editions.iter().any(|e| e == "lux")
+                && current_edition == "lux"
+            {
+                "该插件仅适用于 Hexgate 融合版 Lux，与当前普通版不兼容"
+            } else {
+                "该插件与当前 Lux 版本不兼容"
+            };
+            api_error(
+                headers,
+                StatusCode::BAD_REQUEST,
+                lux::ApiErrorCode::InvalidRequest,
+                message,
+            )
+            .into_response()
+        }
         PluginServiceError::NoUpdate => api_error(
             headers,
             StatusCode::CONFLICT,
@@ -532,13 +558,7 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
             "插件进程暂时不可用",
         )
         .into_response(),
-        PluginServiceError::Store(_) => api_error(
-            headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            lux::ApiErrorCode::PluginUnavailable,
-            "插件商店暂时不可用",
-        )
-        .into_response(),
+        PluginServiceError::Store(store_error) => plugin_store_error(headers, store_error),
         PluginServiceError::InvalidResponse => api_error(
             headers,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -558,6 +578,7 @@ pub(crate) fn plugin_error(headers: &HeaderMap, error: PluginServiceError) -> Re
 
 pub(crate) fn plugin_page_json(page: &PluginPage) -> Value {
     json!({
+        "edition": page.edition,
         "plugins": page.plugins.iter().map(plugin_json).collect::<Vec<_>>(),
         "total": page.total,
         "page": page.offset / page.limit + 1,
@@ -650,6 +671,46 @@ pub(crate) async fn admin_plugin_health(
 }
 
 pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> Value {
+    let secret_field = plugin.secret_field.as_ref().map(|field| {
+        json!({
+            "key": field.key,
+            "label": field.label,
+            "type": field.input_type,
+            "required": field.required,
+            "sensitive": field.sensitive,
+            "description": field.description,
+        })
+    });
+    let config_fields: Vec<Value> = plugin
+        .config_fields
+        .iter()
+        .map(|field| {
+            let options: Vec<Value> = field
+                .options
+                .iter()
+                .map(|option| {
+                    json!({
+                        "value": option.value,
+                        "label": option.label,
+                    })
+                })
+                .collect();
+            json!({
+                "key": field.key,
+                "label": field.label,
+                "type": field.input_type,
+                "required": field.required,
+                "sensitive": field.sensitive,
+                "description": field.description,
+                "multiple": field.multiple,
+                "optionsSource": field.options_source,
+                "defaultValue": field.default_value,
+                "minimum": field.minimum,
+                "maximum": field.maximum,
+                "options": options,
+            })
+        })
+        .collect();
     json!({
         "id": plugin.id,
         "name": plugin.name,
@@ -659,6 +720,8 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "version": plugin.version,
         "runtime": plugin.runtime,
         "providerKey": plugin.provider_key,
+        "compatibleEditions": plugin.compatible_editions,
+        "compatible": plugin.compatible,
         "capabilities": plugin.capabilities,
         "subscribedEvents": plugin.subscribed_events,
         "permissions": {
@@ -676,34 +739,191 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "available": plugin.available,
         "unavailableReason": plugin.unavailable_reason,
         "configurable": plugin.configurable,
-        "secretField": plugin.secret_field.as_ref().map(|field| json!({
-            "key": field.key,
-            "label": field.label,
-            "type": field.input_type,
-            "required": field.required,
-            "sensitive": field.sensitive,
-            "description": field.description,
-        })),
-        "configFields": plugin.config_fields.iter().map(|field| json!({
-            "key": field.key,
-            "label": field.label,
-            "type": field.input_type,
-            "required": field.required,
-            "sensitive": field.sensitive,
-            "description": field.description,
-            "multiple": field.multiple,
-            "optionsSource": field.options_source,
-            "defaultValue": field.default_value,
-            "minimum": field.minimum,
-            "maximum": field.maximum,
-            "options": field.options.iter().map(|option| json!({
-                "value": option.value,
-                "label": option.label,
-            })).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+        "secretField": secret_field,
+        "configFields": config_fields,
         "configValues": plugin.config_values,
         "configSource": plugin.config_source,
         "latestVersion": plugin.latest_version,
         "updateAvailable": plugin.update_available,
     })
+}
+
+fn plugin_store_error(
+    headers: &HeaderMap,
+    error: crate::application::plugin_store::PluginStoreError,
+) -> Response {
+    use crate::application::plugin_store::PluginStoreError;
+    match error {
+        PluginStoreError::InvalidSource => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件商店地址无效",
+        )
+        .into_response(),
+        PluginStoreError::TooManySources => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "最多可保存 10 个插件商店地址",
+        )
+        .into_response(),
+        PluginStoreError::StoreUnavailable => api_error(
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件商店客户端未初始化，请检查代理配置（LUX_PROXY_URL）后重试",
+        )
+        .into_response(),
+        PluginStoreError::UnsupportedPlatform => api_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::PluginUnavailable,
+            "当前系统架构暂无可用的插件安装包",
+        )
+        .into_response(),
+        PluginStoreError::InvalidCatalog => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件商店目录格式无效，请检查商店来源地址",
+        )
+        .into_response(),
+        PluginStoreError::PackageIntegrityMismatch => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件安装包 SHA-256 校验失败，可能下载不完整或源站文件已变更",
+        )
+        .into_response(),
+        PluginStoreError::InvalidPackage => api_error(
+            headers,
+            StatusCode::BAD_GATEWAY,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件安装包格式无效或与当前 Lux 插件运行时不兼容",
+        )
+        .into_response(),
+        PluginStoreError::Io(_) => api_error(
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            lux::ApiErrorCode::PluginUnavailable,
+            "插件安装包写入失败，请检查配置目录权限与可用空间",
+        )
+        .into_response(),
+        PluginStoreError::Http(http_error) => {
+            if http_error.is_timeout() {
+                api_error(
+                    headers,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    lux::ApiErrorCode::PluginUnavailable,
+                    "下载插件包或访问插件商店超时，请检查网络连接或配置代理",
+                )
+                .into_response()
+            } else if let Some(status) = http_error.status() {
+                let code = status.as_u16();
+                let message = if matches!(code, 401 | 403 | 404) {
+                    format!("插件商店返回 HTTP {code}，请检查商店来源地址或访问权限")
+                } else {
+                    format!("插件商店请求失败（HTTP {code}），请稍后重试")
+                };
+                api_error(
+                    headers,
+                    StatusCode::BAD_GATEWAY,
+                    lux::ApiErrorCode::PluginUnavailable,
+                    &message,
+                )
+                .into_response()
+            } else {
+                api_error(
+                    headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    lux::ApiErrorCode::PluginUnavailable,
+                    "无法连接到插件商店或下载源，请检查容器网络、DNS 或代理设置",
+                )
+                .into_response()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::plugin_store::PluginStoreError;
+    use axum::body::to_bytes;
+
+    async fn decode_response(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn plugin_store_error_maps_variants_to_specific_messages() {
+        let headers = HeaderMap::new();
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::StoreUnavailable),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "PLUGIN_UNAVAILABLE");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("LUX_PROXY_URL"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::PackageIntegrityMismatch),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("SHA-256"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::InvalidPackage),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("不兼容"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::UnsupportedPlatform),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("架构"))
+        );
+
+        let (status, body) = decode_response(plugin_error(
+            &headers,
+            PluginServiceError::Store(PluginStoreError::Io(std::io::Error::other("disk full"))),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("写入失败"))
+        );
+    }
 }

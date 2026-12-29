@@ -315,4 +315,57 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(dialog?.textContent).toContain("健康：未知");
     expect(dialog?.querySelector(".lux-admin-plugin-health-pill.is-idle")).not.toBeNull();
   });
+
+  it("renders edition compatibility badges and disables install for incompatible plugins", () => {
+    const onInstall = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <PluginCard
+            plugin={makeV2Plugin({
+              id: "org.lux.hexgate-only",
+              name: "融合版专用插件",
+              installed: false,
+              enabled: false,
+              compatibleEditions: ["lux-hexgate"],
+              compatible: false,
+              status: "INCOMPATIBLE",
+              unavailableReason: "INCOMPATIBLE_EDITION",
+              requiresPermissionApproval: false,
+            })}
+            installing={false}
+            installedManagement={false}
+            toggling={false}
+            uninstalling={false}
+            updating={false}
+            onInstall={onInstall}
+            onToggleEnabled={vi.fn()}
+            onUninstall={vi.fn()}
+            onUpdate={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    const badge = container.querySelector<HTMLElement>(".lux-admin-plugin-edition-badge");
+    expect(badge?.textContent).toBe("仅融合版");
+    expect(badge?.classList.contains("is-hexgate")).toBe(true);
+
+    const incompatibleButton = container.querySelector<HTMLButtonElement>(
+      ".lux-admin-plugin-install-status.is-incompatible",
+    );
+    expect(incompatibleButton).not.toBeNull();
+    expect(incompatibleButton?.disabled).toBe(true);
+    expect(incompatibleButton?.textContent?.trim()).toBe("当前版本不适用");
+    act(() => {
+      incompatibleButton?.click();
+    });
+    expect(onInstall).not.toHaveBeenCalled();
+  });
 });

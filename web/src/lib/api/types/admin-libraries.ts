@@ -68,6 +68,8 @@ export type AdminPlugin = {
   apiVersion?: number;
   version?: string | null;
   runtime?: string | null;
+  compatibleEditions?: string[];
+  compatible?: boolean;
   capabilities?: string[];
   subscribedEvents?: string[];
   permissions?: {

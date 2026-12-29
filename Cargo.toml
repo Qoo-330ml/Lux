@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/lux-plugin-protocol",
+    "crates/lux-plugin-supervisor",
     "crates/lux-plugin-cli",
 ]
 
@@ -33,6 +34,7 @@ hmac = "0.12"
 http-body = "1"
 libc = "0.2"
 lux-plugin-protocol = { path = "crates/lux-plugin-protocol" }
+lux-plugin-supervisor = { path = "crates/lux-plugin-supervisor" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 imageproc = "0.25"
 md-5 = "0.11"

@@ -57,7 +57,17 @@ impl PluginService {
             .with_proxy_bypass(proxy_bypass)
             .with_host_rpc_handler(host_api_handler);
         let danmaku_call_timeout = Duration::from_secs(60).max(supervisor.call_timeout());
-        let store = PluginStore::new(config_dir.clone(), proxy_url).ok();
+        let store = match PluginStore::new(config_dir.clone(), proxy_url.clone()) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    proxy_configured = proxy_url.is_some(),
+                    "failed to initialize plugin store client; remote plugin store will be unavailable"
+                );
+                None
+            }
+        };
         Self {
             database,
             config_dir: config_dir.clone(),
@@ -80,6 +90,10 @@ impl PluginService {
             task_tracker,
             event_dispatch_semaphore: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub fn current_edition(&self) -> &'static str {
+        LUX_EDITION_STANDARD
     }
 
     pub(crate) fn provider_cache(&self) -> ProviderResponseCache {

@@ -42,24 +42,25 @@ use crate::{
             DanmakuMatchStatus, DanmakuSearchResult, DanmakuSearchRpcRequest,
             EMBY_MIGRATION_CAPABILITY, EVENT_DISPATCH_METHOD, EventDispatchRpcRequest,
             IP_LOCATION_CAPABILITY, IpLocationRpcRequest, IpLocationRpcResult,
-            LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD, LoginBackgroundRpcResult,
-            MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
-            MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
-            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_API_VERSION,
-            PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
-            PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
-            PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU,
-            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
-            PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
-            PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption, PluginEmbyRouteRequest,
-            PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY,
-            STRM_RESOLVE_METHOD, SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD,
-            SUBTITLE_SEARCH_CAPABILITY, SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest,
-            StrmResolveRpcResult, StrmResolveStatus, SubtitleDownloadRpcRequest,
-            SubtitleDownloadRpcResult, SubtitleSearchRpcRequest, SubtitleSearchRpcResult,
-            TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, TaskCancelRpcRequest,
-            TaskCancelRpcResult, TaskRunRpcRequest, declares_danmaku_manual_match,
-            is_plugin_custom_task_type, is_valid_login_background_asset_id,
+            LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD, LUX_EDITION_STANDARD,
+            LoginBackgroundRpcResult, MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY,
+            METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult, MediaProbeRpcStreamType,
+            NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD, NotificationSendRpcResult,
+            PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_MEDIA,
+            PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
+            PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
+            PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION,
+            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
+            PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption,
+            PluginEmbyRouteRequest, PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY,
+            STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD, SUBTITLE_DOWNLOAD_CAPABILITY,
+            SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_CAPABILITY, SUBTITLE_SEARCH_METHOD,
+            StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
+            SubtitleDownloadRpcRequest, SubtitleDownloadRpcResult, SubtitleSearchRpcRequest,
+            SubtitleSearchRpcResult, TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY,
+            TaskCancelRpcRequest, TaskCancelRpcResult, TaskRunRpcRequest,
+            declares_danmaku_manual_match, is_plugin_custom_task_type,
+            is_valid_login_background_asset_id,
         },
         plugin_runtime::{
             DiscoveredPlugin, PluginCatalog, PluginHealthReport, PluginLogEntry,
@@ -477,6 +478,7 @@ pub struct PluginEmbyRouteTarget {
 
 #[derive(Debug)]
 pub struct PluginPage {
+    pub edition: String,
     pub plugins: Vec<PluginView>,
     pub total: i64,
     pub offset: i64,
@@ -518,6 +520,8 @@ pub struct PluginView {
     pub version: Option<String>,
     pub runtime: Option<String>,
     pub provider_key: Option<String>,
+    pub compatible_editions: Vec<String>,
+    pub compatible: bool,
     pub capabilities: Vec<String>,
     pub subscribed_events: Vec<String>,
     pub declared_network_permissions: Vec<String>,
@@ -556,6 +560,11 @@ pub enum PluginServiceError {
     InvalidConfig,
     /// Enabling this plugin requires explicit admin confirmation of its declared `permissions.hostApi`.
     PermissionApprovalRequired(Vec<String>),
+    IncompatibleEdition {
+        plugin_id: String,
+        current_edition: String,
+        required_editions: Vec<String>,
+    },
     NoUpdate,
     InvalidResponse,
     ImageAsset(LoginBackgroundAssetError),
@@ -587,6 +596,15 @@ impl fmt::Display for PluginServiceError {
                 "explicit admin approval is required for hostApi permissions: {}",
                 required.join(", ")
             ),
+            Self::IncompatibleEdition {
+                plugin_id,
+                current_edition,
+                required_editions,
+            } => write!(
+                formatter,
+                "plugin {plugin_id} is incompatible with edition {current_edition} (requires {})",
+                required_editions.join(", ")
+            ),
             Self::NoUpdate => formatter.write_str("plugin is already up to date"),
             Self::InvalidResponse => formatter.write_str("plugin returned an invalid response"),
             Self::ImageAsset(error) => error.fmt(formatter),
@@ -612,6 +630,7 @@ impl std::error::Error for PluginServiceError {
             | Self::InvalidRequest(_)
             | Self::InvalidConfig
             | Self::PermissionApprovalRequired(_)
+            | Self::IncompatibleEdition { .. }
             | Self::NoUpdate
             | Self::InvalidResponse => None,
         }

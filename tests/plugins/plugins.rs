@@ -1205,3 +1205,129 @@ async fn emby_route_plugin_is_only_exposed_when_installed_and_enabled()
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn standard_edition_lists_compatibility_and_rejects_hexgate_only_plugin_install()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = temp_dir.path().join("config");
+    let hexgate_only_dir = config_dir.join("plugins/org.lux.hexgate-only");
+    let standard_only_dir = config_dir.join("plugins/org.lux.standard-only");
+    fs::create_dir_all(hexgate_only_dir.join("binaries"))?;
+    fs::create_dir_all(standard_only_dir.join("binaries"))?;
+    fs::write(hexgate_only_dir.join("binaries/plugin"), b"plugin")?;
+    fs::write(standard_only_dir.join("binaries/plugin"), b"plugin")?;
+    fs::write(
+        hexgate_only_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "formatVersion": 2,
+            "id": "org.lux.hexgate-only",
+            "name": "Hexgate Only",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "transport": "uds-http",
+                "entrypoint": "binaries/plugin"
+            },
+            "type": "ip_location",
+            "category": "NETWORK",
+            "compatibleEditions": ["lux-hexgate"],
+            "capabilities": ["ip.location"]
+        }))?,
+    )?;
+    fs::write(
+        standard_only_dir.join("manifest.json"),
+        serde_json::to_vec(&json!({
+            "formatVersion": 2,
+            "id": "org.lux.standard-only",
+            "name": "Standard Only",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "transport": "uds-http",
+                "entrypoint": "binaries/plugin"
+            },
+            "type": "ip_location",
+            "category": "NETWORK",
+            "compatibleEditions": ["lux"],
+            "capabilities": ["ip.location"]
+        }))?,
+    )?;
+    // Configure an empty custom store source so tests stay offline and deterministic.
+    fs::write(
+        config_dir.join("plugin-store.json"),
+        serde_json::to_vec(&json!({ "sources": [] }))?,
+    )?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir,
+    };
+    let (base_url, server) = start_server(config).await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let (cookies, csrf) = admin_session(&client, &base_url).await?;
+
+    let list_response = client
+        .get(format!(
+            "{base_url}/api/v1/admin/plugins?page=1&pageSize=50"
+        ))
+        .header(COOKIE, &cookies)
+        .send()
+        .await?;
+    assert_eq!(list_response.status(), reqwest::StatusCode::OK);
+    let list_body: Value = list_response.json().await?;
+    assert_eq!(list_body["edition"], "lux");
+    let plugins = list_body["plugins"]
+        .as_array()
+        .expect("plugins array should exist");
+    let hexgate_only = plugins
+        .iter()
+        .find(|entry| entry["id"] == "org.lux.hexgate-only")
+        .expect("hexgate-only plugin should be listed");
+    assert_eq!(hexgate_only["compatible"], false);
+    assert_eq!(hexgate_only["compatibleEditions"], json!(["lux-hexgate"]));
+    assert_eq!(hexgate_only["status"], "INCOMPATIBLE");
+    assert_eq!(hexgate_only["unavailableReason"], "INCOMPATIBLE_EDITION");
+
+    let standard_only = plugins
+        .iter()
+        .find(|entry| entry["id"] == "org.lux.standard-only")
+        .expect("standard-only plugin should be listed");
+    assert_eq!(standard_only["compatible"], true);
+    assert_eq!(standard_only["compatibleEditions"], json!(["lux"]));
+    assert_eq!(standard_only["status"], "AVAILABLE");
+
+    let rejected = client
+        .post(format!(
+            "{base_url}/api/v1/admin/plugins/org.lux.hexgate-only/install"
+        ))
+        .header(COOKIE, &cookies)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    let rejected_body: Value = rejected.json().await?;
+    assert!(
+        rejected_body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("融合版"))
+    );
+
+    let accepted = client
+        .post(format!(
+            "{base_url}/api/v1/admin/plugins/org.lux.standard-only/install"
+        ))
+        .header(COOKIE, &cookies)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(accepted.status(), reqwest::StatusCode::CREATED);
+
+    server.abort();
+    Ok(())
+}

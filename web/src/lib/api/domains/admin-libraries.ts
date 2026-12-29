@@ -128,7 +128,7 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
   }
 
   adminPlugins() {
-    return this.request<{ plugins?: AdminPlugin[]; total?: number; page?: number; pageSize?: number }>(
+    return this.request<{ edition?: string; plugins?: AdminPlugin[]; total?: number; page?: number; pageSize?: number }>(
       "/api/v1/admin/plugins?page=1&pageSize=50",
     );
   }
@@ -145,7 +145,7 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
   }
 
   adminInstalledPlugins() {
-    return this.request<{ plugins?: AdminPlugin[]; total?: number; page?: number; pageSize?: number }>(
+    return this.request<{ edition?: string; plugins?: AdminPlugin[]; total?: number; page?: number; pageSize?: number }>(
       "/api/v1/admin/plugins/installed?page=1&pageSize=50",
     );
   }

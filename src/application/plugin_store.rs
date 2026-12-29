@@ -14,6 +14,11 @@ use tokio::fs;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::application::plugin_protocol::{
+    PLUGIN_CATEGORY_DOWNLOADER, PLUGIN_CATEGORY_SOURCE, PLUGIN_CATEGORY_STORAGE,
+    PLUGIN_FORMAT_VERSION_V2, PLUGIN_TYPE_VFS_DOWNLOADER, PLUGIN_TYPE_VFS_SOURCE,
+    PLUGIN_TYPE_VFS_STORAGE, editions_support,
+};
 use crate::network::client_builder_from_env_or;
 
 pub const DEFAULT_PLUGIN_STORE_URL: &str = "https://github.com/Qoo-330ml/Lux-plugins";
@@ -24,11 +29,16 @@ const MAX_STORE_URL_LENGTH: usize = 2048;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PLUGIN_COUNT: usize = 100;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PACKAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct PluginStoreIndex {
     #[serde(rename = "formatVersion", alias = "format_version")]
     pub format_version: u32,
+    #[serde(default, rename = "hexgateRegistry", alias = "hexgate_registry")]
+    pub hexgate_registry: Option<String>,
     pub plugins: Vec<PluginStoreEntry>,
 }
 
@@ -48,13 +58,21 @@ pub struct PluginStoreEntry {
     #[serde(default)]
     pub description: String,
     pub category: String,
+    #[serde(default, rename = "type")]
+    pub plugin_type: String,
     pub version: String,
     #[serde(default)]
     pub runtime: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default, rename = "manifestUrl", alias = "manifest_url")]
+    pub manifest_url: Option<String>,
     #[serde(default, rename = "providerKey", alias = "provider_key")]
     pub provider_key: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default, rename = "compatibleEditions", alias = "compatible_editions")]
+    pub compatible_editions: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -65,12 +83,38 @@ pub struct PluginStoreEntry {
     pub sha256: String,
 }
 
+impl PluginStoreEntry {
+    pub fn supports_edition(&self, edition: &str) -> bool {
+        editions_support(&self.compatible_editions, edition)
+    }
+
+    /// Returns `true` when this store entry represents a Hexgate VFS plugin (`vfs_storage`,
+    /// `vfs_source`, or `vfs_downloader`) managed by `hexgate-server`'s plugin host rather than
+    /// Lux's `PluginService`.
+    pub fn is_hexgate_vfs(&self) -> bool {
+        let plugin_type = self.plugin_type.trim();
+        let category = self.category.trim();
+        let id = self.id.trim();
+        plugin_type.eq_ignore_ascii_case(PLUGIN_TYPE_VFS_STORAGE)
+            || plugin_type.eq_ignore_ascii_case(PLUGIN_TYPE_VFS_SOURCE)
+            || plugin_type.eq_ignore_ascii_case(PLUGIN_TYPE_VFS_DOWNLOADER)
+            || category.eq_ignore_ascii_case(PLUGIN_CATEGORY_STORAGE)
+            || category.eq_ignore_ascii_case(PLUGIN_CATEGORY_SOURCE)
+            || category.eq_ignore_ascii_case(PLUGIN_CATEGORY_DOWNLOADER)
+            || id
+                .get(..12)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("org.hexgate."))
+    }
+}
+
 #[derive(Debug)]
 pub enum PluginStoreError {
+    StoreUnavailable,
     InvalidSource,
     TooManySources,
     InvalidCatalog,
     InvalidPackage,
+    PackageIntegrityMismatch,
     UnsupportedPlatform,
     Http(reqwest::Error),
     Io(std::io::Error),
@@ -79,15 +123,19 @@ pub enum PluginStoreError {
 impl fmt::Display for PluginStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::StoreUnavailable => formatter.write_str("plugin store client is unavailable"),
             Self::InvalidSource => formatter.write_str("plugin store source is invalid"),
             Self::TooManySources => formatter.write_str("too many plugin store sources"),
             Self::InvalidCatalog => formatter.write_str("plugin store catalog is invalid"),
             Self::InvalidPackage => formatter.write_str("plugin package is invalid"),
+            Self::PackageIntegrityMismatch => {
+                formatter.write_str("plugin package SHA-256 checksum mismatch")
+            }
             Self::UnsupportedPlatform => {
                 formatter.write_str("plugin package is unavailable for this platform")
             }
-            Self::Http(_) => formatter.write_str("plugin store request failed"),
-            Self::Io(_) => formatter.write_str("plugin store file operation failed"),
+            Self::Http(error) => write!(formatter, "plugin store request failed: {error}"),
+            Self::Io(error) => write!(formatter, "plugin store file operation failed: {error}"),
         }
     }
 }
@@ -97,10 +145,12 @@ impl std::error::Error for PluginStoreError {
         match self {
             Self::Http(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::InvalidSource
+            Self::StoreUnavailable
+            | Self::InvalidSource
             | Self::TooManySources
             | Self::InvalidCatalog
             | Self::InvalidPackage
+            | Self::PackageIntegrityMismatch
             | Self::UnsupportedPlatform => None,
         }
     }
@@ -116,8 +166,7 @@ impl PluginStore {
     pub fn new(config_dir: PathBuf, proxy_url: Option<String>) -> Result<Self, PluginStoreError> {
         let client = client_builder_from_env_or(proxy_url.as_deref())
             .map_err(|_| PluginStoreError::InvalidSource)?
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
             .user_agent("Lux plugin store")
             .build()
             .map_err(PluginStoreError::Http)?;
@@ -215,25 +264,54 @@ impl PluginStore {
 
     async fn fetch_catalog_from(&self, source: &str) -> Result<PluginStoreIndex, PluginStoreError> {
         let catalog_url = catalog_url(source)?;
+        let safe_url = sanitize_url_for_log(catalog_url.as_str());
         let response = self
             .client
             .get(catalog_url.clone())
+            .timeout(CATALOG_REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(PluginStoreError::Http)?
+            .map_err(|error| {
+                tracing::warn!(
+                    url = %safe_url,
+                    is_timeout = error.is_timeout(),
+                    is_connect = error.is_connect(),
+                    %error,
+                    "plugin store catalog HTTP request failed"
+                );
+                PluginStoreError::Http(error)
+            })?
             .error_for_status()
-            .map_err(PluginStoreError::Http)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    url = %safe_url,
+                    status = error.status().map(|s| s.as_u16()),
+                    %error,
+                    "plugin store catalog returned non-success HTTP status"
+                );
+                PluginStoreError::Http(error)
+            })?;
         if response
             .content_length()
             .is_some_and(|length| length > MAX_INDEX_BYTES as u64)
         {
+            tracing::warn!(
+                url = %safe_url,
+                content_length = response.content_length(),
+                max_bytes = MAX_INDEX_BYTES,
+                "plugin store catalog exceeds maximum size"
+            );
             return Err(PluginStoreError::InvalidCatalog);
         }
         let bytes =
             read_limited_body(response, MAX_INDEX_BYTES, PluginStoreError::InvalidCatalog).await?;
-        let mut index: PluginStoreIndex =
-            serde_json::from_slice(&bytes).map_err(|_| PluginStoreError::InvalidCatalog)?;
-        validate_catalog(&mut index, &catalog_url)?;
+        let mut index: PluginStoreIndex = serde_json::from_slice(&bytes).map_err(|error| {
+            tracing::warn!(url = %safe_url, %error, "plugin store catalog JSON parse failed");
+            PluginStoreError::InvalidCatalog
+        })?;
+        validate_catalog(&mut index, &catalog_url).inspect_err(|error| {
+            tracing::warn!(url = %safe_url, %error, "plugin store catalog validation failed");
+        })?;
         Ok(index)
     }
 
@@ -241,19 +319,59 @@ impl PluginStore {
         &self,
         entry: &PluginStoreEntry,
     ) -> Result<PathBuf, PluginStoreError> {
-        let (package_url, expected) = select_package(entry)?;
+        let (package_url, expected) = select_package(entry).inspect_err(|_| {
+            let (platform, arch) = current_platform_and_arch();
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                platform,
+                arch,
+                "plugin store entry has no package for current platform"
+            );
+        })?;
+        let safe_url = sanitize_url_for_log(package_url);
         let response = self
             .client
             .get(package_url)
+            .timeout(PACKAGE_DOWNLOAD_TIMEOUT)
             .send()
             .await
-            .map_err(PluginStoreError::Http)?
+            .map_err(|error| {
+                tracing::warn!(
+                    plugin_id = %entry.id,
+                    version = %entry.version,
+                    url = %safe_url,
+                    is_timeout = error.is_timeout(),
+                    is_connect = error.is_connect(),
+                    %error,
+                    "plugin package download HTTP request failed"
+                );
+                PluginStoreError::Http(error)
+            })?
             .error_for_status()
-            .map_err(PluginStoreError::Http)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    plugin_id = %entry.id,
+                    version = %entry.version,
+                    url = %safe_url,
+                    status = error.status().map(|s| s.as_u16()),
+                    %error,
+                    "plugin package download returned non-success HTTP status"
+                );
+                PluginStoreError::Http(error)
+            })?;
         if response
             .content_length()
             .is_some_and(|length| length > MAX_PACKAGE_BYTES as u64)
         {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                url = %safe_url,
+                content_length = response.content_length(),
+                max_bytes = MAX_PACKAGE_BYTES,
+                "plugin package exceeds maximum allowed size"
+            );
             return Err(PluginStoreError::InvalidPackage);
         }
         let bytes = read_limited_body(
@@ -261,17 +379,38 @@ impl PluginStore {
             MAX_PACKAGE_BYTES,
             PluginStoreError::InvalidPackage,
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                url = %safe_url,
+                %error,
+                "plugin package body download failed"
+            );
+        })?;
         let expected = expected.to_ascii_lowercase();
         let temporary = self
             .config_dir
             .join(format!(".lux-plugin-{}.zip", Uuid::now_v7()));
         let bytes = bytes.to_vec();
         let path = temporary.clone();
+        let plugin_id_for_log = entry.id.clone();
+        let version_for_log = entry.version.clone();
+        let safe_url_for_log = safe_url.clone();
         let result = match tokio::task::spawn_blocking(move || {
             let actual = format!("{:x}", Sha256::digest(&bytes));
             if actual != expected {
-                return Err(PluginStoreError::InvalidPackage);
+                tracing::warn!(
+                    plugin_id = %plugin_id_for_log,
+                    version = %version_for_log,
+                    url = %safe_url_for_log,
+                    expected_sha256 = %expected,
+                    actual_sha256 = %actual,
+                    bytes = bytes.len(),
+                    "plugin package SHA-256 checksum mismatch"
+                );
+                return Err(PluginStoreError::PackageIntegrityMismatch);
             }
             let mut file = std::fs::OpenOptions::new()
                 .create_new(true)
@@ -295,6 +434,15 @@ impl PluginStore {
         match result {
             Ok(path) => Ok(path),
             Err(error) => {
+                if matches!(error, PluginStoreError::Io(_)) {
+                    tracing::warn!(
+                        plugin_id = %entry.id,
+                        version = %entry.version,
+                        path = %temporary.display(),
+                        %error,
+                        "failed to write downloaded plugin archive to disk"
+                    );
+                }
                 let _ = fs::remove_file(&temporary).await;
                 Err(error)
             }
@@ -307,6 +455,19 @@ impl PluginStore {
         let base = catalog_url(DEFAULT_PLUGIN_STORE_URL)?;
         validate_catalog(&mut index, &base)?;
         Ok(index)
+    }
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => raw.split(['?', '#']).next().unwrap_or(raw).to_owned(),
     }
 }
 
@@ -331,10 +492,14 @@ pub(crate) fn merge_catalogs(
 ) -> PluginStoreIndex {
     let mut merged = PluginStoreIndex {
         format_version: 1,
+        hexgate_registry: None,
         plugins: Vec::new(),
     };
     let mut positions = HashMap::new();
     for catalog in catalogs {
+        if merged.hexgate_registry.is_none() {
+            merged.hexgate_registry = catalog.hexgate_registry;
+        }
         for entry in catalog.plugins {
             if let Some(position) = positions.get(&entry.id).copied() {
                 let current: &mut PluginStoreEntry = &mut merged.plugins[position];
@@ -563,8 +728,29 @@ fn validate_catalog(
     index: &mut PluginStoreIndex,
     catalog_url: &Url,
 ) -> Result<(), PluginStoreError> {
-    if index.format_version != 1 || index.plugins.len() > MAX_PLUGIN_COUNT {
+    if !matches!(index.format_version, 1 | PLUGIN_FORMAT_VERSION_V2)
+        || index.plugins.len() > MAX_PLUGIN_COUNT
+    {
         return Err(PluginStoreError::InvalidCatalog);
+    }
+    if let Some(raw_registry) = index.hexgate_registry.as_deref() {
+        let trimmed = raw_registry.trim();
+        if trimmed.is_empty() {
+            index.hexgate_registry = None;
+        } else {
+            let registry_url = catalog_url
+                .join(trimmed)
+                .map_err(|_| PluginStoreError::InvalidCatalog)?;
+            if registry_url.scheme() != "https"
+                || registry_url.host_str().is_none()
+                || !registry_url.username().is_empty()
+                || registry_url.password().is_some()
+                || registry_url.fragment().is_some()
+            {
+                return Err(PluginStoreError::InvalidCatalog);
+            }
+            index.hexgate_registry = Some(registry_url.to_string());
+        }
     }
     let mut ids = std::collections::HashSet::new();
     for entry in &mut index.plugins {
@@ -587,6 +773,19 @@ fn validate_catalog(
                     || alias.chars().any(|character| {
                         !(character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
                     })
+            })
+        {
+            return Err(PluginStoreError::InvalidCatalog);
+        }
+        let mut seen_editions = HashSet::new();
+        if entry.compatible_editions.len() > 8
+            || entry.compatible_editions.iter().any(|edition| {
+                edition.is_empty()
+                    || edition.len() > 32
+                    || edition.chars().any(|character| {
+                        !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+                    })
+                    || !seen_editions.insert(edition.as_str())
             })
         {
             return Err(PluginStoreError::InvalidCatalog);
@@ -655,14 +854,15 @@ fn validate_catalog(
 const DEFAULT_PLUGIN_INDEX_JSON: &str = r#"
 {
   "formatVersion": 1,
+  "hexgateRegistry": "hexgate/registry.json",
   "plugins": [
-    {"id":"org.lux.tmdb","name":"TMDb 元数据插件","description":"从 TMDb 提供 Emby 风格电影、剧集和图片元数据。","category":"SCRAPER","version":"0.1.9","runtime":"process","providerKey":"tmdb","aliases":["tmdb"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.9-linux-aarch64.zip","sha256":"32a98a8ba96f5c899ef81af986289c0980007bb795782b90be1793e99b980852"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.9-linux-x86_64.zip","sha256":"a77fb201146ed4e4b97ab49e3b3cfed49981463a80bde0f75a1491096253977b"}]},
-    {"id":"org.lux.douban","name":"豆瓣元数据插件","description":"从豆瓣提供电影、剧集、图片、人物和预告片元数据。公开搜索无需配置；详情接口可配置豆瓣客户端凭据。","category":"SCRAPER","version":"0.1.4","runtime":"process","providerKey":"douban","aliases":["douban"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-aarch64.zip","sha256":"315338dda5aff1976a89df028a1885f90240950987c3f923dc30273e7bcbcedf"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-x86_64.zip","sha256":"7ee8143b12d6c5f78c1307906cb187f63c27e7dd5b332271cd0ab31a177fe467"}]},
-    {"id":"org.lux.strm-media-info","name":"strm媒体信息提取","description":"使用 ffprobe 提取媒体信息，并使用 ffmpeg 生成同时作为海报和缩略图的 STRM 截图。","category":"MEDIA","version":"0.2.0","runtime":"process","capabilities":["media.probe"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.strm-media-info-0.2.0-linux-aarch64.zip","sha256":"22977b5f23ab94c22c4e5be83888099f03079570e6b4953e5aea238735fabf82"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.strm-media-info-0.2.0-linux-x86_64.zip","sha256":"65411be32c8566a511d21a02ebd54e326f79f1225750d496fcae85c1302bc50c"}]},
-    {"id":"org.lux.ip-hiofd","name":"IP归属地查询增强","description":"通过 Hiofd 查询公网 IP 的归属地信息。","category":"NETWORK","version":"0.1.0","runtime":"process","capabilities":["ip.location"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.ip-hiofd-0.1.0-linux-aarch64.zip","sha256":"f2e93e49e9b3507cd400720fe0a6480e16e146a1fd15abf945ba861a53255db9"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.ip-hiofd-0.1.0-linux-x86_64.zip","sha256":"d734697e3fafa490a1ade0698f2d1ca74d93d894d3ac23d3098564046bfdaab6"}]},
-    {"id":"org.lux.qoo-ip138","name":"ip138 IP归属地查询","description":"通过 ipshudi.com 查询公网 IP 的归属地信息。","category":"NETWORK","version":"0.1.0","runtime":"process","capabilities":["ip.location"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.qoo-ip138-0.1.0-linux-aarch64.zip","sha256":"8b7879c4d6e82b823f476f8672b878b3aa127ab76c164492317a23a243632bd7"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.qoo-ip138-0.1.0-linux-x86_64.zip","sha256":"9423cfd53247ba55b6ec64fdbc0d9066ae73599c0fd35df8bf609446ca4a971f"}]},
-    {"id":"org.lux.intro-outro-detector","name":"片头片尾检测","description":"使用带位误差容忍、对齐和跨分集共识的有界 Chromaprint 指纹识别共同片头和片尾。","category":"MEDIA","version":"0.2.0","runtime":"process","capabilities":["chapters.detect"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.intro-outro-detector-0.2.0-linux-aarch64.zip","sha256":"f158f0b933ce16e8f90d955d3cf98703333397b93dfb588154d1b5ec53539a9d"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.intro-outro-detector-0.2.0-linux-x86_64.zip","sha256":"d7889aebe26835d95de420a5ed2108642a21cfee58a3c293ea92b3b08247207e"}]},
-    {"id":"org.lux.theintrodb-chapter-source","name":"TheIntroDB 片头片尾章节源","description":"从 TheIntroDB 查询已标注的片头和片尾，并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。","category":"MEDIA","version":"0.1.0","runtime":"process","capabilities":["chapters.lookup"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-4/org.lux.theintrodb-chapter-source-0.1.0-linux-aarch64.zip","sha256":"3bda092043eac413df3796c6f8b874a373bbbe5bb91eb4b427a092b6b3ae1b77"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-4/org.lux.theintrodb-chapter-source-0.1.0-linux-x86_64.zip","sha256":"3d78ac2238f690ee928e2f534daba350d47266a5c7121de247777271e4696e4a"}]}
+    {"id":"org.lux.tmdb","name":"TMDb 元数据插件","description":"从 TMDb 提供 Emby 风格电影、剧集和图片元数据。","category":"SCRAPER","version":"0.1.14","runtime":"process","providerKey":"tmdb","aliases":["tmdb"],"compatibleEditions":["lux","lux-hexgate"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.14-linux-aarch64.zip","sha256":"7a73456f22c5a586c3735138390a7dc962c30c1b72f9b04210afac79c72c732e"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/org.lux.tmdb-0.1.14-linux-x86_64.zip","sha256":"549363f591cf4618a9b79a3c9d3e4a3c31ae9abfe3a83b462fc50df424458443"}]},
+    {"id":"org.lux.douban","name":"豆瓣元数据插件","description":"从豆瓣提供电影、剧集、图片、人物和预告片元数据。公开搜索无需配置；详情接口可配置豆瓣客户端凭据。","category":"SCRAPER","version":"0.1.4","runtime":"process","providerKey":"douban","aliases":["douban"],"compatibleEditions":["lux","lux-hexgate"],"capabilities":["metadata.search","metadata.get","metadata.bundle","metadata.images","metadata.credits","metadata.externalIds","metadata.trailers"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-aarch64.zip","sha256":"315338dda5aff1976a89df028a1885f90240950987c3f923dc30273e7bcbcedf"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.douban/org.lux.douban-0.1.4-linux-x86_64.zip","sha256":"7ee8143b12d6c5f78c1307906cb187f63c27e7dd5b332271cd0ab31a177fe467"}]},
+    {"id":"org.lux.strm-media-info","name":"strm媒体信息提取","description":"使用 ffprobe 提取媒体信息，并使用 ffmpeg 生成同时作为海报和缩略图的 STRM 截图。","category":"MEDIA","version":"0.2.0","runtime":"process","compatibleEditions":["lux"],"capabilities":["media.probe"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.strm-media-info-0.2.0-linux-aarch64.zip","sha256":"22977b5f23ab94c22c4e5be83888099f03079570e6b4953e5aea238735fabf82"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.strm-media-info-0.2.0-linux-x86_64.zip","sha256":"65411be32c8566a511d21a02ebd54e326f79f1225750d496fcae85c1302bc50c"}]},
+    {"id":"org.lux.ip-hiofd","name":"IP归属地查询增强","description":"通过 Hiofd 查询公网 IP 的归属地信息。","category":"NETWORK","version":"0.1.0","runtime":"process","compatibleEditions":["lux","lux-hexgate"],"capabilities":["ip.location"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.ip-hiofd-0.1.0-linux-aarch64.zip","sha256":"f2e93e49e9b3507cd400720fe0a6480e16e146a1fd15abf945ba861a53255db9"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.ip-hiofd-0.1.0-linux-x86_64.zip","sha256":"d734697e3fafa490a1ade0698f2d1ca74d93d894d3ac23d3098564046bfdaab6"}]},
+    {"id":"org.lux.qoo-ip138","name":"ip138 IP归属地查询","description":"通过 ipshudi.com 查询公网 IP 的归属地信息。","category":"NETWORK","version":"0.1.0","runtime":"process","compatibleEditions":["lux","lux-hexgate"],"capabilities":["ip.location"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.qoo-ip138-0.1.0-linux-aarch64.zip","sha256":"8b7879c4d6e82b823f476f8672b878b3aa127ab76c164492317a23a243632bd7"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.qoo-ip138-0.1.0-linux-x86_64.zip","sha256":"9423cfd53247ba55b6ec64fdbc0d9066ae73599c0fd35df8bf609446ca4a971f"}]},
+    {"id":"org.lux.intro-outro-detector","name":"片头片尾检测","description":"使用带位误差容忍、对齐和跨分集共识的有界 Chromaprint 指纹识别共同片头和片尾。","category":"MEDIA","version":"0.2.0","runtime":"process","compatibleEditions":["lux"],"capabilities":["chapters.detect"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.intro-outro-detector-0.2.0-linux-aarch64.zip","sha256":"f158f0b933ce16e8f90d955d3cf98703333397b93dfb588154d1b5ec53539a9d"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-3/org.lux.intro-outro-detector-0.2.0-linux-x86_64.zip","sha256":"d7889aebe26835d95de420a5ed2108642a21cfee58a3c293ea92b3b08247207e"}]},
+    {"id":"org.lux.theintrodb-chapter-source","name":"TheIntroDB 片头片尾章节源","description":"从 TheIntroDB 查询已标注的片头和片尾，并保存为 Lux 特殊章节；不读取视频、不运行 ffmpeg。","category":"MEDIA","version":"0.1.0","runtime":"process","compatibleEditions":["lux","lux-hexgate"],"capabilities":["chapters.lookup"],"packages":[{"platform":"linux","arch":"aarch64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-4/org.lux.theintrodb-chapter-source-0.1.0-linux-aarch64.zip","sha256":"3bda092043eac413df3796c6f8b874a373bbbe5bb91eb4b427a092b6b3ae1b77"},{"platform":"linux","arch":"x86_64","url":"https://github.com/Qoo-330ml/Lux-plugins/releases/download/build-4/org.lux.theintrodb-chapter-source-0.1.0-linux-x86_64.zip","sha256":"3d78ac2238f690ee928e2f534daba350d47266a5c7121de247777271e4696e4a"}]}
   ]
 }
 "#;
@@ -677,10 +877,14 @@ mod tests {
             name: format!("Plugin {id}"),
             description: String::new(),
             category: "UTILITY".to_owned(),
+            plugin_type: String::new(),
             version: version.to_owned(),
             runtime: "process".to_owned(),
+            transport: String::new(),
+            manifest_url: None,
             provider_key: None,
             aliases: Vec::new(),
+            compatible_editions: Vec::new(),
             capabilities: Vec::new(),
             packages: Vec::new(),
             package_url: String::new(),
@@ -714,15 +918,20 @@ mod tests {
     fn validates_catalog_entries_and_resolves_relative_packages() {
         let mut index = PluginStoreIndex {
             format_version: 1,
+            hexgate_registry: Some("hexgate/registry.json".to_owned()),
             plugins: vec![PluginStoreEntry {
                 id: "org.lux.example".to_owned(),
                 name: "Example".to_owned(),
                 description: String::new(),
                 category: "UTILITY".to_owned(),
+                plugin_type: String::new(),
                 version: "1.0.0".to_owned(),
                 runtime: "process".to_owned(),
+                transport: "uds-http".to_owned(),
+                manifest_url: None,
                 provider_key: None,
                 aliases: Vec::new(),
+                compatible_editions: vec!["lux".to_owned()],
                 capabilities: Vec::new(),
                 packages: Vec::new(),
                 package_url: "packages/example.zip".to_owned(),
@@ -734,6 +943,12 @@ mod tests {
             &Url::parse("https://example.com/store/index.json").expect("base URL"),
         )
         .expect("valid catalog");
+        assert_eq!(
+            index.hexgate_registry.as_deref(),
+            Some("https://example.com/store/hexgate/registry.json")
+        );
+        assert!(index.plugins[0].supports_edition("lux"));
+        assert!(!index.plugins[0].supports_edition("lux-hexgate"));
         assert_eq!(
             index.plugins[0].package_url,
             "https://example.com/store/packages/example.zip"
@@ -747,7 +962,7 @@ mod tests {
         assert_eq!(index.format_version, 1);
         assert_eq!(index.plugins.len(), 7);
         assert_eq!(index.plugins[0].id, "org.lux.tmdb");
-        assert_eq!(index.plugins[0].version, "0.1.9");
+        assert_eq!(index.plugins[0].version, "0.1.14");
         assert!(
             index.plugins[0]
                 .capabilities
@@ -757,11 +972,11 @@ mod tests {
         assert_eq!(index.plugins[0].packages.len(), 2);
         assert_eq!(
             index.plugins[0].packages[0].sha256,
-            "32a98a8ba96f5c899ef81af986289c0980007bb795782b90be1793e99b980852"
+            "7a73456f22c5a586c3735138390a7dc962c30c1b72f9b04210afac79c72c732e"
         );
         assert_eq!(
             index.plugins[0].packages[1].sha256,
-            "a77fb201146ed4e4b97ab49e3b3cfed49981463a80bde0f75a1491096253977b"
+            "549363f591cf4618a9b79a3c9d3e4a3c31ae9abfe3a83b462fc50df424458443"
         );
         let douban = index
             .plugins
@@ -815,10 +1030,14 @@ mod tests {
             name: "Example".to_owned(),
             description: String::new(),
             category: "UTILITY".to_owned(),
+            plugin_type: String::new(),
             version: "1.0.0".to_owned(),
             runtime: "process".to_owned(),
+            transport: String::new(),
+            manifest_url: None,
             provider_key: None,
             aliases: Vec::new(),
+            compatible_editions: Vec::new(),
             capabilities: Vec::new(),
             packages: vec![
                 PluginStorePackage {
@@ -899,6 +1118,7 @@ mod tests {
         let merged = merge_catalogs([
             PluginStoreIndex {
                 format_version: 1,
+                hexgate_registry: Some("https://example.com/hexgate/registry.json".to_owned()),
                 plugins: vec![
                     store_entry("org.lux.alpha", "1.0.0"),
                     store_entry("org.lux.shared", "1.0.0"),
@@ -906,12 +1126,17 @@ mod tests {
             },
             PluginStoreIndex {
                 format_version: 1,
+                hexgate_registry: None,
                 plugins: vec![
                     store_entry("org.lux.beta", "2.0.0"),
                     store_entry("org.lux.shared", "1.1.0"),
                 ],
             },
         ]);
+        assert_eq!(
+            merged.hexgate_registry.as_deref(),
+            Some("https://example.com/hexgate/registry.json")
+        );
         assert_eq!(
             merged
                 .plugins
@@ -923,6 +1148,32 @@ mod tests {
                 ("org.lux.shared", "1.1.0"),
                 ("org.lux.beta", "2.0.0"),
             ]
+        );
+    }
+
+    #[test]
+    fn detects_hexgate_vfs_entries_case_insensitively() {
+        let mut hdhive_lower_cat = store_entry("hdhive", "0.4.3");
+        hdhive_lower_cat.category = "source".to_owned();
+        assert!(hdhive_lower_cat.is_hexgate_vfs());
+
+        let mut hdhive_upper_id = store_entry("ORG.HEXGATE.HDHIVE", "0.4.3");
+        hdhive_upper_id.category = "UTILITY".to_owned();
+        assert!(hdhive_upper_id.is_hexgate_vfs());
+
+        let mut vfs_type = store_entry("custom.plugin", "1.0.0");
+        vfs_type.plugin_type = "VFS_SOURCE".to_owned();
+        assert!(vfs_type.is_hexgate_vfs());
+
+        let regular = store_entry("org.lux.tmdb", "0.1.15");
+        assert!(!regular.is_hexgate_vfs());
+    }
+
+    #[test]
+    fn sanitizes_logged_store_urls_by_stripping_query_and_credentials() {
+        assert_eq!(
+            sanitize_url_for_log("https://user:secret@example.com/a/b.zip?token=abc#frag"),
+            "https://example.com/a/b.zip"
         );
     }
 }

@@ -313,6 +313,37 @@ export function pluginCategoryLabel(category: string) {
   return category || "未分类";
 }
 
+export function pluginEditionBadge(compatibleEditions?: string[] | null): {
+  label: string;
+  tone: "universal" | "standard" | "hexgate";
+  title: string;
+} {
+  const normalized = (compatibleEditions ?? [])
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  const supportsStandard = normalized.length === 0 || normalized.includes("lux");
+  const supportsHexgate = normalized.length === 0 || normalized.includes("lux-hexgate");
+  if (supportsStandard && supportsHexgate) {
+    return {
+      label: "通用",
+      tone: "universal",
+      title: "适用于普通版 Lux 与 Hexgate 融合版 Lux",
+    };
+  }
+  if (supportsHexgate && !supportsStandard) {
+    return {
+      label: "仅融合版",
+      tone: "hexgate",
+      title: "仅适用于 Hexgate 融合版 Lux",
+    };
+  }
+  return {
+    label: "仅普通版",
+    tone: "standard",
+    title: "仅适用于普通版 Lux（依赖 FFmpeg 等普通版运行环境）",
+  };
+}
+
 export function availabilityLabel(source: AdminPlugin["configSource"]) {
   if (source === "CUSTOM") return "使用自定义 Key";
   if (source === "ENVIRONMENT") return "使用环境变量 Key";

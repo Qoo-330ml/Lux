@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import type { AdminPlugin } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton } from "../../../components/ui";
 import { EmbyMigrationPluginConfig } from "../EmbyMigrationPluginConfig";
-import { pluginCategoryLabel } from "./configHelpers";
+import { pluginCategoryLabel, pluginEditionBadge } from "./configHelpers";
 import { PluginConfigForm } from "./PluginConfigForm";
 import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
 import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
@@ -55,6 +55,8 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   const uninstallTriggerRef = useRef<HTMLButtonElement>(null);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
   const enableSwitchRef = useRef<HTMLButtonElement>(null);
+  const isIncompatible = !plugin.installed && (plugin.compatible === false || plugin.unavailableReason === "INCOMPATIBLE_EDITION");
+  const editionBadge = pluginEditionBadge(plugin.compatibleEditions);
   const isEmbyMigration = plugin.capabilities?.includes("migration.emby") === true;
   const isNotification = plugin.category.trim().toUpperCase() === "NOTIFICATION" || plugin.capabilities?.includes("notification.send") === true;
   const canConfigure = plugin.installed && plugin.configurable && !isNotification && plugin.configFields.length > 0;
@@ -150,6 +152,7 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
           <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
             <span className="lux-admin-plugin-version">{plugin.version ? `v${plugin.version}` : "版本未知"}{plugin.latestVersion && plugin.latestVersion !== plugin.version ? ` · 最新 v${plugin.latestVersion}` : ""}</span>
             <span className="lux-admin-plugin-category">{pluginCategoryLabel(plugin.category)}</span>
+            <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>{editionBadge.label}</span>
             {plugin.apiVersion && plugin.apiVersion >= 2 ? <span className="lux-admin-plugin-api-badge">v{plugin.apiVersion}</span> : null}
             {needsApproval ? <span className="lux-admin-plugin-approval-badge"><ShieldAlert size={11} aria-hidden="true" /> 待确认权限</span> : null}
           </div>
@@ -185,6 +188,16 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
           </>
         ) : plugin.installed ? (
           <>{plugin.updateAvailable ? <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating} onClick={onUpdate}><RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}</LuxButton> : <span className="lux-admin-plugin-install-status is-installed" role="status" aria-label="插件状态：已安装"><CheckCircle2 size={15} /> 已安装</span>}</>
+        ) : isIncompatible ? (
+          <button
+            className="lux-admin-plugin-install-status is-incompatible"
+            type="button"
+            aria-label={`${plugin.name} 与当前版本不兼容`}
+            title={editionBadge.title}
+            disabled
+          >
+            当前版本不适用
+          </button>
         ) : (
           <button className="lux-admin-plugin-install-status is-install" type="button" aria-label={`安装 ${plugin.name}`} disabled={installing} onClick={onInstall}><Download size={15} /> {installing ? "安装中…" : "安装"}</button>
         )}

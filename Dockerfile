@@ -20,14 +20,16 @@ RUN apt-get update \
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/lux-plugin-protocol/Cargo.toml crates/lux-plugin-protocol/Cargo.toml
+COPY crates/lux-plugin-supervisor/Cargo.toml crates/lux-plugin-supervisor/Cargo.toml
 COPY crates/lux-plugin-cli/Cargo.toml crates/lux-plugin-cli/Cargo.toml
 
 # Keep dependency compilation in a layer that is independent of application
 # source changes. The real sources are copied below and reuse this target dir.
-RUN mkdir -p src/bin crates/lux-plugin-protocol/src crates/lux-plugin-cli/src \
+RUN mkdir -p src/bin crates/lux-plugin-protocol/src crates/lux-plugin-supervisor/src crates/lux-plugin-cli/src \
     && printf 'pub fn placeholder() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf 'pub fn placeholder() {}\n' > crates/lux-plugin-protocol/src/lib.rs \
+    && printf 'pub fn placeholder() {}\n' > crates/lux-plugin-supervisor/src/lib.rs \
     && printf 'fn main() {}\n' > crates/lux-plugin-cli/src/main.rs \
     && cargo build --release --locked --bin luxd
 

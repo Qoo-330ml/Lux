@@ -50,6 +50,7 @@ impl PluginService {
         let start = offset.max(0).min(total) as usize;
         let end = offset.max(0).saturating_add(limit.max(0)).min(total) as usize;
         Ok(PluginPage {
+            edition: self.current_edition().to_owned(),
             plugins: views[start..end].to_vec(),
             total,
             offset,
@@ -63,12 +64,16 @@ impl PluginService {
         limit: i64,
         installed_only: bool,
     ) -> Result<PluginPage, PluginServiceError> {
+        let current_edition = self.current_edition();
         let catalog = self.catalog_snapshot().await;
         let store_index = self.store_index().await;
         let mut views = Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len() + 1);
         let mut status_ids = Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len());
         let mut status_id_set = HashSet::new();
         for entry in &store_index.plugins {
+            if entry.is_hexgate_vfs() {
+                continue;
+            }
             if status_id_set.insert(entry.id.clone()) {
                 status_ids.push(entry.id.clone());
             }
@@ -82,6 +87,9 @@ impl PluginService {
         let mut library_options = None;
         let mut listed_ids = HashSet::new();
         for entry in &store_index.plugins {
+            if entry.is_hexgate_vfs() {
+                continue;
+            }
             let local_plugin = catalog.get(&entry.id);
             let status = installation_statuses.get(&entry.id).copied();
             let installed = local_plugin.is_some() && status.is_some();
@@ -99,11 +107,21 @@ impl PluginService {
                     )
                     .await?;
                 view.latest_version = Some(entry.version.clone());
-                view.update_available =
-                    installed && is_newer_version(&entry.version, &plugin.manifest.version);
+                view.update_available = installed
+                    && entry.supports_edition(current_edition)
+                    && is_newer_version(&entry.version, &plugin.manifest.version);
+                if view.compatible_editions.is_empty() && !entry.compatible_editions.is_empty() {
+                    view.compatible_editions = entry.compatible_editions.clone();
+                    view.compatible = entry.supports_edition(current_edition);
+                }
                 views.push(view);
             } else {
-                views.push(remote_plugin_view(entry, installed, enabled));
+                views.push(remote_plugin_view(
+                    entry,
+                    current_edition,
+                    installed,
+                    enabled,
+                ));
             }
             listed_ids.insert(entry.id.clone());
         }
@@ -130,6 +148,7 @@ impl PluginService {
         let start = offset.max(0).min(total) as usize;
         let end = (offset.max(0).saturating_add(limit.max(0))).min(total) as usize;
         Ok(PluginPage {
+            edition: current_edition.to_owned(),
             plugins: views[start..end].to_vec(),
             total,
             offset,
@@ -146,6 +165,7 @@ impl PluginService {
                 .await
                 .plugins
                 .iter()
+                .filter(|entry| !entry.is_hexgate_vfs())
                 .find(|entry| {
                     entry.id == plugin_id
                         || entry
@@ -159,14 +179,31 @@ impl PluginService {
             plugin_id
         };
         let was_installed = self.database.has_plugin_installation(&plugin_id).await?;
-        if catalog.get(&plugin_id).is_none() {
+        let current_edition = self.current_edition();
+        if let Some(local_plugin) = catalog.get(&plugin_id) {
+            if !local_plugin.manifest.supports_edition(current_edition) {
+                return Err(PluginServiceError::IncompatibleEdition {
+                    plugin_id: plugin_id.clone(),
+                    current_edition: current_edition.to_owned(),
+                    required_editions: local_plugin.manifest.compatible_editions.clone(),
+                });
+            }
+        } else {
             let entry = self
                 .store_index()
                 .await
                 .plugins
                 .into_iter()
+                .filter(|entry| !entry.is_hexgate_vfs())
                 .find(|entry| entry.id == plugin_id)
                 .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+            if !entry.supports_edition(current_edition) {
+                return Err(PluginServiceError::IncompatibleEdition {
+                    plugin_id: plugin_id.clone(),
+                    current_edition: current_edition.to_owned(),
+                    required_editions: entry.compatible_editions.clone(),
+                });
+            }
             self.install_remote_package(&entry, false).await?;
         }
         let current_catalog = self.catalog_snapshot().await;
@@ -355,8 +392,17 @@ impl PluginService {
             .await
             .plugins
             .into_iter()
+            .filter(|entry| !entry.is_hexgate_vfs())
             .find(|entry| entry.id == plugin_id)
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        let current_edition = self.current_edition();
+        if !entry.supports_edition(current_edition) {
+            return Err(PluginServiceError::IncompatibleEdition {
+                plugin_id: plugin_id.clone(),
+                current_edition: current_edition.to_owned(),
+                required_editions: entry.compatible_editions.clone(),
+            });
+        }
         let plugin = catalog
             .get(&plugin_id)
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
@@ -527,7 +573,10 @@ impl PluginService {
         sources: &[String],
     ) -> Result<Vec<String>, PluginServiceError> {
         let Some(store) = self.store.as_ref() else {
-            return Err(PluginServiceError::Store(PluginStoreError::InvalidSource));
+            tracing::warn!("plugin store client is unavailable; cannot save store sources");
+            return Err(PluginServiceError::Store(
+                PluginStoreError::StoreUnavailable,
+            ));
         };
         store
             .save_sources(sources)
@@ -537,8 +586,12 @@ impl PluginService {
 
     pub(super) async fn store_index(&self) -> PluginStoreIndex {
         let Some(store) = self.store.as_ref() else {
+            tracing::warn!(
+                "plugin store client is unavailable; returning empty remote store index"
+            );
             return PluginStoreIndex {
                 format_version: 1,
+                hexgate_registry: None,
                 plugins: Vec::new(),
             };
         };
@@ -549,17 +602,31 @@ impl PluginService {
         for (source, result) in results {
             match result {
                 Ok(index) => catalogs.push(index),
-                Err(_) if source == crate::application::plugin_store::DEFAULT_PLUGIN_STORE_URL => {
+                Err(error)
+                    if source == crate::application::plugin_store::DEFAULT_PLUGIN_STORE_URL =>
+                {
                     failed += 1;
+                    tracing::warn!(
+                        %source,
+                        %error,
+                        "default plugin store catalog fetch failed; falling back to embedded catalog"
+                    );
                     if let Ok(index) = PluginStore::default_index() {
                         catalogs.push(index);
                     }
                 }
-                Err(_) => failed += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(%source, %error, "plugin store catalog fetch failed");
+                }
             }
         }
         if failed > 0 {
-            tracing::warn!(failed, total, "plugin store catalog fetch failed");
+            tracing::warn!(
+                failed,
+                total,
+                "one or more plugin store catalog fetches failed"
+            );
         }
         merge_catalogs(catalogs)
     }
@@ -570,7 +637,14 @@ impl PluginService {
         stop_running: bool,
     ) -> Result<(), PluginServiceError> {
         let Some(store) = self.store.as_ref() else {
-            return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                "plugin store client is unavailable; cannot download remote package"
+            );
+            return Err(PluginServiceError::Store(
+                PluginStoreError::StoreUnavailable,
+            ));
         };
         let archive = store
             .download_package(entry)
@@ -600,9 +674,29 @@ impl PluginService {
                 return Err(error);
             }
         };
-        if validation_catalog.get(&entry.id).is_none() {
+        let Some(validated_plugin) = validation_catalog.get(&entry.id) else {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                failures = ?validation_catalog.failures,
+                discovered_ids = ?validation_catalog
+                    .plugins
+                    .iter()
+                    .map(|plugin| plugin.manifest.id.as_str())
+                    .collect::<Vec<_>>(),
+                "downloaded plugin archive failed Lux manifest validation"
+            );
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
+        };
+        let current_edition = self.current_edition();
+        if !validated_plugin.manifest.supports_edition(current_edition) {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::IncompatibleEdition {
+                plugin_id: entry.id.clone(),
+                current_edition: current_edition.to_owned(),
+                required_editions: validated_plugin.manifest.compatible_editions.clone(),
+            });
         }
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
         if stop_running {
@@ -640,6 +734,13 @@ impl PluginService {
             .get(&entry.id)
             .is_some_and(|plugin| plugin.manifest.version == entry.version)
         {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                expected_version = %entry.version,
+                discovered_version = catalog.get(&entry.id).map(|plugin| plugin.manifest.version.as_str()),
+                failures = ?catalog.failures,
+                "installed plugin archive did not match expected catalog version"
+            );
             let _ = fs::remove_file(&destination).await;
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
@@ -892,6 +993,8 @@ impl PluginService {
                 .any(|permission| !granted_host_api.iter().any(|entry| entry == permission));
         let enabled = installed && enabled && !disabled_by_other_ip_provider;
         let available = enabled && configured && !requires_permission_approval;
+        let current_edition = self.current_edition();
+        let compatible = plugin.manifest.supports_edition(current_edition);
         Ok(PluginView {
             id: plugin.manifest.id.clone(),
             name: plugin.manifest.name.clone(),
@@ -901,6 +1004,8 @@ impl PluginService {
             version: Some(plugin.manifest.version.clone()),
             runtime: Some(plugin.manifest.runtime.kind.clone()),
             provider_key: plugin.manifest.provider_key.clone(),
+            compatible_editions: plugin.manifest.compatible_editions.clone(),
+            compatible,
             capabilities: plugin.manifest.capabilities.clone(),
             subscribed_events: plugin.manifest.subscribed_events.clone(),
             declared_network_permissions: plugin.manifest.permissions.network.clone(),
@@ -917,6 +1022,8 @@ impl PluginService {
                 "READY".to_owned()
             } else if installed {
                 "DISABLED".to_owned()
+            } else if !compatible {
+                "INCOMPATIBLE".to_owned()
             } else {
                 "AVAILABLE".to_owned()
             },
@@ -928,6 +1035,8 @@ impl PluginService {
             available,
             unavailable_reason: if disabled_by_other_ip_provider {
                 Some("OTHER_IP_LOCATION_PLUGIN_INSTALLED".to_owned())
+            } else if !installed && !compatible {
+                Some("INCOMPATIBLE_EDITION".to_owned())
             } else if !installed {
                 Some("NOT_INSTALLED".to_owned())
             } else if !enabled {
@@ -954,10 +1063,12 @@ impl PluginService {
 
 pub(super) fn remote_plugin_view(
     entry: &PluginStoreEntry,
+    current_edition: &str,
     installed: bool,
     enabled: bool,
 ) -> PluginView {
     let enabled = installed && enabled;
+    let compatible = entry.supports_edition(current_edition);
     PluginView {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -967,6 +1078,8 @@ pub(super) fn remote_plugin_view(
         version: Some(entry.version.clone()),
         runtime: (!entry.runtime.is_empty()).then(|| entry.runtime.clone()),
         provider_key: entry.provider_key.clone(),
+        compatible_editions: entry.compatible_editions.clone(),
+        compatible,
         capabilities: entry.capabilities.clone(),
         subscribed_events: Vec::new(),
         declared_network_permissions: Vec::new(),
@@ -977,6 +1090,8 @@ pub(super) fn remote_plugin_view(
             "READY".to_owned()
         } else if installed {
             "DISABLED".to_owned()
+        } else if !compatible {
+            "INCOMPATIBLE".to_owned()
         } else {
             "AVAILABLE".to_owned()
         },
@@ -986,7 +1101,9 @@ pub(super) fn remote_plugin_view(
         enabled,
         configured: true,
         available: enabled,
-        unavailable_reason: if !installed {
+        unavailable_reason: if !installed && !compatible {
+            Some("INCOMPATIBLE_EDITION".to_owned())
+        } else if !installed {
             Some("NOT_INSTALLED".to_owned())
         } else if !enabled {
             Some("DISABLED".to_owned())

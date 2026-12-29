@@ -653,7 +653,8 @@
 }
 
 .lux-admin-plugin-api-badge,
-.lux-admin-plugin-approval-badge {
+.lux-admin-plugin-approval-badge,
+.lux-admin-plugin-edition-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -661,6 +662,47 @@
   border-radius: 999px;
   font-size: .68rem;
   font-weight: 650;
+}
+
+.lux-admin-plugin-edition-badge.is-universal {
+  border: 1px solid color-mix(in srgb, #38bdf8 34%, transparent);
+  color: #38bdf8;
+  background: color-mix(in srgb, #38bdf8 10%, transparent);
+}
+
+.lux-admin-plugin-edition-badge.is-standard {
+  border: 1px solid color-mix(in srgb, #f59e0b 38%, transparent);
+  color: #fbbf24;
+  background: color-mix(in srgb, #f59e0b 12%, transparent);
+}
+
+.lux-admin-plugin-edition-badge.is-hexgate {
+  border: 1px solid color-mix(in srgb, #a855f7 38%, transparent);
+  color: #c084fc;
+  background: color-mix(in srgb, #a855f7 12%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-edition-badge.is-universal {
+  color: #0369a1;
+  background: color-mix(in srgb, #0369a1 10%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-edition-badge.is-standard {
+  color: #b45309;
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-edition-badge.is-hexgate {
+  color: #7e22ce;
+  background: color-mix(in srgb, #a855f7 12%, transparent);
+}
+
+.lux-admin-plugin-install-status.is-incompatible {
+  border: 1px solid var(--lux-line-soft);
+  color: var(--lux-subtle);
+  background: color-mix(in srgb, var(--lux-text) 4%, transparent);
+  cursor: not-allowed;
+  opacity: .78;
 }
 
 .lux-admin-plugin-api-badge {
