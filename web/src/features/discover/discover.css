@@ -1,0 +1,1013 @@
+/* Lux Discover Page — aligned with Lux glass/dark-light/accent tokens */
+
+.lux-discover {
+  --lux-discover-tint-top: #1a2130;
+  --lux-discover-tint-bottom: #0c0e14;
+  --lux-discover-tint-glow: rgba(100, 155, 255, 0.32);
+  position: relative;
+  isolation: isolate;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+}
+
+:root[data-lux-theme="light"] .lux-discover {
+  --lux-discover-tint-top: #dce6f7;
+  --lux-discover-tint-bottom: #f4f6fa;
+  --lux-discover-tint-glow: rgba(56, 118, 224, 0.22);
+}
+
+.lux-discover-tint-bg {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 1120px;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      ellipse 80% 42% at 50% 14%,
+      var(--lux-discover-tint-glow) 0%,
+      color-mix(in srgb, var(--lux-discover-tint-glow) 28%, transparent) 52%,
+      transparent 82%
+    ),
+    linear-gradient(
+      180deg,
+      var(--lux-discover-tint-top) 0%,
+      color-mix(in srgb, var(--lux-discover-tint-bottom) 68%, transparent) 54%,
+      transparent 100%
+    );
+  transition: background 0.45s ease;
+}
+
+/* ── Hero Carousel ─────────────────────────────────────────────── */
+.lux-discover-hero {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: clamp(390px, 52vh, 520px);
+  overflow: hidden;
+  isolation: isolate;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.lux-discover-hero-stage {
+  position: absolute;
+  z-index: -2;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(
+    to top,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.16) 22%,
+    rgba(0, 0, 0, 0.56) 44%,
+    rgba(0, 0, 0, 0.9) 66%,
+    rgba(0, 0, 0, 1) 82%
+  );
+  mask-image: linear-gradient(
+    to top,
+    rgba(0, 0, 0, 0) 0%,
+    rgba(0, 0, 0, 0.16) 22%,
+    rgba(0, 0, 0, 0.56) 44%,
+    rgba(0, 0, 0, 0.9) 66%,
+    rgba(0, 0, 0, 1) 82%
+  );
+}
+
+.lux-discover-hero-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  transform: scale(1.02);
+  transition: opacity 0.4s ease, transform 0.7s var(--lux-ease, ease);
+}
+
+.lux-discover-hero-backdrop-fallback {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 60% 24%, color-mix(in srgb, var(--lux-accent) 28%, transparent), transparent 46%),
+    linear-gradient(125deg, #171a24, #090b10 68%);
+}
+
+.lux-discover-hero-scrim {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--lux-bg) 78%, transparent) 0%,
+    color-mix(in srgb, var(--lux-bg) 36%, transparent) 52%,
+    transparent 88%
+  );
+}
+
+.lux-discover-hero-content {
+  position: relative;
+  z-index: 3;
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 96px clamp(16px, 3vw, 36px) 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lux-discover-hero-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--lux-accent) 44%, var(--lux-glass-border));
+  background: color-mix(in srgb, var(--lux-glass-surface-strong) 84%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  font-size: 0.76rem;
+  font-weight: 620;
+  color: var(--lux-text);
+  letter-spacing: 0.02em;
+}
+
+.lux-discover-hero-rank-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lux-accent);
+  box-shadow: 0 0 10px var(--lux-accent);
+}
+
+.lux-discover-hero-title {
+  margin: 0;
+  max-width: 720px;
+  font-size: clamp(1.65rem, 3.4vw, 2.75rem);
+  line-height: 1.12;
+  font-weight: 760;
+  letter-spacing: -0.025em;
+  color: var(--lux-text);
+  text-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+}
+
+:root[data-lux-theme="light"] .lux-discover-hero-title {
+  text-shadow: 0 2px 12px rgba(255, 255, 255, 0.55);
+}
+
+.lux-discover-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 0.84rem;
+  color: var(--lux-muted);
+}
+
+.lux-discover-hero-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #f5b942;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-discover-hero-genre {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lux-surface) 76%, transparent);
+  border: 1px solid var(--lux-border);
+  color: var(--lux-text);
+  font-size: 0.74rem;
+}
+
+.lux-discover-hero-overview {
+  margin: 0;
+  max-width: 600px;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: color-mix(in srgb, var(--lux-text) 84%, var(--lux-muted));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.lux-discover-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.lux-discover-hero-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  font-size: 0.88rem;
+  font-weight: 620;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: transform 0.14s ease, background 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
+  text-decoration: none;
+}
+
+.lux-discover-hero-btn:active {
+  transform: scale(0.97);
+}
+
+.lux-discover-hero-btn--primary {
+  background: var(--lux-accent);
+  color: #fff;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--lux-accent) 36%, transparent);
+}
+
+.lux-discover-hero-btn--primary:hover {
+  filter: brightness(1.08);
+}
+
+.lux-discover-hero-btn--glass {
+  background: var(--lux-glass-surface-strong);
+  border-color: var(--lux-glass-border);
+  color: var(--lux-text);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.lux-discover-hero-btn--glass:hover {
+  background: var(--lux-surface-hover);
+}
+
+.lux-discover-hero-nav {
+  position: absolute;
+  z-index: 4;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--lux-glass-border);
+  background: color-mix(in srgb, var(--lux-glass-surface-strong) 84%, transparent);
+  color: var(--lux-text);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  opacity: 0;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.lux-discover-hero:hover .lux-discover-hero-nav,
+.lux-discover-hero-nav:focus-visible {
+  opacity: 1;
+}
+
+.lux-discover-hero-nav--prev {
+  left: clamp(10px, 2vw, 24px);
+}
+
+.lux-discover-hero-nav--next {
+  right: clamp(10px, 2vw, 24px);
+}
+
+.lux-discover-hero-dots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.lux-discover-hero-dot {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lux-text) 32%, transparent);
+  cursor: pointer;
+  transition: width 0.22s ease, background 0.2s ease;
+}
+
+.lux-discover-hero-dot.is-active {
+  width: 24px;
+  background: var(--lux-accent);
+}
+
+/* ── Main Content Container & Toolbar ─────────────────────────── */
+.lux-discover-body {
+  position: relative;
+  z-index: 1;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 12px clamp(16px, 3vw, 36px) 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+
+.lux-discover-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lux-discover-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--lux-border);
+  background: color-mix(in srgb, var(--lux-surface) 84%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.lux-discover-segment-btn {
+  min-height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lux-muted);
+  font-size: 0.82rem;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.lux-discover-segment-btn:hover {
+  color: var(--lux-text);
+}
+
+.lux-discover-segment-btn.is-active {
+  background: var(--lux-accent);
+  color: #fff;
+  font-weight: 640;
+}
+
+.lux-discover-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.lux-discover-updated {
+  font-size: 0.78rem;
+  color: var(--lux-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-discover-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--lux-border);
+  background: var(--lux-surface);
+  color: var(--lux-text);
+  font-size: 0.8rem;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.lux-discover-refresh-btn:hover:not(:disabled) {
+  background: var(--lux-surface-hover);
+  border-color: color-mix(in srgb, var(--lux-accent) 42%, var(--lux-border));
+}
+
+.lux-discover-refresh-btn:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+.lux-discover-spin {
+  animation: lux-discover-spin 0.9s linear infinite;
+}
+
+@keyframes lux-discover-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.lux-discover-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--lux-accent) 32%, var(--lux-border));
+  background: color-mix(in srgb, var(--lux-accent) 10%, var(--lux-surface));
+  font-size: 0.84rem;
+  color: var(--lux-text);
+}
+
+.lux-discover-notice-link {
+  color: var(--lux-accent);
+  font-weight: 620;
+  text-decoration: none;
+}
+
+.lux-discover-notice-link:hover {
+  text-decoration: underline;
+}
+
+/* ── Section Header & Platform Pills ──────────────────────────── */
+.lux-discover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.lux-discover-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lux-discover-section-title {
+  margin: 0;
+  font-size: clamp(1.1rem, 1.8vw, 1.32rem);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--lux-text);
+}
+
+.lux-discover-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--lux-muted);
+  font-size: 0.82rem;
+  font-weight: 580;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 8px;
+  transition: color 0.16s ease, background 0.16s ease;
+}
+
+.lux-discover-expand-btn:hover {
+  color: var(--lux-accent);
+  background: var(--lux-surface-hover);
+}
+
+.lux-discover-platform-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+
+.lux-discover-platform-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.lux-discover-platform-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--lux-border);
+  background: var(--lux-surface);
+  color: var(--lux-muted);
+  font-size: 0.82rem;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.lux-discover-platform-pill:hover {
+  color: var(--lux-text);
+  background: var(--lux-surface-hover);
+}
+
+.lux-discover-platform-pill.is-active {
+  color: #fff;
+  background: var(--lux-accent);
+  border-color: transparent;
+  font-weight: 640;
+}
+
+.lux-discover-platform-count {
+  font-size: 0.72rem;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Rails & Responsive Grids ─────────────────────────────────── */
+.lux-discover-rail {
+  display: flex;
+  gap: 14px;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  padding: 2px 2px 8px;
+  scrollbar-width: thin;
+}
+
+.lux-discover-rail--landscape .lux-discover-card {
+  flex: 0 0 clamp(248px, 24vw, 316px);
+  scroll-snap-align: start;
+}
+
+.lux-discover-rail--poster .lux-discover-card {
+  flex: 0 0 clamp(134px, 14vw, 174px);
+  scroll-snap-align: start;
+}
+
+.lux-discover-grid--landscape {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 16px;
+}
+
+.lux-discover-grid--poster {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 1200px) {
+  .lux-discover-grid--poster {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .lux-discover-grid--poster {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* Mobile: explicit 3-column poster wall matching Lux mobile subscriptions & user preference */
+@media (max-width: 720px) {
+  .lux-discover-hero {
+    min-height: 360px;
+  }
+
+  .lux-discover-hero-nav {
+    display: none;
+  }
+
+  .lux-discover-grid--poster {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .lux-discover-grid--landscape {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .lux-discover-rail--poster .lux-discover-card {
+    flex: 0 0 calc((100% - 20px) / 3);
+  }
+
+  .lux-discover-rail--landscape .lux-discover-card {
+    flex: 0 0 76vw;
+  }
+}
+
+/* ── Card Styling ─────────────────────────────────────────────── */
+.lux-discover-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lux-discover-card:focus-visible {
+  outline: 2px solid var(--lux-focus-ring, var(--lux-accent));
+  outline-offset: 4px;
+  border-radius: 14px;
+}
+
+.lux-discover-card-art {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--lux-surface);
+  border: 1px solid var(--lux-border);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+  transition: transform 0.22s var(--lux-ease, ease), box-shadow 0.22s ease, border-color 0.2s ease;
+}
+
+.lux-discover-card--poster .lux-discover-card-art {
+  aspect-ratio: 2 / 3;
+}
+
+.lux-discover-card--landscape .lux-discover-card-art {
+  aspect-ratio: 16 / 9;
+}
+
+.lux-discover-card:hover .lux-discover-card-art {
+  transform: translateY(-3px);
+  border-color: color-mix(in srgb, var(--lux-accent) 44%, var(--lux-border));
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.34);
+}
+
+.lux-discover-card-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.lux-discover-card-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px;
+  text-align: center;
+  color: var(--lux-muted);
+  background:
+    radial-gradient(circle at 50% 30%, color-mix(in srgb, var(--lux-accent) 18%, transparent), transparent 68%),
+    var(--lux-surface);
+  font-size: 0.78rem;
+  font-weight: 560;
+}
+
+.lux-discover-rank-badge {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 2;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  font-weight: 760;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: rgba(14, 16, 22, 0.76);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.lux-discover-rank-badge.is-top-1 {
+  background: linear-gradient(135deg, #f5b942, #d97706);
+  border-color: rgba(255, 232, 165, 0.45);
+  color: #1c1304;
+}
+
+.lux-discover-rank-badge.is-top-2 {
+  background: linear-gradient(135deg, #e2e8f0, #94a3b8);
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #0f172a;
+}
+
+.lux-discover-rank-badge.is-top-3 {
+  background: linear-gradient(135deg, #f0ab73, #b45309);
+  border-color: rgba(255, 215, 180, 0.4);
+  color: #1c0f04;
+}
+
+.lux-discover-rating-badge {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  z-index: 2;
+  padding: 2px 6px;
+  border-radius: 7px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f5b942;
+  background: rgba(14, 16, 22, 0.76);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.lux-discover-status-badge {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 660;
+  color: #fff;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.lux-discover-status-badge.is-owned {
+  background: rgba(22, 163, 74, 0.88);
+}
+
+.lux-discover-status-badge.is-subscribed {
+  background: color-mix(in srgb, var(--lux-accent) 90%, #000);
+}
+
+.lux-discover-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lux-discover-card-title {
+  font-size: 0.85rem;
+  font-weight: 620;
+  color: var(--lux-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lux-discover-card-sub {
+  font-size: 0.73rem;
+  color: var(--lux-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .lux-discover-card-title {
+    font-size: 0.78rem;
+  }
+
+  .lux-discover-card-sub {
+    font-size: 0.68rem;
+  }
+}
+
+/* ── Detail Modal ─────────────────────────────────────────────── */
+.lux-discover-modal-backdrop {
+  position: fixed;
+  z-index: 80;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(6, 8, 12, 0.68);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.lux-discover-modal {
+  position: relative;
+  width: min(680px, 100%);
+  max-height: min(88vh, 760px);
+  overflow-y: auto;
+  border-radius: 22px;
+  border: 1px solid var(--lux-glass-border);
+  background: var(--lux-surface-elevated, var(--lux-surface));
+  color: var(--lux-text);
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.52);
+}
+
+.lux-discover-modal-banner {
+  position: relative;
+  height: 210px;
+  overflow: hidden;
+  background: linear-gradient(125deg, #1b2232, #0d1018);
+}
+
+.lux-discover-modal-banner img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+}
+
+.lux-discover-modal-banner-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top,
+    var(--lux-surface-elevated, var(--lux-surface)) 0%,
+    color-mix(in srgb, var(--lux-surface-elevated, var(--lux-surface)) 32%, transparent) 55%,
+    transparent 100%
+  );
+}
+
+.lux-discover-modal-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(14, 16, 22, 0.62);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+}
+
+.lux-discover-modal-body {
+  position: relative;
+  margin-top: -64px;
+  padding: 0 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.lux-discover-modal-header {
+  display: flex;
+  gap: 16px;
+  align-items: flex-end;
+}
+
+.lux-discover-modal-poster {
+  flex: 0 0 104px;
+  width: 104px;
+  aspect-ratio: 2 / 3;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--lux-glass-border);
+  background: var(--lux-surface);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+}
+
+.lux-discover-modal-poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.lux-discover-modal-titles {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-bottom: 4px;
+}
+
+.lux-discover-modal-title {
+  margin: 0;
+  font-size: 1.32rem;
+  line-height: 1.2;
+  font-weight: 740;
+}
+
+.lux-discover-modal-orig {
+  font-size: 0.82rem;
+  color: var(--lux-muted);
+}
+
+.lux-discover-modal-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.lux-discover-modal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 580;
+  background: color-mix(in srgb, var(--lux-text) 9%, transparent);
+  color: var(--lux-text);
+}
+
+.lux-discover-modal-chip.is-rating {
+  color: #f5b942;
+}
+
+.lux-discover-modal-overview {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.65;
+  color: color-mix(in srgb, var(--lux-text) 86%, var(--lux-muted));
+}
+
+.lux-discover-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.lux-discover-modal-feedback {
+  padding: 10px 13px;
+  border-radius: 12px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.lux-discover-modal-feedback.is-success {
+  background: rgba(22, 163, 74, 0.16);
+  border: 1px solid rgba(22, 163, 74, 0.36);
+  color: #4ade80;
+}
+
+:root[data-lux-theme="light"] .lux-discover-modal-feedback.is-success {
+  color: #15803d;
+}
+
+.lux-discover-modal-feedback.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.34);
+  color: #f87171;
+}
+
+:root[data-lux-theme="light"] .lux-discover-modal-feedback.is-error {
+  color: #b91c1c;
+}
+
+/* ── Skeletons & Empty States ─────────────────────────────────── */
+.lux-discover-skeleton-hero {
+  height: 400px;
+  border-radius: 0;
+  background: linear-gradient(
+    90deg,
+    var(--lux-surface) 25%,
+    color-mix(in srgb, var(--lux-surface-hover) 90%, transparent) 50%,
+    var(--lux-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: lux-discover-shimmer 1.4s ease infinite;
+}
+
+.lux-discover-skeleton-card {
+  border-radius: 12px;
+  aspect-ratio: 2 / 3;
+  background: linear-gradient(
+    90deg,
+    var(--lux-surface) 25%,
+    color-mix(in srgb, var(--lux-surface-hover) 90%, transparent) 50%,
+    var(--lux-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: lux-discover-shimmer 1.4s ease infinite;
+}
+
+@keyframes lux-discover-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.lux-discover-empty {
+  padding: 28px 18px;
+  border-radius: 16px;
+  border: 1px dashed var(--lux-border);
+  text-align: center;
+  color: var(--lux-muted);
+  font-size: 0.88rem;
+}

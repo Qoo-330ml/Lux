@@ -34,6 +34,7 @@ const LoginPage = lazy(() => import("../features/auth/LoginPage").then(({ LoginP
 const AcceptInvitationPage = lazy(() => import("../features/auth/AcceptInvitationPage").then(({ AcceptInvitationPage }) => ({ default: AcceptInvitationPage })));
 const RegisterPage = lazy(() => import("../features/auth/RegisterPage").then(({ RegisterPage }) => ({ default: RegisterPage })));
 const SetupPage = lazy(() => import("../features/auth/SetupPage").then(({ SetupPage }) => ({ default: SetupPage })));
+const DiscoverPage = lazy(() => import("../features/discover/DiscoverPage").then(({ DiscoverPage }) => ({ default: DiscoverPage })));
 const LibrariesPage = lazy(() => import("../features/library/LibrariesPage").then(({ LibrariesPage }) => ({ default: LibrariesPage })));
 const LibraryPage = lazy(() => import("../features/library/LibraryPage").then(({ LibraryPage }) => ({ default: LibraryPage })));
 const SearchPage = lazy(() => import("../features/search/SearchPage").then(({ SearchPage }) => ({ default: SearchPage })));
@@ -253,6 +254,7 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
           <Routes>
             <Route element={<LuxShell user={user} serverName={serverName} />}>
               <Route index element={<HomePage user={user} />} />
+              <Route path="discover" element={<SuspensePage><DiscoverPage user={user} /></SuspensePage>} />
               <Route path="libraries" element={<SuspensePage><LibrariesPage /></SuspensePage>} />
               <Route path="libraries/:libraryId" element={<SuspensePage><LibraryPage serverName={serverName} /></SuspensePage>} />
               <Route path="favorites" element={<SuspensePage><FavoritesPage /></SuspensePage>} />

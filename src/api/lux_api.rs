@@ -11,6 +11,19 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
         .route("/api/v1/favorites", get(lux_list_favorites))
         .route("/api/v1/watch-history", get(lux_list_watch_history))
         .route("/api/v1/search", get(lux_search))
+        .route("/api/v1/discover/charts", get(lux_discover_charts))
+        .route(
+            "/api/v1/discover/charts/refresh",
+            post(lux_discover_charts_refresh),
+        )
+        .route(
+            "/api/v1/discover/images/tmdb/{size}/{*path}",
+            get(lux_discover_tmdb_image),
+        )
+        .route(
+            "/api/v1/discover/images/remote/{token}",
+            get(lux_discover_remote_image),
+        )
         .route("/api/v1/home", get(lux_home))
         .route("/api/v1/home/carousel", get(lux_home_carousel))
         .route(

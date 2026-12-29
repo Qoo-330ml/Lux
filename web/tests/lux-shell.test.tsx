@@ -295,7 +295,7 @@ describe("LuxShell user control", () => {
     expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();
   });
 
-  it("renders a 3+1 mobile tabbar (home, subscriptions, settings + search) for admins across foreground and /admin/discover, and hands off to the admin bar on /admin", () => {
+  it("renders a 4+1 mobile tabbar (home, discover, subscriptions, settings + search) for admins across foreground and /admin/discover, and hands off to the admin bar on /admin", () => {
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -319,9 +319,12 @@ describe("LuxShell user control", () => {
     }));
     expect(mobileTabs).toEqual([
       { href: "/", label: "首页", active: false },
+      { href: "/discover", label: "发现", active: false },
       { href: "/admin/discover", label: "订阅", active: true },
       { href: "/admin", label: "设置", active: false },
     ]);
+    expect(container.querySelector(".lux-mobile-tabbar-pill.is-four-tabs")).not.toBeNull();
+    expect(container.querySelector('.lux-desktop-nav a[href="/discover"]')).not.toBeNull();
     expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();
     expect(container.querySelector(".lux-mobile-back-link")).toBeNull();
     expect(container.querySelector(".lux-app.is-mobile-discover-route")).not.toBeNull();

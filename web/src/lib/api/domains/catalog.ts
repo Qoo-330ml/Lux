@@ -2,6 +2,7 @@ import type {
   AdminJob,
   AdminMetadataReidentifyStart,
   CollectionDetailResponse,
+  DiscoverChartsResponse,
   HomeCarouselResponse,
   HomeLatestLibrariesResponse,
   HomeResponse,
@@ -32,6 +33,57 @@ export class CatalogApiClient extends AuthApiClient {
       (requestSignal) => this.request<HomeResponse>("/api/v1/home", { signal: requestSignal }),
       signal,
     );
+  }
+
+  discoverCharts(lang = "zh-CN", signal?: AbortSignal) {
+    const params = new URLSearchParams({ lang });
+    return this.request<DiscoverChartsResponse>(`/api/v1/discover/charts?${params}`, { signal });
+  }
+
+  refreshDiscoverCharts(lang = "zh-CN") {
+    const params = new URLSearchParams({ lang });
+    return this.request<DiscoverChartsResponse>(`/api/v1/discover/charts/refresh?${params}`, {
+      method: "POST",
+    });
+  }
+
+  prepareHexSubscription(kind: "movie" | "tv", tmdbId: number) {
+    return this.request<{
+      kind: "movie" | "tv";
+      tmdb_id: number;
+      title: string;
+      existing_subscription?: { id: number } | null;
+      default_selection_mode?: string;
+      default_rule_set_id?: number | null;
+      default_target_storage_id?: string;
+      default_source_ids?: string[];
+      available_seasons?: Array<{ season_number: number }>;
+    }>("/api/hex/subscriptions/prepare", {
+      method: "POST",
+      body: JSON.stringify({ kind, tmdb_id: tmdbId }),
+    });
+  }
+
+  createHexSubscription(payload: {
+    kind: "movie" | "tv";
+    tmdb_id: number;
+    selection_mode?: string;
+    rule_set_id?: number | null;
+    seasons?: number[];
+    follow_future?: boolean;
+    target_storage_id?: string;
+    source_ids?: string[];
+    upgrade_enabled?: boolean;
+    search_immediately?: boolean;
+  }) {
+    return this.request<{
+      reused?: boolean;
+      search_running?: boolean;
+      subscription?: { id: number };
+    }>("/api/hex/subscriptions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   homeCarousel(signal?: AbortSignal) {

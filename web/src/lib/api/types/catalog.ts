@@ -3,6 +3,10 @@ import type { ActorView } from "../generated/ActorView";
 
 export type { ActorView } from "../generated/ActorView";
 export type { LuxPeopleSearchResponse } from "../generated/LuxPeopleSearchResponse";
+export type { DiscoverChartKind } from "../generated/DiscoverChartKind";
+export type { DiscoverChartItem } from "../generated/DiscoverChartItem";
+export type { DiscoverChartList } from "../generated/DiscoverChartList";
+export type { DiscoverChartsResponse } from "../generated/DiscoverChartsResponse";
 
 export type Library = {
   id: string;

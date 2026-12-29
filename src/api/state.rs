@@ -79,6 +79,7 @@ pub struct ReadyServices {
     database_diagnostics: DatabaseDiagnosticsService,
     libraries: LibraryService,
     pub(super) catalog: CatalogService,
+    discover: DiscoverChartsService,
     home: HomeService,
     images: ImageService,
     image_variants: Arc<ImageVariantService>,
@@ -227,6 +228,7 @@ impl ReadyAppState {
         database_diagnostics -> DatabaseDiagnosticsService,
         libraries -> LibraryService,
         catalog -> CatalogService,
+        discover -> DiscoverChartsService,
         home -> HomeService,
         images -> ImageService,
         image_variants -> Arc<ImageVariantService>,
@@ -958,6 +960,13 @@ impl AppState {
             database_diagnostics: DatabaseDiagnosticsService::new(database.clone()),
             libraries,
             catalog,
+            discover: DiscoverChartsService::new(
+                database.clone(),
+                access.clone(),
+                plugins.clone(),
+                Some(config_dir.clone()),
+                network_proxy_url.clone(),
+            ),
             home,
             images: ImageService::new(database.clone(), access.clone(), config.config_dir.clone()),
             image_variants,
@@ -1290,6 +1299,7 @@ impl AppState {
                 );
             }
             ready.deletion.set_hexgate(Some(hexgate.clone()));
+            ready.discover.set_hexgate(Some(hexgate.clone()));
             ready.ip_location.set_hexgate(Some(hexgate.clone()));
             if let Some(webhooks) = ready.webhooks.as_ref() {
                 webhooks.set_hexgate(Some(hexgate.clone()));
@@ -1328,6 +1338,7 @@ impl AppState {
             handle.state().sync_host_runtime_config().await;
             handle.start_background_tasks().await?;
             ready.deletion.set_hexgate(Some(handle.clone()));
+            ready.discover.set_hexgate(Some(handle.clone()));
             ready.ip_location.set_hexgate(Some(handle.clone()));
             if let Some(webhooks) = ready.webhooks.as_ref() {
                 webhooks.set_hexgate(Some(handle.clone()));

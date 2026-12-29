@@ -50,6 +50,8 @@ mod danmaku;
 mod database_cleanup;
 #[path = "database_diagnostics.rs"]
 mod database_diagnostics;
+#[path = "discover.rs"]
+mod discover;
 #[path = "global_collections.rs"]
 mod global_collections;
 #[path = "hexgate_queries.rs"]

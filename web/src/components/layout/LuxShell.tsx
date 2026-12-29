@@ -15,6 +15,7 @@ import {
   Library,
   Moon,
   PanelLeft,
+  Rss,
   Search,
   Settings2,
   Sparkles,
@@ -57,6 +58,7 @@ import { ShellContext } from "./shell-context";
 const DEFAULT_BROWSER_TITLE = "Lux Server - Lux";
 
 const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
+  "/discover": () => import("../../features/discover/DiscoverPage"),
   "/libraries": () => import("../../features/library/LibrariesPage"),
   "/favorites": () => import("../../features/favorites/FavoritesPage"),
   "/history": () => import("../../features/history/WatchHistoryPage"),
@@ -100,7 +102,8 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     || location.pathname.startsWith("/people/");
   const isDetail = location.pathname.startsWith("/libraries/") || isMediaDetail;
   const isHome = location.pathname === "/";
-  const isImmersiveRoute = isHome || isMediaDetail;
+  const isDiscover = location.pathname === "/discover" || location.pathname.startsWith("/discover/");
+  const isImmersiveRoute = isHome || isDiscover || isMediaDetail;
   const themeChromeMode: DocumentThemeChromeMode = isImmersiveRoute && !isScrolled
     ? "immersive"
     : ((isAdminRoute || isAccountRoute) && !isScrolled ? "grouped" : "default");
@@ -375,6 +378,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const appClasses = [
     "lux-app",
     isHome ? "is-home-route" : "",
+    isDiscover ? "is-discover-route" : "",
     isImmersiveRoute ? "is-immersive-route" : "",
     isAdminRoute ? "is-admin-route" : "",
     isMobileDiscoverRoute ? "is-mobile-discover-route" : "",
@@ -435,6 +439,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
               <NavLink className={navClass} to="/" end>
                 <Home size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>首页</span>
+              </NavLink>
+              <NavLink className={navClass} to="/discover" onPointerEnter={() => preload("/discover")} onFocus={() => preload("/discover")}>
+                <Compass size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>发现</span>
               </NavLink>
               <NavLink className={navClass} to="/favorites" onPointerEnter={() => preload("/favorites")} onFocus={() => preload("/favorites")}>
                 <Heart size={16} strokeWidth={1.9} aria-hidden="true" />
@@ -504,7 +512,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                     <span>设置</span>
                   </NavLink>
                   <NavLink className={navClass} to="/admin/discover" onPointerEnter={() => preload("/admin/discover")} onFocus={() => preload("/admin/discover")}>
-                    <Compass size={16} strokeWidth={1.85} aria-hidden="true" />
+                    <Rss size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>资源订阅</span>
                   </NavLink>
                 </>
@@ -610,7 +618,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
 
         {!isMobileAdminShellRoute ? (
           <nav className="lux-mobile-tabbar-wrap" aria-label="移动端导航">
-            <div className={user.canManageServer ? "lux-mobile-tabbar-pill" : "lux-mobile-tabbar-pill is-four-tabs"}>
+            <div className="lux-mobile-tabbar-pill is-four-tabs">
               <NavLink className={mobileTabClass} to="/" end>
                 <Home size={19} strokeWidth={1.9} aria-hidden="true" />
                 <span>首页</span>
@@ -619,11 +627,20 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                 <>
                   <NavLink
                     className={mobileTabClass}
+                    to="/discover"
+                    onPointerEnter={() => preload("/discover")}
+                    onFocus={() => preload("/discover")}
+                  >
+                    <Compass size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>发现</span>
+                  </NavLink>
+                  <NavLink
+                    className={mobileTabClass}
                     to="/admin/discover"
                     onPointerEnter={() => preload("/admin/discover")}
                     onFocus={() => preload("/admin/discover")}
                   >
-                    <Compass size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <Rss size={19} strokeWidth={1.9} aria-hidden="true" />
                     <span>订阅</span>
                   </NavLink>
                   <NavLink
@@ -721,6 +738,7 @@ function isAdminConsoleRoute(pathname: string): boolean {
 
 function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): string {
   if (pathname === "/") return "首页";
+  if (pathname === "/discover" || pathname.startsWith("/discover/")) return "发现";
   if (pathname === "/libraries") return "媒体库";
   if (pathname === "/favorites") return "收藏";
   if (pathname === "/history") return "观看历史";

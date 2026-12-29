@@ -66,6 +66,7 @@ use crate::{
         content_restriction_index::ContentRestrictionIndexWorker,
         database_diagnostics::DatabaseDiagnosticsService,
         directory_browser::{DirectoryBrowserError, list_directories},
+        discover::DiscoverChartsService,
         emby_migration_service::{
             CreateMigrationRequest, EmbyMigrationService, EmbyMigrationServiceError,
         },
@@ -169,6 +170,9 @@ use lux_websocket::*;
 #[path = "media.rs"]
 mod media;
 use media::*;
+#[path = "discover.rs"]
+mod discover;
+use discover::*;
 #[path = "lux_api.rs"]
 mod lux_api;
 #[path = "lux_people.rs"]
