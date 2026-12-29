@@ -1735,6 +1735,10 @@ impl MetadataSelectionService {
         if let Some(images_response) = images_response.as_ref() {
             let images = candidate_images_by_type(&images_response.images, item_type);
             object.insert("images".to_owned(), json!(images));
+            let image_crops = candidate_image_crops(&images_response.images, item_type);
+            if !image_crops.is_empty() {
+                object.insert("imageCrops".to_owned(), json!(image_crops));
+            }
         }
         let actors = generic_candidate_actors(&credits.cast);
         if !actors.is_empty() {
@@ -1911,11 +1915,13 @@ impl MetadataSelectionService {
         }
         let mut tasks = BoundedTaskPool::new(IMAGE_ITEM_CONCURRENCY);
         let mut image_types = Vec::new();
+        let image_crops = Arc::new(payload.image_crops.clone());
         for (index, (image_type, urls, image_index)) in specs.into_iter().enumerate() {
             while let Some(result) = tasks.wait_for_slot().await {
                 collect_selected_image_task(result, &mut image_types)?;
             }
             let images = self.images.clone();
+            let image_crops = Arc::clone(&image_crops);
             let item_id = item_id.to_owned();
             let source = source.to_owned();
             let overwrite = image_policy
@@ -1938,32 +1944,35 @@ impl MetadataSelectionService {
                     );
                 let mut last_error = None;
                 for url in urls.into_iter().take(4) {
+                    let crop = image_crops.get(&image_crop_key(image_type, &url)).cloned();
                     let result = if replace {
                         if image_index == 0 {
                             images
-                                .download_item_image_from_scraper(
-                                    &item_id, image_type, &url, &source,
+                                .download_item_image_from_scraper_with_crop(
+                                    &item_id, image_type, &url, &source, crop,
                                 )
                                 .await
                         } else {
                             images
-                                .download_item_image_from_scraper_at_index(
+                                .download_item_image_from_scraper_at_index_with_crop(
                                     &item_id,
                                     image_type,
                                     &url,
                                     &source,
                                     image_index,
+                                    crop,
                                 )
                                 .await
                         }
                     } else {
                         images
-                            .try_download_item_image_if_missing_from_scraper_at_index(
+                            .try_download_item_image_if_missing_from_scraper_at_index_with_crop(
                                 &item_id,
                                 image_type,
                                 &url,
                                 &source,
                                 image_index,
+                                crop,
                             )
                             .await
                     };
@@ -2009,10 +2018,14 @@ impl MetadataSelectionService {
             let mut written = false;
             let mut failed = false;
             for url in poster_urls.into_iter().take(4) {
+                let crop = image_crops
+                    .get(&image_crop_key("DISC", &url))
+                    .or_else(|| image_crops.get(&image_crop_key("POSTER", &url)))
+                    .cloned();
                 match self
                     .images
-                    .try_download_item_image_if_missing_from_scraper_at_index(
-                        item_id, "DISC", &url, source, 0,
+                    .try_download_item_image_if_missing_from_scraper_at_index_with_crop(
+                        item_id, "DISC", &url, source, 0, crop,
                     )
                     .await
                 {
@@ -2799,6 +2812,7 @@ pub(super) struct CandidatePayload {
     pub(super) original_language: Option<String>,
     pub(super) rating: Option<f64>,
     pub(super) images: BTreeMap<String, Vec<String>>,
+    pub(super) image_crops: BTreeMap<String, crate::application::scraper::ScraperImageCrop>,
     pub(super) typed_images_present: bool,
     pub(super) poster_url: Option<String>,
     pub(super) fanart_url: Option<String>,

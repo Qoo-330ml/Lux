@@ -2630,4 +2630,252 @@ mod tests {
         database.close().await;
         Ok(())
     }
+
+    #[test]
+    fn exact_identifier_match_verification_and_anti_spoof_guards() {
+        struct JavStubAdapter;
+
+        impl ScraperAdapter for JavStubAdapter {
+            fn provider_key(&self) -> &str {
+                "jav"
+            }
+
+            fn search(
+                &self,
+                _request: ScraperSearchRequest,
+            ) -> ScraperFuture<'_, Result<ScraperSearchResponse, ScraperError>> {
+                Box::pin(std::future::ready(Ok(ScraperSearchResponse::default())))
+            }
+
+            fn get(
+                &self,
+                _request: ScraperGetRequest,
+            ) -> ScraperFuture<'_, Result<ScraperMetadata, ScraperError>> {
+                Box::pin(std::future::ready(Ok(ScraperMetadata::default())))
+            }
+
+            fn bundle(
+                &self,
+                _request: ScraperGetRequest,
+            ) -> ScraperFuture<'_, Result<ScraperMetadataBundle, ScraperError>> {
+                Box::pin(std::future::ready(Ok(ScraperMetadataBundle::default())))
+            }
+
+            fn images(
+                &self,
+                _request: ScraperImageRequest,
+            ) -> ScraperFuture<'_, Result<ScraperImagesResponse, ScraperError>> {
+                Box::pin(std::future::ready(Ok(ScraperImagesResponse::default())))
+            }
+
+            fn credits(
+                &self,
+                _request: ScraperGetRequest,
+            ) -> ScraperFuture<'_, Result<ScraperCreditsResponse, ScraperError>> {
+                Box::pin(std::future::ready(Ok(ScraperCreditsResponse::default())))
+            }
+
+            fn external_ids(
+                &self,
+                _request: ScraperGetRequest,
+            ) -> ScraperFuture<'_, Result<ScraperExternalIdsResponse, ScraperError>> {
+                Box::pin(std::future::ready(
+                    Ok(ScraperExternalIdsResponse::default()),
+                ))
+            }
+
+            fn trailers(
+                &self,
+                _request: ScraperGetRequest,
+            ) -> ScraperFuture<'_, Result<ScraperTrailersResponse, ScraperError>> {
+                Box::pin(std::future::ready(Ok(ScraperTrailersResponse::default())))
+            }
+        }
+
+        let scraper = ScraperProvider::from_adapter(JavStubAdapter);
+
+        let exact_ssis = ScraperSearchResult {
+            item_type: Some("Movie".to_owned()),
+            title: Some("SSIS-001 Sample Title".to_owned()),
+            provider_ids: BTreeMap::from([("jav".to_owned(), "SSIS-001".to_owned())]),
+            exact_match: true,
+            ..ScraperSearchResult::default()
+        };
+        assert!(
+            super::candidate_service::is_verified_exact_identifier_match(
+                "SSIS-001-C",
+                "SSIS-001-C",
+                &scraper,
+                &exact_ssis,
+            )
+        );
+        assert!(
+            super::candidate_service::is_verified_exact_identifier_match(
+                "SSIS-0001",
+                "SSIS-0001",
+                &scraper,
+                &exact_ssis,
+            )
+        );
+
+        // Spoofed exactMatch where provider_id does not appear in query/title is rejected.
+        let spoofed = ScraperSearchResult {
+            exact_match: true,
+            provider_ids: BTreeMap::from([("jav".to_owned(), "ABP-999".to_owned())]),
+            ..ScraperSearchResult::default()
+        };
+        assert!(
+            !super::candidate_service::is_verified_exact_identifier_match(
+                "SSIS-001", "SSIS-001", &scraper, &spoofed,
+            )
+        );
+
+        // Non-digit bare word ID is rejected even when contained in title.
+        let bare_word = ScraperSearchResult {
+            exact_match: true,
+            provider_ids: BTreeMap::from([("jav".to_owned(), "hello".to_owned())]),
+            ..ScraperSearchResult::default()
+        };
+        assert!(
+            !super::candidate_service::is_verified_exact_identifier_match(
+                "Hello World",
+                "Hello World",
+                &scraper,
+                &bare_word,
+            )
+        );
+
+        // FC2-PPV-123456 matches FC2-123456 query.
+        let fc2 = ScraperSearchResult {
+            exact_match: true,
+            provider_ids: BTreeMap::from([("jav".to_owned(), "FC2-PPV-1234567".to_owned())]),
+            ..ScraperSearchResult::default()
+        };
+        assert!(
+            super::candidate_service::is_verified_exact_identifier_match(
+                "FC2-1234567",
+                "FC2-1234567",
+                &scraper,
+                &fc2,
+            )
+        );
+
+        // exact_match = false is never elevated.
+        let non_exact = ScraperSearchResult {
+            exact_match: false,
+            provider_ids: BTreeMap::from([("jav".to_owned(), "SSIS-001".to_owned())]),
+            ..ScraperSearchResult::default()
+        };
+        assert!(
+            !super::candidate_service::is_verified_exact_identifier_match(
+                "SSIS-001", "SSIS-001", &scraper, &non_exact,
+            )
+        );
+    }
+
+    #[test]
+    fn candidate_image_crops_are_keyed_by_type_and_preserved_in_payload() {
+        use crate::application::scraper::ScraperImageCrop;
+
+        let shared_url = "https://pics.example.invalid/ssis001pl.jpg".to_owned();
+        let response = ScraperImagesResponse {
+            images: vec![
+                ScraperImage {
+                    image_type: "Primary".to_owned(),
+                    url: shared_url.clone(),
+                    crop: Some(ScraperImageCrop::RightHalf),
+                    ..ScraperImage::default()
+                },
+                ScraperImage {
+                    image_type: "Backdrop".to_owned(),
+                    url: shared_url.clone(),
+                    crop: None,
+                    ..ScraperImage::default()
+                },
+                ScraperImage {
+                    image_type: "Thumb".to_owned(),
+                    url: "https://pics.example.invalid/invalid.jpg".to_owned(),
+                    crop: Some(ScraperImageCrop::Rect {
+                        x: 0.8,
+                        y: 0.0,
+                        width: 0.5,
+                        height: 1.0,
+                    }),
+                    ..ScraperImage::default()
+                },
+            ],
+            original_language_mode: false,
+        };
+
+        let crops = super::candidate_service::candidate_image_crops(
+            &response.images,
+            ScraperItemType::Movie,
+        );
+        assert_eq!(
+            crops.get(&super::candidate_service::image_crop_key(
+                "POSTER",
+                &shared_url
+            )),
+            Some(&ScraperImageCrop::RightHalf)
+        );
+        assert_eq!(
+            crops.get(&super::candidate_service::image_crop_key(
+                "DISC",
+                &shared_url
+            )),
+            Some(&ScraperImageCrop::RightHalf)
+        );
+        assert!(
+            !crops.contains_key(&super::candidate_service::image_crop_key(
+                "FANART",
+                &shared_url
+            )),
+            "FANART sharing the same jacket URL must stay uncropped"
+        );
+        assert!(
+            !crops.contains_key(&super::candidate_service::image_crop_key(
+                "THUMB",
+                "https://pics.example.invalid/invalid.jpg"
+            )),
+            "invalid rect crop must be dropped"
+        );
+        assert_eq!(
+            crops.len(),
+            2,
+            "only valid POSTER/DISC crops should be kept"
+        );
+
+        let candidate = super::StoredMetadataCandidate {
+            id: "cand-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            provider: "jav".to_owned(),
+            provider_id: "SSIS-001".to_owned(),
+            candidate_json: json!({
+                "title": "SSIS-001 Sample",
+                "posterUrl": shared_url,
+                "fanartUrl": shared_url,
+                "images": {
+                    "POSTER": [shared_url],
+                    "FANART": [shared_url]
+                },
+                "imageCrops": {
+                    "POSTER|https://pics.example.invalid/ssis001pl.jpg": { "mode": "right_half" },
+                    "THUMB|https://pics.example.invalid/bad.jpg": { "mode": "rect", "x": 0.9, "y": 0.0, "width": 0.5, "height": 1.0 }
+                }
+            })
+            .to_string(),
+            score: 100.0,
+            status: "PENDING".to_owned(),
+            expires_at: None,
+            item_title: "SSIS-001".to_owned(),
+        };
+        let payload = candidate_payload(&candidate).expect("candidate payload");
+        assert_eq!(
+            payload
+                .image_crops
+                .get("POSTER|https://pics.example.invalid/ssis001pl.jpg"),
+            Some(&ScraperImageCrop::RightHalf)
+        );
+        assert_eq!(payload.image_crops.len(), 1);
+    }
 }

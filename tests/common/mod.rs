@@ -382,6 +382,7 @@ fn map_search_result(value: &Value, item_type: ScraperItemType) -> Option<Scrape
         provider_name: Some("Tmdb".to_owned()),
         image_url: value_string(value, "poster_path").map(|path| image_url(&path)),
         backdrop_image_url: value_string(value, "backdrop_path").map(|path| image_url(&path)),
+        exact_match: false,
     })
 }
 
@@ -495,6 +496,7 @@ fn append_images(target: &mut Vec<ScraperImage>, value: &Value, key: &str, image
                 .and_then(Value::as_i64)
                 .and_then(|value| i32::try_from(value).ok()),
             provider_name: Some("Tmdb".to_owned()),
+            crop: None,
         })
     }));
 }

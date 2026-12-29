@@ -21,7 +21,7 @@ use crate::{
     application::provider_cache::{CacheLookup, ProviderResponseCache, cache_key, ttl_for_method},
     application::{
         plugin_protocol::{
-            METADATA_BUNDLE_CAPABILITY, METADATA_CREDITS_CAPABILITY,
+            ImageCropSpec, METADATA_BUNDLE_CAPABILITY, METADATA_CREDITS_CAPABILITY,
             METADATA_EXTERNAL_IDS_CAPABILITY, METADATA_GET_CAPABILITY, METADATA_IMAGES_CAPABILITY,
             METADATA_SEARCH_CAPABILITY, METADATA_TRAILERS_CAPABILITY,
         },
@@ -31,6 +31,8 @@ use crate::{
     observability::resources::ResourceMetrics,
     storage::{Database, StorageError, StoredLibraryScraper},
 };
+
+pub use crate::application::plugin_protocol::ImageCropSpec as ScraperImageCrop;
 
 const SCRAPER_MAX_RETRIES: u32 = 2;
 const SCRAPER_RETRY_DELAY: Duration = Duration::from_millis(300);
@@ -490,6 +492,8 @@ pub struct ScraperSearchRequest {
     pub item_type: ScraperItemType,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub year: Option<i32>,
     pub language: String,
 }
@@ -504,9 +508,15 @@ impl ScraperSearchRequest {
         Self {
             item_type,
             name: name.into(),
+            raw_name: None,
             year,
             language: language.into(),
         }
+    }
+
+    pub fn with_raw_name(mut self, raw_name: Option<String>) -> Self {
+        self.raw_name = raw_name.filter(|value| !value.trim().is_empty());
+        self
     }
 }
 
@@ -636,6 +646,10 @@ pub struct ScraperSearchResult {
     pub image_url: Option<String>,
     #[serde(rename = "BackdropImageUrl", alias = "backdropImageUrl", default)]
     pub backdrop_image_url: Option<String>,
+    /// Optional provider hint that this result matched an unambiguous, unique identifier
+    /// (e.g. product code / ISBN / catalog number) directly extracted from the query.
+    #[serde(rename = "ExactMatch", alias = "exactMatch", default)]
+    pub exact_match: bool,
 }
 
 #[cfg(test)]
@@ -1967,7 +1981,7 @@ pub struct ScraperMetadataItem {
     pub provider_ids: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ScraperImagesResponse {
     #[serde(default)]
     pub images: Vec<ScraperImage>,
@@ -1975,7 +1989,7 @@ pub struct ScraperImagesResponse {
     pub original_language_mode: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ScraperImage {
     #[serde(rename = "Type", alias = "type", default)]
     pub image_type: String,
@@ -1991,6 +2005,13 @@ pub struct ScraperImage {
     pub height: Option<i32>,
     #[serde(rename = "ProviderName", alias = "providerName", default)]
     pub provider_name: Option<String>,
+    #[serde(
+        rename = "Crop",
+        alias = "crop",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub crop: Option<ImageCropSpec>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]

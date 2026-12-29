@@ -3280,6 +3280,106 @@ fn validate_relative_path(field: &str, path: &Path) -> Result<(), PluginManifest
     Ok(())
 }
 
+/// Declarative, host-enforced crop hint for scraper artwork (e.g. cropping the
+/// right-side vertical cover out of a landscape jacket image).
+///
+/// The host executes the crop safely in its own image pipeline after validating
+/// the downloaded image, so plugins never need to re-upload or proxy raw bytes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ImageCropSpec {
+    /// Crops the right-side portrait cover from a landscape image (`width > height`).
+    /// Portrait or square images are left untouched.
+    RightHalf,
+    /// Crops the left-side portrait cover from a landscape image (`width > height`).
+    /// Portrait or square images are left untouched.
+    LeftHalf,
+    /// Crops an explicit normalized rectangle (`0.0..=1.0` coordinates).
+    Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+}
+
+/// Standard front-cover width-to-height aspect ratio on landscape jacket artwork
+/// (e.g. 379x538 out of 800x538, roughly 2:3 portrait).
+const JACKET_COVER_ASPECT_RATIO: f64 = 0.7045;
+const MIN_CROP_RECT_RATIO: f64 = 0.05;
+const CROP_BOUND_EPSILON: f64 = 1e-6;
+
+impl ImageCropSpec {
+    /// Validates that normalized crop coordinates stay strictly within `[0.0, 1.0]`
+    /// and cover at least 5% along each axis.
+    pub fn is_valid(&self) -> bool {
+        match *self {
+            Self::RightHalf | Self::LeftHalf => true,
+            Self::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                x.is_finite()
+                    && y.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && x >= 0.0
+                    && y >= 0.0
+                    && width >= MIN_CROP_RECT_RATIO
+                    && height >= MIN_CROP_RECT_RATIO
+                    && (x + width) <= 1.0 + CROP_BOUND_EPSILON
+                    && (y + height) <= 1.0 + CROP_BOUND_EPSILON
+            }
+        }
+    }
+
+    /// Computes `(x, y, crop_width, crop_height)` in pixels for an image of dimensions
+    /// `(width, height)`. Returns `None` when the spec is invalid, dimensions are zero,
+    /// or the crop would be a no-op (such as `RightHalf` on an already-portrait image).
+    pub fn compute_region(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        if width == 0 || height == 0 || !self.is_valid() {
+            return None;
+        }
+        match *self {
+            Self::RightHalf | Self::LeftHalf => {
+                if width <= height {
+                    return None;
+                }
+                let target_w = ((f64::from(height) * JACKET_COVER_ASPECT_RATIO).round() as u32)
+                    .clamp(1, width);
+                if target_w >= width {
+                    return None;
+                }
+                let x = if matches!(self, Self::RightHalf) {
+                    width.saturating_sub(target_w)
+                } else {
+                    0
+                };
+                Some((x, 0, target_w, height))
+            }
+            Self::Rect {
+                x,
+                y,
+                width: w_ratio,
+                height: h_ratio,
+            } => {
+                let px = ((f64::from(width) * x).floor() as u32).min(width.saturating_sub(1));
+                let py = ((f64::from(height) * y).floor() as u32).min(height.saturating_sub(1));
+                let max_w = width.saturating_sub(px);
+                let max_h = height.saturating_sub(py);
+                let cw = ((f64::from(width) * w_ratio).round() as u32).clamp(1, max_w);
+                let ch = ((f64::from(height) * h_ratio).round() as u32).clamp(1, max_h);
+                if px == 0 && py == 0 && cw == width && ch == height {
+                    return None;
+                }
+                Some((px, py, cw, ch))
+            }
+        }
+    }
+}
+
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -3880,5 +3980,52 @@ mod tests {
             "capabilities": ["ip.location"]
         }));
         assert!(bad_transport.is_err());
+    }
+
+    #[test]
+    fn image_crop_spec_validates_and_computes_regions() {
+        use crate::ImageCropSpec;
+
+        let right: ImageCropSpec = serde_json::from_value(json!({ "mode": "right_half" }))
+            .expect("right_half crop should deserialize");
+        assert!(right.is_valid());
+        assert_eq!(right.compute_region(800, 538), Some((421, 0, 379, 538)));
+        assert_eq!(right.compute_region(400, 600), None);
+        assert_eq!(right.compute_region(500, 500), None);
+        assert_eq!(right.compute_region(0, 500), None);
+
+        let left: ImageCropSpec = serde_json::from_value(json!({ "mode": "left_half" }))
+            .expect("left_half crop should deserialize");
+        assert!(left.is_valid());
+        assert_eq!(left.compute_region(800, 538), Some((0, 0, 379, 538)));
+        assert_eq!(left.compute_region(400, 600), None);
+
+        let rect: ImageCropSpec = serde_json::from_value(json!({
+            "mode": "rect",
+            "x": 0.5,
+            "y": 0.0,
+            "width": 0.5,
+            "height": 1.0
+        }))
+        .expect("rect crop should deserialize");
+        assert!(rect.is_valid());
+        assert_eq!(rect.compute_region(800, 600), Some((400, 0, 400, 600)));
+
+        let invalid_rect = ImageCropSpec::Rect {
+            x: 0.7,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+        };
+        assert!(!invalid_rect.is_valid());
+        assert_eq!(invalid_rect.compute_region(800, 600), None);
+
+        let nan_rect = ImageCropSpec::Rect {
+            x: f64::NAN,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+        };
+        assert!(!nan_rect.is_valid());
     }
 }
