@@ -98,6 +98,7 @@
 
 html[data-lux-theme="light"] {
   color-scheme: light;
+  background: var(--lux-bg);
   --lux-bg: #ffffff;
   --lux-hero-tint-top: #ffffff;
   --lux-hero-tint-bottom: #ffffff;
