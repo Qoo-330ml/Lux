@@ -1928,6 +1928,7 @@ async fn manifest_discovery_presence_update_preserves_fingerprint_cas()
             device: None,
             inode: None,
             fingerprint: vec![1_u8; 32],
+            strm_target: None,
         },
         NewScanManifestSeenFilesystemEntry {
             filesystem_entry_id: "changed".to_owned(),
@@ -1937,6 +1938,7 @@ async fn manifest_discovery_presence_update_preserves_fingerprint_cas()
             device: None,
             inode: None,
             fingerprint: vec![3_u8; 32],
+            strm_target: None,
         },
         NewScanManifestSeenFilesystemEntry {
             filesystem_entry_id: "missing".to_owned(),
@@ -1946,6 +1948,7 @@ async fn manifest_discovery_presence_update_preserves_fingerprint_cas()
             device: None,
             inode: None,
             fingerprint: vec![4_u8; 32],
+            strm_target: None,
         },
     ];
     let chunk = NewScanManifestDiscoveryChunk {

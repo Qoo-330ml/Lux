@@ -808,6 +808,7 @@ impl ScanJobService {
             None;
         let mut unchanged_paths = Vec::new();
         let mut seen_filesystem_entries = Vec::new();
+        let mut seen_strm_tasks = BoundedTaskPool::new(preparation_concurrency);
         let mut preparation_tasks = BoundedTaskPool::new(preparation_concurrency);
         let mut in_flight_preparation_tasks = 0_usize;
         let mut positive_indexes = Vec::new();
@@ -864,6 +865,67 @@ impl ScanJobService {
                         None => false,
                     };
                     if inferred_suffix.is_none() || variant_identity_is_current {
+                        if is_strm_file(&path) {
+                            let seen_entry = NewScanManifestSeenFilesystemEntry {
+                                filesystem_entry_id: baseline.id.clone(),
+                                relative_path: observation.relative_path.clone(),
+                                size: observation.size,
+                                modified_at: observation.modified_at,
+                                device: observation.device,
+                                inode: observation.inode,
+                                fingerprint: observation.fingerprint.clone(),
+                                strm_target: None,
+                            };
+                            let task_root_path = root_path.clone();
+                            let observed = observation.clone();
+                            seen_strm_tasks.spawn(async move {
+                                let target = read_manifest_strm_target(
+                                    task_root_path,
+                                    observed.relative_path.clone(),
+                                    expected_root_device,
+                                    expected_root_inode,
+                                    observed,
+                                )
+                                .await;
+                                (seen_entry, is_media || is_sidecar, target)
+                            });
+                            if let Some(completed) = seen_strm_tasks.wait_for_slot().await {
+                                let (mut seen_entry, record_unchanged, target) =
+                                    completed.map_err(|error| ScannerError::Io {
+                                        path: root_path.clone(),
+                                        source: std::io::Error::other(error.to_string()),
+                                    })?;
+                                match target {
+                                    Ok(target) => {
+                                        seen_entry.strm_target = Some(
+                                            crate::storage::NewScanManifestSeenStrmTarget {
+                                                strm_target_kind:
+                                                    super::super::library::strm_target_kind_name(
+                                                        &target,
+                                                    )
+                                                    .to_owned(),
+                                                external_url: target.value,
+                                            },
+                                        );
+                                        if record_unchanged {
+                                            unchanged_paths.push(seen_entry.relative_path.clone());
+                                        }
+                                        seen_filesystem_entries.push(seen_entry);
+                                    }
+                                    Err(ScannerError::RootIdentityChanged(_)) => {
+                                        root_identity_lost = true;
+                                    }
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            relative_path = %seen_entry.relative_path,
+                                            error = %error,
+                                            "skipped unchanged STRM reconciliation because target could not be read stably"
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         seen_filesystem_entries.push(NewScanManifestSeenFilesystemEntry {
                             filesystem_entry_id: baseline.id.clone(),
                             relative_path: observation.relative_path.clone(),
@@ -872,6 +934,7 @@ impl ScanJobService {
                             device: observation.device,
                             inode: observation.inode,
                             fingerprint: observation.fingerprint.clone(),
+                            strm_target: None,
                         });
                         if is_media || is_sidecar {
                             unchanged_paths.push(observation.relative_path.clone());
@@ -973,6 +1036,38 @@ impl ScanJobService {
             }
         }
 
+        while let Some(completed) = seen_strm_tasks.join_next().await {
+            if cancellation.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let (mut seen_entry, record_unchanged, target) =
+                completed.map_err(|error| ScannerError::Io {
+                    path: root_path.clone(),
+                    source: std::io::Error::other(error.to_string()),
+                })?;
+            match target {
+                Ok(target) => {
+                    seen_entry.strm_target =
+                        Some(crate::storage::NewScanManifestSeenStrmTarget {
+                            strm_target_kind: super::super::library::strm_target_kind_name(&target)
+                                .to_owned(),
+                            external_url: target.value,
+                        });
+                    if record_unchanged {
+                        unchanged_paths.push(seen_entry.relative_path.clone());
+                    }
+                    seen_filesystem_entries.push(seen_entry);
+                }
+                Err(ScannerError::RootIdentityChanged(_)) => root_identity_lost = true,
+                Err(error) => {
+                    tracing::debug!(
+                        relative_path = %seen_entry.relative_path,
+                        error = %error,
+                        "skipped unchanged STRM reconciliation because target could not be read stably"
+                    );
+                }
+            }
+        }
         while let Some(prepared) = preparation_tasks.join_next().await {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(None);
