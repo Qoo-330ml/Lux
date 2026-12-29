@@ -4,8 +4,8 @@ import { HexStage } from "./HexStage";
 export function AdminDiscoverPage() {
   return (
     <div className="lux-admin-page">
-      <HexStage variant="plain">
-        <DiscoverHub />
+      <HexStage variant="grouped">
+        <DiscoverHub embedded />
       </HexStage>
     </div>
   );

@@ -44,9 +44,9 @@
 }
 
 :root {
-  --hg-brand-accent: #0a84ff;
-  --hg-brand-accent-hover: #409cff;
-  --hg-brand-accent-fg: #ffffff;
+  --hg-brand-accent: var(--lux-accent, #e5e7eb);
+  --hg-brand-accent-hover: color-mix(in oklab, var(--lux-accent, #e5e7eb) 86%, #ffffff);
+  --hg-brand-accent-fg: var(--lux-accent-foreground, #111318);
 
   --color-background: var(--lux-bg, #000000);
   --color-foreground: var(--lux-text, #f5f5f7);
@@ -56,11 +56,11 @@
   --color-popover-foreground: var(--lux-text, #f5f5f7);
   --color-primary: var(--hg-brand-accent);
   --color-primary-foreground: var(--hg-brand-accent-fg);
-  --color-secondary: rgba(118, 118, 128, 0.24);
+  --color-secondary: var(--lux-bg-pill, rgba(118, 118, 128, 0.24));
   --color-secondary-foreground: var(--lux-text, #f5f5f7);
   --color-muted: var(--lux-canvas-card, #1c1c1e);
   --color-muted-foreground: var(--lux-muted, rgba(235, 235, 245, 0.68));
-  --color-accent: color-mix(in srgb, var(--hg-brand-accent) 18%, transparent);
+  --color-accent: color-mix(in oklab, var(--hg-brand-accent) 16%, transparent);
   --color-accent-foreground: var(--hg-brand-accent);
   --color-destructive: var(--lux-status-danger, #ff453a);
   --color-destructive-foreground: #ffffff;
@@ -70,13 +70,13 @@
   --color-info-foreground: #ffffff;
   --color-warning: var(--lux-status-warning, #ff9f0a);
   --color-warning-foreground: #1b170d;
-  --color-border: var(--lux-hairline, rgba(255, 255, 255, 0.11));
-  --color-input: var(--lux-line-soft, rgba(255, 255, 255, 0.13));
-  --color-ring: color-mix(in srgb, var(--hg-brand-accent) 34%, transparent);
+  --color-border: var(--lux-hairline, rgba(255, 255, 255, 0.095));
+  --color-input: var(--lux-line-soft, rgba(255, 255, 255, 0.12));
+  --color-ring: color-mix(in oklab, var(--hg-brand-accent) 38%, transparent);
   --color-sidebar: var(--lux-sidebar-bg, rgba(20, 20, 22, 0.88));
   --color-surface: var(--lux-canvas-card, #1c1c1e);
-  --color-surface-hover: var(--lux-surface-hover, rgba(255, 255, 255, 0.06));
-  --color-surface-active: color-mix(in srgb, var(--hg-brand-accent) 18%, transparent);
+  --color-surface-hover: var(--lux-surface-hover, rgba(255, 255, 255, 0.08));
+  --color-surface-active: color-mix(in oklab, var(--hg-brand-accent) 16%, transparent);
 
   --bg-main: 0 0% 0%;
   --bg-card: 240 8% 5%;
@@ -128,9 +128,9 @@
 }
 
 :root[data-lux-theme="light"] {
-  --hg-brand-accent: #007aff;
-  --hg-brand-accent-hover: #0062cc;
-  --hg-brand-accent-fg: #ffffff;
+  --hg-brand-accent: var(--lux-accent, #2c2f36);
+  --hg-brand-accent-hover: color-mix(in oklab, var(--lux-accent, #2c2f36) 86%, #000000);
+  --hg-brand-accent-fg: var(--lux-accent-foreground, #ffffff);
 
   --color-background: var(--lux-bg, #ffffff);
   --color-foreground: var(--lux-text, #1c1c1e);
@@ -142,23 +142,23 @@
   --color-secondary-foreground: var(--lux-text, #1c1c1e);
   --color-muted: rgba(118, 118, 128, 0.08);
   --color-muted-foreground: var(--lux-muted, #515156);
-  --color-accent: color-mix(in srgb, var(--hg-brand-accent) 11%, transparent);
+  --color-accent: color-mix(in oklab, var(--hg-brand-accent) 11%, transparent);
   --color-accent-foreground: var(--hg-brand-accent);
-  --color-destructive: #ff3b30;
+  --color-destructive: var(--lux-status-danger, #c62828);
   --color-destructive-foreground: #ffffff;
-  --color-success: #34c759;
+  --color-success: var(--lux-status-success, #1b7a32);
   --color-success-foreground: #ffffff;
-  --color-info: #007aff;
+  --color-info: var(--lux-status-info, #0066cc);
   --color-info-foreground: #ffffff;
-  --color-warning: #ff9500;
+  --color-warning: var(--lux-status-warning, #a15800);
   --color-warning-foreground: #ffffff;
   --color-border: var(--lux-hairline, rgba(0, 0, 0, 0.08));
   --color-input: rgba(0, 0, 0, 0.1);
-  --color-ring: color-mix(in srgb, var(--hg-brand-accent) 26%, transparent);
+  --color-ring: color-mix(in oklab, var(--hg-brand-accent) 26%, transparent);
   --color-sidebar: var(--lux-sidebar-bg, rgba(247, 247, 249, 0.88));
   --color-surface: #ffffff;
-  --color-surface-hover: rgba(0, 0, 0, 0.04);
-  --color-surface-active: color-mix(in srgb, var(--hg-brand-accent) 11%, transparent);
+  --color-surface-hover: var(--lux-surface-hover, rgba(0, 0, 0, 0.055));
+  --color-surface-active: color-mix(in oklab, var(--hg-brand-accent) 11%, transparent);
 
   --bg-main: 0 0% 100%;
   --bg-card: 0 0% 100%;
@@ -178,22 +178,11 @@
   --hg-hairline-strong: rgba(0, 0, 0, 0.14);
   --hg-switch-off: rgba(120, 120, 128, 0.28);
   --hg-heat-0: #ebebf0;
-  --hg-heat-1: color-mix(in srgb, var(--hg-brand-accent) 24%, #ffffff);
-  --hg-heat-2: color-mix(in srgb, var(--hg-brand-accent) 48%, #ffffff);
-  --hg-heat-3: color-mix(in srgb, var(--hg-brand-accent) 74%, #ffffff);
+  --hg-heat-1: color-mix(in oklab, var(--hg-brand-accent) 24%, #ffffff);
+  --hg-heat-2: color-mix(in oklab, var(--hg-brand-accent) 48%, #ffffff);
+  --hg-heat-3: color-mix(in oklab, var(--hg-brand-accent) 74%, #ffffff);
   --hg-heat-4: var(--hg-brand-accent);
   --hg-scrollbar-thumb: rgba(0, 0, 0, 0.18);
-}
-
-/* Follow Lux user-selected vibrant accent presets automatically */
-html[data-lux-accent="podcast"],
-html[data-lux-accent="berry"],
-html[data-lux-accent="ocean"],
-html[data-lux-accent="amber"],
-html[data-lux-accent="mint"] {
-  --hg-brand-accent: var(--lux-accent);
-  --hg-brand-accent-hover: color-mix(in srgb, var(--lux-accent) 86%, #ffffff);
-  --hg-brand-accent-fg: var(--lux-accent-foreground, #ffffff);
 }
 
 /* Neutralize Lux bare form defaults inside Hexgate stages & Radix/SlidePanel portals so Tailwind Input/Select/Textarea classes win cleanly */
@@ -325,12 +314,10 @@ html[data-lux-accent="mint"] {
 
 .hg-inset-group {
   background: var(--hg-settings-group);
+  border: 0;
   border-radius: 14px;
   overflow: hidden;
-}
-
-html:not([data-lux-theme="light"]) .hg-inset-group {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  box-shadow: none;
 }
 
 .hg-settings-stage {
@@ -344,14 +331,10 @@ html:not([data-lux-theme="light"]) .hg-inset-group {
   box-shadow: none;
 }
 
-html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="card"] {
-  border-color: rgba(255, 255, 255, 0.06);
-}
-
 .hg-settings-stage [data-ui-slot="card-header"] {
   border-bottom: 1px solid var(--hg-hairline);
-  padding-top: 14px;
-  padding-bottom: 12px;
+  padding-top: 15px;
+  padding-bottom: 13px;
 }
 
 .hg-settings-stage [data-ui-slot="card-content"] {
@@ -360,13 +343,19 @@ html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="card"] {
 
 .hg-settings-stage [data-ui-slot="table-wrap"] {
   border-radius: 14px;
-  border: 1px solid transparent;
+  border: 0;
   background-color: var(--hg-settings-group);
   overflow-x: auto;
+  box-shadow: none;
 }
 
-html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="table-wrap"] {
-  border-color: rgba(255, 255, 255, 0.06);
+.hg-settings-stage [data-ui-slot="table-head"] {
+  color: var(--lux-subtle);
+  font-size: 12px;
+}
+
+.hg-settings-stage [data-ui-slot="table-row"] {
+  border-color: var(--lux-hairline);
 }
 
 .hg-settings-stage [data-ui-slot="card"] [data-ui-slot="table-wrap"],
@@ -375,16 +364,14 @@ html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="table-wrap"
   border-left: 0;
   border-right: 0;
   background-color: transparent;
+  box-shadow: none;
 }
 
 .hg-settings-stage [data-ui-slot="empty-state"] {
   border-radius: 14px;
   border: 0;
   background-color: var(--hg-settings-group);
-}
-
-html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="empty-state"] {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  box-shadow: none;
 }
 
 .hg-settings-stage [data-ui-slot="card"] [data-ui-slot="empty-state"],
@@ -393,8 +380,52 @@ html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="empty-state
   box-shadow: none;
 }
 
+/* Unify Hexgate SegmentedControl into Apple Settings pill track */
 :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] {
+  border: 0;
+  border-radius: 999px;
+  padding: 3px;
+  gap: 3px;
   background-color: var(--lux-bg-pill, rgba(118, 118, 128, 0.24));
+}
+
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button {
+  border-radius: 999px;
+  min-height: 29px;
+  padding-inline: 12px;
+  color: var(--lux-muted);
+}
+
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button:hover:not([data-active="true"]) {
+  color: var(--lux-text);
+  background-color: color-mix(in oklab, var(--lux-text) 6%, transparent);
+}
+
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button[data-active="true"] {
+  background-color: var(--lux-surface-raised, #2c2c2e);
+  color: var(--lux-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button[data-active="true"] {
+  background-color: #ffffff;
+  color: var(--lux-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+}
+
+/* Unify Hexgate buttons to Apple pill silhouettes and softened secondary fills */
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="button"]:not(.rounded-none):not(.rounded-l-none):not(.rounded-r-none) {
+  border-radius: 999px;
+}
+
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="button"][class*="border-border"] {
+  border-color: var(--lux-hairline);
+  background-color: var(--lux-bg-pill);
+}
+
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="button"][class*="border-border"]:hover:not(:disabled) {
+  border-color: var(--lux-line-soft);
+  background-color: var(--lux-bg-pill-hover);
 }
 
 :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where([data-ui-slot="input"], [data-ui-slot="textarea"], [data-ui-slot="select-trigger"], select) {
@@ -404,11 +435,20 @@ html:not([data-lux-theme="light"]) .hg-settings-stage [data-ui-slot="empty-state
 
 :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where([data-ui-slot="input"], [data-ui-slot="textarea"], [data-ui-slot="select-trigger"], select):focus-visible {
   background-color: var(--lux-surface-raised, #2c2c2e);
-  border-color: color-mix(in srgb, var(--color-primary) 45%, transparent);
+  border-color: color-mix(in oklab, var(--color-primary) 45%, transparent);
 }
 
 html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where([data-ui-slot="input"], [data-ui-slot="textarea"], [data-ui-slot="select-trigger"], select):focus-visible {
   background-color: #ffffff;
+}
+
+@media (forced-colors: active) {
+  .hg-inset-group,
+  .hg-settings-stage [data-ui-slot="card"],
+  .hg-settings-stage [data-ui-slot="table-wrap"],
+  .hg-settings-stage [data-ui-slot="empty-state"] {
+    border: 1px solid CanvasText;
+  }
 }
 
 .hg-grid-matrix {
@@ -455,10 +495,14 @@ html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [da
 }
 
 .native-plugin-surface {
-  border: 1px solid var(--color-border);
+  border: 0;
   background: var(--color-card);
   border-radius: 14px;
   box-shadow: var(--hg-shadow-card);
+}
+
+:root[data-lux-theme="light"] .native-plugin-surface {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.045);
 }
 
 .no-scrollbar {
@@ -490,10 +534,10 @@ html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [da
 .hg-stripe-waiting {
   background-image: repeating-linear-gradient(
     -45deg,
-    #0ea5e9,
-    #0ea5e9 5px,
-    #38bdf8 5px,
-    #38bdf8 10px
+    color-mix(in oklab, var(--hg-brand-accent) 70%, transparent),
+    color-mix(in oklab, var(--hg-brand-accent) 70%, transparent) 5px,
+    color-mix(in oklab, var(--hg-brand-accent) 32%, transparent) 5px,
+    color-mix(in oklab, var(--hg-brand-accent) 32%, transparent) 10px
   );
   background-size: 20px 20px;
   animation: hg-stripe-slide 1.4s linear infinite;

@@ -186,11 +186,13 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
 /* ==================== Unified Sidebar Admin Subnav (Apple Segmented Pills) ==================== */
 
 .lux-admin-subnav {
-  display: flex;
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
   flex-wrap: nowrap;
   align-items: center;
   gap: 3px;
-  margin-bottom: 20px;
+  margin-bottom: 22px;
   padding: 4px;
   border-radius: 999px;
   background: var(--lux-bg-pill);
@@ -207,12 +209,12 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 31px;
-  padding: 0 10px;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 13px;
   border-radius: 999px;
   color: var(--lux-muted);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   font-weight: 560;
   text-decoration: none;
   white-space: nowrap;
@@ -221,17 +223,18 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
 
 .lux-admin-subnav-link:hover {
   color: var(--lux-text);
-  background: color-mix(in srgb, var(--lux-text) 6%, transparent);
+  background: color-mix(in oklab, var(--lux-text) 6%, transparent);
 }
 
 .lux-admin-subnav-link.is-active {
   color: var(--lux-text);
-  background: var(--lux-canvas-card);
+  background: var(--lux-surface-raised);
   font-weight: 650;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
 html[data-lux-theme="light"] .lux-admin-subnav-link.is-active {
+  background: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
 }
 
@@ -273,27 +276,33 @@ html[data-lux-theme="light"] .lux-admin-subnav-link.is-active {
 
 .lux-admin-hex-switch-btn:hover {
   color: var(--lux-text);
-  background: color-mix(in srgb, var(--lux-text) 6%, transparent);
+  background: color-mix(in oklab, var(--lux-text) 6%, transparent);
 }
 
 .lux-admin-hex-switch-btn.is-active {
   color: var(--lux-text);
-  background: var(--lux-canvas-card);
+  background: var(--lux-surface-raised);
   font-weight: 650;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
 html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
+  background: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
 }
 
+/* Cloud & Pipeline subtabs: Apple Pill Segmented Track (unified with .lux-admin-hex-switch) */
 .lux-admin-hex-subtabs {
-  display: flex;
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
-  margin-bottom: 18px;
-  border-bottom: 1px solid var(--lux-hairline);
+  gap: 3px;
+  margin-bottom: 20px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--lux-bg-pill);
   overflow-x: auto;
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -310,34 +319,33 @@ html[data-lux-theme="light"] .lux-admin-hex-switch-btn.is-active {
   white-space: nowrap;
   align-items: center;
   gap: 6px;
-  padding: 8px 14px 10px;
+  min-height: 32px;
+  padding: 0 13px;
   border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--lux-muted);
-  font-size: 0.84rem;
+  font-size: 0.8rem;
   font-weight: 560;
   cursor: pointer;
-  transition: color 0.16s ease;
+  transition: color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
 }
 
 .lux-admin-hex-subtab:hover {
   color: var(--lux-text);
+  background: color-mix(in oklab, var(--lux-text) 6%, transparent);
 }
 
 .lux-admin-hex-subtab.is-active {
   color: var(--lux-text);
+  background: var(--lux-surface-raised);
   font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
-.lux-admin-hex-subtab.is-active::after {
-  content: "";
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 999px;
-  background: var(--lux-accent);
+html[data-lux-theme="light"] .lux-admin-hex-subtab.is-active {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
 }
 
 /* ==================== Apple Podcasts v3 Admin KPI Grid ==================== */
@@ -528,6 +536,118 @@ html[data-lux-theme="light"] .lux-inset-group {
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+
+/* ==================== Interactive Apple Settings Navigation Rows (Dashboard Cloud & Pipeline) ==================== */
+
+.lux-inset-nav-row {
+  justify-content: space-between;
+  gap: 16px;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color 0.15s ease;
+}
+
+.lux-inset-nav-row:hover {
+  background: var(--lux-surface-hover);
+}
+
+.lux-inset-nav-row:focus-visible {
+  outline: 2px solid var(--lux-focus-ring);
+  outline-offset: -2px;
+}
+
+.lux-inset-nav-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.lux-inset-nav-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lux-inset-nav-copy strong {
+  color: var(--lux-text);
+  font-size: 0.88rem;
+  font-weight: 640;
+  letter-spacing: -0.012em;
+}
+
+.lux-inset-nav-copy span {
+  color: var(--lux-muted);
+  font-size: 0.76rem;
+  line-height: 1.4;
+}
+
+.lux-inset-nav-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.lux-inset-nav-value {
+  color: var(--lux-text);
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lux-inset-chevron {
+  color: var(--lux-subtle);
+  flex-shrink: 0;
+  transition: transform 0.16s var(--lux-ease), color 0.16s ease;
+}
+
+.lux-inset-nav-row:hover .lux-inset-chevron {
+  color: var(--lux-text);
+  transform: translateX(2px);
+}
+
+.lux-bento-icon-tile.is-cloud {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.lux-bento-icon-tile.is-subscribe {
+  color: #bf5af2;
+  background: rgba(191, 90, 242, 0.15);
+}
+
+.lux-bento-icon-tile.is-strm {
+  color: #30d158;
+  background: rgba(48, 209, 88, 0.14);
+}
+
+.lux-bento-icon-tile.is-recent {
+  color: #ff9f0a;
+  background: rgba(255, 159, 10, 0.15);
+}
+
+html[data-lux-theme="light"] .lux-bento-icon-tile.is-cloud {
+  color: #0284c7;
+  background: rgba(2, 132, 199, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-bento-icon-tile.is-subscribe {
+  color: #872ec4;
+  background: rgba(135, 46, 196, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-bento-icon-tile.is-strm {
+  color: #1b7a32;
+  background: rgba(27, 122, 50, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-bento-icon-tile.is-recent {
+  color: #b45309;
+  background: rgba(180, 83, 9, 0.11);
 }
 
 /* ==================== Now Playing Inset Grouped Rows ==================== */

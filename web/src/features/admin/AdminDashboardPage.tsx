@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Clock3, Cpu, Database, MemoryStick, Pencil, Users, X } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Clock3, Cloud, Compass, Cpu, Database, FileVideo2, MemoryStick, Pencil, Sparkles, Users, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { AdminDashboardActivity } from "./AdminDashboardActivity";
@@ -263,37 +263,83 @@ export function AdminDashboardPage() {
               </Link>
             </div>
           </div>
-          <div className="lux-kpi-grid" aria-label="云盘与管线健康指标">
-            <div className="lux-kpi-card">
-              <span className="lux-kpi-label">115 账号池</span>
-              <strong className="lux-kpi-value lux-admin-overview-metric-value">
-                {formatCount(hexgateHealth.data.accounts?.online ?? 0)} / {formatCount(hexgateHealth.data.accounts?.total ?? 0)}
-              </strong>
-              <span className="lux-kpi-sub">在线 / 已配置账号</span>
-            </div>
-            <div className="lux-kpi-card">
-              <span className="lux-kpi-label">自动订阅</span>
-              <strong className="lux-kpi-value lux-admin-overview-metric-value">
-                {formatCount(hexgateHealth.data.subscriptions?.active ?? 0)}
-              </strong>
-              <span className="lux-kpi-sub">共 {formatCount(hexgateHealth.data.subscriptions?.total ?? 0)} 项订阅任务</span>
-            </div>
-            <div className="lux-kpi-card">
-              <span className="lux-kpi-label">STRM 任务</span>
-              <strong className="lux-kpi-value lux-admin-overview-metric-value">
-                {formatCount(hexgateHealth.data.strm?.tasks ?? 0)}
-              </strong>
-              <span className="lux-kpi-sub">
-                {hexgateHealth.data.strm?.running ? "正在同步生成中…" : "进程内增量联动已就绪"}
-              </span>
-            </div>
-            <div className="lux-kpi-card">
-              <span className="lux-kpi-label">近 7 天新增</span>
-              <strong className="lux-kpi-value lux-admin-overview-metric-value">
-                {formatCount(hexgateHealth.data.stats?.added_last_7_days ?? 0)}
-              </strong>
-              <span className="lux-kpi-sub">已直连 Lux 媒体库统计</span>
-            </div>
+          <div className="lux-inset-group lux-admin-pipeline-group" aria-label="云盘与管线健康指标">
+            <Link className="lux-inset-row lux-inset-nav-row" to="/admin/cloud?tab=115">
+              <div className="lux-inset-nav-main">
+                <span className="lux-bento-icon-tile is-cloud" aria-hidden="true">
+                  <Cloud size={14} strokeWidth={1.85} />
+                </span>
+                <div className="lux-inset-nav-copy">
+                  <strong>115 账号池</strong>
+                  <span>在线 / 已配置账号</span>
+                </div>
+              </div>
+              <div className="lux-inset-nav-trailing">
+                <strong className="lux-inset-nav-value">
+                  {formatCount(hexgateHealth.data.accounts?.online ?? 0)} / {formatCount(hexgateHealth.data.accounts?.total ?? 0)}
+                </strong>
+                <ChevronRight className="lux-inset-chevron" size={16} aria-hidden="true" />
+              </div>
+            </Link>
+
+            <Link className="lux-inset-row lux-inset-nav-row" to="/admin/discover">
+              <div className="lux-inset-nav-main">
+                <span className="lux-bento-icon-tile is-subscribe" aria-hidden="true">
+                  <Compass size={14} strokeWidth={1.85} />
+                </span>
+                <div className="lux-inset-nav-copy">
+                  <strong>自动订阅</strong>
+                  <span>共 {formatCount(hexgateHealth.data.subscriptions?.total ?? 0)} 项订阅任务</span>
+                </div>
+              </div>
+              <div className="lux-inset-nav-trailing">
+                <strong className="lux-inset-nav-value">
+                  {formatCount(hexgateHealth.data.subscriptions?.active ?? 0)} 项活跃
+                </strong>
+                <ChevronRight className="lux-inset-chevron" size={16} aria-hidden="true" />
+              </div>
+            </Link>
+
+            <Link className="lux-inset-row lux-inset-nav-row" to="/admin/cloud?tab=strm">
+              <div className="lux-inset-nav-main">
+                <span className="lux-bento-icon-tile is-strm" aria-hidden="true">
+                  <FileVideo2 size={14} strokeWidth={1.85} />
+                </span>
+                <div className="lux-inset-nav-copy">
+                  <strong>STRM 任务</strong>
+                  <span>
+                    {hexgateHealth.data.strm?.running ? "正在同步生成中…" : "进程内增量联动已就绪"}
+                  </span>
+                </div>
+              </div>
+              <div className="lux-inset-nav-trailing">
+                {hexgateHealth.data.strm?.running ? (
+                  <span className="lux-status-pill is-direct"><i />同步中</span>
+                ) : null}
+                <strong className="lux-inset-nav-value">
+                  {formatCount(hexgateHealth.data.strm?.tasks ?? 0)} 个任务
+                </strong>
+                <ChevronRight className="lux-inset-chevron" size={16} aria-hidden="true" />
+              </div>
+            </Link>
+
+            <Link className="lux-inset-row lux-inset-nav-row" to="/admin/libraries">
+              <div className="lux-inset-nav-main">
+                <span className="lux-bento-icon-tile is-recent" aria-hidden="true">
+                  <Sparkles size={14} strokeWidth={1.85} />
+                </span>
+                <div className="lux-inset-nav-copy">
+                  <strong>近 7 天新增</strong>
+                  <span>已直连 Lux 媒体库统计</span>
+                </div>
+              </div>
+              <div className="lux-inset-nav-trailing">
+                <strong className="lux-inset-nav-value">
+                  +{formatCount(hexgateHealth.data.stats?.added_last_7_days ?? 0)}
+                </strong>
+                <ChevronRight className="lux-inset-chevron" size={16} aria-hidden="true" />
+              </div>
+            </Link>
           </div>
         </section>
       ) : null}

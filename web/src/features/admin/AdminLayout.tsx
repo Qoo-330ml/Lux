@@ -17,6 +17,23 @@ const primaryNavCount = 4;
 const primaryNav = adminNav.slice(0, primaryNavCount);
 const secondaryNav = adminNav.slice(primaryNavCount);
 
+/** Routes already pinned directly under "服务端" in LuxShell's left sidebar. */
+const sidebarPinnedAdminRoutes = new Set([
+  "/admin/libraries",
+  "/admin/discover",
+  "/admin/plugins",
+  "/admin/settings",
+]);
+const consoleSubnav = adminNav.filter(({ to }) => !sidebarPinnedAdminRoutes.has(to));
+
+function isSidebarPinnedAdminRoute(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
+  for (const route of sidebarPinnedAdminRoutes) {
+    if (normalized === route || normalized.startsWith(`${route}/`)) return true;
+  }
+  return false;
+}
+
 export function AdminLayout() {
   const queryClient = useQueryClient();
   const { pathname } = useLocation();
@@ -73,6 +90,7 @@ export function AdminLayout() {
   }, [closeMoreSheet, moreOpen]);
 
   const isDiscoverRoute = pathname === "/admin/discover" || pathname.startsWith("/admin/discover/");
+  const showConsoleSubnav = hasUnifiedSidebar && !isSidebarPinnedAdminRoute(pathname);
   const secondaryActive = secondaryNav.some(({ to }) => pathname === to || pathname.startsWith(`${to}/`));
 
   const preload = (to: string) => {
@@ -112,9 +130,9 @@ export function AdminLayout() {
         </aside>
       ) : null}
       <div className="lux-admin-content">
-        {hasUnifiedSidebar ? (
-          <nav className="lux-admin-subnav" aria-label="管理员导航">
-            {adminNav.map(({ to, label, icon: Icon, end }) => (
+        {showConsoleSubnav ? (
+          <nav className="lux-admin-subnav" aria-label="控制台导航">
+            {consoleSubnav.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}

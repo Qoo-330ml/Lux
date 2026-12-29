@@ -441,4 +441,46 @@ describe("AdminDashboardPage", () => {
     });
     expect(container.querySelector('[role="dialog"] [role="alert"]')).toBeNull();
   });
+
+  it("renders Hexgate cloud & pipeline summary as interactive Apple Inset Grouped rows", async () => {
+    vi.spyOn(api, "adminDashboard").mockResolvedValue(dashboard);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        accounts: { online: 2, total: 3 },
+        subscriptions: { active: 5, total: 8 },
+        strm: { tasks: 4, running: true },
+        stats: { added_last_7_days: 19 },
+      }),
+    } as Response);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AdminDashboardPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.querySelector(".lux-admin-pipeline-group")).not.toBeNull());
+    });
+
+    const pipelineGroup = container.querySelector(".lux-admin-pipeline-group")!;
+    expect(pipelineGroup.querySelectorAll(".lux-kpi-card")).toHaveLength(0);
+    const rows = [...pipelineGroup.querySelectorAll<HTMLAnchorElement>("a.lux-inset-row.lux-inset-nav-row")];
+    expect(rows.map((row) => row.getAttribute("href"))).toEqual([
+      "/admin/cloud?tab=115",
+      "/admin/discover",
+      "/admin/cloud?tab=strm",
+      "/admin/libraries",
+    ]);
+    expect(pipelineGroup.textContent).toContain("2 / 3");
+    expect(pipelineGroup.textContent).toContain("5 项活跃");
+    expect(pipelineGroup.textContent).toContain("同步中");
+    expect(pipelineGroup.textContent).toContain("+19");
+  });
 });

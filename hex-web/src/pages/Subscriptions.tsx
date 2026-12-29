@@ -52,6 +52,7 @@ import {
 import type { DiscoverCard, ResourceCandidate, SubscriptionSummary } from "./subscriptions/types"
 
 type SubscriptionsPageProps = {
+  embedded?: boolean
   settingsAction?: ReactNode
 }
 
@@ -62,7 +63,7 @@ function parseWorkspaceTab(raw: string | null): WorkspaceTab {
   return "subs"
 }
 
-export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageProps = {}) {
+export default function SubscriptionsPage({ embedded = false, settingsAction }: SubscriptionsPageProps = {}) {
   const { toast } = useToast()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -131,12 +132,18 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
   return (
     <div className="space-y-4">
       {/* Apple Podcasts Frameless Header */}
-      <header className="flex flex-wrap items-end justify-between gap-3 pb-4 border-b border-border">
+      <header
+        className={
+          embedded
+            ? "lux-admin-page-heading"
+            : "flex flex-wrap items-end justify-between gap-3 pb-4 border-b border-border"
+        }
+      >
         <div>
-          <h1 className="hg-page-title shrink-0">
+          <h1 className={embedded ? undefined : "hg-page-title shrink-0"}>
             资源订阅
           </h1>
-          <p className="mt-1.5 text-[13.5px] text-muted-foreground">
+          <p className={embedded ? undefined : "mt-1.5 text-[13.5px] text-muted-foreground"}>
             管理剧集与电影追更、更新日历、候选池、资源源与 HexPool 协作。
           </p>
         </div>
@@ -151,7 +158,7 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
             订阅
           </Button>
           {settingsAction}
-          {layoutCtx && (
+          {!embedded && layoutCtx && (
             <div className="lg:hidden">
               <AccountMenu
                 profile={layoutCtx.profile}

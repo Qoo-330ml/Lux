@@ -8,6 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AdminLayout } from "../src/features/admin/AdminLayout";
+import { ShellContext } from "../src/components/layout/shell-context";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -17,18 +18,20 @@ vi.mock("../src/features/hex/HexAdminEventsBridge", () => ({ HexAdminEventsBridg
 let container: HTMLDivElement;
 let root: Root;
 
-function render(path: string) {
+function render(path: string, hasUnifiedSidebar = false) {
   act(() => {
     root.render(
       <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/admin" element={<AdminLayout />}>
-              <Route index element={<div>dash</div>} />
-              <Route path="*" element={<div>page</div>} />
-            </Route>
-          </Routes>
-        </MemoryRouter>
+        <ShellContext.Provider value={{ hasUnifiedSidebar }}>
+          <MemoryRouter key={path} initialEntries={[path]}>
+            <Routes>
+              <Route path="/admin" element={<AdminLayout />}>
+                <Route index element={<div>dash</div>} />
+                <Route path="*" element={<div>page</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </ShellContext.Provider>
       </QueryClientProvider>,
     );
   });
@@ -118,5 +121,19 @@ describe("admin mobile navigation", () => {
     expect(lightThemeCss).not.toMatch(/\.lux-admin-schedule-field input(?::focus)?\s*[,{]/);
     expect(lightThemeCss).not.toMatch(/\.lux-admin-root-form input(?::focus)?\s*[,{]/);
     expect(lightThemeCss).not.toMatch(/\.lux-admin-password-row input(?::focus)?\s*[,{]/);
+  });
+
+  it("shows compact 8-item console subnav on console routes and hides it on sidebar-pinned routes", () => {
+    render("/admin", true);
+    const subnav = container.querySelector("nav.lux-admin-subnav");
+    expect(subnav).not.toBeNull();
+    const labels = [...subnav!.querySelectorAll("a")].map((el) => el.textContent);
+    expect(labels).toEqual(["仪表盘", "云盘", "播放", "支付", "通知", "用户与权限", "任务与日志", "更新日志"]);
+
+    render("/admin/discover", true);
+    expect(container.querySelector("nav.lux-admin-subnav")).toBeNull();
+
+    render("/admin/libraries", true);
+    expect(container.querySelector("nav.lux-admin-subnav")).toBeNull();
   });
 });

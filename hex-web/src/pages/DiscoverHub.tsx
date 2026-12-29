@@ -2,7 +2,7 @@ import { Link2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import SubscriptionsPage from "@/pages/Subscriptions"
 
-export default function DiscoverHub() {
+export default function DiscoverHub({ embedded = false }: { embedded?: boolean } = {}) {
   const settingsAction = (
     <Button
       variant="secondary"
@@ -17,5 +17,5 @@ export default function DiscoverHub() {
     </Button>
   )
 
-  return <SubscriptionsPage settingsAction={settingsAction} />
+  return <SubscriptionsPage embedded={embedded} settingsAction={settingsAction} />
 }

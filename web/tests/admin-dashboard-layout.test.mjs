@@ -176,3 +176,14 @@ test("now-playing cards use theme tokens and compact proportions", () => {
   assert.doesNotMatch(stylesheet, /\.lux-now-playing-network-field \+ \.lux-now-playing-network-field \{[^}]*border-left:\s*1px/);
   assert.match(stylesheet, /html\[data-lux-theme="light"\]\s+\.lux-now-playing-card[\s\S]*?background:\s*var\(--lux-canvas-card\)/);
 });
+
+test("fused Hexgate styles align with Apple Settings pills, borderless dark cards, and Lux accent tokens", () => {
+  const hexThemeCss = readFileSync(new URL("../src/features/hex/hex-theme.css", import.meta.url), "utf8");
+  const subtabsRule = extractBlock(stylesheet, ".lux-admin-hex-subtabs {");
+
+  assert.match(hexThemeCss, /--hg-brand-accent:\s*var\(--lux-accent,/);
+  assert.match(hexThemeCss, /--hg-brand-accent-fg:\s*var\(--lux-accent-foreground,/);
+  assert.doesNotMatch(hexThemeCss, /html:not\(\[data-lux-theme="light"\]\)\s+\.hg-inset-group/);
+  assert.match(subtabsRule, /border-radius:\s*999px/);
+  assert.doesNotMatch(stylesheet, /\.lux-admin-hex-subtab\.is-active::after\s*\{/);
+});
