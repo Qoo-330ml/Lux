@@ -1,6 +1,6 @@
-import { createContext, memo, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Check, LayoutGrid, List, Play } from "lucide-react";
+import { Check, Columns3, LayoutGrid, List, Play } from "lucide-react";
 import type { MediaItem } from "../../lib/api/types";
 import {
   EpisodeCount,
@@ -14,6 +14,7 @@ import {
   runtimeLabel,
 } from "../../lib/media/display";
 import { useImageVariants } from "../../lib/media/image-variants";
+import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { useMediaEpisodes } from "./useMediaEpisodes";
 import { LuxButton, luxButtonClass } from "../../components/ui";
 
@@ -31,8 +32,9 @@ function useEpisodeData() {
 }
 
 export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: media, children }: { item: MediaItem; children: ReactNode }) {
-  const { seasonItems, activeSeason, selectedSeasonId, selectSeason, singleSeason, episodes, episodeItems } = useEpisodeData();
+  const { seasonItems, activeSeason, selectedSeasonId, selectSeason, singleSeason, episodes, episodeItems, nextPlayableEpisode } = useEpisodeData();
   const episodeTotal = Array.isArray(episodes.data?.pages) ? episodes.data.pages[0]?.total : undefined;
+  const resumeEpisodeId = nextPlayableEpisode?.id;
   const isSeries = media.itemType === "SERIES";
   const isSeason = media.itemType === "SEASON";
   const isEpisode = media.itemType === "EPISODE";
@@ -45,6 +47,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
             episodes={episodeItems}
             total={episodeTotal}
             seasonNumber={singleSeason.parentIndexNumber}
+            resumeEpisodeId={resumeEpisodeId}
             episodesPending={episodes.isPending}
             hasNextPage={episodes.hasNextPage}
             isFetchingNextPage={episodes.isFetchingNextPage}
@@ -58,6 +61,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
             episodes={episodeItems}
             total={episodeTotal}
             seasonNumber={media.parentIndexNumber}
+            resumeEpisodeId={resumeEpisodeId}
             episodesPending={episodes.isPending}
             hasNextPage={episodes.hasNextPage}
             isFetchingNextPage={episodes.isFetchingNextPage}
@@ -83,6 +87,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
             episodes={episodeItems}
             total={episodeTotal}
             seasonNumber={activeSeason.parentIndexNumber}
+            resumeEpisodeId={resumeEpisodeId}
             episodesPending={episodes.isPending}
             hasNextPage={episodes.hasNextPage}
             isFetchingNextPage={episodes.isFetchingNextPage}
@@ -219,6 +224,7 @@ function SeasonEpisodes({
   episodes,
   total,
   seasonNumber,
+  resumeEpisodeId,
   episodesPending,
   hasNextPage,
   isFetchingNextPage,
@@ -233,6 +239,7 @@ function SeasonEpisodes({
   episodes: MediaItem[];
   total?: number;
   seasonNumber?: number | null;
+  resumeEpisodeId?: string;
   episodesPending: boolean;
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
@@ -244,8 +251,59 @@ function SeasonEpisodes({
   onSelectSeason?: (seasonId: string) => void;
   compactTop?: boolean;
 }) {
-  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
+  const [viewMode, setViewMode] = useState<"rail" | "list" | "grid">("rail");
+  const railWrapperRef = useRef<HTMLDivElement>(null);
+  const scrolledResumeKeyRef = useRef<string | undefined>(undefined);
   const hasSeasonTabs = Boolean(seasons && seasons.length > 1 && onSelectSeason);
+  const remainingEpisodes = Math.max(0, (total ?? episodes.length) - episodes.length);
+
+  useEffect(() => {
+    if (viewMode !== "rail" || episodesPending || !resumeEpisodeId) return;
+    const resumeIndex = episodes.findIndex((episode) => episode.id === resumeEpisodeId && !episode.userData?.isPlayed);
+    if (resumeIndex < 0) return;
+
+    const scrollKey = `${selectedSeasonId ?? seasonNumber ?? ""}:${viewMode}:${resumeEpisodeId}`;
+    if (scrolledResumeKeyRef.current === scrollKey) return;
+
+    const wrapper = railWrapperRef.current;
+    const viewport = wrapper?.querySelector<HTMLElement>(".lux-horizontal-scroll-viewport");
+    if (!viewport) return;
+    const targetCard = Array.from(viewport.querySelectorAll<HTMLElement>("[data-episode-id]"))
+      .find((node) => node.dataset.episodeId === resumeEpisodeId);
+    if (!targetCard) return;
+
+    scrolledResumeKeyRef.current = scrollKey;
+    if (resumeIndex === 0) return;
+
+    const viewportRect = viewport.getBoundingClientRect();
+    const cardRect = targetCard.getBoundingClientRect();
+    const fallbackLeft = targetCard.offsetLeft;
+    const measuredDelta = viewportRect.width > 0 && cardRect.width > 0
+      ? cardRect.left - viewportRect.left - Math.max(0, (viewportRect.width - cardRect.width) / 2)
+      : fallbackLeft;
+    const maxScrollLeft = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+    const desiredLeft = viewportRect.width > 0 && cardRect.width > 0
+      ? viewport.scrollLeft + measuredDelta
+      : fallbackLeft;
+    const targetLeft = maxScrollLeft > 0
+      ? Math.min(maxScrollLeft, Math.max(0, desiredLeft))
+      : Math.max(0, desiredLeft);
+
+    const prefersReducedMotion = typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof viewport.scrollTo === "function" && !prefersReducedMotion) {
+      viewport.scrollTo({ left: targetLeft, behavior: "smooth" });
+    } else {
+      viewport.scrollLeft = targetLeft;
+    }
+  }, [episodes, episodesPending, resumeEpisodeId, seasonNumber, selectedSeasonId, viewMode]);
+
+  const loadMoreLabel = isFetchingNextPage
+    ? "加载中…"
+    : isFetchNextPageError
+      ? "重试加载"
+      : `加载更多单集（${remainingEpisodes} 集）`;
+
   return (
     <section
       className={`lux-season-episodes${compactTop ? " is-in-series" : ""}`}
@@ -259,6 +317,15 @@ function SeasonEpisodes({
           <span>{total ?? episodes.length} 集</span>
           {!episodesPending && episodes.length > 0 ? (
             <div className="lux-episode-view-switch" role="group" aria-label="单集视图">
+              <button
+                type="button"
+                className={`lux-episode-view-btn${viewMode === "rail" ? " is-active" : ""}`}
+                data-episode-view="rail"
+                aria-pressed={viewMode === "rail"}
+                onClick={() => setViewMode("rail")}
+              >
+                <Columns3 size={14} aria-hidden="true" /> 横排
+              </button>
               <button
                 type="button"
                 className={`lux-episode-view-btn${viewMode === "list" ? " is-active" : ""}`}
@@ -304,13 +371,51 @@ function SeasonEpisodes({
       {episodesPending ? <p className="lux-muted-copy">正在加载单集…</p> : null}
       {error && !isFetchNextPageError ? <p className="lux-error-copy" role="alert">单集加载失败：{error.message}</p> : null}
       {!episodesPending && episodes.length ? (
-        <div className={`lux-season-episode-list${viewMode === "grid" ? " is-grid" : ""}`} role="list">
-          {episodes.map((episode, index) => <SeasonEpisodeRow episode={episode} seasonNumber={seasonNumber} fallbackNumber={index + 1} key={episode.id} />)}
-        </div>
+        viewMode === "rail" ? (
+          <div ref={railWrapperRef} className="lux-season-episode-rail-wrap">
+            <HorizontalScrollRail className="lux-season-episode-rail" ariaLabel="单集">
+              <div className="lux-season-episode-list is-rail" role="list">
+                {episodes.map((episode, index) => (
+                  <SeasonEpisodeRow
+                    episode={episode}
+                    seasonNumber={seasonNumber}
+                    fallbackNumber={index + 1}
+                    isResumeTarget={Boolean(resumeEpisodeId && episode.id === resumeEpisodeId && !episode.userData?.isPlayed)}
+                    key={episode.id}
+                  />
+                ))}
+                {hasNextPage ? (
+                  <button
+                    type="button"
+                    className="lux-rail-more-card"
+                    data-action="load-more-episodes"
+                    onClick={onLoadMore}
+                    disabled={isFetchingNextPage}
+                  >
+                    <span>{isFetchingNextPage ? "加载中…" : isFetchNextPageError ? "重试加载" : "加载更多"}</span>
+                    <small>{isFetchNextPageError ? "点击重试" : `剩余 ${remainingEpisodes} 集`}</small>
+                  </button>
+                ) : null}
+              </div>
+            </HorizontalScrollRail>
+          </div>
+        ) : (
+          <div className={`lux-season-episode-list${viewMode === "grid" ? " is-grid" : ""}`} role="list">
+            {episodes.map((episode, index) => (
+              <SeasonEpisodeRow
+                episode={episode}
+                seasonNumber={seasonNumber}
+                fallbackNumber={index + 1}
+                isResumeTarget={Boolean(resumeEpisodeId && episode.id === resumeEpisodeId && !episode.userData?.isPlayed)}
+                key={episode.id}
+              />
+            ))}
+          </div>
+        )
       ) : null}
       {isFetchNextPageError ? <p className="lux-error-copy" role="alert">加载更多单集失败：{error?.message || "请重试"}</p> : null}
       {!episodesPending && !episodes.length && !error ? <p className="lux-muted-copy">这个季度还没有可播放的单集。</p> : null}
-      {hasNextPage ? (
+      {hasNextPage && viewMode !== "rail" ? (
         <div className="lux-person-works-actions">
           <LuxButton tone="secondary"
             type="button"
@@ -318,7 +423,7 @@ function SeasonEpisodes({
             onClick={onLoadMore}
             disabled={isFetchingNextPage}
           >
-            {isFetchingNextPage ? "加载中…" : isFetchNextPageError ? "重试加载" : `加载更多单集（${Math.max(0, (total ?? episodes.length) - episodes.length)} 集）`}
+            {loadMoreLabel}
           </LuxButton>
         </div>
       ) : null}
@@ -333,7 +438,17 @@ function episodeRuntimeTicks(episode: MediaItem) {
     ?? undefined;
 }
 
-function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: MediaItem; seasonNumber?: number | null; fallbackNumber: number }) {
+function SeasonEpisodeRow({
+  episode,
+  seasonNumber,
+  fallbackNumber,
+  isResumeTarget,
+}: {
+  episode: MediaItem;
+  seasonNumber?: number | null;
+  fallbackNumber: number;
+  isResumeTarget?: boolean;
+}) {
   const { enabled } = useImageVariants();
   const image = episodeCardImageUrl(episode, enabled);
   const number = episode.indexNumber ?? fallbackNumber;
@@ -352,7 +467,11 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
   ].filter(Boolean);
 
   return (
-    <article className="lux-season-episode-row" role="listitem">
+    <article
+      className={`lux-season-episode-row${isResumeTarget ? " is-next" : ""}`}
+      role="listitem"
+      data-episode-id={episode.id}
+    >
       <Link className="lux-season-episode-thumb lux-season-episode-play" to={watchHref} aria-label={`播放 ${mediaTitle(episode)}`}>
         {image ? <img src={image} alt="" loading="lazy" /> : <span className="lux-season-episode-placeholder">{mediaTitle(episode)}</span>}
         {isPlayed ? (
@@ -362,6 +481,9 @@ function SeasonEpisodeRow({ episode, seasonNumber, fallbackNumber }: { episode: 
         ) : (
           <span className="lux-season-episode-code" aria-hidden="true">{episodeCode}</span>
         )}
+        {isResumeTarget ? (
+          <span className="lux-season-episode-next-tag">{showProgress ? "继续观看" : "下一集"}</span>
+        ) : null}
         {runtime ? <span className="lux-season-episode-runtime">{runtime}</span> : null}
         <span className="lux-season-episode-play-icon" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
         {showProgress ? (

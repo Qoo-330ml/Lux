@@ -1384,6 +1384,24 @@ html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item { 
 .lux-season-episode-progress { position: absolute; right: 10px; bottom: 8px; left: 10px; z-index: 2; height: 4px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.26); pointer-events: none; }
 .lux-season-episode-progress > span { display: block; height: 100%; border-radius: inherit; background: #fff; }
 
+.lux-season-episode-rail-wrap { margin-top: 16px; }
+.lux-season-episode-rail .lux-horizontal-scroll-viewport { padding: 4px 2px 14px; scroll-snap-type: x proximity; }
+.lux-season-episode-rail .lux-horizontal-scroll-arrow { top: 74px; }
+.lux-season-episode-rail .lux-horizontal-scroll-arrow.is-left { left: -12px; }
+.lux-season-episode-rail .lux-horizontal-scroll-arrow.is-right { right: -12px; }
+.lux-season-episode-list.is-rail { display: flex; flex-wrap: nowrap; gap: 16px; width: max-content; min-width: 100%; margin-top: 0; border-top: 0; }
+.lux-season-episode-list.is-rail .lux-season-episode-row { flex: 0 0 264px; width: 264px; grid-template-columns: 1fr; align-items: start; gap: 10px; padding: 0; border: 0; border-radius: 0; background: transparent; scroll-snap-align: start; transition: color .18s ease, transform .22s var(--lux-ease); }
+.lux-season-episode-list.is-rail .lux-season-episode-row:hover { border-radius: 0; background: transparent; transform: translateY(-3px); }
+.lux-season-episode-list.is-rail .lux-season-episode-arrow { display: none; }
+.lux-season-episode-list.is-rail .lux-season-episode-copy strong { font-size: .86rem; }
+.lux-season-episode-list.is-rail .lux-season-episode-copy p { margin: 4px 0 0; font-size: .76rem; -webkit-line-clamp: 2; }
+.lux-season-episode-row.is-next .lux-season-episode-thumb::after { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--lux-accent) 88%, transparent); }
+.lux-season-episode-next-tag { position: absolute; top: 8px; right: 8px; z-index: 2; padding: 3px 8px; border-radius: 999px; color: #111318; background: rgba(255,255,255,.92); font-size: .64rem; font-weight: 700; line-height: 1.1; pointer-events: none; }
+.lux-rail-more-card { display: flex; flex: 0 0 160px; flex-direction: column; align-items: center; justify-content: center; gap: 8px; align-self: start; aspect-ratio: 16 / 9; padding: 12px; border: 1px dashed var(--lux-line); border-radius: 12px; color: var(--lux-text); background: var(--lux-glass-surface); font: inherit; font-size: .78rem; font-weight: 600; cursor: pointer; transition: background .18s ease, border-color .18s ease; }
+.lux-rail-more-card:hover:not(:disabled) { border-color: var(--lux-accent); background: var(--lux-surface-hover); }
+.lux-rail-more-card:disabled { opacity: .6; cursor: progress; }
+.lux-rail-more-card small { color: var(--lux-subtle); font-size: .7rem; font-weight: 500; }
+
 .lux-season-episode-list.is-grid { grid-template-columns: repeat(auto-fill, minmax(264px, 1fr)); gap: 18px; }
 .lux-season-episode-list.is-grid .lux-season-episode-row { grid-template-columns: 1fr; align-items: start; gap: 12px; padding: 12px; border: 1px solid var(--lux-glass-border); border-radius: var(--lux-radius-lg); background: var(--lux-glass-surface); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
 .lux-season-episode-list.is-grid .lux-season-episode-row:hover { border-color: var(--lux-line); background: var(--lux-glass-surface-strong); }
@@ -1397,8 +1415,11 @@ html[data-lux-theme="light"] .lux-media-stream-card:hover { background: var(--lu
 html[data-lux-theme="light"] .lux-season-card.is-selected { color: var(--lux-text); }
 html[data-lux-theme="light"] .lux-season-card.is-selected .lux-season-card-art { box-shadow: 0 0 0 2px var(--lux-accent), var(--lux-poster-shadow-hover); }
 html[data-lux-theme="light"] .lux-season-episode-list.is-grid .lux-season-episode-row { background: var(--lux-bg-pill); border: 0; }
+html[data-lux-theme="light"] .lux-rail-more-card { background: var(--lux-bg-pill); }
 
 @media (max-width: 560px) {
+  .lux-season-episode-rail .lux-horizontal-scroll-arrow { display: none; }
+  .lux-season-episode-list.is-rail .lux-season-episode-row { flex: 0 0 204px; width: 204px; }
   .lux-source-controls > .lux-source-control { flex: 1 1 100%; max-width: none; }
   .lux-stills-lightbox-nav { width: 38px; height: 38px; }
 }

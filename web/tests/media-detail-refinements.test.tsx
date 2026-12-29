@@ -248,14 +248,31 @@ describe("MediaDetailPage restrained refinements", () => {
     expect(rendered.querySelectorAll(".lux-season-episode-row")).toHaveLength(2);
     expect(rendered.querySelector(".lux-season-episode-list")?.textContent).toContain("按针");
 
-    // Watched badge, runtime pill, and progress bar
+    // Defaults to horizontal rail mode wrapped in HorizontalScrollRail
+    expect(rendered.querySelector(".lux-season-episode-rail")).not.toBeNull();
+    expect(rendered.querySelector(".lux-season-episode-list.is-rail")).not.toBeNull();
+    expect(rendered.querySelector("[data-episode-view='rail']")?.getAttribute("aria-pressed")).toBe("true");
+
+    // Watched badge, runtime pill, resume highlight, and progress bar
     const rows = rendered.querySelectorAll(".lux-season-episode-row");
     expect(rows[0]?.querySelector(".lux-season-episode-watched")?.textContent).toContain("已看");
     expect(rows[0]?.querySelector(".lux-season-episode-runtime")?.textContent).toBe("1h 10m");
+    expect(rows[0]?.classList.contains("is-next")).toBe(false);
+    expect(rows[1]?.classList.contains("is-next")).toBe(true);
+    expect(rows[1]?.querySelector(".lux-season-episode-next-tag")?.textContent).toBe("继续观看");
     expect(rows[1]?.querySelector(".lux-season-episode-progress")).not.toBeNull();
     expect(rows[1]?.querySelector(".lux-season-episode-runtime")?.textContent).toBe("1h 0m");
 
-    // Toggle list <-> grid view
+    // Toggle rail -> list -> grid view
+    const listBtn = rendered.querySelector<HTMLButtonElement>("[data-episode-view='list']");
+    expect(listBtn).not.toBeNull();
+    await act(async () => {
+      listBtn?.click();
+    });
+    expect(rendered.querySelector(".lux-season-episode-rail")).toBeNull();
+    expect(rendered.querySelector(".lux-season-episode-list.is-rail")).toBeNull();
+    expect(rendered.querySelector(".lux-season-episode-list.is-grid")).toBeNull();
+
     const gridBtn = rendered.querySelector<HTMLButtonElement>("[data-episode-view='grid']");
     expect(gridBtn).not.toBeNull();
     await act(async () => {
@@ -355,5 +372,91 @@ describe("MediaDetailPage restrained refinements", () => {
     const titleRule = detailCss.match(/\.lux-stills-lightbox-title\s*\{([^}]*)\}/)?.[1] ?? "";
     expect(closeRule).toMatch(/flex-shrink:\s*0/);
     expect(titleRule).toMatch(/min-width:\s*0/);
+  });
+
+  it("auto-scrolls the episode rail horizontally to the resume episode without hijacking page scroll", async () => {
+    const scrollToSpy = vi.fn();
+    const originalOffsetLeft = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetLeft");
+    const originalScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
+    const originalScrollWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+    const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "offsetLeft", {
+      configurable: true,
+      get() {
+        const id = (this as HTMLElement).dataset?.episodeId;
+        if (id === "ep-1") return 0;
+        if (id === "ep-2") return 280;
+        if (id === "ep-3") return 560;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).classList?.contains("lux-horizontal-scroll-viewport") ? 1200 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).classList?.contains("lux-horizontal-scroll-viewport") ? 600 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      value: scrollToSpy,
+    });
+
+    try {
+      vi.spyOn(api, "item").mockResolvedValue({
+        id: "series-resume",
+        title: "续播测试剧集",
+        itemType: "SERIES",
+        mediaSources: [],
+      });
+      vi.spyOn(api, "children").mockImplementation(async (_id, options) => {
+        if (options?.itemType === "SEASON") {
+          return {
+            items: [{ id: "season-1", title: "第一季", itemType: "SEASON", parentIndexNumber: 1 }],
+            total: 1,
+            page: 1,
+            pageSize: 60,
+          };
+        }
+        return {
+          items: [
+            { id: "ep-1", title: "第一集", itemType: "EPISODE", indexNumber: 1, userData: { isPlayed: true }, mediaSources: [{ id: "s1" }] },
+            { id: "ep-2", title: "第二集", itemType: "EPISODE", indexNumber: 2, userData: { isPlayed: true }, mediaSources: [{ id: "s2" }] },
+            {
+              id: "ep-3",
+              title: "第三集",
+              itemType: "EPISODE",
+              indexNumber: 3,
+              runtimeTicks: 60 * 60 * 10_000_000,
+              userData: { positionTicks: 20 * 60 * 10_000_000 },
+              mediaSources: [{ id: "s3" }],
+            },
+          ],
+          total: 3,
+          page: 1,
+          pageSize: 60,
+        };
+      });
+
+      const rendered = await mountDetail("/items/series-resume");
+      await flush();
+
+      expect(rendered.querySelector("[data-episode-id='ep-3']")?.classList.contains("is-next")).toBe(true);
+      expect(scrollToSpy).toHaveBeenCalledWith({ left: 560, behavior: "smooth" });
+    } finally {
+      if (originalOffsetLeft) Object.defineProperty(HTMLElement.prototype, "offsetLeft", originalOffsetLeft);
+      else delete (HTMLElement.prototype as { offsetLeft?: number }).offsetLeft;
+      if (originalScrollTo) Object.defineProperty(HTMLElement.prototype, "scrollTo", originalScrollTo);
+      else delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+      if (originalScrollWidth) Object.defineProperty(HTMLElement.prototype, "scrollWidth", originalScrollWidth);
+      else delete (HTMLElement.prototype as { scrollWidth?: number }).scrollWidth;
+      if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
   });
 });
