@@ -22,6 +22,8 @@
 
 .lux-mobile-tabbar-pill { pointer-events: auto; flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 5px 6px; border: 1px solid var(--lux-glass-border); border-radius: 999px; background: var(--lux-glass-surface-strong); box-shadow: 0 12px 34px rgba(0, 0, 0, .28); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
 
+.lux-mobile-tabbar-pill.is-four-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
 .lux-mobile-tab { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 46px; padding: 4px 2px; border-radius: 999px; color: var(--lux-muted); font-size: .64rem; font-weight: 550; transition: color .16s ease, background .16s ease, transform .14s var(--lux-ease); }
 
 .lux-mobile-tab:active { transform: scale(.93); }

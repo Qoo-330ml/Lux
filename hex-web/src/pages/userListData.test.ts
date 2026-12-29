@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  buildAdminPointsTransactionsURL,
   buildEmbyUserDeleteURL,
   buildPlaybackClientInfo,
   buildUserPlaybackURL,
@@ -19,6 +20,13 @@ test("only current Emby users can be operated on in Emby", () => {
 
 test("builds a six-record playback URL using the exact Emby ID", () => {
   assert.equal(buildUserPlaybackURL("user/a b"), "/api/emby/playback-sessions?user=user%2Fa+b&page_size=6")
+})
+
+test("builds an admin points transactions URL scoped to one user", () => {
+  assert.equal(
+    buildAdminPointsTransactionsURL("user/a b", 2, 15),
+    "/api/admin/points/transactions?emby_user_id=user%2Fa+b&page=2&page_size=15",
+  )
 })
 
 test("builds a local Emby user deletion URL with an escaped ID", () => {

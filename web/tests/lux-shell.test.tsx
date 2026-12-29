@@ -278,6 +278,8 @@ describe("LuxShell user control", () => {
     });
 
     expect(container.querySelector('.lux-desktop-nav a[href="/favorites"]')?.textContent).toBe("收藏");
+    expect(container.querySelector('.lux-desktop-nav a[href="/portal"]')?.textContent).toBe("会员与积分");
+    expect(container.querySelector('.lux-desktop-nav a[href="/pay"]')?.textContent).toBe("会员购买");
     expect(container.querySelector('.lux-desktop-nav a[href="/search"]')).toBeNull();
     const mobileTabs = [...container.querySelectorAll(".lux-mobile-tabbar-pill a")].map((el) => ({
       href: el.getAttribute("href"),
@@ -286,6 +288,7 @@ describe("LuxShell user control", () => {
     expect(mobileTabs).toEqual([
       { href: "/", label: "首页" },
       { href: "/libraries", label: "媒体库" },
+      { href: "/portal", label: "会员" },
       { href: "/account/user-1", label: "设置" },
     ]);
     expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();

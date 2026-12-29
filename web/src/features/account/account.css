@@ -547,6 +547,14 @@ html[data-lux-theme="light"] .lux-account-library-skeleton {
   gap: 8px;
 }
 
+.lux-account-membership-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
 .lux-account-notice {
   margin: 10px 0 0;
   color: var(--lux-status-warning);

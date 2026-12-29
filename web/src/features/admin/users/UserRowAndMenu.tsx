@@ -1,9 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Ban, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
+import { Ban, Coins, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
 import { LuxIconButton, luxButtonClass } from "../../../components/ui";
 import { formatRelativeTime } from "./format";
+import { formatHexExpiry, type HexAdminUserSummary } from "./hex-membership";
 
 function getEnabledMenuItems(menu: HTMLElement | null): HTMLElement[] {
   if (!menu) return [];
@@ -12,8 +13,9 @@ function getEnabledMenuItems(menu: HTMLElement | null): HTMLElement[] {
   );
 }
 
-export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, selected, isCurrentUser = false, disabled, menuOpen, onSelect, onToggleMenu, onCloseMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", graceDays, selected, isCurrentUser = false, disabled, menuOpen, onSelect, onToggleMenu, onCloseMenu, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
   user: AdminUser;
+  membership?: HexAdminUserSummary;
   sortBy?: AdminUserSortBy;
   graceDays?: number;
   selected: boolean;
@@ -61,6 +63,24 @@ export function ActiveUserRow({ user, sortBy = "lastActivityAt", graceDays, sele
       </td>
       <td className="lux-users-col-access">
         <div className="lux-users-tags">{accessTags(user)}</div>
+      </td>
+      <td className="lux-users-col-membership">
+        <Link className="lux-users-membership-cell" to={`${detailHref}?section=membership`}>
+          {membership ? (
+            <>
+              <span className="lux-users-membership-points">
+                <Coins size={13} aria-hidden="true" />
+                {(membership.granules ?? 0).toLocaleString("zh-CN")} 积分
+              </span>
+              <span className={`lux-users-membership-sub is-${formatHexExpiry(membership).tone}`}>
+                {formatHexExpiry(membership).label}
+                {(membership.checkin_streak ?? 0) > 0 ? ` · 连签 ${membership.checkin_streak} 天` : ""}
+              </span>
+            </>
+          ) : (
+            <span className="lux-users-membership-sub">—</span>
+          )}
+        </Link>
       </td>
       <td><RelativeTime value={timestamp} /></td>
       <td><UserStatusBadge user={user} isCurrentUser={isCurrentUser} /></td>
@@ -228,6 +248,7 @@ export function UserMenu({ user, graceDays, isCurrentUser = false, open, disable
       {open ? (
         <div ref={menuRef} id={menuId} className="lux-users-menu" role="menu" style={menuStyle} onKeyDown={handleMenuKeyDown}>
           <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}`} onClick={onClose}>查看详情</Link>
+          <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}?section=membership`} onClick={onClose}><Coins size={14} aria-hidden="true" />会员与积分</Link>
           <button role="menuitem" type="button" onClick={() => runMenuAction(() => onCopyPermission(triggerRef.current))}><ShieldCheck size={14} aria-hidden="true" />复制权限…</button>
           <button role="menuitem" type="button" onClick={() => runMenuAction(() => onCopyPreference(triggerRef.current))}><KeyRound size={14} aria-hidden="true" />复制偏好…</button>
           <div className="lux-users-menu-divider" role="separator" />

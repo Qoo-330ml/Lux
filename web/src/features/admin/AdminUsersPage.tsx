@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Plus, RotateCcw, Search, Trash2 } from "lucide-react";
-import { FormEvent, lazy, Suspense, useEffect, useRef, useState } from "react";
+import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import "./user-management.css";
 import { api } from "../../lib/api/client";
@@ -19,6 +19,7 @@ import { useAdminUsersActions } from "./users/useAdminUsersActions";
 import { useCurrentUserId } from "./users/useCurrentUserId";
 import { UsersWorkspace, type UsersViewKey } from "./users/UsersWorkspace";
 import { formatRelativeTime, formatTimestamp } from "./users/format";
+import { fetchHexAdminUsers, findHexUserSummary, formatHexExpiry, hexAdminUsersQueryKey } from "./users/hex-membership";
 import { LuxButton, LuxSelectField, LuxTextField, luxButtonClass } from "../../components/ui";
 
 const AdminHexUserGroupsPanel = lazy(() =>
@@ -138,6 +139,14 @@ export function AdminUsersPage() {
     queryFn: () => api.adminUserPermissionPresets(),
     enabled: view === "users" && selectedUserIds.length > 0,
   });
+  const hexUsersQuery = useQuery({
+    queryKey: hexAdminUsersQueryKey,
+    queryFn: ({ signal }) => fetchHexAdminUsers(signal),
+    enabled: view === "users",
+    retry: false,
+    staleTime: 30_000,
+  });
+  const hexUsers = useMemo(() => hexUsersQuery.data ?? [], [hexUsersQuery.data]);
   const deletionGraceDays = settings.data?.userDeletionGraceDays;
   const items = users.data?.users ?? [];
   const totalCount = users.data?.totalCount ?? 0;
@@ -377,6 +386,7 @@ export function AdminUsersPage() {
                           ) : null}
                           <th scope="col">用户</th>
                           {view === "users" ? <th scope="col" className="lux-users-col-access">角色与访问</th> : <th scope="col">删除于</th>}
+                          {view === "users" ? <th scope="col" className="lux-users-col-membership">会员与积分</th> : null}
                           {view === "users" ? (
                             <th scope="col">
                               <button type="button" onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")} aria-label={`按${SORT_BY_LABELS[sortBy]}排序`}>
@@ -415,6 +425,7 @@ export function AdminUsersPage() {
                           <ActiveUserRow
                             key={user.id}
                             user={user}
+                            membership={findHexUserSummary(hexUsers, user.id, user.usernameNormalized)}
                             sortBy={sortBy}
                             graceDays={deletionGraceDays}
                             selected={!isCurrentUser(user) && selectedUserIds.includes(user.id)}
@@ -508,6 +519,20 @@ export function AdminUsersPage() {
                           />
                         </div>
                         <div className="lux-users-tags">{accessTags(user)}</div>
+                        {(() => {
+                          const membership = findHexUserSummary(hexUsers, user.id, user.usernameNormalized);
+                          if (!membership) return null;
+                          const expiry = formatHexExpiry(membership);
+                          return (
+                            <Link className="lux-users-card-membership" to={`/admin/users/${encodeURIComponent(user.id)}?section=membership`}>
+                              <span className="lux-users-membership-points">{(membership.granules ?? 0).toLocaleString("zh-CN")} 积分</span>
+                              <span className={`lux-users-membership-sub is-${expiry.tone}`}>{expiry.label}</span>
+                              {(membership.checkin_streak ?? 0) > 0 ? (
+                                <span className="lux-users-membership-sub">连签 {membership.checkin_streak} 天</span>
+                              ) : null}
+                            </Link>
+                          );
+                        })()}
                         <div className="lux-users-card-item-foot">
                           <span>{formatRelativeTime(sortBy === "lastLoginAt" ? user.lastLoginAt : sortBy === "createdAt" ? user.createdAt : user.lastActivityAt)}</span>
                           <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>

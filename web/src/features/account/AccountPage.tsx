@@ -3,18 +3,20 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronUp,
+  CreditCard,
   GripVertical,
   LogOut,
   Monitor,
   Moon,
   Palette,
   PlayCircle,
+  Sparkles,
   Sun,
   UserRound,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
-import { LuxButton, LuxSelect, LuxTextField } from "../../components/ui";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { LuxButton, LuxSelect, LuxTextField, luxButtonClass } from "../../components/ui";
 import { ApiError, api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { clearSessionCaches } from "../../lib/api/session";
@@ -34,17 +36,21 @@ export function AccountPage({ user }: { user: LuxUser }) {
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
   const playbackSettings = useQuery({ queryKey: queryKeys.userSettings, queryFn: () => api.userSettings() });
   const hexMembership = useQuery({
-    queryKey: ["hex-my-profile", user.id],
+    queryKey: ["hex-my-me", user.id],
     queryFn: async () => {
       try {
-        const res = await fetch("/api/hex/my/profile", { credentials: "same-origin" });
+        const res = await fetch("/api/hex/my/me", { credentials: "same-origin" });
         if (!res.ok) return null;
         const json = await res.json() as {
           data?: {
-            group_name?: string;
-            expires_at?: string;
-            status?: string;
-            points?: number;
+            granules?: number;
+            expires_at?: string | null;
+            never_expires?: boolean;
+            is_expired?: boolean;
+            days_left?: number;
+            checkin_streak?: number;
+            groups?: Array<{ id?: string; name?: string }> | null;
+            pay_enabled?: boolean;
           };
         };
         return json.data ?? null;
@@ -87,12 +93,13 @@ export function AccountPage({ user }: { user: LuxUser }) {
     kind: "pending" | "success" | "error";
     message: string;
   } | null>(null);
-  const [activeSection, setActiveSection] = useState<"appearance" | "home-layout" | "playback" | "account">("appearance");
+  const [activeSection, setActiveSection] = useState<"membership" | "appearance" | "home-layout" | "playback" | "account">("membership");
   const emailVerificationHandled = useRef(false);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof IntersectionObserver === "undefined") return;
-    const sectionIds: Array<"appearance" | "home-layout" | "playback" | "account"> = [
+    const sectionIds: Array<"membership" | "appearance" | "home-layout" | "playback" | "account"> = [
+      "membership",
       "appearance",
       "home-layout",
       "playback",
@@ -109,7 +116,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
           .filter((entry) => entry.isIntersecting)
           .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
         if (visible?.target.id) {
-          setActiveSection(visible.target.id as "appearance" | "home-layout" | "playback" | "account");
+          setActiveSection(visible.target.id as "membership" | "appearance" | "home-layout" | "playback" | "account");
         }
       },
       { rootMargin: "-96px 0px -60% 0px", threshold: 0 },
@@ -422,6 +429,13 @@ export function AccountPage({ user }: { user: LuxUser }) {
 
         <nav className="lux-account-settings-nav" aria-label="账户设置导航">
           <a
+            href="#membership"
+            className={activeSection === "membership" ? "is-active" : undefined}
+            onClick={() => setActiveSection("membership")}
+          >
+            <Sparkles size={15} /><span>会员与积分</span>
+          </a>
+          <a
             href="#appearance"
             className={activeSection === "appearance" ? "is-active" : undefined}
             onClick={() => setActiveSection("appearance")}
@@ -478,6 +492,29 @@ export function AccountPage({ user }: { user: LuxUser }) {
               ) : null}
             </p>
           ) : null}
+          <SettingsSection id="membership" icon={<Sparkles size={18} />} title="会员与积分">
+            <div className="lux-setting-row lux-account-membership-row">
+              <div>
+                <strong>
+                  {typeof hexMembership.data?.granules === "number"
+                    ? `当前积分：${hexMembership.data.granules.toLocaleString("zh-CN")}`
+                    : "会员中心与积分服务"}
+                </strong>
+                <p>
+                  {formatAccountMembershipSummary(hexMembership.data)}
+                </p>
+              </div>
+              <div className="lux-account-membership-actions">
+                <Link className={luxButtonClass({ tone: "primary", size: "compact" })} to="/portal">
+                  <Sparkles size={14} aria-hidden="true" />进入会员与积分
+                </Link>
+                <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to="/pay">
+                  <CreditCard size={14} aria-hidden="true" />会员购买
+                </Link>
+              </div>
+            </div>
+          </SettingsSection>
+
           <SettingsSection id="appearance" icon={<Palette size={18} />} title="主题">
             <div className="lux-setting-row lux-theme-row">
               <div>
@@ -674,21 +711,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
             {profileNotice ? <p className={saveProfile.error ? "lux-error-copy" : "lux-account-notice"} role={saveProfile.error ? "alert" : "status"}>{profileNotice}</p> : null}
             {emailVerificationNotice ? <p className={emailVerificationNotice.kind === "error" ? "lux-error-copy" : "lux-account-notice"} role={emailVerificationNotice.kind === "error" ? "alert" : "status"}>{emailVerificationNotice.message}</p> : null}
             {resendEmailVerification.isPending ? <p className="lux-account-notice" role="status">正在发送验证邮件…</p> : null}
-            {hexMembership.data && (hexMembership.data.group_name || hexMembership.data.expires_at || typeof hexMembership.data.points === "number") ? (
-              <>
-                <div className="lux-setting-divider" />
-                <div className="lux-setting-row">
-                  <div>
-                    <strong>会员与云盘配额</strong>
-                    <p>
-                      {hexMembership.data.group_name ? `分组：${hexMembership.data.group_name}` : "默认分组"}
-                      {hexMembership.data.expires_at ? ` · 到期时间：${hexMembership.data.expires_at}` : ""}
-                      {typeof hexMembership.data.points === "number" ? ` · 积分：${hexMembership.data.points}` : ""}
-                    </p>
-                  </div>
-                </div>
-              </>
-            ) : null}
             <div className="lux-setting-divider" />
             <PasswordChangeForm usernameNormalized={user.usernameNormalized} />
           </SettingsSection>
@@ -696,4 +718,43 @@ export function AccountPage({ user }: { user: LuxUser }) {
       </div>
     </section>
   );
+}
+
+function formatAccountMembershipSummary(data: {
+  granules?: number;
+  expires_at?: string | null;
+  never_expires?: boolean;
+  is_expired?: boolean;
+  days_left?: number;
+  checkin_streak?: number;
+  groups?: Array<{ id?: string; name?: string }> | null;
+} | null | undefined): string {
+  if (!data) {
+    return "前往个人中心进行每日签到、积分商城兑换、口令红包、邀请返利与会员自助购买。";
+  }
+  const parts: string[] = [];
+  if (data.never_expires) {
+    parts.push("会员状态：永久有效");
+  } else if (data.expires_at) {
+    const dateLabel = data.expires_at.slice(0, 10);
+    if (data.is_expired) {
+      parts.push(`会员已到期（${dateLabel}）`);
+    } else if (typeof data.days_left === "number") {
+      parts.push(`到期日期：${dateLabel}（剩余 ${data.days_left} 天）`);
+    } else {
+      parts.push(`到期日期：${dateLabel}`);
+    }
+  } else {
+    parts.push("未设置会员有效期");
+  }
+  const groupNames = (data.groups ?? [])
+    .map((g) => g?.name?.trim())
+    .filter((name): name is string => Boolean(name));
+  if (groupNames.length > 0) {
+    parts.push(`分组：${groupNames.join(" / ")}`);
+  }
+  if (typeof data.checkin_streak === "number" && data.checkin_streak > 0) {
+    parts.push(`已连续签到 ${data.checkin_streak} 天`);
+  }
+  return parts.join(" · ");
 }

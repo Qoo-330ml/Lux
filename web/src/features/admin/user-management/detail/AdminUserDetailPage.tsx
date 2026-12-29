@@ -6,10 +6,12 @@ import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import { formatRelativeTime, formatTimestamp } from "../../users/format";
+import { fetchHexAdminUsers, findHexUserSummary, hexAdminUsersQueryKey } from "../../users/hex-membership";
 import { AdminUserManagementState } from "../AdminUserManagementState";
 import { AdminUserActivityPanel } from "./ActivityPanel";
 import { AdminUserContentRestrictionSection } from "./ContentRestrictionSection";
 import { AdminUserLifecycleActions } from "./LifecycleActions";
+import { AdminUserMembershipPointsSection } from "./MembershipPointsSection";
 import { AdminUserPasswordPanel } from "./PasswordPanel";
 import { AdminUserPermissionsSection } from "./PermissionsSection";
 import { AdminUserPlaybackPolicySection } from "./PlaybackPolicySection";
@@ -19,6 +21,7 @@ import { AdminUserSessionsSection } from "./sessions/SessionsSection";
 
 const detailSections = [
   { id: "overview", label: "概览" },
+  { id: "membership", label: "会员与积分" },
   { id: "access", label: "访问权限" },
   { id: "devices", label: "设备与访问" },
   { id: "activity", label: "活动记录" },
@@ -33,6 +36,8 @@ const detailSectionAliases: Record<string, DetailSectionId> = {
   content: "access",
   playback: "access",
   overview: "overview",
+  membership: "membership",
+  points: "membership",
   access: "access",
   devices: "devices",
   activity: "activity",
@@ -50,7 +55,15 @@ export function AdminUserDetailPage() {
     queryFn: () => api.adminUser(userId),
     enabled: Boolean(userId),
   });
+  const hexUsersQuery = useQuery({
+    queryKey: hexAdminUsersQueryKey,
+    queryFn: ({ signal }) => fetchHexAdminUsers(signal),
+    enabled: Boolean(userId),
+    retry: false,
+    staleTime: 30_000,
+  });
   const user = userQuery.data?.user;
+  const hexSummary = user ? findHexUserSummary(hexUsersQuery.data, user.id, user.usernameNormalized) : undefined;
 
   if (userQuery.isPending) return <AdminUserManagementState label="正在读取账户资料…" />;
   if (userQuery.error) {
@@ -93,6 +106,7 @@ export function AdminUserDetailPage() {
               {[
                 user.canRemoteAccess ? "允许远程访问" : "仅本地访问",
                 user.canDownload ? "允许下载" : "禁止下载",
+                hexSummary ? `积分 ${(hexSummary.granules ?? 0).toLocaleString("zh-CN")}` : null,
                 user.presetSource ? `预设：${user.presetSource}` : null,
                 (user.currentPlaybackCount ?? 0) > 0 ? `播放中 ${user.currentPlaybackCount} 路` : null,
               ].filter((tag): tag is string => Boolean(tag)).map((tag) => <span key={tag} className="lux-users-tag">{tag}</span>)}
@@ -114,6 +128,8 @@ export function AdminUserDetailPage() {
             <AdminUserLifecycleActions key={`lifecycle-${user.id}`} user={user} />
             <AdminUserPasswordPanel key={`password-${user.id}`} user={user} />
           </>
+        ) : sectionId === "membership" ? (
+          <AdminUserMembershipPointsSection key={`membership-${user.id}`} user={user} />
         ) : sectionId === "access" ? (
           <>
             <AdminUserPermissionsSection

@@ -630,6 +630,37 @@ export async function fetchAdminPointsRedeems(params?: {
   return parseJSON(resp)
 }
 
+export async function fetchAdminPointsTransactions(params?: {
+  page?: number
+  page_size?: number
+  emby_user_id?: string
+  type?: string
+}): Promise<{
+  data: WalletTransaction[]
+  total: number
+  page: number
+  page_size: number
+}> {
+  const qs = new URLSearchParams()
+  if (params?.page) qs.set("page", String(params.page))
+  if (params?.page_size) qs.set("page_size", String(params.page_size))
+  if (params?.emby_user_id?.trim()) qs.set("emby_user_id", params.emby_user_id.trim())
+  if (params?.type && params.type !== "all") qs.set("type", params.type)
+  const resp = await apiFetch(`/api/admin/points/transactions?${qs.toString()}`)
+  const payload = await parseJSON<{
+    data?: WalletTransaction[] | null
+    total?: number
+    page?: number
+    page_size?: number
+  }>(resp)
+  return {
+    data: Array.isArray(payload?.data) ? payload.data : [],
+    total: payload?.total || 0,
+    page: payload?.page || 1,
+    page_size: payload?.page_size || 20,
+  }
+}
+
 export async function fetchAdminPointsStats(): Promise<{
   data: PointsInflationStats
   grace_worker?: GraceWorkerStatus | null

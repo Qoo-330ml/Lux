@@ -3,6 +3,7 @@ import {
   Blocks,
   ChevronLeft,
   Compass,
+  CreditCard,
   Film,
   FolderCog,
   FolderOpen,
@@ -58,6 +59,7 @@ const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
   "/favorites": () => import("../../features/favorites/FavoritesPage"),
   "/history": () => import("../../features/history/WatchHistoryPage"),
   "/portal": () => import("../../features/hex/PortalPage"),
+  "/pay": () => import("../../features/hex/PublicHexPages"),
   "/search": () => import("../../features/search/SearchPage"),
   "/account": () => import("../../features/account/AccountPage"),
   "/admin": () => import("../../features/admin/AdminLayout"),
@@ -433,6 +435,10 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                 <Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>会员与积分</span>
               </NavLink>
+              <NavLink className={navClass} to="/pay" onPointerEnter={() => preload("/pay")} onFocus={() => preload("/pay")}>
+                <CreditCard size={16} strokeWidth={1.9} aria-hidden="true" />
+                <span>会员购买</span>
+              </NavLink>
 
               <div className="lux-sidebar-group-label lux-sidebar-group-spaced">媒体库</div>
               <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
@@ -591,7 +597,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
 
         {!isMobileAdminShellRoute ? (
           <nav className="lux-mobile-tabbar-wrap" aria-label="移动端导航">
-            <div className="lux-mobile-tabbar-pill">
+            <div className={user.canManageServer ? "lux-mobile-tabbar-pill" : "lux-mobile-tabbar-pill is-four-tabs"}>
               <NavLink className={mobileTabClass} to="/" end>
                 <Home size={19} strokeWidth={1.9} aria-hidden="true" />
                 <span>首页</span>
@@ -627,6 +633,15 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                   >
                     <Library size={19} strokeWidth={1.9} aria-hidden="true" />
                     <span>媒体库</span>
+                  </NavLink>
+                  <NavLink
+                    className={mobileTabClass}
+                    to="/portal"
+                    onPointerEnter={() => preload("/portal")}
+                    onFocus={() => preload("/portal")}
+                  >
+                    <Sparkles size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>会员</span>
                   </NavLink>
                   <NavLink
                     className={() => (isAccountRoute ? "lux-mobile-tab is-active" : "lux-mobile-tab")}

@@ -39,6 +39,7 @@ describe("admin user management page composition", () => {
 
   const detailSections: Array<{ section: string; headings: string[] }> = [
     { section: "overview", headings: ["账户资料", "账号状态", "密码"] },
+    { section: "membership", headings: ["会员与积分", "积分流水"] },
     { section: "access", headings: ["角色预设", "权限", "播放与转码", "用户内容限制", "内容分类索引"] },
     { section: "devices", headings: ["设备清单", "此用户访问黑名单", "Web 登录", "Emby 登录", "当前播放"] },
     { section: "activity", headings: ["活动记录"] },
@@ -51,9 +52,19 @@ describe("admin user management page composition", () => {
       await vi.waitFor(() => expect(detailHeadings()).toEqual(headings));
     });
     expect(container.querySelector(".lux-users-detail-body")).toBeTruthy();
-    expect(container.querySelectorAll(".lux-users-detail > nav.lux-users-segments button")).toHaveLength(5);
+    expect(container.querySelectorAll(".lux-users-detail > nav.lux-users-segments button")).toHaveLength(6);
     expect(container.querySelector(".lux-users-segments button[aria-current='page']")?.textContent).toBe(
-      section === "overview" ? "概览" : section === "access" ? "访问权限" : section === "devices" ? "设备与访问" : section === "activity" ? "活动记录" : "偏好",
+      section === "overview"
+        ? "概览"
+        : section === "membership"
+          ? "会员与积分"
+          : section === "access"
+            ? "访问权限"
+            : section === "devices"
+              ? "设备与访问"
+              : section === "activity"
+                ? "活动记录"
+                : "偏好",
     );
   });
 

@@ -14,6 +14,12 @@ export type EmbyUser = {
   effective_ip_threshold?: number
   groups?: string[]
   last_login_at?: string
+  granules?: number
+  checkin_streak?: number
+  last_checkin_date?: string
+  invite_quota?: number
+  banned?: boolean
+  ban_reason?: string
 }
 
 export type AdminUser = EmbyUser
@@ -25,6 +31,14 @@ const userCollator = new Intl.Collator("zh-Hans-CN-u-co-pinyin", {
 
 export function buildUserPlaybackURL(userID: string): string {
   return `/api/emby/playback-sessions?${new URLSearchParams({ user: userID, page_size: "6" })}`
+}
+
+export function buildAdminPointsTransactionsURL(userID: string, page = 1, pageSize = 20): string {
+  return `/api/admin/points/transactions?${new URLSearchParams({
+    emby_user_id: userID,
+    page: String(page),
+    page_size: String(pageSize),
+  })}`
 }
 
 export function buildEmbyUserDeleteURL(userID: string): string {

@@ -2,7 +2,7 @@ import { getAdminUserDisplayName, type AdminUser } from "../userListData"
 
 export type UserTab = "users" | "groups"
 export type UserStatusFilter = "all" | "disabled" | "expired" | "never"
-export type UserDetailTab = "overview" | "playback"
+export type UserDetailTab = "overview" | "points" | "playback"
 
 export type UserGroup = {
   id: string

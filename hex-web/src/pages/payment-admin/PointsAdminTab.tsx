@@ -39,6 +39,7 @@ import {
   fetchAdminPointsRedeems,
   fetchAdminPointsSettings,
   fetchAdminPointsStats,
+  fetchAdminPointsTransactions,
   fetchAdminRedPackets,
   runAdminGracePass,
   saveAdminPointsSettings,
@@ -54,13 +55,20 @@ import {
   type PointsInflationStats,
   type PointsRedeemOrder,
   type PointsShopItemType,
+  type WalletTransaction,
 } from "@/lib/economy"
 import { formatDateTime, type EmbyUserGroupItem } from "@/lib/payment"
 import { useToast } from "@/lib/toast"
 import { appPath, cn, copyText, isEmbeddedInLux } from "@/lib/utils"
-import { SHOP_ITEM_TYPE_META, deriveCouponStatus, getWalletTxTypeLabel } from "@/pages/economyData"
+import {
+  SHOP_ITEM_TYPE_META,
+  WALLET_TX_TYPE_LABELS,
+  deriveCouponStatus,
+  formatGranulesDelta,
+  getWalletTxTypeLabel,
+} from "@/pages/economyData"
 
-type PointsSubTab = "stats" | "items" | "campaigns" | "redeems" | "settings"
+type PointsSubTab = "stats" | "items" | "campaigns" | "redeems" | "transactions" | "settings"
 
 interface PointsAdminTabProps {
   groups: EmbyUserGroupItem[]
@@ -132,6 +140,16 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
   const [redeemsStatus, setRedeemsStatus] = useState("all")
   const [loadingRedeems, setLoadingRedeems] = useState(false)
 
+  // Transactions
+  const [transactions, setTransactions] = useState<WalletTransaction[]>([])
+  const [txTotal, setTxTotal] = useState(0)
+  const [txPage, setTxPage] = useState(1)
+  const [txPageSize, setTxPageSize] = useState(20)
+  const [txUserDraft, setTxUserDraft] = useState("")
+  const [txUserFilter, setTxUserFilter] = useState("")
+  const [txTypeFilter, setTxTypeFilter] = useState("all")
+  const [loadingTx, setLoadingTx] = useState(false)
+
   // Settings
   const [settings, setSettings] = useState<EconomySettings | null>(null)
   const [loadingSettings, setLoadingSettings] = useState(false)
@@ -189,6 +207,24 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
     }
   }, [redeemsPage, redeemsPageSize, redeemsStatus, toast])
 
+  const loadTransactions = useCallback(async () => {
+    setLoadingTx(true)
+    try {
+      const res = await fetchAdminPointsTransactions({
+        page: txPage,
+        page_size: txPageSize,
+        emby_user_id: txUserFilter || undefined,
+        type: txTypeFilter,
+      })
+      setTransactions(res.data || [])
+      setTxTotal(res.total || 0)
+    } catch (err) {
+      toast({ text: err instanceof Error ? err.message : "加载积分流水失败", variant: "error" })
+    } finally {
+      setLoadingTx(false)
+    }
+  }, [txPage, txPageSize, txUserFilter, txTypeFilter, toast])
+
   const loadSettings = useCallback(async () => {
     setLoadingSettings(true)
     try {
@@ -205,8 +241,9 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
     else if (subTab === "items") void loadItems()
     else if (subTab === "campaigns") void loadRedPackets()
     else if (subTab === "redeems") void loadRedeems()
+    else if (subTab === "transactions") void loadTransactions()
     else if (subTab === "settings") void loadSettings()
-  }, [subTab, loadStats, loadItems, loadRedPackets, loadRedeems, loadSettings])
+  }, [subTab, loadStats, loadItems, loadRedPackets, loadRedeems, loadTransactions, loadSettings])
 
   const handleCopy = async (key: string, value: string, label: string) => {
     try {
@@ -455,12 +492,14 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
   }
 
   const totalRedeemPages = Math.max(1, Math.ceil(redeemsTotal / redeemsPageSize))
+  const totalTxPages = Math.max(1, Math.ceil(txTotal / txPageSize))
   const embedded = isEmbeddedInLux()
   const subTabs: Array<{ value: PointsSubTab; label: string }> = [
     { value: "stats", label: "积分概览" },
     { value: "items", label: "积分商城套餐" },
     { value: "campaigns", label: "空投与口令红包" },
     { value: "redeems", label: "兑换与特权记录" },
+    { value: "transactions", label: "积分流水" },
     { value: "settings", label: "积分规则配置" },
   ]
 
@@ -1062,7 +1101,137 @@ export function PointsAdminTab({ groups }: PointsAdminTabProps) {
         </section>
       )}
 
-      {/* SUBTAB 5: ECONOMY SETTINGS */}
+      {/* SUBTAB 5: TRANSACTIONS */}
+      {subTab === "transactions" && (
+        <section className="rounded-[18px] border border-border bg-card p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <form
+              className="flex flex-wrap items-center gap-2"
+              onSubmit={e => {
+                e.preventDefault()
+                setTxPage(1)
+                setTxUserFilter(txUserDraft.trim())
+              }}
+            >
+              <Input
+                value={txUserDraft}
+                onChange={e => setTxUserDraft(e.target.value)}
+                placeholder={embedded ? "按用户 ID 筛选…" : "按 Emby 用户 ID 筛选…"}
+                className="w-52"
+                aria-label="按用户 ID 筛选积分流水"
+              />
+              <Select
+                value={txTypeFilter}
+                onValueChange={v => {
+                  setTxTypeFilter(v)
+                  setTxPage(1)
+                }}
+              >
+                <SelectTrigger className="w-40" aria-label="按变动类型筛选积分流水">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部变动类型</SelectItem>
+                  {Object.entries(WALLET_TX_TYPE_LABELS).map(([key, label]) => (
+                    <SelectItem key={key} value={key}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Button type="submit" size="xs" variant="outline">
+                查询
+              </Button>
+              {(txUserFilter || txTypeFilter !== "all") && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setTxUserDraft("")
+                    setTxUserFilter("")
+                    setTxTypeFilter("all")
+                    setTxPage(1)
+                  }}
+                >
+                  重置
+                </Button>
+              )}
+            </form>
+            <Button type="button" variant="outline" size="xs" onClick={() => void loadTransactions()}>
+              <RefreshCw className={cn("h-3 w-3", loadingTx && "animate-spin")} />
+              刷新
+            </Button>
+          </div>
+
+          {loadingTx ? (
+            <div className="h-32 animate-pulse rounded-xl bg-secondary/50" />
+          ) : transactions.length === 0 ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">暂无积分流水记录</p>
+          ) : (
+            <TableWrap>
+              <Table>
+                <TableHead>
+                  <TableRow>
+                    <TableHeaderCell>用户</TableHeaderCell>
+                    <TableHeaderCell>变动类型</TableHeaderCell>
+                    <TableHeaderCell>积分变动</TableHeaderCell>
+                    <TableHeaderCell>变动后余额</TableHeaderCell>
+                    <TableHeaderCell>备注与操作人</TableHeaderCell>
+                    <TableHeaderCell>时间</TableHeaderCell>
+                  </TableRow>
+                </TableHead>
+                <tbody>
+                  {transactions.map(tx => (
+                    <TableRow key={tx.id}>
+                      <TableCell>
+                        <div className="text-xs font-medium">{tx.emby_user_name || "—"}</div>
+                        <div className="font-mono text-[10.5px] text-muted-foreground">{tx.emby_user_id}</div>
+                      </TableCell>
+                      <TableCell className="text-xs">{getWalletTxTypeLabel(tx.type)}</TableCell>
+                      <TableCell
+                        className={cn(
+                          "font-mono text-xs font-semibold tabular-nums",
+                          tx.amount_granules >= 0 ? "text-success" : "text-destructive"
+                        )}
+                      >
+                        {formatGranulesDelta(tx.amount_granules)}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs tabular-nums">
+                        {tx.balance_after.toLocaleString("zh-CN")}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground max-w-[280px]">
+                        <div>{tx.note || "—"}</div>
+                        {tx.operator && <div className="text-[11px] opacity-80">操作人：{tx.operator}</div>}
+                      </TableCell>
+                      <TableCell className="font-mono text-[11px] text-muted-foreground">
+                        {formatDateTime(tx.created_at)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </tbody>
+              </Table>
+            </TableWrap>
+          )}
+
+          {txTotal > 0 && (
+            <Pagination
+              page={txPage}
+              totalPages={totalTxPages}
+              totalItems={txTotal}
+              pageSize={txPageSize}
+              pageSizeOptions={[10, 20, 50]}
+              onPageChange={setTxPage}
+              onPageSizeChange={sz => {
+                setTxPageSize(sz)
+                setTxPage(1)
+              }}
+            />
+          )}
+        </section>
+      )}
+
+      {/* SUBTAB 6: ECONOMY SETTINGS */}
       {subTab === "settings" && (
         <section className="rounded-[18px] border border-border bg-card p-5">
           {loadingSettings || !settings ? (

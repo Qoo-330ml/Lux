@@ -626,3 +626,153 @@ html[data-lux-theme="light"] .lux-users-selection-results li.is-failure { color:
 html[data-lux-theme="light"] .lux-users-drawer { box-shadow: -24px 0 64px rgba(0, 0, 0, .14); }
 
 html[data-lux-theme="light"] .lux-users-drawer-scrim { background: rgba(20, 20, 24, .32); }
+
+/* ---------- 会员与积分列 / 详情分区 ---------- */
+
+.lux-users-col-membership { white-space: nowrap; }
+
+.lux-users-membership-cell {
+  display: inline-grid;
+  gap: 2px;
+  color: var(--lux-text);
+  text-decoration: none;
+}
+
+.lux-users-membership-cell:hover .lux-users-membership-points { color: var(--lux-accent); }
+
+.lux-users-membership-points {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: .78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-users-membership-sub {
+  color: var(--lux-subtle);
+  font-size: .68rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-users-membership-sub.is-warn { color: var(--lux-danger); }
+
+.lux-users-card-membership {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .02);
+  color: var(--lux-text);
+  text-decoration: none;
+}
+
+.lux-users-card-membership:hover { border-color: color-mix(in srgb, var(--lux-accent) 45%, var(--lux-line-soft)); }
+
+.lux-membership-head-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.lux-membership-body { display: grid; gap: 18px; }
+
+.lux-membership-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.lux-membership-metric {
+  display: grid;
+  gap: 5px;
+  padding: 13px 15px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .025);
+}
+
+.lux-membership-metric-label { color: var(--lux-subtle); font-size: .7rem; }
+
+.lux-membership-metric-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lux-text);
+  font-size: 1rem;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+}
+
+.lux-membership-metric-value.is-warn { color: var(--lux-danger); }
+
+.lux-membership-metric-sub { color: var(--lux-muted); font-size: .7rem; }
+
+.lux-membership-metric-sub.is-warn { color: var(--lux-danger); }
+
+.lux-membership-airdrop-form {
+  display: grid;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--lux-line-soft);
+}
+
+.lux-membership-airdrop-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.lux-membership-field {
+  display: grid;
+  gap: 6px;
+  width: 148px;
+  color: var(--lux-muted);
+  font-size: .74rem;
+}
+
+.lux-membership-field.is-grow { flex: 1 1 220px; width: auto; }
+
+.lux-membership-field-submit { display: flex; align-items: flex-end; }
+
+.lux-membership-notice { margin: 0; font-size: .76rem; }
+
+.lux-membership-notice.is-ok { color: var(--lux-success); }
+
+.lux-membership-tx-state { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--lux-danger); font-size: .78rem; }
+
+.lux-membership-tx-delta { font-family: var(--lux-mono-font-family, ui-monospace, monospace); font-weight: 650; font-variant-numeric: tabular-nums; }
+
+.lux-membership-tx-delta.is-positive { color: var(--lux-success); }
+
+.lux-membership-tx-delta.is-negative { color: var(--lux-danger); }
+
+.lux-membership-mono { font-family: var(--lux-mono-font-family, ui-monospace, monospace); font-variant-numeric: tabular-nums; }
+
+.lux-membership-operator { color: var(--lux-subtle); font-size: .72rem; }
+
+.lux-membership-tx-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--lux-line-soft);
+  color: var(--lux-subtle);
+  font-size: .72rem;
+}
+
+html[data-lux-theme="light"] .lux-users-card-membership,
+html[data-lux-theme="light"] .lux-membership-metric {
+  border-color: var(--lux-hairline);
+  background: var(--lux-surface-tint);
+}
+
+html[data-lux-theme="light"] .lux-membership-notice.is-ok,
+html[data-lux-theme="light"] .lux-membership-tx-delta.is-positive { color: var(--lux-status-success); }
+
+html[data-lux-theme="light"] .lux-membership-tx-delta.is-negative,
+html[data-lux-theme="light"] .lux-users-membership-sub.is-warn,
+html[data-lux-theme="light"] .lux-membership-metric-value.is-warn,
+html[data-lux-theme="light"] .lux-membership-metric-sub.is-warn { color: var(--lux-status-danger); }

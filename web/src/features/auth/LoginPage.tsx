@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FormEvent, type CSSProperties, useEffect, useRef, useState } from "react";
+import { CreditCard } from "lucide-react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { PluginLoginBackgroundResponse } from "../../lib/api/types";
@@ -308,6 +309,13 @@ export function LoginPage() {
               {login.error.message}
             </p>
           ) : null}
+
+          <div className="lux-auth-secondary-actions">
+            <a className="lux-auth-pay-link" href="/pay">
+              <CreditCard size={15} strokeWidth={1.9} aria-hidden="true" />
+              <span>会员自助购买 / 续费</span>
+            </a>
+          </div>
         </div>
       </section>
     </main>
