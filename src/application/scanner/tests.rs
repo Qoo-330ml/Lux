@@ -2981,6 +2981,114 @@ async fn manifest_strm_read_rejects_same_inode_replaced_by_symlink()
     target_os = "ios"
 ))]
 #[tokio::test]
+async fn manifest_strm_read_allows_in_root_symlink_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let library_path = temp_dir.path().join("Library");
+    let targets_dir = library_path.join("Targets");
+    std::fs::create_dir_all(&targets_dir)?;
+    let root = std::fs::canonicalize(library_path)?;
+    let target_path = root.join("Targets").join("Real.Movie.2025.strm");
+    std::fs::write(&target_path, "lux://115/pickcode-in-root\n")?;
+    let link_path = root.join("Linked.Movie.2025.strm");
+    std::os::unix::fs::symlink(&target_path, &link_path)?;
+
+    let root_observation = stat_manifest_root_sync(&root)?;
+    let observation = stat_manifest_relative_file_sync(
+        &root,
+        "Linked.Movie.2025.strm",
+        root_observation.device,
+        root_observation.inode,
+    )?
+    .expect("symlinked STRM file observation");
+    assert!(observation.is_symlink);
+
+    let target = read_manifest_strm_target(
+        root,
+        "Linked.Movie.2025.strm".to_owned(),
+        root_observation.device,
+        root_observation.inode,
+        observation,
+    )
+    .await?;
+    assert_eq!(target.kind, crate::application::strm_target::StrmTargetKind::Url);
+    assert_eq!(target.value.as_deref(), Some("lux://115/pickcode-in-root"));
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+#[test]
+fn manifest_strm_read_respects_symlink_policy_allowed_target_roots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let library_path = temp_dir.path().join("Library");
+    let external_dir = temp_dir.path().join("External");
+    std::fs::create_dir_all(&library_path)?;
+    std::fs::create_dir_all(&external_dir)?;
+    let root = std::fs::canonicalize(library_path)?;
+    let external_root = std::fs::canonicalize(external_dir)?;
+    let target_path = external_root.join("External.Movie.2025.strm");
+    std::fs::write(&target_path, "https://example.invalid/external.mkv\n")?;
+    let link_path = root.join("Linked.External.2025.strm");
+    std::os::unix::fs::symlink(&target_path, &link_path)?;
+
+    let root_observation = stat_manifest_root_sync(&root)?;
+    let allow_external = super::symlink::SymlinkPolicy::new(
+        super::symlink::DirectoryLinkPolicy::None,
+        vec![external_root.clone()],
+    );
+    let observation = match super::manifest::followed_symlink_observation(
+        &allow_external,
+        &root,
+        &link_path,
+        "Linked.External.2025.strm",
+        true,
+        true,
+    ) {
+        Some(super::manifest::FollowedSymlink::File(observation)) => observation,
+        _ => panic!("expected allowed external symlink file observation"),
+    };
+
+    let denied = super::manifest::read_manifest_strm_target_with_policy_sync(
+        &root,
+        "Linked.External.2025.strm",
+        root_observation.device,
+        root_observation.inode,
+        &observation,
+        &super::symlink::SymlinkPolicy::strict(),
+    );
+    assert!(
+        denied.is_err(),
+        "strict policy must reject symlinked STRM outside the owning root"
+    );
+
+    let allowed = super::manifest::read_manifest_strm_target_with_policy_sync(
+        &root,
+        "Linked.External.2025.strm",
+        root_observation.device,
+        root_observation.inode,
+        &observation,
+        &allow_external,
+    )?;
+    assert_eq!(
+        allowed.value.as_deref(),
+        Some("https://example.invalid/external.mkv")
+    );
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+#[tokio::test]
 async fn manifest_strm_read_rejects_oversized_target_contents()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;

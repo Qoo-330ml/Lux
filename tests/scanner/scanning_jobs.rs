@@ -10062,3 +10062,265 @@ async fn one_file_identity_keeps_one_source_across_directories()
     assert_eq!(sources[0].1, 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn full_scan_manifest_updates_changed_strm_url_and_preserves_probe_and_chapters()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("STRM Movies", LibraryKind::Movie, false)
+        .await?;
+    let root = temp_dir.path().join("Movies");
+    tokio::fs::create_dir_all(&root).await?;
+    let active_strm = root.join("Active.Movie.2025.strm");
+    let empty_strm = root.join("Empty.Movie.2025.strm");
+    tokio::fs::write(&active_strm, "https://old.example.invalid/stream/v1.mkv\n").await?;
+    tokio::fs::write(&empty_strm, "").await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+
+    let jobs = ScanJobService::new(database.clone());
+    let initial = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&initial.id, 100, None).await?;
+
+    let active_source_id: String = sqlx::query_scalar(
+        "SELECT ms.id FROM media_sources ms
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         WHERE fe.relative_path = 'Active.Movie.2025.strm'",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    sqlx::query("UPDATE media_sources SET probe_status = 'READY' WHERE id = ?")
+        .bind(&active_source_id)
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "INSERT INTO media_chapters (
+             id, media_source_id, start_position_ticks, name, marker_type,
+             chapter_index, provider_id, confidence
+         ) VALUES ('chap-active', ?, 0, 'Intro', 'INTRO_START', 0, 'test-provider', 1.0)",
+    )
+    .bind(&active_source_id)
+    .execute(database.pool())
+    .await?;
+
+    // Rewrite both files with different lengths so the manifest scan enters the CHANGE path.
+    tokio::fs::write(&active_strm, "lux://115/pickcode-updated-9876543210\n").await?;
+    tokio::fs::write(&empty_strm, "lux://115/populated-from-empty\n").await?;
+
+    let rescan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&rescan.id, 100, None).await?;
+
+    let (active_url, active_kind, active_probe): (Option<String>, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT external_url, strm_target_kind, probe_status
+             FROM media_sources WHERE id = ?",
+        )
+        .bind(&active_source_id)
+        .fetch_one(database.pool())
+        .await?;
+    assert_eq!(
+        active_url.as_deref(),
+        Some("lux://115/pickcode-updated-9876543210")
+    );
+    assert_eq!(active_kind.as_deref(), Some("URL"));
+    assert_eq!(
+        active_probe, "READY",
+        "updating a non-empty STRM URL during full manifest scan must preserve probe_status"
+    );
+    let chapter_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_chapters WHERE media_source_id = ?")
+            .bind(&active_source_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(
+        chapter_count, 1,
+        "updating a non-empty STRM URL during full manifest scan must preserve media_chapters"
+    );
+
+    let (empty_url, empty_kind, empty_probe): (Option<String>, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT ms.external_url, ms.strm_target_kind, ms.probe_status
+             FROM media_sources ms
+             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             WHERE fe.relative_path = 'Empty.Movie.2025.strm'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+    assert_eq!(
+        empty_url.as_deref(),
+        Some("lux://115/populated-from-empty")
+    );
+    assert_eq!(empty_kind.as_deref(), Some("URL"));
+    assert_eq!(empty_probe, "NOT_CONFIGURED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_scan_manifest_reconciles_strm_url_when_stat_matches_baseline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("STRM Movies", LibraryKind::Movie, false)
+        .await?;
+    let root = temp_dir.path().join("Movies");
+    tokio::fs::create_dir_all(&root).await?;
+    let strm_path = root.join("Stable.Stat.2025.strm");
+    tokio::fs::write(&strm_path, "lux://115/current-disk-pickcode\n").await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+
+    let jobs = ScanJobService::new(database.clone());
+    let initial = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&initial.id, 100, None).await?;
+
+    let source_id: String = sqlx::query_scalar(
+        "SELECT ms.id FROM media_sources ms
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         WHERE fe.relative_path = 'Stable.Stat.2025.strm'",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    // Simulate a stale external_url in DB while (size, modified_at, device, inode) match disk
+    // identically (e.g. same-length in-place edit with preserved mtime or prior rename/migration).
+    sqlx::query(
+        "UPDATE media_sources
+         SET external_url = 'https://stale.example.invalid/old',
+             probe_status = 'READY'
+         WHERE id = ?",
+    )
+    .bind(&source_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_chapters (
+             id, media_source_id, start_position_ticks, name, marker_type,
+             chapter_index, provider_id, confidence
+         ) VALUES ('chap-stable', ?, 0, 'Intro', 'INTRO_START', 0, 'test-provider', 1.0)",
+    )
+    .bind(&source_id)
+    .execute(database.pool())
+    .await?;
+
+    let rescan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&rescan.id, 100, None).await?;
+
+    let (reconciled_url, reconciled_kind, probe_status): (Option<String>, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT external_url, strm_target_kind, probe_status
+             FROM media_sources WHERE id = ?",
+        )
+        .bind(&source_id)
+        .fetch_one(database.pool())
+        .await?;
+    assert_eq!(
+        reconciled_url.as_deref(),
+        Some("lux://115/current-disk-pickcode"),
+        "full manifest scan must reconcile stale STRM external_url even when stat matches baseline"
+    );
+    assert_eq!(reconciled_kind.as_deref(), Some("URL"));
+    assert_eq!(probe_status, "READY");
+    let chapter_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_chapters WHERE media_source_id = ?")
+            .bind(&source_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(chapter_count, 1);
+
+    // A subsequent full scan with matching disk content must not rewrite media_sources.
+    sqlx::query(
+        "CREATE TRIGGER fail_redundant_strm_source_update
+         BEFORE UPDATE ON media_sources
+         WHEN OLD.source_kind = 'STRM_URL'
+         BEGIN SELECT RAISE(ABORT, 'redundant media_sources update for unchanged STRM'); END",
+    )
+    .execute(database.pool())
+    .await?;
+    let second_rescan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&second_rescan.id, 100, None).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_scan_manifest_indexes_and_updates_symlinked_strm_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Symlink STRM Movies", LibraryKind::Movie, false)
+        .await?;
+    let root = temp_dir.path().join("Movies");
+    let targets = root.join("Targets");
+    let shelf = root.join("Shelf");
+    tokio::fs::create_dir_all(&targets).await?;
+    tokio::fs::create_dir_all(&shelf).await?;
+    let real_strm = targets.join("Linked.Film.2025.strm");
+    tokio::fs::write(&real_strm, "https://old.example.invalid/linked/v1.mkv\n").await?;
+    symlink(&real_strm, shelf.join("Linked.Film.2025.strm"))?;
+    let root = tokio::fs::canonicalize(&root).await?;
+    libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+
+    let jobs = ScanJobService::new(database.clone());
+    let initial = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&initial.id, 100, None).await?;
+
+    let initial_sources: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT fe.relative_path, fe.is_symlink, ms.external_url
+         FROM media_sources ms
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         WHERE fe.is_missing = 0
+         ORDER BY fe.relative_path",
+    )
+    .fetch_all(database.pool())
+    .await?;
+    assert_eq!(
+        initial_sources,
+        vec![(
+            "Shelf/Linked.Film.2025.strm".to_owned(),
+            1,
+            Some("https://old.example.invalid/linked/v1.mkv".to_owned()),
+        )]
+    );
+
+    tokio::fs::write(&real_strm, "lux://115/symlink-updated-pickcode-v2\n").await?;
+    let rescan = jobs.create_movie_scan_job(library.id).await?;
+    jobs.run_to_completion(&rescan.id, 100, None).await?;
+
+    let updated_url: Option<String> = sqlx::query_scalar(
+        "SELECT ms.external_url
+         FROM media_sources ms
+         JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+         WHERE fe.relative_path = 'Shelf/Linked.Film.2025.strm' AND fe.is_missing = 0",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(
+        updated_url.as_deref(),
+        Some("lux://115/symlink-updated-pickcode-v2")
+    );
+    Ok(())
+}

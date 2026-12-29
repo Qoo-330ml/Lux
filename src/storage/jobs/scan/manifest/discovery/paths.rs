@@ -335,6 +335,7 @@ mod tests {
             device: Some(1),
             inode: Some(2),
             fingerprint: vec![2_u8; 32],
+            strm_target: None,
         }];
         let chunk = NewScanManifestDiscoveryChunk {
             manifest_id: "g-manifest",

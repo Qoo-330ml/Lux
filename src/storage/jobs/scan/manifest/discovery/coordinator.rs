@@ -100,9 +100,10 @@ impl Database {
             directories = u64::try_from(transaction_directory_count).unwrap_or(u64::MAX),
             "manifest discovery transaction body outcome"
         );
-        let result = result?;
+        let (result, strm_targets_changed) = result?;
         let transaction_commit_started = Instant::now();
         transaction.commit().await.map_err(self.sqlx_err())?;
+        self.signal_outbox_consumers_if_changed(strm_targets_changed);
         record_manifest_storage_stage(
             "transaction_commit",
             transaction_commit_started,
@@ -124,7 +125,7 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
         input: ManifestDiscoveryInput<'_, '_>,
-    ) -> Result<ManifestDiscoveryCommitResult, StorageError> {
+    ) -> Result<(ManifestDiscoveryCommitResult, u64), StorageError> {
         let ManifestDiscoveryInput {
             chunk,
             child_directories,
@@ -214,7 +215,7 @@ impl Database {
             .await?;
 
         let presence_ledger_started = Instant::now();
-        let presence_ledger_path_count = self
+        let (presence_ledger_path_count, strm_targets_changed) = self
             .update_manifest_presence_ledger(
                 transaction,
                 ManifestPresenceLedgerInput {
@@ -262,13 +263,17 @@ impl Database {
             completed_directories.len(),
         );
 
-        Ok(ManifestDiscoveryCommitResult {
-            observed_file_count: i64::try_from(inserted_file_count)
-                .map_err(|_| StorageError::Conflict("manifest file count overflow".to_owned()))?,
-            created_items: positive_result.created_items,
-            metadata_targets_changed: positive_result.metadata_targets_changed,
-            local_metadata_batches_changed,
-        })
+        Ok((
+            ManifestDiscoveryCommitResult {
+                observed_file_count: i64::try_from(inserted_file_count).map_err(|_| {
+                    StorageError::Conflict("manifest file count overflow".to_owned())
+                })?,
+                created_items: positive_result.created_items,
+                metadata_targets_changed: positive_result.metadata_targets_changed,
+                local_metadata_batches_changed,
+            },
+            strm_targets_changed,
+        ))
     }
 
     async fn load_state_and_insert_frontier(

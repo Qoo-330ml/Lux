@@ -58,7 +58,7 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
         input: ManifestPresenceLedgerInput<'input, 'data>,
-    ) -> Result<usize, StorageError>
+    ) -> Result<(usize, u64), StorageError>
     where
         'data: 'input,
     {
@@ -194,6 +194,16 @@ impl Database {
                 .map_err(self.sqlx_err())?;
         }
 
+        let strm_targets_changed = self
+            .update_manifest_seen_strm_targets_in_transaction(
+                transaction,
+                chunk.library_root_id,
+                discovery_format_version,
+                seen_filesystem_entries,
+                &successfully_seen_paths,
+            )
+            .await?;
+
         self.record_scan_job_processed_media_items_in_transaction(
             transaction,
             chunk,
@@ -202,9 +212,129 @@ impl Database {
         )
         .await?;
 
-        Ok(successfully_seen_paths
-            .len()
-            .saturating_add(ledger_paths.len()))
+        Ok((
+            successfully_seen_paths
+                .len()
+                .saturating_add(ledger_paths.len()),
+            strm_targets_changed,
+        ))
+    }
+
+    async fn update_manifest_seen_strm_targets_in_transaction<'data>(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
+        library_root_id: &str,
+        discovery_format_version: i64,
+        seen_filesystem_entries: &[&'data NewScanManifestSeenFilesystemEntry],
+        successfully_seen_paths: &std::collections::HashSet<Cow<'data, str>>,
+    ) -> Result<u64, StorageError> {
+        let strm_entries = seen_filesystem_entries
+            .iter()
+            .copied()
+            .filter(|entry| {
+                entry.strm_target.is_some()
+                    && (discovery_format_version != 3
+                        || successfully_seen_paths.contains(entry.relative_path.as_str()))
+            })
+            .collect::<Vec<_>>();
+        if strm_entries.is_empty() {
+            return Ok(0);
+        }
+
+        let chunk_size = (super::manifest_path_query_chunk_size(self.backend()) / 5).max(1);
+        let mut total_changed = 0_u64;
+        for chunk in strm_entries.chunks(chunk_size) {
+            if discovery_format_version == 3 {
+                let values = std::iter::repeat_n(
+                    "(CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))",
+                    chunk.len(),
+                )
+                .collect::<Vec<_>>()
+                .join(", ");
+                let query = format!(
+                    "WITH incoming(filesystem_entry_id, external_url, strm_target_kind) AS (VALUES {values})
+                     UPDATE media_sources
+                     SET external_url = incoming.external_url,
+                         strm_target_kind = incoming.strm_target_kind,
+                         updated_at = unixepoch()
+                     FROM incoming
+                     WHERE media_sources.filesystem_entry_id = incoming.filesystem_entry_id
+                       AND media_sources.source_kind = 'STRM_URL'
+                       AND (
+                           media_sources.external_url IS DISTINCT FROM incoming.external_url
+                           OR media_sources.strm_target_kind IS DISTINCT FROM incoming.strm_target_kind
+                       )"
+                );
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
+                for entry in chunk {
+                    let target = entry.strm_target.as_ref().expect("filtered Some");
+                    statement = statement
+                        .bind(&entry.filesystem_entry_id)
+                        .bind(target.external_url.as_deref())
+                        .bind(&target.strm_target_kind);
+                }
+                total_changed = total_changed.saturating_add(
+                    statement
+                        .execute(&mut **transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected(),
+                );
+            } else {
+                let values = std::iter::repeat_n(
+                    "(CAST(? AS TEXT), CAST(? AS TEXT), ?, CAST(? AS TEXT), CAST(? AS TEXT))",
+                    chunk.len(),
+                )
+                .collect::<Vec<_>>()
+                .join(", ");
+                let query = format!(
+                    "WITH incoming(
+                         filesystem_entry_id, relative_path, fingerprint,
+                         external_url, strm_target_kind
+                     ) AS (VALUES {values})
+                     UPDATE media_sources
+                     SET external_url = incoming.external_url,
+                         strm_target_kind = incoming.strm_target_kind,
+                         updated_at = unixepoch()
+                     FROM incoming
+                     WHERE media_sources.filesystem_entry_id = incoming.filesystem_entry_id
+                       AND media_sources.source_kind = 'STRM_URL'
+                       AND EXISTS (
+                           SELECT 1
+                           FROM filesystem_entries fe
+                           WHERE fe.id = incoming.filesystem_entry_id
+                             AND fe.library_root_id = ?
+                             AND fe.relative_path = incoming.relative_path
+                             AND fe.fingerprint = incoming.fingerprint
+                             AND fe.entry_kind = 'FILE'
+                             AND fe.is_missing = 0
+                       )
+                       AND (
+                           media_sources.external_url IS DISTINCT FROM incoming.external_url
+                           OR media_sources.strm_target_kind IS DISTINCT FROM incoming.strm_target_kind
+                       )"
+                );
+                let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
+                for entry in chunk {
+                    let target = entry.strm_target.as_ref().expect("filtered Some");
+                    statement = statement
+                        .bind(&entry.filesystem_entry_id)
+                        .bind(&entry.relative_path)
+                        .bind(&entry.fingerprint)
+                        .bind(target.external_url.as_deref())
+                        .bind(&target.strm_target_kind);
+                }
+                total_changed = total_changed.saturating_add(
+                    statement
+                        .bind(library_root_id)
+                        .execute(&mut **transaction)
+                        .await
+                        .map_err(self.sqlx_err())?
+                        .rows_affected(),
+                );
+            }
+        }
+        Ok(total_changed)
     }
 
     async fn update_manifest_presence_entries(
@@ -554,6 +684,7 @@ mod tests {
             device: None,
             inode: None,
             fingerprint: vec![2_u8; 32],
+            strm_target: None,
         }];
         let sidecar_chunk = NewScanManifestDiscoveryChunk {
             manifest_id: "p-manifest",
@@ -601,6 +732,7 @@ mod tests {
             device: Some(7),
             inode: Some(11),
             fingerprint: vec![1_u8; 32],
+            strm_target: None,
         }];
         let movie_chunk = NewScanManifestDiscoveryChunk {
             manifest_id: "p-manifest",

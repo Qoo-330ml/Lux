@@ -2027,6 +2027,30 @@ pub(super) fn read_manifest_strm_target_sync(
     expected_root_inode: Option<i64>,
     expected_observation: &NewScanManifestEntry,
 ) -> Result<StrmTarget, ScannerError> {
+    read_manifest_strm_target_with_policy_sync(
+        root_path,
+        relative_path,
+        expected_root_device,
+        expected_root_inode,
+        expected_observation,
+        SymlinkPolicy::current(),
+    )
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn read_manifest_strm_target_with_policy_sync(
+    root_path: &Path,
+    relative_path: &str,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    expected_observation: &NewScanManifestEntry,
+    policy: &SymlinkPolicy,
+) -> Result<StrmTarget, ScannerError> {
     let relative = Path::new(relative_path);
     if relative.is_absolute()
         || relative
@@ -2040,15 +2064,15 @@ pub(super) fn read_manifest_strm_target_sync(
     };
     let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
     let (directory, root_observation, _) =
-        open_manifest_directory_identity(root_path, parent, SymlinkPolicy::current())?;
+        open_manifest_directory_identity(root_path, parent, policy)?;
     if !manifest_root_identity_matches(expected_root_device, expected_root_inode, &root_observation)
     {
         return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
     }
     let file_name = std::ffi::CString::new(file_name.as_bytes())
         .map_err(|_| ScannerError::InvalidRelativePath(relative_path.to_owned()))?;
-    // O_NOFOLLOW closes the stat/read symlink race; O_NONBLOCK prevents a replaced FIFO
-    // from blocking this bounded blocking worker before fstat can reject it.
+    // O_NOFOLLOW closes the stat/read symlink race for regular files; O_NONBLOCK prevents a
+    // replaced FIFO from blocking this bounded blocking worker before fstat can reject it.
     // SAFETY: the parent descriptor is live and file_name is a NUL-terminated C string.
     let descriptor = unsafe {
         libc::openat(
@@ -2057,14 +2081,51 @@ pub(super) fn read_manifest_strm_target_sync(
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
-    if descriptor < 0 {
-        return Err(ScannerError::Io {
-            path: root_path.join(relative_path),
-            source: std::io::Error::last_os_error(),
-        });
-    }
-    // SAFETY: descriptor is newly opened and ownership transfers to File.
-    let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    let file = if descriptor < 0 {
+        let source = std::io::Error::last_os_error();
+        let link_path = root_path.join(relative_path);
+        if source.raw_os_error() == Some(libc::ELOOP) && expected_observation.is_symlink {
+            let canonical_root = std::fs::canonicalize(root_path).map_err(|err| {
+                ScannerError::Io {
+                    path: root_path.to_owned(),
+                    source: err,
+                }
+            })?;
+            let canonical_target = std::fs::canonicalize(&link_path).map_err(|err| {
+                ScannerError::Io {
+                    path: link_path.clone(),
+                    source: err,
+                }
+            })?;
+            if !policy.allows_target(&canonical_root, &canonical_target) {
+                tracing::warn!(
+                    path = %link_path.display(),
+                    target = %canonical_target.display(),
+                    "refused to read STRM symbolic link outside allowed roots"
+                );
+                return Err(ScannerError::Io {
+                    path: link_path,
+                    source,
+                });
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&canonical_target)
+                .map_err(|err| ScannerError::Io {
+                    path: link_path,
+                    source: err,
+                })?
+        } else {
+            return Err(ScannerError::Io {
+                path: link_path,
+                source,
+            });
+        }
+    } else {
+        // SAFETY: descriptor is newly opened and ownership transfers to File.
+        unsafe { std::fs::File::from_raw_fd(descriptor) }
+    };
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: the descriptor is live and stat is writable for fstat.
     if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } < 0 {

@@ -482,12 +482,54 @@ impl Database {
         if result.rows_affected() != 1 {
             return Ok(false);
         }
+        let preserve_strm_probe = database_flag(
+            source_kind == "STRM_URL"
+                && external_url.is_some()
+                && strm_target_kind.is_some_and(|kind| kind != "EMPTY"),
+        );
+        self.query(
+            "DELETE FROM media_chapters
+             WHERE media_source_id IN (
+                 SELECT id FROM media_sources
+                 WHERE filesystem_entry_id = ?
+                   AND NOT (
+                       ? = 1
+                       AND source_kind = 'STRM_URL'
+                       AND external_url IS NOT NULL
+                       AND strm_target_kind IS NOT NULL
+                       AND strm_target_kind <> 'EMPTY'
+                   )
+             )",
+        )
+        .bind(filesystem_entry_id)
+        .bind(preserve_strm_probe)
+        .execute(&mut **transaction)
+        .await
+        .map_err(self.sqlx_err())?;
         self.query(
             "UPDATE media_sources
              SET source_kind = ?, size = ?, container = ?, edition_name = ?,
                  quality_label = ?, external_url = ?, strm_target_kind = ?,
-                 probe_status = CASE WHEN ? = 'STRM_URL' THEN 'NOT_CONFIGURED' ELSE 'PENDING' END,
-                 probe_error = NULL, updated_at = unixepoch()
+                 probe_status = CASE
+                     WHEN ? = 1
+                      AND source_kind = 'STRM_URL'
+                      AND external_url IS NOT NULL
+                      AND strm_target_kind IS NOT NULL
+                      AND strm_target_kind <> 'EMPTY'
+                     THEN probe_status
+                     WHEN ? = 'STRM_URL' THEN 'NOT_CONFIGURED'
+                     ELSE 'PENDING'
+                 END,
+                 probe_error = CASE
+                     WHEN ? = 1
+                      AND source_kind = 'STRM_URL'
+                      AND external_url IS NOT NULL
+                      AND strm_target_kind IS NOT NULL
+                      AND strm_target_kind <> 'EMPTY'
+                     THEN probe_error
+                     ELSE NULL
+                 END,
+                 updated_at = unixepoch()
              WHERE filesystem_entry_id = ?",
         )
         .bind(source_kind)
@@ -497,17 +539,9 @@ impl Database {
         .bind(quality_label)
         .bind(external_url)
         .bind(strm_target_kind)
+        .bind(preserve_strm_probe)
         .bind(source_kind)
-        .bind(filesystem_entry_id)
-        .execute(&mut **transaction)
-        .await
-        .map_err(self.sqlx_err())?;
-        self.query(
-            "DELETE FROM media_chapters
-             WHERE media_source_id IN (
-                 SELECT id FROM media_sources WHERE filesystem_entry_id = ?
-             )",
-        )
+        .bind(preserve_strm_probe)
         .bind(filesystem_entry_id)
         .execute(&mut **transaction)
         .await
@@ -595,13 +629,53 @@ impl Database {
             .filter(|update| applied_ids.contains(update.filesystem_entry_id))
             .collect::<Vec<_>>();
         for chunk in applied_updates.chunks(batch_size) {
-            let values = std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?)", chunk.len())
+            let values = std::iter::repeat_n("(CAST(? AS TEXT), CAST(? AS BIGINT))", chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
             let query = format!(
+                "WITH incoming(filesystem_entry_id, preserve_strm_probe) AS (VALUES {values})
+                 DELETE FROM media_chapters
+                 WHERE media_source_id IN (
+                     SELECT source.id
+                     FROM media_sources AS source
+                     JOIN incoming ON incoming.filesystem_entry_id = source.filesystem_entry_id
+                     WHERE NOT (
+                         incoming.preserve_strm_probe = 1
+                         AND source.source_kind = 'STRM_URL'
+                         AND source.external_url IS NOT NULL
+                         AND source.strm_target_kind IS NOT NULL
+                         AND source.strm_target_kind <> 'EMPTY'
+                     )
+                 )"
+            );
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
+            for update in chunk {
+                let preserve_strm_probe = database_flag(
+                    update.source_kind == "STRM_URL"
+                        && update.external_url.is_some()
+                        && update.strm_target_kind.is_some_and(|kind| kind != "EMPTY"),
+                );
+                statement = statement
+                    .bind(update.filesystem_entry_id)
+                    .bind(preserve_strm_probe);
+            }
+            statement
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+
+        for chunk in applied_updates.chunks(batch_size) {
+            let values = std::iter::repeat_n(
+                "(?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT))",
+                chunk.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(", ");
+            let query = format!(
                 "WITH incoming(
                      filesystem_entry_id, source_kind, size, container, edition_name,
-                     quality_label, external_url, strm_target_kind
+                     quality_label, external_url, strm_target_kind, preserve_strm_probe
                  ) AS (VALUES {values})
                  UPDATE media_sources AS source
                  SET source_kind = incoming.source_kind,
@@ -611,15 +685,36 @@ impl Database {
                      quality_label = incoming.quality_label,
                      external_url = incoming.external_url,
                      strm_target_kind = incoming.strm_target_kind,
-                     probe_status = CASE WHEN incoming.source_kind = 'STRM_URL'
-                         THEN 'NOT_CONFIGURED' ELSE 'PENDING' END,
-                     probe_error = NULL,
+                     probe_status = CASE
+                         WHEN incoming.preserve_strm_probe = 1
+                          AND source.source_kind = 'STRM_URL'
+                          AND source.external_url IS NOT NULL
+                          AND source.strm_target_kind IS NOT NULL
+                          AND source.strm_target_kind <> 'EMPTY'
+                         THEN source.probe_status
+                         WHEN incoming.source_kind = 'STRM_URL' THEN 'NOT_CONFIGURED'
+                         ELSE 'PENDING'
+                     END,
+                     probe_error = CASE
+                         WHEN incoming.preserve_strm_probe = 1
+                          AND source.source_kind = 'STRM_URL'
+                          AND source.external_url IS NOT NULL
+                          AND source.strm_target_kind IS NOT NULL
+                          AND source.strm_target_kind <> 'EMPTY'
+                         THEN source.probe_error
+                         ELSE NULL
+                     END,
                      updated_at = unixepoch()
                  FROM incoming
                  WHERE source.filesystem_entry_id = incoming.filesystem_entry_id"
             );
             let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for update in chunk {
+                let preserve_strm_probe = database_flag(
+                    update.source_kind == "STRM_URL"
+                        && update.external_url.is_some()
+                        && update.strm_target_kind.is_some_and(|kind| kind != "EMPTY"),
+                );
                 statement = statement
                     .bind(update.filesystem_entry_id)
                     .bind(update.source_kind)
@@ -628,30 +723,8 @@ impl Database {
                     .bind(update.edition_name)
                     .bind(update.quality_label)
                     .bind(update.external_url)
-                    .bind(update.strm_target_kind);
-            }
-            statement
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-        }
-
-        let applied_id_refs = applied_ids.iter().map(String::as_str).collect::<Vec<_>>();
-        for chunk in applied_id_refs.chunks(batch_size) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let placeholders = sql_placeholders(chunk.len());
-            let query = format!(
-                "DELETE FROM media_chapters
-                 WHERE media_source_id IN (
-                     SELECT id FROM media_sources
-                     WHERE filesystem_entry_id IN ({placeholders})
-                 )"
-            );
-            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
-            for filesystem_entry_id in chunk {
-                statement = statement.bind(*filesystem_entry_id);
+                    .bind(update.strm_target_kind)
+                    .bind(preserve_strm_probe);
             }
             statement
                 .execute(&mut **transaction)

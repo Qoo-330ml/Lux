@@ -4783,6 +4783,7 @@ async fn manifest_discovery_presence_templates_preserve_path_and_generation_resu
             device: None,
             inode: None,
             fingerprint: fingerprint.to_vec(),
+            strm_target: None,
         };
 
     let current_entries = [entry("already-seen.mkv", b"current")];

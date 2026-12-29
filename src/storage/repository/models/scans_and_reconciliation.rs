@@ -120,6 +120,15 @@ pub(crate) struct NewScanManifestPositiveIndex {
     pub(crate) file: NewScanManifestIndexedFile,
 }
 
+/// Parsed target read from an unchanged `.strm` file during manifest discovery so
+/// `media_sources.external_url` / `strm_target_kind` stay reconciled even when the file's
+/// `(size, modified_at, device, inode)` matches the stored baseline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NewScanManifestSeenStrmTarget {
+    pub(crate) strm_target_kind: String,
+    pub(crate) external_url: Option<String>,
+}
+
 /// An existing filesystem entry observed unchanged during a format-3 directory read.
 ///
 /// The scan generation is advanced directly on the canonical filesystem row instead of
@@ -135,6 +144,7 @@ pub(crate) struct NewScanManifestSeenFilesystemEntry {
     pub(crate) device: Option<i64>,
     pub(crate) inode: Option<i64>,
     pub(crate) fingerprint: Vec<u8>,
+    pub(crate) strm_target: Option<NewScanManifestSeenStrmTarget>,
 }
 
 pub(crate) struct NewScanManifestFilesystemEntry<'a> {

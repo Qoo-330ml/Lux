@@ -915,7 +915,7 @@ pub(crate) use repository::{
     NewPlaybackEvent, NewScanManifest, NewScanManifestDelta, NewScanManifestDiscoveryChunk,
     NewScanManifestEntry, NewScanManifestFilesystemEntry, NewScanManifestIndexedFile,
     NewScanManifestPositiveIndex, NewScanManifestRoot, NewScanManifestSeenFilesystemEntry,
-    NewScanManifestSidecarEntry, NewScanManifestUnresolvedFile, NewStoredUser, NewStrmProbeJob,
+    NewScanManifestSeenStrmTarget, NewScanManifestSidecarEntry, NewScanManifestUnresolvedFile, NewStoredUser, NewStrmProbeJob,
     NewTranscodingHistory, NewUserAccessBlacklistRule, NewUserAccountPreferences,
     NewUserActivityEvent, NewUserContentRestrictions, NewUserDeviceObservation, NewUserInvitation,
     NewWebPlaybackEvent, NewWebPlaybackSession, OutboxStream, PLAYBACK_SESSION_STALE_AFTER_SECONDS,
