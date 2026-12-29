@@ -45,7 +45,9 @@ impl LibraryScanner {
 
         let generation = Uuid::now_v7().to_string();
         let mut report = ScanReport::default();
-        let mut walker = FileBatchWalker::new(&canonical_directory).await;
+        let mut walker = FileBatchWalker::new(&canonical_directory)
+            .await
+            .ignoring_extra_directories(PathBuf::from(&root.canonical_path));
         while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
             report.merge(
                 self.scan_movie_file_batch(

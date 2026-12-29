@@ -520,6 +520,67 @@ pub(crate) fn parse_season_directory(value: &str) -> Option<(u32, Option<String>
     Some((season, Some(label.to_owned())))
 }
 
+/// Well-known media extra/bonus subfolder names (Emby/Jellyfin/Plex conventions) that are not
+/// indexed as standalone movies or TV series.
+const IGNORED_EXTRA_DIRECTORY_NAMES: &[&str] = &[
+    "extras",
+    "featurettes",
+    "trailers",
+    "behind the scenes",
+    "deleted scenes",
+    "interviews",
+    "scenes",
+    "shorts",
+    "sample",
+    "samples",
+];
+
+fn is_ignored_extra_directory_component(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    IGNORED_EXTRA_DIRECTORY_NAMES.contains(&lowered.as_str())
+}
+
+/// Returns `true` when `relative_dir` traverses a nested extra/bonus subfolder in a library kind
+/// where extras should not be indexed as movies or series.
+///
+/// `HOMEVIDEOS` libraries keep every directory, and top-level library folders (for example
+/// `<root>/Extras/...`) are never ignored so a real show or movie named `Extras` stays visible.
+/// Exact name matching also preserves year/provider-tagged folders such as `Extras (2005)`.
+pub(in crate::application::scanner) fn is_ignored_extra_relative_directory(
+    library_kind: &str,
+    relative_dir: &str,
+) -> bool {
+    if library_kind == "HOMEVIDEOS" {
+        return false;
+    }
+    let mut components = relative_dir
+        .split(['/', '\\'])
+        .filter(|component| !component.is_empty());
+    let Some(_first) = components.next() else {
+        return false;
+    };
+    components.any(is_ignored_extra_directory_component)
+}
+
+/// Returns `true` when `relative_path` lies inside a nested extra/bonus subfolder that should be
+/// skipped (and cleaned up if previously indexed) for `library_kind`.
+pub(in crate::application::scanner) fn is_ignored_extra_relative_file(
+    library_kind: &str,
+    relative_path: &str,
+) -> bool {
+    if library_kind == "HOMEVIDEOS" {
+        return false;
+    }
+    let Some((parent_dir, _file_name)) = relative_path.rsplit_once(['/', '\\']) else {
+        return false;
+    };
+    is_ignored_extra_relative_directory(library_kind, parent_dir)
+}
+
 pub(super) fn trailing_hyphen_variant_candidates(filename: &str) -> Option<Vec<(&str, &str)>> {
     let stem = Path::new(filename).file_stem()?.to_str()?;
     if has_multi_part_marker(filename) || has_source_variant_marker(filename) {

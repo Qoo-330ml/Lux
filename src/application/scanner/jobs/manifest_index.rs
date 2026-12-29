@@ -818,6 +818,7 @@ impl ScanJobService {
             ManifestRemovalValidation::root_lost()
         } else {
             self.validate_manifest_root_removals(
+                library_kind,
                 &root_path,
                 expected_root_device,
                 expected_root_inode,
@@ -1022,6 +1023,7 @@ impl ScanJobService {
 
     async fn validate_manifest_root_removals(
         &self,
+        library_kind: &str,
         root_path: &Path,
         expected_root_device: Option<i64>,
         expected_root_inode: Option<i64>,
@@ -1037,22 +1039,27 @@ impl ScanJobService {
         let mut removal_outcomes = Vec::with_capacity(removal_candidates.len());
         if !root_identity_lost {
             for delta in removal_candidates {
-                let outcome = match stat_manifest_relative_file(
-                    root_path.to_owned(),
-                    delta.relative_path.clone(),
-                    expected_root_device,
-                    expected_root_inode,
-                )
-                .await
+                let outcome = if is_ignored_extra_relative_file(library_kind, &delta.relative_path)
                 {
-                    Ok(None) => ManifestRemovalOutcome::Missing,
-                    Ok(Some(_)) => ManifestRemovalOutcome::Present,
-                    Err(ScannerError::RootIdentityChanged(_)) => {
-                        root_identity_lost = true;
-                        ManifestRemovalOutcome::RootIdentityChanged
+                    ManifestRemovalOutcome::Missing
+                } else {
+                    match stat_manifest_relative_file(
+                        root_path.to_owned(),
+                        delta.relative_path.clone(),
+                        expected_root_device,
+                        expected_root_inode,
+                    )
+                    .await
+                    {
+                        Ok(None) => ManifestRemovalOutcome::Missing,
+                        Ok(Some(_)) => ManifestRemovalOutcome::Present,
+                        Err(ScannerError::RootIdentityChanged(_)) => {
+                            root_identity_lost = true;
+                            ManifestRemovalOutcome::RootIdentityChanged
+                        }
+                        Err(ScannerError::Io { .. }) => ManifestRemovalOutcome::PathIoError,
+                        Err(_) => ManifestRemovalOutcome::InvalidPath,
                     }
-                    Err(ScannerError::Io { .. }) => ManifestRemovalOutcome::PathIoError,
-                    Err(_) => ManifestRemovalOutcome::InvalidPath,
                 };
                 removal_outcomes.push((delta.id.clone(), outcome));
                 if root_identity_lost {

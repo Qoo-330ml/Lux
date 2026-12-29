@@ -120,9 +120,10 @@ use names::{
     EpisodeHierarchy, ManifestFilenameInput, MixedClassification, MixedClassificationCache,
     PreparedManifestFilename, classify_mixed_file, classify_mixed_manifest_file,
     clean_hierarchy_title, episode_hierarchy, infer_sibling_movie_variant_suffix,
-    legacy_series_identity, merge_movie_provider_ids, movie_folder_provider_ids,
-    movie_provider_ids, movie_variant_extensions, parse_movie_filename_with_variant_suffix,
-    prepare_manifest_filename, prepare_manifest_filename_with_variant_suffix, provider_ids_json,
+    is_ignored_extra_relative_directory, is_ignored_extra_relative_file, legacy_series_identity,
+    merge_movie_provider_ids, movie_folder_provider_ids, movie_provider_ids,
+    movie_variant_extensions, parse_movie_filename_with_variant_suffix, prepare_manifest_filename,
+    prepare_manifest_filename_with_variant_suffix, provider_ids_json,
 };
 pub use names::{
     ParsedEpisodeFilename, ParsedMovieFilename, parse_episode_filename, parse_movie_filename,
