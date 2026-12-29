@@ -14,6 +14,11 @@ describe("unified Lux × Hexgate SPA routing & API mapping", () => {
     expect(hexRoute("/")).toBe("/admin");
     expect(hexRoute("/my")).toBe("/portal");
     expect(hexRoute("/discover")).toBe("/admin/discover");
+    expect(hexRoute("/discover?tab=schedule")).toBe("/admin/discover?tab=schedule");
+    expect(hexRoute("/discover?tab=candidates")).toBe("/admin/sources?tab=candidates");
+    expect(hexRoute("/discover?tab=strategy")).toBe("/admin/sources?tab=strategy");
+    expect(hexRoute("/discover?tab=sources")).toBe("/admin/sources?tab=sources");
+    expect(hexRoute("/discover?tab=hexpool")).toBe("/admin/sources?tab=hexpool");
     expect(hexRoute("/storage?tab=files")).toBe("/admin/cloud?tab=files");
     expect(hexRoute("/pipeline?tab=organizer")).toBe("/admin/cloud?tab=organizer");
     expect(hexRoute("/downloaders")).toBe("/admin/cloud?tab=downloaders");
@@ -24,9 +29,9 @@ describe("unified Lux × Hexgate SPA routing & API mapping", () => {
     expect(hexRoute("/logs")).toBe("/admin/jobs?tab=hex-logs");
     expect(hexRoute("/settings/general")).toBe("/admin/settings");
     expect(hexRoute("/settings/notify")).toBe("/admin/notifications?tab=cloud");
-    expect(hexRoute("/settings/extensions")).toBe("/admin/discover?tab=sources");
+    expect(hexRoute("/settings/extensions")).toBe("/admin/sources?tab=sources");
     expect(hexRoute("/settings/extensions?tab=packages")).toBe("/admin/plugins");
-    expect(hexRoute("/settings/hexpool")).toBe("/admin/discover?tab=hexpool");
+    expect(hexRoute("/settings/hexpool")).toBe("/admin/sources?tab=hexpool");
     expect(hexRoute("/pay")).toBe("/pay");
     expect(hexRoute("/invite/abc123")).toBe("/invite/abc123");
     expect(appPath("/my")).toBe("/portal");

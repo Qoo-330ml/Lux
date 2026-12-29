@@ -67,7 +67,13 @@ export function hexRoute(path: string): string {
   if (pathname === "/my") return withQuery("/portal")
   if (pathname === "/pay" || pathname.startsWith("/pay/")) return withQuery(pathname)
   if (pathname.startsWith("/invite/")) return withQuery(pathname)
-  if (pathname === "/discover" || pathname === "/subscriptions") return withQuery("/admin/discover")
+  if (pathname === "/discover" || pathname === "/subscriptions") {
+    const t = params.get("tab")
+    if (t === "candidates" || t === "strategy" || t === "sources" || t === "hexpool") {
+      return withQuery("/admin/sources", { tab: t })
+    }
+    return withQuery("/admin/discover")
+  }
   if (pathname === "/storage" || pathname === "/account") {
     const t = params.get("tab")
     if (t === "storages" || t === "files") {
@@ -102,7 +108,7 @@ export function hexRoute(path: string): string {
   }
   if (pathname === "/logs" || pathname === "/settings/logs") return withQuery("/admin/jobs", { tab: "hex-logs" })
   if (pathname === "/settings/hexpool" || pathname === "/hexpool") {
-    return withQuery("/admin/discover", { tab: "hexpool" })
+    return withQuery("/admin/sources", { tab: "hexpool" })
   }
   if (pathname === "/settings/extensions") {
     const t = params.get("tab")
@@ -115,11 +121,11 @@ export function hexRoute(path: string): string {
     if (t === "hexpool") {
       const next = new URLSearchParams(params)
       next.set("tab", "hexpool")
-      return `/admin/discover?${next.toString()}`
+      return `/admin/sources?${next.toString()}`
     }
     const next = new URLSearchParams(params)
     next.set("tab", "sources")
-    return `/admin/discover?${next.toString()}`
+    return `/admin/sources?${next.toString()}`
   }
   if (pathname === "/settings/notify") return withQuery("/admin/notifications", { tab: "cloud" })
   if (pathname === "/settings/general" || pathname === "/settings" || pathname === "/config" || pathname === "/about") {

@@ -18,7 +18,7 @@ export function hexPluginConfigRoute(pkg: Pick<AdminHexPluginPackage, "id" | "ca
   const category = pkg.category.trim().toLowerCase();
   if (id === "115") return "/admin/cloud?tab=115";
   if (category === "storage") return "/admin/cloud?tab=storages";
-  if (category === "source") return "/admin/discover?tab=sources";
+  if (category === "source") return "/admin/sources?tab=sources";
   if (category === "downloader") return "/admin/cloud?tab=downloaders&dlTab=config";
   return "/admin/cloud";
 }

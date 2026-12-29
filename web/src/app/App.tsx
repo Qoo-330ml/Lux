@@ -24,6 +24,7 @@ import {
   loadAdminPlaybackPage,
   loadAdminPluginsPage,
   loadAdminSettingsPage,
+  loadAdminSubscriptionEnginePage,
   loadAdminUsersPage,
 } from "../features/admin/admin-navigation";
 import { LuxButton } from "../components/ui";
@@ -51,6 +52,7 @@ const AdminDashboardPage = lazy(loadAdminDashboardPage);
 const AdminLibrariesPage = lazy(loadAdminLibrariesPage);
 const AdminDiscoverPage = lazy(loadAdminDiscoverPage);
 const AdminCloudHubPage = lazy(loadAdminCloudHubPage);
+const AdminSubscriptionEnginePage = lazy(loadAdminSubscriptionEnginePage);
 const AdminPlaybackPage = lazy(loadAdminPlaybackPage);
 const AdminPaymentsPage = lazy(loadAdminPaymentsPage);
 const AdminPluginsPage = lazy(loadAdminPluginsPage);
@@ -271,6 +273,7 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
                 <Route path="discover" element={<AdminDiscoverPage />} />
                 <Route path="cloud" element={<AdminCloudHubPage />} />
                 <Route path="cloud/downloaders/:instanceId" element={<AdminCloudHubPage />} />
+                <Route path="sources" element={<AdminSubscriptionEnginePage />} />
                 <Route path="playback" element={<AdminPlaybackPage />} />
                 <Route path="payments" element={<AdminPaymentsPage />} />
                 <Route path="plugins" element={<AdminPluginsPage />} />

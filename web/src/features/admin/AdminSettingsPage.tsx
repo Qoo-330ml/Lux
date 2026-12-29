@@ -213,14 +213,14 @@ export function AdminSettingsPage() {
     return <Navigate to="/admin/notifications?tab=cloud" replace />;
   }
   if (legacySection === "hexpool" || searchParams.get("hexpool") === "1") {
-    return <Navigate to="/admin/discover?tab=hexpool" replace />;
+    return <Navigate to="/admin/sources?tab=hexpool" replace />;
   }
   if (legacySection === "extensions") {
     const extTab = searchParams.get("extTab");
     if (extTab === "packages" || extTab === "plugins") {
       return <Navigate to="/admin/plugins" replace />;
     }
-    return <Navigate to="/admin/discover?tab=sources" replace />;
+    return <Navigate to="/admin/sources?tab=sources" replace />;
   }
 
   if (settings.isPending) return <AdminSettingsState label="正在读取服务器设置…" />;

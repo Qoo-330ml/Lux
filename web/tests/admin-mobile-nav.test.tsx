@@ -66,7 +66,7 @@ describe("admin mobile navigation", () => {
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const links = [...container.querySelectorAll(".lux-admin-more-sheet a")].map((el) => el.textContent);
-    expect(links).toEqual(["播放", "支付", "插件库", "通知", "用户与权限", "任务与日志", "服务器设置", "更新日志"]);
+    expect(links).toEqual(["订阅引擎", "播放", "支付", "插件库", "通知", "用户与权限", "任务与日志", "服务器设置", "更新日志"]);
 
     act(() => container.querySelector<HTMLAnchorElement>(".lux-admin-more-sheet a")!.click());
     expect(container.querySelector(".lux-admin-more-sheet")).toBeNull();
@@ -123,12 +123,12 @@ describe("admin mobile navigation", () => {
     expect(lightThemeCss).not.toMatch(/\.lux-admin-password-row input(?::focus)?\s*[,{]/);
   });
 
-  it("shows compact 8-item console subnav on console routes and hides it on sidebar-pinned routes", () => {
+  it("shows compact 9-item console subnav on console routes and hides it on sidebar-pinned routes", () => {
     render("/admin", true);
     const subnav = container.querySelector("nav.lux-admin-subnav");
     expect(subnav).not.toBeNull();
     const labels = [...subnav!.querySelectorAll("a")].map((el) => el.textContent);
-    expect(labels).toEqual(["仪表盘", "云盘", "播放", "支付", "通知", "用户与权限", "任务与日志", "更新日志"]);
+    expect(labels).toEqual(["仪表盘", "云盘", "订阅引擎", "播放", "支付", "通知", "用户与权限", "任务与日志", "更新日志"]);
 
     render("/admin/discover", true);
     expect(container.querySelector("nav.lux-admin-subnav")).toBeNull();

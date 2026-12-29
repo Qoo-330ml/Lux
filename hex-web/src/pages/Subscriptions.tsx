@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react"
-import { useNavigate, useSearchParams } from "react-router-dom"
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom"
 import {
   AlertTriangle,
   Calendar,
@@ -56,11 +56,16 @@ type SubscriptionsPageProps = {
   settingsAction?: ReactNode
 }
 
-function parseWorkspaceTab(raw: string | null): WorkspaceTab {
-  if (raw === "schedule" || raw === "candidates" || raw === "strategy" || raw === "sources" || raw === "hexpool") {
+function parseWorkspaceTab(raw: string | null, embedded = false): WorkspaceTab {
+  if (raw === "schedule") return "schedule"
+  if (!embedded && (raw === "candidates" || raw === "strategy" || raw === "sources" || raw === "hexpool")) {
     return raw
   }
   return "subs"
+}
+
+function isEngineConsoleTab(raw: string | null): raw is "candidates" | "strategy" | "sources" | "hexpool" {
+  return raw === "candidates" || raw === "strategy" || raw === "sources" || raw === "hexpool"
 }
 
 export default function SubscriptionsPage({ embedded = false, settingsAction }: SubscriptionsPageProps = {}) {
@@ -69,10 +74,12 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
   const [searchParams, setSearchParams] = useSearchParams()
   const layoutCtx = useLayoutContext()
 
-  const [activeTab, setActiveTabState] = useState<WorkspaceTab>(() => parseWorkspaceTab(searchParams.get("tab")))
+  const rawTabParam = searchParams.get("tab")
+  const redirectEngineTab = embedded && isEngineConsoleTab(rawTabParam) ? rawTabParam : null
+  const [activeTab, setActiveTabState] = useState<WorkspaceTab>(() => parseWorkspaceTab(rawTabParam, embedded))
   useEffect(() => {
-    setActiveTabState(parseWorkspaceTab(searchParams.get("tab")))
-  }, [searchParams])
+    setActiveTabState(parseWorkspaceTab(rawTabParam, embedded))
+  }, [embedded, rawTabParam])
   const setActiveTab = useCallback(
     (next: WorkspaceTab) => {
       setActiveTabState(next)
@@ -129,6 +136,12 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
     void toggleSubPause(sub)
   }, [toggleSubPause])
 
+  if (redirectEngineTab) {
+    const nextParams = new URLSearchParams(searchParams)
+    nextParams.set("tab", redirectEngineTab)
+    return <Navigate to={`/admin/sources?${nextParams.toString()}`} replace />
+  }
+
   return (
     <div className="space-y-4">
       {/* Apple Podcasts Frameless Header */}
@@ -144,7 +157,9 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
             资源订阅
           </h1>
           <p className={embedded ? undefined : "mt-1.5 text-[13.5px] text-muted-foreground"}>
-            管理剧集与电影追更、更新日历、候选池、资源源与 HexPool 协作。
+            {embedded
+              ? "管理剧集与电影追更与更新日历。"
+              : "管理剧集与电影追更、更新日历、候选池、资源源与 HexPool 协作。"}
           </p>
         </div>
 
@@ -241,20 +256,24 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
                   </span>
                 ),
               },
-              { value: "candidates", label: "候选池" },
-              {
-                value: "strategy",
-                label: (
-                  <span className="inline-flex items-center gap-1.5">
-                    策略规则
-                    <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
-                      {ws.rules.length}
-                    </span>
-                  </span>
-                ),
-              },
-              { value: "sources", label: "资源源" },
-              { value: "hexpool", label: "HexPool" },
+              ...(embedded
+                ? []
+                : [
+                    { value: "candidates" as const, label: "候选池" },
+                    {
+                      value: "strategy" as const,
+                      label: (
+                        <span className="inline-flex items-center gap-1.5">
+                          策略规则
+                          <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
+                            {ws.rules.length}
+                          </span>
+                        </span>
+                      ),
+                    },
+                    { value: "sources" as const, label: "资源源" },
+                    { value: "hexpool" as const, label: "HexPool" },
+                  ]),
             ]}
           />
         </div>
@@ -474,7 +493,11 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
             onNavigateFix={fixSection => {
               if (fixSection === "sources") {
                 setHealthExpanded(false)
-                setActiveTab("sources")
+                if (embedded) {
+                  navigate("/admin/sources?tab=sources")
+                } else {
+                  setActiveTab("sources")
+                }
               } else if (fixSection === "downloaders") {
                 navigate(hexRoute("/downloaders?tab=config"))
               } else if (fixSection === "account") {

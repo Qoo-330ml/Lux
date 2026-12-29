@@ -297,7 +297,7 @@ describe("Unified AdminPluginsPage (Lux + Hexgate)", () => {
   it("routes Hexgate configure actions to their dedicated Lux configuration tabs", async () => {
     expect(hexPluginConfigRoute({ id: "115", category: "storage" })).toBe("/admin/cloud?tab=115");
     expect(hexPluginConfigRoute({ id: "webdav", category: "storage" })).toBe("/admin/cloud?tab=storages");
-    expect(hexPluginConfigRoute({ id: "tg", category: "source" })).toBe("/admin/discover?tab=sources");
+    expect(hexPluginConfigRoute({ id: "tg", category: "source" })).toBe("/admin/sources?tab=sources");
     expect(hexPluginConfigRoute({ id: "qbittorrent", category: "downloader" })).toBe("/admin/cloud?tab=downloaders&dlTab=config");
 
     await renderPage();
