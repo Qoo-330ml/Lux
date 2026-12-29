@@ -201,6 +201,26 @@ impl ImageWriteService {
         source: &str,
         image_index: i64,
     ) -> Result<Option<ImageWriteReport>, ImageWriteError> {
+        self.try_download_item_image_if_missing_from_scraper_at_index_with_crop(
+            item_id,
+            image_type,
+            image_url,
+            source,
+            image_index,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn try_download_item_image_if_missing_from_scraper_at_index_with_crop(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_url: &str,
+        source: &str,
+        image_index: i64,
+        crop: Option<crate::application::scraper::ScraperImageCrop>,
+    ) -> Result<Option<ImageWriteReport>, ImageWriteError> {
         let normalized_type = normalize_image_type(image_type)
             .ok_or_else(|| ImageWriteError::InvalidImageType(image_type.to_owned()))?;
         if self
@@ -209,13 +229,14 @@ impl ImageWriteService {
         {
             return Ok(None);
         }
-        self.download_item_image_attempt_at_index(
+        self.download_item_image_attempt_at_index_with_crop(
             item_id,
             normalized_type,
             image_url,
             source,
             image_index,
             false,
+            crop,
         )
         .await
     }
@@ -254,6 +275,29 @@ impl ImageWriteService {
         image_index: i64,
         force: bool,
     ) -> Result<Option<ImageWriteReport>, ImageWriteError> {
+        self.download_item_image_attempt_at_index_with_crop(
+            item_id,
+            image_type,
+            image_url,
+            source,
+            image_index,
+            force,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn download_item_image_attempt_at_index_with_crop(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        image_url: &str,
+        source: &str,
+        image_index: i64,
+        force: bool,
+        crop: Option<crate::application::scraper::ScraperImageCrop>,
+    ) -> Result<Option<ImageWriteReport>, ImageWriteError> {
         let normalized_type = normalize_image_type(image_type)
             .ok_or_else(|| ImageWriteError::InvalidImageType(image_type.to_owned()))?;
         let now = current_unix_timestamp();
@@ -281,6 +325,7 @@ impl ImageWriteService {
                 image_url,
                 source,
                 image_index,
+                crop,
                 ImageTargetWrite {
                     reuse_existing_path: true,
                     attempt: Some(ImageAttemptWrite {
@@ -942,6 +987,7 @@ impl ImageWriteService {
     ///
     /// `write.attempt` is the claim an attempt-scoped caller already holds: the image row and that
     /// attempt's `AVAILABLE` finish then commit in one transaction.
+    #[allow(clippy::too_many_arguments)]
     async fn download_item_image_impl(
         &self,
         item_id: &str,
@@ -949,6 +995,7 @@ impl ImageWriteService {
         image_url: &str,
         source: &str,
         image_index: i64,
+        crop: Option<crate::application::scraper::ScraperImageCrop>,
         write: ImageTargetWrite<'_>,
     ) -> Result<ImageWriteReport, ImageWriteError> {
         let ImageTargetWrite {
@@ -1060,6 +1107,11 @@ impl ImageWriteService {
             .await?;
         let format = downloaded.format;
         let body = Arc::try_unwrap(downloaded.body).unwrap_or_else(|shared| (*shared).clone());
+        let (format, body) = if let Some(crop) = crop.filter(|spec| spec.is_valid()) {
+            crop_downloaded_image(format, body, crop, self.max_bytes).await?
+        } else {
+            (format, body)
+        };
 
         self.store_item_image_bytes(
             item_id,
@@ -1324,42 +1376,47 @@ impl ImageWriteService {
             .ok_or(ImageWriteError::AttemptInProgress)
     }
 
-    pub(crate) async fn download_item_image_from_scraper(
+    pub(crate) async fn download_item_image_from_scraper_with_crop(
         &self,
         item_id: &str,
         image_type: &str,
         image_url: &str,
         source: &str,
+        crop: Option<crate::application::scraper::ScraperImageCrop>,
     ) -> Result<Option<ImageWriteReport>, ImageWriteError> {
         if !is_allowed_scraper_image_url(image_url, self.allow_loopback_http) {
             return Err(ImageWriteError::InvalidUrl(
                 "scraper image URL must be a valid HTTPS URL".to_owned(),
             ));
         }
-        self.download_item_image_attempt(item_id, image_type, image_url, source, true)
-            .await
+        self.download_item_image_attempt_at_index_with_crop(
+            item_id, image_type, image_url, source, 0, true, crop,
+        )
+        .await
     }
 
-    pub(crate) async fn download_item_image_from_scraper_at_index(
+    pub(crate) async fn download_item_image_from_scraper_at_index_with_crop(
         &self,
         item_id: &str,
         image_type: &str,
         image_url: &str,
         source: &str,
         image_index: i64,
+        crop: Option<crate::application::scraper::ScraperImageCrop>,
     ) -> Result<Option<ImageWriteReport>, ImageWriteError> {
         if !is_allowed_scraper_image_url(image_url, self.allow_loopback_http) {
             return Err(ImageWriteError::InvalidUrl(
                 "scraper image URL must be a valid HTTPS URL".to_owned(),
             ));
         }
-        self.download_item_image_attempt_at_index(
+        self.download_item_image_attempt_at_index_with_crop(
             item_id,
             image_type,
             image_url,
             source,
             image_index,
             true,
+            crop,
         )
         .await
     }
@@ -1397,6 +1454,7 @@ impl ImageWriteService {
             image_url,
             source,
             0,
+            None,
             ImageTargetWrite {
                 reuse_existing_path: false,
                 attempt: None,
@@ -1508,6 +1566,94 @@ impl ImageWriteService {
     }
 }
 
+const CROP_MAX_IMAGE_DIMENSION: u32 = 16_384;
+const CROP_MAX_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const CROP_JPEG_QUALITY: u8 = 92;
+
+async fn crop_downloaded_image(
+    format: ImageFormat,
+    body: Vec<u8>,
+    crop: crate::application::scraper::ScraperImageCrop,
+    max_bytes: u64,
+) -> Result<(ImageFormat, Vec<u8>), ImageWriteError> {
+    let content_type = format.content_type();
+    tokio::task::spawn_blocking(move || crop_downloaded_image_sync(format, body, &crop, max_bytes))
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "image crop blocking task failed");
+            ImageWriteError::InvalidContent { content_type }
+        })?
+}
+
+fn crop_downloaded_image_sync(
+    format: ImageFormat,
+    body: Vec<u8>,
+    crop: &crate::application::scraper::ScraperImageCrop,
+    max_bytes: u64,
+) -> Result<(ImageFormat, Vec<u8>), ImageWriteError> {
+    let content_type = format.content_type();
+    let image_format = match format {
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::Png => image::ImageFormat::Png,
+        ImageFormat::Webp => image::ImageFormat::WebP,
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&body), image_format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(CROP_MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(CROP_MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(CROP_MAX_ALLOC_BYTES);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|error| {
+        tracing::warn!(%error, "image decode failed before crop");
+        ImageWriteError::InvalidContent { content_type }
+    })?;
+    let Some((x, y, crop_w, crop_h)) = crop.compute_region(decoded.width(), decoded.height())
+    else {
+        return Ok((format, body));
+    };
+    let cropped = decoded.crop_imm(x, y, crop_w, crop_h);
+    let mut encoded = Vec::new();
+    let out_format = match format {
+        ImageFormat::Png => {
+            cropped
+                .write_to(
+                    &mut std::io::Cursor::new(&mut encoded),
+                    image::ImageFormat::Png,
+                )
+                .map_err(|error| {
+                    tracing::warn!(%error, "cropped PNG encode failed");
+                    ImageWriteError::InvalidContent { content_type }
+                })?;
+            ImageFormat::Png
+        }
+        ImageFormat::Jpeg | ImageFormat::Webp => {
+            let rgb = cropped.to_rgb8();
+            let mut encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, CROP_JPEG_QUALITY);
+            encoder
+                .encode(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(|error| {
+                    tracing::warn!(%error, "cropped JPEG encode failed");
+                    ImageWriteError::InvalidContent { content_type }
+                })?;
+            ImageFormat::Jpeg
+        }
+    };
+    let size = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    if size > max_bytes {
+        return Err(ImageWriteError::TooLarge {
+            size,
+            max: max_bytes,
+        });
+    }
+    Ok((out_format, encoded))
+}
+
 #[cfg(test)]
 mod write_pipeline_tests {
     use super::*;
@@ -1611,6 +1757,53 @@ mod write_pipeline_tests {
         .await?;
         assert_eq!(dims, vec![(Some(16), Some(24)), (Some(16), Some(24))]);
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn right_half_crop_turns_landscape_jacket_into_portrait_and_skips_portrait()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut landscape = Vec::new();
+        image::RgbImage::from_fn(800, 538, |x, _| {
+            if x >= 421 {
+                image::Rgb([220, 40, 40])
+            } else {
+                image::Rgb([20, 40, 220])
+            }
+        })
+        .write_to(
+            &mut std::io::Cursor::new(&mut landscape),
+            image::ImageFormat::Png,
+        )?;
+
+        let (format, cropped_bytes) = crop_downloaded_image(
+            ImageFormat::Png,
+            landscape,
+            crate::application::scraper::ScraperImageCrop::RightHalf,
+            2 * 1024 * 1024,
+        )
+        .await?;
+        assert_eq!(format, ImageFormat::Png);
+        let cropped = image::load_from_memory(&cropped_bytes)?.to_rgb8();
+        assert_eq!(cropped.width(), 379);
+        assert_eq!(cropped.height(), 538);
+        assert_eq!(cropped.get_pixel(10, 10).0, [220, 40, 40]);
+
+        let mut portrait = Vec::new();
+        image::RgbImage::from_pixel(300, 450, image::Rgb([10, 200, 10])).write_to(
+            &mut std::io::Cursor::new(&mut portrait),
+            image::ImageFormat::Png,
+        )?;
+        let expected_portrait = portrait.clone();
+        let (portrait_format, unchanged) = crop_downloaded_image(
+            ImageFormat::Png,
+            portrait,
+            crate::application::scraper::ScraperImageCrop::RightHalf,
+            2 * 1024 * 1024,
+        )
+        .await?;
+        assert_eq!(portrait_format, ImageFormat::Png);
+        assert_eq!(unchanged, expected_portrait);
         Ok(())
     }
 }

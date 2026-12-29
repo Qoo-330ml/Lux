@@ -607,6 +607,7 @@ pub(super) fn candidate_payload(
             .filter(|url| is_http_url(url))
             .collect();
     let (images, typed_images_present) = candidate_images(&value);
+    let image_crops = candidate_image_crops_from_json(&value);
     let poster_url = candidate_url(&value, &["posterUrl", "poster_url", "poster"]);
     let fanart_url = candidate_url(
         &value,
@@ -688,11 +689,34 @@ pub(super) fn candidate_payload(
         original_language,
         rating,
         images,
+        image_crops,
         typed_images_present,
         poster_url,
         fanart_url,
         actors,
     })
+}
+
+fn candidate_image_crops_from_json(
+    value: &Value,
+) -> BTreeMap<String, crate::application::scraper::ScraperImageCrop> {
+    let Some(map) = value
+        .get("imageCrops")
+        .or_else(|| value.get("image_crops"))
+        .and_then(Value::as_object)
+    else {
+        return BTreeMap::new();
+    };
+    let mut crops = BTreeMap::new();
+    for (key, raw_crop) in map {
+        if let Ok(crop) = serde_json::from_value::<crate::application::scraper::ScraperImageCrop>(
+            raw_crop.clone(),
+        ) && crop.is_valid()
+        {
+            crops.insert(key.clone(), crop);
+        }
+    }
+    crops
 }
 
 pub(super) fn candidate_integer(

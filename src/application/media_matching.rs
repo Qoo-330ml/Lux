@@ -50,7 +50,11 @@ pub(crate) fn parse_media_name_with_variant_suffix(
     if tokens.is_empty() {
         return None;
     }
-    let production_year = tokens.iter().find_map(|word| parse_year(word));
+    let production_year = if is_hyphenated_catalog_code(&stem_without_source_variant) {
+        None
+    } else {
+        tokens.iter().find_map(|word| parse_year(word))
+    };
     let (season, episode) = extract_sequence_from_tokens(&tokens);
     let has_source_variant = source_variant.is_some();
     let edition_name = source_variant.or_else(|| parse_edition_name(&tokens));
@@ -406,6 +410,85 @@ fn parse_year(word: &str) -> Option<i32> {
     }
     let year = word.parse::<i32>().ok()?;
     (1900..=2099).contains(&year).then_some(year)
+}
+
+/// Detects tightly hyphenated catalog codes whose numeric portion happens to fall in
+/// `1900..=2099` (e.g. `SSIS-2024`, `HEYZO-2021-C`, `200GANA-2024`, `FC2-PPV-2023`) so
+/// the scanner does not truncate the code and misclassify the sequence number as a
+/// movie release year. Normal movie titles like `Dune-2021`, `Matrix (2021)`, or
+/// `The.Batman.2022.1080p` are unaffected.
+fn is_hyphenated_catalog_code(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() || trimmed.contains(['(', ')', '[', ']', '{', '}', ' ']) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    // Check `FC2-PPV-YYYY` (with optional trailing release markers like `-C`, `-UC`, `-CD1`).
+    if parts.len() >= 3
+        && parts[0].eq_ignore_ascii_case("fc2")
+        && parts[1].eq_ignore_ascii_case("ppv")
+        && parse_year(parts[2]).is_some()
+        && parts[3..].iter().all(|part| is_catalog_trailing_tag(part))
+    {
+        return true;
+    }
+    // Check `PREFIX-YYYY` (with optional trailing release markers).
+    let prefix = parts[0];
+    let number = parts[1];
+    if parse_year(number).is_none() || !parts[2..].iter().all(|part| is_catalog_trailing_tag(part))
+    {
+        return false;
+    }
+    is_catalog_code_prefix(prefix)
+}
+
+fn is_catalog_code_prefix(prefix: &str) -> bool {
+    let len = prefix.len();
+    if !(2..=8).contains(&len) || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let letter_count = prefix.bytes().filter(u8::is_ascii_alphabetic).count();
+    if letter_count < 2 {
+        return false;
+    }
+    let has_digit = prefix.bytes().any(|byte| byte.is_ascii_digit());
+    let all_upper = prefix
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .all(|byte| byte.is_ascii_uppercase());
+    let all_lower = prefix
+        .bytes()
+        .filter(u8::is_ascii_alphabetic)
+        .all(|byte| byte.is_ascii_lowercase());
+    has_digit || all_upper || all_lower
+}
+
+fn is_catalog_trailing_tag(token: &str) -> bool {
+    let upper = token.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "C" | "UC"
+            | "U"
+            | "CH"
+            | "CHS"
+            | "SUB"
+            | "4K"
+            | "2160P"
+            | "1080P"
+            | "720P"
+            | "FHD"
+            | "HD"
+            | "HEVC"
+            | "H265"
+            | "H264"
+            | "UNCENSORED"
+            | "LEAKED"
+            | "A"
+            | "B"
+    ) || is_multi_part_marker(&upper.to_ascii_lowercase())
 }
 
 fn parse_year_chars(characters: &[char]) -> Option<i32> {
@@ -824,5 +907,34 @@ mod tests {
             ]),
             vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
         );
+    }
+
+    #[test]
+    fn hyphenated_catalog_codes_preserve_year_like_sequence_numbers() {
+        for (filename, expected_title) in [
+            ("SSIS-2024.mp4", "SSIS 2024"),
+            ("ssis-2024.mp4", "ssis 2024"),
+            ("HEYZO-2021-C.mkv", "HEYZO 2021 C"),
+            ("200GANA-2024.mp4", "200GANA 2024"),
+            ("FC2-PPV-2023.strm", "FC2 PPV 2023"),
+        ] {
+            let parsed = parse_media_name(filename, MediaKind::Movie)
+                .expect("catalog code movie filename parses");
+            assert_eq!(parsed.title, expected_title, "filename={filename}");
+            assert_eq!(parsed.production_year, None, "filename={filename}");
+        }
+
+        // Regular movies with years keep their normal year extraction unchanged.
+        for (filename, expected_title, expected_year) in [
+            ("Dune-2021.mp4", "Dune", Some(2021)),
+            ("Matrix (2021).mkv", "Matrix", Some(2021)),
+            ("The.Batman.2022.1080p.mkv", "The Batman", Some(2022)),
+            ("Blade-Runner-2049.mkv", "Blade Runner", Some(2049)),
+        ] {
+            let parsed =
+                parse_media_name(filename, MediaKind::Movie).expect("normal movie filename parses");
+            assert_eq!(parsed.title, expected_title, "filename={filename}");
+            assert_eq!(parsed.production_year, expected_year, "filename={filename}");
+        }
     }
 }

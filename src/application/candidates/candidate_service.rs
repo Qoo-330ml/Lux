@@ -553,17 +553,28 @@ impl MetadataCandidateService {
             mode,
             CandidateSearchMode::AutomaticReuse | CandidateSearchMode::AutomaticFresh
         );
+        let exact_match_count = response
+            .items
+            .iter()
+            .filter(|result| result.exact_match)
+            .count();
         let mut results = response
             .items
             .into_iter()
             .take(20)
             .map(|result| {
-                let score = automatic_search.then(|| search_result_score(current, &result));
-                (result, score)
+                let verified_exact = exact_match_count == 1
+                    && is_verified_exact_identifier_match(&current.title, query, scraper, &result);
+                let score = if verified_exact {
+                    Some(EXACT_IDENTIFIER_MATCH_SCORE)
+                } else {
+                    automatic_search.then(|| search_result_score(current, &result))
+                };
+                (result, score, verified_exact)
             })
             .collect::<Vec<_>>();
         if automatic_search {
-            results.sort_by(|(_, left_score), (_, right_score)| {
+            results.sort_by(|(_, left_score, _), (_, right_score, _)| {
                 right_score
                     .unwrap_or_default()
                     .total_cmp(&left_score.unwrap_or_default())
@@ -580,7 +591,9 @@ impl MetadataCandidateService {
         // later candidate still commits what the earlier ones produced, so the flush runs before
         // the error leaves this function.
         let mut capability_writes = Vec::with_capacity(results.len());
-        for (result_index, (result, precomputed_score)) in results.into_iter().enumerate() {
+        for (result_index, (result, precomputed_score, verified_exact)) in
+            results.into_iter().enumerate()
+        {
             let Some((provider, provider_id)) = scraper.selected_provider_entry(&result) else {
                 continue;
             };
@@ -969,9 +982,16 @@ impl MetadataCandidateService {
                     .as_ref()
                     .map(|response| candidate_images_by_type(&response.images, item_type))
                     .unwrap_or_default(),
+                image_crops: images_response
+                    .as_ref()
+                    .map(|response| candidate_image_crops(&response.images, item_type))
+                    .unwrap_or_default(),
                 actors,
                 metadata_fetched: details.is_some(),
-                score: direct_provider_id.as_ref().map(|_| 100.0),
+                score: direct_provider_id
+                    .as_ref()
+                    .map(|_| 100.0)
+                    .or_else(|| verified_exact.then_some(EXACT_IDENTIFIER_MATCH_SCORE)),
             };
             if automatic_search && first_automatic_candidate_score.is_none() {
                 let candidate_score = candidate.score.unwrap_or_else(|| {
@@ -1375,6 +1395,7 @@ impl MetadataCandidateService {
                     provider: parent.provider,
                     provider_id,
                     images: candidate_images_by_type(&images.images, item_type),
+                    image_crops: candidate_image_crops(&images.images, item_type),
                     actors: Vec::new(),
                     metadata_fetched,
                     score: Some(parent.score),
@@ -1542,6 +1563,7 @@ impl MetadataCandidateService {
                     "trailers": candidate.trailers,
                     "originalLanguage": candidate.original_language,
                     "images": candidate.images,
+                    "imageCrops": candidate.image_crops,
                     "actors": candidate.actors,
                     "metadataFetched": candidate.metadata_fetched,
                     "metadataDetailsVersion": candidate
@@ -1706,6 +1728,7 @@ pub(super) struct CandidateMetadata {
     pub(super) provider: String,
     pub(super) provider_id: String,
     pub(super) images: BTreeMap<String, Vec<String>>,
+    pub(super) image_crops: BTreeMap<String, crate::application::scraper::ScraperImageCrop>,
     pub(super) actors: Vec<ActorCredit>,
     pub(super) metadata_fetched: bool,
     pub(super) score: Option<f64>,
@@ -1738,6 +1761,94 @@ pub(super) struct CandidateSearchOptions<'a> {
 
 const AUTO_MATCH_MIN_SCORE: f64 = 85.0;
 const MAX_TITLE_YEAR_MATCH_SCORE: f64 = 95.0;
+const EXACT_IDENTIFIER_MATCH_SCORE: f64 = 100.0;
+
+/// Verifies a provider's `exactMatch` claim against the item's title/query before granting
+/// an automatic-match score.
+///
+/// Guards against buggy or over-eager plugins marking arbitrary results as exact:
+/// 1. `result.exact_match` must be true.
+/// 2. The result must carry a non-empty provider ID for the active scraper.
+/// 3. The normalized provider ID must be at least 3 characters and contain an ASCII digit
+///    (catalog codes, product IDs, ISBNs, IMDb IDs, etc. — never bare common words).
+/// 4. The normalized title or search query must contain the normalized provider ID
+///    (allowing leading-zero normalization in numeric runs and optional `PPV` omission for
+///    `FC2-PPV-*` codes).
+pub(super) fn is_verified_exact_identifier_match(
+    current_title: &str,
+    query: &str,
+    scraper: &ScraperProvider,
+    result: &ScraperSearchResult,
+) -> bool {
+    if !result.exact_match {
+        return false;
+    }
+    let Some((_, provider_id)) = scraper.selected_provider_entry(result) else {
+        return false;
+    };
+    let normalized_id = crate::application::media_matching::normalize_title(provider_id);
+    if normalized_id.len() < 3 || !normalized_id.bytes().any(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let compact_id = strip_leading_zeros_in_digit_runs(&normalized_id);
+    let fc2_short_id = normalized_id
+        .strip_prefix("fc2ppv")
+        .map(|rest| format!("fc2{rest}"));
+    let fc2_short_compact = fc2_short_id
+        .as_deref()
+        .map(strip_leading_zeros_in_digit_runs);
+
+    for candidate_text in [current_title, query] {
+        let normalized_text = crate::application::media_matching::normalize_title(candidate_text);
+        if normalized_text.is_empty() {
+            continue;
+        }
+        if normalized_text.contains(&normalized_id) {
+            return true;
+        }
+        let compact_text = strip_leading_zeros_in_digit_runs(&normalized_text);
+        if compact_text.contains(&compact_id) {
+            return true;
+        }
+        if let Some(short) = fc2_short_id.as_deref()
+            && normalized_text.contains(short)
+        {
+            return true;
+        }
+        if let Some(short_compact) = fc2_short_compact.as_deref()
+            && compact_text.contains(short_compact)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_leading_zeros_in_digit_runs(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            let run = &value[start..index];
+            let trimmed = run.trim_start_matches('0');
+            if trimmed.is_empty() {
+                output.push('0');
+            } else {
+                output.push_str(trimmed);
+            }
+        } else {
+            let ch = value[index..].chars().next().unwrap_or_default();
+            output.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    output
+}
 
 fn summary_candidate_metadata(
     current: &StoredMediaMetadata,
@@ -1787,6 +1898,7 @@ fn summary_candidate_metadata(
         provider,
         provider_id,
         images: BTreeMap::new(),
+        image_crops: BTreeMap::new(),
         actors: Vec::new(),
         metadata_fetched: false,
         score: Some(score),
@@ -1857,12 +1969,15 @@ pub(super) async fn search_generic(
     for search_year in years {
         for term in &terms {
             let response = scraper
-                .search_generic(crate::application::scraper::ScraperSearchRequest::new(
-                    item_type,
-                    term,
-                    search_year,
-                    "zh-CN",
-                ))
+                .search_generic(
+                    crate::application::scraper::ScraperSearchRequest::new(
+                        item_type,
+                        term,
+                        search_year,
+                        "zh-CN",
+                    )
+                    .with_raw_name(Some(query.to_owned())),
+                )
                 .await?;
             if !response.items.is_empty() {
                 return Ok(response);
@@ -2273,6 +2388,28 @@ pub(super) fn candidate_images_by_type(
             .entry(image_type.to_owned())
             .or_default()
             .push(url.to_owned());
+    }
+    result
+}
+
+pub(super) fn image_crop_key(image_type: &str, url: &str) -> String {
+    format!("{image_type}|{url}")
+}
+
+pub(super) fn candidate_image_crops(
+    images: &[crate::application::scraper::ScraperImage],
+    scraper_item_type: ScraperItemType,
+) -> BTreeMap<String, crate::application::scraper::ScraperImageCrop> {
+    let mut result = BTreeMap::new();
+    for image in images {
+        let Some(crop) = image.crop.as_ref().filter(|crop| crop.is_valid()) else {
+            continue;
+        };
+        for image_type in candidate_image_targets(&image.image_type, scraper_item_type) {
+            result
+                .entry(image_crop_key(image_type, &image.url))
+                .or_insert_with(|| crop.clone());
+        }
     }
     result
 }
