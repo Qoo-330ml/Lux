@@ -143,57 +143,108 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
   }
 
   return (
-    <div className="space-y-4">
-      {/* Apple Podcasts Frameless Header */}
-      <header
-        className={
-          embedded
-            ? "lux-admin-page-heading"
-            : "flex flex-wrap items-end justify-between gap-3 pb-4 border-b border-border"
-        }
-      >
-        <div>
-          <h1 className={embedded ? undefined : "hg-page-title shrink-0"}>
-            资源订阅
-          </h1>
-          <p className={embedded ? undefined : "mt-1.5 text-[13.5px] text-muted-foreground"}>
-            {embedded
-              ? "管理剧集与电影追更与更新日历。"
-              : "管理剧集与电影追更、更新日历、候选池、资源源与 HexPool 协作。"}
-          </p>
-        </div>
+    <div className={embedded ? "space-y-4 sm:space-y-5" : "space-y-4"}>
+      {/* Header: Frameless Lux Cinema Style in Embedded Mode */}
+      {embedded ? (
+        <header className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5">
+          <div className="flex min-w-0 items-baseline gap-2.5">
+            <h1 className="text-[26px] sm:text-[30px] font-extrabold tracking-[-0.032em] leading-none text-foreground">
+              订阅
+            </h1>
+            {ws.subscriptions.length > 0 && (
+              <span className="text-[12px] font-medium text-muted-foreground tabular-nums">
+                {ws.subscriptions.length} 部
+                {ws.triageStats.total > 0 ? ` · 入库 ${ws.triageStats.rate}%` : ""}
+              </span>
+            )}
+          </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <Button
-            size="sm"
-            className="h-8 rounded-full px-3.5 text-xs"
-            onClick={openDiscover}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            订阅
-          </Button>
-          {settingsAction}
-          {!embedded && layoutCtx && (
-            <div className="lg:hidden">
-              <AccountMenu
-                profile={layoutCtx.profile}
-                avatarOnly
-                placement="bottom"
-                onOpenAccountSettings={() => navigate(hexRoute("/settings/general"))}
-              />
-            </div>
-          )}
-        </div>
-      </header>
+          <div className="order-last w-full md:order-none md:ml-auto md:w-auto">
+            <SegmentedControl<WorkspaceTab>
+              value={activeTab}
+              onChange={setActiveTab}
+              className="grid w-full grid-cols-2 md:inline-flex md:w-auto"
+              options={[
+                {
+                  value: "subs",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      追更列表
+                      {ws.subscriptions.length > 0 && (
+                        <span className="rounded-full bg-primary/12 px-1.5 text-[10.5px] font-semibold text-primary tabular-nums">
+                          {ws.subscriptions.length}
+                        </span>
+                      )}
+                    </span>
+                  ),
+                },
+                {
+                  value: "schedule",
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar className="h-3.5 w-3.5" />
+                      更新日历
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {settingsAction}
+
+            <Button
+              size="sm"
+              className="h-8 rounded-full px-3.5 text-xs font-semibold shadow-sm"
+              onClick={openDiscover}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              订阅
+            </Button>
+          </div>
+        </header>
+      ) : (
+        <header className="flex flex-wrap items-end justify-between gap-3 pb-4 border-b border-border">
+          <div>
+            <h1 className="hg-page-title shrink-0">资源订阅</h1>
+            <p className="mt-1.5 text-[13.5px] text-muted-foreground">
+              管理剧集与电影追更、更新日历、候选池、资源源与 HexPool 协作。
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="sm"
+              className="h-8 rounded-full px-3.5 text-xs"
+              onClick={openDiscover}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              订阅
+            </Button>
+            {settingsAction}
+            {layoutCtx && (
+              <div className="lg:hidden">
+                <AccountMenu
+                  profile={layoutCtx.profile}
+                  avatarOnly
+                  placement="bottom"
+                  onOpenAccountSettings={() => navigate(hexRoute("/settings/general"))}
+                />
+              </div>
+            )}
+          </div>
+        </header>
+      )}
 
       {/* Compact Health Alert Strip only when degraded / unconfigured */}
       {ws.health && ws.health.status !== "ok" && (
         <div
           className={cn(
-            "flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-xs",
+            "flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs",
             ws.health.status === "error"
-              ? "border-destructive/30 bg-destructive/8"
-              : "border-warning/30 bg-warning/10",
+              ? "border-destructive/25 bg-destructive/8"
+              : "border-warning/25 bg-warning/10",
           )}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -204,7 +255,7 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
             )}
             <span className="truncate text-foreground/90">{ws.health.narrative}</span>
           </div>
-          <Button variant="ghost" size="xs" className="shrink-0 h-6 px-2" onClick={() => setHealthExpanded(true)}>
+          <Button variant="ghost" size="xs" className="shrink-0 h-6 rounded-full px-2.5" onClick={() => setHealthExpanded(true)}>
             查看体检
           </Button>
         </div>
@@ -212,7 +263,7 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
 
       {/* Compact Paused Scheduler Alert only when paused */}
       {!ws.schedulerEnabled && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs">
+        <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs">
           <div className="flex items-center gap-2 min-w-0 text-amber-700 dark:text-amber-300">
             <Pause className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">后台自动巡检已暂停，仅保留手动触发</span>
@@ -220,7 +271,7 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
           <Button
             variant="ghost"
             size="xs"
-            className="shrink-0 h-6 px-2 text-amber-700 dark:text-amber-300"
+            className="shrink-0 h-6 rounded-full px-2.5 text-amber-700 dark:text-amber-300"
             disabled={ws.schedulerSaving}
             onClick={() => void ws.handleToggleScheduler(true)}
           >
@@ -229,61 +280,59 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
         </div>
       )}
 
-      {/* Sub-view Switcher */}
-      <div className="flex items-center justify-between gap-2.5">
-        <div className="min-w-0 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <SegmentedControl<WorkspaceTab>
-            value={activeTab}
-            onChange={setActiveTab}
-            options={[
-              {
-                value: "subs",
-                label: (
-                  <span className="inline-flex items-center gap-1.5">
-                    追更列表
-                    <span className="rounded-full bg-primary/12 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary tabular-nums">
-                      {ws.subscriptions.length}
+      {/* Sub-view Switcher (Standalone hex-web only; embedded mode integrates switcher into header) */}
+      {!embedded && (
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="min-w-0 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <SegmentedControl<WorkspaceTab>
+              value={activeTab}
+              onChange={setActiveTab}
+              options={[
+                {
+                  value: "subs",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      追更列表
+                      <span className="rounded-full bg-primary/12 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary tabular-nums">
+                        {ws.subscriptions.length}
+                      </span>
                     </span>
-                  </span>
-                ),
-              },
-              {
-                value: "schedule",
-                label: (
-                  <span className="inline-flex items-center gap-1">
-                    <Calendar className="h-3.5 w-3.5" />
-                    更新日历
-                  </span>
-                ),
-              },
-              ...(embedded
-                ? []
-                : [
-                    { value: "candidates" as const, label: "候选池" },
-                    {
-                      value: "strategy" as const,
-                      label: (
-                        <span className="inline-flex items-center gap-1.5">
-                          策略规则
-                          <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
-                            {ws.rules.length}
-                          </span>
-                        </span>
-                      ),
-                    },
-                    { value: "sources" as const, label: "资源源" },
-                    { value: "hexpool" as const, label: "HexPool" },
-                  ]),
-            ]}
-          />
-        </div>
+                  ),
+                },
+                {
+                  value: "schedule",
+                  label: (
+                    <span className="inline-flex items-center gap-1">
+                      <Calendar className="h-3.5 w-3.5" />
+                      更新日历
+                    </span>
+                  ),
+                },
+                { value: "candidates" as const, label: "候选池" },
+                {
+                  value: "strategy" as const,
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      策略规则
+                      <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
+                        {ws.rules.length}
+                      </span>
+                    </span>
+                  ),
+                },
+                { value: "sources" as const, label: "资源源" },
+                { value: "hexpool" as const, label: "HexPool" },
+              ]}
+            />
+          </div>
 
-        {activeTab === "subs" && (
-          <span className="hidden md:inline-flex shrink-0 items-center text-[11.5px] text-muted-foreground tabular-nums">
-            入库 {ws.triageStats.fulfilled}/{ws.triageStats.total} ({ws.triageStats.rate}%)
-          </span>
-        )}
-      </div>
+          {activeTab === "subs" && (
+            <span className="hidden md:inline-flex shrink-0 items-center text-[11.5px] text-muted-foreground tabular-nums">
+              入库 {ws.triageStats.fulfilled}/{ws.triageStats.total} ({ws.triageStats.rate}%)
+            </span>
+          )}
+        </div>
+      )}
 
       {activeTab === "schedule" && (
         <Suspense fallback={<TabPanelFallback />}>
@@ -347,7 +396,7 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
       )}
 
       {activeTab === "subs" && (
-        <div className="space-y-2.5">
+        <div className="space-y-4">
           <SubscriptionsListToolbar
             triageStats={ws.triageStats}
             statusFilter={ws.statusFilter}

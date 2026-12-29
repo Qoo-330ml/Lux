@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
-import { ListFilter, RefreshCw, Search, X } from "lucide-react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Check, ListFilter, RefreshCw, Search, X } from "lucide-react"
 import { apiFetch, cn } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
-import { Button } from "@/components/ui/button"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import {
   addDaysToISODate,
@@ -42,9 +41,35 @@ export default function SchedulePanel({
   const [onlyPending, setOnlyPending] = useState(false)
   const [onlyActiveSubs, setOnlyActiveSubs] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const filterMenuRef = useRef<HTMLDivElement>(null)
   const [showPast, setShowPast] = useState(false)
   const [focusedDate, setFocusedDate] = useState<string>("")
   const [weekOffset, setWeekOffset] = useState(0)
+
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus()
+  }, [searchOpen])
+
+  useEffect(() => {
+    if (!filterOpen) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (filterMenuRef.current && !filterMenuRef.current.contains(event.target as Node)) {
+        setFilterOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFilterOpen(false)
+    }
+    document.addEventListener("mousedown", handlePointerDown)
+    document.addEventListener("keydown", handleKeyDown)
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown)
+      document.removeEventListener("keydown", handleKeyDown)
+    }
+  }, [filterOpen])
 
   const initialParts = parseISODateParts(todayStr) || {
     year: new Date().getFullYear(),
@@ -212,82 +237,149 @@ export default function SchedulePanel({
     }
   }
 
+  const activeFilterCount = (onlyPending ? 1 : 0) + (onlyActiveSubs ? 1 : 0)
+
   return (
     <div className="space-y-4">
-      {/* Single Compact Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-border bg-card/90 px-3 py-2 shadow-[var(--hg-shadow-card)]">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <SegmentedControl<ScheduleViewMode>
-            value={viewMode}
-            onChange={setViewMode}
-            options={[
-              { value: "agenda", label: "排期列表" },
-              { value: "week", label: "周历" },
-              { value: "month", label: "月历" },
-            ]}
-          />
+      {/* Frameless Minimalist Schedule Bar */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-3">
+            <SegmentedControl<ScheduleViewMode>
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: "agenda", label: "排期" },
+                { value: "week", label: "周历" },
+                { value: "month", label: "月历" },
+              ]}
+            />
 
-          <div className="hidden sm:flex items-center gap-2 pl-1 text-[12px] text-muted-foreground tabular-nums">
-            <span>
-              今日 <strong className="font-semibold text-foreground">{stats.todayCount}</strong> 集
-            </span>
-            <span className="opacity-40">·</span>
-            <span>
-              未来 7 天 <strong className="font-semibold text-foreground">{stats.weekCount}</strong> 集
-            </span>
-            <span className="opacity-40">·</span>
-            <span>待播 {stats.upcomingCount} 集</span>
+            <div className="hidden sm:flex items-center gap-2 text-[12px] text-muted-foreground tabular-nums">
+              <span>
+                今日 <strong className="font-semibold text-foreground">{stats.todayCount}</strong>
+              </span>
+              <span className="opacity-40">·</span>
+              <span>
+                近 7 天 <strong className="font-semibold text-foreground">{stats.weekCount}</strong>
+              </span>
+              <span className="opacity-40">·</span>
+              <span>待播 {stats.upcomingCount}</span>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (searchOpen && !searchQuery) setSearchOpen(false)
+                else setSearchOpen(true)
+              }}
+              aria-label="筛选排期剧名"
+              title="筛选剧名"
+              className={cn(
+                "inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
+                searchOpen || searchQuery
+                  ? "bg-foreground text-background"
+                  : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground",
+              )}
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+
+            <div ref={filterMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setFilterOpen(v => !v)}
+                aria-label="排期筛选选项"
+                aria-expanded={filterOpen}
+                title="筛选条件"
+                className={cn(
+                  "relative inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
+                  filterOpen || activeFilterCount > 0
+                    ? "bg-foreground text-background"
+                    : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground",
+                )}
+              >
+                <ListFilter className="h-3.5 w-3.5" />
+                {activeFilterCount > 0 && !filterOpen && (
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                )}
+              </button>
+
+              {filterOpen && (
+                <div
+                  role="menu"
+                  className="hg-glass absolute right-0 top-10 z-40 w-44 origin-top-right rounded-2xl border border-border/80 p-1.5 shadow-[var(--hg-shadow-elevated)] space-y-0.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={onlyPending}
+                    onClick={() => setOnlyPending(v => !v)}
+                    className={cn(
+                      "flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12.5px] transition-colors cursor-pointer",
+                      onlyPending ? "bg-primary/12 font-semibold text-foreground" : "text-foreground/85 hover:bg-secondary/70",
+                    )}
+                  >
+                    <span>仅看未入库</span>
+                    {onlyPending && <Check className="h-3.5 w-3.5 text-primary" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={onlyActiveSubs}
+                    onClick={() => setOnlyActiveSubs(v => !v)}
+                    className={cn(
+                      "flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12.5px] transition-colors cursor-pointer",
+                      onlyActiveSubs ? "bg-primary/12 font-semibold text-foreground" : "text-foreground/85 hover:bg-secondary/70",
+                    )}
+                  >
+                    <span>仅看追更中</span>
+                    {onlyActiveSubs && <Check className="h-3.5 w-3.5 text-primary" />}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleSyncMetadata()}
+              title="从 TMDB 拉取最新分集播出日期"
+              aria-label="同步 TMDB 播出排期"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary/75 px-2.5 sm:px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
+              <span className="hidden sm:inline">{syncing ? "同步中" : "同步排期"}</span>
+            </button>
           </div>
         </div>
 
-        <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
-          <div className="relative flex w-full items-center sm:w-auto">
-            <Search className="pointer-events-none absolute left-2.5 h-3 w-3 text-muted-foreground" />
+        {searchOpen && (
+          <div className="relative flex items-center">
+            <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-muted-foreground" />
             <input
+              ref={searchInputRef}
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="筛选剧名..."
-              className="h-8 w-full sm:h-7 sm:w-36 sm:focus:w-48 rounded-lg border border-border bg-background/80 pl-7 pr-6 text-[11.5px] text-foreground placeholder:text-muted-foreground/80 outline-none transition-all focus:border-primary/40 focus:bg-background"
+              placeholder="搜索排期中的剧名或分集..."
+              className="h-9 w-full rounded-full border border-border/70 bg-secondary/55 pl-9 pr-9 text-[13px] text-foreground placeholder:text-muted-foreground/80 outline-none transition-colors focus:border-primary/45 focus:bg-card"
             />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery("")}
-                aria-label="清除搜索"
-                className="absolute right-1.5 inline-flex h-4 w-4 items-center justify-center rounded text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("")
+                setSearchOpen(false)
+              }}
+              aria-label="清除搜索"
+              className="absolute right-2 inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-
-          <Button
-            size="xs"
-            variant={onlyPending ? "default" : "outline"}
-            onClick={() => setOnlyPending(v => !v)}
-          >
-            <ListFilter className="h-3 w-3" />
-            仅未入库
-          </Button>
-          <Button
-            size="xs"
-            variant={onlyActiveSubs ? "default" : "outline"}
-            onClick={() => setOnlyActiveSubs(v => !v)}
-          >
-            仅追更中
-          </Button>
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={syncing}
-            onClick={() => void handleSyncMetadata()}
-            title="从 TMDB 拉取最新分集播出日期"
-          >
-            <RefreshCw className={cn("h-3 w-3", syncing && "animate-spin")} />
-            {syncing ? "同步中..." : "同步 TMDB"}
-          </Button>
-        </div>
+        )}
       </div>
 
       {loading ? (

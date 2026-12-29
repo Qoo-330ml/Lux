@@ -7,13 +7,12 @@ export default function DiscoverHub({ embedded = false }: { embedded?: boolean }
     <Button
       variant="secondary"
       size="sm"
-      className="h-8 w-8 rounded-full p-0 text-xs sm:w-auto sm:px-3"
+      className="h-8 w-8 rounded-full p-0 text-xs bg-secondary/75 hover:bg-secondary"
       onClick={() => window.dispatchEvent(new CustomEvent("hexgate:open-link-submit"))}
       title="链接提交（磁力 / ED2K / 种子 / 115 分享）"
       aria-label="链接提交（磁力 / ED2K / 种子 / 115 分享）"
     >
-      <Link2 className="h-3.5 w-3.5 text-primary" />
-      <span className="hidden sm:inline">链接提交</span>
+      <Link2 className="h-3.5 w-3.5 text-foreground/85" />
     </Button>
   )
 

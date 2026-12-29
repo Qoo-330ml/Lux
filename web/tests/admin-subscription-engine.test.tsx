@@ -125,6 +125,36 @@ describe("embedded subscriptions & console subscription engine split", () => {
     expect(segmented!.textContent).not.toContain("策略规则");
     expect(segmented!.textContent).not.toContain("资源源");
     expect(segmented!.textContent).not.toContain("HexPool");
+
+    // Clean simplified Lux header & collapsed toolbar controls
+    expect(container.querySelector("h1")?.textContent?.trim()).toBe("订阅");
+    expect(container.textContent).not.toContain("管理剧集与电影追更与更新日历");
+
+    const filterTabs = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="订阅状态筛选"] button')].map(
+      (btn) => btn.textContent?.trim() ?? "",
+    );
+    expect(filterTabs).toEqual(["全部", "追更中"]);
+
+    // Search input starts collapsed and expands on click
+    expect(container.querySelector('input[placeholder*="搜索已订阅"]')).toBeNull();
+    const searchToggle = container.querySelector<HTMLButtonElement>('button[aria-label="筛选已订阅片名"]');
+    expect(searchToggle).not.toBeNull();
+    act(() => {
+      searchToggle!.click();
+    });
+    expect(container.querySelector('input[placeholder*="搜索已订阅"]')).not.toBeNull();
+
+    // Sort/view/batch options live inside the clean popover menu
+    const optionsToggle = container.querySelector<HTMLButtonElement>('button[aria-label="排序与视图选项"]');
+    expect(optionsToggle).not.toBeNull();
+    act(() => {
+      optionsToggle!.click();
+    });
+    const menu = container.querySelector('[role="menu"]');
+    expect(menu?.textContent).toContain("海报墙");
+    expect(menu?.textContent).toContain("详情卡");
+    expect(menu?.textContent).toContain("最近活跃");
+    expect(menu?.textContent).toContain("批量操作");
   });
 
   it("redirects legacy engine tabs from /admin/discover?tab=* to /admin/sources?tab=*", async () => {

@@ -66,8 +66,6 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
   isSelected,
   isSearching,
   deferred,
-  storages,
-  defaultStorageId,
   onOpenDetail,
   onToggleSelect,
   onSearchNow,
@@ -77,25 +75,46 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
   const total = sub.total_units || 0
   const donePct = total > 0 ? Math.min(100, Math.round((sub.fulfilled_units / total) * 100)) : 0
   const waitPct = total > 0 ? Math.min(100 - donePct, Math.round((sub.waiting_units / total) * 100)) : 0
-  const stMeta = subscriptionStatusMeta(sub.status)
   const isWaitingLive = sub.waiting_units > 0 && Boolean(sub.next_expected_import_at)
+  const isFulfilled = total > 0 && sub.fulfilled_units >= total && sub.missing_units === 0 && !sub.upgrading_units
+  const isTodayAir = Boolean(sub.next_episode && sub.next_episode.air_date === todayStr)
 
-  let liveHint = ""
+  let subtitle = ""
   if (isSearching) {
-    liveHint = "后台搜源中..."
+    subtitle = "后台搜源中..."
   } else if (isWaitingLive) {
-    liveHint = `预计 ${formatCountdown(sub.next_expected_import_at)}`
+    subtitle = `预计 ${formatCountdown(sub.next_expected_import_at)}`
   } else if (sub.upgrading_units) {
-    liveHint = `洗版 ${sub.upgrading_units} 集`
+    subtitle = `洗版 ${sub.upgrading_units} 集`
   } else if (sub.pending_hints && sub.pending_hints.length > 0) {
-    liveHint = `站点已出 ${sub.pending_hints[0].suggested} 集`
+    subtitle = `站点已出 ${sub.pending_hints[0].suggested} 集`
   } else if (sub.next_episode) {
-    const isTodayAir = sub.next_episode.air_date === todayStr
     const dateLabel = formatShortAirDate(sub.next_episode.air_date, todayStr)
     const epLabel = formatEpisodeLabel(sub.kind, sub.next_episode.season_number, sub.next_episode.episode_number)
-    liveHint = isTodayAir ? `今日 ${epLabel}` : `${dateLabel} ${epLabel}`
+    subtitle = isTodayAir ? `今日 ${epLabel}` : `${dateLabel} ${epLabel}`
   } else if (sub.missing_units > 0) {
-    liveHint = `缺口 ${sub.missing_units} 单元`
+    subtitle = `缺 ${sub.missing_units} 集`
+  } else if (sub.status === "paused") {
+    subtitle = sub.year > 0 ? `${sub.year} · 已暂停` : "已暂停"
+  } else if (isFulfilled) {
+    subtitle = sub.year > 0 ? `${sub.year} · 已收齐` : "已收齐"
+  } else {
+    subtitle = sub.year > 0
+      ? `${sub.year} · ${sub.kind === "movie" ? "电影" : "剧集"}`
+      : sub.kind === "movie"
+        ? "电影"
+        : "剧集"
+  }
+
+  let liveBadge: { text: string; tone: "primary" | "emerald" | "amber" | "violet" } | null = null
+  if (isSearching) {
+    liveBadge = { text: "搜源中", tone: "primary" }
+  } else if (isTodayAir) {
+    liveBadge = { text: "今日", tone: "emerald" }
+  } else if (sub.upgrading_units) {
+    liveBadge = { text: "洗版", tone: "violet" }
+  } else if (sub.missing_units > 0) {
+    liveBadge = { text: `缺 ${sub.missing_units}`, tone: "amber" }
   }
 
   return (
@@ -109,10 +128,10 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
       }}
       className={cn("group flex min-w-0 flex-col cursor-pointer", deferred && "hg-cv-card")}
     >
-      {/* Pure 2:3 Apple Podcasts Artwork — ZERO Corner Stickers, ZERO Dark Bottom Scrim */}
+      {/* Lux Cinema 2:3 Poster Artwork with Integrated Progress & Minimal Glass Pills */}
       <div
         className={cn(
-          "hg-poster-frame relative aspect-[2/3] w-full overflow-hidden bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5",
+          "hg-poster-frame relative aspect-[2/3] w-full overflow-hidden !rounded-[12px] sm:!rounded-[14px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5",
           isSelected && "ring-2 ring-primary ring-offset-2 ring-offset-background",
         )}
       >
@@ -131,80 +150,111 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
           </div>
         )}
 
-        {batchMode && (
+        {/* Top-Left Live Status Pill (Shown Only When Urgent / Updating) */}
+        {!batchMode && liveBadge && (
+          <span
+            className={cn(
+              "pointer-events-none absolute left-1.5 top-1.5 sm:left-2 sm:top-2 inline-flex items-center rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-tight backdrop-blur-md shadow-sm",
+              liveBadge.tone === "emerald" && "bg-emerald-500/85 text-white",
+              liveBadge.tone === "amber" && "bg-amber-500/88 text-black",
+              liveBadge.tone === "violet" && "bg-violet-500/85 text-white",
+              liveBadge.tone === "primary" && "bg-black/68 text-white",
+            )}
+          >
+            {liveBadge.text}
+          </span>
+        )}
+
+        {/* Top-Right Compact Progress / State Pill */}
+        {batchMode ? (
           <input
             type="checkbox"
             checked={isSelected}
             readOnly
             className="pointer-events-none absolute right-2 top-2 h-4.5 w-4.5 accent-primary"
           />
+        ) : sub.status === "paused" ? (
+          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-black/60 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/85 backdrop-blur-md">
+            暂停
+          </span>
+        ) : isFulfilled ? (
+          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/82 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white backdrop-blur-md">
+            已收齐
+          </span>
+        ) : total > 0 ? (
+          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-black/58 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/95 backdrop-blur-md tabular-nums">
+            {sub.fulfilled_units}/{sub.total_units}
+          </span>
+        ) : null}
+
+        {/* Integrated Sleek Bottom-Edge Progress Bar */}
+        {total > 0 && !isFulfilled && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] bg-black/45">
+            <div className="flex h-full w-full">
+              {donePct > 0 && (
+                <div
+                  className="h-full bg-white/90 transition-all duration-300"
+                  style={{ width: `${donePct}%` }}
+                />
+              )}
+              {waitPct > 0 && (
+                <div
+                  className="hg-stripe-waiting h-full transition-all duration-300"
+                  style={{ width: `${waitPct}%` }}
+                />
+              )}
+            </div>
+          </div>
         )}
 
         {/* Hover Quick Actions Pill (Desktop Only — Zero Resting Clutter) */}
         {!batchMode && (
           <div
-            className="absolute inset-0 hidden sm:flex items-center justify-center gap-1 bg-black/28 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+            className="absolute inset-0 hidden sm:flex items-center justify-center bg-black/26 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
             onClick={e => e.stopPropagation()}
           >
-            <button
-              type="button"
-              title={isSearching ? "后台搜源中..." : "立即搜源"}
-              disabled={isSearching}
-              onClick={() => onSearchNow(sub)}
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-primary cursor-pointer"
-            >
-              <Zap className={cn("h-3 w-3", isSearching && "animate-pulse")} />
-            </button>
-            <button
-              type="button"
-              title={sub.status === "paused" ? "恢复订阅" : "暂停订阅"}
-              onClick={() => onTogglePause(sub)}
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/85 cursor-pointer"
-            >
-              {sub.status === "paused" ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-            </button>
-            <button
-              type="button"
-              title="删除订阅"
-              onClick={() => onRequestDelete({ id: sub.id, title: sub.title })}
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-destructive cursor-pointer"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
+            <div className="flex items-center gap-1 rounded-full border border-white/18 bg-black/62 p-1 backdrop-blur-md shadow-lg">
+              <button
+                type="button"
+                title={isSearching ? "后台搜源中..." : "立即搜源"}
+                disabled={isSearching}
+                onClick={() => onSearchNow(sub)}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-white transition-colors hover:bg-white/20 cursor-pointer"
+              >
+                <Zap className={cn("h-3.5 w-3.5", isSearching && "animate-pulse")} />
+              </button>
+              <button
+                type="button"
+                title={sub.status === "paused" ? "恢复订阅" : "暂停订阅"}
+                onClick={() => onTogglePause(sub)}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-white transition-colors hover:bg-white/20 cursor-pointer"
+              >
+                {sub.status === "paused" ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                title="删除订阅"
+                onClick={() => onRequestDelete({ id: sub.id, title: sub.title })}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-white transition-colors hover:bg-destructive cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>
 
-      {/* Clean Metadata Underneath Poster — Never Clipped, Always Legible */}
-      <div className="mt-1.5 sm:mt-2 min-w-0 space-y-1">
-        <h3 className="line-clamp-2 break-words text-[12px] sm:text-[13px] font-semibold leading-[1.3] tracking-[-0.015em] text-foreground" title={sub.title}>
+      {/* Clean 2-Line Caption Underneath Poster */}
+      <div className="mt-2 min-w-0 space-y-0.5 px-0.5">
+        <h3
+          className="line-clamp-1 break-words text-[12.5px] sm:text-[13.5px] font-semibold leading-snug tracking-[-0.012em] text-foreground"
+          title={sub.title}
+        >
           {sub.title}
         </h3>
-        <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] text-muted-foreground tabular-nums">
-          <span className="inline-flex min-w-0 items-center gap-1">
-            <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", stMeta.dotClass)} />
-            <span className="truncate">
-              {liveHint || `${stMeta.label} · ${formatStorageCompactLabel(storages, sub.target_storage_id, defaultStorageId)}`}
-            </span>
-          </span>
-          <span className="shrink-0 font-medium text-foreground/80">
-            {sub.fulfilled_units}/{sub.total_units}
-          </span>
-        </div>
-        <div className="flex h-[2.5px] w-full gap-[1px] overflow-hidden rounded-full bg-secondary">
-          {donePct > 0 && (
-            <div
-              className="h-full rounded-full bg-primary transition-all duration-300"
-              style={{ width: `${donePct}%` }}
-            />
-          )}
-          {waitPct > 0 && (
-            <div
-              className="hg-stripe-waiting h-full rounded-full transition-all duration-300"
-              style={{ width: `${waitPct}%` }}
-            />
-          )}
-        </div>
+        <p className="truncate text-[11px] sm:text-[11.5px] leading-tight text-muted-foreground tabular-nums">
+          {subtitle}
+        </p>
       </div>
     </article>
   )
@@ -495,7 +545,7 @@ const SubscriptionCardsGrid = memo(function SubscriptionCardsGrid({
 
   if (viewMode === "poster") {
     return (
-      <div className="grid grid-cols-3 gap-x-2.5 gap-y-3.5 sm:grid-cols-4 sm:gap-x-3.5 sm:gap-y-5 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
+      <div className="grid grid-cols-3 gap-x-3 gap-y-4 sm:grid-cols-4 sm:gap-x-4 sm:gap-y-6 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
         {subscriptions.map((sub, index) => (
           <SubscriptionPosterItem
             key={sub.id}
