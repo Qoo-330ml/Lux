@@ -97,17 +97,63 @@ export function orderLibraries<T extends { id: string }>(libraries: T[], savedOr
   return [...libraries].sort((left, right) => (positions.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (positions.get(right.id) ?? Number.MAX_SAFE_INTEGER));
 }
 
-export function applyAccountTheme(theme: LuxTheme): void {
+export type DocumentThemeChromeMode = "immersive" | "default" | "grouped";
+
+let activeThemeChromeMode: DocumentThemeChromeMode = "default";
+
+function resolveDocumentTheme(theme?: LuxTheme): LuxTheme {
+  if (theme) return theme;
+  if (typeof document !== "undefined" && document.documentElement.dataset.luxTheme === "light") {
+    return "light";
+  }
+  return "dark";
+}
+
+function syncThemeChromeMeta(theme: LuxTheme, mode: DocumentThemeChromeMode): void {
+  if (typeof document === "undefined") return;
+  const statusBar = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if (statusBar) statusBar.content = "black-translucent";
+
+  const themeColors = [...document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')];
+  if (mode === "immersive") {
+    for (const meta of themeColors) meta.remove();
+    return;
+  }
+
+  const nextColor = theme === "light"
+    ? (mode === "grouped" ? "#f2f2f7" : "#ffffff")
+    : "#000000";
+  const [primary, ...duplicates] = themeColors;
+  for (const duplicate of duplicates) duplicate.remove();
+  if (primary) {
+    primary.content = nextColor;
+  } else if (document.head) {
+    const meta = document.createElement("meta");
+    meta.name = "theme-color";
+    meta.content = nextColor;
+    document.head.append(meta);
+  }
+}
+
+export function syncDocumentThemeChrome(mode: DocumentThemeChromeMode, theme?: LuxTheme): void {
+  activeThemeChromeMode = mode;
+  syncThemeChromeMeta(resolveDocumentTheme(theme), mode);
+}
+
+export function applyAccountTheme(
+  theme: LuxTheme,
+  options?: { chromeMode?: DocumentThemeChromeMode },
+): void {
+  if (options?.chromeMode) {
+    activeThemeChromeMode = options.chromeMode;
+  }
   if (typeof document !== "undefined") {
     document.documentElement.dataset.luxTheme = theme;
     document.documentElement.classList.toggle("dark", theme !== "light");
     document.documentElement.style.colorScheme = theme;
     const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (favicon) favicon.href = theme === "light" ? "/favicon.svg" : "/favicon-white.svg";
-    const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-    if (themeColor) themeColor.content = theme === "light" ? "#ffffff" : "#000000";
-    const statusBar = document.querySelector<HTMLMetaElement>('meta[name="apple-mobile-web-app-status-bar-style"]');
-    if (statusBar) statusBar.content = theme === "light" ? "default" : "black-translucent";
+    syncThemeChromeMeta(theme, activeThemeChromeMode);
   }
   const storage = getStorage();
   if (storage) {

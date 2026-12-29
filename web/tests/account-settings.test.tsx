@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountPage } from "../src/features/account/AccountPage";
 import { LuxShell } from "../src/components/layout/LuxShell";
 import { ApiError, api } from "../src/lib/api/client";
-import { accountSettingsStorageKey, applyAccountTheme, DEFAULT_ACCOUNT_SETTINGS, moveLibrary, readAccountSettings, readStoredAccountSettings } from "../src/features/account/account-settings";
+import { accountSettingsStorageKey, applyAccountTheme, DEFAULT_ACCOUNT_SETTINGS, moveLibrary, readAccountSettings, readStoredAccountSettings, syncDocumentThemeChrome } from "../src/features/account/account-settings";
 import { calculateAvatarCrop } from "../src/features/account/avatar-image";
 import { ImageVariantsContext } from "../src/lib/media/image-variants";
 import type { AccountPreferences, AccountPreferencesUpdate } from "../src/lib/api/types";
@@ -218,7 +218,7 @@ describe("account settings", () => {
     expect(favicon.href).toBe("http://localhost:3000/favicon-white.svg");
   });
 
-  it("updates the browser theme color and iOS status bar style to match the selected theme", () => {
+  it("keeps iOS status bar translucent and syncs theme-color across default, grouped, and immersive modes", () => {
     const themeColor = document.createElement("meta");
     themeColor.name = "theme-color";
     const statusBar = document.createElement("meta");
@@ -226,15 +226,29 @@ describe("account settings", () => {
     document.head.append(themeColor, statusBar);
 
     try {
-      applyAccountTheme("light");
-      expect(themeColor.content).toBe("#ffffff");
-      expect(statusBar.content).toBe("default");
+      applyAccountTheme("light", { chromeMode: "default" });
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content).toBe("#ffffff");
+      expect(statusBar.content).toBe("black-translucent");
 
+      syncDocumentThemeChrome("grouped", "light");
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content).toBe("#f2f2f7");
+      expect(statusBar.content).toBe("black-translucent");
+
+      syncDocumentThemeChrome("immersive", "light");
+      expect(document.querySelector('meta[name="theme-color"]')).toBeNull();
+      expect(statusBar.content).toBe("black-translucent");
+
+      // Theme updates while on an immersive top surface must not re-inject a solid bar.
       applyAccountTheme("dark");
-      expect(themeColor.content).toBe("#000000");
+      expect(document.querySelector('meta[name="theme-color"]')).toBeNull();
+      expect(statusBar.content).toBe("black-translucent");
+
+      syncDocumentThemeChrome("default", "dark");
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content).toBe("#000000");
       expect(statusBar.content).toBe("black-translucent");
     } finally {
-      themeColor.remove();
+      syncDocumentThemeChrome("default", "dark");
+      document.querySelector('meta[name="theme-color"]')?.remove();
       statusBar.remove();
     }
   });

@@ -35,6 +35,8 @@ import {
   applyAccountTheme,
   readAccountSettings,
   saveAccountSettings,
+  syncDocumentThemeChrome,
+  type DocumentThemeChromeMode,
   type LuxTheme,
 } from "../../features/account/account-settings";
 import {
@@ -99,6 +101,9 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const isDetail = location.pathname.startsWith("/libraries/") || isMediaDetail;
   const isHome = location.pathname === "/";
   const isImmersiveRoute = isHome || isMediaDetail;
+  const themeChromeMode: DocumentThemeChromeMode = isImmersiveRoute && !isScrolled
+    ? "immersive"
+    : ((isAdminRoute || isAccountRoute) && !isScrolled ? "grouped" : "default");
 
   const [libraries, setLibraries] = useState<LuxLibrary[]>(
     () => queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries)?.libraries ?? [],
@@ -220,6 +225,14 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, [isImmersiveRoute, location.pathname]);
+
+  useEffect(() => {
+    syncDocumentThemeChrome(themeChromeMode, theme);
+  }, [theme, themeChromeMode]);
+
+  useEffect(() => () => {
+    syncDocumentThemeChrome("default");
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

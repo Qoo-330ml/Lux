@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LuxShell } from "../src/components/layout/LuxShell";
+import { accountSettingsStorageKey } from "../src/features/account/account-settings";
 import { useAvatar } from "../src/lib/auth/avatar-context";
 import { HomePage } from "../src/features/home/HomePage";
 import { loadRecentSearches } from "../src/features/search/recent-searches";
@@ -949,5 +950,78 @@ describe("LuxShell user control", () => {
 
     expect(container.querySelector('.lux-sidebar a[href="/admin"]')?.getAttribute("aria-current")).toBeNull();
     expect(container.querySelector('.lux-sidebar a[href="/admin/libraries"]')?.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("removes theme-color at the top of immersive routes and restores it on scroll or non-immersive routes", () => {
+    localStorage.setItem(accountSettingsStorageKey("user-1"), JSON.stringify({ theme: "light" }));
+    const themeColor = document.createElement("meta");
+    themeColor.name = "theme-color";
+    themeColor.content = "#000000";
+    const statusBar = document.createElement("meta");
+    statusBar.name = "apple-mobile-web-app-status-bar-style";
+    statusBar.content = "black-translucent";
+    document.head.append(themeColor, statusBar);
+
+    const originalScrollY = Object.getOwnPropertyDescriptor(window, "scrollY");
+    let mockScrollY = 0;
+    Object.defineProperty(window, "scrollY", {
+      configurable: true,
+      get: () => mockScrollY,
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    try {
+      act(() => {
+        renderWithProviders(root,
+          <MemoryRouter initialEntries={["/"]}>
+            <Routes>
+              <Route element={<LuxShell user={{ id: "user-1", usernameNormalized: "test" }} />}>
+                <Route index element={<LocationFixture />} />
+                <Route path="libraries" element={<LocationFixture />} />
+                <Route path="account/:userId" element={<LocationFixture />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        );
+      });
+
+      // Top of immersive home route in light mode: no solid theme-color bar, translucent iOS status bar.
+      expect(document.querySelector('meta[name="theme-color"]')).toBeNull();
+      expect(statusBar.content).toBe("black-translucent");
+
+      // Scrolling past the immersive threshold restores the scrolled light header color.
+      act(() => {
+        mockScrollY = 200;
+        window.dispatchEvent(new Event("scroll"));
+      });
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content).toBe("#ffffff");
+
+      // Scrolling back to top returns to full-bleed immersive mode.
+      act(() => {
+        mockScrollY = 0;
+        window.dispatchEvent(new Event("scroll"));
+      });
+      expect(document.querySelector('meta[name="theme-color"]')).toBeNull();
+
+      // Navigating to a standard light page sets pure white theme-color.
+      act(() => container.querySelector<HTMLAnchorElement>('.lux-sidebar a[href="/libraries"]')?.click());
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content).toBe("#ffffff");
+
+      // Navigating to the grouped-canvas account page matches --lux-canvas-grouped.
+      act(() => container.querySelector<HTMLButtonElement>(".lux-user-button")?.click());
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.content).toBe("#f2f2f7");
+      expect(statusBar.content).toBe("black-translucent");
+    } finally {
+      if (originalScrollY) {
+        Object.defineProperty(window, "scrollY", originalScrollY);
+      } else {
+        delete (window as { scrollY?: number }).scrollY;
+      }
+      document.querySelector('meta[name="theme-color"]')?.remove();
+      statusBar.remove();
+    }
   });
 });
