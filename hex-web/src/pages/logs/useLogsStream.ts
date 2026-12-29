@@ -44,6 +44,8 @@ export function entryRowKey(entry: LogEntry): string {
 }
 
 interface UseLogsStreamOptions {
+  embedded?: boolean
+  enabled?: boolean
   levelScope: LevelScope
   channelId: LogDomainChannelId
   subCategory: string
@@ -55,6 +57,8 @@ interface UseLogsStreamOptions {
 }
 
 export function useLogsStream({
+  embedded = false,
+  enabled = true,
   levelScope,
   channelId,
   subCategory,
@@ -94,8 +98,8 @@ export function useLogsStream({
   const pendingRef = useRef<LogEntry[]>([])
 
   const categoryQuery = useMemo(
-    () => resolveChannelCategoryQuery(channelId, subCategory),
-    [channelId, subCategory],
+    () => resolveChannelCategoryQuery(channelId, subCategory, embedded),
+    [channelId, subCategory, embedded],
   )
 
   useEffect(() => {
@@ -392,7 +396,7 @@ export function useLogsStream({
   )
 
   const streamRestartKey = `${levelScope}|${categoryQuery}|${search}|${searchDays}`
-  const livePollingEnabled = !paused && page === 1
+  const livePollingEnabled = enabled && !paused && page === 1
 
   useEffect(() => {
     needsFullFetchRef.current = true
@@ -434,14 +438,15 @@ export function useLogsStream({
 
   // 分类列表刷新：隐藏标签页或暂停时自动停轮询
   usePolling(signal => fetchCategories(signal), 30_000, {
-    enabled: !paused,
+    enabled: enabled && !paused,
     immediate: true,
   })
 
   useEffect(() => {
+    if (!enabled) return
     const start = setTimeout(fetchDebug115Status, 0)
     return () => clearTimeout(start)
-  }, [fetchDebug115Status])
+  }, [enabled, fetchDebug115Status])
 
   const handleScroll = useCallback(() => {
     const el = containerRef.current

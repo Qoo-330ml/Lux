@@ -55,8 +55,18 @@ export function LogsSection({
       {exportSuccess ? <p className="lux-log-export-success" role="status">日志已导出。</p> : null}
     </div>
     <div className="lux-operations-log-toolbar"><LuxTextField aria-label="搜索系统日志" type="search" value={search} onChange={(event) => onSearchChange(event.target.value)} placeholder="搜索事件、操作者或对象" /><LuxSelect value={level} options={[{ value: "", label: "全部级别" }, { value: "INFO", label: "信息" }, { value: "WARN", label: "警告" }, { value: "ERROR", label: "错误" }]} onChange={onLevelChange} aria-label="日志级别" /></div>
-    <div className="lux-admin-log-list">{logs.length === 0 ? <div className="lux-operations-empty" role="status"><span className="lux-operations-empty-icon"><Inbox size={22} /></span><div><strong>暂无日志</strong><p>系统产生管理员事件后，会在这里保留脱敏记录。</p></div></div> : logs.map((log) => <LogRow key={log.id} log={log} libraryNames={libraryNames} />)}</div>
+    <AuditLogsList logs={logs} libraryNames={libraryNames} />
   </section>;
+}
+
+export function AuditLogsList({
+  logs,
+  libraryNames,
+}: {
+  logs: AdminAuditEvent[];
+  libraryNames: ReadonlyMap<string, string>;
+}) {
+  return <div className="lux-admin-log-list">{logs.length === 0 ? <div className="lux-operations-empty" role="status"><span className="lux-operations-empty-icon"><Inbox size={22} /></span><div><strong>暂无审计日志</strong><p>系统产生管理员操作或播放记录后，会在这里保留脱敏审计事件。</p></div></div> : logs.map((log) => <LogRow key={log.id} log={log} libraryNames={libraryNames} />)}</div>;
 }
 
 function LogRow({ log, libraryNames }: { log: AdminAuditEvent; libraryNames: ReadonlyMap<string, string> }) {

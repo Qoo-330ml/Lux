@@ -132,13 +132,24 @@ export const LOG_DOMAIN_CHANNELS: LogDomainChannel[] = [
   { id: "system", label: "系统运维", categories: ["system", "cron", "caddy", "proxy", "wechatwork"] },
 ]
 
+export const EMBEDDED_HIDDEN_LOG_CATEGORIES = new Set(["caddy", "emby"])
+
+export function getLogDomainChannels(embeddedInLux = false): LogDomainChannel[] {
+  if (!embeddedInLux) return LOG_DOMAIN_CHANNELS
+  return LOG_DOMAIN_CHANNELS.map(ch => ({
+    ...ch,
+    categories: ch.categories.filter(cat => !EMBEDDED_HIDDEN_LOG_CATEGORIES.has(cat)),
+  }))
+}
+
 export function resolveChannelCategoryQuery(
   channelId: LogDomainChannelId,
   subCategory: string,
+  embeddedInLux = false,
 ): string {
   const normalizedSub = subCategory ? normalizeCategory(subCategory) : ""
   if (normalizedSub) return normalizedSub
-  const channel = LOG_DOMAIN_CHANNELS.find(c => c.id === channelId)
+  const channel = getLogDomainChannels(embeddedInLux).find(c => c.id === channelId)
   if (!channel || channel.categories.length === 0) return ""
   return channel.categories.join(",")
 }

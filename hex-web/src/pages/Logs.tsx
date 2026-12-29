@@ -5,9 +5,9 @@ import { useToast } from "@/lib/toast"
 import { cn, copyText } from "@/lib/utils"
 import {
   DEFAULT_LOG_SEARCH_DAYS,
-  LOG_DOMAIN_CHANNELS,
   LOG_PAGE_SIZE,
   buildLogViewModel,
+  getLogDomainChannels,
   groupEntriesByDay,
   normalizeCategory,
   orderEntriesForDisplay,
@@ -16,9 +16,16 @@ import {
   type LogSortOrder,
 } from "./logsView"
 import { EvidenceInspectorBody } from "./logs/LogEvidenceInspector"
-import LogFilterHeader from "./logs/LogFilterHeader"
+import LogFilterHeader, {
+  type ActiveLogChannelId,
+  type AuditChannelConfig,
+} from "./logs/LogFilterHeader"
 import LogTimelineList from "./logs/LogTimelineList"
-import { LogClearConfirmDialog, LogToolsDialog } from "./logs/LogToolsDialogs"
+import {
+  LogClearConfirmDialog,
+  LogToolsDialog,
+  type HostLogExportConfig,
+} from "./logs/LogToolsDialogs"
 import {
   DENSITY_STORAGE_KEY,
   entryRowKey,
@@ -28,11 +35,25 @@ import {
   type LevelScope,
 } from "./logs/useLogsStream"
 
-export default function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
+export type { ActiveLogChannelId, AuditChannelConfig, HostLogExportConfig }
+
+export interface LogsPageProps {
+  embedded?: boolean
+  initialChannel?: ActiveLogChannelId
+  auditChannel?: AuditChannelConfig
+  hostLogExport?: HostLogExportConfig
+}
+
+export default function LogsPage({
+  embedded = false,
+  initialChannel = "all",
+  auditChannel,
+  hostLogExport,
+}: LogsPageProps = {}) {
   const { toast } = useToast()
 
   const [levelScope, setLevelScope] = useState<LevelScope>("")
-  const [channelId, setChannelId] = useState<LogDomainChannelId>("all")
+  const [activeChannelId, setActiveChannelId] = useState<ActiveLogChannelId>(initialChannel)
   const [subCategory, setSubCategory] = useState("")
   const [search, setSearch] = useState("")
   const [searchDays, setSearchDays] = useState(DEFAULT_LOG_SEARCH_DAYS)
@@ -41,6 +62,14 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
   const [fullscreen, setFullscreen] = useState(false)
   const [toolsDialogOpen, setToolsDialogOpen] = useState(false)
   const [clearDialogOpen, setClearDialogOpen] = useState(false)
+
+  useEffect(() => {
+    setActiveChannelId(initialChannel)
+    setSubCategory("")
+  }, [initialChannel])
+
+  const isAudit = activeChannelId === "audit" && Boolean(auditChannel)
+  const channelId: LogDomainChannelId = activeChannelId === "audit" ? "all" : activeChannelId
 
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
@@ -77,6 +106,8 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
     handleClearConfirm,
     handleExport,
   } = useLogsStream({
+    embedded,
+    enabled: !isAudit,
     levelScope,
     channelId,
     subCategory,
@@ -141,7 +172,7 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
         }
         return
       }
-      if (inEditable || !selectedKey || renderedEntries.length === 0) return
+      if (inEditable || isAudit || !selectedKey || renderedEntries.length === 0) return
       if (e.key === "ArrowDown" && selectedIndex >= 0 && selectedIndex < renderedEntries.length - 1) {
         e.preventDefault()
         setSelectedKey(entryRowKey(renderedEntries[selectedIndex + 1]))
@@ -152,7 +183,7 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [fullscreen, selectedKey, selectedIndex, renderedEntries])
+  }, [fullscreen, isAudit, selectedKey, selectedIndex, renderedEntries])
 
   const applyInstantSearch = useCallback((value: string) => {
     setSearch(value.trim())
@@ -177,9 +208,11 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
     void handleCopy(rowKey, text)
   }, [handleCopy])
 
+  const domainChannels = useMemo(() => getLogDomainChannels(embedded), [embedded])
+
   const activeChannel = useMemo(
-    () => LOG_DOMAIN_CHANNELS.find(c => c.id === channelId) || LOG_DOMAIN_CHANNELS[0],
-    [channelId],
+    () => domainChannels.find(c => c.id === channelId) || domainChannels[0],
+    [domainChannels, channelId],
   )
 
   const knownCategories = useMemo(
@@ -193,16 +226,16 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
   )
 
   const channelSubCategories = useMemo(() => {
-    if (activeChannel.categories.length <= 1) return []
+    if (isAudit || activeChannel.categories.length <= 1) return []
     const present = activeChannel.categories.filter(c => knownCategories.has(c))
     return present.length > 0 ? present : activeChannel.categories
-  }, [activeChannel, knownCategories])
+  }, [isAudit, activeChannel, knownCategories])
 
   const hasActiveFilters = Boolean(levelScope || channelId !== "all" || subCategory || search)
 
   const resetAllFilters = useCallback(() => {
     setLevelScope("")
-    setChannelId("all")
+    setActiveChannelId("all")
     setSubCategory("")
     setSearch("")
     setSearchDays(DEFAULT_LOG_SEARCH_DAYS)
@@ -221,6 +254,9 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
     >
       <LogFilterHeader
         embedded={embedded}
+        channels={domainChannels}
+        activeChannelId={activeChannelId}
+        auditChannel={auditChannel}
         page={page}
         paused={paused}
         debug115Enabled={debug115Enabled}
@@ -231,7 +267,6 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
         search={search}
         searchDays={searchDays}
         hasActiveFilters={hasActiveFilters}
-        channelId={channelId}
         subCategory={subCategory}
         channelSubCategories={channelSubCategories}
         onBackToLive={() => void navigateToPage(1)}
@@ -249,127 +284,138 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
         onChangeSearchDays={setSearchDays}
         onResetAllFilters={resetAllFilters}
         onSelectChannel={nextChannel => {
-          setChannelId(nextChannel)
+          setActiveChannelId(nextChannel)
           setSubCategory("")
+          if (nextChannel === "audit") {
+            setSelectedKey(null)
+          }
         }}
         onToggleSubCategory={cat => setSubCategory(prev => (prev === cat ? "" : cat))}
       />
 
-      {/* 主工作区：按天分组的活动时间线 + 桌面端右侧证据检视台 */}
-      <div
-        className={cn(
-          "grid min-h-0 flex-1 grid-cols-1 gap-3",
-          selectedEntry && "lg:grid-cols-[minmax(0,1fr)_390px] xl:grid-cols-[minmax(0,1fr)_440px]",
-        )}
-      >
-        <LogTimelineList
-          containerRef={containerRef}
-          entriesCount={entries.length}
-          pendingCount={pendingEntries.length}
-          dayGroups={dayGroups}
-          sortOrder={sortOrder}
-          density={density}
-          fullscreen={fullscreen}
-          hasActiveFilters={hasActiveFilters}
-          search={search}
-          selectedKey={selectedKey}
-          copiedKey={copiedKey}
-          onScroll={handleScroll}
-          onFlushPending={flushPendingEntries}
-          onSelectEntry={handleSelectEntry}
-          onCopyEntry={handleCopyEntry}
-        />
-
-        {/* 桌面端右侧常驻证据检视台 */}
-        {isDesktop && selectedEntry && selectedVm && selectedKey && (
-          <aside
+      {isAudit && auditChannel ? (
+        <div className="hg-inset-group p-3 sm:p-4">
+          {auditChannel.renderBody()}
+        </div>
+      ) : (
+        <>
+          {/* 主工作区：按天分组的活动时间线 + 桌面端右侧证据检视台 */}
+          <div
             className={cn(
-              "hg-inset-group hidden min-h-0 flex-col overflow-hidden lg:flex",
-              fullscreen ? "h-full" : "h-[calc(100vh-328px)] min-h-[380px]",
+              "grid min-h-0 flex-1 grid-cols-1 gap-3",
+              selectedEntry && "lg:grid-cols-[minmax(0,1fr)_390px] xl:grid-cols-[minmax(0,1fr)_440px]",
             )}
           >
-            <EvidenceInspectorBody
-              entry={selectedEntry}
-              vm={selectedVm}
-              rowKey={selectedKey}
+            <LogTimelineList
+              containerRef={containerRef}
+              entriesCount={entries.length}
+              pendingCount={pendingEntries.length}
+              dayGroups={dayGroups}
+              sortOrder={sortOrder}
+              density={density}
+              fullscreen={fullscreen}
+              hasActiveFilters={hasActiveFilters}
               search={search}
-              rawJsonOpen={rawJsonOpenKey === selectedKey}
+              selectedKey={selectedKey}
               copiedKey={copiedKey}
-              hasPrev={selectedIndex > 0}
-              hasNext={selectedIndex >= 0 && selectedIndex < renderedEntries.length - 1}
-              onPrev={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex - 1]))}
-              onNext={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex + 1]))}
-              onClose={() => setSelectedKey(null)}
-              onToggleRawJson={() =>
-                setRawJsonOpenKey(prev => (prev === selectedKey ? null : selectedKey))
-              }
-              onSearchValue={val => applyInstantSearch(val)}
-              onCopy={(k, v) => void handleCopy(k, v)}
+              onScroll={handleScroll}
+              onFlushPending={flushPendingEntries}
+              onSelectEntry={handleSelectEntry}
+              onCopyEntry={handleCopyEntry}
             />
-          </aside>
-        )}
-      </div>
 
-      {/* 移动端证据检视弹窗 */}
-      <Dialog
-        open={Boolean(selectedEntry && !isDesktop)}
-        onOpenChange={open => {
-          if (!open) setSelectedKey(null)
-        }}
-      >
-        <DialogContent hideClose className="flex max-h-[85dvh] max-w-lg flex-col overflow-hidden p-0 lg:hidden">
-          {selectedEntry && selectedVm && selectedKey && (
-            <EvidenceInspectorBody
-              entry={selectedEntry}
-              vm={selectedVm}
-              rowKey={selectedKey}
-              search={search}
-              rawJsonOpen={rawJsonOpenKey === selectedKey}
-              copiedKey={copiedKey}
-              hasPrev={selectedIndex > 0}
-              hasNext={selectedIndex >= 0 && selectedIndex < renderedEntries.length - 1}
-              onPrev={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex - 1]))}
-              onNext={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex + 1]))}
-              onClose={() => setSelectedKey(null)}
-              onToggleRawJson={() =>
-                setRawJsonOpenKey(prev => (prev === selectedKey ? null : selectedKey))
-              }
-              onSearchValue={val => {
-                applyInstantSearch(val)
-                setSelectedKey(null)
-              }}
-              onCopy={(k, v) => void handleCopy(k, v)}
-            />
-          )}
-        </DialogContent>
-      </Dialog>
+            {/* 桌面端右侧常驻证据检视台 */}
+            {isDesktop && selectedEntry && selectedVm && selectedKey && (
+              <aside
+                className={cn(
+                  "hg-inset-group hidden min-h-0 flex-col overflow-hidden lg:flex",
+                  fullscreen ? "h-full" : "h-[calc(100vh-328px)] min-h-[380px]",
+                )}
+              >
+                <EvidenceInspectorBody
+                  entry={selectedEntry}
+                  vm={selectedVm}
+                  rowKey={selectedKey}
+                  search={search}
+                  rawJsonOpen={rawJsonOpenKey === selectedKey}
+                  copiedKey={copiedKey}
+                  hasPrev={selectedIndex > 0}
+                  hasNext={selectedIndex >= 0 && selectedIndex < renderedEntries.length - 1}
+                  onPrev={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex - 1]))}
+                  onNext={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex + 1]))}
+                  onClose={() => setSelectedKey(null)}
+                  onToggleRawJson={() =>
+                    setRawJsonOpenKey(prev => (prev === selectedKey ? null : selectedKey))
+                  }
+                  onSearchValue={val => applyInstantSearch(val)}
+                  onCopy={(k, v) => void handleCopy(k, v)}
+                />
+              </aside>
+            )}
+          </div>
 
-      {/* 底栏：条数范围与分页 */}
-      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-x-2 tabular-nums">
-          {total > 0 ? (
-            <span>
-              第 {rangeStart.toLocaleString()} - {rangeEnd.toLocaleString()} 条，共 {total.toLocaleString()} 条
-            </span>
-          ) : (
-            <span>共 0 条记录</span>
-          )}
-          {search && <span className="opacity-75">· 搜索范围近 {searchDays} 天</span>}
-          {selectedEntry && (
-            <span className="hidden opacity-65 lg:inline">· 键盘 ↑ / ↓ 切换条目，Esc 关闭检视台</span>
-          )}
-        </div>
+          {/* 移动端证据检视弹窗 */}
+          <Dialog
+            open={Boolean(selectedEntry && !isDesktop)}
+            onOpenChange={open => {
+              if (!open) setSelectedKey(null)
+            }}
+          >
+            <DialogContent hideClose className="flex max-h-[85dvh] max-w-lg flex-col overflow-hidden p-0 lg:hidden">
+              {selectedEntry && selectedVm && selectedKey && (
+                <EvidenceInspectorBody
+                  entry={selectedEntry}
+                  vm={selectedVm}
+                  rowKey={selectedKey}
+                  search={search}
+                  rawJsonOpen={rawJsonOpenKey === selectedKey}
+                  copiedKey={copiedKey}
+                  hasPrev={selectedIndex > 0}
+                  hasNext={selectedIndex >= 0 && selectedIndex < renderedEntries.length - 1}
+                  onPrev={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex - 1]))}
+                  onNext={() => setSelectedKey(entryRowKey(renderedEntries[selectedIndex + 1]))}
+                  onClose={() => setSelectedKey(null)}
+                  onToggleRawJson={() =>
+                    setRawJsonOpenKey(prev => (prev === selectedKey ? null : selectedKey))
+                  }
+                  onSearchValue={val => {
+                    applyInstantSearch(val)
+                    setSelectedKey(null)
+                  }}
+                  onCopy={(k, v) => void handleCopy(k, v)}
+                />
+              )}
+            </DialogContent>
+          </Dialog>
 
-        {totalPages > 1 && (
-          <Pagination
-            page={page}
-            totalPages={totalPages}
-            totalItems={total}
-            onPageChange={navigateToPage}
-            showFirst
-          />
-        )}
-      </div>
+          {/* 底栏：条数范围与分页 */}
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-2 tabular-nums">
+              {total > 0 ? (
+                <span>
+                  第 {rangeStart.toLocaleString()} - {rangeEnd.toLocaleString()} 条，共 {total.toLocaleString()} 条
+                </span>
+              ) : (
+                <span>共 0 条记录</span>
+              )}
+              {search && <span className="opacity-75">· 搜索范围近 {searchDays} 天</span>}
+              {selectedEntry && (
+                <span className="hidden opacity-65 lg:inline">· 键盘 ↑ / ↓ 切换条目，Esc 关闭检视台</span>
+              )}
+            </div>
+
+            {totalPages > 1 && (
+              <Pagination
+                page={page}
+                totalPages={totalPages}
+                totalItems={total}
+                onPageChange={navigateToPage}
+                showFirst
+              />
+            )}
+          </div>
+        </>
+      )}
 
       <LogToolsDialog
         open={toolsDialogOpen}
@@ -377,6 +423,7 @@ export default function LogsPage({ embedded = false }: { embedded?: boolean } = 
         density={density}
         debug115Enabled={debug115Enabled}
         exporting={exporting}
+        hostLogExport={hostLogExport}
         onOpenChange={setToolsDialogOpen}
         onChangeSortOrder={next => {
           setSortOrder(next)

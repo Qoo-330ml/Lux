@@ -814,7 +814,7 @@ describe("AdminOperationsPage", () => {
       await vi.waitFor(() => expect(cancelMetadata).toHaveBeenCalledWith("metadata-job-1"));
     });
 
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    await openLogsTab("管理审计");
     expect(container.textContent).toContain("开始整库元数据匹配");
     expect(container.textContent).not.toContain("METADATA_REIDENTIFY_STARTED");
   });
@@ -1360,7 +1360,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(retryStrm).toHaveBeenCalledWith("strm-job-failed"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    await openLogsTab("管理审计");
     expect(container.textContent).toContain("开始 STRM 媒体信息扫描");
   });
 
@@ -1426,7 +1426,11 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    expect(container.querySelectorAll('button[role="tab"]')).toHaveLength(3);
+    expect(container.querySelector(".lux-operations-summary")).not.toBeNull();
+
+    await openLogsTab("管理审计");
+    expect(container.querySelector(".lux-operations-summary")).toBeNull();
     expect(container.querySelector(".lux-operations-log-copy p")?.textContent).toContain("媒体库 · 电影库");
     expect(container.querySelector(".lux-operations-log-copy p")?.textContent).not.toContain("library-1");
 
@@ -1474,7 +1478,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    await openLogsTab("管理审计");
     const rows = [...container.querySelectorAll<HTMLElement>(".lux-operations-log-row")];
     expect(rows[0].querySelector("strong")?.textContent).toBe("开始播放");
     expect(rows[0].querySelector(".lux-operations-log-copy p")?.textContent).toContain("媒体条目");
@@ -1506,15 +1510,29 @@ describe("AdminOperationsPage", () => {
       value: vi.fn(),
     });
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-    renderPage();
+    renderPage(["/admin/jobs?tab=hex-logs"]);
 
+    await vi.waitFor(
+      async () => {
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(container.querySelector<HTMLButtonElement>('button[aria-label="工具与导出"]')).not.toBeNull();
+      },
+      { timeout: 3000 },
+    );
+    expect(container.querySelector(".lux-operations-summary")).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.getAttribute("aria-selected")).toBe("true");
+
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="工具与导出"]')?.click());
     await act(async () => {
-      await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
+      await vi.waitFor(() =>
+        expect(document.body.querySelector<HTMLInputElement>('input[aria-label="日志起始日期"]')).not.toBeNull(),
+      );
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
-    const from = container.querySelector<HTMLInputElement>('input[aria-label="日志起始日期"]');
-    const to = container.querySelector<HTMLInputElement>('input[aria-label="日志结束日期"]');
-    const exportButton = container.querySelector<HTMLButtonElement>('button[aria-label="导出日志 ZIP"]');
+    const from = document.body.querySelector<HTMLInputElement>('input[aria-label="日志起始日期"]');
+    const to = document.body.querySelector<HTMLInputElement>('input[aria-label="日志结束日期"]');
+    const exportButton = document.body.querySelector<HTMLButtonElement>('button[aria-label="导出日志 ZIP"]');
     expect(from).not.toBeNull();
     expect(to).not.toBeNull();
     expect(exportButton).not.toBeNull();
@@ -1523,7 +1541,7 @@ describe("AdminOperationsPage", () => {
       exportButton?.click();
       await vi.waitFor(() => expect(exportLogs).toHaveBeenCalledWith(from?.value, to?.value));
     });
-    expect(container.textContent).toContain("日志已导出");
+    expect(document.body.textContent).toContain("日志已导出");
 
     act(() => {
       const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -1531,7 +1549,7 @@ describe("AdminOperationsPage", () => {
       from?.dispatchEvent(new Event("input", { bubbles: true }));
       from?.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    expect(container.querySelector<HTMLButtonElement>('button[aria-label="导出日志文件"]')).not.toBeNull();
+    expect(document.body.querySelector<HTMLButtonElement>('button[aria-label="导出日志文件"]')).not.toBeNull();
   });
 
   it("edits an existing registered task without exposing a task creation form", async () => {
@@ -1906,12 +1924,12 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    await openLogsTab("管理审计");
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("编辑元数据"));
     });
 
-    const searchInput = container.querySelector<HTMLInputElement>('.lux-operations-log-toolbar input[type="search"]');
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="搜索系统日志"]');
     expect(searchInput).not.toBeNull();
     for (const [query, expected, hidden] of [
       ["编辑元数据", "沙丘 2", "客厅 Apple TV"],
@@ -2085,8 +2103,10 @@ describe("AdminOperationsPage", () => {
     expect(kpiValue("正在运行")).toBe("1");
     expect(kpiValue("失败记录")).toBe("1");
 
-    // Switch to Logs tab: global KPI summary cards must remain 1 and 1 (never 0)
+    // Switch to Logs tab: KPI summary cards hide to give logs full height, and returning to task tabs keeps KPIs 1 and 1
     act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    expect(container.querySelector(".lux-operations-summary")).toBeNull();
+    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(1)')?.click());
     expect(kpiValue("正在运行")).toBe("1");
     expect(kpiValue("失败记录")).toBe("1");
   });
@@ -2163,7 +2183,27 @@ describe("AdminOperationsPage", () => {
     expect(container.textContent).not.toContain("Cron 保存失败");
   });
 
-  function renderPage() {
+  async function openLogsTab(channelLabel?: string) {
+    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
+    await vi.waitFor(
+      async () => {
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(container.querySelector<HTMLButtonElement>('button[aria-label="工具与导出"]')).not.toBeNull();
+      },
+      { timeout: 3000 },
+    );
+    if (channelLabel) {
+      const channelButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+        button.textContent?.includes(channelLabel),
+      );
+      expect(channelButton).toBeDefined();
+      act(() => channelButton?.click());
+    }
+  }
+
+  function renderPage(initialEntries?: string[]) {
     container = document.createElement("div");
     document.body.append(container);
     if (!vi.isMockFunction(api.adminLibraries)) {
@@ -2196,7 +2236,7 @@ describe("AdminOperationsPage", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter>
+          <MemoryRouter initialEntries={initialEntries}>
             <AdminOperationsPage />
           </MemoryRouter>
         </QueryClientProvider>,

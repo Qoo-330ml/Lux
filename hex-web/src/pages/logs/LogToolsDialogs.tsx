@@ -1,4 +1,4 @@
-import { Bug, FileJson, ScrollText, Sparkles, Trash2 } from "lucide-react"
+import { Bug, CalendarDays, Download, FileJson, ScrollText, Sparkles, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -12,12 +12,24 @@ import { SegmentedControl } from "@/components/ui/segmented-control"
 import { Switch } from "@/components/ui/switch"
 import type { LogDensity, LogSortOrder } from "../logsView"
 
+export interface HostLogExportConfig {
+  from: string
+  to: string
+  exporting: boolean
+  error: string
+  success: boolean
+  onFromChange: (value: string) => void
+  onToChange: (value: string) => void
+  onExport: () => void
+}
+
 interface LogToolsDialogProps {
   open: boolean
   sortOrder: LogSortOrder
   density: LogDensity
   debug115Enabled: boolean
   exporting: boolean
+  hostLogExport?: HostLogExportConfig
   onOpenChange: (open: boolean) => void
   onChangeSortOrder: (next: LogSortOrder) => void
   onChangeDensity: (next: LogDensity) => void
@@ -32,6 +44,7 @@ export function LogToolsDialog({
   density,
   debug115Enabled,
   exporting,
+  hostLogExport,
   onOpenChange,
   onChangeSortOrder,
   onChangeDensity,
@@ -39,6 +52,8 @@ export function LogToolsDialog({
   onExport,
   onRequestClear,
 }: LogToolsDialogProps) {
+  const hostSingleDay = hostLogExport ? hostLogExport.from === hostLogExport.to : false
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
@@ -106,16 +121,75 @@ export function LogToolsDialog({
             </div>
           </div>
 
+          {/* Lux 服务端按 UTC 日期导出运行日志（仅融合模式） */}
+          {hostLogExport && (
+            <div className="space-y-2.5 rounded-2xl border border-border/75 bg-secondary/30 p-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+                <CalendarDays className="h-3.5 w-3.5" />
+                服务端运行日志（UTC）
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                单日下载原始 .log，跨日自动打包 ZIP，最多选择 31 天。
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1 text-[11px] text-muted-foreground">
+                  <span>起始日期</span>
+                  <input
+                    aria-label="日志起始日期"
+                    type="date"
+                    value={hostLogExport.from}
+                    onChange={e => hostLogExport.onFromChange(e.target.value)}
+                    className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs text-foreground"
+                  />
+                </label>
+                <label className="space-y-1 text-[11px] text-muted-foreground">
+                  <span>结束日期</span>
+                  <input
+                    aria-label="日志结束日期"
+                    type="date"
+                    value={hostLogExport.to}
+                    onChange={e => hostLogExport.onToChange(e.target.value)}
+                    className="h-8 w-full rounded-lg border border-input bg-background px-2 text-xs text-foreground"
+                  />
+                </label>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 flex-1 text-[11px]">
+                  {hostLogExport.error ? (
+                    <span className="text-destructive" role="alert">
+                      {hostLogExport.error}
+                    </span>
+                  ) : hostLogExport.success ? (
+                    <span className="text-success" role="status">
+                      日志已导出。
+                    </span>
+                  ) : null}
+                </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  type="button"
+                  aria-label={hostSingleDay ? "导出日志文件" : "导出日志 ZIP"}
+                  onClick={hostLogExport.onExport}
+                  disabled={hostLogExport.exporting}
+                >
+                  <Download className="mr-1.5 h-3.5 w-3.5" />
+                  {hostLogExport.exporting ? "准备中…" : hostSingleDay ? "导出日志文件" : "导出日志 ZIP"}
+                </Button>
+              </div>
+            </div>
+          )}
+
           {/* 导出与维护 */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex items-center gap-1.5">
               <Button variant="outline" size="xs" onClick={() => onExport("text")} disabled={exporting}>
                 <ScrollText className="mr-1.5 h-3.5 w-3.5" />
-                导出 .log
+                {hostLogExport ? "活动快照 .log" : "导出 .log"}
               </Button>
               <Button variant="outline" size="xs" onClick={() => onExport("json")} disabled={exporting}>
                 <FileJson className="mr-1.5 h-3.5 w-3.5" />
-                导出 .json
+                {hostLogExport ? "活动快照 .json" : "导出 .json"}
               </Button>
             </div>
 

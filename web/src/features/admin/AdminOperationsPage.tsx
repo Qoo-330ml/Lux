@@ -6,7 +6,8 @@ import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import { RegisteredPlansWorkbench } from "./RegisteredPlansWorkbench";
 import { useAdminRealtimeConnectionState } from "./useAdminEvents";
-import { LogsSection } from "./operations/AuditLogsSection";
+import { AuditLogsList } from "./operations/AuditLogsSection";
+import type { ActiveLogChannelId, AuditLogLevel } from "@/pages/logs/LogFilterHeader";
 
 const AdminHexLogsPanel = lazy(() =>
   import("../hex/AdminHexLogsPanel").then(({ AdminHexLogsPanel }) => ({ default: AdminHexLogsPanel })),
@@ -44,17 +45,14 @@ export function AdminOperationsPage() {
     ? false
     : queryRefreshIntervals.adminJobs;
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTabState] = useState<OperationsTab>(() => {
-    const raw = searchParams.get("tab");
-    if (raw === "runs" || raw === "logs" || raw === "hex-logs") return raw;
-    return "registered";
-  });
+  const [tab, setTabState] = useState<OperationsTab>(() => resolveOperationsTab(searchParams.get("tab")));
   useEffect(() => {
     const raw = searchParams.get("tab");
     if (raw === "runs" || raw === "logs" || raw === "hex-logs" || raw === "registered") {
-      setTabState(raw);
+      setTabState(resolveOperationsTab(raw));
     }
   }, [searchParams]);
+  const initialLogChannel = resolveLogChannel(searchParams.get("channel"));
   const setTab = (next: OperationsTab) => {
     setTabState(next);
     const nextParams = new URLSearchParams(searchParams);
@@ -84,7 +82,7 @@ export function AdminOperationsPage() {
     });
     return () => window.cancelAnimationFrame(raf);
   }, [tab]);
-  const [logLevel, setLogLevel] = useState("");
+  const [logLevel, setLogLevel] = useState<AuditLogLevel>("");
   const [logSearch, setLogSearch] = useState("");
   const [logExportFrom, setLogExportFrom] = useState(() => defaultLogDateRange().from);
   const [logExportTo, setLogExportTo] = useState(() => defaultLogDateRange().to);
@@ -362,18 +360,19 @@ export function AdminOperationsPage() {
       {runtimeError ? <p className="lux-error-copy" role="alert">部分运行记录加载失败：{runtimeError.message}</p> : null}
       {logs.error ? <p className="lux-error-copy" role="alert">系统日志加载失败：{logs.error.message}</p> : null}
 
-      <section className="lux-operations-summary" aria-label="任务概览">
-        <OperationsStat label="已注册任务" value={usingPlans ? registeredPlanTotal : tasks.data?.total ?? registeredTasks.length} detail="系统与插件提供" icon={<ClipboardList size={18} />} />
-        <OperationsStat label="已启用" value={enabledCount} detail="已配置执行计划" icon={<CheckCircle2 size={18} />} />
-        <OperationsStat label="正在运行" value={runningCount} detail="实时运行记录" icon={<RefreshCw size={18} />} />
-        <OperationsStat label="失败记录" value={failedCount} detail="需要关注" icon={<AlertTriangle size={18} />} tone={failedCount ? "warn" : "default"} />
-      </section>
+      {tab !== "logs" ? (
+        <section className="lux-operations-summary" aria-label="任务概览">
+          <OperationsStat label="已注册任务" value={usingPlans ? registeredPlanTotal : tasks.data?.total ?? registeredTasks.length} detail="系统与插件提供" icon={<ClipboardList size={18} />} />
+          <OperationsStat label="已启用" value={enabledCount} detail="已配置执行计划" icon={<CheckCircle2 size={18} />} />
+          <OperationsStat label="正在运行" value={runningCount} detail="实时运行记录" icon={<RefreshCw size={18} />} />
+          <OperationsStat label="失败记录" value={failedCount} detail="需要关注" icon={<AlertTriangle size={18} />} tone={failedCount ? "warn" : "default"} />
+        </section>
+      ) : null}
 
       <nav ref={tabsRef} className="lux-operations-tabs" aria-label="任务与日志分区" role="tablist">
         <OperationsTabButton active={tab === "registered"} onClick={() => setTab("registered")} label="已注册任务" count={usingPlans ? registeredPlanTotal : tasks.data?.total ?? 0} />
         <OperationsTabButton active={tab === "runs"} onClick={() => setTab("runs")} label="运行记录" count={allJobItems.length} />
-        <OperationsTabButton active={tab === "logs"} onClick={() => setTab("logs")} label="系统日志" count={logItems.length} />
-        <OperationsTabButton active={tab === "hex-logs"} onClick={() => setTab("hex-logs")} label="云盘与管线日志" />
+        <OperationsTabButton active={tab === "logs"} onClick={() => setTab("logs")} label="日志" />
       </nav>
 
       {tab === "registered" ? (
@@ -420,30 +419,55 @@ export function AdminOperationsPage() {
         </>
       ) : null}
       {tab === "logs" ? (
-        logsLoading ? <AdminOperationsState label="正在读取系统日志…" /> : <LogsSection
-          logs={logItems}
-          libraryNames={libraryNames}
-          level={logLevel}
-          search={logSearch}
-          onLevelChange={setLogLevel}
-          onSearchChange={setLogSearch}
-          exportFrom={logExportFrom}
-          exportTo={logExportTo}
-          onExportFromChange={setLogExportFrom}
-          onExportToChange={setLogExportTo}
-          onExport={() => void exportLogs()}
-          exporting={logExporting}
-          exportError={logExportError}
-          exportSuccess={logExportSuccess}
-        />
-      ) : null}
-      {tab === "hex-logs" ? (
-        <Suspense fallback={<AdminOperationsState label="正在读取云盘与管线日志…" />}>
-          <AdminHexLogsPanel />
+        <Suspense fallback={<AdminOperationsState label="正在读取日志…" />}>
+          <AdminHexLogsPanel
+            initialChannel={initialLogChannel}
+            auditChannel={{
+              total: logItems.length,
+              search: logSearch,
+              level: logLevel,
+              onSearchChange: setLogSearch,
+              onLevelChange: setLogLevel,
+              renderBody: () =>
+                logsLoading
+                  ? <AdminOperationsState label="正在读取管理审计日志…" />
+                  : <AuditLogsList logs={logItems} libraryNames={libraryNames} />,
+            }}
+            hostLogExport={{
+              from: logExportFrom,
+              to: logExportTo,
+              exporting: logExporting,
+              error: logExportError,
+              success: logExportSuccess,
+              onFromChange: setLogExportFrom,
+              onToChange: setLogExportTo,
+              onExport: () => void exportLogs(),
+            }}
+          />
         </Suspense>
       ) : null}
     </div>
   );
+}
+
+function resolveOperationsTab(raw: string | null): OperationsTab {
+  if (raw === "runs") return "runs";
+  if (raw === "logs" || raw === "hex-logs") return "logs";
+  return "registered";
+}
+
+function resolveLogChannel(raw: string | null): ActiveLogChannelId {
+  switch (raw) {
+    case "pipeline":
+    case "subscription":
+    case "emby":
+    case "storage":
+    case "system":
+    case "audit":
+      return raw;
+    default:
+      return "all";
+  }
 }
 
 function OperationsStat({ label, value, detail, icon, tone = "default" }: { label: string; value: number; detail: string; icon: ReactNode; tone?: "default" | "warn" }) {

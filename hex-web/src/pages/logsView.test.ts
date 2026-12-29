@@ -9,6 +9,7 @@ import {
   formatLogTimestamp,
   formatShortPathFlow,
   getCategoryStyle,
+  getLogDomainChannels,
   groupEntriesByDay,
   normalizeCategory,
   normalizeLogLevel,
@@ -168,6 +169,19 @@ test("resolveChannelCategoryQuery maps domain channels and sub-category override
   assert.equal(resolveChannelCategoryQuery("pipeline", ""), "organizer,strm,upload,download,file")
   assert.equal(resolveChannelCategoryQuery("pipeline", "STRM"), "strm")
   assert.equal(resolveChannelCategoryQuery("storage", ""), "115,hexpool")
+  assert.equal(resolveChannelCategoryQuery("emby", ""), "emby,playback,ban,user")
+  assert.equal(resolveChannelCategoryQuery("emby", "", true), "playback,ban,user")
+  assert.equal(resolveChannelCategoryQuery("system", "", true), "system,cron,proxy,wechatwork")
+})
+
+test("getLogDomainChannels hides standalone caddy and emby categories only in embedded Lux mode", () => {
+  const standalone = getLogDomainChannels(false)
+  const embedded = getLogDomainChannels(true)
+  assert.ok(standalone.find(ch => ch.id === "emby")?.categories.includes("emby"))
+  assert.ok(standalone.find(ch => ch.id === "system")?.categories.includes("caddy"))
+  assert.equal(embedded.find(ch => ch.id === "emby")?.categories.includes("emby"), false)
+  assert.equal(embedded.find(ch => ch.id === "system")?.categories.includes("caddy"), false)
+  assert.deepEqual(embedded.find(ch => ch.id === "emby")?.categories, ["playback", "ban", "user"])
 })
 
 test("groupEntriesByDay clusters consecutive logs by local calendar day with friendly labels", () => {
