@@ -8,6 +8,7 @@ pub(in crate::application::scanner) struct FileBatchWalker {
     current: Option<(PathBuf, fs::ReadDir, Option<HashSet<OsString>>)>,
     include_sidecars: bool,
     canonical_root: PathBuf,
+    ignore_extra_dirs_under_root: Option<PathBuf>,
     regular_files_cache: Option<DirectoryRegularFilesCache>,
 }
 
@@ -40,6 +41,7 @@ impl FileBatchWalker {
             current: None,
             include_sidecars: false,
             canonical_root: Self::canonical_root(root).await,
+            ignore_extra_dirs_under_root: None,
             regular_files_cache: None,
         }
     }
@@ -50,8 +52,17 @@ impl FileBatchWalker {
             current: None,
             include_sidecars: true,
             canonical_root: Self::canonical_root(root).await,
+            ignore_extra_dirs_under_root: None,
             regular_files_cache: None,
         }
+    }
+
+    pub(in crate::application::scanner) fn ignoring_extra_directories(
+        mut self,
+        library_root: PathBuf,
+    ) -> Self {
+        self.ignore_extra_dirs_under_root = Some(library_root);
+        self
     }
 
     pub(in crate::application::scanner) fn with_regular_files_cache(
@@ -122,7 +133,17 @@ impl FileBatchWalker {
                                 files.push(path);
                             }
                         } else if file_type.is_dir() {
-                            self.directories.push(path);
+                            let is_ignored_extra = self
+                                .ignore_extra_dirs_under_root
+                                .as_deref()
+                                .and_then(|library_root| path.strip_prefix(library_root).ok())
+                                .and_then(Path::to_str)
+                                .is_some_and(|relative_dir| {
+                                    is_ignored_extra_relative_directory("SERIES", relative_dir)
+                                });
+                            if !is_ignored_extra {
+                                self.directories.push(path);
+                            }
                         }
                     }
                     Ok(None) => finished_directory = true,

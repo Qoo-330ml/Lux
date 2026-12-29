@@ -234,7 +234,9 @@ impl LibraryScanner {
             {
                 continue;
             }
-            let mut walker = FileBatchWalker::new(&root_path).await;
+            let mut walker = FileBatchWalker::new(&root_path)
+                .await
+                .ignoring_extra_directories(root_path.clone());
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
                 report.merge(
                     self.scan_movie_file_batch(
@@ -282,7 +284,9 @@ impl LibraryScanner {
             {
                 continue;
             }
-            let mut walker = FileBatchWalker::new(&root_path).await;
+            let mut walker = FileBatchWalker::new(&root_path)
+                .await
+                .ignoring_extra_directories(root_path.clone());
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
                 let relative_paths = relative_paths_under_root(&root_path, &files)?;
                 let existing_entries = self
@@ -416,7 +420,9 @@ impl LibraryScanner {
             {
                 continue;
             }
-            let mut walker = FileBatchWalker::new(&root_path).await;
+            let mut walker = FileBatchWalker::new(&root_path)
+                .await
+                .ignoring_extra_directories(root_path.clone());
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
                 let relative_paths = relative_paths_under_root(&root_path, &files)?;
                 let existing_entries = self

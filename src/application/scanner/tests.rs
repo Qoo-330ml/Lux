@@ -4031,3 +4031,224 @@ async fn merged_series_single_item_and_chained_merge_scans_avoid_duplicate_seaso
     );
     Ok(())
 }
+
+#[test]
+fn extra_directory_filter_ignores_nested_extras_and_preserves_real_titles() {
+    use super::names::{is_ignored_extra_relative_directory, is_ignored_extra_relative_file};
+
+    for dir in [
+        "video/每日更新/tv/欧美剧/绿灯军团 (2026)/extras",
+        "Movie/Extras",
+        "Movie/Featurettes",
+        "Show/Trailers",
+        "Show/Behind the Scenes",
+        "Show/Deleted Scenes",
+        "Show/Interviews",
+        "Show/Scenes",
+        "Show/Shorts",
+        "Show/Sample",
+        "Show/Samples",
+        "Show/Extras/nested",
+        "Show\\extras\\sub",
+    ] {
+        assert!(
+            is_ignored_extra_relative_directory("SERIES", dir),
+            "expected '{dir}' to be ignored"
+        );
+    }
+
+    assert!(is_ignored_extra_relative_file(
+        "SERIES",
+        "video/每日更新/tv/欧美剧/绿灯军团 (2026)/extras/绿灯军团 - S01E01 - 先导片.mkv"
+    ));
+    assert!(is_ignored_extra_relative_file(
+        "MOVIE",
+        "Movie/Extras/behind.the.scenes.mkv"
+    ));
+
+    // Top-level directories, year/provider-tagged real titles, and HOMEVIDEOS remain visible.
+    for dir in [
+        "Extras",
+        "extras",
+        "video/每日更新/tv/欧美剧/Extras (2005)",
+        "video/每日更新/tv/欧美剧/Extras (2005)/Season 01",
+        "video/每日更新/tv/欧美剧/Extras {tmdb-2996}/Season 01",
+        "video/每日更新/tv/欧美剧/绿灯军团 (2026)/Season 01",
+        "video/每日更新/tv/欧美剧/绿灯军团 (2026)/Specials",
+    ] {
+        assert!(
+            !is_ignored_extra_relative_directory("SERIES", dir),
+            "expected '{dir}' to stay visible"
+        );
+    }
+    assert!(!is_ignored_extra_relative_file(
+        "SERIES",
+        "Extras/Season 01/Extras.S01E01.mkv"
+    ));
+    assert!(!is_ignored_extra_relative_file(
+        "HOMEVIDEOS",
+        "Trip/extras/clip.mkv"
+    ));
+    assert!(!is_ignored_extra_relative_directory(
+        "HOMEVIDEOS",
+        "Trip/extras"
+    ));
+}
+
+#[tokio::test]
+async fn series_batch_and_manifest_scans_skip_extras_and_auto_clean_stale_entries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        application::libraries::LibraryService, config::Config, library::LibraryKind,
+        storage::Database,
+    };
+
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let root = temp_dir.path().join("media");
+    let show_base = root.join("video/每日更新/tv/欧美剧/绿灯军团 (2026)");
+    let extras_dir = show_base.join("extras");
+    let season_dir = show_base.join("Season 01");
+    let real_extras_show_dir = root.join("video/每日更新/tv/欧美剧/Extras (2005)/Season 01");
+    tokio::fs::create_dir_all(&extras_dir).await?;
+    tokio::fs::create_dir_all(&season_dir).await?;
+    tokio::fs::create_dir_all(&real_extras_show_dir).await?;
+
+    let extra_rel = "video/每日更新/tv/欧美剧/绿灯军团 (2026)/extras/绿灯军团 - S01E01 - 先导片 - 2160p - WEB-DL - Dolby Vision - HEVC - DDP Atmos 5.1 - ZZH.mkv";
+    let main_rel =
+        "video/每日更新/tv/欧美剧/绿灯军团 (2026)/Season 01/绿灯军团 - S01E01 - Pilot.mkv";
+    let real_show_rel = "video/每日更新/tv/欧美剧/Extras (2005)/Season 01/Extras - S01E01.mkv";
+    tokio::fs::write(root.join(extra_rel), b"extra-pilot").await?;
+    tokio::fs::write(root.join(main_rel), b"main-pilot").await?;
+    tokio::fs::write(root.join(real_show_rel), b"real-extras-show").await?;
+
+    let database = Database::connect(&config).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("剧集", LibraryKind::Series, false)
+        .await?;
+    let root_record = libraries
+        .add_root(library.id, root.to_str().ok_or("non-utf8 root")?)
+        .await?
+        .root;
+
+    // 1. Batch scan must skip nested `extras/` while keeping `Extras (2005)`.
+    let scanner = LibraryScanner::new(database.clone());
+    scanner.scan_series_library(library.id).await?;
+
+    let library_id_text = library.id.to_string();
+    let root_id_text = root_record.id.to_string();
+    let active_series = |db: Database| {
+        let library_id_text = library_id_text.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<i64>)>(
+                "SELECT title, production_year FROM media_items
+                 WHERE library_id = ? AND item_type = 'SERIES' AND removed_at IS NULL
+                 ORDER BY title",
+            )
+            .bind(&library_id_text)
+            .fetch_all(db.pool())
+            .await
+        }
+    };
+    assert_eq!(
+        active_series(database.clone()).await?,
+        vec![
+            ("Extras".to_owned(), Some(2005)),
+            ("绿灯军团".to_owned(), Some(2026)),
+        ]
+    );
+
+    // 2. Seed a previously misidentified `extras` series (simulating pre-fix DB state) while the
+    //    file still exists on disk.
+    let stale_series_id = "stale-extras-series";
+    let stale_season_id = "stale-extras-season";
+    let stale_episode_id = "stale-extras-episode";
+    let stale_fs_id = "stale-extras-fs";
+    let stale_source_id = "stale-extras-source";
+    sqlx::query(
+        "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identity_key, identification_status)
+         VALUES (?, ?, 'SERIES', '临时演员', '临时演员', ?, 'ONLINE_CONFIRMED')",
+    )
+    .bind(stale_series_id)
+    .bind(&library_id_text)
+    .bind(format!("series:{root_id_text}:video/每日更新/tv/欧美剧/绿灯军团 (2026)/extras"))
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_items (id, library_id, item_type, parent_id, series_id, season_number, title, sort_title, identity_key, identification_status)
+         VALUES (?, ?, 'SEASON', ?, ?, 1, 'Season 01', 'season 01', ?, 'PENDING')",
+    )
+    .bind(stale_season_id)
+    .bind(&library_id_text)
+    .bind(stale_series_id)
+    .bind(stale_series_id)
+    .bind(format!("series:{root_id_text}:video/每日更新/tv/欧美剧/绿灯军团 (2026)/extras:season:1"))
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_items (id, library_id, item_type, parent_id, series_id, season_number, episode_number, title, sort_title, identity_key, identification_status)
+         VALUES (?, ?, 'EPISODE', ?, ?, 1, 1, '先导片', '先导片', ?, 'PENDING')",
+    )
+    .bind(stale_episode_id)
+    .bind(&library_id_text)
+    .bind(stale_season_id)
+    .bind(stale_series_id)
+    .bind(format!("episode:{root_id_text}:video/每日更新/tv/欧美剧/绿灯军团 (2026)/extras:season:1:episode:1:edition:standard"))
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO filesystem_entries (id, library_root_id, relative_path, entry_kind, size, modified_at, fingerprint, last_seen_generation, is_missing)
+         VALUES (?, ?, ?, 'FILE', 11, 1700000000, X'0102', 'old-gen', 0)",
+    )
+    .bind(stale_fs_id)
+    .bind(&root_id_text)
+    .bind(extra_rel)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_sources (id, item_id, filesystem_entry_id, source_kind, container, size, is_default, probe_status)
+         VALUES (?, ?, ?, 'LOCAL_FILE', 'mkv', 11, 1, 'PENDING')",
+    )
+    .bind(stale_source_id)
+    .bind(stale_episode_id)
+    .bind(stale_fs_id)
+    .execute(database.pool())
+    .await?;
+
+    // 3. Running a full manifest scan must auto-clean the stale extras entry even though the file
+    //    is still present on disk, while keeping both real series active.
+    let scan_jobs = ScanJobService::new(database.clone());
+    let job = scan_jobs.create_movie_scan_job(library.id).await?;
+    scan_jobs.run_to_completion(&job.id, 100, None).await?;
+
+    let stale_missing: i64 =
+        sqlx::query_scalar("SELECT is_missing FROM filesystem_entries WHERE id = ?")
+            .bind(stale_fs_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(stale_missing, 1);
+
+    let stale_removed_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_items
+         WHERE id IN (?, ?, ?) AND removed_at IS NOT NULL",
+    )
+    .bind(stale_series_id)
+    .bind(stale_season_id)
+    .bind(stale_episode_id)
+    .fetch_one(database.pool())
+    .await?;
+    assert_eq!(stale_removed_count, 3);
+
+    assert_eq!(
+        active_series(database.clone()).await?,
+        vec![
+            ("Extras".to_owned(), Some(2005)),
+            ("绿灯军团".to_owned(), Some(2026)),
+        ]
+    );
+    Ok(())
+}

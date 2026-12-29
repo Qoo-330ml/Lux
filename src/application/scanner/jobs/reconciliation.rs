@@ -111,6 +111,7 @@ impl ScanJobService {
     async fn discover_reconciliation_directory_batches(
         &self,
         job_id: &str,
+        library_kind: &str,
         root: &StoredLibraryRoot,
         relative_directory: &str,
         cancellation: &AtomicBool,
@@ -170,7 +171,9 @@ impl ScanJobService {
                 .ok_or(ScannerError::NonUtf8Path)?
                 .to_owned();
             if file_type.is_dir() {
-                directories.push(relative_path);
+                if !is_ignored_extra_relative_directory(library_kind, &relative_path) {
+                    directories.push(relative_path);
+                }
             } else {
                 media_files.push(relative_path);
             }
@@ -219,6 +222,10 @@ impl ScanJobService {
         cancellation: &AtomicBool,
         stream_files_during_discovery: bool,
     ) -> Result<ScanBatchReport, ScanJobError> {
+        let library = self.database.find_library(&job.library_id).await?;
+        let library_kind = library
+            .as_ref()
+            .map_or("MOVIE", |library| library.kind.as_str());
         let limit = i64::try_from(batch_size.min(DISCOVERY_BATCH_SIZE)).unwrap_or(i64::MAX);
         let directories = self
             .database
@@ -257,6 +264,7 @@ impl ScanJobService {
             match self
                 .discover_reconciliation_directory_batches(
                     &job.id,
+                    library_kind,
                     &root,
                     &directory.relative_path,
                     cancellation,
@@ -390,7 +398,9 @@ impl ScanJobService {
                     completed: false,
                 });
             }
-            return self.finish_reconciliation_file_batch(job, &roots).await;
+            return self
+                .finish_reconciliation_file_batch(job, library_kind, &roots)
+                .await;
         }
         if library_kind == "MOVIE" {
             return self
@@ -1170,6 +1180,7 @@ impl ScanJobService {
     async fn finish_reconciliation_file_batch(
         &self,
         job: &StoredScanJob,
+        library_kind: &str,
         roots: &[StoredLibraryRoot],
     ) -> Result<ScanBatchReport, ScanJobError> {
         let mut removed_count = 0_usize;
@@ -1202,6 +1213,10 @@ impl ScanJobService {
                 };
                 let mut confirmed_missing_paths = Vec::with_capacity(missing_paths.len());
                 for relative_path in &missing_paths {
+                    if is_ignored_extra_relative_file(library_kind, relative_path) {
+                        confirmed_missing_paths.push(relative_path.clone());
+                        continue;
+                    }
                     let path = Path::new(&root.canonical_path).join(relative_path);
                     match fs::metadata(&path).await {
                         Ok(metadata) if metadata.is_file() => {}

@@ -300,10 +300,16 @@ impl ScanJobService {
             cancellation,
         };
         if metadata.is_dir() {
+            if is_ignored_extra_relative_directory(library_kind, &path.relative_path) {
+                return Ok(IncrementalPathOutcome::Processed { created_items: 0 });
+            }
             let mut created_items = 0_usize;
             let mut walker = FileBatchWalker::new_with_sidecars(&media_path)
                 .await
                 .with_regular_files_cache(regular_files_cache.clone());
+            if library_kind != "HOMEVIDEOS" {
+                walker = walker.ignoring_extra_directories(root_path.to_owned());
+            }
             while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
                 if cancellation.load(Ordering::Acquire) {
                     return Ok(IncrementalPathOutcome::Processed { created_items });
@@ -319,6 +325,11 @@ impl ScanJobService {
                 );
             }
             Ok(IncrementalPathOutcome::Processed { created_items })
+        } else if is_ignored_extra_relative_file(library_kind, &path.relative_path) {
+            self.database
+                .mark_filesystem_entry_missing_by_path(&root.id, &path.relative_path)
+                .await?;
+            Ok(IncrementalPathOutcome::Processed { created_items: 0 })
         } else if is_supported_movie_file(&media_path) {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(IncrementalPathOutcome::Processed { created_items: 0 });

@@ -59,6 +59,22 @@ enum DirectoryInitialRead {
     },
 }
 
+fn filter_ignored_extra_directories(
+    library_kind: &str,
+    child_directories: &mut Vec<String>,
+    observations: &mut Vec<NewScanManifestEntry>,
+) {
+    if library_kind == "HOMEVIDEOS" || (child_directories.is_empty() && observations.is_empty()) {
+        return;
+    }
+    child_directories
+        .retain(|relative| !is_ignored_extra_relative_directory(library_kind, relative));
+    observations.retain(|entry| {
+        entry.entry_kind != "DIRECTORY"
+            || !is_ignored_extra_relative_directory(library_kind, &entry.relative_path)
+    });
+}
+
 fn validate_manifest_relative_directory(relative_directory: &str) -> Result<(), ScannerError> {
     let relative = Path::new(relative_directory);
     if relative.is_absolute()
@@ -592,6 +608,11 @@ impl ScanJobService {
             let mut observations = batch.entries;
             self.record_symlink_observations(context.job_id, &observations);
             self.filter_visited_directories(context.job_id, &observations, &mut child_directories);
+            filter_ignored_extra_directories(
+                context.library_kind,
+                &mut child_directories,
+                &mut observations,
+            );
             result
                 .child_directories
                 .extend(child_directories.iter().cloned());
@@ -1308,6 +1329,11 @@ impl ScanJobService {
                 let mut entries = batch.entries;
                 self.record_symlink_observations(context.job_id, &entries);
                 self.filter_visited_directories(context.job_id, &entries, &mut child_directories);
+                filter_ignored_extra_directories(
+                    context.library_kind,
+                    &mut child_directories,
+                    &mut entries,
+                );
                 result
                     .child_directories
                     .extend(child_directories.iter().cloned());
