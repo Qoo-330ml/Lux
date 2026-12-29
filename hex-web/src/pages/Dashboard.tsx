@@ -522,7 +522,7 @@ export default function DashboardPage() {
               前往配置 ›
             </Link>
           </div>
-        ) : !embyMonitor.enabled ? (
+        ) : !embyMonitor?.enabled ? (
           <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13.5px] text-muted-foreground">
             <span>播放会话监控未启用</span>
             <Link to="/emby?tab=settings" className="shrink-0 font-medium text-primary hover:underline">

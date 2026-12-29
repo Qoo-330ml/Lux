@@ -107,7 +107,7 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
         }
         onOpenDetail(sub.id)
       }}
-      className={cn("group flex flex-col cursor-pointer", deferred && "hg-cv-card")}
+      className={cn("group flex min-w-0 flex-col cursor-pointer", deferred && "hg-cv-card")}
     >
       {/* Pure 2:3 Apple Podcasts Artwork — ZERO Corner Stickers, ZERO Dark Bottom Scrim */}
       <div
@@ -125,9 +125,9 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
           />
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-secondary p-4 text-center text-muted-foreground">
-            {sub.kind === "movie" ? <Film className="h-7 w-7 opacity-60" /> : <Tv className="h-7 w-7 opacity-60" />}
-            <span className="line-clamp-3 break-words text-xs font-semibold text-foreground/80">{sub.title}</span>
+          <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 sm:gap-2 bg-secondary p-2.5 sm:p-4 text-center text-muted-foreground">
+            {sub.kind === "movie" ? <Film className="h-6 w-6 sm:h-7 sm:w-7 opacity-60" /> : <Tv className="h-6 w-6 sm:h-7 sm:w-7 opacity-60" />}
+            <span className="line-clamp-3 break-words text-[11px] sm:text-xs font-semibold text-foreground/80">{sub.title}</span>
           </div>
         )}
 
@@ -176,11 +176,11 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
       </div>
 
       {/* Clean Metadata Underneath Poster — Never Clipped, Always Legible */}
-      <div className="mt-2 min-w-0 space-y-1">
+      <div className="mt-1.5 sm:mt-2 min-w-0 space-y-1">
         <h3 className="line-clamp-2 break-words text-[12px] sm:text-[13px] font-semibold leading-[1.3] tracking-[-0.015em] text-foreground" title={sub.title}>
           {sub.title}
         </h3>
-        <div className="flex items-center justify-between gap-1 text-[10.5px] sm:text-[11px] text-muted-foreground tabular-nums">
+        <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] text-muted-foreground tabular-nums">
           <span className="inline-flex min-w-0 items-center gap-1">
             <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", stMeta.dotClass)} />
             <span className="truncate">
@@ -495,7 +495,7 @@ const SubscriptionCardsGrid = memo(function SubscriptionCardsGrid({
 
   if (viewMode === "poster") {
     return (
-      <div className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3 sm:gap-x-3.5 sm:gap-y-5 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
+      <div className="grid grid-cols-3 gap-x-2.5 gap-y-3.5 sm:grid-cols-4 sm:gap-x-3.5 sm:gap-y-5 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
         {subscriptions.map((sub, index) => (
           <SubscriptionPosterItem
             key={sub.id}
