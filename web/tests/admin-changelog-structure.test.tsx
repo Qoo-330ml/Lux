@@ -71,9 +71,12 @@ describe("AdminChangelogPage timeline structure", () => {
 
   it("summarizes the latest release in the header and the release count in the intro", () => {
     const latest = changelogReleases[0];
+    const currentVersion = latest.version.includes("~")
+      ? (latest.version.split("~").at(-1) ?? latest.version)
+      : latest.version;
     const current = container.querySelector(".lux-changelog-current");
-    expect(current?.getAttribute("aria-label")).toBe(`当前版本 ${latest.version}`);
-    expect(current?.querySelector("strong")?.textContent).toBe(`v${latest.version}`);
+    expect(current?.getAttribute("aria-label")).toBe(`当前版本 ${currentVersion}`);
+    expect(current?.querySelector("strong")?.textContent).toBe(`v${currentVersion}`);
     expect(current?.querySelector("small")?.textContent).toBe(latest.date);
 
     expect(container.querySelector(".lux-changelog-header h1")?.textContent).toBe("更新日志");
@@ -89,17 +92,38 @@ describe("AdminChangelogPage timeline structure", () => {
   });
 });
 
+function parseSemver(version: string): number[] {
+  const parts = version.split(".").map(Number);
+  expect(parts).toHaveLength(3);
+  parts.forEach((part) => expect(Number.isInteger(part) && part >= 0).toBe(true));
+  return parts;
+}
+
+function compareSemver(a: number[], b: number[]): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
 describe("changelogReleases data", () => {
   it("lists releases in strictly descending semantic version order", () => {
-    const parts = changelogReleases.map((release) => release.version.split(".").map(Number));
-    parts.forEach((part) => expect(part).toHaveLength(3));
-    for (let index = 1; index < parts.length; index += 1) {
-      const previous = parts[index - 1];
-      const current = parts[index];
-      const isDescending = previous[0] > current[0]
-        || (previous[0] === current[0] && previous[1] > current[1])
-        || (previous[0] === current[0] && previous[1] === current[1] && previous[2] > current[2]);
-      expect(isDescending, `${previous.join(".")} should sort before ${current.join(".")}`).toBe(true);
+    const endpoints = changelogReleases.map((release) => {
+      const bounds = release.version.split("~");
+      expect(bounds.length === 1 || bounds.length === 2).toBe(true);
+      if (bounds.length === 2) {
+        const start = parseSemver(bounds[0]);
+        const end = parseSemver(bounds[1]);
+        expect(compareSemver(start, end)).toBeLessThanOrEqual(0);
+        return end;
+      }
+      return parseSemver(bounds[0]);
+    });
+    for (let index = 1; index < endpoints.length; index += 1) {
+      expect(
+        compareSemver(endpoints[index - 1], endpoints[index]) > 0,
+        `${endpoints[index - 1].join(".")} should sort before ${endpoints[index].join(".")}`,
+      ).toBe(true);
     }
     expect(new Set(changelogReleases.map((release) => release.version)).size).toBe(changelogReleases.length);
   });

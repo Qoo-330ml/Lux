@@ -4,6 +4,9 @@ import { ChangelogReleaseCard } from "./ChangelogReleaseCard";
 
 export function AdminChangelogPage() {
   const latestRelease = changelogReleases[0];
+  const currentVersion = latestRelease.version.includes("~")
+    ? (latestRelease.version.split("~").at(-1) ?? latestRelease.version)
+    : latestRelease.version;
 
   return (
     <div className="lux-admin-page lux-changelog-page">
@@ -14,16 +17,16 @@ export function AdminChangelogPage() {
           <h1>更新日志</h1>
           <p>每个版本改了什么，都记在这里。</p>
         </div>
-        <div className="lux-changelog-current" aria-label={`当前版本 ${latestRelease.version}`}>
+        <div className="lux-changelog-current" aria-label={`当前版本 ${currentVersion}`}>
           <span>当前版本</span>
-          <strong>v{latestRelease.version}</strong>
+          <strong>v{currentVersion}</strong>
           <small>{latestRelease.date}</small>
         </div>
       </header>
 
       <div className="lux-changelog-intro">
         <div className="lux-changelog-intro-line" aria-hidden="true"><GitBranch size={16} /></div>
-        <p>从 <strong>0.1.0</strong> 开始，按版本倒序整理项目主要的用户可见变化，条目按 git-cz 类型标注。</p>
+        <p>从 <strong>0.0.1~1.0.0</strong> 起步，按版本倒序整理项目主要的用户可见变化，条目按 git-cz 类型标注。</p>
         <span>{changelogReleases.length} 个版本</span>
       </div>
 

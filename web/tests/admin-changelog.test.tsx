@@ -37,10 +37,10 @@ describe("AdminChangelogPage", () => {
 
     expect(container.querySelector("h1")?.textContent).toBe("更新日志");
     expect(container.querySelectorAll(".lux-changelog-release")).not.toHaveLength(0);
-    expect(container.textContent).toContain("0.2.0");
-    expect(container.textContent).toContain("0.1.0");
-    expect(container.textContent).toContain("自动标记已看的阈值不再是全局一个值");
-    expect(container.textContent).toContain("Rust 模块化单体服务");
+    expect(container.textContent).toContain("v1.0.0");
+    expect(container.textContent).toContain("0.0.1~1.0.0");
+    expect(container.textContent).toContain("迈入 1.0.0 时代");
+    expect(container.textContent).toContain("Rust 媒体库原型");
   });
 });
 
