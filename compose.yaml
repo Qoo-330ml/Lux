@@ -1,6 +1,6 @@
 services:
   lux:
-    image: pdzhou/lux:latest
+    image: pdzhou/lux:ffmpeg
     container_name: lux
     user: "0:0"
     mem_limit: ${LUX_MEMORY_LIMIT:-2g}

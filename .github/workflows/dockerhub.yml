@@ -1,18 +1,19 @@
-name: Docker Hub image
+name: Docker Hub image (ffmpeg)
 
 on:
   push:
     branches:
-      - main
+      - ffmpeg
   pull_request:
     branches:
-      - main
+      - ffmpeg
+  workflow_dispatch:
 
 # A push can be delivered more than once. Serialize registry writes for the
 # same ref so concurrent runs cannot overwrite architecture tags while a
 # manifest is being assembled.
 concurrency:
-  group: dockerhub-${{ github.ref }}
+  group: dockerhub-ffmpeg-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -28,7 +29,10 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.arch }} image
+    name: Build ffmpeg ${{ matrix.arch }} image
+    if: >-
+      github.ref == 'refs/heads/ffmpeg' ||
+      (github.event_name == 'pull_request' && github.base_ref == 'ffmpeg')
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +55,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Expose ACTIONS_RESULTS_URL / ACTIONS_CACHE_URL / ACTIONS_RUNTIME_TOKEN to
+      # subsequent bash steps so `docker buildx build/bake --cache-{from,to} type=gha`
+      # actually reads and writes the GitHub Actions cache instead of silently skipping it.
+      - name: Expose GitHub Actions runtime for Buildx GHA cache
+        uses: crazy-max/ghaction-github-runtime@v4
+
       - name: Log in to Docker Hub
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -68,7 +78,7 @@ jobs:
             suffix=-${{ matrix.arch }}
           tags: |
             type=ref,event=pr
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=ffmpeg,enable=${{ github.ref == 'refs/heads/ffmpeg' }}
 
       - name: Resolve immutable runtime image
         id: runtime
@@ -190,11 +200,12 @@ jobs:
           docker buildx bake "${bake_args[@]}" app
 
   manifest:
-    name: Merge Docker Hub manifest
+    name: Merge Docker Hub ffmpeg manifest
     needs: build
     if: >-
       !cancelled() &&
       github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/ffmpeg' &&
       needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -218,7 +229,7 @@ jobs:
         with:
           images: docker.io/${{ env.IMAGE_NAMESPACE }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=ffmpeg,enable=${{ github.ref == 'refs/heads/ffmpeg' }}
 
       - name: Merge architecture manifests
         shell: bash
@@ -259,11 +270,11 @@ jobs:
           fi
 
   notify:
-    name: Notify Telegram after main publish
+    name: Notify Telegram after ffmpeg publish
     needs: manifest
     if: >-
       !cancelled() &&
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/ffmpeg' &&
       github.event_name != 'pull_request' &&
       needs.manifest.result == 'success'
     runs-on: ubuntu-latest
@@ -281,7 +292,7 @@ jobs:
       - name: Send Telegram release notification
         if: env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
         env:
-          IMAGE_REF: docker.io/${{ env.IMAGE_NAMESPACE }}/${{ env.IMAGE_NAME }}:latest
+          IMAGE_REF: docker.io/${{ env.IMAGE_NAMESPACE }}/${{ env.IMAGE_NAME }}:ffmpeg
           REPOSITORY: ${{ github.repository }}
           REVISION: ${{ github.sha }}
         shell: bash
@@ -300,7 +311,7 @@ jobs:
           repository = os.environ["REPOSITORY"]
           revision = os.environ["REVISION"]
           message = (
-              f"🚀 Lux v{version} 已发布\n"
+              f"🚀 Lux v{version} (ffmpeg) 已发布\n"
               f"Docker Hub：{os.environ['IMAGE_REF']}\n"
               f"提交：https://github.com/{repository}/commit/{revision}"
           )
