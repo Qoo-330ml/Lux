@@ -3244,7 +3244,7 @@ dependencies = [
 
 [[package]]
 name = "luxd"
-version = "0.8.3"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "argon2",
