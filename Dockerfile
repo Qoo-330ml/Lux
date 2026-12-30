@@ -11,6 +11,35 @@ RUN corepack enable \
 COPY web ./
 RUN pnpm build
 
+FROM rust:1.94-bookworm AS bundled-plugins
+
+ARG TARGETARCH
+ARG BUNDLED_TMDB_VERSION=0.1.14
+ARG BUNDLED_TMDB_SHA256_AMD64=549363f591cf4618a9b79a3c9d3e4a3c31ae9abfe3a83b462fc50df424458443
+ARG BUNDLED_TMDB_SHA256_ARM64=7a73456f22c5a586c3735138390a7dc962c30c1b72f9b04210afac79c72c732e
+
+# Fetch and SHA256-verify the pre-installed TMDb metadata scraper archive once per version
+# so fresh instances install it offline during initial setup.
+RUN set -eux; \
+    arch="${TARGETARCH:-}"; \
+    if [ -z "${arch}" ]; then \
+      case "$(uname -m)" in \
+        x86_64) arch="amd64" ;; \
+        aarch64|arm64) arch="arm64" ;; \
+        *) echo "unsupported host arch: $(uname -m)" >&2; exit 1 ;; \
+      esac; \
+    fi; \
+    case "${arch}" in \
+      amd64) plugin_arch="x86_64"; expected_sha256="${BUNDLED_TMDB_SHA256_AMD64}" ;; \
+      arm64) plugin_arch="aarch64"; expected_sha256="${BUNDLED_TMDB_SHA256_ARM64}" ;; \
+      *) echo "unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /out-bundled-plugins; \
+    archive="org.lux.tmdb-${BUNDLED_TMDB_VERSION}-linux-${plugin_arch}.zip"; \
+    curl -fsSL --retry 3 --retry-delay 2 \
+      "https://github.com/Qoo-330ml/Lux-plugins/releases/download/org.lux.tmdb/${archive}" \
+      -o "/out-bundled-plugins/${archive}"; \
+    echo "${expected_sha256}  /out-bundled-plugins/${archive}" | sha256sum -c -
 FROM rust:1.94-bookworm AS builder
 
 WORKDIR /src
@@ -65,12 +94,14 @@ LABEL org.opencontainers.image.title="Lux" \
 
 COPY --from=builder /src/target/release/luxd /usr/local/bin/luxd
 COPY --from=builder /src/assets/fonts/SmileySans-LICENSE.txt /usr/share/doc/lux/SmileySans-LICENSE.txt
+COPY --from=bundled-plugins /out-bundled-plugins /usr/local/share/lux/bundled-plugins
 COPY --from=web-builder /src/web/dist /usr/local/share/lux/web
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 ENV LUX_HTTP_ADDR=0.0.0.0:8097 \
     LUX_CONFIG_DIR=/config \
     LUX_WEB_DIR=/usr/local/share/lux/web \
+    LUX_BUNDLED_PLUGINS_DIR=/usr/local/share/lux/bundled-plugins \
     LUX_SCAN_CONCURRENCY=4 \
     LUX_FFMPEG_CONCURRENCY=2 \
     MALLOC_ARENA_MAX=2 \

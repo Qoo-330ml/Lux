@@ -248,6 +248,164 @@ impl PluginService {
         })
     }
 
+    /// Installs and enables the bundled TMDb metadata scraper plugin if available.
+    ///
+    /// Intended to be called once when a fresh Lux instance completes initial setup so new
+    /// installations get TMDb scraping out of the box without network access, while existing
+    /// installations (or users who later uninstall TMDb) are never forced to reinstall it.
+    pub async fn install_bundled_default_tmdb(&self) -> Result<bool, PluginServiceError> {
+        self.install_bundled_plugin(TMDB_PLUGIN_ID).await
+    }
+
+    /// Installs a pre-packaged plugin archive from the configured bundled plugins directory into
+    /// `{config_dir}/plugins` and marks it installed in the database.
+    ///
+    /// Returns `Ok(true)` when the plugin is installed and enabled after the call, or `Ok(false)`
+    /// when no matching valid bundled archive is present (or the plugin remains disabled).
+    pub async fn install_bundled_plugin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<bool, PluginServiceError> {
+        let plugin_id = plugin_id.trim();
+        if plugin_id.is_empty() {
+            return Ok(false);
+        }
+        if self.catalog_snapshot().await.get(plugin_id).is_none() {
+            let candidates = find_bundled_plugin_archives(&self.bundled_plugins_dir, plugin_id)
+                .await
+                .map_err(PluginServiceError::ConfigIo)?;
+            let mut staged = false;
+            for archive_path in candidates {
+                match self.stage_bundled_archive(plugin_id, &archive_path).await {
+                    Ok(true) => {
+                        staged = true;
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::warn!(
+                            plugin_id,
+                            path = %archive_path.display(),
+                            %error,
+                            "skipping invalid bundled plugin archive"
+                        );
+                    }
+                }
+            }
+            if !staged {
+                return Ok(false);
+            }
+        }
+        let current_catalog = self.catalog_snapshot().await;
+        let Some(plugin) = current_catalog.get(plugin_id) else {
+            return Ok(false);
+        };
+        if let Some(enabled) = self.database.plugin_installation_status(plugin_id).await? {
+            return Ok(enabled);
+        }
+        let requires_host_api_approval = !plugin.manifest.permissions.host_api.is_empty();
+        let initial_enabled = if requires_host_api_approval {
+            self.database
+                .install_plugin_with_enabled(plugin_id, false)
+                .await?;
+            false
+        } else {
+            self.database.install_plugin(plugin_id).await?;
+            true
+        };
+        self.invalidate_installation_cache(Some(plugin_id)).await;
+        self.invalidate_scraper_client_cache();
+        self.provider_cache.clear_provider(plugin_id).await;
+        if initial_enabled && is_login_background_plugin(plugin) {
+            self.request_login_background_refresh();
+        }
+        if is_media_probe_plugin(plugin) {
+            self.sync_media_info_scheduled_task().await?;
+        } else if is_chapter_detector_plugin(plugin) {
+            self.sync_chapter_detection_scheduled_tasks().await?;
+        }
+        self.sync_manifest_scheduled_tasks().await?;
+        Ok(initial_enabled)
+    }
+
+    async fn stage_bundled_archive(
+        &self,
+        plugin_id: &str,
+        archive_path: &Path,
+    ) -> Result<bool, PluginServiceError> {
+        let plugin_dir = self.config_dir.join("plugins");
+        fs::create_dir_all(&plugin_dir)
+            .await
+            .map_err(PluginServiceError::ConfigIo)?;
+        let validation_dir = self
+            .config_dir
+            .join(format!(".lux-plugin-validation-{}", Uuid::now_v7()));
+        fs::create_dir_all(&validation_dir)
+            .await
+            .map_err(PluginServiceError::ConfigIo)?;
+        let validation_archive = validation_dir.join("package.zip");
+        if let Err(error) = fs::copy(archive_path, &validation_archive).await {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::ConfigIo(error));
+        }
+        let validation_catalog = match discover_plugin_catalog(validation_dir.clone(), None).await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&validation_dir).await;
+                return Err(error);
+            }
+        };
+        let Some(validated_plugin) = validation_catalog.get(plugin_id) else {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Ok(false);
+        };
+        let version = validated_plugin.manifest.version.clone();
+        let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
+        if self.catalog.read().await.get(plugin_id).is_some() {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Ok(true);
+        }
+        let destination = plugin_dir.join(format!("{plugin_id}-{version}.zip"));
+        let staged_destination =
+            plugin_dir.join(format!(".lux-plugin-install-{}.zip", Uuid::now_v7()));
+        if let Err(error) = fs::rename(&validation_archive, &staged_destination).await {
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::ConfigIo(error));
+        }
+        if let Err(error) = fs::rename(&staged_destination, &destination).await {
+            let _ = fs::remove_file(&staged_destination).await;
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::ConfigIo(error));
+        }
+        let catalog = match discover_plugin_catalog(
+            plugin_dir.clone(),
+            Some((plugin_id.to_owned(), version.clone())),
+        )
+        .await
+        {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                let _ = fs::remove_file(&destination).await;
+                let _ = fs::remove_dir_all(&validation_dir).await;
+                return Err(error);
+            }
+        };
+        if !catalog
+            .get(plugin_id)
+            .is_some_and(|plugin| plugin.manifest.version == version)
+        {
+            let _ = fs::remove_file(&destination).await;
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
+        }
+        let _ = fs::remove_dir_all(&validation_dir).await;
+        *self.catalog.write().await = Arc::new(catalog);
+        self.invalidate_all_runtime_caches().await;
+        self.invalidate_scraper_client_cache();
+        self.provider_cache.clear_provider(plugin_id).await;
+        Ok(true)
+    }
+
     pub async fn uninstall(&self, plugin_id: &str) -> Result<(), PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
@@ -1153,4 +1311,38 @@ pub(super) async fn remove_file_if_present(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+async fn find_bundled_plugin_archives(
+    bundled_dir: &Path,
+    plugin_id: &str,
+) -> io::Result<Vec<PathBuf>> {
+    let mut entries = match fs::read_dir(bundled_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let exact_name = format!("{plugin_id}.zip");
+    let prefix = format!("{plugin_id}-");
+    let mut candidates = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let matches_plugin = file_name == exact_name
+            || (file_name.starts_with(&prefix)
+                && path.extension().is_some_and(|ext| ext == "zip"));
+        if matches_plugin {
+            candidates.push(path);
+        }
+    }
+    candidates.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
+    Ok(candidates)
 }

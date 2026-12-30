@@ -597,9 +597,36 @@ pub(in super::super) async fn setup_complete(
         .await
     {
         Ok(user) => {
+            let default_tmdb_ready = match state.plugins().install_bundled_default_tmdb().await {
+                Ok(ready) => {
+                    if ready {
+                        tracing::info!(
+                            plugin_id = crate::application::plugins::TMDB_PLUGIN_ID,
+                            "installed bundled default TMDb scraper plugin for new setup"
+                        );
+                    }
+                    ready
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        plugin_id = crate::application::plugins::TMDB_PLUGIN_ID,
+                        %error,
+                        "failed to install bundled default TMDb scraper plugin during setup"
+                    );
+                    false
+                }
+            };
             let library_json_value = match (request.first_library, setup_kind) {
                 (Some(first_library), Some(kind)) => {
-                    match setup_first_library(&state, &headers, first_library, kind).await {
+                    match setup_first_library(
+                        &state,
+                        &headers,
+                        first_library,
+                        kind,
+                        default_tmdb_ready,
+                    )
+                    .await
+                    {
                         Ok(library) => library,
                         Err(response) => {
                             // The administrator is stored, so setup can never run again: ask for the
@@ -659,14 +686,17 @@ pub(super) async fn setup_first_library(
     headers: &HeaderMap,
     first_library: SetupFirstLibraryRequest,
     kind: LibraryKind,
+    default_tmdb_ready: bool,
 ) -> Result<Option<serde_json::Value>, Box<Response>> {
     let libraries = state.libraries();
+    let default_scraper_id = (default_tmdb_ready && kind.supports_scrapers())
+        .then_some(crate::application::plugins::TMDB_PLUGIN_ID);
     let library = match libraries
         .create_library_with_scraper(
             &first_library.name,
             kind,
             first_library.realtime_watch_enabled,
-            None,
+            default_scraper_id,
             true,
         )
         .await
