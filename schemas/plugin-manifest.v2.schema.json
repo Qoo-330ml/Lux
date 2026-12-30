@@ -20,7 +20,7 @@
     },
     "capabilities": {
       "default": [],
-      "description": "Declared capabilities (e.g. events.subscribe, tasks.run, or domain slot capabilities).",
+      "description": "Declared capabilities (e.g. events.subscribe, tasks.run, ui.panel, or domain slot capabilities).",
       "items": {
         "minLength": 1,
         "type": "string"
@@ -235,7 +235,9 @@
               "sidecar.danmaku.write",
               "metadata.chapters.write",
               "metadata.ratings.write",
-              "task.progress"
+              "task.progress",
+              "strm.write",
+              "metadata.read"
             ],
             "type": "string"
           },
@@ -444,6 +446,32 @@
         "login_background"
       ],
       "type": "string"
+    },
+    "uiPanel": {
+      "additionalProperties": false,
+      "description": "Optional admin workbench panel metadata for apiVersion >= 3 uds-http plugins declaring ui.panel.",
+      "properties": {
+        "entryPath": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
     },
     "version": {
       "maxLength": 64,

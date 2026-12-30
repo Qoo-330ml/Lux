@@ -15,10 +15,11 @@ use lux_plugin_protocol::{
     ALL_HOST_API_PERMISSIONS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
     HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_DELETE_METHOD,
     HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD,
-    HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_MARK_PLAYED_METHOD,
+    HOST_METADATA_SEARCH_METHOD, HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_MARK_PLAYED_METHOD,
     HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
     HOST_RPC_NOT_ENABLED_CODE, HOST_SIDECAR_WRITE_DANMAKU_METHOD,
-    HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD, PLUGIN_API_VERSION_V2,
+    HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_STRM_DELETE_METHOD, HOST_STRM_TRIGGER_SCAN_METHOD,
+    HOST_STRM_UPSERT_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD, PLUGIN_API_VERSION_V2,
     PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PluginHealthRpcResult,
     PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginRequest, PluginResponse,
     PluginShutdownRpcResult, PluginWireMessage, required_host_api_permission,
@@ -675,6 +676,52 @@ impl MockHostSession {
             HOST_TASK_REPORT_PROGRESS_METHOD => {
                 PluginResponse::ok(request.id, json!({ "accepted": true }))
             }
+            HOST_STRM_UPSERT_METHOD => {
+                let relative_path = request
+                    .params
+                    .get("relativePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Movie/demo.strm");
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "relativePath": relative_path,
+                        "bytesWritten": 42,
+                        "created": true
+                    }),
+                )
+            }
+            HOST_STRM_DELETE_METHOD => PluginResponse::ok(
+                request.id,
+                json!({
+                    "ok": true,
+                    "deleted": true,
+                    "prunedDirs": 0
+                }),
+            ),
+            HOST_STRM_TRIGGER_SCAN_METHOD => {
+                let count = request
+                    .params
+                    .get("relativePaths")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                PluginResponse::ok(
+                    request.id,
+                    json!({
+                        "ok": true,
+                        "queuedPaths": count,
+                        "jobId": "job-mock-1"
+                    }),
+                )
+            }
+            HOST_METADATA_SEARCH_METHOD => PluginResponse::ok(
+                request.id,
+                json!({
+                    "items": []
+                }),
+            ),
             _ => PluginResponse::error(request.id, "METHOD_NOT_FOUND", "unknown host RPC method"),
         }
     }

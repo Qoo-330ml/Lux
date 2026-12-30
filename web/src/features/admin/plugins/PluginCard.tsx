@@ -1,4 +1,4 @@
-import { CheckCircle2, Download, PackageOpen, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
+import { CheckCircle2, Download, LayoutPanelTop, PackageOpen, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AdminPlugin } from "../../../lib/api/types";
@@ -8,6 +8,7 @@ import { pluginCategoryLabel, pluginEditionBadge } from "./configHelpers";
 import { PluginConfigForm } from "./PluginConfigForm";
 import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
 import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
+import { PluginWorkbenchDialog } from "./PluginWorkbenchDialog";
 
 let pluginDialogScrollLockCount = 0;
 let savedPluginDialogBodyOverflow: string | null = null;
@@ -49,17 +50,21 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   const [permissionSubmitting, setPermissionSubmitting] = useState(false);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const uninstallCancelRef = useRef<HTMLButtonElement>(null);
   const configTriggerRef = useRef<HTMLButtonElement>(null);
   const uninstallTriggerRef = useRef<HTMLButtonElement>(null);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
+  const workbenchTriggerRef = useRef<HTMLButtonElement>(null);
   const enableSwitchRef = useRef<HTMLButtonElement>(null);
   const isIncompatible = !plugin.installed && (plugin.compatible === false || plugin.unavailableReason === "INCOMPATIBLE_EDITION");
   const editionBadge = pluginEditionBadge(plugin.compatibleEditions);
   const isEmbyMigration = plugin.capabilities?.includes("migration.emby") === true;
   const isNotification = plugin.category.trim().toUpperCase() === "NOTIFICATION" || plugin.capabilities?.includes("notification.send") === true;
   const canConfigure = plugin.installed && plugin.configurable && !isNotification && plugin.configFields.length > 0;
+  const hasUiPanel = plugin.hasUiPanel === true || plugin.capabilities?.includes("ui.panel") === true;
+  const canOpenWorkbench = plugin.installed && plugin.enabled && hasUiPanel;
   const configDialogOpen = open && canConfigure;
   const approvalSubmitting = toggling || permissionSubmitting;
   const toggleBlockedByProvider = plugin.unavailableReason === "OTHER_IP_LOCATION_PLUGIN_INSTALLED";
@@ -84,16 +89,27 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
     setDiagnosticsOpen(false);
     diagnosticsTriggerRef.current?.focus();
   }, []);
+  const closeWorkbenchDialog = useCallback(() => {
+    setWorkbenchOpen(false);
+    workbenchTriggerRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     if (!plugin.installed || uninstalling) {
       setOpen(false);
       setDiagnosticsOpen(false);
+      setWorkbenchOpen(false);
       setPermissionDialogOpen(false);
       setPermissionSubmitting(false);
       setPermissionError(null);
     }
   }, [plugin.installed, uninstalling]);
+
+  useEffect(() => {
+    if (!canOpenWorkbench) {
+      setWorkbenchOpen(false);
+    }
+  }, [canOpenWorkbench]);
 
   useEffect(() => {
     if (!configDialogOpen) return;
@@ -141,6 +157,12 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
     return () => unlockPluginDialogBodyScroll();
   }, [diagnosticsOpen, plugin.installed]);
 
+  useEffect(() => {
+    if (!workbenchOpen || !canOpenWorkbench) return;
+    lockPluginDialogBodyScroll();
+    return () => unlockPluginDialogBodyScroll();
+  }, [workbenchOpen, canOpenWorkbench]);
+
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
   return (
@@ -183,6 +205,17 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
               <span className="lux-admin-plugin-enable-switch-track" aria-hidden="true"><span /></span>
               <span>{plugin.enabled ? "已启用" : "已禁用"}</span>
             </button>
+            {canOpenWorkbench ? (
+              <button
+                ref={workbenchTriggerRef}
+                className="lux-admin-plugin-config-button"
+                type="button"
+                aria-label={`打开 ${plugin.name} 工作台`}
+                onClick={() => setWorkbenchOpen(true)}
+              >
+                <LayoutPanelTop size={14} /> 工作台
+              </button>
+            ) : null}
             <button ref={diagnosticsTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
             <button ref={uninstallTriggerRef} className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button>
           </>
@@ -223,7 +256,7 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
             </div>
             <div className="lux-admin-plugin-dialog-actions">
               <LuxButton tone="secondary" ref={uninstallCancelRef} type="button" onClick={closeUninstallDialog}>取消</LuxButton>
-              <LuxButton tone="danger" className="lux-admin-plugin-uninstall-confirm" type="button" aria-label={`确认卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => { setUninstallDialogOpen(false); setOpen(false); setDiagnosticsOpen(false); setPermissionDialogOpen(false); setPermissionError(null); onUninstall(); }}>{uninstalling ? "卸载中…" : "确认卸载"}</LuxButton>
+              <LuxButton tone="danger" className="lux-admin-plugin-uninstall-confirm" type="button" aria-label={`确认卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => { setUninstallDialogOpen(false); setOpen(false); setDiagnosticsOpen(false); setWorkbenchOpen(false); setPermissionDialogOpen(false); setPermissionError(null); onUninstall(); }}>{uninstalling ? "卸载中…" : "确认卸载"}</LuxButton>
             </div>
           </section>
         </div>,
@@ -262,6 +295,13 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
         <PluginDiagnosticsDialog
           plugin={plugin}
           onClose={closeDiagnosticsDialog}
+        />,
+        portalTarget,
+      ) : null}
+      {workbenchOpen && canOpenWorkbench && portalTarget ? createPortal(
+        <PluginWorkbenchDialog
+          plugin={plugin}
+          onClose={closeWorkbenchDialog}
         />,
         portalTarget,
       ) : null}

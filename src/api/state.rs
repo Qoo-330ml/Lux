@@ -847,6 +847,14 @@ impl AppState {
                 None => service,
             }
         };
+        plugins.set_host_scan_trigger(Some(Arc::new(
+            crate::application::plugins::host_api::ScanJobHostStrmTrigger::new(scan_jobs.clone()),
+        )));
+        plugins.set_host_metadata_searcher(Some(Arc::new(
+            crate::application::plugins::host_api::ScraperHostMetadataSearcher::new(
+                plugins.clone(),
+            ),
+        )));
         let danmaku = DanmakuService::new(database.clone())
             .with_plugins(plugins.clone())
             .with_resource_metrics(resources.clone());

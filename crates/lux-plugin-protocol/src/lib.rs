@@ -24,6 +24,8 @@ pub const LUX_PLUGIN_MAGIC_VALUE: &str = "lux.uds.v1";
 pub const HEXGATE_PLUGIN_MAGIC_ENV: &str = "HEXGATE_PLUGIN_MAGIC";
 pub const HEXGATE_PLUGIN_MAGIC_VALUE: &str = "hexgate.vfs.v1";
 pub const LUX_HOST_CALLBACK_TOKEN_ENV: &str = "LUX_HOST_CALLBACK_TOKEN";
+pub const LUX_PLUGIN_STATE_DIR_ENV: &str = "LUX_PLUGIN_STATE_DIR";
+pub const LUX_PLUGIN_STRM_SCHEME: &str = "lux-plugin";
 pub const LUX_EDITION_STANDARD: &str = "lux";
 pub const LUX_EDITION_HEXGATE: &str = "lux-hexgate";
 pub const ALL_LUX_EDITIONS: [&str; 2] = [LUX_EDITION_STANDARD, LUX_EDITION_HEXGATE];
@@ -70,6 +72,7 @@ pub const EVENTS_SUBSCRIBE_CAPABILITY: &str = "events.subscribe";
 pub const TASKS_RUN_CAPABILITY: &str = "tasks.run";
 pub const SUBTITLE_SEARCH_CAPABILITY: &str = "subtitle.search";
 pub const SUBTITLE_DOWNLOAD_CAPABILITY: &str = "subtitle.download";
+pub const UI_PANEL_CAPABILITY: &str = "ui.panel";
 pub const PLUGIN_TASK_TYPE_PREFIX: &str = "PLUGIN_TASK:";
 pub const HOST_API_KV_SELF: &str = "kv.self";
 pub const HOST_API_CATALOG_READ: &str = "catalog.read";
@@ -80,7 +83,9 @@ pub const HOST_API_SIDECAR_DANMAKU_WRITE: &str = "sidecar.danmaku.write";
 pub const HOST_API_METADATA_CHAPTERS_WRITE: &str = "metadata.chapters.write";
 pub const HOST_API_METADATA_RATINGS_WRITE: &str = "metadata.ratings.write";
 pub const HOST_API_TASK_PROGRESS: &str = "task.progress";
-pub const ALL_HOST_API_PERMISSIONS: [&str; 9] = [
+pub const HOST_API_STRM_WRITE: &str = "strm.write";
+pub const HOST_API_METADATA_READ: &str = "metadata.read";
+pub const ALL_HOST_API_PERMISSIONS: [&str; 11] = [
     HOST_API_KV_SELF,
     HOST_API_CATALOG_READ,
     HOST_API_PLAYBACK_READ,
@@ -90,8 +95,15 @@ pub const ALL_HOST_API_PERMISSIONS: [&str; 9] = [
     HOST_API_METADATA_CHAPTERS_WRITE,
     HOST_API_METADATA_RATINGS_WRITE,
     HOST_API_TASK_PROGRESS,
+    HOST_API_STRM_WRITE,
+    HOST_API_METADATA_READ,
 ];
 pub const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_PLUGIN_STRM_CONTENT_BYTES: usize = 8 * 1024;
+pub const MAX_PLUGIN_STRM_SCAN_PATHS: usize = 500;
+pub const MAX_PLUGIN_STRM_USER_AGENT_BYTES: usize = 512;
+pub const MAX_PLUGIN_UI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PLUGIN_UI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const ALLOWED_SUBTITLE_FORMATS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 pub const ALL_SUBSCRIBABLE_EVENTS: [&str; 10] = [
     "MEDIA_ADDED",
@@ -127,6 +139,10 @@ pub const HOST_SIDECAR_WRITE_DANMAKU_METHOD: &str = "host.sidecar.writeDanmaku";
 pub const HOST_ITEM_UPSERT_CHAPTERS_METHOD: &str = "host.item.upsertChapters";
 pub const HOST_ITEM_UPSERT_RATINGS_METHOD: &str = "host.item.upsertRatings";
 pub const HOST_TASK_REPORT_PROGRESS_METHOD: &str = "host.task.reportProgress";
+pub const HOST_STRM_UPSERT_METHOD: &str = "host.strm.upsert";
+pub const HOST_STRM_DELETE_METHOD: &str = "host.strm.delete";
+pub const HOST_STRM_TRIGGER_SCAN_METHOD: &str = "host.strm.triggerScan";
+pub const HOST_METADATA_SEARCH_METHOD: &str = "host.metadata.search";
 pub const SUBTITLE_SEARCH_METHOD: &str = "subtitle.search";
 pub const SUBTITLE_DOWNLOAD_METHOD: &str = "subtitle.download";
 pub const HOST_PERMISSION_DENIED_CODE: &str = "HOST_PERMISSION_DENIED";
@@ -236,6 +252,8 @@ pub struct PluginManifest {
     pub scheduled_tasks: Vec<PluginScheduledTask>,
     #[serde(default)]
     pub permissions: PluginPermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_panel: Option<PluginUiPanelConfig>,
     #[serde(default)]
     pub files: Vec<PluginFile>,
     /// Recorded plugin signature metadata.
@@ -663,6 +681,26 @@ impl PluginManifest {
         }
         validate_ratings_capabilities(&self.capabilities, &self.plugin_type)?;
         self.runtime.validate()?;
+        let declares_ui_panel = self
+            .capabilities
+            .iter()
+            .any(|capability| capability == UI_PANEL_CAPABILITY);
+        if declares_ui_panel {
+            if self.api_version < PLUGIN_API_VERSION_V3
+                || !self.runtime.is_uds_http(self.api_version)
+            {
+                return Err(PluginManifestError::Invalid(
+                    "ui.panel capability requires apiVersion 3 with uds-http transport".to_owned(),
+                ));
+            }
+        } else if self.ui_panel.is_some() {
+            return Err(PluginManifestError::Invalid(
+                "uiPanel requires the ui.panel capability".to_owned(),
+            ));
+        }
+        if let Some(panel) = &self.ui_panel {
+            panel.validate()?;
+        }
         if self.emby_routes.len() > 32 {
             return Err(PluginManifestError::Invalid(
                 "manifest declares too many Emby routes".to_owned(),
@@ -1350,8 +1388,83 @@ pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
         HOST_ITEM_UPSERT_CHAPTERS_METHOD => Some(HOST_API_METADATA_CHAPTERS_WRITE),
         HOST_ITEM_UPSERT_RATINGS_METHOD => Some(HOST_API_METADATA_RATINGS_WRITE),
         HOST_TASK_REPORT_PROGRESS_METHOD => Some(HOST_API_TASK_PROGRESS),
+        HOST_STRM_UPSERT_METHOD | HOST_STRM_DELETE_METHOD | HOST_STRM_TRIGGER_SCAN_METHOD => {
+            Some(HOST_API_STRM_WRITE)
+        }
+        HOST_METADATA_SEARCH_METHOD => Some(HOST_API_METADATA_READ),
         _ => None,
     }
+}
+
+/// Optional admin workbench panel configuration declared alongside `capabilities: ["ui.panel"]`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiPanelConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_path: Option<String>,
+}
+
+impl PluginUiPanelConfig {
+    pub fn effective_entry_path(&self) -> &str {
+        self.entry_path.as_deref().unwrap_or("/")
+    }
+
+    pub fn validate(&self) -> Result<(), PluginManifestError> {
+        if let Some(title) = self.title.as_deref() {
+            validate_text("uiPanel.title", title, 128)?;
+        }
+        if let Some(entry_path) = self.entry_path.as_deref()
+            && !is_valid_plugin_ui_entry_path(entry_path)
+        {
+            return Err(PluginManifestError::Invalid(format!(
+                "invalid uiPanel.entryPath: {entry_path}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Validates a plugin UI entry path (must start with `/`, stay ASCII, and contain no traversal).
+pub fn is_valid_plugin_ui_entry_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.len() > 256 || !path.is_ascii() {
+        return false;
+    }
+    if path.contains(['\\', '?', '#'])
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return false;
+    }
+    !path.split('/').any(|segment| segment == "..")
+}
+
+/// Parses a plugin-scoped `.strm` target `lux-plugin://<plugin_id>/<opaque_rest>`.
+///
+/// Returns `Some((plugin_id, rest))` when the scheme matches case-insensitively, `<plugin_id>`
+/// is a valid Lux plugin identifier, and `<opaque_rest>` is non-empty without control characters.
+pub fn parse_plugin_strm_target(target: &str) -> Option<(&str, &str)> {
+    let trimmed = target.trim();
+    let prefix = trimmed.get(..LUX_PLUGIN_STRM_SCHEME.len())?;
+    if !prefix.eq_ignore_ascii_case(LUX_PLUGIN_STRM_SCHEME) {
+        return None;
+    }
+    let after_scheme = trimmed
+        .get(LUX_PLUGIN_STRM_SCHEME.len()..)?
+        .strip_prefix("://")?;
+    let (plugin_id, rest) = after_scheme.split_once('/')?;
+    if validate_identifier("id", plugin_id, 128).is_err() {
+        return None;
+    }
+    if rest.is_empty()
+        || rest.len() > MAX_PLUGIN_STRM_CONTENT_BYTES
+        || rest.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    Some((plugin_id, rest))
 }
 
 fn normalize_login_background_image_host(host: &str) -> Result<String, PluginManifestError> {
@@ -2518,6 +2631,102 @@ pub struct HostItemUpsertRatingsResult {
     pub ratings_count: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostStrmUpsertRequest {
+    pub library_id: String,
+    pub relative_path: String,
+    pub content: String,
+    #[serde(default = "default_true_bool")]
+    pub overwrite: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStrmUpsertResult {
+    pub ok: bool,
+    pub library_id: String,
+    pub relative_path: String,
+    pub bytes: usize,
+    pub created: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostStrmDeleteRequest {
+    pub library_id: String,
+    pub relative_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStrmDeleteResult {
+    pub ok: bool,
+    pub deleted: bool,
+    pub library_id: String,
+    pub relative_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostStrmTriggerScanRequest {
+    pub library_id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStrmTriggerScanResult {
+    pub ok: bool,
+    pub library_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    pub queued_paths: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostMetadataSearchRequest {
+    pub query: String,
+    pub item_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMetadataSearchItem {
+    pub provider_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_url: Option<String>,
+    pub item_type: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostMetadataSearchResult {
+    pub provider_key: String,
+    pub items: Vec<HostMetadataSearchItem>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleSearchRpcRequest {
@@ -3098,6 +3307,8 @@ impl ChapterDetectMarkerType {
 #[serde(rename_all = "camelCase")]
 pub struct StrmResolveRpcRequest {
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -4027,5 +4238,137 @@ mod tests {
             height: 1.0,
         };
         assert!(!nan_rect.is_valid());
+    }
+
+    #[test]
+    fn parse_plugin_strm_target_validates_scheme_and_plugin_id() {
+        use crate::parse_plugin_strm_target;
+
+        assert_eq!(
+            parse_plugin_strm_target("lux-plugin://org.example.provider/item/abc?x=1"),
+            Some(("org.example.provider", "item/abc?x=1"))
+        );
+        assert_eq!(
+            parse_plugin_strm_target("LUX-PLUGIN://org.example.provider/v1/42"),
+            Some(("org.example.provider", "v1/42"))
+        );
+        assert_eq!(
+            parse_plugin_strm_target("lux-plugin://org.example.provider"),
+            None
+        );
+        assert_eq!(
+            parse_plugin_strm_target("lux-plugin://org.example.provider/"),
+            None
+        );
+        assert_eq!(parse_plugin_strm_target("lux-plugin:///abc"), None);
+        assert_eq!(parse_plugin_strm_target("lux-plugin://bad id/abc"), None);
+        assert_eq!(
+            parse_plugin_strm_target("lux-plugin://org.example.provider/a\nb"),
+            None
+        );
+        assert_eq!(parse_plugin_strm_target("https://example.com/a.mp4"), None);
+    }
+
+    #[test]
+    fn ui_panel_manifest_validation_enforces_v3_uds_and_entry_path() {
+        use crate::{
+            HOST_API_METADATA_READ, HOST_API_STRM_WRITE, HOST_METADATA_SEARCH_METHOD,
+            HOST_STRM_DELETE_METHOD, HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD,
+            StrmResolveRpcRequest, is_valid_plugin_ui_entry_path, required_host_api_permission,
+        };
+
+        assert!(is_valid_plugin_ui_entry_path("/"));
+        assert!(is_valid_plugin_ui_entry_path("/index.html"));
+        assert!(is_valid_plugin_ui_entry_path("/app/workbench"));
+        assert!(!is_valid_plugin_ui_entry_path(""));
+        assert!(!is_valid_plugin_ui_entry_path("index.html"));
+        assert!(!is_valid_plugin_ui_entry_path("/../secret"));
+        assert!(!is_valid_plugin_ui_entry_path("/app?x=1"));
+        assert!(!is_valid_plugin_ui_entry_path("/app#hash"));
+        assert!(!is_valid_plugin_ui_entry_path("/app\\x"));
+
+        assert_eq!(
+            required_host_api_permission(HOST_STRM_UPSERT_METHOD),
+            Some(HOST_API_STRM_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_STRM_DELETE_METHOD),
+            Some(HOST_API_STRM_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_STRM_TRIGGER_SCAN_METHOD),
+            Some(HOST_API_STRM_WRITE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_METADATA_SEARCH_METHOD),
+            Some(HOST_API_METADATA_READ)
+        );
+
+        let valid = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.example.panel",
+            "name": "Example Panel",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "transport": "uds-http",
+                "entrypoint": "bin/plugin"
+            },
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["ui.panel", "strm.resolve"],
+            "uiPanel": {
+                "title": "Workbench",
+                "entryPath": "/index.html"
+            },
+            "permissions": {
+                "hostApi": ["strm.write", "metadata.read"]
+            }
+        }))
+        .expect("v3 uds-http ui.panel manifest should validate");
+        assert!(valid.ui_panel.is_some());
+
+        // v2 stdio cannot declare ui.panel
+        let v2_ui = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.panel-v2",
+            "name": "Panel V2",
+            "version": "1.0.0",
+            "apiVersion": 2,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["ui.panel"]
+        }));
+        assert!(v2_ui.is_err());
+
+        // uiPanel config without ui.panel capability is rejected
+        let missing_cap = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.example.panel-nocap",
+            "name": "Panel No Cap",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "general",
+            "category": "UTILITY",
+            "uiPanel": { "title": "Oops" }
+        }));
+        assert!(missing_cap.is_err());
+
+        // StrmResolveRpcRequest remains backwards compatible without userAgent
+        let legacy: StrmResolveRpcRequest =
+            serde_json::from_value(json!({ "target": "smb://host/share/movie.mkv" }))
+                .expect("legacy StrmResolveRpcRequest should deserialize");
+        assert_eq!(legacy.target, "smb://host/share/movie.mkv");
+        assert_eq!(legacy.user_agent, None);
+
+        let with_ua: StrmResolveRpcRequest = serde_json::from_value(json!({
+            "target": "lux-plugin://org.example.panel/123",
+            "userAgent": "Infuse/7.7"
+        }))
+        .expect("StrmResolveRpcRequest with userAgent should deserialize");
+        assert_eq!(with_ua.user_agent.as_deref(), Some("Infuse/7.7"));
     }
 }

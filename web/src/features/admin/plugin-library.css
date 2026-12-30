@@ -992,3 +992,80 @@ html[data-lux-theme="light"] .lux-admin-plugin-logs-viewer {
 html[data-lux-theme="light"] .lux-admin-plugin-log-stream {
   color: var(--lux-status-warning);
 }
+.lux-admin-plugin-workbench-dialog {
+  width: min(100%, 1180px);
+  height: min(88vh, 860px);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 20px 22px 22px;
+}
+
+.lux-admin-plugin-workbench-header {
+  flex: 0 0 auto;
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+
+.lux-admin-plugin-workbench-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.lux-admin-plugin-workbench-open-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--lux-line-soft);
+  border-radius: 8px;
+  color: var(--lux-text);
+  background: color-mix(in srgb, var(--lux-text) 5%, transparent);
+  font-size: .75rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.lux-admin-plugin-workbench-open-link:hover {
+  border-color: var(--lux-line);
+  background: color-mix(in srgb, var(--lux-text) 9%, transparent);
+}
+
+.lux-admin-plugin-workbench-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  border: 1px solid var(--lux-hairline);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--lux-bg);
+}
+
+.lux-admin-plugin-workbench-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+}
+
+@media (max-width: 640px) {
+  .lux-admin-plugin-workbench-dialog {
+    height: 92vh;
+    padding: 14px;
+  }
+
+  .lux-admin-plugin-workbench-header {
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .lux-admin-plugin-workbench-tools {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}

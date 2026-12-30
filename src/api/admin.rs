@@ -45,7 +45,7 @@ pub(super) use admin_metadata::{
 pub(super) use admin_metadata::{
     MetadataCandidateFailureKind, metadata_candidate_error, metadata_candidate_failure_kind,
 };
-pub(super) use admin_plugins::plugin_error;
+pub(super) use admin_plugins::{PluginUiProxyResponse, plugin_error};
 #[path = "admin/admin_dashboard.rs"]
 mod admin_dashboard;
 #[path = "admin/admin_emby_migration.rs"]

@@ -1886,6 +1886,7 @@ fn accepts_a_generic_strm_resolver_manifest_and_contract() {
 
     let request = StrmResolveRpcRequest {
         target: "/opaque/or/path target.mp4".to_owned(),
+        user_agent: None,
     };
     let request_value = serde_json::to_value(request).expect("resolver request should serialize");
     assert_eq!(

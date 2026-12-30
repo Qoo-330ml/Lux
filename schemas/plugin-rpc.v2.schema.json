@@ -67,7 +67,11 @@
         "host.sidecar.writeDanmaku",
         "host.item.upsertChapters",
         "host.item.upsertRatings",
-        "host.task.reportProgress"
+        "host.task.reportProgress",
+        "host.strm.upsert",
+        "host.strm.delete",
+        "host.strm.triggerScan",
+        "host.metadata.search"
       ]
     },
     "request": {

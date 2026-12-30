@@ -289,6 +289,16 @@ export const HOST_API_PERMISSION_META: Record<string, HostApiPermissionMeta> = {
     description: "在自身定时任务运行期间向宿主汇报当前执行进度与摘要。",
     tier: "write",
   },
+  "strm.write": {
+    label: "受控 .strm 文件写入与增量扫描",
+    description: "仅允许在指定媒体库内写入、更新或删除归属该插件自身的 .strm 指针文件并触发限定路径的增量扫描。",
+    tier: "write",
+  },
+  "metadata.read": {
+    label: "宿主元数据搜索只读调用",
+    description: "通过宿主已配置的刮削器与缓存搜索影视元数据，不暴露第三方刮削器凭据或 API Key。",
+    tier: "read",
+  },
 };
 
 export function hostApiPermissionInfo(permission: string): HostApiPermissionMeta {

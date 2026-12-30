@@ -94,6 +94,11 @@ export type AdminPlugin = {
   configSource: "PLUGIN_DEFAULT" | "CUSTOM" | "ENVIRONMENT" | "READ_ACCESS_TOKEN" | "NONE" | string;
   latestVersion?: string | null;
   updateAvailable?: boolean;
+  hasUiPanel?: boolean;
+  uiPanel?: {
+    title?: string | null;
+    entryPath?: string | null;
+  } | null;
 };
 
 export type AdminPluginLogEntry = {
