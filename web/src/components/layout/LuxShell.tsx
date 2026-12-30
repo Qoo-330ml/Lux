@@ -522,10 +522,6 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                     <Blocks size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>插件</span>
                   </NavLink>
-                  <NavLink className={navClass} to="/admin/settings" onPointerEnter={() => preload("/admin/settings")} onFocus={() => preload("/admin/settings")}>
-                    <Settings2 size={16} strokeWidth={1.85} aria-hidden="true" />
-                    <span>设置</span>
-                  </NavLink>
                   <NavLink className={navClass} to="/admin/discover" onPointerEnter={() => preload("/admin/discover")} onFocus={() => preload("/admin/discover")}>
                     <Rss size={16} strokeWidth={1.85} aria-hidden="true" />
                     <span>资源订阅</span>
@@ -759,7 +755,6 @@ function isAdminConsoleRoute(pathname: string): boolean {
     normalized === "/admin/libraries" || normalized.startsWith("/admin/libraries/")
     || normalized === "/admin/discover" || normalized.startsWith("/admin/discover/")
     || normalized === "/admin/plugins" || normalized.startsWith("/admin/plugins/")
-    || normalized === "/admin/settings" || normalized.startsWith("/admin/settings/")
   );
 }
 

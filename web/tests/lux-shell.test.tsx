@@ -971,6 +971,24 @@ describe("LuxShell user control", () => {
 
     expect(container.querySelector('.lux-sidebar a[href="/admin"]')?.getAttribute("aria-current")).toBeNull();
     expect(container.querySelector('.lux-sidebar a[href="/admin/libraries"]')?.getAttribute("aria-current")).toBe("page");
+
+    // Server settings live under the console subnav instead of the left sidebar.
+    act(() => root.unmount());
+    root = createRoot(container);
+    act(() => {
+      renderWithProviders(root,
+        <MemoryRouter initialEntries={["/admin/settings"]}>
+          <Routes>
+            <Route element={<LuxShell user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }} />}>
+              <Route path="admin/*" element={<div>admin-settings</div>} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector('.lux-sidebar a[href="/admin/settings"]')).toBeNull();
+    expect(container.querySelector('.lux-sidebar a[href="/admin"]')?.getAttribute("aria-current")).toBe("page");
   });
 
   it("allows collapsing and expanding the sidebar media libraries group with per-user persistence", async () => {

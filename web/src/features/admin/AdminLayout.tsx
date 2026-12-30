@@ -22,7 +22,6 @@ const sidebarPinnedAdminRoutes = new Set([
   "/admin/libraries",
   "/admin/discover",
   "/admin/plugins",
-  "/admin/settings",
 ]);
 const consoleSubnav = adminNav.filter(({ to }) => !sidebarPinnedAdminRoutes.has(to));
 

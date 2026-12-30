@@ -123,12 +123,16 @@ describe("admin mobile navigation", () => {
     expect(lightThemeCss).not.toMatch(/\.lux-admin-password-row input(?::focus)?\s*[,{]/);
   });
 
-  it("shows compact 9-item console subnav on console routes and hides it on sidebar-pinned routes", () => {
+  it("shows compact 10-item console subnav on console routes including settings and hides it on sidebar-pinned routes", () => {
     render("/admin", true);
     const subnav = container.querySelector("nav.lux-admin-subnav");
     expect(subnav).not.toBeNull();
     const labels = [...subnav!.querySelectorAll("a")].map((el) => el.textContent);
-    expect(labels).toEqual(["仪表盘", "云盘", "订阅引擎", "播放", "支付", "通知", "用户与权限", "任务与日志", "更新日志"]);
+    expect(labels).toEqual(["仪表盘", "云盘", "订阅引擎", "播放", "支付", "通知", "用户与权限", "任务与日志", "服务器设置", "更新日志"]);
+
+    render("/admin/settings", true);
+    expect(container.querySelector("nav.lux-admin-subnav")).not.toBeNull();
+    expect(container.querySelector('nav.lux-admin-subnav a[href="/admin/settings"]')?.classList.contains("is-active")).toBe(true);
 
     render("/admin/discover", true);
     expect(container.querySelector("nav.lux-admin-subnav")).toBeNull();
