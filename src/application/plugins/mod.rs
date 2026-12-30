@@ -114,6 +114,21 @@ const LOGIN_BACKGROUND_REFRESH_AFTER: i64 = 24 * 60 * 60;
 const LOGIN_BACKGROUND_CACHE_MAX_AGE: i64 = 48 * 60 * 60;
 const LOGIN_BACKGROUND_RETRY_BASE: i64 = 60;
 const LOGIN_BACKGROUND_RETRY_MAX: i64 = 6 * 60 * 60;
+const PLUGIN_ICON_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_CACHED_PLUGIN_ICONS: usize = 128;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginIconAsset {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedPluginIcon {
+    pub(super) source_url: String,
+    pub(super) loaded_at: Instant,
+    pub(super) asset: PluginIconAsset,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MediaInfoSettings {
@@ -433,6 +448,7 @@ pub struct PluginService {
     supervisor: PluginSupervisor,
     builtin_logs: Arc<builtin::BuiltinPluginLogBuffer>,
     store: Option<PluginStore>,
+    icon_cache: Arc<Mutex<HashMap<String, CachedPluginIcon>>>,
     provider_cache: ProviderResponseCache,
     login_background_refresh_notify: Arc<Notify>,
     /// Stop handle of the login-background refresh loop; empty before it starts (and in tests that
@@ -523,6 +539,7 @@ pub struct PluginView {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub icon_url: Option<String>,
     pub category: String,
     pub api_version: u32,
     pub version: Option<String>,

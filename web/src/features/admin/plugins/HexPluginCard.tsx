@@ -1,9 +1,10 @@
-import { CheckCircle2, Compass, Download, HardDrive, PackageOpen, RefreshCw, Settings2, Trash2 } from "lucide-react";
+import { CheckCircle2, Download, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AdminHexPluginPackage } from "../../../lib/api/types";
 import { LuxButton } from "../../../components/ui";
 import { pluginEditionBadge } from "./configHelpers";
+import { HexPluginIcon } from "./PluginIcon";
 
 export function hexPluginCategoryLabel(category: string): string {
   const normalized = category.trim().toLowerCase();
@@ -21,14 +22,6 @@ export function hexPluginConfigRoute(pkg: Pick<AdminHexPluginPackage, "id" | "ca
   if (category === "source") return "/admin/sources?tab=sources";
   if (category === "downloader") return "/admin/cloud?tab=downloaders&dlTab=config";
   return "/admin/cloud";
-}
-
-function HexCategoryIcon({ category }: { category: string }) {
-  const normalized = category.trim().toLowerCase();
-  if (normalized === "storage") return <HardDrive size={22} />;
-  if (normalized === "source") return <Compass size={22} />;
-  if (normalized === "downloader") return <Download size={22} />;
-  return <PackageOpen size={22} />;
 }
 
 export function HexPluginCard({
@@ -118,9 +111,7 @@ export function HexPluginCard({
     <article className="lux-admin-plugin-card" data-plugin-origin="hex" data-plugin-id={pkg.id}>
       <header className="lux-admin-plugin-header">
         <div className="lux-admin-plugin-identity">
-          <div className="lux-admin-plugin-icon" aria-hidden="true">
-            <HexCategoryIcon category={pkg.category} />
-          </div>
+          <HexPluginIcon pkg={pkg} />
           <div className="lux-admin-plugin-heading-line">
             <h2 title={displayName}>{displayName}</h2>
             <span className="lux-admin-plugin-version">

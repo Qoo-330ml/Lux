@@ -1,4 +1,4 @@
-import { CheckCircle2, Download, LayoutPanelTop, PackageOpen, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
+import { CheckCircle2, Download, LayoutPanelTop, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AdminPlugin } from "../../../lib/api/types";
@@ -7,6 +7,7 @@ import { EmbyMigrationPluginConfig } from "../EmbyMigrationPluginConfig";
 import { pluginCategoryLabel, pluginEditionBadge } from "./configHelpers";
 import { PluginConfigForm } from "./PluginConfigForm";
 import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
+import { LuxPluginIcon } from "./PluginIcon";
 import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
 import { PluginWorkbenchDialog } from "./PluginWorkbenchDialog";
 
@@ -175,7 +176,7 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
     <article className="lux-admin-plugin-card">
       <header className="lux-admin-plugin-header">
         <div className="lux-admin-plugin-identity">
-          <div className="lux-admin-plugin-icon" aria-hidden="true"><PackageOpen size={22} /></div>
+          <LuxPluginIcon plugin={plugin} />
           <div className="lux-admin-plugin-heading-line">
             <h2 title={plugin.name}>{plugin.name}</h2>
             <span className="lux-admin-plugin-version">

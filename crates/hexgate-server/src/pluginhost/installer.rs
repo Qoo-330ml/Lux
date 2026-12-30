@@ -110,6 +110,13 @@ pub struct PluginPackageManifest {
     pub min_core_version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(
+        default,
+        alias = "iconUrl",
+        alias = "icon",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub icon_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub released_at: String,
     #[serde(
@@ -134,6 +141,13 @@ pub struct PluginRegistryEntry {
     pub version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    #[serde(
+        default,
+        alias = "iconUrl",
+        alias = "icon",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub icon_url: String,
     #[serde(
         default,
         rename = "compatibleEditions",
@@ -1967,6 +1981,14 @@ fn parse_unified_lux_index_as_hexgate_registry(val: &Value) -> Option<PluginRegi
             description: item
                 .get("description")
                 .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            icon_url: item
+                .get("iconUrl")
+                .or_else(|| item.get("icon_url"))
+                .or_else(|| item.get("icon"))
+                .and_then(Value::as_str)
+                .map(str::trim)
                 .unwrap_or_default()
                 .to_owned(),
             compatible_editions,

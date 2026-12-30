@@ -8924,6 +8924,30 @@ fn installed_package_source_url(state: &AppState, plugin_id: &str) -> Option<Str
         .filter(|url| !url.is_empty())
 }
 
+fn extract_safe_package_icon_url(manifest: &Value, embedded: bool) -> Option<String> {
+    let raw = manifest
+        .get("icon_url")
+        .or_else(|| manifest.get("iconUrl"))
+        .or_else(|| manifest.get("icon"))
+        .or_else(|| manifest.get("ui_entry").and_then(|ui| ui.get("icon")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if raw.len() > 256 || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return None;
+    }
+    if raw.starts_with('/') {
+        if raw.starts_with("//") || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
+            return None;
+        }
+        if embedded && let Some(rest) = raw.strip_prefix("/api/plugins/") {
+            return Some(format!("/api/hex/plugins/{rest}"));
+        }
+        return Some(raw.to_owned());
+    }
+    None
+}
+
 async fn list_plugin_packages(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -9038,44 +9062,48 @@ async fn list_plugin_packages(
             (true, true, true, true, false, "builtin", "builtin", "ready")
         };
 
-        pkg_map.insert(
-            id.clone(),
-            json!({
-                "id": id,
-                "category": category,
-                "display_name": display_name,
-                "name": display_name,
-                "version": ver,
-                "api_version": api_version,
-                "description": description,
-                "compatible_editions": [HEXGATE_EDITION_TAG],
-                "compatible": true,
-                "source": source_kind,
-                "host": mode,
-                "mode": mode,
-                "running": running,
-                "ready": running,
-                "enabled": enabled,
-                "configured": configured,
-                "instance_count": configured_count,
-                "active_instance_count": active_count,
-                "installed": installed,
-                "builtin": is_builtin,
-                "embedded": is_builtin,
-                "removable": removable,
-                "has_builtin_fallback": false,
-                "can_upgrade": false,
-                "install_method": install_method,
-                "source_url": "",
-                "sha256": "",
-                "installed_at": "",
-                "updated_at": "",
-                "binary_path": "builtin_static",
-                "socket_path": "",
-                "status": status_str,
-                "manifest": manifest,
-            }),
-        );
+        let icon_url = extract_safe_package_icon_url(&manifest, embedded);
+        let mut builtin_pkg = json!({
+            "id": id,
+            "category": category,
+            "display_name": display_name,
+            "name": display_name,
+            "version": ver,
+            "api_version": api_version,
+            "description": description,
+            "compatible_editions": [HEXGATE_EDITION_TAG],
+            "compatible": true,
+            "source": source_kind,
+            "host": mode,
+            "mode": mode,
+            "running": running,
+            "ready": running,
+            "enabled": enabled,
+            "configured": configured,
+            "instance_count": configured_count,
+            "active_instance_count": active_count,
+            "installed": installed,
+            "builtin": is_builtin,
+            "embedded": is_builtin,
+            "removable": removable,
+            "has_builtin_fallback": false,
+            "can_upgrade": false,
+            "install_method": install_method,
+            "source_url": "",
+            "sha256": "",
+            "installed_at": "",
+            "updated_at": "",
+            "binary_path": "builtin_static",
+            "socket_path": "",
+            "status": status_str,
+            "manifest": manifest,
+        });
+        if let Some(url) = icon_url
+            && let Some(obj) = builtin_pkg.as_object_mut()
+        {
+            obj.insert("icon_url".into(), json!(url));
+        }
+        pkg_map.insert(id.clone(), builtin_pkg);
     }
 
     let mut ext_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -9254,6 +9282,7 @@ async fn list_plugin_packages(
             removable
         };
 
+        let icon_url = extract_safe_package_icon_url(&manifest, embedded);
         let mut pkg_val = json!({
             "id": id,
             "category": category,
@@ -9289,6 +9318,11 @@ async fn list_plugin_packages(
             "status": eff_status,
             "manifest": manifest,
         });
+        if let Some(url) = icon_url
+            && let Some(obj) = pkg_val.as_object_mut()
+        {
+            obj.insert("icon_url".into(), json!(url));
+        }
         if let Some(record) = rec
             && let Some(obj) = pkg_val.as_object_mut()
         {
@@ -17746,5 +17780,40 @@ srv.serve_forever()
                 .all(|p| p["builtin"] == true && p["installed"] == true && p["running"] == true),
             "standalone mode must keep legacy all-builtin running behavior"
         );
+    }
+
+    #[test]
+    fn extract_safe_package_icon_url_rewrites_embedded_plugin_paths_and_rejects_unsafe_values() {
+        assert_eq!(
+            extract_safe_package_icon_url(
+                &json!({ "ui_entry": { "icon": "/api/plugins/demo/ui/icon.svg" } }),
+                true
+            ),
+            Some("/api/hex/plugins/demo/ui/icon.svg".to_owned())
+        );
+        assert_eq!(
+            extract_safe_package_icon_url(
+                &json!({ "ui_entry": { "icon": "/api/plugins/demo/ui/icon.svg" } }),
+                false
+            ),
+            Some("/api/plugins/demo/ui/icon.svg".to_owned())
+        );
+        assert_eq!(
+            extract_safe_package_icon_url(&json!({ "icon_url": "/source-icons/pansou.png" }), true),
+            Some("/source-icons/pansou.png".to_owned())
+        );
+        for unsafe_val in [
+            "//evil.example/icon.png",
+            "/source-icons/../secret.png",
+            "javascript:alert(1)",
+            "https://evil.example/icon.png",
+            "/source-icons/bad\nicon.png",
+        ] {
+            assert_eq!(
+                extract_safe_package_icon_url(&json!({ "icon": unsafe_val }), true),
+                None,
+                "expected {unsafe_val:?} to be rejected"
+            );
+        }
     }
 }

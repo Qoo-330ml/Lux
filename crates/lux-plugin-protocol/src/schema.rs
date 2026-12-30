@@ -69,6 +69,12 @@ pub fn manifest_v1_schema() -> Value {
             },
             "name": { "type": "string", "minLength": 1, "maxLength": 256 },
             "description": { "type": ["string", "null"] },
+            "icon": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Optional relative path to a plugin icon image inside the package (.svg, .png, .webp, .jpg, .jpeg, .ico)."
+            },
             "version": {
                 "type": "string",
                 "minLength": 1,
@@ -430,6 +436,12 @@ pub fn manifest_v2_schema() -> Value {
             "id": { "type": "string", "minLength": 1, "maxLength": 128 },
             "name": { "type": "string", "minLength": 1, "maxLength": 256 },
             "description": { "type": ["string", "null"] },
+            "icon": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Optional relative path to a plugin icon image inside the package (.svg, .png, .webp, .jpg, .jpeg, .ico)."
+            },
             "version": { "type": "string", "minLength": 1, "maxLength": 64 },
             "apiVersion": {
                 "type": "integer",
@@ -714,6 +726,7 @@ mod tests {
         assert_eq!(manifest["properties"]["formatVersion"]["const"], 1);
         assert!(manifest["properties"]["scheduledTasks"].is_object());
         assert!(manifest["properties"]["embyRoutes"].is_object());
+        assert!(manifest["properties"]["icon"].is_object());
 
         let rpc = rpc_v1_schema();
         assert_eq!(
@@ -730,6 +743,7 @@ mod tests {
         assert_eq!(manifest_v2["properties"]["apiVersion"]["const"], 2);
         assert!(manifest_v2["properties"]["subscribedEvents"].is_object());
         assert!(manifest_v2["properties"]["permissions"]["properties"]["hostApi"].is_object());
+        assert!(manifest_v2["properties"]["icon"].is_object());
 
         let rpc_v2 = rpc_v2_schema();
         assert!(rpc_v2["$defs"]["hostToPluginMethods"].is_object());

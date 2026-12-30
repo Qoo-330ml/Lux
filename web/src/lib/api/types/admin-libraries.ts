@@ -65,6 +65,7 @@ export type AdminPlugin = {
   name: string;
   description: string;
   category: string;
+  iconUrl?: string | null;
   apiVersion?: number;
   version?: string | null;
   runtime?: string | null;
@@ -218,6 +219,14 @@ export type AdminHexPluginPackage = {
   version: string;
   api_version?: string;
   description: string;
+  icon_url?: string | null;
+  manifest?: {
+    icon?: string | null;
+    icon_url?: string | null;
+    ui_entry?: {
+      icon?: string | null;
+    } | null;
+  } | null;
   compatible_editions?: string[];
   compatible?: boolean;
   source: "builtin" | "catalog" | "external" | "override" | string;

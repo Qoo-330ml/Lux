@@ -201,10 +201,146 @@
   flex: 0 0 auto;
   width: 44px;
   height: 44px;
+  overflow: hidden;
   border: 1px solid var(--lux-hairline);
   border-radius: 12px;
   color: var(--lux-text);
   background: var(--lux-surface-tint-strong);
+}
+
+.lux-admin-plugin-icon-svg {
+  width: 24px;
+  height: 24px;
+  display: block;
+}
+
+.lux-admin-plugin-icon.has-image {
+  padding: 6px;
+}
+
+.lux-admin-plugin-icon.has-image.is-frame-full {
+  padding: 0;
+  background: var(--lux-canvas-card);
+}
+
+.lux-admin-plugin-icon-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.lux-admin-plugin-icon.is-frame-full .lux-admin-plugin-icon-img {
+  object-fit: cover;
+}
+
+.lux-admin-plugin-icon[data-icon-tone="teal"] {
+  color: #2dd4bf;
+  background: rgba(20, 184, 166, 0.14);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="emerald"] {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="sky"] {
+  color: #38bdf8;
+  background: rgba(14, 165, 233, 0.15);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="blue"] {
+  color: #60a5fa;
+  background: rgba(59, 130, 246, 0.15);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="indigo"] {
+  color: #818cf8;
+  background: rgba(99, 102, 241, 0.16);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="violet"] {
+  color: #a78bfa;
+  background: rgba(139, 92, 246, 0.15);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="cyan"] {
+  color: #22d3ee;
+  background: rgba(6, 182, 212, 0.14);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="amber"] {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.15);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="rose"] {
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.15);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="crimson"] {
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.15);
+}
+
+.lux-admin-plugin-icon[data-icon-tone="slate"] {
+  color: var(--lux-text);
+  background: var(--lux-surface-tint-strong);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="teal"] {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.12);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="emerald"] {
+  color: #047857;
+  background: rgba(5, 150, 105, 0.12);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="sky"] {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.12);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="blue"] {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="indigo"] {
+  color: #4338ca;
+  background: rgba(79, 70, 229, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="violet"] {
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="cyan"] {
+  color: #0e7490;
+  background: rgba(8, 145, 178, 0.12);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="amber"] {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.12);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="rose"] {
+  color: #be123c;
+  background: rgba(225, 29, 72, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon[data-icon-tone="crimson"] {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.11);
+}
+
+html[data-lux-theme="light"] .lux-admin-plugin-icon.has-image.is-frame-full {
+  background: #ffffff;
 }
 
 .lux-admin-plugin-heading-line {

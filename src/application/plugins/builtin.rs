@@ -145,6 +145,7 @@ fn builtin_media_info_plugin() -> Option<DiscoveredPlugin> {
         source_path: PathBuf::from("builtin://org.lux.strm-media-info"),
         root_path: PathBuf::from("builtin://org.lux.strm-media-info"),
         entrypoint: PathBuf::from("builtin"),
+        icon_path: None,
         is_archive: false,
         builtin: true,
     })

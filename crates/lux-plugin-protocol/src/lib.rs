@@ -104,6 +104,9 @@ pub const MAX_PLUGIN_STRM_SCAN_PATHS: usize = 500;
 pub const MAX_PLUGIN_STRM_USER_AGENT_BYTES: usize = 512;
 pub const MAX_PLUGIN_UI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PLUGIN_UI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PLUGIN_ICON_BYTES: usize = 512 * 1024;
+pub const MAX_PLUGIN_ICON_PATH_BYTES: usize = 256;
+pub const ALLOWED_PLUGIN_ICON_EXTENSIONS: [&str; 6] = ["svg", "png", "webp", "jpg", "jpeg", "ico"];
 pub const ALLOWED_SUBTITLE_FORMATS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 pub const ALL_SUBSCRIBABLE_EVENTS: [&str; 10] = [
     "MEDIA_ADDED",
@@ -221,6 +224,8 @@ pub struct PluginManifest {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub version: String,
     pub api_version: u32,
     pub runtime: PluginRuntime,
@@ -309,6 +314,9 @@ impl PluginManifest {
         validate_identifier("category", &self.category, 64)?;
         if let Some(provider_key) = self.provider_key.as_deref() {
             validate_identifier("providerKey", provider_key, 64)?;
+        }
+        if let Some(icon) = self.icon.as_deref() {
+            validate_plugin_icon_path(icon)?;
         }
         if self.plugin_type != PLUGIN_TYPE_LOGIN_BACKGROUND {
             if self
@@ -3498,6 +3506,79 @@ fn validate_relative_path(field: &str, path: &Path) -> Result<(), PluginManifest
     Ok(())
 }
 
+pub fn validate_plugin_icon_path(icon: &str) -> Result<(), PluginManifestError> {
+    let trimmed = icon.trim();
+    if trimmed.is_empty()
+        || trimmed != icon
+        || icon.len() > MAX_PLUGIN_ICON_PATH_BYTES
+        || icon.contains('\\')
+        || icon.chars().any(char::is_control)
+    {
+        return Err(PluginManifestError::Invalid(format!(
+            "invalid icon path: {icon}"
+        )));
+    }
+    let path = Path::new(icon);
+    validate_relative_path("icon", path)?;
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    if !extension
+        .as_deref()
+        .is_some_and(|ext| ALLOWED_PLUGIN_ICON_EXTENSIONS.contains(&ext))
+    {
+        return Err(PluginManifestError::Invalid(format!(
+            "unsupported icon extension: {icon}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates plugin icon image bytes by inspecting file signatures (PNG, JPEG, WebP, ICO) or
+/// checking for a well-formed UTF-8 SVG root element.
+pub fn detect_plugin_icon_content_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() || bytes.len() > MAX_PLUGIN_ICON_BYTES {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"\x00\x00\x01\x00" {
+        return Some("image/x-icon");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let starts_like_xml_or_svg =
+            lower.starts_with("<svg") || lower.starts_with("<?xml") || lower.starts_with("<!--");
+        if starts_like_xml_or_svg && contains_svg_open_tag(&lower) {
+            return Some("image/svg+xml");
+        }
+    }
+    None
+}
+
+fn contains_svg_open_tag(lower_xml: &str) -> bool {
+    let mut rest = lower_xml;
+    while let Some(idx) = rest.find("<svg") {
+        let after = &rest[idx + 4..];
+        if after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 /// Declarative, host-enforced crop hint for scraper artwork (e.g. cropping the
 /// right-side vertical cover out of a landscape jacket image).
 ///
@@ -4377,5 +4458,72 @@ mod tests {
         }))
         .expect("StrmResolveRpcRequest with userAgent should deserialize");
         assert_eq!(with_ua.user_agent.as_deref(), Some("Infuse/7.7"));
+    }
+
+    #[test]
+    fn icon_manifest_validation_and_content_type_detection() {
+        use crate::detect_plugin_icon_content_type;
+
+        let valid = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.example.icon-plugin",
+            "name": "Icon Plugin",
+            "icon": "assets/icon.svg",
+            "version": "1.0.0",
+            "apiVersion": 1,
+            "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+            "type": "metadata",
+            "category": "SCRAPER",
+            "capabilities": ["metadata.search"]
+        }))
+        .expect("valid relative icon path should pass");
+        assert_eq!(valid.icon.as_deref(), Some("assets/icon.svg"));
+
+        for bad_icon in [
+            "",
+            "../icon.svg",
+            "/etc/icon.png",
+            "assets\\icon.png",
+            "assets/icon.html",
+            "assets/icon",
+            " icon.svg",
+        ] {
+            let err = PluginManifest::from_value(json!({
+                "formatVersion": 1,
+                "id": "org.example.bad-icon",
+                "name": "Bad Icon",
+                "icon": bad_icon,
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": { "kind": "process", "entrypoint": "bin/plugin" },
+                "type": "metadata",
+                "category": "SCRAPER",
+                "capabilities": ["metadata.search"]
+            }));
+            assert!(err.is_err(), "expected rejection for icon={bad_icon:?}");
+        }
+
+        assert_eq!(
+            detect_plugin_icon_content_type(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            detect_plugin_icon_content_type(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_plugin_icon_content_type(b"\xFF\xD8\xFF\xE0"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_plugin_icon_content_type(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(
+            detect_plugin_icon_content_type(b"\x00\x00\x01\x00\x01\x00"),
+            Some("image/x-icon")
+        );
+        assert_eq!(detect_plugin_icon_content_type(b"<html></html>"), None);
+        assert_eq!(detect_plugin_icon_content_type(b""), None);
     }
 }
