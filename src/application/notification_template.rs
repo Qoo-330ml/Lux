@@ -166,8 +166,10 @@ fn item_display_title(data: &Map<String, Value>) -> String {
             (None, Some(ep)) => Some(ep.to_owned()),
             (None, None) => None,
         };
-        let episode_title =
-            (!title.is_empty() && episode.as_deref() != Some(title.as_str())).then_some(title);
+        let episode_title = (!title.is_empty()
+            && episode.as_deref() != Some(title.as_str())
+            && !title.eq_ignore_ascii_case(&series))
+        .then_some(title);
         return [Some(series), position, episode_title]
             .into_iter()
             .flatten()
@@ -857,6 +859,17 @@ mod tests {
                 "seriesSeasonCount": 1,
             })),
             "alice开始播放 示例剧集 · 第5集"
+        );
+        assert_eq!(
+            playback_title(json!({
+                "userName": "alice",
+                "itemTitle": "古乐风华录",
+                "seriesTitle": "古乐风华录",
+                "seasonNumber": 1,
+                "episodeNumber": 9,
+                "seriesSeasonCount": 1,
+            })),
+            "alice开始播放 古乐风华录 · 第9集"
         );
     }
 
