@@ -118,6 +118,7 @@ impl UserItemStateRow {
 #[derive(sqlx::FromRow)]
 struct UserPermissionStateRow {
     is_disabled: i64,
+    disabled_reason: String,
     can_manage_server: i64,
     deleted_at: Option<i64>,
 }
@@ -464,7 +465,7 @@ impl Database {
         }
         let row_lock = self.for_update_clause();
         let user_query = format!(
-            "SELECT is_disabled, can_manage_server, deleted_at FROM users WHERE id = ?{row_lock}"
+            "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at FROM users WHERE id = ?{row_lock}"
         );
         let Some(current) = self
             .query_as::<UserPermissionStateRow>(sqlx::AssertSqlSafe(user_query))
@@ -792,7 +793,8 @@ impl Database {
         self.query(
             "SELECT id, username_normalized, display_name, password_hash,
                     has_password,
-                    is_disabled, is_admin, can_manage_server,
+                    is_disabled, disabled_reason, disabled_message, disabled_at,
+                    is_admin, can_manage_server,
                     can_remote_access, can_download, email, email_verified_at,
                     deleted_at, deletion_purge_at, last_login_at,
                     COALESCE(
@@ -818,7 +820,8 @@ impl Database {
         self.query(
             "SELECT id, username_normalized, display_name, password_hash,
                     has_password,
-                    is_disabled, is_admin, can_manage_server,
+                    is_disabled, disabled_reason, disabled_message, disabled_at,
+                    is_admin, can_manage_server,
                     can_remote_access, can_download, email, email_verified_at,
                     deleted_at, deletion_purge_at, last_login_at,
                     COALESCE(
@@ -846,7 +849,8 @@ impl Database {
             format!(
                 "SELECT id, username_normalized, display_name, password_hash,
                             has_password,
-                            is_disabled, is_admin, can_manage_server,
+                            is_disabled, disabled_reason, disabled_message, disabled_at,
+                            is_admin, can_manage_server,
                             can_remote_access, can_download, email, email_verified_at,
                             deleted_at, deletion_purge_at, last_login_at,
                             COALESCE(
@@ -901,7 +905,8 @@ impl Database {
         );
         format!(
             "id, username_normalized, display_name, has_password,
-             is_disabled, is_admin, can_manage_server, can_remote_access,
+             is_disabled, disabled_reason, disabled_message, disabled_at,
+             is_admin, can_manage_server, can_remote_access,
              can_download, email, email_verified_at, deleted_at,
              deletion_purge_at, last_login_at,
              {activity_expression} AS last_activity_at,
@@ -1043,7 +1048,8 @@ impl Database {
         let query = format!(
             "SELECT id, username_normalized, display_name, password_hash,
                     has_password,
-                    is_disabled, is_admin, can_manage_server,
+                    is_disabled, disabled_reason, disabled_message, disabled_at,
+                    is_admin, can_manage_server,
                     can_remote_access, can_download, email, email_verified_at,
                     deleted_at, deletion_purge_at, last_login_at,
                     COALESCE(
@@ -1093,7 +1099,8 @@ impl Database {
         let query = format!(
             "SELECT id, username_normalized, display_name, password_hash,
                     has_password,
-                    is_disabled, is_admin, can_manage_server,
+                    is_disabled, disabled_reason, disabled_message, disabled_at,
+                    is_admin, can_manage_server,
                     can_remote_access, can_download, email, email_verified_at,
                     deleted_at, deletion_purge_at, last_login_at,
                     COALESCE(
@@ -1140,7 +1147,8 @@ impl Database {
         self.query(
             "SELECT id, username_normalized, display_name, password_hash,
                     has_password,
-                    is_disabled, is_admin, can_manage_server,
+                    is_disabled, disabled_reason, disabled_message, disabled_at,
+                    is_admin, can_manage_server,
                     can_remote_access, can_download, email, email_verified_at,
                     deleted_at, deletion_purge_at, last_login_at,
                     COALESCE(
@@ -1230,7 +1238,7 @@ impl Database {
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let Some(current) = self
             .query_as::<UserPermissionStateRow>(
-                "SELECT is_disabled, can_manage_server, deleted_at
+                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
              FROM users WHERE id = ?",
             )
             .bind(user_id)
@@ -1280,37 +1288,98 @@ impl Database {
         } else {
             Vec::new()
         };
-        self.query(
-            "UPDATE users
-             SET display_name = COALESCE(?, display_name),
-                 password_hash = COALESCE(?, password_hash),
-                 has_password = COALESCE(?, has_password),
-                 is_disabled = COALESCE(?, is_disabled),
-                 is_admin = COALESCE(?, is_admin),
-                 can_manage_server = COALESCE(?, can_manage_server),
-                 can_remote_access = COALESCE(?, can_remote_access),
-                 can_download = COALESCE(?, can_download),
-                 updated_at = unixepoch()
-             WHERE id = ?",
-        )
-        .bind(update.display_name)
-        .bind(update.password_hash)
-        .bind(update.has_password.map(database_flag))
-        .bind(is_disabled)
-        .bind(is_admin)
-        .bind(can_manage_server)
-        .bind(can_remote_access)
-        .bind(can_download)
-        .bind(user_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
+        let now: i64 = self
+            .query_scalar("SELECT unixepoch()")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let (update_reason_meta, next_reason, next_message, next_disabled_at): (
+            bool,
+            &str,
+            &str,
+            Option<i64>,
+        ) =
+            match update.is_disabled {
+                Some(true) => {
+                    let reason = update
+                        .disabled_reason
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("admin_manual");
+                    let message = update.disabled_message.map(str::trim).unwrap_or(
+                        if reason == "admin_manual" {
+                            "disabled by admin"
+                        } else {
+                            ""
+                        },
+                    );
+                    (true, reason, message, Some(now))
+                }
+                Some(false) => (true, "", "", None),
+                None => (false, "", "", None),
+            };
+        if update_reason_meta {
+            self.query(
+                "UPDATE users
+                 SET display_name = COALESCE(?, display_name),
+                     password_hash = COALESCE(?, password_hash),
+                     has_password = COALESCE(?, has_password),
+                     is_disabled = COALESCE(?, is_disabled),
+                     disabled_reason = ?,
+                     disabled_message = ?,
+                     disabled_at = ?,
+                     is_admin = COALESCE(?, is_admin),
+                     can_manage_server = COALESCE(?, can_manage_server),
+                     can_remote_access = COALESCE(?, can_remote_access),
+                     can_download = COALESCE(?, can_download),
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(update.display_name)
+            .bind(update.password_hash)
+            .bind(update.has_password.map(database_flag))
+            .bind(is_disabled)
+            .bind(next_reason)
+            .bind(next_message)
+            .bind(next_disabled_at)
+            .bind(is_admin)
+            .bind(can_manage_server)
+            .bind(can_remote_access)
+            .bind(can_download)
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        } else {
+            self.query(
+                "UPDATE users
+                 SET display_name = COALESCE(?, display_name),
+                     password_hash = COALESCE(?, password_hash),
+                     has_password = COALESCE(?, has_password),
+                     is_disabled = COALESCE(?, is_disabled),
+                     is_admin = COALESCE(?, is_admin),
+                     can_manage_server = COALESCE(?, can_manage_server),
+                     can_remote_access = COALESCE(?, can_remote_access),
+                     can_download = COALESCE(?, can_download),
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(update.display_name)
+            .bind(update.password_hash)
+            .bind(update.has_password.map(database_flag))
+            .bind(is_disabled)
+            .bind(is_admin)
+            .bind(can_manage_server)
+            .bind(can_remote_access)
+            .bind(can_download)
+            .bind(now)
+            .bind(user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        }
         if !current_disabled && next_disabled {
-            let now: i64 = self
-                .query_scalar("SELECT unixepoch()")
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
             self.revoke_user_sessions_and_playback_in_transaction(&mut transaction, user_id, now)
                 .await?;
         }
@@ -1322,6 +1391,253 @@ impl Database {
             .find_user_by_id(user_id)
             .await?
             .map(|user| (user, hls_session_ids)))
+    }
+
+    /// Atomically disables a user with `reason`/`message` ONLY if the user is currently enabled
+    /// or already disabled for the same `reason`. Never overwrites another active reason (e.g.
+    /// `admin_manual` or `risk:*`).
+    pub(crate) async fn set_user_disabled_if_not_other_reason(
+        &self,
+        user_id: &str,
+        reason: &str,
+        message: &str,
+    ) -> Result<bool, StorageError> {
+        let retry_deadline = Instant::now() + SQLITE_USER_UPDATE_RETRY_WINDOW;
+        loop {
+            match self
+                .set_user_disabled_if_not_other_reason_once(user_id, reason, message)
+                .await
+            {
+                Err(error)
+                    if self.is_sqlite()
+                        && is_sqlite_lock_error(&error)
+                        && Instant::now() < retry_deadline =>
+                {
+                    tokio::time::sleep(SQLITE_USER_UPDATE_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn set_user_disabled_if_not_other_reason_once(
+        &self,
+        user_id: &str,
+        reason: &str,
+        message: &str,
+    ) -> Result<bool, StorageError> {
+        let trimmed_reason = reason.trim();
+        let trimmed_message = message.trim();
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let Some(current) = self
+            .query_as::<UserPermissionStateRow>(
+                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
+                 FROM users WHERE id = ?",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+        else {
+            return Ok(false);
+        };
+        if current.deleted_at.is_some() {
+            return Ok(false);
+        }
+        let current_disabled = current.is_disabled != 0;
+        let current_reason = current.disabled_reason.trim();
+        if current_disabled && current_reason != trimmed_reason {
+            return Ok(false);
+        }
+        if current.can_manage_server != 0 && !current_disabled {
+            let remaining: i64 = self
+                .query_scalar(
+                    "SELECT COUNT(*) FROM users
+                     WHERE can_manage_server = 1 AND is_disabled = 0
+                       AND deleted_at IS NULL AND id != ?",
+                )
+                .bind(user_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            if remaining == 0 {
+                return Err(StorageError::LastManager);
+            }
+        }
+        let now: i64 = self
+            .query_scalar("SELECT unixepoch()")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        self.query(
+            "UPDATE users
+             SET is_disabled = 1,
+                 disabled_reason = ?,
+                 disabled_message = ?,
+                 disabled_at = ?,
+                 updated_at = ?
+             WHERE id = ? AND deleted_at IS NULL
+               AND (is_disabled = 0 OR disabled_reason = ?)",
+        )
+        .bind(trimmed_reason)
+        .bind(trimmed_message)
+        .bind(now)
+        .bind(now)
+        .bind(user_id)
+        .bind(trimmed_reason)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+        if !current_disabled {
+            self.revoke_user_sessions_and_playback_in_transaction(&mut transaction, user_id, now)
+                .await?;
+        }
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        self.auth_cache().invalidate_users();
+        Ok(true)
+    }
+
+    /// Atomically re-enables a user ONLY if `is_disabled = 1` AND `disabled_reason = expected_reason`.
+    pub(crate) async fn clear_user_disabled_if_reason(
+        &self,
+        user_id: &str,
+        expected_reason: &str,
+    ) -> Result<ClearUserDisabledOutcome, StorageError> {
+        let retry_deadline = Instant::now() + SQLITE_USER_UPDATE_RETRY_WINDOW;
+        loop {
+            match self
+                .clear_user_disabled_if_reason_once(user_id, expected_reason)
+                .await
+            {
+                Err(error)
+                    if self.is_sqlite()
+                        && is_sqlite_lock_error(&error)
+                        && Instant::now() < retry_deadline =>
+                {
+                    tokio::time::sleep(SQLITE_USER_UPDATE_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn clear_user_disabled_if_reason_once(
+        &self,
+        user_id: &str,
+        expected_reason: &str,
+    ) -> Result<ClearUserDisabledOutcome, StorageError> {
+        let trimmed_expected = expected_reason.trim();
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let Some(current) = self
+            .query_as::<UserPermissionStateRow>(
+                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
+                 FROM users WHERE id = ?",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+        else {
+            return Ok(ClearUserDisabledOutcome::NotFound);
+        };
+        if current.deleted_at.is_some() {
+            return Ok(ClearUserDisabledOutcome::NotFound);
+        }
+        if current.is_disabled == 0 {
+            return Ok(ClearUserDisabledOutcome::NotDisabled);
+        }
+        if current.disabled_reason.trim() != trimmed_expected {
+            return Ok(ClearUserDisabledOutcome::DifferentReason(
+                current.disabled_reason,
+            ));
+        }
+        let now: i64 = self
+            .query_scalar("SELECT unixepoch()")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let res = self
+            .query(
+                "UPDATE users
+                 SET is_disabled = 0,
+                     disabled_reason = '',
+                     disabled_message = '',
+                     disabled_at = NULL,
+                     updated_at = ?
+                 WHERE id = ? AND deleted_at IS NULL
+                   AND is_disabled = 1 AND disabled_reason = ?",
+            )
+            .bind(now)
+            .bind(user_id)
+            .bind(trimmed_expected)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        if res.rows_affected() > 0 {
+            self.auth_cache().invalidate_users();
+            Ok(ClearUserDisabledOutcome::Cleared)
+        } else {
+            Ok(ClearUserDisabledOutcome::NotDisabled)
+        }
+    }
+
+    pub(crate) async fn list_disabled_users(
+        &self,
+        reason_filter: Option<&str>,
+    ) -> Result<Vec<StoredUser>, StorageError> {
+        let limit = MAX_USER_DIRECTORY_ENTRIES * 10;
+        let trimmed_reason = reason_filter.map(str::trim).filter(|s| !s.is_empty());
+        let rows = if let Some(reason) = trimmed_reason {
+            self.query(
+                "SELECT id, username_normalized, display_name, password_hash,
+                        has_password,
+                        is_disabled, disabled_reason, disabled_message, disabled_at,
+                        is_admin, can_manage_server,
+                        can_remote_access, can_download, email, email_verified_at,
+                        deleted_at, deletion_purge_at, last_login_at,
+                        COALESCE(
+                            (SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
+                             FROM access_tokens at WHERE at.user_id = users.id),
+                            last_login_at
+                        ) AS last_activity_at
+                 FROM users
+                 WHERE deleted_at IS NULL AND is_disabled = 1 AND disabled_reason = ?
+                 ORDER BY username_normalized
+                 LIMIT ?",
+            )
+            .bind(reason)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+        } else {
+            self.query(
+                "SELECT id, username_normalized, display_name, password_hash,
+                        has_password,
+                        is_disabled, disabled_reason, disabled_message, disabled_at,
+                        is_admin, can_manage_server,
+                        can_remote_access, can_download, email, email_verified_at,
+                        deleted_at, deletion_purge_at, last_login_at,
+                        COALESCE(
+                            (SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
+                             FROM access_tokens at WHERE at.user_id = users.id),
+                            last_login_at
+                        ) AS last_activity_at
+                 FROM users
+                 WHERE deleted_at IS NULL AND is_disabled = 1
+                 ORDER BY username_normalized
+                 LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?
+        };
+        rows.into_iter()
+            .map(stored_user)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(self.sqlx_err())
     }
 
     pub(crate) async fn delete_user(&self, user_id: &str) -> Result<bool, StorageError> {
@@ -1372,7 +1688,7 @@ impl Database {
         let mut transaction = self.begin_metadata_write_transaction().await?;
         let Some(current) = self
             .query_as::<UserPermissionStateRow>(
-                "SELECT is_disabled, can_manage_server, deleted_at
+                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
                  FROM users WHERE id = ?",
             )
             .bind(user_id)

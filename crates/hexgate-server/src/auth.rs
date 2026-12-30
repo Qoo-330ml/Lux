@@ -12,21 +12,21 @@ use std::time::{Duration, Instant};
 
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use axum::Json;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, StatusCode, Uri};
-use axum::Json;
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use hexgate_core::trusted_proxy::{parse_trusted_proxy_prefixes, resolve_client_ip, IpPrefix};
 use hexgate_core::HexgateConfig;
+use hexgate_core::trusted_proxy::{IpPrefix, parse_trusted_proxy_prefixes, resolve_client_ip};
 use hmac::{Hmac, Mac};
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use parking_lot::Mutex;
 use rand::rngs::OsRng;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::state::AppState;
@@ -450,7 +450,13 @@ impl PublicRateLimiter {
     }
 
     /// Return remaining quota for `(scope, key)` without consuming a slot.
-    pub fn remaining(&self, scope: &str, key: &str, max_requests: usize, window: Duration) -> usize {
+    pub fn remaining(
+        &self,
+        scope: &str,
+        key: &str,
+        max_requests: usize,
+        window: Duration,
+    ) -> usize {
         if max_requests == 0 {
             return usize::MAX;
         }
@@ -592,11 +598,7 @@ fn emby_auth_param_from_header(value: &str, target_key: &str) -> Option<String> 
         if !matched {
             continue;
         }
-        let val = raw_v
-            .trim()
-            .trim_matches('\\')
-            .trim_matches('"')
-            .trim();
+        let val = raw_v.trim().trim_matches('\\').trim_matches('"').trim();
         if !val.is_empty() {
             return Some(val.to_owned());
         }
@@ -670,7 +672,10 @@ pub fn extract_emby_device_id(headers: &HeaderMap, query: Option<&str>) -> Optio
     if let Some(dev) = extract_query_param_ci(query, &["deviceid", "x-emby-device-id"]) {
         return Some(dev);
     }
-    if let Some(v) = headers.get("x-emby-device-id").and_then(|v| v.to_str().ok()) {
+    if let Some(v) = headers
+        .get("x-emby-device-id")
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
@@ -926,56 +931,100 @@ pub async fn check_emby_user_playback_access(
     .ok()
     .flatten();
 
-    let (resolved_uid, resolved_name, enabled, expires_at, never_expires) = match account_row {
-        Some(row) => row,
-        None => (key.to_owned(), String::new(), 1, None, 0),
-    };
-
-    // 2. Check active ban state in `emby_user_ban_states`
-    let ban_row: Option<(String, String)> = sqlx::query_as(
-        "SELECT reason, message FROM emby_user_ban_states \
-         WHERE active = 1 AND (emby_user_id = ? OR (? != '' AND LOWER(emby_user_name) = LOWER(?))) \
-         LIMIT 1",
-    )
-    .bind(&resolved_uid)
-    .bind(&resolved_name)
-    .bind(&resolved_name)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-
-    if let Some((reason, message)) = ban_row {
-        let detail = if !message.trim().is_empty() {
-            message
-        } else if !reason.trim().is_empty() {
-            reason.clone()
-        } else {
-            "account banned".to_owned()
+    let (mut resolved_uid, mut resolved_name, enabled, expires_at, never_expires) =
+        match account_row {
+            Some(row) => row,
+            None => (key.to_owned(), String::new(), 1, None, 0),
         };
-        if reason.eq_ignore_ascii_case("expired_grace")
-            || reason.to_ascii_lowercase().contains("expired")
-        {
-            return EmbyUserAccessStatus::Expired {
+
+    // 2. Check disabled/ban state:
+    //    - In Lux embedded mode (`host_users().is_some()`), Lux `users` is the sole source of
+    //      truth (`is_disabled`, `disabled_reason`, `disabled_message`).
+    //    - In standalone mode, fall back to local `emby_user_ban_states` + `emby_user_accounts.enabled`.
+    if let Some(host) = state.host_users() {
+        let host_user = match host.get_user(&resolved_uid).await {
+            Ok(Some(u)) => Some(u),
+            Ok(None) => host.find_user_by_name(key).await.ok().flatten(),
+            Err(_) => None,
+        };
+        if let Some(host_user) = host_user {
+            resolved_uid = host_user.id;
+            if resolved_name.trim().is_empty() {
+                resolved_name = host_user.username;
+            }
+            if host_user.is_disabled {
+                let reason = host_user.disabled_reason.trim();
+                let message = host_user.disabled_message.trim();
+                let detail = if !message.is_empty() {
+                    message.to_owned()
+                } else if !reason.is_empty() {
+                    reason.to_owned()
+                } else {
+                    "account disabled".to_owned()
+                };
+                if reason.eq_ignore_ascii_case("expired_grace")
+                    || reason.to_ascii_lowercase().contains("expired")
+                {
+                    return EmbyUserAccessStatus::Expired {
+                        user_id: resolved_uid,
+                        user_name: resolved_name,
+                        reason: detail,
+                    };
+                }
+                return EmbyUserAccessStatus::Banned {
+                    user_id: resolved_uid,
+                    user_name: resolved_name,
+                    reason: detail,
+                };
+            }
+        }
+    } else {
+        // Standalone mode: check active ban state in `emby_user_ban_states`
+        let ban_row: Option<(String, String)> = sqlx::query_as(
+            "SELECT reason, message FROM emby_user_ban_states \
+             WHERE active = 1 AND (emby_user_id = ? OR (? != '' AND LOWER(emby_user_name) = LOWER(?))) \
+             LIMIT 1",
+        )
+        .bind(&resolved_uid)
+        .bind(&resolved_name)
+        .bind(&resolved_name)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((reason, message)) = ban_row {
+            let detail = if !message.trim().is_empty() {
+                message
+            } else if !reason.trim().is_empty() {
+                reason.clone()
+            } else {
+                "account banned".to_owned()
+            };
+            if reason.eq_ignore_ascii_case("expired_grace")
+                || reason.to_ascii_lowercase().contains("expired")
+            {
+                return EmbyUserAccessStatus::Expired {
+                    user_id: resolved_uid,
+                    user_name: resolved_name,
+                    reason: detail,
+                };
+            }
+            return EmbyUserAccessStatus::Banned {
                 user_id: resolved_uid,
                 user_name: resolved_name,
                 reason: detail,
             };
         }
-        return EmbyUserAccessStatus::Banned {
-            user_id: resolved_uid,
-            user_name: resolved_name,
-            reason: detail,
-        };
-    }
 
-    // 3. Check disabled account flag
-    if enabled == 0 {
-        return EmbyUserAccessStatus::Banned {
-            user_id: resolved_uid,
-            user_name: resolved_name,
-            reason: "account disabled".to_owned(),
-        };
+        // Standalone mode: check disabled account flag
+        if enabled == 0 {
+            return EmbyUserAccessStatus::Banned {
+                user_id: resolved_uid,
+                user_name: resolved_name,
+                reason: "account disabled".to_owned(),
+            };
+        }
     }
 
     // 4. Check expiry date (`never_expires == 0` and local expiry date < today, Go parity)
@@ -1221,8 +1270,8 @@ async fn get_emby_endpoint_with_jellyfin_fallback(
     token: &str,
 ) -> std::result::Result<reqwest::Response, reqwest::Error> {
     let base = emby_url.trim_end_matches('/');
-    let has_emby_suffix = base.len() >= 5
-        && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b"/emby");
+    let has_emby_suffix =
+        base.len() >= 5 && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b"/emby");
     let primary_url = if has_emby_suffix {
         format!("{base}{suffix}")
     } else {
@@ -1281,7 +1330,11 @@ async fn probe_emby_token_upstream(
                 let mut matched_uid = String::new();
                 if !target_dev.is_empty() {
                     for s in &sessions {
-                        let dev = s.get("DeviceId").and_then(Value::as_str).unwrap_or("").trim();
+                        let dev = s
+                            .get("DeviceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
                         if !dev.eq_ignore_ascii_case(target_dev) {
                             continue;
                         }
@@ -1411,7 +1464,11 @@ fn prefix_from_addr_and_mask(addr: IpAddr, mask: IpAddr) -> Option<IpPrefix> {
         (IpAddr::V4(ip), IpAddr::V4(m)) => {
             let bits = u32::from(m);
             let ones = bits.leading_ones() as u8;
-            let expected = if ones == 0 { 0u32 } else { !0u32 << (32 - ones) };
+            let expected = if ones == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - ones)
+            };
             if bits != expected {
                 return None;
             }
@@ -1436,7 +1493,7 @@ fn prefix_from_addr_and_mask(addr: IpAddr, mask: IpAddr) -> Option<IpPrefix> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
-    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::ffi::{CStr, c_char, c_int, c_void};
 
     #[cfg(target_os = "linux")]
     mod sys {
@@ -1518,7 +1575,10 @@ fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
     }
 
     #[cfg(target_os = "linux")]
-    unsafe fn decode_sockaddr(ptr: *const sys::SockAddr, expected_family: Option<u16>) -> Option<IpAddr> {
+    unsafe fn decode_sockaddr(
+        ptr: *const sys::SockAddr,
+        expected_family: Option<u16>,
+    ) -> Option<IpAddr> {
         if ptr.is_null() {
             return None;
         }
@@ -1542,7 +1602,10 @@ fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
     }
 
     #[cfg(target_os = "macos")]
-    unsafe fn decode_sockaddr(ptr: *const sys::SockAddr, expected_family: Option<u8>) -> Option<IpAddr> {
+    unsafe fn decode_sockaddr(
+        ptr: *const sys::SockAddr,
+        expected_family: Option<u8>,
+    ) -> Option<IpAddr> {
         if ptr.is_null() {
             return None;
         }
@@ -1557,7 +1620,11 @@ fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
             sys::AF_INET => {
                 // BSD/macOS netmasks can be compact (sa_len < 16); zero-pad trailing bytes safely.
                 let mut buf = [0u8; std::mem::size_of::<sys::SockAddrIn>()];
-                let copy_len = if sa_len == 0 { buf.len() } else { sa_len.min(buf.len()) };
+                let copy_len = if sa_len == 0 {
+                    buf.len()
+                } else {
+                    sa_len.min(buf.len())
+                };
                 unsafe {
                     std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), buf.as_mut_ptr(), copy_len);
                 }
@@ -1566,7 +1633,11 @@ fn enumerate_up_interface_addrs() -> Vec<(String, IpAddr, Option<IpPrefix>)> {
             }
             sys::AF_INET6 => {
                 let mut buf = [0u8; std::mem::size_of::<sys::SockAddrIn6>()];
-                let copy_len = if sa_len == 0 { buf.len() } else { sa_len.min(buf.len()) };
+                let copy_len = if sa_len == 0 {
+                    buf.len()
+                } else {
+                    sa_len.min(buf.len())
+                };
                 unsafe {
                     std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), buf.as_mut_ptr(), copy_len);
                 }
@@ -1740,13 +1811,14 @@ fn is_direct_container_bridge_hairpin(
     // Scenario 2: Host-network Hexgate receiving traffic from a same-host container bridge subnet.
     // Disabled when embedded inside Lux (Lux security policy forbids blanket bridge subnet trust).
     if allow_bridge_subnet_trust
-        && topo.container_bridges.iter().any(|pfx| pfx.contains(remote))
+        && topo
+            .container_bridges
+            .iter()
+            .any(|pfx| pfx.contains(remote))
     {
         for srv in resolved_emby_ips {
             let srv_c = srv.to_canonical();
-            if srv_c.is_loopback()
-                || topo.local_addrs.iter().any(|a| a.to_canonical() == srv_c)
-            {
+            if srv_c.is_loopback() || topo.local_addrs.iter().any(|a| a.to_canonical() == srv_c) {
                 return true;
             }
         }
@@ -1985,8 +2057,8 @@ pub async fn verify_playback_auth(
 
     // 3. Bearer JWT (Admin or Emby User Portal)
     if authed_method.is_none() {
-        let jwt_candidate = extract_bearer_header(headers)
-            .or_else(|| extract_query_param_ci(query, &["token"]));
+        let jwt_candidate =
+            extract_bearer_header(headers).or_else(|| extract_query_param_ci(query, &["token"]));
         if let Some(tok) = jwt_candidate
             && let Ok(claims) = decode_token(&state.jwt_secret(), &tok)
         {
@@ -2226,8 +2298,16 @@ mod tests {
         let past_exp = Utc::now().timestamp() - 10;
         let past_sig = compute_playback_hmac(secret, "115", "pc1", "", "u1", past_exp);
         assert!(
-            verify_playback_hmac(secret, "115", "pc1", "", "u1", &past_exp.to_string(), &past_sig)
-                .is_none()
+            verify_playback_hmac(
+                secret,
+                "115",
+                "pc1",
+                "",
+                "u1",
+                &past_exp.to_string(),
+                &past_sig
+            )
+            .is_none()
         );
     }
 
@@ -2430,11 +2510,8 @@ mod tests {
         );
         // Explicit UserId takes precedence over luxPlaybackUserId (matches Go firstNonEmptyString)
         assert_eq!(
-            extract_emby_user_id(
-                &empty,
-                Some("UserId=emby-u-1&luxPlaybackUserId=lux-u-9")
-            )
-            .as_deref(),
+            extract_emby_user_id(&empty, Some("UserId=emby-u-1&luxPlaybackUserId=lux-u-9"))
+                .as_deref(),
             Some("emby-u-1")
         );
         // Authorization header UserId also takes precedence over luxPlaybackUserId
@@ -2473,9 +2550,15 @@ mod tests {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 if tok == "valid-user-token" {
-                    (StatusCode::OK, Json(json!({ "Id": "u-live", "Name": "Live" })))
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "Id": "u-live", "Name": "Live" })),
+                    )
                 } else {
-                    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad token" })))
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "bad token" })),
+                    )
                 }
             }),
         );
@@ -2600,12 +2683,16 @@ mod tests {
         let mock_jf = axum::Router::new()
             .route("/emby/Users/{id}", get(|| async { StatusCode::NOT_FOUND }))
             .route("/emby/Sessions", get(|| async { StatusCode::NOT_FOUND }))
-            .route("/emby/System/Endpoint", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/emby/System/Endpoint",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
             .route("/emby/Users/Me", get(|| async { StatusCode::NOT_FOUND }))
             .route(
                 "/Users/jf-u1",
                 get(|headers: HeaderMap| async move {
-                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-user") {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-user")
+                    {
                         (StatusCode::OK, Json(json!({ "Id": "jf-u1" })))
                     } else {
                         (StatusCode::FORBIDDEN, Json(json!({})))
@@ -2615,7 +2702,8 @@ mod tests {
             .route(
                 "/Sessions",
                 get(|headers: HeaderMap| async move {
-                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-sess") {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-sess")
+                    {
                         (
                             StatusCode::OK,
                             Json(json!([
@@ -2632,7 +2720,10 @@ mod tests {
                 "/System/Endpoint",
                 get(|headers: HeaderMap| async move {
                     if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-ep") {
-                        (StatusCode::OK, Json(json!({ "IsLocal": true, "IsInNetwork": true })))
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "IsLocal": true, "IsInNetwork": true })),
+                        )
                     } else {
                         (StatusCode::NOT_FOUND, Json(json!({})))
                     }

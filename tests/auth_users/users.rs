@@ -1933,7 +1933,11 @@ async fn admin_can_manage_users_and_last_manager_is_protected()
             .as_array()
             .is_some_and(|users| {
                 users.iter().any(|user| {
-                    user["id"] == admin_user.id.to_string() && user["isDisabled"] == true
+                    user["id"] == admin_user.id.to_string()
+                        && user["isDisabled"] == true
+                        && user["disabledReason"] == "admin_manual"
+                        && user["disabledMessage"] == "disabled by admin"
+                        && user["disabledAt"].is_i64()
                 })
             })
     );

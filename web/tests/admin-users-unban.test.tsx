@@ -18,6 +18,7 @@ describe("formatHexBanReason", () => {
   it("translates known HexGate restriction reasons and appends meaningful detail", () => {
     expect(formatHexBanReason("risk:multi_ip", "同时在 3 个 IP 播放")).toBe("多 IP 并发风控：同时在 3 个 IP 播放");
     expect(formatHexBanReason("expired_grace_exhausted", "")).toBe("到期宽限耗尽");
+    expect(formatHexBanReason("refund_revoked", "")).toBe("退款吊销");
     expect(formatHexBanReason("admin_manual", "disabled by admin")).toBe("管理员禁用");
     expect(formatHexBanReason("risk:custom_rule")).toBe("风控限制（custom_rule）");
     expect(formatHexBanReason(undefined, undefined)).toBe("账号已禁用");
@@ -149,6 +150,55 @@ describe("Unified disabled status with reason and inline re-enable actions", () 
     });
     expect(container.querySelector(".lux-users-ban-banner")?.textContent).toContain("立即启用");
     expect(container.querySelector(".lux-membership-grid")?.textContent).not.toContain("封禁中");
+  });
+
+  it("displays Lux single-source disabledReason and disabledMessage even when HexGate membership list is empty", async () => {
+    mockHexFetch([]);
+    vi.spyOn(api, "adminUsers").mockResolvedValue({
+      users: [{
+        id: "user-lux-only",
+        usernameNormalized: "luxviewer",
+        displayName: "Lux 观众",
+        isDisabled: true,
+        disabledReason: "risk:multi_ip",
+        disabledMessage: "同时在 4 个 IP 播放",
+        disabledAt: 1767225600,
+        isAdmin: false,
+        canManageServer: false,
+        canRemoteAccess: true,
+        canDownload: false,
+      }],
+    });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [] });
+    const update = vi.spyOn(api, "updateAdminUser").mockResolvedValue({
+      user: {
+        id: "user-lux-only",
+        usernameNormalized: "luxviewer",
+        displayName: "Lux 观众",
+        isDisabled: false,
+        disabledReason: "",
+        disabledMessage: "",
+        disabledAt: null,
+        isAdmin: false,
+      },
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    renderUsersList();
+
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("多 IP 并发风控：同时在 4 个 IP 播放"));
+    });
+    expect(container.textContent).toContain("已禁用");
+    expect(container.querySelector(".lux-users-chip-count")?.textContent).toBe("1");
+
+    const inlineEnable = container.querySelector<HTMLButtonElement>('button[aria-label="快捷启用Lux 观众"]');
+    expect(inlineEnable).toBeTruthy();
+    await act(async () => {
+      inlineEnable?.click();
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith("user-lux-only", { isDisabled: false }));
+    });
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("多 IP 并发风控：同时在 4 个 IP 播放"));
   });
 
   function mockHexFetch(hexUsers: HexAdminUserSummary[]) {

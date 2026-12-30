@@ -30,6 +30,9 @@ pub(crate) struct StoredUser {
     pub(crate) password_hash: String,
     pub(crate) has_password: bool,
     pub(crate) is_disabled: bool,
+    pub(crate) disabled_reason: String,
+    pub(crate) disabled_message: String,
+    pub(crate) disabled_at: Option<i64>,
     pub(crate) is_admin: bool,
     pub(crate) can_manage_server: bool,
     pub(crate) can_remote_access: bool,
@@ -143,6 +146,9 @@ pub(crate) struct StoredAdminUserListItem {
     pub(crate) display_name: String,
     pub(crate) has_password: bool,
     pub(crate) is_disabled: bool,
+    pub(crate) disabled_reason: String,
+    pub(crate) disabled_message: String,
+    pub(crate) disabled_at: Option<i64>,
     pub(crate) is_admin: bool,
     pub(crate) can_manage_server: bool,
     pub(crate) can_remote_access: bool,
@@ -207,6 +213,9 @@ pub(crate) struct StoredUserRow {
     pub(crate) password_hash: String,
     pub(crate) has_password: i64,
     pub(crate) is_disabled: i64,
+    pub(crate) disabled_reason: String,
+    pub(crate) disabled_message: String,
+    pub(crate) disabled_at: Option<i64>,
     pub(crate) is_admin: i64,
     pub(crate) can_manage_server: i64,
     pub(crate) can_remote_access: i64,
@@ -228,6 +237,9 @@ pub(crate) fn stored_user(row: sqlx::any::AnyRow) -> Result<StoredUser, sqlx::Er
         password_hash: row.password_hash,
         has_password: row.has_password != 0,
         is_disabled: row.is_disabled != 0,
+        disabled_reason: row.disabled_reason,
+        disabled_message: row.disabled_message,
+        disabled_at: row.disabled_at,
         is_admin: row.is_admin != 0,
         can_manage_server: row.can_manage_server != 0,
         can_remote_access: row.can_remote_access != 0,
@@ -250,6 +262,9 @@ pub(crate) struct StoredAdminUserListItemRow {
     pub(crate) display_name: String,
     pub(crate) has_password: i64,
     pub(crate) is_disabled: i64,
+    pub(crate) disabled_reason: String,
+    pub(crate) disabled_message: String,
+    pub(crate) disabled_at: Option<i64>,
     pub(crate) is_admin: i64,
     pub(crate) can_manage_server: i64,
     pub(crate) can_remote_access: i64,
@@ -274,6 +289,9 @@ pub(crate) fn stored_admin_user_list_item(
         display_name: row.display_name,
         has_password: row.has_password != 0,
         is_disabled: row.is_disabled != 0,
+        disabled_reason: row.disabled_reason,
+        disabled_message: row.disabled_message,
+        disabled_at: row.disabled_at,
         is_admin: row.is_admin != 0,
         can_manage_server: row.can_manage_server != 0,
         can_remote_access: row.can_remote_access != 0,
@@ -289,17 +307,28 @@ pub(crate) fn stored_admin_user_list_item(
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClearUserDisabledOutcome {
+    Cleared,
+    NotDisabled,
+    DifferentReason(String),
+    NotFound,
+}
+
 pub(crate) fn stored_user_permission_preset_source(
     row: sqlx::any::AnyRow,
 ) -> Result<StoredUserPermissionPresetSource, sqlx::Error> {
     StoredUserPermissionPresetSource::from_row(&row)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UpdateUser<'a> {
     pub(crate) display_name: Option<&'a str>,
     pub(crate) password_hash: Option<&'a str>,
     pub(crate) has_password: Option<bool>,
     pub(crate) is_disabled: Option<bool>,
+    pub(crate) disabled_reason: Option<&'a str>,
+    pub(crate) disabled_message: Option<&'a str>,
     pub(crate) is_admin: Option<bool>,
     pub(crate) can_manage_server: Option<bool>,
     pub(crate) can_remote_access: Option<bool>,

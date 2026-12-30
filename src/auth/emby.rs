@@ -830,6 +830,9 @@ fn user_record(stored: crate::storage::StoredUser) -> Result<UserRecord, EmbyAut
         display_name: stored.display_name,
         has_password: stored.has_password,
         is_disabled: stored.is_disabled,
+        disabled_reason: stored.disabled_reason,
+        disabled_message: stored.disabled_message,
+        disabled_at: stored.disabled_at,
         is_admin: stored.is_admin,
         can_manage_server: stored.can_manage_server,
         can_remote_access: stored.can_remote_access,
@@ -1273,10 +1276,7 @@ mod route_token_tests {
                     password_hash: None,
                     has_password: None,
                     is_disabled: Some(true),
-                    is_admin: None,
-                    can_manage_server: None,
-                    can_remote_access: None,
-                    can_download: None,
+                    ..Default::default()
                 },
             )
             .await?;

@@ -17,36 +17,36 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use hexgate_core::config::{normalize_monitor_risk_action, ClientControlRule, EmbyConfig};
+use hexgate_core::config::{ClientControlRule, EmbyConfig, normalize_monitor_risk_action};
 use hexgate_core::host_bridges::HostProvisionUserRequest;
-use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
+use hexgate_core::{HexError, HexgateConfig, StorageDriver, normalize_cloud_path};
 use hexgate_db::{
     EmbyPlaybackSessionQuery, EmbyRiskEventQuery, EmbyShadowEpisodeRow, MediaSegmentQuery,
     MediaSegmentRow, PendingDeletionRow, PlaybackStatEvent,
 };
 use hexgate_p115::PlaybackRouteContext;
 use hexgate_services::emby_client::{
-    extract_provider_ids, parse_i64_safe, provider_id_ignore_case, EmbyItemDetail,
+    EmbyItemDetail, extract_provider_ids, parse_i64_safe, provider_id_ignore_case,
 };
 use hexgate_services::{
+    ActivePlaybackSession, EmbyHttpClient, EmbyUser, MediaSegmentBackfillWorker,
+    RichNotificationPayload, RiskAlert, SeasonIntroMarkRow, SegmentItemMeta, SegmentLookupQuery,
     format_episode_display_title, is_notification_event_enabled, join_emby_endpoint,
-    normalize_imdb_id, normalize_storage_id, ActivePlaybackSession, EmbyHttpClient, EmbyUser,
-    MediaSegmentBackfillWorker, RichNotificationPayload, RiskAlert, SeasonIntroMarkRow,
-    SegmentItemMeta, SegmentLookupQuery,
+    normalize_imdb_id, normalize_storage_id,
 };
 use hexgate_subscription::StoreEmbyShadowLookup;
 use parking_lot::Mutex;
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use reqwest::Url;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::auth::{extract_client_ip, AdminAuth};
+use crate::auth::{AdminAuth, extract_client_ip};
 use crate::routes::{api_err, verify_webhook_or_admin};
 use crate::state::AppState;
 
@@ -118,10 +118,8 @@ fn claim_ttl_dedupe_slot(
                 map.remove(&old_key);
             }
         } else {
-            let mut entries: Vec<(String, Instant)> = map
-                .iter()
-                .map(|e| (e.key().clone(), *e.value()))
-                .collect();
+            let mut entries: Vec<(String, Instant)> =
+                map.iter().map(|e| (e.key().clone(), *e.value())).collect();
             entries.sort_unstable_by_key(|(_, exp)| *exp);
             for (old_key, _) in entries.into_iter().take(remove_count) {
                 map.remove(&old_key);
@@ -160,7 +158,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         // Public Emby webhook (P0-11) & invites (P0-02)
         .route("/api/emby/event", post(emby_webhook_event))
-        .route("/api/public/emby-invites/{token}", get(inspect_public_invite))
+        .route(
+            "/api/public/emby-invites/{token}",
+            get(inspect_public_invite),
+        )
         .route(
             "/api/public/emby-invites/{token}/register",
             post(register_public_invite),
@@ -168,7 +169,10 @@ pub fn routes() -> Router<AppState> {
         // Emby Ops: Libraries, Fanart, Avatars, Posters, Stats, Watch Calendar & Shadow Sync
         .route("/api/emby/libraries", get(list_emby_libraries))
         .route("/api/emby/fanart", get(serve_emby_fanart))
-        .route("/api/emby/user-avatar/{user_id}", get(proxy_emby_user_avatar))
+        .route(
+            "/api/emby/user-avatar/{user_id}",
+            get(proxy_emby_user_avatar),
+        )
         .route(
             "/api/emby/monitor/poster/{item_id}",
             get(proxy_emby_item_poster),
@@ -202,7 +206,10 @@ pub fn routes() -> Router<AppState> {
         // Emby Users & Groups (P0-01 local-only delete!)
         .route("/api/users/emby", get(list_emby_users))
         .route("/api/users/emby/batch-expiry", post(batch_add_expiry))
-        .route("/api/users/emby/batch-clear-expiry", post(batch_clear_expiry))
+        .route(
+            "/api/users/emby/batch-clear-expiry",
+            post(batch_clear_expiry),
+        )
         .route(
             "/api/users/emby/batch-never-expire",
             post(batch_set_never_expire),
@@ -265,10 +272,7 @@ pub fn routes() -> Router<AppState> {
             "/api/segments/marks",
             get(list_season_marks).post(upsert_season_mark),
         )
-        .route(
-            "/api/emby/segments/marks/{id}",
-            delete(delete_season_mark),
-        )
+        .route("/api/emby/segments/marks/{id}", delete(delete_season_mark))
         .route("/api/segments/marks/{id}", delete(delete_season_mark))
 }
 
@@ -369,12 +373,7 @@ async fn effective_ip_threshold(state: &AppState, user_id: &str) -> usize {
     {
         return acc.ip_threshold as usize;
     }
-    state
-        .config
-        .read()
-        .emby_monitor
-        .max_concurrent_ips
-        .max(1)
+    state.config.read().emby_monitor.max_concurrent_ips.max(1)
 }
 
 /// Resolve the effective action label matching `EmbyMonitorService`'s exact Go policy
@@ -415,11 +414,7 @@ fn should_send_risk_notification(dedupe_key: &str) -> bool {
 /// Dispatch a rich risk alert notification via `NotificationService::send_rich_notification`,
 /// honoring `is_notification_event_enabled` and avoiding duplicate risk action execution
 /// (`EmbyMonitorService::record_playback_all` already executes the configured Go action once).
-async fn notify_risk_alert(
-    state: &AppState,
-    session: &ActivePlaybackSession,
-    alert: &RiskAlert,
-) {
+async fn notify_risk_alert(state: &AppState, session: &ActivePlaybackSession, alert: &RiskAlert) {
     let cfg = state.config.read().clone();
     if !cfg.emby_monitor.enabled || !is_notification_event_enabled(&cfg.notification, "risk") {
         return;
@@ -756,7 +751,10 @@ fn emby_poster_proxy_public_url(cfg: &HexgateConfig, item_id: &str) -> Option<St
     if iid.is_empty() {
         return None;
     }
-    Some(format!("{base}/api/emby/poster/{}", urlencoding::encode(iid)))
+    Some(format!(
+        "{base}/api/emby/poster/{}",
+        urlencoding::encode(iid)
+    ))
 }
 
 fn rewrite_emby_image_url_to_public_proxy(cfg: &HexgateConfig, raw_url: &str) -> Option<String> {
@@ -789,12 +787,7 @@ fn rewrite_emby_image_url_to_public_proxy(cfg: &HexgateConfig, raw_url: &str) ->
     Some(raw_url.trim().to_owned())
 }
 
-fn webhook_poster_item_id(
-    val: &Value,
-    item_type: &str,
-    item_id: &str,
-    series_id: &str,
-) -> String {
+fn webhook_poster_item_id(val: &Value, item_type: &str, item_id: &str, series_id: &str) -> String {
     let parent_thumb = first_nested_str(
         val,
         &[
@@ -816,13 +809,23 @@ fn webhook_poster_item_id(
         ],
     );
     if item_type.eq_ignore_ascii_case("episode") {
-        for cand in [series_id, parent_thumb.as_str(), parent_id.as_str(), item_id] {
+        for cand in [
+            series_id,
+            parent_thumb.as_str(),
+            parent_id.as_str(),
+            item_id,
+        ] {
             if !cand.trim().is_empty() {
                 return cand.trim().to_owned();
             }
         }
     }
-    for cand in [item_id, series_id, parent_thumb.as_str(), parent_id.as_str()] {
+    for cand in [
+        item_id,
+        series_id,
+        parent_thumb.as_str(),
+        parent_id.as_str(),
+    ] {
         if !cand.trim().is_empty() {
             return cand.trim().to_owned();
         }
@@ -830,7 +833,11 @@ fn webhook_poster_item_id(
     String::new()
 }
 
-fn find_nearest_fanart_url(state: &AppState, cfg: &HexgateConfig, media_path: &str) -> Option<String> {
+fn find_nearest_fanart_url(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    media_path: &str,
+) -> Option<String> {
     let base = hexgate_public_base_url(cfg)?;
     let trimmed = media_path.trim();
     if trimmed.is_empty() {
@@ -904,10 +911,7 @@ fn build_webhook_poster_url(
 }
 
 fn truncate_overview(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = collapsed.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -930,7 +934,12 @@ fn format_playback_progress_bar(pct: f64) -> String {
     let clamped = pct.clamp(0.0, 100.0);
     let filled = ((clamped / 10.0).round() as usize).min(10);
     let empty = 10 - filled;
-    format!("{}{} {:.1}%", "█".repeat(filled), "░".repeat(empty), clamped)
+    format!(
+        "{}{} {:.1}%",
+        "█".repeat(filled),
+        "░".repeat(empty),
+        clamped
+    )
 }
 
 fn emby_path_to_hexgate(cfg: &EmbyConfig, emby_path: &str) -> String {
@@ -955,10 +964,7 @@ fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     if let Ok(c) = path.canonicalize() {
         return Some(c);
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
@@ -1081,8 +1087,8 @@ fn extract_segment_meta_from_webhook(val: &Value) -> Option<SegmentItemMeta> {
         ],
     );
 
-    let is_episode = item_type.eq_ignore_ascii_case("episode")
-        || (!series_id.is_empty() && episode_number > 0);
+    let is_episode =
+        item_type.eq_ignore_ascii_case("episode") || (!series_id.is_empty() && episode_number > 0);
     if !is_episode {
         return None;
     }
@@ -1505,7 +1511,11 @@ async fn resolve_cloud_deletion_target_from_strm(
         let norm = normalize_cloud_path(&remote_path);
         remote_path = norm.clone();
 
-        if let Ok(Some(row)) = state.store.get_remote_file_by_path(&driver_name, &norm).await {
+        if let Ok(Some(row)) = state
+            .store
+            .get_remote_file_by_path(&driver_name, &norm)
+            .await
+        {
             if !row.file_id.trim().is_empty() {
                 remote_file_id = row.file_id.trim().to_owned();
             }
@@ -1873,10 +1883,7 @@ async fn cleanup_caches_after_immediate_delete(
     if !fid.is_empty() {
         let _ = state.store.delete_file_by_fid(fid).await;
         for key in &driver_keys {
-            let _ = state
-                .store
-                .delete_remote_file_by_remote_id(key, fid)
-                .await;
+            let _ = state.store.delete_remote_file_by_remote_id(key, fid).await;
         }
     }
     for key in &driver_keys {
@@ -1892,7 +1899,11 @@ async fn cleanup_caches_after_immediate_delete(
     }
 }
 
-fn emby_url_for_prefix_mode(base_url: &str, path_with_query: &str, use_emby_prefix: bool) -> String {
+fn emby_url_for_prefix_mode(
+    base_url: &str,
+    path_with_query: &str,
+    use_emby_prefix: bool,
+) -> String {
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let root = if trimmed_base.len() >= 5
         && trimmed_base.as_bytes()[trimmed_base.len() - 5..].eq_ignore_ascii_case(b"/emby")
@@ -1972,8 +1983,8 @@ async fn emby_get_json_with_fallback(
 
 fn episode_item_position(item: &Value) -> Option<(i64, i64)> {
     let ep = first_nested_opt_i64(item, &["/IndexNumber", "/index_number"])?;
-    let season = first_nested_opt_i64(item, &["/ParentIndexNumber", "/parent_index_number"])
-        .unwrap_or(0);
+    let season =
+        first_nested_opt_i64(item, &["/ParentIndexNumber", "/parent_index_number"]).unwrap_or(0);
     Some((season, ep))
 }
 
@@ -2036,7 +2047,11 @@ async fn resolve_prewarm_target_from_episode(
     emby_cfg: &EmbyConfig,
     next: &Value,
 ) -> Option<ParsedStrmTarget> {
-    let next_path = next.get("Path").and_then(Value::as_str).unwrap_or("").trim();
+    let next_path = next
+        .get("Path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if !next_path.is_empty() {
         let local_strm = emby_path_to_hexgate(emby_cfg, next_path);
         if let Ok(txt) = tokio::fs::read_to_string(&local_strm).await
@@ -2142,10 +2157,11 @@ async fn prewarm_next_episode_task(
         return;
     }
 
-    let Some(sf_key) = state
-        .services
-        .playbackstate
-        .try_begin_detail_preheat(next_id, "Mozilla/5.0", &user_id)
+    let Some(sf_key) =
+        state
+            .services
+            .playbackstate
+            .try_begin_detail_preheat(next_id, "Mozilla/5.0", &user_id)
     else {
         return;
     };
@@ -2224,10 +2240,7 @@ async fn prewarm_next_episode_task(
             }
         }
     }
-    state
-        .services
-        .playbackstate
-        .finish_detail_preheat(&sf_key);
+    state.services.playbackstate.finish_detail_preheat(&sf_key);
 }
 
 async fn emby_webhook_event(
@@ -2569,7 +2582,11 @@ async fn emby_webhook_event(
         && let Some(mut meta) = extract_segment_meta_from_webhook(&val)
     {
         let worker = MediaSegmentBackfillWorker::new(state.services.segments.clone());
-        let priority = if event_name == "playback.start" { 10 } else { 5 };
+        let priority = if event_name == "playback.start" {
+            10
+        } else {
+            5
+        };
         let reason = if is_library_new_event(&event_name) {
             "webhook_library_new"
         } else {
@@ -2608,8 +2625,7 @@ async fn emby_webhook_event(
                 {
                     let _ = worker.enqueue(&meta, &reason_owned, priority, false).await;
                     if should_recheck_done {
-                        let prio =
-                            priority.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                        let prio = priority.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                         let _ = bg_state
                             .store
                             .enqueue_segment_backfill_recheck_done(&meta.item_id, prio)
@@ -2772,7 +2788,12 @@ async fn emby_webhook_event(
             let mut media_title = if !series_name.is_empty()
                 && (season_number > 0 || episode_number > 0 || !item_name.is_empty())
             {
-                format_episode_display_title(&series_name, &item_name, season_number, episode_number)
+                format_episode_display_title(
+                    &series_name,
+                    &item_name,
+                    season_number,
+                    episode_number,
+                )
             } else if !item_name.is_empty() {
                 item_name.clone()
             } else if !hexgate_notify_path.is_empty() {
@@ -2899,8 +2920,8 @@ async fn emby_webhook_event(
                 &series_id,
                 &hexgate_notify_path,
             );
-            let mut rich_payload = RichNotificationPayload::new(title, content)
-                .with_event_type(notify_event_type);
+            let mut rich_payload =
+                RichNotificationPayload::new(title, content).with_event_type(notify_event_type);
             if let Some(img) = poster_url {
                 rich_payload = rich_payload.with_image_url(img);
             }
@@ -2973,9 +2994,7 @@ async fn emby_webhook_event(
         {
             for (pref_key, pref_val) in pref_rows {
                 let mut should_delete = stale_movie_imdbs.contains(&pref_key);
-                if !should_delete
-                    && let Ok(val) = serde_json::from_str::<Value>(&pref_val)
-                {
+                if !should_delete && let Ok(val) = serde_json::from_str::<Value>(&pref_val) {
                     let pref_item_id = val
                         .get("item_id")
                         .and_then(Value::as_str)
@@ -3038,7 +3057,7 @@ async fn emby_webhook_event(
                         if emby_cfg.delayed_delete_enabled {
                             let purge_after = (Utc::now()
                                 + ChronoDuration::hours(
-                                    emby_cfg.effective_delayed_delete_hours() as i64,
+                                    emby_cfg.effective_delayed_delete_hours() as i64
                                 ))
                             .to_rfc3339();
                             let row = PendingDeletionRow {
@@ -3070,7 +3089,9 @@ async fn emby_webhook_event(
                                 state.emit_system_log(
                                     "info",
                                     "emby",
-                                    format!("Emby 删片已加入云端清理队列 #{id}（到期 {purge_after}）"),
+                                    format!(
+                                        "Emby 删片已加入云端清理队列 #{id}（到期 {purge_after}）"
+                                    ),
                                     Some(json!({
                                         "pending_deletion_id": id,
                                         "item_id": item_id,
@@ -3087,8 +3108,7 @@ async fn emby_webhook_event(
                             if let Some(driver) = driver_opt {
                                 let remote_fid = cloud.remote_file_id.trim().to_owned();
                                 if remote_fid.is_empty() {
-                                    let err_msg =
-                                        "failed to resolve remote_file_id for immediate cloud deletion";
+                                    let err_msg = "failed to resolve remote_file_id for immediate cloud deletion";
                                     warn!(
                                         item_id = %item_id,
                                         driver_name = %cloud.driver_name,
@@ -3119,7 +3139,10 @@ async fn emby_webhook_event(
                                         "error": err_msg,
                                     }));
                                 } else {
-                                    match driver.delete_files(std::slice::from_ref(&remote_fid)).await {
+                                    match driver
+                                        .delete_files(std::slice::from_ref(&remote_fid))
+                                        .await
+                                    {
                                         Ok(()) => {
                                             cleanup_caches_after_immediate_delete(
                                                 &state,
@@ -3130,7 +3153,9 @@ async fn emby_webhook_event(
                                             )
                                             .await;
                                             let local_removed =
-                                                tokio::fs::remove_file(&safe_local_path).await.is_ok();
+                                                tokio::fs::remove_file(&safe_local_path)
+                                                    .await
+                                                    .is_ok();
                                             delete_action = Some(json!({
                                                 "mode": "deleted_remote_immediately",
                                                 "remote_deleted": true,
@@ -3365,7 +3390,10 @@ async fn emby_webhook_event(
                             cached_sources.push(src);
                         }
                     }
-                    let mut db_keys = vec![crate::emby_proxy::scoped_emby_item_key(&emby_cfg.url, &item_id)];
+                    let mut db_keys = vec![crate::emby_proxy::scoped_emby_item_key(
+                        &emby_cfg.url,
+                        &item_id,
+                    )];
                     if !db_keys.iter().any(|k| k == &item_id) {
                         db_keys.push(item_id.clone());
                     }
@@ -3623,10 +3651,7 @@ async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) ->
         let libs = match host.list_libraries().await {
             Ok(l) => l,
             Err(e) => {
-                return api_err(
-                    StatusCode::BAD_GATEWAY,
-                    format!("获取 Lux 媒体库失败: {e}"),
-                );
+                return api_err(StatusCode::BAD_GATEWAY, format!("获取 Lux 媒体库失败: {e}"));
             }
         };
         let items: Vec<Value> = libs
@@ -3721,17 +3746,26 @@ async fn serve_emby_fanart(
         _ => return api_err(StatusCode::NOT_FOUND, "fanart not found"),
     };
     if !is_path_within_strm_dirs(&state, &canonical) {
-        return api_err(StatusCode::FORBIDDEN, "path outside STRM output directories");
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "path outside STRM output directories",
+        );
     }
     if let Ok(meta) = tokio::fs::metadata(&canonical).await
         && meta.len() > MAX_PROXY_IMAGE_BYTES as u64
     {
-        return api_err(StatusCode::PAYLOAD_TOO_LARGE, "fanart image exceeds 10 MiB limit");
+        return api_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "fanart image exceeds 10 MiB limit",
+        );
     }
     match tokio::fs::read(&canonical).await {
         Ok(bytes) => {
             if bytes.len() > MAX_PROXY_IMAGE_BYTES {
-                return api_err(StatusCode::PAYLOAD_TOO_LARGE, "fanart image exceeds 10 MiB limit");
+                return api_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "fanart image exceeds 10 MiB limit",
+                );
             }
             let ct = if file_name.ends_with(".png") {
                 "image/png"
@@ -3796,7 +3830,12 @@ async fn proxy_emby_image(
     let http = emby_image_proxy_http_client(&base);
     let token = api_key.trim();
 
-    let mut resp = match http.get(primary_url).header("X-Emby-Token", token).send().await {
+    let mut resp = match http
+        .get(primary_url)
+        .header("X-Emby-Token", token)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
@@ -3903,7 +3942,10 @@ async fn proxy_emby_user_avatar(
                     StatusCode::OK,
                     [
                         (CONTENT_TYPE, ct),
-                        (CACHE_CONTROL, HeaderValue::from_static("public, max-age=300")),
+                        (
+                            CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=300"),
+                        ),
                         (
                             HeaderName::from_static("x-content-type-options"),
                             HeaderValue::from_static("nosniff"),
@@ -3958,7 +4000,10 @@ async fn proxy_emby_item_poster(
                     StatusCode::OK,
                     [
                         (CONTENT_TYPE, ct),
-                        (CACHE_CONTROL, HeaderValue::from_static("public, max-age=600")),
+                        (
+                            CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=600"),
+                        ),
                         (
                             HeaderName::from_static("x-content-type-options"),
                             HeaderValue::from_static("nosniff"),
@@ -4133,10 +4178,7 @@ fn parse_shadow_episode_value(it: &Value) -> Option<RawShadowEpisodeItem> {
         .unwrap_or("")
         .trim()
         .to_owned();
-    let index_number = it
-        .get("IndexNumber")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let index_number = it.get("IndexNumber").and_then(Value::as_i64).unwrap_or(0);
     if id.is_empty() || index_number <= 0 {
         return None;
     }
@@ -4344,11 +4386,7 @@ async fn sync_emby_shadow_episodes_parity_locked(
     let mut effective_full = full;
     let mut min_date_saved: Option<String> = None;
     if !effective_full {
-        let existing_count = state
-            .store
-            .count_emby_shadow_episodes()
-            .await
-            .unwrap_or(0);
+        let existing_count = state.store.count_emby_shadow_episodes().await.unwrap_or(0);
         let last_synced = state
             .store
             .get_emby_shadow_sync_state(SHADOW_SYNC_STATE_NAME)
@@ -4419,9 +4457,7 @@ async fn sync_emby_shadow_episodes_parity_locked(
     let mut missing_seen: HashSet<String> = HashSet::new();
     for ep in &episodes {
         let sid = ep.series_id.trim();
-        if !sid.is_empty()
-            && !series_tmdb.contains_key(sid)
-            && missing_seen.insert(sid.to_owned())
+        if !sid.is_empty() && !series_tmdb.contains_key(sid) && missing_seen.insert(sid.to_owned())
         {
             missing_series_ids.push(sid.to_owned());
         }
@@ -4448,13 +4484,9 @@ async fn sync_emby_shadow_episodes_parity_locked(
 
     // Process TV Episodes
     for ep in episodes {
-        if let Some(cache_val) = resolve_shadow_item_path_cache_value(
-            state,
-            &emby_cfg,
-            &ep.path,
-            &ep.media_source_paths,
-        )
-        .await
+        if let Some(cache_val) =
+            resolve_shadow_item_path_cache_value(state, &emby_cfg, &ep.path, &ep.media_source_paths)
+                .await
         {
             let scoped_key = crate::emby_proxy::scoped_emby_item_key(&emby_cfg.url, &ep.id);
             if state
@@ -4520,13 +4552,9 @@ async fn sync_emby_shadow_episodes_parity_locked(
     let mut movies_synced = 0usize;
     let mut seen_movie_imdbs: HashSet<String> = HashSet::new();
     for mv in movies {
-        if let Some(cache_val) = resolve_shadow_item_path_cache_value(
-            state,
-            &emby_cfg,
-            &mv.path,
-            &mv.media_source_paths,
-        )
-        .await
+        if let Some(cache_val) =
+            resolve_shadow_item_path_cache_value(state, &emby_cfg, &mv.path, &mv.media_source_paths)
+                .await
         {
             let scoped_key = crate::emby_proxy::scoped_emby_item_key(&emby_cfg.url, &mv.id);
             if state
@@ -4686,12 +4714,11 @@ pub(crate) async fn compute_seven_days_added(state: &AppState) -> i64 {
         return stats.added_last_7_days;
     }
     let cutoff = Utc::now() - ChronoDuration::days(7);
-    let rows: Vec<(Option<String>, String)> = sqlx::query_as(
-        "SELECT emby_date_created, created_at FROM emby_shadow_episodes",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default();
+    let rows: Vec<(Option<String>, String)> =
+        sqlx::query_as("SELECT emby_date_created, created_at FROM emby_shadow_episodes")
+            .fetch_all(state.store.pool())
+            .await
+            .unwrap_or_default();
 
     let mut count = 0i64;
     for (emby_created, created_at) in rows {
@@ -4717,7 +4744,8 @@ async fn fetch_remote_emby_stats_jellyfin_safe(
         return (false, 0, 0, 0);
     };
     let cache_key = format!("{}\0{}", emby_cfg.url.trim(), emby_cfg.api_key.trim());
-    let cache = REMOTE_EMBY_STATS_CACHE.get_or_init(|| Mutex::new(CachedRemoteEmbyStats::default()));
+    let cache =
+        REMOTE_EMBY_STATS_CACHE.get_or_init(|| Mutex::new(CachedRemoteEmbyStats::default()));
     if !force_refresh {
         let guard = cache.lock();
         if guard.key == cache_key && guard.expires_at.is_some_and(|exp| Instant::now() < exp) {
@@ -4997,11 +5025,7 @@ async fn trigger_emby_shadow_sync(
 
     match result {
         Ok(sync_res) => {
-            let total_episodes = state
-                .store
-                .count_emby_shadow_episodes()
-                .await
-                .unwrap_or(0);
+            let total_episodes = state.store.count_emby_shadow_episodes().await.unwrap_or(0);
             state.emit_system_log(
                 "info",
                 "emby",
@@ -5066,11 +5090,7 @@ async fn emby_shadow_status(_auth: AdminAuth, State(state): State<AppState>) -> 
         }))
         .into_response();
     }
-    let total_episodes = state
-        .store
-        .count_emby_shadow_episodes()
-        .await
-        .unwrap_or(0);
+    let total_episodes = state.store.count_emby_shadow_episodes().await.unwrap_or(0);
     let sync_state = state
         .store
         .get_emby_shadow_sync_state("emby_shadow_episodes")
@@ -5305,15 +5325,14 @@ async fn emby_client_candidates(_auth: AdminAuth, State(state): State<AppState>)
         .rules
         .clone();
 
-    let ignored_rows: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT id, client, device FROM emby_client_candidate_ignores",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+    let ignored_rows: Vec<(String, String, String)> =
+        match sqlx::query_as("SELECT id, client, device FROM emby_client_candidate_ignores")
+            .fetch_all(state.store.pool())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
     let mut ignored_ids: HashSet<String> = HashSet::with_capacity(ignored_rows.len());
     let mut ignored_pairs: HashSet<(String, String)> = HashSet::with_capacity(ignored_rows.len());
     for (id, c, d) in ignored_rows {
@@ -5457,7 +5476,11 @@ async fn ignore_client_candidate(
 // Emby Users & Groups (P0-01 REDLINE: DELETE is strictly LOCAL-ONLY!)
 // =============================================================================
 
-fn compute_is_expired(expires_at: Option<&str>, never_expires: bool, now: chrono::DateTime<Utc>) -> bool {
+fn compute_is_expired(
+    expires_at: Option<&str>,
+    never_expires: bool,
+    now: chrono::DateTime<Utc>,
+) -> bool {
     crate::auth::is_emby_account_expired(
         expires_at,
         never_expires,
@@ -5543,15 +5566,14 @@ async fn ensure_local_emby_user_rows_batch(
     state: &AppState,
     user_ids: &[String],
 ) -> Result<(), String> {
-    let existing: HashSet<String> = sqlx::query_as::<_, (String,)>(
-        "SELECT emby_user_id FROM emby_user_accounts",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .map(|(id,)| id)
-    .collect();
+    let existing: HashSet<String> =
+        sqlx::query_as::<_, (String,)>("SELECT emby_user_id FROM emby_user_accounts")
+            .fetch_all(state.store.pool())
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(id,)| id)
+            .collect();
 
     let missing: Vec<String> = user_ids
         .iter()
@@ -5628,24 +5650,24 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let extra_meta: HashMap<String, (String, Option<String>)> = sqlx::query_as::<_, (String, String, Option<String>)>(
-        "SELECT emby_user_id, avatar_url, last_login_at FROM emby_user_accounts",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|(uid, av, login)| (uid, (av, login)))
-    .collect();
+    let extra_meta: HashMap<String, (String, Option<String>)> =
+        sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT emby_user_id, avatar_url, last_login_at FROM emby_user_accounts",
+        )
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(uid, av, login)| (uid, (av, login)))
+        .collect();
 
-    let group_names_by_id: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "SELECT id, name FROM emby_user_groups",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
+    let group_names_by_id: HashMap<String, String> =
+        sqlx::query_as::<_, (String, String)>("SELECT id, name FROM emby_user_groups")
+            .fetch_all(state.store.pool())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
 
     let memberships: Vec<(String, String)> = sqlx::query_as(
         "SELECT user_id, group_id FROM emby_user_group_members ORDER BY created_at ASC",
@@ -5666,16 +5688,6 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
         group_names_by_user.entry(uid).or_default().push(gname);
     }
 
-    let bans: HashMap<String, (String, String)> = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT emby_user_id, reason, message FROM emby_user_ban_states WHERE active = 1",
-    )
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|(uid, reason, message)| (uid, (reason, message)))
-    .collect();
-
     let (emby_cfg, default_ip_threshold) = {
         let cfg = state.config.read();
         let default_ip = if cfg.emby_monitor.max_concurrent_ips > 0 {
@@ -5689,6 +5701,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
     let mut emby_connected = false;
     let mut remote_users_map: HashMap<String, EmbyUser> = HashMap::new();
     let mut remote_order: Vec<String> = Vec::new();
+    let mut bans: HashMap<String, (String, String)> = HashMap::new();
     if let Some(host) = state.host_users() {
         match host.list_users().await {
             Ok(users) => {
@@ -5700,6 +5713,15 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
                     }
                     if !remote_users_map.contains_key(&uid) {
                         remote_order.push(uid.clone());
+                    }
+                    if u.is_disabled
+                        && (!u.disabled_reason.trim().is_empty()
+                            || !u.disabled_message.trim().is_empty())
+                    {
+                        bans.insert(
+                            uid.clone(),
+                            (u.disabled_reason.clone(), u.disabled_message.clone()),
+                        );
                     }
                     remote_users_map.insert(
                         uid,
@@ -5716,23 +5738,34 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
                 warn!(error = %e, "failed to fetch Lux host users; falling back to local DB rows");
             }
         }
-    } else if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
-        match client.list_users().await {
-            Ok(users) => {
-                emby_connected = true;
-                for u in users {
-                    let uid = u.id.trim().to_owned();
-                    if uid.is_empty() {
-                        continue;
+    } else {
+        bans = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT emby_user_id, reason, message FROM emby_user_ban_states WHERE active = 1",
+        )
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(uid, reason, message)| (uid, (reason, message)))
+        .collect();
+        if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
+            match client.list_users().await {
+                Ok(users) => {
+                    emby_connected = true;
+                    for u in users {
+                        let uid = u.id.trim().to_owned();
+                        if uid.is_empty() {
+                            continue;
+                        }
+                        if !remote_users_map.contains_key(&uid) {
+                            remote_order.push(uid.clone());
+                        }
+                        remote_users_map.insert(uid, u);
                     }
-                    if !remote_users_map.contains_key(&uid) {
-                        remote_order.push(uid.clone());
-                    }
-                    remote_users_map.insert(uid, u);
                 }
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to fetch live Emby users; falling back to local DB rows");
+                Err(e) => {
+                    warn!(error = %e, "failed to fetch live Emby users; falling back to local DB rows");
+                }
             }
         }
     }
@@ -5969,9 +6002,7 @@ async fn delete_emby_user(
                     }
                 }
             }
-            if cfg_changed
-                && let Err(e) = state.persist_config(None, next_cfg)
-            {
+            if cfg_changed && let Err(e) = state.persist_config(None, next_cfg) {
                 warn!(user_id = %uid, error = %e, "failed to persist config after pruning guest cookie bindings");
             }
 
@@ -6151,7 +6182,9 @@ async fn batch_clear_expiry(
         .batch_clear_expiry(&req.user_ids)
         .await
     {
-        Ok(updated) => Json(json!({ "updated": updated, "success_count": updated })).into_response(),
+        Ok(updated) => {
+            Json(json!({ "updated": updated, "success_count": updated })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6256,13 +6289,11 @@ fn prune_group_id_from_yaml_value(val: &mut serde_yaml_ng::Value, group_id: &str
             seq.retain(|item| match item {
                 serde_yaml_ng::Value::String(s) => s.trim() != group_id,
                 serde_yaml_ng::Value::Mapping(map) => {
-                    let matches_id = ["id", "group_id", "emby_group_id"]
-                        .iter()
-                        .any(|k| {
-                            map.get(serde_yaml_ng::Value::String((*k).to_owned()))
-                                .and_then(serde_yaml_ng::Value::as_str)
-                                .is_some_and(|s| s.trim() == group_id)
-                        });
+                    let matches_id = ["id", "group_id", "emby_group_id"].iter().any(|k| {
+                        map.get(serde_yaml_ng::Value::String((*k).to_owned()))
+                            .and_then(serde_yaml_ng::Value::as_str)
+                            .is_some_and(|s| s.trim() == group_id)
+                    });
                     !matches_id
                 }
                 _ => true,
@@ -6527,8 +6558,13 @@ async fn set_group_disabled(
 
     for uid in &members {
         if let Some(ref host) = host_users {
+            let (reason, message) = if req.disabled {
+                ("admin_manual", ban_message.as_str())
+            } else {
+                ("", "")
+            };
             if let Err(err) = host
-                .set_user_enabled(uid, !req.disabled, &ban_message)
+                .set_user_disabled_state(uid, req.disabled, reason, message)
                 .await
             {
                 warn!(
@@ -6541,6 +6577,8 @@ async fn set_group_disabled(
                 failed_user_ids.push(uid.clone());
                 continue;
             }
+            success_count += 1;
+            continue;
         } else if let Some(ref client) = emby_client
             && let Err(err) = client.set_user_disabled(uid, req.disabled).await
         {
@@ -6642,9 +6680,7 @@ async fn set_group_disabled(
     state.emit_system_log(
         "info",
         "emby",
-        format!(
-            "已批量{action_zh}用户组 {gid}：成功 {success_count} 人、失败 {fail_count} 人"
-        ),
+        format!("已批量{action_zh}用户组 {gid}：成功 {success_count} 人、失败 {fail_count} 人"),
         Some(json!({
             "group_id": gid,
             "disabled": req.disabled,
@@ -7150,8 +7186,7 @@ async fn register_public_invite(
     if !is_valid_invite_username(username) {
         return api_err(
             StatusCode::BAD_REQUEST,
-            "用户名需为 2-40 位字母、数字、汉字或 ._-"
-                .to_owned(),
+            "用户名需为 2-40 位字母、数字、汉字或 ._-".to_owned(),
         );
     }
     let password = req.password.trim();
@@ -7371,10 +7406,7 @@ async fn register_public_invite(
             Ok(u) => u,
             Err(e) => {
                 release_claimed_invite_slot(&state, &inv.code).await;
-                return api_err(
-                    StatusCode::BAD_GATEWAY,
-                    format!("创建 Emby 账号失败: {e}"),
-                );
+                return api_err(StatusCode::BAD_GATEWAY, format!("创建 Emby 账号失败: {e}"));
             }
         };
 
@@ -7513,10 +7545,7 @@ async fn register_public_invite(
 
 /// Enrich an episode's `SegmentItemMeta` with parent-series `ProviderIds` via
 /// `MediaSegmentsService::resolve_episode_external_ids` whenever direct IMDb/TMDB IDs are absent.
-async fn enrich_segment_meta_with_parent_ids(
-    state: &AppState,
-    meta: &mut SegmentItemMeta,
-) -> bool {
+async fn enrich_segment_meta_with_parent_ids(state: &AppState, meta: &mut SegmentItemMeta) -> bool {
     if let Some(catalog) = state.host_catalog()
         && !meta.item_id.trim().is_empty()
         && let Ok(Some(host_meta)) = catalog.get_item_segment_metadata(meta.item_id.trim()).await
@@ -8196,9 +8225,7 @@ async fn emby_segments_recheck(
     if is_explicit && targets.len() == 1 {
         let meta = &mut targets[0];
         state.services.segments.invalidate_item_cache(&meta.item_id);
-        if !meta.series_id.trim().is_empty()
-            || meta.imdb_id.trim().is_empty()
-            || meta.tmdb_id <= 0
+        if !meta.series_id.trim().is_empty() || meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0
         {
             enrich_segment_meta_with_parent_ids(&state, meta).await;
         }
@@ -8489,7 +8516,10 @@ async fn upsert_season_mark(
             .await
         {
             Ok(()) => {
-                state.services.segments.invalidate_item_cache(trimmed_item_id);
+                state
+                    .services
+                    .segments
+                    .invalidate_item_cache(trimmed_item_id);
                 state.emit_topic_event("emby", json!({ "segment_marks_saved": trimmed_item_id }));
                 Json(json!({
                     "ok": true,
@@ -8579,7 +8609,12 @@ async fn upsert_season_mark(
         created_at: req.created_at,
         updated_at: req.updated_at,
     };
-    match state.services.segments.upsert_season_intro_mark(&mark).await {
+    match state
+        .services
+        .segments
+        .upsert_season_intro_mark(&mark)
+        .await
+    {
         Ok(id) => {
             state.services.segments.clear_segment_cache();
             mark.id = id;
@@ -8616,7 +8651,7 @@ mod tests {
     use super::*;
 
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{Request, header};
     use hexgate_core::config::{BoundEmbyGroup, CookieAccount, WebhookNotificationConfig};
     use hexgate_db::Database;
     use tokio::net::TcpListener;
@@ -8665,9 +8700,8 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
-        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
-        });
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
         (status, json)
     }
 
@@ -8750,11 +8784,17 @@ mod tests {
         assert_eq!(captured.lock().len(), 1);
         let msg1 = captured.lock()[0].clone();
         assert!(
-            msg1["title"].as_str().unwrap_or("").contains("Severance S01E01"),
+            msg1["title"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Severance S01E01"),
             "unexpected arrival title: {msg1}"
         );
         assert!(
-            msg1["content"].as_str().unwrap_or("").contains("Good News About Hell"),
+            msg1["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Good News About Hell"),
             "unexpected arrival content: {msg1}"
         );
         assert_eq!(
@@ -8811,11 +8851,17 @@ mod tests {
         let msg2 = captured.lock()[1].clone();
         assert!(
             msg2["title"].as_str().unwrap_or("").contains("Bob")
-                && msg2["title"].as_str().unwrap_or("").contains("Dune: Part Two"),
+                && msg2["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Dune: Part Two"),
             "unexpected playback title: {msg2}"
         );
         assert!(
-            msg2["content"].as_str().unwrap_or("").contains("Infuse / Apple TV"),
+            msg2["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Infuse / Apple TV"),
             "unexpected playback content: {msg2}"
         );
         assert_eq!(
@@ -8973,7 +9019,10 @@ mod tests {
         assert_eq!(
             state
                 .store
-                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(&emby_base, "ep-recent-1"))
+                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(
+                    &emby_base,
+                    "ep-recent-1"
+                ))
                 .await
                 .unwrap()
                 .as_deref(),
@@ -8982,28 +9031,37 @@ mod tests {
         assert_eq!(
             state
                 .store
-                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(&emby_base, "mov-recent-1"))
+                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(
+                    &emby_base,
+                    "mov-recent-1"
+                ))
                 .await
                 .unwrap()
                 .as_deref(),
             Some("path:115:/Movies/Dune2.mkv")
         );
-        assert!(state
-            .store
-            .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(&emby_base, "ep-old-2"))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            state
+                .store
+                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(
+                    &emby_base, "ep-old-2"
+                ))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Verify StoreEmbyShadowLookup finds synced movies by TMDB ID and IMDb ID
         use hexgate_subscription::EmbyLibraryLookup as _;
         let lookup = StoreEmbyShadowLookup::new(state.store.clone());
         assert!(lookup.movie_in_emby_library(693134).await.unwrap());
-        assert!(lookup
-            .find_movie_in_emby(0, "tt15239678")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            lookup
+                .find_movie_in_emby(0, "tt15239678")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // 2. Seed a real playback session in `emby_playback_sessions`
         state
@@ -9030,7 +9088,8 @@ mod tests {
         // 3. Call GET /api/emby/stats -> `seven_days_added` MUST be 2 (ONLY recent ep + recent movie,
         //    ignoring the 2 old items even though their local `created_at` is today!)
         //    AND `watch_calendar` MUST return the real playback event!
-        let (st, stats) = send_json(&app, "GET", "/api/emby/stats?refresh=1", Some(&tok), None).await;
+        let (st, stats) =
+            send_json(&app, "GET", "/api/emby/stats?refresh=1", Some(&tok), None).await;
         assert_eq!(st, StatusCode::OK, "stats failed: {stats}");
         assert_eq!(stats["available"], true);
         assert_eq!(stats["movies"], 2);
@@ -9049,11 +9108,20 @@ mod tests {
         assert_eq!(cal_events[0]["user_name"], "Alice");
 
         // Dedicated watch-calendar endpoint also returns real playback events
-        let (st, cal) =
-            send_json(&app, "GET", "/api/emby/watch-calendar?days=7", Some(&tok), None).await;
+        let (st, cal) = send_json(
+            &app,
+            "GET",
+            "/api/emby/watch-calendar?days=7",
+            Some(&tok),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(cal["calendar"]["events"].as_array().unwrap().len(), 1);
-        assert_eq!(cal["events"][0]["poster_url"], "/api/emby/poster/mov-recent-1");
+        assert_eq!(
+            cal["events"][0]["poster_url"],
+            "/api/emby/poster/mov-recent-1"
+        );
     }
 
     #[tokio::test]
@@ -9143,12 +9211,13 @@ mod tests {
                     .map(Vec::len),
                 Some(0)
             );
-            assert!(cfg
-                .cookies
-                .extra
-                .get("guest_route_group_rules")
-                .and_then(|v| v.as_mapping())
-                .is_some_and(|m| m.is_empty()));
+            assert!(
+                cfg.cookies
+                    .extra
+                    .get("guest_route_group_rules")
+                    .and_then(|v| v.as_mapping())
+                    .is_some_and(|m| m.is_empty())
+            );
         }
 
         // Verify pool115 was synced (no strict_no_main override left for deleted group)
@@ -9373,8 +9442,14 @@ mod tests {
                 other => panic!("unexpected invite registration status: {other}"),
             }
         }
-        assert_eq!(ok_count, 2, "exactly max_uses=2 concurrent registrations may succeed");
-        assert_eq!(gone_count, 4, "remaining 4 concurrent registrations must get 410 Gone");
+        assert_eq!(
+            ok_count, 2,
+            "exactly max_uses=2 concurrent registrations may succeed"
+        );
+        assert_eq!(
+            gone_count, 4,
+            "remaining 4 concurrent registrations must get 410 Gone"
+        );
         assert_eq!(
             created_counter.load(Ordering::SeqCst),
             2,
@@ -9590,9 +9665,24 @@ mod tests {
 
         // 1. Admin helper loads by `code`, while public helper strictly rejects `code` and short tokens.
         assert!(load_invite_by_code(&state, &code).await.unwrap().is_some());
-        assert!(load_invite_by_token_hash(&state, &code).await.unwrap().is_none());
-        assert!(load_invite_by_token_hash(&state, "short77").await.unwrap().is_none());
-        assert!(load_invite_by_token_hash(&state, &raw_token).await.unwrap().is_some());
+        assert!(
+            load_invite_by_token_hash(&state, &code)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_invite_by_token_hash(&state, "short77")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_invite_by_token_hash(&state, &raw_token)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // 2. Public inspect with plaintext `code` or <8-char token MUST return 404.
         let (st_code, _) = send_json(
@@ -9605,14 +9695,8 @@ mod tests {
         .await;
         assert_eq!(st_code, StatusCode::NOT_FOUND);
 
-        let (st_short, _) = send_json(
-            &app,
-            "GET",
-            "/api/public/emby-invites/abc1234",
-            None,
-            None,
-        )
-        .await;
+        let (st_short, _) =
+            send_json(&app, "GET", "/api/public/emby-invites/abc1234", None, None).await;
         assert_eq!(st_short, StatusCode::NOT_FOUND);
 
         // 3. Public inspect with valid `raw_token` succeeds AND strips `code` from response.
@@ -9649,7 +9733,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p0_7_register_invite_blocks_reserved_username_inflight_plan_new_emby_502_and_expired_sql() {
+    async fn p0_7_register_invite_blocks_reserved_username_inflight_plan_new_emby_502_and_expired_sql()
+     {
         let (_dir, state, app, tok) = setup_test_app().await;
 
         // Mock Emby server where `/Users` fails with 500 when header/query fails or toggle is set
@@ -9662,7 +9747,10 @@ mod tests {
                     let f = fail_flag.clone();
                     async move {
                         if f.load(Ordering::SeqCst) {
-                            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "emby down" })))
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": "emby down" })),
+                            )
                                 .into_response()
                         } else {
                             Json(json!([])).into_response()
@@ -9687,8 +9775,14 @@ mod tests {
                     }))
                 }),
             )
-            .route("/Users/{uid}/Password", post(|| async { StatusCode::NO_CONTENT }))
-            .route("/Users/{uid}/Policy", post(|| async { StatusCode::NO_CONTENT }));
+            .route(
+                "/Users/{uid}/Password",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/Users/{uid}/Policy",
+                post(|| async { StatusCode::NO_CONTENT }),
+            );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -9775,7 +9869,11 @@ mod tests {
         .await;
         assert_eq!(st_502, StatusCode::BAD_GATEWAY);
         assert_eq!(
-            load_invite_by_code(&state, &code).await.unwrap().unwrap().used_count,
+            load_invite_by_code(&state, &code)
+                .await
+                .unwrap()
+                .unwrap()
+                .used_count,
             0
         );
         fail_list_users.store(false, Ordering::SeqCst);
@@ -9804,7 +9902,10 @@ mod tests {
         .await
         .unwrap()
         .rows_affected();
-        assert_eq!(rows_affected, 0, "expired invite must NOT be consumable by SQL");
+        assert_eq!(
+            rows_affected, 0,
+            "expired invite must NOT be consumable by SQL"
+        );
 
         let (st_expired, _) = send_json(
             &app,
@@ -10237,7 +10338,11 @@ mod tests {
             Some(json!({ "username": "go_cst_user", "password": "Password123!" })),
         )
         .await;
-        assert_eq!(st_cst, StatusCode::OK, "Go +08:00 future timestamp failed: {res_cst}");
+        assert_eq!(
+            st_cst,
+            StatusCode::OK,
+            "Go +08:00 future timestamp failed: {res_cst}"
+        );
 
         // 2. Same-day space-separated future timestamp whose string is lexicographically < UTC RFC3339
         let now_utc = Utc::now();
@@ -10419,7 +10524,10 @@ mod tests {
             "playbackunpause",
             "playback.stop",
         ] {
-            assert!(is_playback_event(ev), "{ev} must be treated as playback event");
+            assert!(
+                is_playback_event(ev),
+                "{ev} must be treated as playback event"
+            );
         }
         for ev in [
             "system.webhooktest",
@@ -10555,7 +10663,10 @@ mod tests {
             fn account_name(&self) -> &str {
                 "115"
             }
-            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<hexgate_core::VfsFile> {
+            async fn get_dir_by_path(
+                &self,
+                path: &str,
+            ) -> hexgate_core::Result<hexgate_core::VfsFile> {
                 Ok(hexgate_core::VfsFile {
                     id: "dir-1".into(),
                     name: path.to_owned(),
@@ -10564,7 +10675,10 @@ mod tests {
                     ..Default::default()
                 })
             }
-            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+            async fn list_dir(
+                &self,
+                _dir_id: &str,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
                 Ok(Vec::new())
             }
             async fn list_flat_tree(
@@ -10700,16 +10814,23 @@ mod tests {
         .await;
         assert_eq!(st_a, StatusCode::OK, "combo A failed: {res_a}");
         assert_eq!(
-            res_a["delete_action"]["mode"],
-            "deleted_remote_immediately",
+            res_a["delete_action"]["mode"], "deleted_remote_immediately",
             "unexpected combo A delete_action: {res_a}"
         );
         assert_eq!(res_a["delete_action"]["remote_deleted"], true);
         assert_eq!(res_a["delete_action"]["local_removed"], true);
         assert_eq!(*deleted_ids.lock(), vec!["fid-115-a".to_owned()]);
-        assert!(!strm_a.exists(), "local STRM must be removed after immediate cloud delete");
         assert!(
-            state.store.list_pending_deletions(50).await.unwrap().is_empty(),
+            !strm_a.exists(),
+            "local STRM must be removed after immediate cloud delete"
+        );
+        assert!(
+            state
+                .store
+                .list_pending_deletions(50)
+                .await
+                .unwrap()
+                .is_empty(),
             "immediate remote delete must NOT leave orphaned pending_deletions rows"
         );
 
@@ -10807,14 +10928,22 @@ mod tests {
         assert_eq!(st_b, StatusCode::OK, "combo B failed: {res_b}");
         assert_eq!(res_b["delete_action"]["mode"], "immediate_strm");
         assert_eq!(res_b["delete_action"]["removed"], true);
-        assert!(!strm_b.exists(), "Combo B must delete local STRM even when delayed_delete_enabled=true");
+        assert!(
+            !strm_b.exists(),
+            "Combo B must delete local STRM even when delayed_delete_enabled=true"
+        );
         assert_eq!(
             deleted_ids.lock().len(),
             1,
             "Combo B must NOT invoke remote cloud delete"
         );
         assert!(
-            state.store.list_pending_deletions(50).await.unwrap().is_empty(),
+            state
+                .store
+                .list_pending_deletions(50)
+                .await
+                .unwrap()
+                .is_empty(),
             "Combo B must NOT enqueue pending_deletions"
         );
     }
@@ -10858,7 +10987,10 @@ mod tests {
             fn account_name(&self) -> &str {
                 "alist-jf"
             }
-            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<hexgate_core::VfsFile> {
+            async fn get_dir_by_path(
+                &self,
+                path: &str,
+            ) -> hexgate_core::Result<hexgate_core::VfsFile> {
                 Ok(hexgate_core::VfsFile {
                     id: format!("dir:{path}"),
                     name: path.to_owned(),
@@ -10867,7 +10999,10 @@ mod tests {
                     ..Default::default()
                 })
             }
-            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
+            async fn list_dir(
+                &self,
+                _dir_id: &str,
+            ) -> hexgate_core::Result<Vec<hexgate_core::VfsFile>> {
                 Ok(vec![
                     hexgate_core::VfsFile {
                         id: "f-e1".into(),
@@ -11121,7 +11256,11 @@ mod tests {
             MAX_PLAYBACK_DEDUPE_ENTRIES,
             t_base
         ));
-        assert_eq!(map.len(), 1, "all expired entries must be pruned via retain");
+        assert_eq!(
+            map.len(),
+            1,
+            "all expired entries must be pruned via retain"
+        );
         assert!(map.contains_key("fresh"));
 
         // 3. Capacity cap of 4096 enforced when inserting more than 4096 live entries
@@ -11290,7 +11429,10 @@ mod tests {
             res["delete_action"]["remote_file_id"],
             "fid-driver-resolved-99"
         );
-        assert!(strm_path.exists(), "delayed delete must preserve local STRM until purge");
+        assert!(
+            strm_path.exists(),
+            "delayed delete must preserve local STRM until purge"
+        );
 
         let rows = state.store.list_pending_deletions(20).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -11727,7 +11869,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave24_b2_immediate_delete_p115open_offline_pickcode_decode_and_canonical_cache_cleanup()
-    {
+     {
         struct MockP115OpenImmediateDeleteDriver {
             dir_lookups: Arc<std::sync::atomic::AtomicUsize>,
             list_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -11747,7 +11889,9 @@ mod tests {
                 _path: &str,
             ) -> hexgate_core::Result<hexgate_core::VfsFile> {
                 self.dir_lookups.fetch_add(1, Ordering::SeqCst);
-                Err(HexError::Unsupported("must not call get_dir_by_path".into()))
+                Err(HexError::Unsupported(
+                    "must not call get_dir_by_path".into(),
+                ))
             }
             async fn list_dir(
                 &self,
@@ -11889,7 +12033,11 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st1, StatusCode::OK, "immediate delete webhook 1 failed: {res1}");
+        assert_eq!(
+            st1,
+            StatusCode::OK,
+            "immediate delete webhook 1 failed: {res1}"
+        );
         assert_eq!(res1["delete_action"]["mode"], "deleted_remote_immediately");
         assert_eq!(res1["delete_action"]["remote_file_id"], "15");
         assert_eq!(res1["delete_action"]["local_removed"], true);
@@ -12000,7 +12148,11 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st2, StatusCode::OK, "immediate delete webhook 2 failed: {res2}");
+        assert_eq!(
+            st2,
+            StatusCode::OK,
+            "immediate delete webhook 2 failed: {res2}"
+        );
         assert_eq!(res2["delete_action"]["mode"], "deleted_remote_immediately");
         assert_eq!(res2["delete_action"]["remote_file_id"], "15");
         assert!(!strm_2.exists());
@@ -12047,9 +12199,17 @@ mod tests {
         std::fs::create_dir_all(&outside_dir).unwrap();
 
         let real_strm = strm_root.join("RealMovie.strm");
-        std::fs::write(&real_strm, "http://127.0.0.1:2083/strm/api/302?pickcode=a0xxxx").unwrap();
+        std::fs::write(
+            &real_strm,
+            "http://127.0.0.1:2083/strm/api/302?pickcode=a0xxxx",
+        )
+        .unwrap();
         let outside_secret = outside_dir.join("Secret.strm");
-        std::fs::write(&outside_secret, "http://127.0.0.1:2083/strm/api/302?pickcode=a0xxxx").unwrap();
+        std::fs::write(
+            &outside_secret,
+            "http://127.0.0.1:2083/strm/api/302?pickcode=a0xxxx",
+        )
+        .unwrap();
 
         // 1. Symlink inside STRM root pointing to outside file
         let link_to_outside = strm_root.join("EscapeLink.strm");
@@ -12248,7 +12408,9 @@ mod tests {
             cfg.emby.url = format!("http://{addr}");
             cfg.emby.api_key = "emby-k".into();
         }
-        let res = sync_emby_shadow_episodes_parity(&state, true).await.unwrap();
+        let res = sync_emby_shadow_episodes_parity(&state, true)
+            .await
+            .unwrap();
         assert_eq!(res.movies_upserted, 1);
         assert!(
             state
@@ -12298,8 +12460,14 @@ mod tests {
             .await
             .unwrap();
 
-        cleanup_caches_after_immediate_delete(&state, "open_primary", "fid-pure-pc-1", "", "pc_pure_1")
-            .await;
+        cleanup_caches_after_immediate_delete(
+            &state,
+            "open_primary",
+            "fid-pure-pc-1",
+            "",
+            "pc_pure_1",
+        )
+        .await;
 
         assert!(
             state
@@ -12382,12 +12550,11 @@ mod tests {
         .await;
         assert_eq!(st1, StatusCode::OK);
 
-        let polluted_cached: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE tmdb_id = 999888",
-        )
-        .fetch_one(state.store.pool())
-        .await
-        .unwrap();
+        let polluted_cached: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM emby_shadow_episodes WHERE tmdb_id = 999888")
+                .fetch_one(state.store.pool())
+                .await
+                .unwrap();
         assert_eq!(
             polluted_cached.0, 0,
             "episode-level TMDB ID 999888 must never be inserted into emby_shadow_episodes"
@@ -12528,12 +12695,11 @@ mod tests {
         .await;
         assert_eq!(st2, StatusCode::OK);
 
-        let polluted_wh: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE tmdb_id = 999888",
-        )
-        .fetch_one(state.store.pool())
-        .await
-        .unwrap();
+        let polluted_wh: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM emby_shadow_episodes WHERE tmdb_id = 999888")
+                .fetch_one(state.store.pool())
+                .await
+                .unwrap();
         assert_eq!(
             polluted_wh.0, 0,
             "webhook must NOT insert episode TMDB ID 999888 into emby_shadow_episodes"

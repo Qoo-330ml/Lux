@@ -76,6 +76,7 @@ export function formatHexTxType(type: string): string {
 const DISABLE_REASON_LABELS: Record<string, string> = {
   expired_grace_exhausted: "到期宽限耗尽",
   grace_period_expired: "到期宽限耗尽",
+  refund_revoked: "退款吊销",
   admin_manual: "管理员禁用",
   admin_manual_ban: "管理员禁用",
   "risk:multi_ip": "多 IP 并发风控",
@@ -111,6 +112,45 @@ export function formatHexBanReason(reason?: string | null, message?: string | nu
     return `${baseLabel}：${normalizedMessage}`;
   }
   return baseLabel || (showMessage ? normalizedMessage : "账号已禁用");
+}
+
+export function resolveUserDisabledState(
+  user: {
+    isDisabled?: boolean;
+    deletedAt?: number | null;
+    disabledReason?: string | null;
+    disabledMessage?: string | null;
+  },
+  membership?: HexAdminUserSummary | null,
+): {
+  isDisabled: boolean;
+  hasReason: boolean;
+  reasonText: string;
+} {
+  if (user.deletedAt != null) {
+    return { isDisabled: false, hasReason: false, reasonText: "" };
+  }
+  const luxReason = user.disabledReason?.trim() || "";
+  const luxMessage = user.disabledMessage?.trim() || "";
+  const isDisabled = Boolean(user.isDisabled || membership?.banned);
+  if (!isDisabled) {
+    return { isDisabled: false, hasReason: false, reasonText: "" };
+  }
+  if (luxReason || luxMessage) {
+    return {
+      isDisabled: true,
+      hasReason: true,
+      reasonText: formatHexBanReason(luxReason, luxMessage),
+    };
+  }
+  if (membership?.banned) {
+    return {
+      isDisabled: true,
+      hasReason: true,
+      reasonText: formatHexBanReason(membership.ban_reason, membership.ban_message),
+    };
+  }
+  return { isDisabled: true, hasReason: false, reasonText: "" };
 }
 
 export function formatHexExpiry(summary?: HexAdminUserSummary | null): {

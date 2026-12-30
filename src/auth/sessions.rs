@@ -191,6 +191,9 @@ fn authenticated_session_from_stored(
             display_name: stored.display_name,
             has_password: stored.has_password,
             is_disabled: stored.is_disabled,
+            disabled_reason: String::new(),
+            disabled_message: String::new(),
+            disabled_at: None,
             is_admin: stored.is_admin,
             can_manage_server: stored.can_manage_server,
             can_remote_access: stored.can_remote_access,
@@ -208,7 +211,7 @@ pub(crate) enum PrincipalResolution {
     Unauthenticated,
     /// A device or client rule blocks this session.
     AccessDenied,
-    Session(AuthenticatedSession),
+    Session(Box<AuthenticatedSession>),
 }
 
 /// A resolved web session, cached so a page load does not re-read the credential per connection.
@@ -469,7 +472,9 @@ impl WebAuthService {
         if denied {
             return Ok(PrincipalResolution::AccessDenied);
         }
-        Ok(PrincipalResolution::Session(principal.session.clone()))
+        Ok(PrincipalResolution::Session(Box::new(
+            principal.session.clone(),
+        )))
     }
 
     /// Reads and caches the session row; the rules are read separately on every request.
@@ -1058,10 +1063,7 @@ mod principal_tests {
                     password_hash: None,
                     has_password: None,
                     is_disabled: Some(true),
-                    is_admin: None,
-                    can_manage_server: None,
-                    can_remote_access: None,
-                    can_download: None,
+                    ..Default::default()
                 },
             )
             .await?;

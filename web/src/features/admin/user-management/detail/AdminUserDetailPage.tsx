@@ -8,7 +8,7 @@ import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser } from "../../../../lib/api/types";
 import { formatRelativeTime, formatTimestamp } from "../../users/format";
-import { fetchHexAdminUsers, findHexUserSummary, formatHexBanReason, hexAdminUsersQueryKey } from "../../users/hex-membership";
+import { fetchHexAdminUsers, findHexUserSummary, hexAdminUsersQueryKey, resolveUserDisabledState } from "../../users/hex-membership";
 import { AdminUserManagementState } from "../AdminUserManagementState";
 import { AdminUserActivityPanel } from "./ActivityPanel";
 import { AdminUserContentRestrictionSection } from "./ContentRestrictionSection";
@@ -105,10 +105,8 @@ export function AdminUserDetailPage() {
   if (!user) return <AdminUserManagementState label="找不到此账户，或账户已不存在。" error />;
 
   const displayName = user.displayName || user.usernameNormalized;
-  const hasDisableReason = user.deletedAt == null && Boolean(hexSummary?.banned);
-  const isDisabled = user.deletedAt == null && (user.isDisabled || hasDisableReason);
+  const { isDisabled, hasReason: hasDisableReason, reasonText: disableReasonText } = resolveUserDisabledState(user, hexSummary);
   const statusLabel = user.deletedAt != null ? "回收站" : isDisabled ? "已禁用" : "正常";
-  const disableReasonText = hasDisableReason ? formatHexBanReason(hexSummary?.ban_reason, hexSummary?.ban_message) : "";
   const facts = [
     `@${user.usernameNormalized}`,
     user.email ? `${user.email}${user.emailVerifiedAt ? "（已验证）" : "（未验证）"}` : "未填写邮箱",

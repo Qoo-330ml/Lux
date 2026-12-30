@@ -4,6 +4,9 @@ import type { AdminUserLibraryAccessMode } from "./common";
 
 export type AdminUser = LuxUser & {
   isDisabled: boolean;
+  disabledReason?: string | null;
+  disabledMessage?: string | null;
+  disabledAt?: number | null;
   isAdmin: boolean;
   email?: string | null;
   emailVerifiedAt?: number | null;

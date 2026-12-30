@@ -670,7 +670,8 @@ impl Database {
         let row = self
             .query(
                 "SELECT u.id, u.username_normalized, u.display_name, u.password_hash,
-                        u.has_password, u.is_disabled, u.is_admin, u.can_manage_server,
+                        u.has_password, u.is_disabled, u.disabled_reason, u.disabled_message,
+                        u.disabled_at, u.is_admin, u.can_manage_server,
                         u.can_remote_access, u.can_download, u.email, u.email_verified_at,
                         u.deleted_at, u.deletion_purge_at, u.last_login_at,
                         COALESCE(

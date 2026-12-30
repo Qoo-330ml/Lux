@@ -2,8 +2,8 @@ use crate::{
     auth::password::{PasswordError, PasswordService},
     domain::ids::UserId,
     storage::{
-        AdminUserSortField, AdminUserStatusFilter, Database, NewStoredUser,
-        NewStoredUserPermissions, StorageError, StoredAdminUserListItem,
+        AdminUserSortField, AdminUserStatusFilter, ClearUserDisabledOutcome, Database,
+        NewStoredUser, NewStoredUserPermissions, StorageError, StoredAdminUserListItem,
         StoredUserPermissionPresetSource, UpdateUser, UserPlaybackPolicy,
     },
 };
@@ -16,6 +16,9 @@ pub struct UserRecord {
     pub display_name: String,
     pub has_password: bool,
     pub is_disabled: bool,
+    pub disabled_reason: String,
+    pub disabled_message: String,
+    pub disabled_at: Option<i64>,
     pub is_admin: bool,
     pub can_manage_server: bool,
     pub can_remote_access: bool,
@@ -158,6 +161,9 @@ impl UserStore {
             display_name,
             has_password: true,
             is_disabled: false,
+            disabled_reason: String::new(),
+            disabled_message: String::new(),
+            disabled_at: None,
             is_admin,
             can_manage_server: is_admin,
             can_remote_access: false,
@@ -204,6 +210,9 @@ impl UserStore {
             display_name,
             has_password: true,
             is_disabled: false,
+            disabled_reason: String::new(),
+            disabled_message: String::new(),
+            disabled_at: None,
             is_admin,
             can_manage_server: is_admin,
             can_remote_access: false,
@@ -242,6 +251,9 @@ impl UserStore {
             display_name,
             has_password: false,
             is_disabled: false,
+            disabled_reason: String::new(),
+            disabled_message: String::new(),
+            disabled_at: None,
             is_admin,
             can_manage_server: is_admin,
             can_remote_access: false,
@@ -286,6 +298,9 @@ impl UserStore {
             display_name,
             has_password: false,
             is_disabled: false,
+            disabled_reason: String::new(),
+            disabled_message: String::new(),
+            disabled_at: None,
             is_admin,
             can_manage_server: is_admin,
             can_remote_access: false,
@@ -481,6 +496,8 @@ impl UserStore {
                     password_hash: password_hash.as_deref(),
                     has_password: password_hash.as_ref().map(|_| true),
                     is_disabled: update.is_disabled,
+                    disabled_reason: update.disabled_reason,
+                    disabled_message: update.disabled_message,
                     is_admin: update.is_admin,
                     can_manage_server: update.can_manage_server,
                     can_remote_access: update.can_remote_access,
@@ -506,6 +523,52 @@ impl UserStore {
         updated
             .map(|(user, session_ids)| user_record(user).map(|user| (user, session_ids)))
             .transpose()
+    }
+
+    pub(crate) async fn set_user_disabled_if_not_other_reason(
+        &self,
+        user_id: &str,
+        reason: &str,
+        message: &str,
+    ) -> Result<bool, UserStoreError> {
+        if user_id.parse::<UserId>().is_err() {
+            return Err(UserStoreError::InvalidUserId(user_id.to_owned()));
+        }
+        match self
+            .database
+            .set_user_disabled_if_not_other_reason(user_id, reason, message)
+            .await
+        {
+            Ok(updated) => Ok(updated),
+            Err(StorageError::LastManager) => Err(UserStoreError::LastManager),
+            Err(error) => Err(UserStoreError::Storage(error)),
+        }
+    }
+
+    pub(crate) async fn clear_user_disabled_if_reason(
+        &self,
+        user_id: &str,
+        expected_reason: &str,
+    ) -> Result<ClearUserDisabledOutcome, UserStoreError> {
+        if user_id.parse::<UserId>().is_err() {
+            return Err(UserStoreError::InvalidUserId(user_id.to_owned()));
+        }
+        Ok(self
+            .database
+            .clear_user_disabled_if_reason(user_id, expected_reason)
+            .await?)
+    }
+
+    pub(crate) async fn list_disabled_users(
+        &self,
+        reason_filter: Option<&str>,
+    ) -> Result<Vec<UserRecord>, UserStoreError> {
+        self.database
+            .list_disabled_users(reason_filter)
+            .await?
+            .into_iter()
+            .map(user_record)
+            .collect()
     }
 
     pub async fn update_profile(
@@ -583,6 +646,8 @@ impl UserStore {
                     password_hash: Some(&password_hash),
                     has_password: Some(true),
                     is_disabled: None,
+                    disabled_reason: None,
+                    disabled_message: None,
                     is_admin: None,
                     can_manage_server: None,
                     can_remote_access: None,
@@ -671,6 +736,9 @@ impl UserStore {
             display_name,
             has_password: true,
             is_disabled: false,
+            disabled_reason: String::new(),
+            disabled_message: String::new(),
+            disabled_at: None,
             is_admin: true,
             can_manage_server: true,
             can_remote_access: false,
@@ -756,6 +824,9 @@ impl UserStore {
             display_name: stored.display_name,
             has_password: stored.has_password,
             is_disabled: stored.is_disabled,
+            disabled_reason: stored.disabled_reason,
+            disabled_message: stored.disabled_message,
+            disabled_at: stored.disabled_at,
             is_admin: stored.is_admin,
             can_manage_server: stored.can_manage_server,
             can_remote_access: stored.can_remote_access,
@@ -907,6 +978,8 @@ pub struct UserUpdate<'a> {
     pub display_name: Option<&'a str>,
     pub password: Option<&'a str>,
     pub is_disabled: Option<bool>,
+    pub disabled_reason: Option<&'a str>,
+    pub disabled_message: Option<&'a str>,
     pub is_admin: Option<bool>,
     pub can_manage_server: Option<bool>,
     pub can_remote_access: Option<bool>,
@@ -924,6 +997,9 @@ fn user_record(stored: crate::storage::StoredUser) -> Result<UserRecord, UserSto
         display_name: stored.display_name,
         has_password: stored.has_password,
         is_disabled: stored.is_disabled,
+        disabled_reason: stored.disabled_reason,
+        disabled_message: stored.disabled_message,
+        disabled_at: stored.disabled_at,
         is_admin: stored.is_admin,
         can_manage_server: stored.can_manage_server,
         can_remote_access: stored.can_remote_access,
@@ -948,6 +1024,9 @@ fn admin_user_list_entry(
             display_name: stored.display_name,
             has_password: stored.has_password,
             is_disabled: stored.is_disabled,
+            disabled_reason: stored.disabled_reason,
+            disabled_message: stored.disabled_message,
+            disabled_at: stored.disabled_at,
             is_admin: stored.is_admin,
             can_manage_server: stored.can_manage_server,
             can_remote_access: stored.can_remote_access,

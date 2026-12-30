@@ -12,8 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use hexgate_core::{
-    HexError, HostActivePlaybackSession, HostImagePayload, HostLibrarySummary,
-    HostProvisionUserRequest, HostUserAccessLimits, HostUserLibraryScope,
+    HexError, HostActivePlaybackSession, HostClearDisabledOutcome, HostImagePayload,
+    HostLibrarySummary, HostProvisionUserRequest, HostUserAccessLimits, HostUserLibraryScope,
     HostUserProvisioningBridge, HostUserSummary, Result as HexResult,
 };
 
@@ -21,43 +21,122 @@ use crate::{
     application::{hexgate::EmbeddedHexgateHandle, user_avatars::UserAvatarService},
     auth::users::{UserRecord, UserStore, UserStoreError, UserUpdate},
     domain::ids::UserId,
-    storage::{Database, PLAYBACK_SESSION_STALE_AFTER_SECONDS, UserPlaybackPolicy},
+    storage::{
+        ClearUserDisabledOutcome, Database, PLAYBACK_SESSION_STALE_AFTER_SECONDS,
+        UserPlaybackPolicy,
+    },
 };
 
 const MAX_POSTER_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Synchronizes a Lux admin disable/enable action into embedded Hexgate's `emby_user_accounts`
-/// and `emby_user_ban_states` tables and broadcasts an SSE update on the `emby` topic.
+/// Broadcasts an SSE update on Hexgate's `emby` topic after Lux changes a user's disabled state.
+///
+/// Lux `users` is the single source of truth for `is_disabled` / `disabled_reason` /
+/// `disabled_message`, so embedded Hexgate no longer mirrors disabled/ban state in `hex.db`.
 pub(crate) async fn sync_lux_user_disabled_state_to_hexgate(
     hexgate: &EmbeddedHexgateHandle,
     user_id: &str,
-    username: &str,
+    _username: &str,
     is_disabled: bool,
 ) {
-    let message = if is_disabled {
-        "disabled by admin"
-    } else {
-        "enabled by admin"
-    };
-    if let Err(error) = hexgate
-        .state()
-        .services
-        .monitor
-        .sync_host_user_disabled_state(user_id, username, is_disabled, message)
-        .await
-    {
-        tracing::warn!(
-            %error,
-            user_id = %user_id,
-            is_disabled,
-            "failed to sync Lux user disabled state into embedded Hexgate"
-        );
-        return;
-    }
     hexgate.state().emit_topic_event(
         "emby",
         serde_json::json!({ "user_id": user_id, "disabled": is_disabled }),
     );
+}
+
+/// One-time startup migration for existing embedded deployments: backfills any active rows from
+/// Hexgate's legacy `emby_user_ban_states` table into Lux `users` (`disabled_reason` /
+/// `disabled_message`) and then drops `emby_user_ban_states` from `hex.db`.
+pub(crate) async fn migrate_legacy_hexgate_ban_states_to_lux(
+    hexgate: &EmbeddedHexgateHandle,
+    users: &UserStore,
+) {
+    let pool = hexgate.state().store.pool();
+    let table_exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'emby_user_ban_states' LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if table_exists.is_none() {
+        return;
+    }
+
+    let active_rows: Vec<(String, String, String)> = match sqlx::query_as(
+        "SELECT emby_user_id, reason, message FROM emby_user_ban_states WHERE active = 1",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "failed to read legacy emby_user_ban_states during Lux single-source migration"
+            );
+            return;
+        }
+    };
+
+    let mut migrated = 0_usize;
+    for (uid, reason, message) in active_rows {
+        let trimmed_uid = uid.trim();
+        if trimmed_uid.is_empty() {
+            continue;
+        }
+        let Ok(Some(user)) = users.find_by_id(trimmed_uid).await else {
+            continue;
+        };
+        // Only backfill disabled users whose Lux reason is still empty so we never override
+        // an account an administrator has already re-enabled in Lux.
+        if !user.is_disabled || !user.disabled_reason.trim().is_empty() {
+            continue;
+        }
+        let reason_trimmed = reason.trim();
+        let message_trimmed = message.trim();
+        if reason_trimmed.is_empty() && message_trimmed.is_empty() {
+            continue;
+        }
+        match users
+            .update_user(
+                trimmed_uid,
+                UserUpdate {
+                    is_disabled: Some(true),
+                    disabled_reason: (!reason_trimmed.is_empty()).then_some(reason_trimmed),
+                    disabled_message: Some(message_trimmed),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(Some(_)) => migrated += 1,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    user_id = %trimmed_uid,
+                    "failed to backfill legacy ban reason into Lux users"
+                );
+            }
+        }
+    }
+
+    if let Err(error) = sqlx::query("DROP TABLE IF EXISTS emby_user_ban_states")
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(
+            %error,
+            "failed to drop legacy emby_user_ban_states table after Lux migration"
+        );
+    } else {
+        tracing::info!(
+            migrated_reasons = migrated,
+            "migrated legacy emby_user_ban_states into Lux users and dropped legacy table"
+        );
+    }
 }
 
 pub(crate) struct LuxUserProvisioningBridge {
@@ -110,6 +189,9 @@ impl LuxUserProvisioningBridge {
             display_name: user.display_name,
             is_admin: user.is_admin,
             is_disabled: user.is_disabled,
+            disabled_reason: user.disabled_reason,
+            disabled_message: user.disabled_message,
+            disabled_at: user.disabled_at,
             allowed_library_ids,
             all_libraries_allowed,
             max_concurrent_ips: None,
@@ -295,17 +377,42 @@ impl HostUserProvisioningBridge for LuxUserProvisioningBridge {
         }
     }
 
-    async fn set_user_enabled(&self, user_id: &str, enabled: bool, _reason: &str) -> HexResult<()> {
+    async fn set_user_enabled(&self, user_id: &str, enabled: bool, reason: &str) -> HexResult<()> {
+        let trimmed = reason.trim();
+        let (reason_code, message) = if enabled {
+            ("", "")
+        } else if trimmed.is_empty() {
+            ("admin_manual", "disabled by admin")
+        } else if trimmed.contains(' ') {
+            ("admin_manual", trimmed)
+        } else {
+            (trimmed, "")
+        };
+        self.set_user_disabled_state(user_id, !enabled, reason_code, message)
+            .await
+    }
+
+    async fn set_user_disabled_state(
+        &self,
+        user_id: &str,
+        disabled: bool,
+        reason: &str,
+        message: &str,
+    ) -> HexResult<()> {
         let trimmed = user_id.trim();
         if trimmed.is_empty() {
             return Err(HexError::InvalidInput("user_id is required".into()));
         }
+        let reason_trimmed = reason.trim();
+        let message_trimmed = message.trim();
         let updated = self
             .users
             .update_user(
                 trimmed,
                 UserUpdate {
-                    is_disabled: Some(!enabled),
+                    is_disabled: Some(disabled),
+                    disabled_reason: disabled.then_some(reason_trimmed).filter(|s| !s.is_empty()),
+                    disabled_message: disabled.then_some(message_trimmed),
                     ..Default::default()
                 },
             )
@@ -314,7 +421,7 @@ impl HostUserProvisioningBridge for LuxUserProvisioningBridge {
         if updated.is_none() {
             return Err(HexError::NotFound(format!("lux user {trimmed} not found")));
         }
-        if !enabled {
+        if disabled {
             let _ = self
                 .database
                 .revoke_all_web_sessions_for_user(trimmed, None)
@@ -325,6 +432,74 @@ impl HostUserProvisioningBridge for LuxUserProvisioningBridge {
                 .await;
         }
         Ok(())
+    }
+
+    async fn set_user_disabled_if_not_other_reason(
+        &self,
+        user_id: &str,
+        reason: &str,
+        message: &str,
+    ) -> HexResult<bool> {
+        let trimmed = user_id.trim();
+        if trimmed.is_empty() {
+            return Err(HexError::InvalidInput("user_id is required".into()));
+        }
+        let applied = self
+            .users
+            .set_user_disabled_if_not_other_reason(trimmed, reason, message)
+            .await
+            .map_err(map_user_store_err)?;
+        if applied {
+            let _ = self
+                .database
+                .revoke_all_web_sessions_for_user(trimmed, None)
+                .await;
+            let _ = self
+                .database
+                .revoke_all_access_tokens_for_user(trimmed)
+                .await;
+        }
+        Ok(applied)
+    }
+
+    async fn clear_user_disabled_if_reason(
+        &self,
+        user_id: &str,
+        expected_reason: &str,
+    ) -> HexResult<HostClearDisabledOutcome> {
+        let trimmed = user_id.trim();
+        if trimmed.is_empty() {
+            return Err(HexError::InvalidInput("user_id is required".into()));
+        }
+        match self
+            .users
+            .clear_user_disabled_if_reason(trimmed, expected_reason)
+            .await
+            .map_err(map_user_store_err)?
+        {
+            ClearUserDisabledOutcome::Cleared => Ok(HostClearDisabledOutcome::Cleared),
+            ClearUserDisabledOutcome::NotDisabled => Ok(HostClearDisabledOutcome::NotDisabled),
+            ClearUserDisabledOutcome::DifferentReason(other) => {
+                Ok(HostClearDisabledOutcome::DifferentReason(other))
+            }
+            ClearUserDisabledOutcome::NotFound => Ok(HostClearDisabledOutcome::NotFound),
+        }
+    }
+
+    async fn list_disabled_users(
+        &self,
+        reason_filter: Option<&str>,
+    ) -> HexResult<Vec<HostUserSummary>> {
+        let users = self
+            .users
+            .list_disabled_users(reason_filter)
+            .await
+            .map_err(map_user_store_err)?;
+        let mut out = Vec::with_capacity(users.len());
+        for user in users {
+            out.push(self.build_user_summary(user).await?);
+        }
+        Ok(out)
     }
 
     async fn update_user_library_scope(
@@ -499,7 +674,9 @@ impl HostUserProvisioningBridge for LuxUserProvisioningBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::users::UserUpdate;
     use crate::storage::test_database;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn lux_user_provisioning_bridge_manages_users_libraries_and_sessions() {
@@ -659,8 +836,184 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_lux_user_disabled_state_to_hexgate_clears_active_ban_and_records_disable() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+    async fn embedded_hexgate_omits_legacy_ban_states_table_and_uses_lux_ssot() {
+        let (tmp, db) = test_database().await.expect("test db");
+        let users = UserStore::new(db.clone()).expect("user store");
+        let avatars = UserAvatarService::new(tmp.path().join("avatars"));
+        let bridge = Arc::new(LuxUserProvisioningBridge::new(
+            db.clone(),
+            users.clone(),
+            avatars,
+        ));
+
+        let _admin = users
+            .create_user("rootadmin", "Root Admin", "StrongPass123!", true)
+            .await
+            .expect("seed admin");
+        let member = users
+            .create_user("viewer", "Viewer", "StrongPass123!", false)
+            .await
+            .expect("seed member");
+        let member_id = member.id.to_string();
+
+        let hexgate =
+            EmbeddedHexgateHandle::prepare(crate::application::hexgate::EmbeddedHexgateConfig {
+                config_path: tmp.path().join("config.yaml"),
+                db_path: tmp.path().join("hex.db"),
+                playback_listen_addr: None,
+            })
+            .await
+            .expect("prepare embedded hexgate");
+        hexgate.state().set_host_users(Some(bridge.clone()));
+
+        // Embedded hex.db must NOT create the legacy emby_user_ban_states table.
+        let legacy_table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'emby_user_ban_states'",
+        )
+        .fetch_one(hexgate.state().db.pool())
+        .await
+        .expect("check sqlite_master");
+        assert_eq!(legacy_table_count, 0);
+
+        // 1. Disable via bridge with risk reason -> stored directly on Lux users.
+        bridge
+            .set_user_disabled_state(&member_id, true, "risk:multi_ip", "同时在 3 个 IP 播放")
+            .await
+            .expect("disable via bridge");
+        let summary = bridge
+            .get_user(&member_id)
+            .await
+            .expect("get user")
+            .expect("member exists");
+        assert!(summary.is_disabled);
+        assert_eq!(summary.disabled_reason, "risk:multi_ip");
+        assert_eq!(summary.disabled_message, "同时在 3 个 IP 播放");
+        assert!(summary.disabled_at.is_some());
+
+        // 2. Grace auto-ban must NEVER overwrite an active non-grace ban.
+        let overwritten = bridge
+            .set_user_disabled_if_not_other_reason(
+                &member_id,
+                "expired_grace_exhausted",
+                "grace exhausted",
+            )
+            .await
+            .expect("conditional disable");
+        assert!(!overwritten);
+
+        // 3. Conditional clear with wrong reason leaves user disabled and returns DifferentReason.
+        let clear_wrong = bridge
+            .clear_user_disabled_if_reason(&member_id, "expired_grace_exhausted")
+            .await
+            .expect("clear wrong reason");
+        assert_eq!(
+            clear_wrong,
+            HostClearDisabledOutcome::DifferentReason("risk:multi_ip".to_owned())
+        );
+
+        // 4. list_disabled_users filters accurately by reason.
+        let risk_users = bridge
+            .list_disabled_users(Some("risk:multi_ip"))
+            .await
+            .expect("list risk disabled");
+        assert_eq!(risk_users.len(), 1);
+        assert_eq!(risk_users[0].id, member_id);
+        let grace_users = bridge
+            .list_disabled_users(Some("expired_grace_exhausted"))
+            .await
+            .expect("list grace disabled");
+        assert!(grace_users.is_empty());
+
+        // 5. Playback access check reads disabled reason directly from Lux users (no legacy table).
+        let access_status =
+            hexgate_server::auth::check_emby_user_playback_access(hexgate.state(), &member_id)
+                .await;
+        assert!(matches!(
+            access_status,
+            hexgate_server::auth::EmbyUserAccessStatus::Banned { .. }
+        ));
+
+        // 6. EmbyMonitorService::set_user_disabled re-enables directly on Lux users.
+        hexgate
+            .state()
+            .services
+            .monitor
+            .set_user_disabled(&member_id, false)
+            .await
+            .expect("re-enable via emby monitor");
+        let after_enable = bridge
+            .get_user(&member_id)
+            .await
+            .expect("get user after enable")
+            .expect("member exists");
+        assert!(!after_enable.is_disabled);
+        assert!(after_enable.disabled_reason.is_empty());
+        assert!(after_enable.disabled_message.is_empty());
+        assert!(after_enable.disabled_at.is_none());
+
+        // 7. Conditional disable succeeds once enabled, and conditional clear with matching reason clears it.
+        let grace_set = bridge
+            .set_user_disabled_if_not_other_reason(
+                &member_id,
+                "expired_grace_exhausted",
+                "宽限耗尽",
+            )
+            .await
+            .expect("set grace ban");
+        assert!(grace_set);
+        let cleared = bridge
+            .clear_user_disabled_if_reason(&member_id, "expired_grace_exhausted")
+            .await
+            .expect("clear grace ban");
+        assert_eq!(cleared, HostClearDisabledOutcome::Cleared);
+
+        hexgate.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_hexgate_ban_states_to_lux_backfills_reasons_and_drops_table() {
+        let (tmp, db) = test_database().await.expect("test db");
+        let users = UserStore::new(db.clone()).expect("user store");
+
+        let _admin = users
+            .create_user("rootadmin", "Root Admin", "StrongPass123!", true)
+            .await
+            .expect("seed admin");
+        let disabled_empty = users
+            .create_user("viewer_a", "Viewer A", "StrongPass123!", false)
+            .await
+            .expect("seed viewer_a");
+        let enabled_user = users
+            .create_user("viewer_b", "Viewer B", "StrongPass123!", false)
+            .await
+            .expect("seed viewer_b");
+        let disabled_manual = users
+            .create_user("viewer_c", "Viewer C", "StrongPass123!", false)
+            .await
+            .expect("seed viewer_c");
+
+        // Simulate pre-migration state: viewer_a was disabled before migration 0267 (empty reason),
+        // viewer_c is disabled in Lux with an explicit admin_manual reason, viewer_b is enabled.
+        sqlx::query(
+            "UPDATE users SET is_disabled = 1, disabled_reason = '', disabled_message = '' WHERE id = ?",
+        )
+        .bind(disabled_empty.id.to_string())
+        .execute(db.pool())
+        .await
+        .expect("simulate pre-migration disabled viewer_a");
+        users
+            .update_user(
+                &disabled_manual.id.to_string(),
+                UserUpdate {
+                    is_disabled: Some(true),
+                    disabled_reason: Some("admin_manual"),
+                    disabled_message: Some("管理员手动禁用"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable viewer_c with admin_manual");
+
         let hexgate =
             EmbeddedHexgateHandle::prepare(crate::application::hexgate::EmbeddedHexgateConfig {
                 config_path: tmp.path().join("config.yaml"),
@@ -670,62 +1023,88 @@ mod tests {
             .await
             .expect("prepare embedded hexgate");
 
+        // Manually recreate the legacy emby_user_ban_states table as if upgrading an older hex.db.
         let pool = hexgate.state().db.pool();
+        sqlx::query(
+            "CREATE TABLE emby_user_ban_states (emby_user_id TEXT PRIMARY KEY, emby_user_name TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', cleared_at TEXT)",
+        )
+        .execute(pool)
+        .await
+        .expect("create legacy ban table");
         let now = "2026-01-01T00:00:00Z";
-        sqlx::query(
-            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, never_expires, enabled, created_at, updated_at) VALUES ('lux-u-1', 'viewer', 'Viewer', 0, 0, ?, ?)",
-        )
-        .bind(now)
-        .bind(now)
-        .execute(pool)
-        .await
-        .expect("insert emby_user_accounts");
-        sqlx::query(
-            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('lux-u-1', 'viewer', 'risk:multi_ip', 1, '3 IPs active', ?, ?, NULL)",
-        )
-        .bind(now)
-        .bind(now)
-        .execute(pool)
-        .await
-        .expect("insert ban state");
+        for (uid, uname, reason, msg) in [
+            (
+                disabled_empty.id.to_string(),
+                "viewer_a",
+                "risk:multi_ip",
+                "3 IPs active",
+            ),
+            (
+                enabled_user.id.to_string(),
+                "viewer_b",
+                "expired_grace_exhausted",
+                "grace expired",
+            ),
+            (
+                disabled_manual.id.to_string(),
+                "viewer_c",
+                "expired_grace_exhausted",
+                "stale grace",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES (?, ?, ?, 1, ?, ?, ?, NULL)",
+            )
+            .bind(uid)
+            .bind(uname)
+            .bind(reason)
+            .bind(msg)
+            .bind(now)
+            .bind(now)
+            .execute(pool)
+            .await
+            .expect("insert legacy ban row");
+        }
 
-        // Unbanning from Lux clears active HexGate ban and re-enables account row.
-        sync_lux_user_disabled_state_to_hexgate(&hexgate, "lux-u-1", "viewer", false).await;
+        migrate_legacy_hexgate_ban_states_to_lux(&hexgate, &users).await;
 
-        let enabled: i64 = sqlx::query_scalar(
-            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'lux-u-1'",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("select enabled");
-        assert_eq!(enabled, 1);
-
-        let active_bans: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM emby_user_ban_states WHERE emby_user_id = 'lux-u-1' AND active = 1",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("count active bans");
-        assert_eq!(active_bans, 0);
-
-        // Disabling from Lux marks HexGate account disabled and records admin_manual ban.
-        sync_lux_user_disabled_state_to_hexgate(&hexgate, "lux-u-1", "viewer", true).await;
-
-        let enabled_after: i64 = sqlx::query_scalar(
-            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'lux-u-1'",
+        // Legacy table must be dropped after migration.
+        let remaining_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'emby_user_ban_states'",
         )
         .fetch_one(pool)
         .await
-        .expect("select enabled after disable");
-        assert_eq!(enabled_after, 0);
+        .expect("check table dropped");
+        assert_eq!(remaining_tables, 0);
 
-        let manual_reason: Option<String> = sqlx::query_scalar(
-            "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = 'lux-u-1' AND active = 1",
-        )
-        .fetch_optional(pool)
-        .await
-        .expect("select manual reason");
-        assert_eq!(manual_reason.as_deref(), Some("admin_manual"));
+        // viewer_a backfilled from legacy ban table.
+        let a_after = users
+            .find_by_id(&disabled_empty.id.to_string())
+            .await
+            .expect("load viewer_a")
+            .expect("viewer_a exists");
+        assert!(a_after.is_disabled);
+        assert_eq!(a_after.disabled_reason, "risk:multi_ip");
+        assert_eq!(a_after.disabled_message, "3 IPs active");
+
+        // viewer_b stays enabled (Lux is_disabled is authoritative).
+        let b_after = users
+            .find_by_id(&enabled_user.id.to_string())
+            .await
+            .expect("load viewer_b")
+            .expect("viewer_b exists");
+        assert!(!b_after.is_disabled);
+        assert!(b_after.disabled_reason.is_empty());
+
+        // viewer_c keeps its existing Lux admin_manual reason.
+        let c_after = users
+            .find_by_id(&disabled_manual.id.to_string())
+            .await
+            .expect("load viewer_c")
+            .expect("viewer_c exists");
+        assert!(c_after.is_disabled);
+        assert_eq!(c_after.disabled_reason, "admin_manual");
+        assert_eq!(c_after.disabled_message, "管理员手动禁用");
 
         hexgate.shutdown().await;
     }

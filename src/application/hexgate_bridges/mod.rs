@@ -48,7 +48,10 @@ pub(crate) use subtitles::{
     CLOUD_SUBTITLE_INDEX_BASE, enrich_item_cloud_subtitles, fetch_cloud_subtitle_bytes,
 };
 pub(crate) use telemetry::LuxTelemetryBridge;
-pub(crate) use users::{LuxUserProvisioningBridge, sync_lux_user_disabled_state_to_hexgate};
+pub(crate) use users::{
+    LuxUserProvisioningBridge, migrate_legacy_hexgate_ban_states_to_lux,
+    sync_lux_user_disabled_state_to_hexgate,
+};
 
 /// Wires all in-process Hexgate bridges onto an initialized (or prepared) [`EmbeddedHexgateHandle`].
 ///

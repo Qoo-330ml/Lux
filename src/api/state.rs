@@ -1334,6 +1334,11 @@ impl AppState {
                     Some(&ready.plugins),
                 );
             }
+            crate::application::hexgate_bridges::migrate_legacy_hexgate_ban_states_to_lux(
+                &handle,
+                ready.auth.user_store(),
+            )
+            .await;
             handle.state().sync_host_tmdb_api_key().await;
             handle.state().sync_host_runtime_config().await;
             handle.start_background_tasks().await?;

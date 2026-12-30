@@ -24,16 +24,16 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 pub use models::*;
-pub use repos::{Store, INTERNAL_STATE_SCOPE};
+pub use repos::{INTERNAL_STATE_SCOPE, Store};
 pub use repos_emby::build_playback_stat_dedupe_keys;
 pub use repos_logs::{build_log_anomaly_fingerprint, normalize_log_anomaly_message};
 pub use repos_organizer::{
-    binding_scope_for_account, binding_scope_for_strm_task, normalize_organizer_correction_title,
-    BINDING_GENERATION_GLOBAL_SCOPE,
+    BINDING_GENERATION_GLOBAL_SCOPE, binding_scope_for_account, binding_scope_for_strm_task,
+    normalize_organizer_correction_title,
 };
 pub use repos_subscription::{
-    build_compact_search_text, compact_candidate_keyword, is_generic_season_keyword,
-    is_smart_memory_conflict, SMART_MEMORY_CONFLICT_MSG,
+    SMART_MEMORY_CONFLICT_MSG, build_compact_search_text, compact_candidate_keyword,
+    is_generic_season_keyword, is_smart_memory_conflict,
 };
 
 // =============================================================================
@@ -303,10 +303,7 @@ impl BusyRetryPolicy {
     fn backoff_delay(&self, attempt: u32) -> Duration {
         let shift = attempt.saturating_sub(1).min(10);
         let factor = 1_u32 << shift;
-        let capped = self
-            .base_delay
-            .saturating_mul(factor)
-            .min(self.max_delay);
+        let capped = self.base_delay.saturating_mul(factor).min(self.max_delay);
         let half = capped / 2;
         if half.is_zero() {
             return capped;
@@ -632,7 +629,13 @@ impl LogBatcher {
         }
     }
 
-    fn should_skip_duplicate(&self, level: &str, category: &str, message: &str, has_meta: bool) -> bool {
+    fn should_skip_duplicate(
+        &self,
+        level: &str,
+        category: &str,
+        message: &str,
+        has_meta: bool,
+    ) -> bool {
         if has_meta {
             return false;
         }
@@ -836,8 +839,7 @@ fn is_non_null_timestamp_column(table: &str, col: &str) -> bool {
 /// Rust fallback can parse it via [`parse_compat_timestamp`].
 fn build_sql_normalize_timestamp_expr(col: &str) -> String {
     let q = format!("\"{col}\"");
-    const DT: &str =
-        "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]";
+    const DT: &str = "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]";
     format!(
         r#"CASE
             WHEN typeof({q}) != 'text' OR {q} NOT LIKE '% %' THEN {q}
@@ -897,6 +899,19 @@ pub struct Database {
 impl Database {
     /// Open or create a SQLite database at `path` with WAL tuning and automatic Go-compatible migration.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(path, false).await
+    }
+
+    /// Open or create a SQLite database at `path` for Lux embedded mode.
+    ///
+    /// Skips creating the legacy `emby_user_ban_states` table and its indexes because Lux `users`
+    /// (`is_disabled`, `disabled_reason`, `disabled_message`, `disabled_at`) is the sole source of
+    /// truth in embedded mode.
+    pub async fn open_embedded(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal(path, true).await
+    }
+
+    async fn open_internal(path: impl AsRef<Path>, embedded_in_lux: bool) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -927,7 +942,7 @@ impl Database {
             store: Store::new(pool.clone()),
             pool,
         };
-        db.migrate().await?;
+        db.migrate_with_options(embedded_in_lux).await?;
         Ok(db)
     }
 
@@ -937,6 +952,14 @@ impl Database {
     }
 
     pub async fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_internal(false).await
+    }
+
+    pub async fn open_in_memory_embedded() -> Result<Self> {
+        Self::open_in_memory_internal(true).await
+    }
+
+    async fn open_in_memory_internal(embedded_in_lux: bool) -> Result<Self> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")
             .map_err(|e| HexError::Config(format!("invalid memory sqlite dsn: {e}")))?
             .busy_timeout(Duration::from_millis(15_000))
@@ -950,13 +973,20 @@ impl Database {
             store: Store::new(pool.clone()),
             pool,
         };
-        db.migrate().await?;
+        db.migrate_with_options(embedded_in_lux).await?;
         Ok(db)
     }
 
     pub async fn migrate(&self) -> Result<()> {
+        self.migrate_with_options(false).await
+    }
+
+    pub async fn migrate_with_options(&self, embedded_in_lux: bool) -> Result<()> {
         // Phase 1: Create any missing tables first (defer CREATE INDEX until after column migrations).
         for stmt in schema::SCHEMA_STATEMENTS {
+            if embedded_in_lux && stmt.contains("emby_user_ban_states") {
+                continue;
+            }
             let trimmed = stmt.trim_start();
             if !trimmed.starts_with("CREATE INDEX") && !trimmed.starts_with("CREATE UNIQUE INDEX") {
                 sqlx::query(*stmt).execute(&self.pool).await.map_err(|e| {
@@ -980,6 +1010,9 @@ impl Database {
 
         // Phase 3: Create all 140+ schema indexes (including partial & unique indexes).
         for stmt in schema::SCHEMA_STATEMENTS {
+            if embedded_in_lux && stmt.contains("emby_user_ban_states") {
+                continue;
+            }
             let trimmed = stmt.trim_start();
             if (trimmed.starts_with("CREATE INDEX") || trimmed.starts_with("CREATE UNIQUE INDEX"))
                 && let Err(err) = sqlx::query(*stmt).execute(&self.pool).await
@@ -998,7 +1031,9 @@ impl Database {
     }
 
     async fn table_columns(&self, table: &str) -> Result<HashSet<String>> {
-        let sql = sqlx::AssertSqlSafe(format!("SELECT cid, name FROM pragma_table_info('{table}')"));
+        let sql = sqlx::AssertSqlSafe(format!(
+            "SELECT cid, name FROM pragma_table_info('{table}')"
+        ));
         let rows: Vec<(i64, String)> = sqlx::query_as(sql)
             .fetch_all(&self.pool)
             .await
@@ -1016,7 +1051,12 @@ impl Database {
         Ok(rows.into_iter().map(|(n,)| n).collect())
     }
 
-    async fn rename_column_if_needed(&self, table: &str, old_col: &str, new_col: &str) -> Result<()> {
+    async fn rename_column_if_needed(
+        &self,
+        table: &str,
+        old_col: &str,
+        new_col: &str,
+    ) -> Result<()> {
         let cols = self.table_columns(table).await?;
         if cols.contains(old_col) && !cols.contains(new_col) {
             let sql = sqlx::AssertSqlSafe(format!(
@@ -1044,12 +1084,12 @@ impl Database {
         }
         let cols = cache.get_mut(table).expect("table cached");
         if !cols.is_empty() && !cols.contains(col) {
-            let sql = sqlx::AssertSqlSafe(format!(
-                "ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"
-            ));
-            sqlx::query(sql).execute(&self.pool).await.map_err(|e| {
-                HexError::Other(format!("add column {table}.{col} failed: {e}"))
-            })?;
+            let sql =
+                sqlx::AssertSqlSafe(format!("ALTER TABLE {table} ADD COLUMN {col} {ddl_type}"));
+            sqlx::query(sql)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| HexError::Other(format!("add column {table}.{col} failed: {e}")))?;
             cols.insert(col.to_string());
         }
         Ok(())
@@ -1068,197 +1108,725 @@ impl Database {
         // Note: SQLite ALTER TABLE ADD COLUMN requires constant defaults (no CURRENT_TIMESTAMP).
         const REQUIRED_COLUMNS: &[(&str, &str, &str)] = &[
             // path_pickcode & strm_*
-            ("path_pickcode", "binding_generation", "INTEGER NOT NULL DEFAULT 0"),
-            ("strm_task_records", "binding_generation", "INTEGER NOT NULL DEFAULT 0"),
-            ("strm_life_event_state", "binding_generation", "INTEGER NOT NULL DEFAULT 1"),
-            ("strm_life_event_state", "init_mode", "TEXT NOT NULL DEFAULT 'latest'"),
+            (
+                "path_pickcode",
+                "binding_generation",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "strm_task_records",
+                "binding_generation",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "strm_life_event_state",
+                "binding_generation",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "strm_life_event_state",
+                "init_mode",
+                "TEXT NOT NULL DEFAULT 'latest'",
+            ),
             ("strm_life_event_state", "last_poll_at", "TEXT"),
             ("strm_life_event_state", "last_event_at", "TEXT"),
-            ("strm_life_event_state", "last_error", "TEXT NOT NULL DEFAULT ''"),
-            ("strm_life_event_state", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
-            ("strm_life_event_state", "events_processed_total", "INTEGER NOT NULL DEFAULT 0"),
-            ("strm_incremental_baselines", "account_key", "TEXT NOT NULL DEFAULT ''"),
-            ("strm_incremental_baselines", "root_path", "TEXT NOT NULL DEFAULT ''"),
-            ("strm_incremental_baselines", "output_dir", "TEXT NOT NULL DEFAULT ''"),
-            ("strm_incremental_baselines", "binding_generation", "INTEGER NOT NULL DEFAULT 1"),
-            ("strm_incremental_baselines", "cursor", "TEXT NOT NULL DEFAULT ''"),
-            ("strm_incremental_baselines", "root_cid", "TEXT NOT NULL DEFAULT ''"),
-            ("strm_incremental_baselines", "last_full_sync_at", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "strm_life_event_state",
+                "last_error",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "strm_life_event_state",
+                "consecutive_failures",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "strm_life_event_state",
+                "events_processed_total",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "strm_incremental_baselines",
+                "account_key",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "strm_incremental_baselines",
+                "root_path",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "strm_incremental_baselines",
+                "output_dir",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "strm_incremental_baselines",
+                "binding_generation",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "strm_incremental_baselines",
+                "cursor",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "strm_incremental_baselines",
+                "root_cid",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "strm_incremental_baselines",
+                "last_full_sync_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("strm_incremental_baselines", "snapshot_gzip", "BLOB"),
             // upload_records
-            ("upload_records", "binding_generation", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "upload_records",
+                "binding_generation",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("upload_records", "driver_name", "TEXT NOT NULL DEFAULT ''"),
             ("upload_records", "ed2k", "TEXT NOT NULL DEFAULT ''"),
             // organizer_records & organizer_record_metas & share_transfer_snapshots
-            ("organizer_records", "pipeline_job_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("organizer_records", "current_path", "TEXT NOT NULL DEFAULT ''"),
-            ("organizer_records", "remote_file_id", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "organizer_records",
+                "pipeline_job_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "organizer_records",
+                "current_path",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "organizer_records",
+                "remote_file_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("organizer_records", "pick_code", "TEXT NOT NULL DEFAULT ''"),
             ("organizer_records", "sha1", "TEXT NOT NULL DEFAULT ''"),
-            ("organizer_records", "file_size", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "organizer_records",
+                "file_size",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("organizer_records", "quality", "TEXT NOT NULL DEFAULT ''"),
             ("organizer_records", "source", "TEXT NOT NULL DEFAULT ''"),
-            ("organizer_records", "video_codec", "TEXT NOT NULL DEFAULT ''"),
-            ("organizer_records", "manual_override", "INTEGER NOT NULL DEFAULT 0"),
-            ("organizer_record_metas", "identity_confidence", "TEXT NOT NULL DEFAULT ''"),
-            ("organizer_record_metas", "review_reason", "TEXT NOT NULL DEFAULT ''"),
-            ("organizer_record_metas", "ambiguous_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("share_transfer_snapshots", "pipeline_job_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("share_transfer_snapshots", "receive_code", "TEXT NOT NULL DEFAULT ''"),
-            ("share_transfer_snapshots", "task_index", "INTEGER NOT NULL DEFAULT 0"),
-            ("share_transfer_snapshots", "top_level_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("share_transfer_snapshots", "files_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("share_transfer_snapshots", "status", "TEXT NOT NULL DEFAULT 'pending'"),
-            ("share_transfer_snapshots", "skipped_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("share_transfer_snapshots", "pending_count", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "organizer_records",
+                "video_codec",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "organizer_records",
+                "manual_override",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "organizer_record_metas",
+                "identity_confidence",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "organizer_record_metas",
+                "review_reason",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "organizer_record_metas",
+                "ambiguous_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "share_transfer_snapshots",
+                "pipeline_job_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "share_transfer_snapshots",
+                "receive_code",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "share_transfer_snapshots",
+                "task_index",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "share_transfer_snapshots",
+                "top_level_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "share_transfer_snapshots",
+                "files_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "share_transfer_snapshots",
+                "status",
+                "TEXT NOT NULL DEFAULT 'pending'",
+            ),
+            (
+                "share_transfer_snapshots",
+                "skipped_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "share_transfer_snapshots",
+                "pending_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             // media_pipeline_jobs
-            ("media_pipeline_jobs", "identity_mode", "TEXT NOT NULL DEFAULT 'auto'"),
+            (
+                "media_pipeline_jobs",
+                "identity_mode",
+                "TEXT NOT NULL DEFAULT 'auto'",
+            ),
             ("media_pipeline_jobs", "origin", "TEXT NOT NULL DEFAULT ''"),
-            ("media_pipeline_jobs", "subscription_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_pipeline_jobs", "media_request_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_pipeline_jobs", "original_title", "TEXT NOT NULL DEFAULT ''"),
-            ("media_pipeline_jobs", "media_year", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "media_pipeline_jobs",
+                "subscription_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_pipeline_jobs",
+                "media_request_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_pipeline_jobs",
+                "original_title",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "media_pipeline_jobs",
+                "media_year",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("media_pipeline_jobs", "season_number", "INTEGER"),
-            ("media_pipeline_jobs", "start_episode_number", "INTEGER NOT NULL DEFAULT 1"),
-            ("media_pipeline_jobs", "total_episode_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_pipeline_jobs", "organizer_task_index", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_pipeline_jobs", "strm_task_indexes_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("media_pipeline_jobs", "auto_organize", "INTEGER NOT NULL DEFAULT 1"),
-            ("media_pipeline_jobs", "auto_generate_strm", "INTEGER NOT NULL DEFAULT 1"),
-            ("media_pipeline_jobs", "overwrite_existing", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_pipeline_jobs", "snapshot_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_pipeline_jobs", "error_code", "TEXT NOT NULL DEFAULT ''"),
-            ("media_pipeline_jobs", "error_message", "TEXT NOT NULL DEFAULT ''"),
-            ("media_pipeline_jobs", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "media_pipeline_jobs",
+                "start_episode_number",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "media_pipeline_jobs",
+                "total_episode_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_pipeline_jobs",
+                "organizer_task_index",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_pipeline_jobs",
+                "strm_task_indexes_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "media_pipeline_jobs",
+                "auto_organize",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "media_pipeline_jobs",
+                "auto_generate_strm",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "media_pipeline_jobs",
+                "overwrite_existing",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_pipeline_jobs",
+                "snapshot_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_pipeline_jobs",
+                "error_code",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "media_pipeline_jobs",
+                "error_message",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "media_pipeline_jobs",
+                "attempts",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("media_pipeline_jobs", "last_attempt_at", "TEXT"),
             // media_items
             ("media_items", "imdb_id", "TEXT NOT NULL DEFAULT ''"),
             ("media_items", "douban_id", "TEXT NOT NULL DEFAULT ''"),
-            ("media_items", "original_language", "TEXT NOT NULL DEFAULT ''"),
-            ("media_items", "origin_countries_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("media_items", "genre_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            (
+                "media_items",
+                "original_language",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "media_items",
+                "origin_countries_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "media_items",
+                "genre_ids_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("media_items", "studios_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("media_items", "aliases_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("media_items", "identity_twins_json", "TEXT"),
             ("media_items", "metadata_refreshed_at", "TEXT"),
             ("media_items", "next_refresh_at", "TEXT"),
             // subscriptions
-            ("subscriptions", "selection_mode", "TEXT NOT NULL DEFAULT 'smart'"),
+            (
+                "subscriptions",
+                "selection_mode",
+                "TEXT NOT NULL DEFAULT 'smart'",
+            ),
             ("subscriptions", "rule_set_id", "INTEGER"),
-            ("subscriptions", "smart_policy_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("subscriptions", "seasons_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("subscriptions", "follow_future", "INTEGER NOT NULL DEFAULT 1"),
-            ("subscriptions", "episode_caps_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("subscriptions", "episode_floors_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("subscriptions", "episode_evidence_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("subscriptions", "target_storage_id", "TEXT NOT NULL DEFAULT ''"),
-            ("subscriptions", "playback_storage_id", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "subscriptions",
+                "smart_policy_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "subscriptions",
+                "seasons_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "subscriptions",
+                "follow_future",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "subscriptions",
+                "episode_caps_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "subscriptions",
+                "episode_floors_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "subscriptions",
+                "episode_evidence_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "subscriptions",
+                "target_storage_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscriptions",
+                "playback_storage_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("subscriptions", "organizer_task_index", "INTEGER"),
-            ("subscriptions", "strm_task_indexes_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("subscriptions", "delivery_order_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("subscriptions", "upgrade_enabled", "INTEGER NOT NULL DEFAULT 0"),
-            ("subscriptions", "pinned_shares_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("subscriptions", "source_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            (
+                "subscriptions",
+                "strm_task_indexes_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "subscriptions",
+                "delivery_order_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "subscriptions",
+                "upgrade_enabled",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "subscriptions",
+                "pinned_shares_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "subscriptions",
+                "source_ids_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("subscriptions", "downloader_id", "TEXT NOT NULL DEFAULT ''"),
-            ("subscriptions", "last_activity_at", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "subscriptions",
+                "last_activity_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("subscriptions", "created_by", "TEXT NOT NULL DEFAULT ''"),
             ("subscriptions", "origin", "TEXT NOT NULL DEFAULT ''"),
             // subscription_wanted_items
-            ("subscription_wanted_items", "in_scope", "INTEGER NOT NULL DEFAULT 1"),
-            ("subscription_wanted_items", "air_date", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_wanted_items", "selection_state_json", "TEXT NOT NULL DEFAULT '{}'"),
+            (
+                "subscription_wanted_items",
+                "in_scope",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "subscription_wanted_items",
+                "air_date",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_wanted_items",
+                "selection_state_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
             ("subscription_wanted_items", "next_search_at", "TEXT"),
-            ("subscription_wanted_items", "search_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "subscription_wanted_items",
+                "search_attempts",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("subscription_wanted_items", "current_quality_json", "TEXT"),
-            ("subscription_wanted_items", "current_file_path", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_wanted_items", "current_storage_id", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_wanted_items", "locked_series_key", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "subscription_wanted_items",
+                "current_file_path",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_wanted_items",
+                "current_storage_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_wanted_items",
+                "locked_series_key",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("subscription_wanted_items", "active_attempt_id", "INTEGER"),
-            ("subscription_wanted_items", "active_info_hash", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "subscription_wanted_items",
+                "active_info_hash",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("subscription_wanted_items", "pipeline_job_id", "INTEGER"),
-            ("subscription_wanted_items", "emby_synced", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "subscription_wanted_items",
+                "emby_synced",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("subscription_wanted_items", "grabbed_at", "TEXT"),
             ("subscription_wanted_items", "fulfilled_at", "TEXT"),
             // resource_candidates
-            ("resource_candidates", "source_instance_id", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "source_kind", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "provider", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "category", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "external_id", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "subtitle", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "compact_search_text", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "detail_url", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "download_url", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "receive_code", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "resource_candidates",
+                "source_instance_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "source_kind",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "provider",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "category",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "external_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "subtitle",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "compact_search_text",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "detail_url",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "download_url",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "receive_code",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("resource_candidates", "sha1", "TEXT NOT NULL DEFAULT ''"),
             ("resource_candidates", "ed2k", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "info_hash", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "resource_candidates",
+                "info_hash",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("resource_candidates", "imdb_id", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "douban_id", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "tmdb_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("resource_candidates", "size_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "resource_candidates",
+                "douban_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "tmdb_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "resource_candidates",
+                "size_bytes",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("resource_candidates", "seeders", "INTEGER"),
             ("resource_candidates", "leechers", "INTEGER"),
             ("resource_candidates", "download_factor", "REAL"),
             ("resource_candidates", "hit_and_run", "INTEGER"),
-            ("resource_candidates", "requires_unlock", "INTEGER NOT NULL DEFAULT 0"),
-            ("resource_candidates", "unlock_cost", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "resource_candidates",
+                "requires_unlock",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "resource_candidates",
+                "unlock_cost",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("resource_candidates", "published_at", "TEXT"),
-            ("resource_candidates", "observed_at", "TEXT NOT NULL DEFAULT ''"),
-            ("resource_candidates", "parsed_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("resource_candidates", "parse_version", "INTEGER NOT NULL DEFAULT 1"),
-            ("resource_candidates", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "resource_candidates",
+                "observed_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "resource_candidates",
+                "parsed_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "resource_candidates",
+                "parse_version",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "resource_candidates",
+                "last_seen_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("resource_candidates", "expires_at", "TEXT"),
             // subscription_attempts
             ("subscription_attempts", "candidate_id", "INTEGER"),
-            ("subscription_attempts", "candidate_fingerprint", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "units_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("subscription_attempts", "delivery_method", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "owned_by_hexgate", "INTEGER NOT NULL DEFAULT 1"),
-            ("subscription_attempts", "target_storage_id", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "downloader_id", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "info_hash", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "offline_task_id", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "save_path", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "selected_files_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("subscription_attempts", "stage_local_path", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "remote_path", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "subscription_attempts",
+                "candidate_fingerprint",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "units_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "subscription_attempts",
+                "delivery_method",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "owned_by_hexgate",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "subscription_attempts",
+                "target_storage_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "downloader_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "info_hash",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "offline_task_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "save_path",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "selected_files_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "subscription_attempts",
+                "stage_local_path",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "remote_path",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("subscription_attempts", "pipeline_job_id", "INTEGER"),
             ("subscription_attempts", "replaced_attempt_id", "INTEGER"),
-            ("subscription_attempts", "last_downloaded_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "subscription_attempts",
+                "last_downloaded_bytes",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("subscription_attempts", "stalled_since", "TEXT"),
-            ("subscription_attempts", "upload_retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "subscription_attempts",
+                "upload_retry_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("subscription_attempts", "next_upload_retry", "TEXT"),
-            ("subscription_attempts", "quality_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("subscription_attempts", "failure_reason", "TEXT NOT NULL DEFAULT ''"),
-            ("subscription_attempts", "blacklisted", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "subscription_attempts",
+                "quality_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "subscription_attempts",
+                "failure_reason",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "subscription_attempts",
+                "blacklisted",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             // download_episode_plans & custom_pt_site_adapters
             ("download_episode_plans", "subscription_id", "INTEGER"),
             ("download_episode_plans", "attempt_id", "INTEGER"),
             ("download_episode_plans", "pipeline_job_id", "INTEGER"),
             ("download_episode_plans", "organizer_record_id", "INTEGER"),
-            ("download_episode_plans", "canonical_season", "INTEGER NOT NULL DEFAULT 0"),
-            ("download_episode_plans", "canonical_episode", "INTEGER NOT NULL DEFAULT 0"),
-            ("download_episode_plans", "split_package_detected", "INTEGER NOT NULL DEFAULT 0"),
-            ("download_episode_plans", "split_package_reason", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "download_episode_plans",
+                "canonical_season",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "download_episode_plans",
+                "canonical_episode",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "download_episode_plans",
+                "split_package_detected",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "download_episode_plans",
+                "split_package_reason",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("download_episode_plans", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("custom_pt_site_adapters", "previous_package_json", "TEXT NOT NULL DEFAULT ''"),
-            ("custom_pt_site_adapters", "previous_version", "TEXT NOT NULL DEFAULT ''"),
-            ("custom_pt_site_adapters", "settings_json", "TEXT NOT NULL DEFAULT '{}'"),
+            (
+                "custom_pt_site_adapters",
+                "previous_package_json",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "custom_pt_site_adapters",
+                "previous_version",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "custom_pt_site_adapters",
+                "settings_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
             // hexpool_published_files
-            ("hexpool_published_files", "media_type", "TEXT NOT NULL DEFAULT ''"),
-            ("hexpool_published_files", "tmdb_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("hexpool_published_files", "tmdb_title", "TEXT NOT NULL DEFAULT ''"),
-            ("hexpool_published_files", "tmdb_year", "INTEGER NOT NULL DEFAULT 0"),
-            ("hexpool_published_files", "season", "INTEGER NOT NULL DEFAULT 0"),
-            ("hexpool_published_files", "episode", "INTEGER NOT NULL DEFAULT 0"),
-            ("hexpool_published_files", "quality", "TEXT NOT NULL DEFAULT ''"),
-            ("hexpool_published_files", "source", "TEXT NOT NULL DEFAULT ''"),
-            ("hexpool_published_files", "video_codec", "TEXT NOT NULL DEFAULT ''"),
-            ("hexpool_published_files", "publish_origin", "TEXT NOT NULL DEFAULT 'strm'"),
-            ("hexpool_published_files", "published_at", "TEXT NOT NULL DEFAULT ''"),
-            ("hexpool_published_files", "enabled", "INTEGER NOT NULL DEFAULT 1"),
-            ("hexpool_published_files", "user_disabled", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "hexpool_published_files",
+                "media_type",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "hexpool_published_files",
+                "tmdb_id",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "hexpool_published_files",
+                "tmdb_title",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "hexpool_published_files",
+                "tmdb_year",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "hexpool_published_files",
+                "season",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "hexpool_published_files",
+                "episode",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "hexpool_published_files",
+                "quality",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "hexpool_published_files",
+                "source",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "hexpool_published_files",
+                "video_codec",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "hexpool_published_files",
+                "publish_origin",
+                "TEXT NOT NULL DEFAULT 'strm'",
+            ),
+            (
+                "hexpool_published_files",
+                "published_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "hexpool_published_files",
+                "enabled",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "hexpool_published_files",
+                "user_disabled",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             // media_segments
             ("media_segments", "series_id", "TEXT NOT NULL DEFAULT ''"),
             ("media_segments", "series_key", "TEXT NOT NULL DEFAULT ''"),
@@ -1266,146 +1834,478 @@ impl Database {
             ("media_segments", "episode_name", "TEXT NOT NULL DEFAULT ''"),
             ("media_segments", "imdb_id", "TEXT NOT NULL DEFAULT ''"),
             ("media_segments", "tmdb_id", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_segments", "season_number", "INTEGER NOT NULL DEFAULT 0"),
-            ("media_segments", "episode_number", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "media_segments",
+                "season_number",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "media_segments",
+                "episode_number",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("media_segments", "confidence", "REAL NOT NULL DEFAULT 0"),
             ("media_segments", "status", "TEXT NOT NULL DEFAULT 'ok'"),
-            ("media_segments", "anomaly_reason", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "media_segments",
+                "anomaly_reason",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("media_segments", "checked_at", "TEXT NOT NULL DEFAULT ''"),
             // emby_shadow_episodes & emby_playback_sessions
-            ("emby_shadow_episodes", "series_id", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_shadow_episodes", "series_name", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_shadow_episodes",
+                "series_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_shadow_episodes",
+                "series_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_shadow_episodes", "path", "TEXT NOT NULL DEFAULT ''"),
             ("emby_shadow_episodes", "emby_date_created", "TEXT"),
             ("emby_shadow_episodes", "emby_date_last_saved", "TEXT"),
-            ("emby_shadow_episodes", "seen_at", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "emby_user_name", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "source", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "driver", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_shadow_episodes",
+                "seen_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "emby_user_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "source",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "driver",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_playback_sessions", "ip", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "network", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "location", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "client", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "device", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_playback_sessions", "started_at", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_playback_sessions",
+                "network",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "location",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "client",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "device",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_playback_sessions",
+                "started_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_playback_sessions", "ended_at", "TEXT"),
-            ("emby_playback_sessions", "duration_seconds", "INTEGER NOT NULL DEFAULT 0"),
-            ("emby_playback_sessions", "last_progress_percent", "REAL NOT NULL DEFAULT 0"),
+            (
+                "emby_playback_sessions",
+                "duration_seconds",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "emby_playback_sessions",
+                "last_progress_percent",
+                "REAL NOT NULL DEFAULT 0",
+            ),
             // emby_user_accounts
-            ("emby_user_accounts", "display_name", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_user_accounts",
+                "display_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_user_accounts", "email", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_user_accounts", "avatar_url", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_user_accounts",
+                "avatar_url",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_user_accounts", "theme", "TEXT NOT NULL DEFAULT ''"),
             ("emby_user_accounts", "ui_theme", "TEXT NOT NULL DEFAULT ''"),
             ("emby_user_accounts", "role", "TEXT NOT NULL DEFAULT 'user'"),
-            ("emby_user_accounts", "enabled", "INTEGER NOT NULL DEFAULT 1"),
+            (
+                "emby_user_accounts",
+                "enabled",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
             ("emby_user_accounts", "expires_at", "TEXT"),
-            ("emby_user_accounts", "never_expires", "INTEGER NOT NULL DEFAULT 0"),
-            ("emby_user_accounts", "ip_threshold", "INTEGER NOT NULL DEFAULT 0"),
-            ("emby_user_accounts", "granules", "INTEGER NOT NULL DEFAULT 0"),
-            ("emby_user_accounts", "invite_quota", "INTEGER NOT NULL DEFAULT 0"),
-            ("emby_user_accounts", "inviter_emby_user_id", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_user_accounts", "last_checkin_date", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_user_accounts", "checkin_streak", "INTEGER NOT NULL DEFAULT 0"),
-            ("emby_user_accounts", "grace_deducted_days", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "emby_user_accounts",
+                "never_expires",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "emby_user_accounts",
+                "ip_threshold",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "emby_user_accounts",
+                "granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "emby_user_accounts",
+                "invite_quota",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "emby_user_accounts",
+                "inviter_emby_user_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_user_accounts",
+                "last_checkin_date",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_user_accounts",
+                "checkin_streak",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "emby_user_accounts",
+                "grace_deducted_days",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("emby_user_accounts", "grace_started_at", "TEXT"),
-            ("emby_user_accounts", "portal_pass_hash", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_user_accounts",
+                "portal_pass_hash",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_user_accounts", "cookie", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_user_accounts", "account_name", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_user_accounts", "account_user_id", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_user_accounts", "account_user_name", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "emby_user_accounts",
+                "account_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_user_accounts",
+                "account_user_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_user_accounts",
+                "account_user_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("emby_user_accounts", "bound_at", "TEXT"),
             ("emby_user_accounts", "last_login_at", "TEXT"),
             // emby_invites
             ("emby_invites", "token_hash", "TEXT NOT NULL DEFAULT ''"),
             ("emby_invites", "token_prefix", "TEXT NOT NULL DEFAULT ''"),
             ("emby_invites", "group_id", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_invites", "library_scope", "TEXT NOT NULL DEFAULT 'all'"),
-            ("emby_invites", "allowed_library_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("emby_invites", "allowed_library_names_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("emby_invites", "account_valid_days", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "emby_invites",
+                "library_scope",
+                "TEXT NOT NULL DEFAULT 'all'",
+            ),
+            (
+                "emby_invites",
+                "allowed_library_ids_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "emby_invites",
+                "allowed_library_names_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "emby_invites",
+                "account_valid_days",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("emby_invites", "account_expiry_date", "TEXT"),
-            ("emby_invites", "inviter_emby_user_id", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_invites", "invitee_emby_user_id", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_invites", "invitee_emby_user_name", "TEXT NOT NULL DEFAULT ''"),
-            ("emby_invites", "cost_granules", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "emby_invites",
+                "inviter_emby_user_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_invites",
+                "invitee_emby_user_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_invites",
+                "invitee_emby_user_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "emby_invites",
+                "cost_granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("emby_invites", "note", "TEXT NOT NULL DEFAULT ''"),
             ("emby_invites", "is_active", "INTEGER NOT NULL DEFAULT 1"),
             ("emby_invites", "created_by", "TEXT NOT NULL DEFAULT ''"),
             ("emby_invites", "used_at", "TEXT"),
             // wallet_transactions
-            ("wallet_transactions", "emby_user_name", "TEXT NOT NULL DEFAULT ''"),
-            ("wallet_transactions", "related_type", "TEXT NOT NULL DEFAULT ''"),
-            ("wallet_transactions", "related_id", "TEXT NOT NULL DEFAULT ''"),
-            ("wallet_transactions", "related_order_id", "TEXT NOT NULL DEFAULT ''"),
-            ("wallet_transactions", "idempotency_key", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "wallet_transactions",
+                "emby_user_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "wallet_transactions",
+                "related_type",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "wallet_transactions",
+                "related_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "wallet_transactions",
+                "related_order_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "wallet_transactions",
+                "idempotency_key",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("wallet_transactions", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("wallet_transactions", "operator", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "wallet_transactions",
+                "operator",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             // payment_products & payment_orders
-            ("payment_products", "currency", "TEXT NOT NULL DEFAULT 'CNY'"),
-            ("payment_products", "duration_days", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "payment_products",
+                "currency",
+                "TEXT NOT NULL DEFAULT 'CNY'",
+            ),
+            (
+                "payment_products",
+                "duration_days",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("payment_products", "group_id", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_products", "library_scope", "TEXT NOT NULL DEFAULT 'all'"),
-            ("payment_products", "allowed_library_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            (
+                "payment_products",
+                "library_scope",
+                "TEXT NOT NULL DEFAULT 'all'",
+            ),
+            (
+                "payment_products",
+                "allowed_library_ids_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("payment_products", "badge", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_products", "features_json", "TEXT NOT NULL DEFAULT '[]'"),
+            (
+                "payment_products",
+                "features_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("payment_products", "stock", "INTEGER NOT NULL DEFAULT 0"),
             ("payment_products", "reserved", "INTEGER NOT NULL DEFAULT 0"),
             ("payment_products", "sold", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_products", "per_user_limit", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "payment_products",
+                "per_user_limit",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("payment_products", "deleted_at", "TEXT"),
-            ("payment_orders", "entitlement_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ("payment_orders", "original_amount_cents", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "points_used", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "points_discount_cents", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "cashback_granules", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "points_held", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "refunded_cents", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "payment_orders",
+                "entitlement_snapshot_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "payment_orders",
+                "original_amount_cents",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "points_used",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "points_discount_cents",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "cashback_granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "points_held",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "refunded_cents",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("payment_orders", "currency", "TEXT NOT NULL DEFAULT 'CNY'"),
-            ("payment_orders", "provider_order_id", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "payment_orders",
+                "provider_order_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("payment_orders", "pay_url", "TEXT NOT NULL DEFAULT ''"),
             ("payment_orders", "qr_code", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_orders", "grant_status", "TEXT NOT NULL DEFAULT 'none'"),
-            ("payment_orders", "grant_attempts", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "grant_result_json", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "payment_orders",
+                "grant_status",
+                "TEXT NOT NULL DEFAULT 'none'",
+            ),
+            (
+                "payment_orders",
+                "grant_attempts",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "grant_result_json",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("payment_orders", "last_error", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_orders", "provisioning_payload_enc", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "payment_orders",
+                "provisioning_payload_enc",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("payment_orders", "client_ip", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_orders", "verify_source", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_orders", "late_payment", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_orders", "stock_reserved", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "payment_orders",
+                "verify_source",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "payment_orders",
+                "late_payment",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "payment_orders",
+                "stock_reserved",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("payment_orders", "paid_at", "TEXT"),
             ("payment_orders", "granted_at", "TEXT"),
             // points_shop_items, points_coupons, points_redeem_orders
-            ("points_shop_items", "duration_days", "INTEGER NOT NULL DEFAULT 0"),
-            ("points_shop_items", "ip_delta", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "points_shop_items",
+                "duration_days",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "points_shop_items",
+                "ip_delta",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("points_shop_items", "group_id", "TEXT NOT NULL DEFAULT ''"),
-            ("points_shop_items", "valid_days", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "points_shop_items",
+                "valid_days",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("points_shop_items", "stock", "INTEGER NOT NULL DEFAULT 0"),
             ("points_shop_items", "sold", "INTEGER NOT NULL DEFAULT 0"),
-            ("points_shop_items", "per_user_limit", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "points_shop_items",
+                "per_user_limit",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("points_shop_items", "badge", "TEXT NOT NULL DEFAULT ''"),
-            ("points_shop_items", "features_json", "TEXT NOT NULL DEFAULT '[]'"),
+            (
+                "points_shop_items",
+                "features_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+            ),
             ("points_shop_items", "deleted_at", "TEXT"),
-            ("points_coupons", "creator_type", "TEXT NOT NULL DEFAULT 'admin'"),
-            ("points_coupons", "creator_emby_user_id", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "points_coupons",
+                "creator_type",
+                "TEXT NOT NULL DEFAULT 'admin'",
+            ),
+            (
+                "points_coupons",
+                "creator_emby_user_id",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("points_coupons", "creator_name", "TEXT NOT NULL DEFAULT ''"),
-            ("points_coupons", "split_mode", "TEXT NOT NULL DEFAULT 'fixed'"),
-            ("points_coupons", "total_granules", "INTEGER NOT NULL DEFAULT 0"),
-            ("points_coupons", "remaining_granules", "INTEGER NOT NULL DEFAULT 0"),
-            ("points_coupons", "fee_granules", "INTEGER NOT NULL DEFAULT 0"),
-            ("points_coupons", "per_claim_granules", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "points_coupons",
+                "split_mode",
+                "TEXT NOT NULL DEFAULT 'fixed'",
+            ),
+            (
+                "points_coupons",
+                "total_granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "points_coupons",
+                "remaining_granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "points_coupons",
+                "fee_granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "points_coupons",
+                "per_claim_granules",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("points_coupons", "max_claims", "INTEGER NOT NULL DEFAULT 1"),
-            ("points_coupons", "claimed_count", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "points_coupons",
+                "claimed_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
             ("points_coupons", "expires_at", "TEXT"),
             ("points_coupons", "enabled", "INTEGER NOT NULL DEFAULT 1"),
             ("points_coupons", "note", "TEXT NOT NULL DEFAULT ''"),
-            ("points_redeem_orders", "emby_user_name", "TEXT NOT NULL DEFAULT ''"),
-            ("points_redeem_orders", "result_summary", "TEXT NOT NULL DEFAULT ''"),
-            ("points_redeem_orders", "result_json", "TEXT NOT NULL DEFAULT '{}'"),
+            (
+                "points_redeem_orders",
+                "emby_user_name",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "points_redeem_orders",
+                "result_summary",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "points_redeem_orders",
+                "result_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            ),
             ("points_redeem_orders", "expires_at", "TEXT"),
             ("points_redeem_orders", "reverted_at", "TEXT"),
-            ("points_redeem_orders", "revert_payload_json", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "points_redeem_orders",
+                "revert_payload_json",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             // ip_location_cache & system_logs
             ("ip_location_cache", "provider", "TEXT NOT NULL DEFAULT ''"),
             ("ip_location_cache", "location", "TEXT NOT NULL DEFAULT ''"),
@@ -1416,7 +2316,11 @@ impl Database {
             ("ip_location_cache", "longitude", "REAL"),
             ("ip_location_cache", "formatted", "TEXT NOT NULL DEFAULT ''"),
             ("ip_location_cache", "uploaded_at", "TEXT"),
-            ("ip_location_cache", "expires_at", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "ip_location_cache",
+                "expires_at",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             ("system_logs", "metadata", "TEXT NOT NULL DEFAULT ''"),
         ];
         let mut col_cache: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1535,8 +2439,14 @@ impl Database {
             ("remote_file_dir_cache", &["updated_at"]),
             ("remote_file_cache", &["updated_at"]),
             ("binding_generation_states", &["updated_at"]),
-            ("pending_deletions", &["purge_after", "created_at", "updated_at"]),
-            ("emby_invites", &["expires_at", "used_at", "created_at", "updated_at"]),
+            (
+                "pending_deletions",
+                &["purge_after", "created_at", "updated_at"],
+            ),
+            (
+                "emby_invites",
+                &["expires_at", "used_at", "created_at", "updated_at"],
+            ),
             (
                 "emby_user_accounts",
                 &[
@@ -1552,10 +2462,19 @@ impl Database {
             ("playback_stat_dedupes", &["expires_at"]),
             ("download_episode_claims", &["expires_at"]),
             ("points_coupons", &["expires_at"]),
-            ("points_redeem_orders", &["expires_at", "reverted_at", "created_at"]),
+            (
+                "points_redeem_orders",
+                &["expires_at", "reverted_at", "created_at"],
+            ),
             (
                 "payment_orders",
-                &["expires_at", "paid_at", "granted_at", "created_at", "updated_at"],
+                &[
+                    "expires_at",
+                    "paid_at",
+                    "granted_at",
+                    "created_at",
+                    "updated_at",
+                ],
             ),
             ("payment_events", &["created_at"]),
             ("payment_refunds", &["created_at", "updated_at"]),
@@ -1563,8 +2482,14 @@ impl Database {
             ("ip_location_cache", &["expires_at", "uploaded_at"]),
             ("media_items", &["metadata_refreshed_at", "next_refresh_at"]),
             ("subscriptions", &["last_activity_at"]),
-            ("subscription_wanted_items", &["next_search_at", "grabbed_at", "fulfilled_at"]),
-            ("subscription_attempts", &["stalled_since", "next_upload_retry"]),
+            (
+                "subscription_wanted_items",
+                &["next_search_at", "grabbed_at", "fulfilled_at"],
+            ),
+            (
+                "subscription_attempts",
+                &["stalled_since", "next_upload_retry"],
+            ),
             (
                 "resource_candidates",
                 &[
@@ -1579,12 +2504,20 @@ impl Database {
             ("subscription_share_list_cache", &["expires_at"]),
             ("subscription_share_skips", &["expires_at"]),
             ("share_transfer_snapshots", &["created_at", "updated_at"]),
-            ("media_pipeline_jobs", &["last_attempt_at", "created_at", "updated_at"]),
+            (
+                "media_pipeline_jobs",
+                &["last_attempt_at", "created_at", "updated_at"],
+            ),
             ("media_segments", &["checked_at", "updated_at"]),
             ("segment_backfill_queue", &["next_retry_at", "updated_at"]),
             (
                 "segment_source_circuit_state",
-                &["open_until", "last_failure_at", "last_success_at", "updated_at"],
+                &[
+                    "open_until",
+                    "last_failure_at",
+                    "last_success_at",
+                    "updated_at",
+                ],
             ),
             (
                 "log_anomaly_throttle",
@@ -1601,14 +2534,23 @@ impl Database {
             ("api_request_logs", &["created_at"]),
             ("transfer_logs", &["created_at"]),
             ("upload_records", &["created_at"]),
-            ("strm_task_records", &["started_at", "completed_at", "created_at"]),
+            (
+                "strm_task_records",
+                &["started_at", "completed_at", "created_at"],
+            ),
             ("strm_life_event_state", &["last_poll_at", "last_event_at"]),
             ("strm_life_event_processed", &["processed_at"]),
-            ("strm_incremental_baselines", &["last_full_sync_at", "updated_at"]),
+            (
+                "strm_incremental_baselines",
+                &["last_full_sync_at", "updated_at"],
+            ),
             ("path_pickcode", &["updated_at"]),
             ("emby_path_cache", &["updated_at"]),
             ("subscription_activities", &["created_at", "updated_at"]),
-            ("hexpool_published_files", &["published_at", "created_at", "updated_at"]),
+            (
+                "hexpool_published_files",
+                &["published_at", "created_at", "updated_at"],
+            ),
             ("hexpool_transfer_logs", &["created_at"]),
             ("emby_risk_events", &["created_at"]),
             (
@@ -1651,7 +2593,11 @@ impl Database {
 
             let space_where = active_cols
                 .iter()
-                .map(|c| format!("(\"{c}\" IS NOT NULL AND typeof(\"{c}\") = 'text' AND \"{c}\" LIKE '% %')"))
+                .map(|c| {
+                    format!(
+                        "(\"{c}\" IS NOT NULL AND typeof(\"{c}\") = 'text' AND \"{c}\" LIKE '% %')"
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(" OR ");
             let probe_sql = format!("SELECT 1 FROM \"{table}\" WHERE {space_where} LIMIT 1");
@@ -1745,8 +2691,7 @@ impl Database {
                             format!("UPDATE \"{table}\" SET {update_set} WHERE rowid = ?");
                         let mut fallback_rows = 0u64;
                         for (rowid, col_updates) in pending_updates {
-                            let mut q =
-                                sqlx::query(sqlx::AssertSqlSafe(update_sql_str.as_str()));
+                            let mut q = sqlx::query(sqlx::AssertSqlSafe(update_sql_str.as_str()));
                             for val in col_updates {
                                 q = q.bind(val);
                             }
@@ -1815,12 +2760,11 @@ impl Database {
     /// Idempotently backfill `playback_daily_stats` from historical `emby_playback_sessions`
     /// and `system_logs` when `playback_daily_stats` is currently empty.
     async fn backfill_playback_daily_stats(&self) -> Result<()> {
-        let probe: Option<(i64,)> =
-            sqlx::query_as("SELECT 1 FROM playback_daily_stats LIMIT 1")
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
+        let probe: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM playback_daily_stats LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
         if probe.is_some() {
             return Ok(());
         }
@@ -1881,9 +2825,9 @@ impl Database {
             .await
             .map_err(|e| HexError::Other(format!("backfill playback_daily_stats failed: {e}")))?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| HexError::Other(format!("commit playback_daily_stats backfill failed: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            HexError::Other(format!("commit playback_daily_stats backfill failed: {e}"))
+        })?;
         Ok(())
     }
 
@@ -1892,7 +2836,10 @@ impl Database {
     /// Rust preferences are never overwritten.
     async fn migrate_legacy_go_subscription_prefs(&self) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let sub_cols = self.table_columns("subscriptions").await.unwrap_or_default();
+        let sub_cols = self
+            .table_columns("subscriptions")
+            .await
+            .unwrap_or_default();
         let has_sub_legacy = [
             "smart_policy_json",
             "delivery_order_json",
@@ -1978,22 +2925,26 @@ impl Database {
                     {
                         let mut meta = serde_json::Map::new();
                         if non_empty_obj(&floors_json)
-                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(floors_json.trim())
+                            && let Ok(v) =
+                                serde_json::from_str::<serde_json::Value>(floors_json.trim())
                         {
                             meta.insert("episode_floors".into(), v);
                         }
                         if non_empty_obj(&caps_json)
-                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(caps_json.trim())
+                            && let Ok(v) =
+                                serde_json::from_str::<serde_json::Value>(caps_json.trim())
                         {
                             meta.insert("episode_caps".into(), v);
                         }
                         if non_empty_obj(&evidence_json)
-                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(evidence_json.trim())
+                            && let Ok(v) =
+                                serde_json::from_str::<serde_json::Value>(evidence_json.trim())
                         {
                             meta.insert("episode_evidence".into(), v);
                         }
                         if !meta.is_empty()
-                            && let Ok(encoded) = serde_json::to_string(&serde_json::Value::Object(meta))
+                            && let Ok(encoded) =
+                                serde_json::to_string(&serde_json::Value::Object(meta))
                         {
                             let _ = sqlx::query(
                                 "INSERT OR IGNORE INTO user_preferences (user_key, pref_key, value_json, updated_at) VALUES ('__subscription_meta__', ?, ?, ?)",
@@ -2066,7 +3017,8 @@ impl Database {
                         && quality_json.trim() != "{}"
                         && quality_json.trim() != "null"
                         && !obj.contains_key("current_quality")
-                        && let Ok(qv) = serde_json::from_str::<serde_json::Value>(quality_json.trim())
+                        && let Ok(qv) =
+                            serde_json::from_str::<serde_json::Value>(quality_json.trim())
                     {
                         obj.insert("current_quality".into(), qv);
                     }
@@ -2163,7 +3115,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.get_pickcode_by_path("/Legacy/a.mkv", 5).await.unwrap(),
+            store
+                .get_pickcode_by_path("/Legacy/a.mkv", 5)
+                .await
+                .unwrap(),
             Some("pc_legacy".into())
         );
         store
@@ -2184,14 +3139,18 @@ mod tests {
         );
 
         // 2. Life-event idempotent dedupe + reset clears baselines too
-        assert!(store
-            .mark_life_event_processed("115:primary", "ev-1", "upload", "fid-1", "a.mkv")
-            .await
-            .unwrap());
-        assert!(!store
-            .mark_life_event_processed("115:primary", "ev-1", "upload", "fid-1", "a.mkv")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .mark_life_event_processed("115:primary", "ev-1", "upload", "fid-1", "a.mkv")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_life_event_processed("115:primary", "ev-1", "upload", "fid-1", "a.mkv")
+                .await
+                .unwrap()
+        );
         store
             .save_strm_baseline(&StrmIncrementalBaselineRow {
                 task_key: "task-1".into(),
@@ -2211,14 +3170,18 @@ mod tests {
         assert!(store.get_strm_baseline("task-1").await.unwrap().is_none());
 
         // 3. Atomic episode claim lock (single + batch all_or_nothing + bind_attempt + release)
-        assert!(store
-            .try_claim_episode("tmdb:1399:s1", 1, 1, "t1", "pt", "sub", None)
-            .await
-            .unwrap());
-        assert!(!store
-            .try_claim_episode("tmdb:1399:s1", 1, 1, "t2", "tg", "sub", None)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .try_claim_episode("tmdb:1399:s1", 1, 1, "t1", "pt", "sub", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_claim_episode("tmdb:1399:s1", 1, 1, "t2", "tg", "sub", None)
+                .await
+                .unwrap()
+        );
         let (acq, conflicts) = store
             .acquire_episode_claims_batch(
                 &[
@@ -2244,7 +3207,10 @@ mod tests {
         assert!(acq.is_empty());
         assert_eq!(conflicts.len(), 1);
         // Episode 2 must have rolled back cleanly!
-        store.release_episode_claim("tmdb:1399:s1", 1).await.unwrap();
+        store
+            .release_episode_claim("tmdb:1399:s1", 1)
+            .await
+            .unwrap();
         let (acq2, conflicts2) = store
             .acquire_episode_claims_batch(
                 &[
@@ -2312,17 +3278,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.quality, "1080p");
-        store.toggle_hexpool_published(found.id, false).await.unwrap();
+        store
+            .toggle_hexpool_published(found.id, false)
+            .await
+            .unwrap();
         let mut updated = row;
         updated.quality = "2160p".into();
         updated.video_codec = "HEVC".into();
-        store.upsert_hexpool_published_batch(&[updated]).await.unwrap();
-        // user_disabled=1 must stay disabled while metadata is refreshed
-        assert!(store
-            .find_hexpool_published_by_sha1("AABBCC")
+        store
+            .upsert_hexpool_published_batch(&[updated])
             .await
-            .unwrap()
-            .is_none());
+            .unwrap();
+        // user_disabled=1 must stay disabled while metadata is refreshed
+        assert!(
+            store
+                .find_hexpool_published_by_sha1("AABBCC")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (disabled_rows, total) = store
             .query_hexpool_published(Some("Fight"), Some("disabled"), 1, 20)
             .await
@@ -2534,7 +3508,10 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(fk, 0, "foreign_keys must be OFF for legacy Go compatibility");
+        assert_eq!(
+            fk, 0,
+            "foreign_keys must be OFF for legacy Go compatibility"
+        );
 
         // Verify schema_migrations exists and is seeded
         let migs: Vec<SchemaMigrationRow> = sqlx::query_as("SELECT * FROM schema_migrations")
@@ -2569,7 +3546,10 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .expect("query_as EmbyUserAccountRow must succeed without UnexpectedNullError");
-        assert!(user.expires_at.is_none(), "nullable expires_at must remain NULL");
+        assert!(
+            user.expires_at.is_none(),
+            "nullable expires_at must remain NULL"
+        );
         assert_eq!(user.emby_user_name, "");
         assert_eq!(user.granules, 0);
         assert!(!user.created_at.is_empty());
@@ -2588,7 +3568,10 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .expect("query_as EmbyPlaybackSessionRow must succeed");
-        assert!(sess.ended_at.is_none(), "nullable ended_at must remain NULL");
+        assert!(
+            sess.ended_at.is_none(),
+            "nullable ended_at must remain NULL"
+        );
         assert_eq!(sess.started_at, "2026-01-01T04:00:00+00:00");
         assert_eq!(sess.media, "");
 
@@ -2605,7 +3588,13 @@ mod tests {
         assert_eq!(pds.len(), 1);
         assert_eq!(pds[0].local_path, "");
         assert_eq!(pds[0].size_bytes, 0);
-        assert!(store.list_due_pending_deletions(10).await.unwrap().is_empty());
+        assert!(
+            store
+                .list_due_pending_deletions(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // Verify pure-Go modernc timestamp parsing variants
         assert_eq!(
@@ -2691,7 +3680,10 @@ mod tests {
             .query_system_logs(SystemLogQuery::default())
             .await
             .unwrap();
-        assert_eq!(page.total, 2, "duplicate and playback_route must be excluded");
+        assert_eq!(
+            page.total, 2,
+            "duplicate and playback_route must be excluded"
+        );
         assert_eq!(page.entries.len(), 2);
         // Ordered DESC by created_at: t3 first, then t1 (original timestamps preserved!)
         assert_eq!(page.entries[0].time, t3);
@@ -2746,18 +3738,46 @@ mod tests {
         // Seed 1 expired + 1 recent row in each of the 14 cleaned tables
         sqlx::query("INSERT INTO system_logs (level, category, message, created_at) VALUES ('info','sys','old',?),('info','sys','new',?)")
             .bind(&old_35d).bind(&recent).execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO api_request_logs (event_type, created_at) VALUES ('old',?),('new',?)")
-            .bind(&old_35d).bind(&recent).execute(store.pool()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO api_request_logs (event_type, created_at) VALUES ('old',?),('new',?)",
+        )
+        .bind(&old_35d)
+        .bind(&recent)
+        .execute(store.pool())
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO transfer_logs (path, created_at) VALUES ('/old',?),('/new',?)")
-            .bind(&old_100d).bind(&recent).execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO upload_records (task_name, created_at) VALUES ('old',?),('new',?)")
-            .bind(&old_100d).bind(&recent).execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO strm_task_records (task_name, created_at) VALUES ('old',?),('new',?)")
-            .bind(&old_100d).bind(&recent).execute(store.pool()).await.unwrap();
+            .bind(&old_100d)
+            .bind(&recent)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO upload_records (task_name, created_at) VALUES ('old',?),('new',?)",
+        )
+        .bind(&old_100d)
+        .bind(&recent)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO strm_task_records (task_name, created_at) VALUES ('old',?),('new',?)",
+        )
+        .bind(&old_100d)
+        .bind(&recent)
+        .execute(store.pool())
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO strm_life_event_processed (account_key, event_id, processed_at) VALUES ('a','e1',?),('a','e2',?)")
             .bind(&old_15d).bind(&recent).execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO ip_location_cache (ip, expires_at) VALUES ('1.1.1.1',?),('2.2.2.2',?)")
-            .bind(&old_10d).bind(&recent).execute(store.pool()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ip_location_cache (ip, expires_at) VALUES ('1.1.1.1',?),('2.2.2.2',?)",
+        )
+        .bind(&old_10d)
+        .bind(&recent)
+        .execute(store.pool())
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO path_pickcode (path, pick_code, updated_at) VALUES ('/old','p1',?),('/new','p2',?)")
             .bind(&old_35d).bind(&recent).execute(store.pool()).await.unwrap();
         sqlx::query("INSERT INTO emby_path_cache (item_id, path_115, updated_at) VALUES ('i1','/old',?),('i2','/new',?)")
@@ -2772,8 +3792,14 @@ mod tests {
         sqlx::query("INSERT INTO emby_playback_sessions (session_id, started_at, ended_at) VALUES ('s-old',?,?),('s-active',?,NULL),('s-new',?,?)")
             .bind(&old_100d).bind(&old_100d).bind(&old_100d).bind(&recent).bind(&recent)
             .execute(store.pool()).await.unwrap();
-        sqlx::query("INSERT INTO emby_risk_events (rule_type, created_at) VALUES ('ip',?),('ip',?)")
-            .bind(&old_100d).bind(&recent).execute(store.pool()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO emby_risk_events (rule_type, created_at) VALUES ('ip',?),('ip',?)",
+        )
+        .bind(&old_100d)
+        .bind(&recent)
+        .execute(store.pool())
+        .await
+        .unwrap();
 
         let report = store.run_cleanup().await.unwrap();
         assert_eq!(report.system_logs, 1);
@@ -2819,7 +3845,10 @@ mod tests {
         let id1 = store.start_or_update_playback_session(&sess).await.unwrap();
         sess.last_progress_percent = 45.5;
         let id2 = store.start_or_update_playback_session(&sess).await.unwrap();
-        assert_eq!(id1, id2, "polling active session must UPDATE instead of duplicate INSERT");
+        assert_eq!(
+            id1, id2,
+            "polling active session must UPDATE instead of duplicate INSERT"
+        );
 
         let (rows, total) = store
             .query_playback_sessions(&EmbyPlaybackSessionQuery {
@@ -2836,11 +3865,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ended, 1);
-        assert!(store
-            .get_active_playback_session("sess-1")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_active_playback_session("sess-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // 5-dimension playback stat dedupe across monitor & 302 sources
         let now = Utc::now().to_rfc3339();
@@ -2872,7 +3903,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!counted2, "cross-source ipmedia dedupe must prevent double counting");
+        assert!(
+            !counted2,
+            "cross-source ipmedia dedupe must prevent double counting"
+        );
     }
 
     #[tokio::test]
@@ -2937,10 +3971,17 @@ mod tests {
             })
             .await
             .unwrap();
-        let a1 = store.get_custom_pt_adapter("mysite").await.unwrap().unwrap();
+        let a1 = store
+            .get_custom_pt_adapter("mysite")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(a1.id, "mysite");
         assert!(!a1.enabled);
-        store.set_custom_pt_adapter_enabled("MYSITE", true).await.unwrap();
+        store
+            .set_custom_pt_adapter_enabled("MYSITE", true)
+            .await
+            .unwrap();
         store
             .upsert_custom_pt_adapter(&CustomPtAdapterRow {
                 id: "MYSITE".into(),
@@ -2957,15 +3998,26 @@ mod tests {
             })
             .await
             .unwrap();
-        let a2 = store.get_custom_pt_adapter("mysite").await.unwrap().unwrap();
+        let a2 = store
+            .get_custom_pt_adapter("mysite")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!a2.enabled);
         assert_eq!(a2.version, "2.0.0");
         assert_eq!(a2.previous_version, "1.0.0");
         assert_eq!(a2.settings_json, r#"{"cookie":"secret-1"}"#);
 
-        store.set_custom_pt_adapter_enabled("mysite", true).await.unwrap();
+        store
+            .set_custom_pt_adapter_enabled("mysite", true)
+            .await
+            .unwrap();
         assert!(store.rollback_custom_pt_adapter("MYSITE").await.unwrap());
-        let a3 = store.get_custom_pt_adapter("mysite").await.unwrap().unwrap();
+        let a3 = store
+            .get_custom_pt_adapter("mysite")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!a3.enabled, "rollback must force enabled=0");
         assert_eq!(a3.version, "1.0.0");
         assert_eq!(a3.package_json, r#"{"v":1}"#);
@@ -2980,11 +4032,25 @@ mod tests {
 
         // Organizer corrections keep distinct bad_tmdb_id rows & match Go normalized keys
         store
-            .upsert_organizer_correction("Spider-Man: No Way Home", 2021, "movie", 111, 634649, "Spider-Man: No Way Home")
+            .upsert_organizer_correction(
+                "Spider-Man: No Way Home",
+                2021,
+                "movie",
+                111,
+                634649,
+                "Spider-Man: No Way Home",
+            )
             .await
             .unwrap();
         store
-            .upsert_organizer_correction("Spider-Man: No Way Home", 2021, "movie", 222, 634649, "Spider-Man: No Way Home")
+            .upsert_organizer_correction(
+                "Spider-Man: No Way Home",
+                2021,
+                "movie",
+                222,
+                634649,
+                "Spider-Man: No Way Home",
+            )
             .await
             .unwrap();
         let corrs = store
@@ -3105,11 +4171,13 @@ mod tests {
             .set_emby_shadow_sync_state("full", &Utc::now().to_rfc3339())
             .await
             .unwrap();
-        assert!(store
-            .get_emby_shadow_sync_state("full")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get_emby_shadow_sync_state("full")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Subscription activities 24h folding + schedule obligation reschedule tracking + payment events
         let mi_id = store
@@ -3282,7 +4350,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let children = store.list_remote_file_children("115", "/Movies").await.unwrap();
+        let children = store
+            .list_remote_file_children("115", "/Movies")
+            .await
+            .unwrap();
         assert_eq!(children.len(), 2);
         assert!(children[0].is_dir);
         assert_eq!(
@@ -3403,11 +4474,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(store
-            .existing_share_transfer_original_names(&["demo.mkv".into()])
-            .await
-            .unwrap()
-            .contains("demo.mkv"));
+        assert!(
+            store
+                .existing_share_transfer_original_names(&["demo.mkv".into()])
+                .await
+                .unwrap()
+                .contains("demo.mkv")
+        );
 
         let j_transfer = store
             .create_media_pipeline_job(&MediaPipelineJobRow {
@@ -3475,10 +4548,28 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.list_recoverable_media_pipelines().await.unwrap().len(), 1);
-        assert_eq!(store.mark_interrupted_transfers_needs_review().await.unwrap(), 1);
         assert_eq!(
-            store.get_media_pipeline_job(j_transfer).await.unwrap().unwrap().status,
+            store
+                .list_recoverable_media_pipelines()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .mark_interrupted_transfers_needs_review()
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_media_pipeline_job(j_transfer)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "needs_review"
         );
 
@@ -3539,9 +4630,26 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(store.find_owned_pack_attempt(1, "abcdef").await.unwrap().is_some());
-        assert!(store.is_candidate_blacklisted(1, "fp-cand-1").await.unwrap());
-        assert!(store.get_subscription_attempt(att_id).await.unwrap().is_some());
+        assert!(
+            store
+                .find_owned_pack_attempt(1, "abcdef")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .is_candidate_blacklisted(1, "fp-cand-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_subscription_attempt(att_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         store
             .upsert_subscription_notice(&SubscriptionNoticeRow {
@@ -3553,8 +4661,21 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(store.list_active_subscription_notices(Some("stor")).await.unwrap().len(), 1);
-        assert_eq!(store.resolve_subscription_notice("brake:115").await.unwrap(), 1);
+        assert_eq!(
+            store
+                .list_active_subscription_notices(Some("stor"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .resolve_subscription_notice("brake:115")
+                .await
+                .unwrap(),
+            1
+        );
 
         let future = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
         store
@@ -3620,11 +4741,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(store
-            .match_season_intro_mark(&["tmdb:1396".into()], 1396, 1, 5)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .match_season_intro_mark(&["tmdb:1396".into()], 1396, 1, 5)
+                .await
+                .unwrap()
+                .is_some()
+        );
         store
             .upsert_segment_circuit_state(&SegmentSourceCircuitStateRow {
                 source: "introdb".into(),
@@ -3725,7 +4848,13 @@ mod tests {
         assert_eq!(api_stats.len(), 1);
         assert_eq!(api_stats[0].total_count, 2);
         assert!((api_stats[0].success_rate - 0.5).abs() < 0.001);
-        assert!(!store.get_api_request_hourly_count(None, None).await.unwrap().is_empty());
+        assert!(
+            !store
+                .get_api_request_hourly_count(None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         store
             .insert_transfer_log(&TransferLogRow {
@@ -3742,7 +4871,10 @@ mod tests {
             .unwrap();
         assert_eq!(t_total, 1);
 
-        store.set_emby_path_cache("item-x", "/Movies/X.mkv").await.unwrap();
+        store
+            .set_emby_path_cache("item-x", "/Movies/X.mkv")
+            .await
+            .unwrap();
         assert_eq!(
             store.get_emby_path_cache("item-x").await.unwrap(),
             Some("/Movies/X.mkv".into())
@@ -3885,13 +5017,21 @@ mod tests {
 
             sqlx::query("CREATE TABLE pending_deletions (id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT, purge_after TEXT)")
                 .execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO pending_deletions (status, purge_after) VALUES ('pending', NULL)")
-                .execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO pending_deletions (status, purge_after) VALUES ('pending', NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
 
             sqlx::query("CREATE TABLE segment_backfill_queue (item_id TEXT PRIMARY KEY, next_retry_at TEXT)")
                 .execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO segment_backfill_queue (item_id, next_retry_at) VALUES ('it-1', NULL)")
-                .execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO segment_backfill_queue (item_id, next_retry_at) VALUES ('it-1', NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
 
             sqlx::query("CREATE TABLE log_anomaly_throttle (id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint TEXT UNIQUE, cooldown_until TEXT)")
                 .execute(&pool).await.unwrap();
@@ -3900,8 +5040,12 @@ mod tests {
 
             sqlx::query("CREATE TABLE emby_user_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, emby_user_id TEXT UNIQUE, expires_at TEXT)")
                 .execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO emby_user_accounts (emby_user_id, expires_at) VALUES ('u-1', NULL)")
-                .execute(&pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO emby_user_accounts (emby_user_id, expires_at) VALUES ('u-1', NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
 
             sqlx::query("CREATE TABLE points_coupons (id TEXT PRIMARY KEY, code TEXT UNIQUE, title TEXT, total_granules INTEGER, remaining_granules INTEGER, max_claims INTEGER, expires_at TEXT)")
                 .execute(&pool).await.unwrap();
@@ -3914,9 +5058,12 @@ mod tests {
         let db = Database::connect(&db_path).await.unwrap();
 
         // NOT NULL columns MUST be scrubbed (no UnexpectedNullError when reading as String!)
-        let (ord_exp, ord_paid): (String, Option<String>) =
-            sqlx::query_as("SELECT expires_at, paid_at FROM payment_orders WHERE order_id = 'ord-1'")
-                .fetch_one(db.pool()).await.unwrap();
+        let (ord_exp, ord_paid): (String, Option<String>) = sqlx::query_as(
+            "SELECT expires_at, paid_at FROM payment_orders WHERE order_id = 'ord-1'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert_eq!(ord_exp, "");
         assert!(ord_paid.is_none());
 
@@ -3927,38 +5074,53 @@ mod tests {
         assert!(inv_acct_exp.is_none());
         assert!(inv_used.is_none());
 
-        let (ip_exp, ip_up): (String, Option<String>) =
-            sqlx::query_as("SELECT expires_at, uploaded_at FROM ip_location_cache WHERE ip = '8.8.8.8'")
-                .fetch_one(db.pool()).await.unwrap();
+        let (ip_exp, ip_up): (String, Option<String>) = sqlx::query_as(
+            "SELECT expires_at, uploaded_at FROM ip_location_cache WHERE ip = '8.8.8.8'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert_eq!(ip_exp, "");
         assert!(ip_up.is_none());
 
         let (pd_purge,): (String,) =
             sqlx::query_as("SELECT purge_after FROM pending_deletions LIMIT 1")
-                .fetch_one(db.pool()).await.unwrap();
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(pd_purge, "");
         // Empty scrubbed purge_after must NEVER make a pending deletion prematurely due
         assert_eq!(db.store().count_due_pending_deletions().await.unwrap(), 0);
 
-        let (bf_retry,): (String,) =
-            sqlx::query_as("SELECT next_retry_at FROM segment_backfill_queue WHERE item_id = 'it-1'")
-                .fetch_one(db.pool()).await.unwrap();
+        let (bf_retry,): (String,) = sqlx::query_as(
+            "SELECT next_retry_at FROM segment_backfill_queue WHERE item_id = 'it-1'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert!(!bf_retry.is_empty());
 
-        let (lat_cd,): (String,) =
-            sqlx::query_as("SELECT cooldown_until FROM log_anomaly_throttle WHERE fingerprint = 'fp-null'")
-                .fetch_one(db.pool()).await.unwrap();
+        let (lat_cd,): (String,) = sqlx::query_as(
+            "SELECT cooldown_until FROM log_anomaly_throttle WHERE fingerprint = 'fp-null'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
         assert!(!lat_cd.is_empty());
 
         // Genuinely nullable `expires_at` columns MUST stay NULL
         let (user_exp,): (Option<String>,) =
             sqlx::query_as("SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-1'")
-                .fetch_one(db.pool()).await.unwrap();
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert!(user_exp.is_none());
 
         let (coupon_exp,): (Option<String>,) =
             sqlx::query_as("SELECT expires_at FROM points_coupons WHERE id = 'c1'")
-                .fetch_one(db.pool()).await.unwrap();
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert!(coupon_exp.is_none());
     }
 
@@ -4030,12 +5192,7 @@ mod tests {
 
         // Seed path_pickcode rows at gen 0 (legacy) and gen 1
         store
-            .upsert_path_pickcodes_batch(
-                &[
-                    ("/Movies/legacy.mkv".into(), "pc_legacy".into()),
-                ],
-                0,
-            )
+            .upsert_path_pickcodes_batch(&[("/Movies/legacy.mkv".into(), "pc_legacy".into())], 0)
             .await
             .unwrap();
         store
@@ -4066,12 +5223,7 @@ mod tests {
 
         // Insert gen 2 and gen 3 rows, test explicit delete_path_pickcode_* helpers
         store
-            .upsert_path_pickcodes_batch(
-                &[
-                    ("/Movies/g2.mkv".into(), "pc_g2".into()),
-                ],
-                2,
-            )
+            .upsert_path_pickcodes_batch(&[("/Movies/g2.mkv".into(), "pc_g2".into())], 2)
             .await
             .unwrap();
         store
@@ -4086,8 +5238,20 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(store.delete_path_pickcode_before_generation(0).await.unwrap(), 0);
-        assert_eq!(store.delete_path_pickcode_before_generation(3).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .delete_path_pickcode_before_generation(0)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .delete_path_pickcode_before_generation(3)
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(store.get_path_by_pickcode("pc_g2").await.unwrap(), None);
         assert_eq!(
             store.get_path_by_pickcode("pc_g3_keep").await.unwrap(),
@@ -4101,7 +5265,10 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(store.get_path_by_pickcode("pc_g3_path").await.unwrap(), None);
+        assert_eq!(
+            store.get_path_by_pickcode("pc_g3_path").await.unwrap(),
+            None
+        );
 
         assert_eq!(
             store
@@ -4121,10 +5288,12 @@ mod tests {
             .upsert_life_event_state("main-115", 2, "cursor-999", 5, "transient err")
             .await
             .unwrap();
-        assert!(store
-            .mark_life_event_processed("main-115", "ev-100", "upload", "fid-1", "a.mkv")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .mark_life_event_processed("main-115", "ev-100", "upload", "fid-1", "a.mkv")
+                .await
+                .unwrap()
+        );
         store
             .save_strm_baseline(&StrmIncrementalBaselineRow {
                 task_key: "strm:0".into(),
@@ -4141,8 +5310,15 @@ mod tests {
             .await
             .unwrap();
 
-        store.reset_cursor_for_generation("main-115", 3).await.unwrap();
-        let st = store.get_life_event_state("main-115").await.unwrap().unwrap();
+        store
+            .reset_cursor_for_generation("main-115", 3)
+            .await
+            .unwrap();
+        let st = store
+            .get_life_event_state("main-115")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(st.binding_generation, 3);
         assert_eq!(st.cursor, "");
         assert_eq!(st.init_mode, "latest");
@@ -4150,13 +5326,18 @@ mod tests {
         assert_eq!(st.consecutive_failures, 0);
         assert!(store.get_strm_baseline("strm:0").await.unwrap().is_none());
         // Processed event dedupe was cleared so ev-100 can be accepted again on the new account
-        assert!(store
-            .mark_life_event_processed("main-115", "ev-100", "upload", "fid-2", "b.mkv")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .mark_life_event_processed("main-115", "ev-100", "upload", "fid-2", "b.mkv")
+                .await
+                .unwrap()
+        );
 
         // Resetting a previously unseen account creates its state row cleanly
-        store.reset_cursor_for_generation("brand-new-115", 4).await.unwrap();
+        store
+            .reset_cursor_for_generation("brand-new-115", 4)
+            .await
+            .unwrap();
         let st_new = store
             .get_life_event_state("brand-new-115")
             .await
@@ -4187,7 +5368,8 @@ mod tests {
         .format("%Y-%m-%d %H:%M:%S+08:00")
         .to_string();
         // +08:00 timezone row whose UTC instant is 2 hours newer than 30d cutoff -> MUST be kept
-        let keep_tz = (now - chrono::Duration::days(30) + chrono::Duration::hours(2)
+        let keep_tz = (now - chrono::Duration::days(30)
+            + chrono::Duration::hours(2)
             + chrono::Duration::hours(8))
         .format("%Y-%m-%d %H:%M:%S+08:00")
         .to_string();
@@ -4339,7 +5521,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(store.get_file_by_fid("fid_files_old").await.unwrap().is_none());
+        assert!(
+            store
+                .get_file_by_fid("fid_files_old")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .get_file_by_pick_code("pc_tv_2")
@@ -4365,11 +5553,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(store
-            .get_remote_file_by_path("115-main", "/Movies/Dune.mkv")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_remote_file_by_path("115-main", "/Movies/Dune.mkv")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         store
             .upsert_remote_files_batch(&[
@@ -4409,11 +5599,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(store
-            .get_remote_file_by_path("115-main", "/Series/AB/E01.mkv")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get_remote_file_by_path("115-main", "/Series/AB/E01.mkv")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         assert_eq!(
             store
@@ -4437,7 +5629,10 @@ mod tests {
             ])
             .await
             .unwrap();
-        assert_eq!(store.delete_files_by_path_prefix("/Dir/Sub").await.unwrap(), 1);
+        assert_eq!(
+            store.delete_files_by_path_prefix("/Dir/Sub").await.unwrap(),
+            1
+        );
         assert!(store.get_file_by_fid("fx2").await.unwrap().is_some());
     }
 
@@ -4491,7 +5686,10 @@ mod tests {
         let probe = store.list_due_pending_deletions(501).await.unwrap();
         assert_eq!(probe.len(), 501);
         // limit <= 0 defaults to 500 (Go parity)
-        assert_eq!(store.list_due_pending_deletions(0).await.unwrap().len(), 500);
+        assert_eq!(
+            store.list_due_pending_deletions(0).await.unwrap().len(),
+            500
+        );
     }
 
     #[tokio::test]
@@ -4577,16 +5775,20 @@ mod tests {
         assert_eq!(s2.suppressed_before, 1);
 
         // Distinct explicit static keys stay distinct (do not collide)
-        assert!(store
-            .evaluate_log_anomaly_throttle("rule-1", "sys", "a", 600)
-            .await
-            .unwrap()
-            .allow);
-        assert!(store
-            .evaluate_log_anomaly_throttle("rule-2", "sys", "b", 600)
-            .await
-            .unwrap()
-            .allow);
+        assert!(
+            store
+                .evaluate_log_anomaly_throttle("rule-1", "sys", "a", 600)
+                .await
+                .unwrap()
+                .allow
+        );
+        assert!(
+            store
+                .evaluate_log_anomaly_throttle("rule-2", "sys", "b", 600)
+                .await
+                .unwrap()
+                .allow
+        );
     }
 
     #[tokio::test]
@@ -4630,11 +5832,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(store
-            .get_remote_dir_cache("115-main", "/TV")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_remote_dir_cache("115-main", "/TV")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .clear_remote_dir_cache_for_driver("115-main")
@@ -4643,11 +5847,13 @@ mod tests {
             1
         );
         // Other driver untouched
-        assert!(store
-            .get_remote_dir_cache("webdav-nas", "/Movies")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get_remote_dir_cache("webdav-nas", "/Movies")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // 2. remote_folder_cache upsert, list, and atomic replace_remote_folder_children
         store
@@ -4748,11 +5954,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(store
-            .get_remote_file_dir_cache("115-main", "/Cinema/4K")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_remote_file_dir_cache("115-main", "/Cinema/4K")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -4770,7 +5978,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.get_emby_path_cache("item-1").await.unwrap().as_deref(),
+            store
+                .get_emby_path_cache("item-1")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("/Media/A.mkv")
         );
         assert_eq!(store.count_emby_path_cache().await.unwrap(), 2);
@@ -4837,11 +6049,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(by_code.len(), 1);
-        assert!(store
-            .list_share_transfer_original_names(Some("other"), 20, 0)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .list_share_transfer_original_names(Some("other"), 20, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // 4. api_request_logs insert & filtered listing
         store
@@ -5029,7 +6243,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pruned, 1);
-        assert!(store.get_hexpool_published_file(f2.id).await.unwrap().is_none());
+        assert!(
+            store
+                .get_hexpool_published_file(f2.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .delete_hexpool_published_file_by_id(f1.id)
@@ -5051,7 +6271,11 @@ mod tests {
         for i in 0..3 {
             store
                 .insert_hexpool_transfer_log(&HexPoolTransferLogRow {
-                    direction: if i == 0 { "receive".into() } else { "assist".into() },
+                    direction: if i == 0 {
+                        "receive".into()
+                    } else {
+                        "assist".into()
+                    },
                     sha1: format!("SHA{i}"),
                     file_name: format!("f{i}.mkv"),
                     status: "success".into(),
@@ -5063,7 +6287,10 @@ mod tests {
         }
         assert_eq!(store.count_hexpool_transfer_logs(None).await.unwrap(), 3);
         assert_eq!(
-            store.count_hexpool_transfer_logs(Some("assist")).await.unwrap(),
+            store
+                .count_hexpool_transfer_logs(Some("assist"))
+                .await
+                .unwrap(),
             2
         );
         let page = store
@@ -5103,7 +6330,10 @@ mod tests {
         item_ids.push("item-0001".into());
         item_ids.push("   ".into());
 
-        let grouped = store.list_media_segments_for_items(&item_ids).await.unwrap();
+        let grouped = store
+            .list_media_segments_for_items(&item_ids)
+            .await
+            .unwrap();
         assert_eq!(grouped.len(), 520);
         assert_eq!(grouped.get("item-0519").unwrap()[0].end_ms, 90_000);
 
@@ -5158,11 +6388,13 @@ mod tests {
         let store = db.store();
 
         // 1. Internal state store uses reserved "__internal__" scope isolated from normal user prefs
-        assert!(store
-            .get_internal_state_json("pt_keepalive_status")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_internal_state_json("pt_keepalive_status")
+                .await
+                .unwrap()
+                .is_none()
+        );
         store
             .set_internal_state_json("pt_keepalive_status", r#"{"ok":true,"sites":3}"#)
             .await
@@ -5180,7 +6412,13 @@ mod tests {
             Some(r#"{"ok":true,"sites":3}"#)
         );
         // Never visible under admin/default user preferences
-        assert!(store.list_user_preferences("admin").await.unwrap().is_empty());
+        assert!(
+            store
+                .list_user_preferences("admin")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             store
                 .delete_internal_state("debug_115_enabled")
@@ -5188,11 +6426,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(store
-            .get_internal_state_json("debug_115_enabled")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_internal_state_json("debug_115_enabled")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // 2. Seed legacy space-formatted timestamps in Audit 2.3 newly covered columns & re-open DB
         sqlx::query(
@@ -5223,11 +6463,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(dir_row.updated_at, "2026-06-01T04:00:00+00:00");
-        let (snap_ts,): (String,) =
-            sqlx::query_as("SELECT updated_at FROM share_transfer_snapshots WHERE share_code = 'sc1'")
-                .fetch_one(db2.pool())
-                .await
-                .unwrap();
+        let (snap_ts,): (String,) = sqlx::query_as(
+            "SELECT updated_at FROM share_transfer_snapshots WHERE share_code = 'sc1'",
+        )
+        .fetch_one(db2.pool())
+        .await
+        .unwrap();
         assert_eq!(snap_ts, "2026-06-01T04:00:00+00:00");
         let (bf_ts,): (String,) =
             sqlx::query_as("SELECT updated_at FROM segment_backfill_queue WHERE item_id = 'ep-1'")
@@ -5468,7 +6709,11 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap();
-            assert_eq!(pub_at.as_deref(), *exp_pub, "published_at mismatch for {fp}");
+            assert_eq!(
+                pub_at.as_deref(),
+                *exp_pub,
+                "published_at mismatch for {fp}"
+            );
             assert_eq!(obs_at, *exp_obs, "observed_at mismatch for {fp}");
             assert_eq!(last_seen, "2026-12-20T07:45:13+00:00");
             assert_eq!(created_at, "2026-12-20T07:45:13+00:00");

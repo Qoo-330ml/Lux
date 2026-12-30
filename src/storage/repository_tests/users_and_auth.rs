@@ -1105,10 +1105,7 @@ async fn disable_and_soft_delete_user_revoke_credentials_and_stop_playback_sessi
                 password_hash: None,
                 has_password: None,
                 is_disabled: Some(true),
-                is_admin: None,
-                can_manage_server: None,
-                can_remote_access: None,
-                can_download: None,
+                ..Default::default()
             },
         )
         .await?
@@ -6395,13 +6392,7 @@ async fn user_updates_wait_for_a_concurrent_sqlite_writer() {
                 &user_id,
                 UpdateUser {
                     display_name: Some("Updated"),
-                    password_hash: None,
-                    has_password: None,
-                    is_disabled: None,
-                    is_admin: None,
-                    can_manage_server: None,
-                    can_remote_access: None,
-                    can_download: None,
+                    ..Default::default()
                 },
             )
             .await

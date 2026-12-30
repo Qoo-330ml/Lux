@@ -1220,7 +1220,10 @@ pub(super) async fn resolve_web_principal_observing_device(
                 record_web_device_observation(state, &user_id, device_id.as_deref(), client_ip)
                     .await;
             }
-            Ok(ResolvedWebPrincipal::CookieSession { session, client_ip })
+            Ok(ResolvedWebPrincipal::CookieSession {
+                session: *session,
+                client_ip,
+            })
         }
         Ok(crate::auth::sessions::PrincipalResolution::AccessDenied) => {
             if auth.logout(&session_token).await.is_err() {

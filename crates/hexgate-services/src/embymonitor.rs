@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::config::{
-    normalize_monitor_risk_action, ClientControlRule, EmbyConfig, EmbyMonitorConfig,
+    ClientControlRule, EmbyConfig, EmbyMonitorConfig, normalize_monitor_risk_action,
 };
 use hexgate_core::host_bridges::{HostActivePlaybackSession, HostUserProvisioningBridge};
 use hexgate_core::{HexError, Result};
@@ -253,10 +253,7 @@ pub struct EmbyMonitorService {
 }
 
 fn host_session_to_raw(s: HostActivePlaybackSession) -> EmbyRawSession {
-    let has_now_playing = s
-        .item_id
-        .as_deref()
-        .is_some_and(|id| !id.trim().is_empty());
+    let has_now_playing = s.item_id.as_deref().is_some_and(|id| !id.trim().is_empty());
     EmbyRawSession {
         id: s.session_id,
         user_id: s.user_id,
@@ -522,27 +519,34 @@ impl EmbyMonitorService {
                 let mut outcome = "disabled".to_owned();
                 if let Some(host) = self.host_users() {
                     if let Err(err) = host
-                        .set_user_enabled(user_id, false, &format!("risk:{rule_type}: {detail}"))
+                        .set_user_disabled_state(
+                            user_id,
+                            true,
+                            &format!("risk:{rule_type}"),
+                            detail,
+                        )
                         .await
                     {
                         outcome = format!("disable_host_error:{err}");
                     }
                     let _ = host.stop_playback_session(session_id, detail).await;
-                } else if let Some(client) = self.build_emby_client() {
-                    if let Err(err) = client.set_user_disabled(user_id, true).await {
-                        outcome = format!("disable_emby_error:{err}");
+                } else {
+                    if let Some(client) = self.build_emby_client() {
+                        if let Err(err) = client.set_user_disabled(user_id, true).await {
+                            outcome = format!("disable_emby_error:{err}");
+                        }
+                        let _ = client.stop_session_verified(session_id).await;
                     }
-                    let _ = client.stop_session_verified(session_id).await;
+                    let _ = self
+                        .set_user_disabled_local_with_ban(
+                            user_id,
+                            user_name,
+                            true,
+                            &format!("risk:{rule_type}"),
+                            detail,
+                        )
+                        .await;
                 }
-                let _ = self
-                    .set_user_disabled_local_with_ban(
-                        user_id,
-                        user_name,
-                        true,
-                        &format!("risk:{rule_type}"),
-                        detail,
-                    )
-                    .await;
                 let _ = self.stop_session_and_persist(session_id).await;
                 ("disable_user", outcome)
             }
@@ -926,10 +930,8 @@ impl EmbyMonitorService {
                 let cooldown = Duration::from_secs(cfg.concurrent_stream.cooldown_seconds.max(1));
 
                 for victim in active_user_sessions.into_iter().skip(max_streams) {
-                    let risk_key = format!(
-                        "concurrent_stream:{}:{}",
-                        victim.user_id, victim.session_id
-                    );
+                    let risk_key =
+                        format!("concurrent_stream:{}:{}", victim.user_id, victim.session_id);
                     if self.check_and_mark_cooldown(&risk_key, cooldown) {
                         continue;
                     }
@@ -1255,7 +1257,10 @@ impl EmbyMonitorService {
             .as_ref()
             .map(|(_, sess)| compute_duration_secs(&sess.started_at))
             .unwrap_or(0);
-        let mem_progress = removed.as_ref().map(|(_, sess)| sess.progress).unwrap_or(0.0);
+        let mem_progress = removed
+            .as_ref()
+            .map(|(_, sess)| sess.progress)
+            .unwrap_or(0.0);
         let db_progress = self
             .store
             .get_active_playback_session(session_id)
@@ -1272,7 +1277,12 @@ impl EmbyMonitorService {
         let now_iso = Utc::now().to_rfc3339();
         let affected = self
             .store
-            .end_playback_session(session_id, Some(&now_iso), duration_secs, preserved_progress)
+            .end_playback_session(
+                session_id,
+                Some(&now_iso),
+                duration_secs,
+                preserved_progress,
+            )
             .await?;
         Ok(removed.is_some() || affected > 0)
     }
@@ -1416,7 +1426,12 @@ impl EmbyMonitorService {
         .map_err(|e| HexError::Other(e.to_string()))
     }
 
-    pub async fn ignore_client_candidate(&self, id: &str, client: &str, device: &str) -> Result<()> {
+    pub async fn ignore_client_candidate(
+        &self,
+        id: &str,
+        client: &str,
+        device: &str,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"INSERT OR REPLACE INTO emby_client_candidate_ignores (id, client, device, created_at)
@@ -1454,7 +1469,8 @@ impl EmbyMonitorService {
         };
 
         let series_list = client.list_series(None).await?;
-        let mut series_tmdb: HashMap<String, (i64, String)> = HashMap::with_capacity(series_list.len());
+        let mut series_tmdb: HashMap<String, (i64, String)> =
+            HashMap::with_capacity(series_list.len());
         for s in &series_list {
             let tmdb = parse_tmdb_from_provider_ids(&s.provider_ids);
             if tmdb > 0 && !s.id.trim().is_empty() {
@@ -1507,10 +1523,7 @@ impl EmbyMonitorService {
                 });
             }
         }
-        let total_upserted = self
-            .store
-            .upsert_emby_shadow_episodes_batch(&batch)
-            .await?;
+        let total_upserted = self.store.upsert_emby_shadow_episodes_batch(&batch).await?;
 
         let stale_deleted = if full {
             self.store
@@ -1639,8 +1652,8 @@ impl EmbyMonitorService {
     }
 
     /// Synchronizes Hexgate's local `emby_user_accounts` and `emby_user_ban_states` tables when
-    /// the host platform (Lux) disables or re-enables a user directly, without calling back into
-    /// `HostUserProvisioningBridge`.
+    /// running in standalone mode without `HostUserProvisioningBridge`. In Lux embedded mode,
+    /// Lux `users` is the single source of truth so this is a no-op.
     pub async fn sync_host_user_disabled_state(
         &self,
         emby_user_id: &str,
@@ -1648,6 +1661,9 @@ impl EmbyMonitorService {
         disabled: bool,
         ban_message: &str,
     ) -> Result<u64> {
+        if self.host_users().is_some() {
+            return Ok(0);
+        }
         let uid = emby_user_id.trim();
         if uid.is_empty() {
             return Ok(0);
@@ -1665,13 +1681,14 @@ impl EmbyMonitorService {
 
     pub async fn set_user_disabled(&self, emby_user_id: &str, disabled: bool) -> Result<()> {
         if let Some(host) = self.host_users() {
-            let reason = if disabled {
-                "disabled by admin"
+            let (reason, message) = if disabled {
+                ("admin_manual", "disabled by admin")
             } else {
-                "enabled by admin"
+                ("", "")
             };
-            host.set_user_enabled(emby_user_id, !disabled, reason)
+            host.set_user_disabled_state(emby_user_id, disabled, reason, message)
                 .await?;
+            return Ok(());
         } else if let Some(client) = self.build_emby_client() {
             client.set_user_disabled(emby_user_id, disabled).await?;
         }
@@ -1691,14 +1708,29 @@ impl EmbyMonitorService {
         let mut tx = self.store.begin_immediate().await?;
         for (sql, bind_col) in [
             ("DELETE FROM emby_user_group_members WHERE user_id = ?", uid),
-            ("DELETE FROM emby_user_ban_states WHERE emby_user_id = ?", uid),
             ("DELETE FROM checkin_records WHERE emby_user_id = ?", uid),
-            ("DELETE FROM wallet_transactions WHERE emby_user_id = ?", uid),
-            ("DELETE FROM points_redeem_orders WHERE emby_user_id = ?", uid),
-            ("DELETE FROM points_coupon_claims WHERE emby_user_id = ?", uid),
+            (
+                "DELETE FROM wallet_transactions WHERE emby_user_id = ?",
+                uid,
+            ),
+            (
+                "DELETE FROM points_redeem_orders WHERE emby_user_id = ?",
+                uid,
+            ),
+            (
+                "DELETE FROM points_coupon_claims WHERE emby_user_id = ?",
+                uid,
+            ),
         ] {
             sqlx::query(sql)
                 .bind(bind_col)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+        }
+        if self.host_users().is_none() {
+            sqlx::query("DELETE FROM emby_user_ban_states WHERE emby_user_id = ?")
+                .bind(uid)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
@@ -1883,14 +1915,13 @@ impl EmbyMonitorService {
     }
 
     pub async fn remove_group_member(&self, group_id: &str, user_id: &str) -> Result<u64> {
-        let res = sqlx::query(
-            "DELETE FROM emby_user_group_members WHERE group_id = ? AND user_id = ?",
-        )
-        .bind(group_id)
-        .bind(user_id)
-        .execute(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        let res =
+            sqlx::query("DELETE FROM emby_user_group_members WHERE group_id = ? AND user_id = ?")
+                .bind(group_id)
+                .bind(user_id)
+                .execute(self.store.pool())
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(res.rows_affected())
     }
 
@@ -1898,13 +1929,12 @@ impl EmbyMonitorService {
     /// call Emby `POST /Users/{id}/Policy` (`IsDisabled`) when Emby is configured.
     /// Synchronizes `emby_user_ban_states` identically to `set_user_disabled`.
     pub async fn set_group_disabled(&self, group_id: &str, disabled: bool) -> Result<u64> {
-        let members: Vec<(String,)> = sqlx::query_as(
-            "SELECT user_id FROM emby_user_group_members WHERE group_id = ?",
-        )
-        .bind(group_id)
-        .fetch_all(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+        let members: Vec<(String,)> =
+            sqlx::query_as("SELECT user_id FROM emby_user_group_members WHERE group_id = ?")
+                .bind(group_id)
+                .fetch_all(self.store.pool())
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
 
         let host = self.host_users();
         let client = if host.is_none() {
@@ -1918,8 +1948,13 @@ impl EmbyMonitorService {
 
         for (uid,) in &members {
             if let Some(ref host_bridge) = host {
+                let (reason, message) = if disabled {
+                    ("admin_manual", ban_message.as_str())
+                } else {
+                    ("", "")
+                };
                 if let Err(err) = host_bridge
-                    .set_user_enabled(uid, !disabled, &ban_message)
+                    .set_user_disabled_state(uid, disabled, reason, message)
                     .await
                 {
                     warn!(
@@ -1930,6 +1965,8 @@ impl EmbyMonitorService {
                     );
                     continue;
                 }
+                updated += 1;
+                continue;
             } else if let Some(ref emby) = client
                 && let Err(err) = emby.set_user_disabled(uid, disabled).await
             {
@@ -2406,7 +2443,13 @@ mod tests {
         };
 
         // Insert T1 < T2 < T3 directly so all 3 are evaluated together when T3 arrives.
-        assert!(monitor.record_playback_all(make_sess("sess-t1", 0), 10).await.unwrap().is_empty());
+        assert!(
+            monitor
+                .record_playback_all(make_sess("sess-t1", 0), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // Insert T2 into active sessions directly to simulate simultaneous polling of 3 streams
         let mut s2 = make_sess("sess-t2", 10);
         s2.last_seen_instant = Some(Instant::now());
@@ -2425,7 +2468,11 @@ mod tests {
         assert!(cs_alerts.iter().any(|a| a.detail.contains("sess-t3")));
 
         let active = monitor.active_session_ids();
-        assert_eq!(active, vec!["sess-t1".to_owned()], "earliest stream T1 must be preserved while T2 and T3 are kicked");
+        assert_eq!(
+            active,
+            vec!["sess-t1".to_owned()],
+            "earliest stream T1 must be preserved while T2 and T3 are kicked"
+        );
 
         // Verify `set_user_disabled_local_with_ban` creates missing local account mirror via INSERT OR IGNORE
         monitor
@@ -2438,13 +2485,18 @@ mod tests {
             )
             .await
             .unwrap();
-        let mirrored = monitor.get_user_by_id("u-remote-only").await.unwrap().expect("missing local mirror row must be created");
+        let mirrored = monitor
+            .get_user_by_id("u-remote-only")
+            .await
+            .unwrap()
+            .expect("missing local mirror row must be created");
         assert!(!mirrored.enabled);
         assert_eq!(mirrored.emby_user_name, "remote_user");
     }
 
     #[tokio::test]
-    async fn d5_p1_1_switching_devices_between_polls_does_not_trigger_concurrent_or_multi_ip_risk() {
+    async fn d5_p1_1_switching_devices_between_polls_does_not_trigger_concurrent_or_multi_ip_risk()
+    {
         use hexgate_core::config::ConcurrentStreamControlConfig;
         use hexgate_db::Database;
 
@@ -2502,7 +2554,10 @@ mod tests {
             .process_polled_sessions(&[raw_s2], &cfg)
             .await
             .unwrap();
-        assert_eq!(poll2.ended_sessions, 1, "S1 must be pruned before evaluating S2");
+        assert_eq!(
+            poll2.ended_sessions, 1,
+            "S1 must be pruned before evaluating S2"
+        );
         assert_eq!(poll2.live_sessions, 1);
         assert!(
             poll2.alerts.is_empty(),
@@ -2541,8 +2596,17 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(monitor.record_playback_all(make("s1", "1.1.1.1"), 2).await.unwrap().is_empty());
-        let alerts = monitor.record_playback_all(make("s2", "2.2.2.2"), 2).await.unwrap();
+        assert!(
+            monitor
+                .record_playback_all(make("s1", "1.1.1.1"), 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let alerts = monitor
+            .record_playback_all(make("s2", "2.2.2.2"), 2)
+            .await
+            .unwrap();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].risk_type, "multi_ip");
 
@@ -2551,7 +2615,10 @@ mod tests {
         assert_eq!(events[0].rule_type, "multi_ip");
 
         // Second multi-IP hit within cooldown MUST be suppressed
-        let repeat_alerts = monitor.record_playback_all(make("s3", "3.3.3.3"), 2).await.unwrap();
+        let repeat_alerts = monitor
+            .record_playback_all(make("s3", "3.3.3.3"), 2)
+            .await
+            .unwrap();
         assert!(
             repeat_alerts.is_empty(),
             "user cooldown must suppress duplicate multi_ip alerts within 10m window"
@@ -2618,7 +2685,11 @@ mod tests {
 
         assert!(monitor.record_playback_all(s1, 2).await.unwrap().is_empty());
         assert!(monitor.record_playback_all(s2, 2).await.unwrap().is_empty());
-        assert_eq!(monitor.active_session_ids().len(), 2, "session tracking must still work");
+        assert_eq!(
+            monitor.active_session_ids().len(),
+            2,
+            "session tracking must still work"
+        );
         assert!(
             monitor.recent_risk_events(10).await.unwrap().is_empty(),
             "disabled monitor must NOT insert emby_risk_events"
@@ -2729,7 +2800,10 @@ mod tests {
         let summary = monitor.process_polled_sessions(&batch, &cfg).await.unwrap();
         assert_eq!(summary.live_sessions, 2);
         assert!(
-            summary.alerts.iter().any(|a| a.risk_type == "client_control"),
+            summary
+                .alerts
+                .iter()
+                .any(|a| a.risk_type == "client_control"),
             "client_control must fire for batch-s1"
         );
         assert!(
@@ -2855,8 +2929,15 @@ mod tests {
         .unwrap();
 
         // 1. Admin manual disable inserts active `admin_manual` ban state
-        monitor.set_user_disabled("u-admin-ban", true).await.unwrap();
-        let user = monitor.get_user_by_id("u-admin-ban").await.unwrap().unwrap();
+        monitor
+            .set_user_disabled("u-admin-ban", true)
+            .await
+            .unwrap();
+        let user = monitor
+            .get_user_by_id("u-admin-ban")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!user.enabled);
         let (ban_user_name, reason, active, cleared_at): (String, String, i64, Option<String>) =
             sqlx::query_as(
@@ -2890,7 +2971,11 @@ mod tests {
             .set_user_disabled("u-admin-ban", false)
             .await
             .unwrap();
-        let user_after = monitor.get_user_by_id("u-admin-ban").await.unwrap().unwrap();
+        let user_after = monitor
+            .get_user_by_id("u-admin-ban")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(user_after.enabled);
         let (active_after, cleared_after): (i64, Option<String>) = sqlx::query_as(
             "SELECT active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-admin-ban'",
@@ -2902,7 +2987,10 @@ mod tests {
         assert!(cleared_after.as_deref().is_some_and(|s| !s.is_empty()));
 
         // 4. Re-disabling reactivates `admin_manual` and resets `cleared_at` to NULL
-        monitor.set_user_disabled("u-admin-ban", true).await.unwrap();
+        monitor
+            .set_user_disabled("u-admin-ban", true)
+            .await
+            .unwrap();
         let (reason_re, active_re, cleared_re): (String, i64, Option<String>) = sqlx::query_as(
             "SELECT reason, active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-admin-ban'",
         )
@@ -2959,15 +3047,42 @@ mod tests {
         .await
         .unwrap();
 
-        monitor.add_group_member(&group.id, "u-grp-1").await.unwrap();
-        monitor.add_group_member(&group.id, "u-grp-2").await.unwrap();
+        monitor
+            .add_group_member(&group.id, "u-grp-1")
+            .await
+            .unwrap();
+        monitor
+            .add_group_member(&group.id, "u-grp-2")
+            .await
+            .unwrap();
 
         // 1. Group disable writes `admin_manual` for new user and overwrites `expired_grace_exhausted`
         let disabled_count = monitor.set_group_disabled(&group.id, true).await.unwrap();
         assert_eq!(disabled_count, 2);
-        assert!(!monitor.get_user_by_id("u-grp-1").await.unwrap().unwrap().enabled);
-        assert!(!monitor.get_user_by_id("u-grp-2").await.unwrap().unwrap().enabled);
-        assert!(monitor.get_user_by_id("u-outside").await.unwrap().unwrap().enabled);
+        assert!(
+            !monitor
+                .get_user_by_id("u-grp-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !monitor
+                .get_user_by_id("u-grp-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            monitor
+                .get_user_by_id("u-outside")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
 
         for (uid, expected_name) in [("u-grp-1", "alice"), ("u-grp-2", "bob")] {
             let (ban_user_name, reason, active, message, cleared_at): (
@@ -3004,8 +3119,22 @@ mod tests {
         // 2. Group enable marks ban states inactive (`active = 0`) and fills `cleared_at` while preserving audit rows
         let enabled_count = monitor.set_group_disabled(&group.id, false).await.unwrap();
         assert_eq!(enabled_count, 2);
-        assert!(monitor.get_user_by_id("u-grp-1").await.unwrap().unwrap().enabled);
-        assert!(monitor.get_user_by_id("u-grp-2").await.unwrap().unwrap().enabled);
+        assert!(
+            monitor
+                .get_user_by_id("u-grp-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            monitor
+                .get_user_by_id("u-grp-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
 
         for uid in ["u-grp-1", "u-grp-2"] {
             let (reason, active, cleared_at): (String, i64, Option<String>) = sqlx::query_as(

@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton, luxButtonClass } from "../../../components/ui";
 import { formatRelativeTime } from "./format";
-import { formatHexBanReason, formatHexExpiry, type HexAdminUserSummary } from "./hex-membership";
+import { formatHexExpiry, resolveUserDisabledState, type HexAdminUserSummary } from "./hex-membership";
 
 function getEnabledMenuItems(menu: HTMLElement | null): HTMLElement[] {
   if (!menu) return [];
@@ -33,7 +33,7 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
 }) {
   const displayName = user.displayName || user.usernameNormalized;
   const detailHref = `/admin/users/${encodeURIComponent(user.id)}`;
-  const isDisabled = Boolean(user.isDisabled || membership?.banned);
+  const { isDisabled } = resolveUserDisabledState(user, membership);
   const timestamp = sortBy === "lastLoginAt"
     ? user.lastLoginAt
     : sortBy === "createdAt"
@@ -137,7 +137,7 @@ export function UserMenu({ user, membership, graceDays, isCurrentUser = false, o
   onCopyPreference: (trigger?: HTMLButtonElement | null) => void;
 }) {
   const displayName = user.displayName || user.usernameNormalized;
-  const isDisabled = Boolean(user.isDisabled || membership?.banned);
+  const { isDisabled } = resolveUserDisabledState(user, membership);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -302,8 +302,7 @@ export function UserMenu({ user, membership, graceDays, isCurrentUser = false, o
 }
 
 export function UserStatusBadge({ user, membership, isCurrentUser = false }: { user: AdminUser; membership?: HexAdminUserSummary; isCurrentUser?: boolean }) {
-  const isDisabled = Boolean(user.isDisabled || membership?.banned);
-  const disableReason = membership?.banned ? formatHexBanReason(membership.ban_reason, membership.ban_message) : "";
+  const { isDisabled, reasonText: disableReason } = resolveUserDisabledState(user, membership);
   return (
     <span className="lux-users-status">
       {isDisabled

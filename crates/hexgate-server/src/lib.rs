@@ -25,16 +25,16 @@ use tracing::{info, warn};
 
 pub use hexgate_services;
 pub use routes::{
-    build_embedded_api_router, build_embedded_compat_playback_router, build_embedded_playback_router,
-    build_playback_router, build_playback_router_for_server, build_router,
-    build_router_with_spa_dir, build_uploaded_avatars_router,
+    build_embedded_api_router, build_embedded_compat_playback_router,
+    build_embedded_playback_router, build_playback_router, build_playback_router_for_server,
+    build_router, build_router_with_spa_dir, build_uploaded_avatars_router,
 };
-pub use scheduler::{spawn_background_scheduler, SchedulerHandle};
+pub use scheduler::{SchedulerHandle, spawn_background_scheduler};
 pub use state::AppState;
 
 use crate::emby_proxy::{
-    additional_server_stable_id, AdditionalServerBinding, EmbyListenerShutdown, EmbyProxyTarget,
-    EmbyProxyTargetOverride,
+    AdditionalServerBinding, EmbyListenerShutdown, EmbyProxyTarget, EmbyProxyTargetOverride,
+    additional_server_stable_id,
 };
 
 pub const ADDITIONAL_EMBY_PORT_START: u16 = 2077;
@@ -294,8 +294,7 @@ pub fn resolve_primary_playback_bind_addr(
                 if mgmt_port == Some(port) {
                     return None;
                 }
-                let host = extract_bind_host(&cfg.server.playback_listen_addr)
-                    .unwrap_or("0.0.0.0");
+                let host = extract_bind_host(&cfg.server.playback_listen_addr).unwrap_or("0.0.0.0");
                 return Some(format!("{host}:{port}"));
             }
             let trimmed = cfg.server.playback_listen_addr.trim();
@@ -452,8 +451,7 @@ impl AdditionalEmbyListenerManager {
                         server_id: target.server_id.clone(),
                         active: true,
                     }));
-                    let (local_shutdown_tx, local_shutdown_rx) =
-                        tokio::sync::watch::channel(false);
+                    let (local_shutdown_tx, local_shutdown_rx) = tokio::sync::watch::channel(false);
                     let global_shutdown_rx = self.state.shutdown_rx();
                     let extra_app = build_playback_router_for_target_with_shutdown(
                         self.state.clone(),
@@ -637,7 +635,8 @@ pub fn normalize_bind_addr(raw: &str, default_host: &str) -> String {
 }
 
 fn extract_port_from_addr(addr: &str) -> Option<u16> {
-    addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+    addr.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
 }
 
 async fn shutdown_signal() {
@@ -776,7 +775,7 @@ impl EmbeddedHexgateRuntime {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let db = Database::connect(&db_path).await?;
+        let db = Database::open_embedded(&db_path).await?;
         let state = AppState::initialize(config_path, db).await?;
         state.set_embedded_in_lux(true);
 
@@ -1082,7 +1081,9 @@ where
             let _ = tokio::time::timeout(Duration::from_millis(100), &mut reload_task).await;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        additional_manager.shutdown_all_with_timeout(remaining).await;
+        additional_manager
+            .shutdown_all_with_timeout(remaining)
+            .await;
     };
 
     let scheduler_drain = async {
@@ -1097,8 +1098,12 @@ where
         }
     };
 
-    let (serve_result, (), (), ()) =
-        tokio::join!(mgmt_drain, playback_drain, additional_drain, scheduler_drain);
+    let (serve_result, (), (), ()) = tokio::join!(
+        mgmt_drain,
+        playback_drain,
+        additional_drain,
+        scheduler_drain
+    );
 
     state.shutdown_runtime_plugins().await;
 
@@ -1111,12 +1116,12 @@ where
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{header, Request, StatusCode};
+    use axum::http::{Request, StatusCode, header};
     use tower::ServiceExt;
 
     async fn spawn_mock_emby_auth_server() -> String {
-        use axum::routing::post;
         use axum::Json;
+        use axum::routing::post;
         let mock = axum::Router::new().route(
             "/emby/Users/AuthenticateByName",
             post(|Json(body): Json<serde_json::Value>| async move {
@@ -1175,7 +1180,12 @@ mod tests {
         // 1. /healthz
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1231,7 +1241,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(parsed.status(), StatusCode::OK);
-        let pbytes = axum::body::to_bytes(parsed.into_body(), 65536).await.unwrap();
+        let pbytes = axum::body::to_bytes(parsed.into_body(), 65536)
+            .await
+            .unwrap();
         let pjson: serde_json::Value = serde_json::from_slice(&pbytes).unwrap();
         assert_eq!(pjson["year"], 2024);
         assert_eq!(pjson["resolution"], "2160p");
@@ -1264,7 +1276,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ulogin.status(), StatusCode::OK);
-        let ubytes = axum::body::to_bytes(ulogin.into_body(), 65536).await.unwrap();
+        let ubytes = axum::body::to_bytes(ulogin.into_body(), 65536)
+            .await
+            .unwrap();
         let ujson: serde_json::Value = serde_json::from_slice(&ubytes).unwrap();
         let utoken = ujson["token"].as_str().unwrap().to_owned();
 
@@ -1281,7 +1295,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkin.status(), StatusCode::OK);
-        let cbytes = axum::body::to_bytes(checkin.into_body(), 65536).await.unwrap();
+        let cbytes = axum::body::to_bytes(checkin.into_body(), 65536)
+            .await
+            .unwrap();
         let cjson: serde_json::Value = serde_json::from_slice(&cbytes).unwrap();
         let reward = cjson["reward_granules"].as_i64().unwrap();
         assert!(
@@ -1327,9 +1343,9 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
             .unwrap();
-        let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
-        });
+        let json = serde_json::from_slice(&bytes).unwrap_or_else(
+            |_| serde_json::json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }),
+        );
         (status, json)
     }
 
@@ -1395,7 +1411,11 @@ mod tests {
             "/api/profile",
         ] {
             let (st, _) = send_json(&app, "GET", admin_only_route, Some(&user_tok), None).await;
-            assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {admin_only_route}");
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "expected 403 for {admin_only_route}"
+            );
         }
 
         // Unmatched /api/* must return 404 JSON rather than SPA index.html
@@ -2056,10 +2076,12 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert!(mcp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("sw9999"));
+        assert!(
+            mcp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sw9999")
+        );
 
         // 8. Static SPA asset serving + SPA index.html client-side route fallback
         let (st, js) = send_json(&app, "GET", "/assets/app.js", None, None).await;
@@ -2137,7 +2159,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(save_ok.status(), StatusCode::OK);
-        assert_eq!(state.config.read().system.payment_secret, "super-secret-pay");
+        assert_eq!(
+            state.config.read().system.payment_secret,
+            "super-secret-pay"
+        );
 
         // Subscription health must expose checks array for frontend compatibility
         let (st, sub_health) = send_json(
@@ -2149,7 +2174,11 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert!(sub_health["checks"].as_array().is_some_and(|a| a.len() >= 3));
+        assert!(
+            sub_health["checks"]
+                .as_array()
+                .is_some_and(|a| a.len() >= 3)
+        );
 
         // User-created red packet must debit wallet_transactions using valid schema columns
         let (st, rp) = send_json(
@@ -2170,11 +2199,11 @@ mod tests {
 
     #[tokio::test]
     async fn subscription_dispatch_delivers_and_releases_claim_on_failure() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
         use async_trait::async_trait;
         use hexgate_sources::{DownloaderClient, DownloaderTask, ResourceSource, SearchQuery};
         use hexgate_subscription::CandidateInput;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
 
         struct MockDownloader {
             added_urls: Mutex<Vec<String>>,
@@ -2210,7 +2239,11 @@ mod tests {
             async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
                 Ok(())
             }
-            async fn delete(&self, _hashes: &[String], _delete_files: bool) -> hexgate_core::Result<()> {
+            async fn delete(
+                &self,
+                _hashes: &[String],
+                _delete_files: bool,
+            ) -> hexgate_core::Result<()> {
                 Ok(())
             }
         }
@@ -2227,7 +2260,10 @@ mod tests {
             fn kind(&self) -> &str {
                 "pt"
             }
-            async fn search(&self, _query: &SearchQuery) -> hexgate_core::Result<Vec<CandidateInput>> {
+            async fn search(
+                &self,
+                _query: &SearchQuery,
+            ) -> hexgate_core::Result<Vec<CandidateInput>> {
                 Ok(self.items.clone())
             }
         }
@@ -2249,7 +2285,8 @@ mod tests {
                     fingerprint: "fp-ep2".into(),
                     source_kind: "pt".into(),
                     title: "Andor.S01E02.2160p.WEB-DL.mkv".into(),
-                    download_url: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    download_url: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        .into(),
                     receive_code: String::new(),
                     size_bytes: 2_000_000_000,
                     seeders: Some(25),
@@ -2328,7 +2365,14 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(failed_rep["delivered_count"], 0);
         assert_eq!(failed_rep["failed_count"], 1);
-        assert!(state.store.list_episode_claims(10).await.unwrap().is_empty());
+        assert!(
+            state
+                .store
+                .list_episode_claims(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // 2) After downloader recovers, retry succeeds and marks S01E01 grabbed
         dl.fail_next.store(false, Ordering::SeqCst);
@@ -2360,14 +2404,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epay_form_and_query_callback_validates_status_and_amount_and_legacy_302_route_exists() {
+    async fn epay_form_and_query_callback_validates_status_and_amount_and_legacy_302_route_exists()
+    {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
             .await
             .unwrap();
         state.config.write().system.payment_secret = "epay-sec".into();
-        state.services.payment.seed_default_products().await.unwrap();
+        state
+            .services
+            .payment
+            .seed_default_products()
+            .await
+            .unwrap();
         state
             .services
             .economy
@@ -2375,19 +2425,21 @@ mod tests {
             .await
             .unwrap();
         // Order creation must fail closed while payment.enabled == false (Wave 11 parity)
-        assert!(state
-            .services
-            .payment
-            .create_order(&hexgate_services::CreateOrderRequest {
-                product_id: "prod_month".into(),
-                emby_user_id: "u-pay-form".into(),
-                emby_user_name: "FormUser".into(),
-                provider: "epay".into(),
-                pay_type: "alipay".into(),
-                ..Default::default()
-            })
-            .await
-            .is_err());
+        assert!(
+            state
+                .services
+                .payment
+                .create_order(&hexgate_services::CreateOrderRequest {
+                    product_id: "prod_month".into(),
+                    emby_user_id: "u-pay-form".into(),
+                    emby_user_name: "FormUser".into(),
+                    provider: "epay".into(),
+                    pay_type: "alipay".into(),
+                    ..Default::default()
+                })
+                .await
+                .is_err()
+        );
 
         state.config.write().payment.enabled = true;
         state.sync_runtime_from_config().unwrap();
@@ -2545,12 +2597,7 @@ mod tests {
         let admin_tok = admin_login["token"].as_str().unwrap().to_owned();
 
         // 1. LocalFsDriver root listing via FileManagerService works without hardcoded "0"
-        let listed = state
-            .services
-            .filemanager
-            .list("local", "/")
-            .await
-            .unwrap();
+        let listed = state.services.filemanager.list("local", "/").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "sample.mkv");
 
@@ -2796,7 +2843,14 @@ mod tests {
         // P1-18: with no downloader configured, route_candidate_delivery rejects the PT
         // candidate during planning so it never leaks into a 115 offline attempt.
         assert_eq!(disp["failed_count"], 0);
-        assert!(state.store.list_episode_claims(10).await.unwrap().is_empty());
+        assert!(
+            state
+                .store
+                .list_episode_claims(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // 7. Background media pipeline consumer processes queued jobs
         let (st, pipe_res) = send_json(
@@ -2833,10 +2887,10 @@ mod tests {
 
     #[tokio::test]
     async fn stage3a_playback_port_isolates_management_api_and_enforces_302_auth_and_expiry() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
         use async_trait::async_trait;
         use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+        use std::sync::Arc;
 
         struct MockCloudDriver;
 
@@ -2936,9 +2990,7 @@ mod tests {
             .await
             .unwrap();
         state.config.write().emby.api_key = "emby-secret-key".into();
-        state
-            .drivers
-            .register("alist", Arc::new(MockCloudDriver));
+        state.drivers.register("alist", Arc::new(MockCloudDriver));
 
         // Seed an active user, an expired user, and a banned user
         state
@@ -2979,9 +3031,18 @@ mod tests {
         //    When no Emby/Lux upstream is configured, unmatched /api/* falls through to the
         //    reverse proxy and returns 502 ("emby upstream url is not configured"), never
         //    exposing Hexgate management handlers.
-        for mgmt_path in ["/api/config", "/api/login", "/api/dashboard/overview", "/api/users/emby"] {
+        for mgmt_path in [
+            "/api/config",
+            "/api/login",
+            "/api/dashboard/overview",
+            "/api/users/emby",
+        ] {
             let (st, body) = send_json(&playback_app, "GET", mgmt_path, None, None).await;
-            assert_eq!(st, StatusCode::BAD_GATEWAY, "playback port leaked {mgmt_path}: {body}");
+            assert_eq!(
+                st,
+                StatusCode::BAD_GATEWAY,
+                "playback port leaked {mgmt_path}: {body}"
+            );
             assert_eq!(body["error"], "emby upstream url is not configured");
         }
 
@@ -3031,7 +3092,12 @@ mod tests {
         );
         let ok_resp = playback_app
             .clone()
-            .oneshot(Request::builder().uri(&signed_ok).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(&signed_ok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::FOUND);
@@ -3061,8 +3127,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exp_resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(exp_resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/mp4");
-        assert_eq!(exp_resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        assert_eq!(
+            exp_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(
+            exp_resp.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
 
         // Explicitly disabling expired_notice_enabled restores 403 Forbidden
         state.config.write().emby.extra.insert(
@@ -3071,7 +3143,12 @@ mod tests {
         );
         let exp_disabled = playback_app
             .clone()
-            .oneshot(Request::builder().uri(&signed_exp).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(&signed_exp)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(exp_disabled.status(), StatusCode::FORBIDDEN);
@@ -3109,9 +3186,9 @@ mod tests {
 
     #[tokio::test]
     async fn stage3a_emby_proxy_blocks_forgot_password_injects_segments_chapters_and_ws() {
+        use axum::Json;
         use axum::extract::ws::WebSocketUpgrade;
         use axum::routing::get;
-        use axum::Json;
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message as TungMsg;
 
@@ -3225,8 +3302,14 @@ mod tests {
         }
 
         // 2. /emby/MediaSegments/{id} injects local/manual intro segment ticks
-        let (st, segs) =
-            send_json(&playback_app, "GET", "/emby/MediaSegments/ep-101", None, None).await;
+        let (st, segs) = send_json(
+            &playback_app,
+            "GET",
+            "/emby/MediaSegments/ep-101",
+            None,
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         let items = segs["Items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
@@ -3271,14 +3354,14 @@ mod tests {
 
     #[tokio::test]
     async fn stage3a_stream_mode_proxy_forwards_headers_and_self_heals_403_pmt() {
-        use std::collections::HashMap;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
         use async_trait::async_trait;
         use axum::http::HeaderMap;
         use axum::response::IntoResponse;
         use axum::routing::get;
         use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let upstream_hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = upstream_hits.clone();
@@ -3445,13 +3528,14 @@ mod tests {
             "proxy"
         );
         assert_eq!(resp.headers().get(header::VARY).unwrap(), "User-Agent");
-        assert!(resp
-            .headers()
-            .get(header::CONTENT_DISPOSITION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("filename*=UTF-8''"));
+        assert!(
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("filename*=UTF-8''")
+        );
         let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         assert_eq!(bytes.as_ref(), b"ok-stream-range:bytes=0-15");
         // Verify 1 initial 403 pmt + 1 self-heal retry = 2 hits
@@ -3460,7 +3544,7 @@ mod tests {
 
     #[tokio::test]
     async fn stage3a_go_jwt_compat_spa_cache_headers_and_sse_graceful_shutdown() {
-        use jsonwebtoken::{encode, EncodingKey, Header};
+        use jsonwebtoken::{EncodingKey, Header, encode};
 
         let dir = tempfile::tempdir().unwrap();
         let spa_dir = dir.path().join("dist");
@@ -3495,7 +3579,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx_resp.status(), StatusCode::OK);
-        assert_eq!(idx_resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(
+            idx_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
 
         let asset_resp = app
             .clone()
@@ -3515,12 +3602,21 @@ mod tests {
 
         // 3. AppState new exports: persist_config optimistic lock + emit_system_log SSE
         let mut rx = state.events.subscribe();
-        state.emit_system_log("info", "strm", "test log line", Some(serde_json::json!({"k":1})));
+        state.emit_system_log(
+            "info",
+            "strm",
+            "test log line",
+            Some(serde_json::json!({"k":1})),
+        );
         let ev = rx.recv().await.unwrap();
         assert_eq!(ev.topic, "logs");
 
         let rev0 = state.config_revision();
-        assert!(state.persist_config(Some("wrong-rev"), state.config_snapshot()).is_err());
+        assert!(
+            state
+                .persist_config(Some("wrong-rev"), state.config_snapshot())
+                .is_err()
+        );
         let rev1 = state
             .persist_config(Some(&rev0), state.config_snapshot())
             .unwrap();
@@ -3554,10 +3650,7 @@ mod tests {
             .unwrap();
         assert_eq!(sse_resp.status(), StatusCode::OK);
         assert!(
-            sse_resp
-                .headers()
-                .get(header::CONTENT_ENCODING)
-                .is_none(),
+            sse_resp.headers().get(header::CONTENT_ENCODING).is_none(),
             "gzip must skip text/event-stream"
         );
 
@@ -3574,13 +3667,13 @@ mod tests {
 
     #[tokio::test]
     async fn stage3a_emby_video_stream_interception_and_all_plugin_constructors() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
         use async_trait::async_trait;
-        use axum::routing::get;
         use axum::Json;
+        use axum::routing::get;
         use hexgate_core::config::PluginInstanceConfig;
         use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+        use std::sync::Arc;
 
         struct MockStrmDriver;
 
@@ -4005,7 +4098,10 @@ mod tests {
                     .method("OPTIONS")
                     .uri("/third-party-tools/plugin/demo/index.html")
                     .header(header::ORIGIN, "null")
-                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "Authorization, Content-Type")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "Authorization, Content-Type",
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4058,10 +4154,12 @@ mod tests {
                 .unwrap(),
             "*"
         );
-        assert!(normal_resp
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
-            .is_none());
+        assert!(
+            normal_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
 
         // 3. SSE /api/events response includes X-Accel-Buffering: no
         let admin_tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
@@ -4075,10 +4173,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sse_resp.status(), StatusCode::OK);
-        assert_eq!(
-            sse_resp.headers().get("x-accel-buffering").unwrap(),
-            "no"
-        );
+        assert_eq!(sse_resp.headers().get("x-accel-buffering").unwrap(), "no");
     }
 
     #[tokio::test]
@@ -4255,11 +4350,10 @@ mod tests {
         state.config.write().emby.additional_servers = cfg_on.clone();
         mgr.reconcile(&cfg_on).await;
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-            "ws://127.0.0.1:{extra_port}/embywebsocket"
-        ))
-        .await
-        .expect("connect to additional Emby WS listener");
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{extra_port}/embywebsocket"))
+                .await
+                .expect("connect to additional Emby WS listener");
 
         ws.send(TungMsg::Text("hi".into())).await.unwrap();
         match ws.next().await.unwrap().unwrap() {
@@ -4298,7 +4392,7 @@ mod tests {
     #[tokio::test]
     async fn d6_p1_2_management_shutdown_drain_timeout_aborts_hung_connection() {
         use axum::routing::get;
-        use tokio::sync::{oneshot, Notify};
+        use tokio::sync::{Notify, oneshot};
 
         let handler_entered = Arc::new(Notify::new());
         let entered_srv = handler_entered.clone();
@@ -4332,7 +4426,10 @@ mod tests {
         // Open an active long-hanging streaming request
         let client_task = tokio::spawn(async move {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let _ = client.get(format!("http://{addr}/d/slow-stream")).send().await;
+            let _ = client
+                .get(format!("http://{addr}/d/slow-stream"))
+                .send()
+                .await;
         });
 
         tokio::time::timeout(Duration::from_secs(2), handler_entered.notified())
@@ -4414,7 +4511,10 @@ mod tests {
             .await
             .expect("run_server_with_shutdown_timeout must complete after drain timeout")
             .unwrap();
-        assert!(res.is_ok(), "graceful shutdown should complete cleanly: {res:?}");
+        assert!(
+            res.is_ok(),
+            "graceful shutdown should complete cleanly: {res:?}"
+        );
         assert!(
             t0.elapsed() < Duration::from_secs(3),
             "shutdown + cleanup took too long: {:?}",
@@ -4527,7 +4627,7 @@ mod tests {
     async fn wave21_concurrent_shutdown_aborts_hung_playback_stream_and_completes_cleanup() {
         use axum::routing::get;
         use tokio::io::AsyncWriteExt;
-        use tokio::sync::{oneshot, Notify};
+        use tokio::sync::{Notify, oneshot};
 
         let pb_entered = Arc::new(Notify::new());
         let pb_entered_srv = pb_entered.clone();
@@ -4617,9 +4717,14 @@ mod tests {
         let _ = trigger_tx.send(());
         let res = tokio::time::timeout(Duration::from_secs(4), run_task)
             .await
-            .expect("concurrent shutdown must abort hung :2084 and :2083 within single drain budget")
+            .expect(
+                "concurrent shutdown must abort hung :2084 and :2083 within single drain budget",
+            )
             .unwrap();
-        assert!(res.is_ok(), "graceful shutdown should complete cleanly: {res:?}");
+        assert!(
+            res.is_ok(),
+            "graceful shutdown should complete cleanly: {res:?}"
+        );
         let elapsed = t0.elapsed();
         assert!(
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(1800),
@@ -4699,7 +4804,10 @@ mod tests {
             .timeout(Duration::from_millis(400))
             .send()
             .await;
-        assert!(old_res.is_err(), "old playback port {p1} should be closed after hot-reload");
+        assert!(
+            old_res.is_err(),
+            "old playback port {p1} should be closed after hot-reload"
+        );
 
         manager.shutdown_with_timeout(Duration::from_secs(2)).await;
     }

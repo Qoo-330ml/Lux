@@ -262,10 +262,26 @@ pub struct HostUserSummary {
     pub display_name: String,
     pub is_admin: bool,
     pub is_disabled: bool,
+    #[serde(default)]
+    pub disabled_reason: String,
+    #[serde(default)]
+    pub disabled_message: String,
+    #[serde(default)]
+    pub disabled_at: Option<i64>,
     pub allowed_library_ids: Vec<String>,
     pub all_libraries_allowed: bool,
     pub max_concurrent_ips: Option<i32>,
     pub max_sessions: Option<i32>,
+}
+
+/// Atomic outcome of conditionally clearing a host user's disabled state only when
+/// `disabled_reason` matches the expected reason (e.g. `expired_grace_exhausted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostClearDisabledOutcome {
+    Cleared,
+    NotDisabled,
+    DifferentReason(String),
+    NotFound,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +347,79 @@ pub trait HostUserProvisioningBridge: Send + Sync {
     /// ordinary expiry/ban flows).
     async fn rollback_provisioned_user(&self, user_id: &str) -> Result<()>;
     async fn set_user_enabled(&self, user_id: &str, enabled: bool, reason: &str) -> Result<()>;
+    /// Unconditionally sets a host user's disabled flag along with structured reason/message
+    /// (clears reason/message when `disabled == false`).
+    async fn set_user_disabled_state(
+        &self,
+        user_id: &str,
+        disabled: bool,
+        reason: &str,
+        message: &str,
+    ) -> Result<()> {
+        let detail = if !message.trim().is_empty() {
+            message
+        } else {
+            reason
+        };
+        self.set_user_enabled(user_id, !disabled, detail).await
+    }
+    /// Atomically disables a host user ONLY if they are currently enabled or already disabled
+    /// with the same `reason`. Returns `Ok(false)` without mutating when another reason is active.
+    async fn set_user_disabled_if_not_other_reason(
+        &self,
+        user_id: &str,
+        reason: &str,
+        message: &str,
+    ) -> Result<bool> {
+        if let Some(user) = self.get_user(user_id).await?
+            && user.is_disabled
+            && user.disabled_reason.trim() != reason.trim()
+        {
+            return Ok(false);
+        }
+        self.set_user_disabled_state(user_id, true, reason, message)
+            .await?;
+        Ok(true)
+    }
+    /// Atomically re-enables a host user ONLY if `is_disabled` is true and `disabled_reason`
+    /// equals `expected_reason`.
+    async fn clear_user_disabled_if_reason(
+        &self,
+        user_id: &str,
+        expected_reason: &str,
+    ) -> Result<HostClearDisabledOutcome> {
+        let Some(user) = self.get_user(user_id).await? else {
+            return Ok(HostClearDisabledOutcome::NotFound);
+        };
+        if !user.is_disabled {
+            return Ok(HostClearDisabledOutcome::NotDisabled);
+        }
+        if user.disabled_reason.trim() != expected_reason.trim() {
+            return Ok(HostClearDisabledOutcome::DifferentReason(
+                user.disabled_reason,
+            ));
+        }
+        self.set_user_disabled_state(user_id, false, "", "").await?;
+        Ok(HostClearDisabledOutcome::Cleared)
+    }
+    /// Lists currently disabled host users, optionally filtered by exact `disabled_reason`.
+    async fn list_disabled_users(
+        &self,
+        reason_filter: Option<&str>,
+    ) -> Result<Vec<HostUserSummary>> {
+        let users = self.list_users().await?;
+        let expected = reason_filter.map(str::trim).filter(|s| !s.is_empty());
+        Ok(users
+            .into_iter()
+            .filter(|u| {
+                u.is_disabled
+                    && match expected {
+                        Some(reason) => u.disabled_reason.trim() == reason,
+                        None => true,
+                    }
+            })
+            .collect())
+    }
     async fn update_user_library_scope(
         &self,
         user_id: &str,

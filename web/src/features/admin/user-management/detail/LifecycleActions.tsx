@@ -7,7 +7,7 @@ import type { AdminUser } from "../../../../lib/api/types";
 import { LuxButton, LuxSwitch, useLuxConfirm } from "../../../../components/ui";
 import { DetailDisclosure } from "../../users/DetailDisclosure";
 import { formatTimestamp } from "../../users/format";
-import { formatHexBanReason, hexAdminUsersQueryKey, type HexAdminUserSummary } from "../../users/hex-membership";
+import { hexAdminUsersQueryKey, resolveUserDisabledState, type HexAdminUserSummary } from "../../users/hex-membership";
 import { useCurrentUserId } from "../../users/useCurrentUserId";
 
 export function AdminUserLifecycleActions({ user, hexSummary }: { user: AdminUser; hexSummary?: HexAdminUserSummary }) {
@@ -68,8 +68,7 @@ export function AdminUserLifecycleActions({ user, hexSummary }: { user: AdminUse
     disable.mutate();
   }
 
-  const hasDisableReason = user.deletedAt == null && Boolean(hexSummary?.banned);
-  const disableReasonText = hasDisableReason ? formatHexBanReason(hexSummary?.ban_reason, hexSummary?.ban_message) : "";
+  const { isDisabled, hasReason: hasDisableReason, reasonText: disableReasonText } = resolveUserDisabledState(user, hexSummary);
 
   async function confirmEnable() {
     const prompt = hasDisableReason
@@ -121,7 +120,6 @@ export function AdminUserLifecycleActions({ user, hexSummary }: { user: AdminUse
     updateRole.mutate(next);
   }
 
-  const isDisabled = user.deletedAt == null && (user.isDisabled || hasDisableReason);
   const statusLabel = user.deletedAt != null ? "回收站" : isDisabled ? "已禁用" : "正常";
 
   return (

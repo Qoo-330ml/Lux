@@ -14,19 +14,19 @@ use chrono::{Duration as ChronoDuration, Local, Utc};
 use hexgate_core::HexError;
 use hexgate_db::parse_compat_timestamp;
 use hexgate_services::{
-    build_epay_pay_url, cents_to_yuan, inspect_notify_url, CheckinError, CreateAdminCouponRequest,
-    CreateOrderFullRequest, CreatePayRequest, CreateUserRedPacketRequest, EconomySettings,
-    EmbyHttpClient, PaymentProductRow, PointsShopItemRow, RefundOrderRequest,
-    BAN_REASON_EXPIRED_GRACE, ERR_ALREADY_CHECKED_IN,
+    BAN_REASON_EXPIRED_GRACE, CheckinError, CreateAdminCouponRequest, CreateOrderFullRequest,
+    CreatePayRequest, CreateUserRedPacketRequest, ERR_ALREADY_CHECKED_IN, EconomySettings,
+    EmbyHttpClient, PaymentProductRow, PointsShopItemRow, RefundOrderRequest, build_epay_pay_url,
+    cents_to_yuan, inspect_notify_url,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::auth::{
-    decode_token, extract_bearer_header, extract_client_ip, issue_user_token, AdminAuth, UserAuth,
-    DEFAULT_USER_JWT_TTL_HOURS,
+    AdminAuth, DEFAULT_USER_JWT_TTL_HOURS, UserAuth, decode_token, extract_bearer_header,
+    extract_client_ip, issue_user_token,
 };
 use crate::routes::{api_err, api_ok};
 use crate::state::AppState;
@@ -37,7 +37,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/public/my/login", post(user_portal_login))
         .route("/api/my/login", post(user_portal_login))
         .route("/api/public/pay/products", get(public_pay_products))
-        .route("/api/public/pay/preview-discount", post(public_preview_discount))
+        .route(
+            "/api/public/pay/preview-discount",
+            post(public_preview_discount),
+        )
         .route("/api/public/pay/orders", post(public_create_order))
         .route("/api/public/pay/orders/{order_id}", get(public_get_order))
         .route(
@@ -65,13 +68,22 @@ pub fn routes() -> Router<AppState> {
         .route("/api/my/wallet", get(my_transactions))
         .route("/api/my/transactions", get(my_transactions))
         .route("/api/my/orders", get(my_orders))
-        .route("/api/my/invites", get(my_list_invites).post(my_create_invite))
-        .route("/api/my/coupons", get(my_list_coupons).post(my_create_coupon))
+        .route(
+            "/api/my/invites",
+            get(my_list_invites).post(my_create_invite),
+        )
+        .route(
+            "/api/my/coupons",
+            get(my_list_coupons).post(my_create_coupon),
+        )
         .route("/api/my/coupons/claim", post(my_claim_coupon))
         .route("/api/my/coupons/redeem", post(my_claim_coupon))
         .route("/api/my/coupons/create", post(my_create_coupon))
         .route("/api/my/coupons/mine", get(my_list_coupons))
-        .route("/api/my/password", post(my_set_password).put(my_set_password))
+        .route(
+            "/api/my/password",
+            post(my_set_password).put(my_set_password),
+        )
         // Admin Points (/api/admin/points/*)
         .route(
             "/api/admin/points/items",
@@ -81,7 +93,10 @@ pub fn routes() -> Router<AppState> {
             "/api/admin/points/items/{id}",
             put(admin_update_points_item).delete(admin_delete_points_item),
         )
-        .route("/api/admin/points/items/seed", post(admin_seed_points_items))
+        .route(
+            "/api/admin/points/items/seed",
+            post(admin_seed_points_items),
+        )
         .route("/api/admin/points/airdrop", post(admin_points_airdrop))
         .route(
             "/api/admin/points/redpackets",
@@ -92,7 +107,10 @@ pub fn routes() -> Router<AppState> {
             put(admin_toggle_redpacket),
         )
         .route("/api/admin/points/redeems", get(admin_list_redeems))
-        .route("/api/admin/points/transactions", get(admin_list_transactions))
+        .route(
+            "/api/admin/points/transactions",
+            get(admin_list_transactions),
+        )
         .route("/api/admin/points/stats", get(admin_points_stats))
         .route("/api/admin/points/inflation", get(admin_points_stats))
         .route(
@@ -109,7 +127,10 @@ pub fn routes() -> Router<AppState> {
             "/api/admin/pay/products/{id}",
             put(admin_update_pay_product).delete(admin_delete_pay_product),
         )
-        .route("/api/admin/pay/products/seed", post(admin_seed_pay_products))
+        .route(
+            "/api/admin/pay/products/seed",
+            post(admin_seed_pay_products),
+        )
         .route("/api/admin/pay/orders", get(admin_list_pay_orders))
         .route("/api/admin/pay/orders/{order_id}", get(admin_get_pay_order))
         .route(
@@ -133,10 +154,7 @@ pub fn routes() -> Router<AppState> {
             post(admin_refund_pay_order),
         )
         .route("/api/admin/pay/stats", get(admin_pay_stats))
-        .route(
-            "/api/admin/pay/reconcile",
-            post(admin_run_pay_reconcile),
-        )
+        .route("/api/admin/pay/reconcile", post(admin_run_pay_reconcile))
         .route(
             "/api/admin/pay/reconcile/report",
             get(admin_pay_reconcile_report),
@@ -146,10 +164,7 @@ pub fn routes() -> Router<AppState> {
             post(admin_run_pay_reconcile),
         )
         .route("/api/admin/pay/anomalies", get(admin_pay_anomalies))
-        .route(
-            "/api/admin/pay/stock-repair",
-            post(admin_repair_pay_stock),
-        )
+        .route("/api/admin/pay/stock-repair", post(admin_repair_pay_stock))
         .route(
             "/api/admin/pay/reconcile/repair-stock",
             post(admin_repair_pay_stock),
@@ -163,7 +178,10 @@ pub fn routes() -> Router<AppState> {
             "/api/admin/pay/settings",
             get(admin_get_pay_settings).put(admin_put_pay_settings),
         )
-        .route("/api/admin/pay/settings/test", post(admin_test_pay_settings))
+        .route(
+            "/api/admin/pay/settings/test",
+            post(admin_test_pay_settings),
+        )
 }
 
 fn peer_addr_from_extensions(extensions: &Extensions) -> Option<SocketAddr> {
@@ -173,10 +191,7 @@ fn peer_addr_from_extensions(extensions: &Extensions) -> Option<SocketAddr> {
 /// Normalize Emby BaseURL so appending `/emby/...` never produces `/emby/emby/...`.
 fn normalize_emby_base_url(raw: &str) -> String {
     let mut base = raw.trim().trim_end_matches('/').to_owned();
-    while base
-        .to_ascii_lowercase()
-        .ends_with("/emby")
-    {
+    while base.to_ascii_lowercase().ends_with("/emby") {
         let new_len = base.len().saturating_sub(5);
         base.truncate(new_len);
         base = base.trim_end_matches('/').to_owned();
@@ -373,7 +388,10 @@ async fn authenticate_emby_or_fallback(
 ) -> Result<(String, String, bool), (StatusCode, String)> {
     let (emby_url, emby_api_key) = {
         let cfg = state.config.read();
-        (cfg.emby.url.trim().to_owned(), cfg.emby.api_key.trim().to_owned())
+        (
+            cfg.emby.url.trim().to_owned(),
+            cfg.emby.api_key.trim().to_owned(),
+        )
     };
 
     if !emby_url.is_empty() {
@@ -382,7 +400,10 @@ async fn authenticate_emby_or_fallback(
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
-        for auth_path in ["/emby/Users/AuthenticateByName", "/Users/AuthenticateByName"] {
+        for auth_path in [
+            "/emby/Users/AuthenticateByName",
+            "/Users/AuthenticateByName",
+        ] {
             let auth_url = format!("{base}{auth_path}");
             let mut http_req = client
                 .post(&auth_url)
@@ -440,9 +461,7 @@ async fn authenticate_emby_or_fallback(
         .verify_portal_fallback_login(username, password)
         .await
     {
-        Ok(Some(res)) if res.is_grace_banned => {
-            Ok((res.emby_user_id, res.emby_user_name, true))
-        }
+        Ok(Some(res)) if res.is_grace_banned => Ok((res.emby_user_id, res.emby_user_name, true)),
         Ok(_) => {
             if emby_url.is_empty() {
                 Err((
@@ -485,7 +504,10 @@ async fn user_portal_login(
     let username = req.username.trim();
     let password = req.password.as_str();
     if username.is_empty() || password.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "username and password are required");
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "username and password are required",
+        );
     }
 
     let (emby_user_id, emby_user_name, via_fallback) =
@@ -644,12 +666,7 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
         claims.user.trim()
     };
 
-    let acct = match state
-        .services
-        .economy
-        .ensure_user_account(uid, uname)
-        .await
-    {
+    let acct = match state.services.economy.ensure_user_account(uid, uname).await {
         Ok(a) => a,
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -684,13 +701,27 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
             days: Vec::new(),
         });
 
-    let ban_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT reason, message FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
-    )
-    .bind(uid)
-    .fetch_all(state.store.pool())
-    .await
-    .unwrap_or_default();
+    let ban_rows: Vec<(String, String)> = if let Some(host) = state.host_users() {
+        match host.get_user(uid).await {
+            Ok(Some(u)) if u.is_disabled => {
+                let reason = if u.disabled_reason.trim().is_empty() {
+                    "admin_manual".to_owned()
+                } else {
+                    u.disabled_reason
+                };
+                vec![(reason, u.disabled_message)]
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        sqlx::query_as(
+            "SELECT reason, message FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1",
+        )
+        .bind(uid)
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap_or_default()
+    };
     let has_ban = !ban_rows.is_empty();
     let can_self_unban = has_ban
         && ban_rows
@@ -735,10 +766,7 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
 
     let (emby_url, pay_enabled) = {
         let cfg = state.config.read();
-        (
-            normalize_emby_base_url(&cfg.emby.url),
-            cfg.payment.enabled,
-        )
+        (normalize_emby_base_url(&cfg.emby.url), cfg.payment.enabled)
     };
 
     let now_local = Local::now();
@@ -1090,13 +1118,12 @@ async fn my_transactions(
     let tx_type = q.tx_type.as_deref().map(str::trim).unwrap_or("");
 
     let (total, rows): (i64, Vec<FullWalletTxRow>) = if tx_type.is_empty() || tx_type == "all" {
-        let cnt: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM wallet_transactions WHERE emby_user_id = ?",
-        )
-        .bind(&claims.emby_user_id)
-        .fetch_one(state.store.pool())
-        .await
-        .unwrap_or((0,));
+        let cnt: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM wallet_transactions WHERE emby_user_id = ?")
+                .bind(&claims.emby_user_id)
+                .fetch_one(state.store.pool())
+                .await
+                .unwrap_or((0,));
         let list = sqlx::query_as(
             r#"SELECT id, emby_user_id, emby_user_name, amount_granules, balance_after,
                       type, related_type, related_id, related_order_id, note, operator, created_at
@@ -1311,14 +1338,13 @@ async fn my_claim_coupon(
     if code_trimmed.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "请输入口令");
     }
-    let meta: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, title FROM points_coupons WHERE UPPER(code) = UPPER(?) LIMIT 1",
-    )
-    .bind(code_trimmed)
-    .fetch_optional(state.store.pool())
-    .await
-    .ok()
-    .flatten();
+    let meta: Option<(String, String)> =
+        sqlx::query_as("SELECT id, title FROM points_coupons WHERE UPPER(code) = UPPER(?) LIMIT 1")
+            .bind(code_trimmed)
+            .fetch_optional(state.store.pool())
+            .await
+            .ok()
+            .flatten();
 
     match state
         .services
@@ -1725,13 +1751,24 @@ async fn admin_points_airdrop(
                 target_ids = rows.into_iter().map(|(id,)| id).collect();
             }
             "all_active" | "all" => {
-                let rows: Vec<(String,)> = sqlx::query_as(
-                    "SELECT emby_user_id FROM emby_user_accounts WHERE enabled = 1",
-                )
-                .fetch_all(state.store.pool())
-                .await
-                .unwrap_or_default();
-                target_ids = rows.into_iter().map(|(id,)| id).collect();
+                if let Some(host) = state.host_users() {
+                    target_ids = host
+                        .list_users()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|u| !u.is_disabled)
+                        .map(|u| u.id)
+                        .collect();
+                } else {
+                    let rows: Vec<(String,)> = sqlx::query_as(
+                        "SELECT emby_user_id FROM emby_user_accounts WHERE enabled = 1",
+                    )
+                    .fetch_all(state.store.pool())
+                    .await
+                    .unwrap_or_default();
+                    target_ids = rows.into_iter().map(|(id,)| id).collect();
+                }
             }
             other => {
                 return api_err(
@@ -1755,7 +1792,10 @@ async fn admin_points_airdrop(
                 }
             }));
         }
-        return api_err(StatusCode::BAD_REQUEST, "no target users matched for airdrop");
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "no target users matched for airdrop",
+        );
     }
 
     let target_count = target_ids.len();
@@ -2127,15 +2167,36 @@ async fn admin_put_points_settings(
                 Some(Value::Bool(_)) => match trimmed.to_ascii_lowercase().as_str() {
                     "true" | "1" | "yes" | "on" => Value::Bool(true),
                     "false" | "0" | "no" | "off" => Value::Bool(false),
-                    _ => return api_err(StatusCode::BAD_REQUEST, format!("invalid bool for {raw_key}")),
+                    _ => {
+                        return api_err(
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid bool for {raw_key}"),
+                        );
+                    }
                 },
-                Some(Value::Number(n)) if n.is_i64() || n.is_u64() => match trimmed.parse::<i64>() {
-                    Ok(i) => Value::Number(i.into()),
-                    Err(_) => return api_err(StatusCode::BAD_REQUEST, format!("invalid integer for {raw_key}")),
-                },
-                Some(Value::Number(_)) => match trimmed.parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+                Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {
+                    match trimmed.parse::<i64>() {
+                        Ok(i) => Value::Number(i.into()),
+                        Err(_) => {
+                            return api_err(
+                                StatusCode::BAD_REQUEST,
+                                format!("invalid integer for {raw_key}"),
+                            );
+                        }
+                    }
+                }
+                Some(Value::Number(_)) => match trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                {
                     Some(f) => Value::Number(f),
-                    None => return api_err(StatusCode::BAD_REQUEST, format!("invalid number for {raw_key}")),
+                    None => {
+                        return api_err(
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid number for {raw_key}"),
+                        );
+                    }
                 },
                 _ => val.clone(),
             }
@@ -2146,7 +2207,12 @@ async fn admin_put_points_settings(
     }
 
     match serde_json::from_value::<EconomySettings>(Value::Object(merged)) {
-        Ok(settings) => match state.services.economy.save_economy_settings(&settings).await {
+        Ok(settings) => match state
+            .services
+            .economy
+            .save_economy_settings(&settings)
+            .await
+        {
             Ok(saved) => api_ok(json!({ "data": saved, "saved": true })),
             Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         },
@@ -2254,7 +2320,9 @@ impl FullPaymentOrderRow {
             if self.pay_status == "paid" && self.grant_status == "failed" {
                 m.insert(
                     "error_message".into(),
-                    Value::String("订单已支付，权益发放暂未完成，请联系管理员处理或稍后刷新。".into()),
+                    Value::String(
+                        "订单已支付，权益发放暂未完成，请联系管理员处理或稍后刷新。".into(),
+                    ),
                 );
             }
         }
@@ -2554,8 +2622,7 @@ async fn public_create_order(
             extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions)),
             cfg.payment.clone(),
             normalize_emby_base_url(&cfg.emby.url),
-            embedded
-                || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty()),
+            embedded || (!cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty()),
             cfg.system.effective_payment_secret().to_owned(),
         )
     };
@@ -2602,10 +2669,7 @@ async fn public_create_order(
             req.emby_user_name.trim().to_owned()
         };
         if desired_username.is_empty() || req.password.trim().is_empty() {
-            return api_err(
-                StatusCode::BAD_REQUEST,
-                "新用户开号需要填写用户名与密码",
-            );
+            return api_err(StatusCode::BAD_REQUEST, "新用户开号需要填写用户名与密码");
         }
         if user_claims.is_none() && req.use_points > 0 {
             return api_err(
@@ -2684,10 +2748,7 @@ async fn public_create_order(
             }
         }
         _ => {
-            return api_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "当前未配置有效的支付通道",
-            );
+            return api_err(StatusCode::SERVICE_UNAVAILABLE, "当前未配置有效的支付通道");
         }
     }
     let pay_type = if provider == "xorpay" {
@@ -2728,7 +2789,11 @@ async fn public_create_order(
         let epay_pid = pay_cfg
             .extra
             .get("epay_pid")
-            .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
             .unwrap_or_default();
         if !epay_base.is_empty() && !epay_pid.is_empty() {
             let public_base = resolve_configured_public_base_url(&state);
@@ -3058,7 +3123,14 @@ async fn public_xorpay_callback(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let secret = state.config.read().payment.xorpay.app_secret.trim().to_owned();
+    let secret = state
+        .config
+        .read()
+        .payment
+        .xorpay
+        .app_secret
+        .trim()
+        .to_owned();
     if secret.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3249,7 +3321,10 @@ async fn save_admin_pay_product_inner(
     };
     let allowed_libs_json = if let Some(list) = req.allowed_library_ids {
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
-    } else if let Some(raw) = req.allowed_library_ids_json.filter(|s| !s.trim().is_empty()) {
+    } else if let Some(raw) = req
+        .allowed_library_ids_json
+        .filter(|s| !s.trim().is_empty())
+    {
         raw
     } else {
         "[]".into()
@@ -3278,7 +3353,9 @@ async fn save_admin_pay_product_inner(
     };
 
     let row = PaymentProductRow {
-        id: id_override.clone().unwrap_or_else(|| req.id.trim().to_owned()),
+        id: id_override
+            .clone()
+            .unwrap_or_else(|| req.id.trim().to_owned()),
         name: req.name.trim().to_owned(),
         description: req.description.trim().to_owned(),
         product_type: norm_type,
@@ -3303,7 +3380,12 @@ async fn save_admin_pay_product_inner(
 
     let saved_id = if is_update {
         let target_id = id_override.unwrap_or_default();
-        match state.services.payment.update_product(&target_id, &row).await {
+        match state
+            .services
+            .payment
+            .update_product(&target_id, &row)
+            .await
+        {
             Ok(true) => target_id,
             Ok(false) => return api_err(StatusCode::NOT_FOUND, "商品不存在或已删除"),
             Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -3323,13 +3405,11 @@ async fn save_admin_pay_product_inner(
         }
     };
 
-    let _ = sqlx::query(
-        "UPDATE payment_products SET allowed_library_ids_json = ? WHERE id = ?",
-    )
-    .bind(&allowed_libs_json)
-    .bind(&saved_id)
-    .execute(state.store.pool())
-    .await;
+    let _ = sqlx::query("UPDATE payment_products SET allowed_library_ids_json = ? WHERE id = ?")
+        .bind(&allowed_libs_json)
+        .bind(&saved_id)
+        .execute(state.store.pool())
+        .await;
 
     let saved_json: Value = sqlx::query_as::<_, AdminPayProductFullRow>(
         r#"SELECT id, name, description, product_type, price_cents, currency, duration_days,
@@ -3487,9 +3567,8 @@ async fn admin_list_pay_orders(
         }
     };
 
-    let mut qb_cnt = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT COUNT(*) FROM payment_orders WHERE 1 = 1",
-    );
+    let mut qb_cnt =
+        sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT COUNT(*) FROM payment_orders WHERE 1 = 1");
     push_filters(&mut qb_cnt);
     let total: i64 = qb_cnt
         .build_query_scalar()
@@ -4007,12 +4086,7 @@ async fn admin_export_reconcile_csv(
     Query(q): Query<DaysQuery>,
 ) -> Response {
     let days = q.days.unwrap_or(30).clamp(1, 365);
-    match state
-        .services
-        .payment
-        .export_reconcile_csv_days(days)
-        .await
-    {
+    match state.services.payment.export_reconcile_csv_days(days).await {
         Ok(csv) => {
             let filename = format!(
                 "hexgate-pay-reconcile-{}d-{}.csv",
@@ -4425,9 +4499,9 @@ async fn admin_put_pay_settings(
 ) -> Response {
     let nb = req.notify_base_url.trim();
     if !nb.is_empty() {
-        let valid = reqwest::Url::parse(nb)
-            .ok()
-            .is_some_and(|u| (u.scheme() == "http" || u.scheme() == "https") && u.host_str().is_some());
+        let valid = reqwest::Url::parse(nb).ok().is_some_and(|u| {
+            (u.scheme() == "http" || u.scheme() == "https") && u.host_str().is_some()
+        });
         if !valid {
             return api_err(
                 StatusCode::BAD_REQUEST,
@@ -4589,7 +4663,7 @@ mod tests {
     use std::path::PathBuf;
 
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{Request, header};
     use chrono::{DateTime, TimeZone as _};
     use hexgate_db::Database;
     use tower::ServiceExt;
@@ -4651,9 +4725,8 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
-        let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() })
-        });
+        let parsed = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "_raw": String::from_utf8_lossy(&bytes).to_string() }));
         (status, parsed)
     }
 
@@ -4735,10 +4808,12 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(created["provider"], "epay");
-        assert!(created["pay_url"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("https://epay.example.com/submit.php"));
+        assert!(
+            created["pay_url"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("https://epay.example.com/submit.php")
+        );
 
         // 3. Unsupported server provider -> 503 Service Unavailable.
         state.config.write().payment.provider = "mystery_pay".into();
@@ -5051,8 +5126,7 @@ mod tests {
         .await
         .unwrap();
 
-        let tok_yest =
-            issue_user_token(&state.jwt_secret(), "u-exp-yest", "YestUser", 24).unwrap();
+        let tok_yest = issue_user_token(&state.jwt_secret(), "u-exp-yest", "YestUser", 24).unwrap();
         let (st2, res2) = send_json(&app, "GET", "/api/my/me", Some(&tok_yest), None).await;
         assert_eq!(st2, StatusCode::OK, "res2={res2}");
         assert_eq!(res2["data"]["is_expired"], true);
@@ -5108,8 +5182,7 @@ mod tests {
             .unwrap();
         }
 
-        let user_tok =
-            issue_user_token(&state.jwt_secret(), "u-shop-w21", "tester", 24).unwrap();
+        let user_tok = issue_user_token(&state.jwt_secret(), "u-shop-w21", "tester", 24).unwrap();
         let (st, resp) = send_json(&app, "GET", "/api/my/shop", Some(&user_tok), None).await;
         assert_eq!(st, StatusCode::OK, "GET /api/my/shop failed: {resp}");
 
@@ -5234,7 +5307,9 @@ mod tests {
             .method("POST")
             .uri("/api/public/pay/callback/xorpay")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from("aoid=a1&order_id=o1&pay_price=10.00&pay_time=2026-01-01+00:00:00&sign=bad"))
+            .body(Body::from(
+                "aoid=a1&order_id=o1&pay_price=10.00&pay_time=2026-01-01+00:00:00&sign=bad",
+            ))
             .unwrap();
         let xor_resp = app.clone().oneshot(xor_req).await.unwrap();
         assert_eq!(
@@ -5253,7 +5328,9 @@ mod tests {
             .method("POST")
             .uri("/api/public/pay/callback/xorpay")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from("aoid=a1&order_id=o1&pay_price=10.00&pay_time=2026-01-01+00:00:00&sign=bad"))
+            .body(Body::from(
+                "aoid=a1&order_id=o1&pay_price=10.00&pay_time=2026-01-01+00:00:00&sign=bad",
+            ))
             .unwrap();
         let xor_bad_resp = app.clone().oneshot(xor_bad_sig).await.unwrap();
         assert_eq!(xor_bad_resp.status(), StatusCode::BAD_REQUEST);
@@ -5402,7 +5479,10 @@ mod tests {
         )
         .await;
         assert_eq!(st_ready, StatusCode::OK, "ready={ready}");
-        assert!(ready["data"].get("reconciler").is_some(), "missing reconciler: {ready}");
+        assert!(
+            ready["data"].get("reconciler").is_some(),
+            "missing reconciler: {ready}"
+        );
 
         // P2-11: legacy flat string map settings update persists into economy_settings_v2.
         let (st_set, set_resp) = send_json(
@@ -5415,12 +5495,7 @@ mod tests {
         .await;
         assert_eq!(st_set, StatusCode::OK, "set_resp={set_resp}");
         assert_eq!(set_resp["data"]["unban_cost"], 222);
-        let reloaded = state
-            .services
-            .economy
-            .get_economy_settings()
-            .await
-            .unwrap();
+        let reloaded = state.services.economy.get_economy_settings().await.unwrap();
         assert_eq!(reloaded.unban_cost, 222);
 
         // P2-13: missing coupon toggle & missing shop item redeem return 404.
@@ -5562,7 +5637,10 @@ mod tests {
         .await;
         assert_eq!(st_ord_embedded, StatusCode::OK, "{ord_embedded}");
         assert!(
-            !ord_embedded["order_id"].as_str().unwrap_or_default().is_empty(),
+            !ord_embedded["order_id"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
             "expected created order_id: {ord_embedded}"
         );
     }

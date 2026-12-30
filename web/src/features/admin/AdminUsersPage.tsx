@@ -147,12 +147,13 @@ export function AdminUsersPage() {
     staleTime: 30_000,
   });
   const hexUsers = useMemo(() => hexUsersQuery.data ?? [], [hexUsersQuery.data]);
-  const disabledCount = useMemo(
-    () => hexUsers.filter((entry) => Boolean(entry.banned || entry.is_disabled)).length,
-    [hexUsers],
-  );
   const deletionGraceDays = settings.data?.userDeletionGraceDays;
   const items = users.data?.users ?? [];
+  const disabledCount = useMemo(() => {
+    const fromHex = hexUsers.filter((entry) => Boolean(entry.banned || entry.is_disabled)).length;
+    const fromPage = items.filter((entry) => Boolean(entry.isDisabled)).length;
+    return Math.max(fromHex, fromPage);
+  }, [hexUsers, items]);
   const totalCount = users.data?.totalCount ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 

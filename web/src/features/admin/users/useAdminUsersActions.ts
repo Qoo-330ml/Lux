@@ -5,7 +5,7 @@ import { api } from "../../../lib/api/client";
 import { queryKeys } from "../../../lib/api/query-keys";
 import type { AdminUser, AdminUserPermissionPreset } from "../../../lib/api/types";
 import type { CreateUserFormState } from "./CreateUserDrawer";
-import { formatHexBanReason, hexAdminUsersQueryKey, type HexAdminUserSummary } from "./hex-membership";
+import { hexAdminUsersQueryKey, resolveUserDisabledState, type HexAdminUserSummary } from "./hex-membership";
 import type { BatchPresetResultState, BatchStatusResultState } from "./UserBatchResultsPanel";
 
 type UseAdminUsersActionsOptions = {
@@ -206,11 +206,11 @@ export function useAdminUsersActions({
 
   async function confirmEnable(user: AdminUser, membership?: HexAdminUserSummary) {
     const displayName = user.displayName || user.usernameNormalized;
-    const hasReason = Boolean(membership?.banned);
+    const { isDisabled, hasReason, reasonText } = resolveUserDisabledState(user, membership);
     setOpenMenuId(null);
-    if (actionsDisabled || (!user.isDisabled && !hasReason)) return;
+    if (actionsDisabled || !isDisabled) return;
     const prompt = hasReason
-      ? `确定要启用账户“${displayName}”吗？启用后将清除「${formatHexBanReason(membership?.ban_reason, membership?.ban_message)}」限制并恢复登录。`
+      ? `确定要启用账户“${displayName}”吗？启用后将清除「${reasonText}」限制并恢复登录。`
       : `确定要启用账户“${displayName}”吗？账户将恢复登录。`;
     if (!(await confirm(prompt))) return;
     setActionError("");
