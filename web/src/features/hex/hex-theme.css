@@ -187,6 +187,10 @@
 
 /* Neutralize Lux bare form defaults inside Hexgate stages & Radix/SlidePanel portals so Tailwind Input/Select/Textarea classes win cleanly */
 @layer base {
+  :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"], [data-ui-slot="select-content"]) :where(*:not(input[type="checkbox"]):not(input[type="radio"])) {
+    border-color: var(--color-border);
+  }
+
   :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea, select) {
     width: auto;
     min-height: 0;
@@ -207,10 +211,6 @@
   font-size: 14px;
   line-height: 1.5;
   min-width: 0;
-}
-
-:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"], [data-ui-slot="select-content"]) * {
-  border-color: var(--color-border);
 }
 
 /* Portal page padding & grouped canvas inside LuxShell main area */

@@ -470,8 +470,11 @@ export default function FileManagerPage({
           )}
         </div>
         <div className="relative w-full sm:min-w-52 sm:flex-1">
-          <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
-          <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="筛选当前目录" className="pl-8" />
+          <Search
+            className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <Input value={query} onChange={event => setQuery(event.target.value)} placeholder="筛选当前目录" className="pl-9" />
         </div>
       </div>
 
