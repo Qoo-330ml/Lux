@@ -95,6 +95,7 @@ function AdminPluginsPageInner({
   const [hexUpdateMap, setHexUpdateMap] = useState<Record<string, { latestVersion: string; hasUpdate: boolean }>>({});
   const [pageNotice, setPageNotice] = useState<string | null>(null);
   const storeDialogCloseRef = useRef<HTMLButtonElement>(null);
+  const autoCheckedHexKeysRef = useRef<Set<string>>(new Set());
 
   const closeStoreDialog = useCallback(() => {
     setStoreDialogOpen(false);
@@ -222,6 +223,9 @@ function AdminPluginsPageInner({
         ""
       ).trim();
       const prevVersion = (data?.previous_version || targetPkg?.version || "").trim();
+      if (nextVersion) {
+        autoCheckedHexKeysRef.current.add(`${pluginId}@${nextVersion}`);
+      }
       setHexUpdateMap((current) => ({
         ...current,
         [pluginId]: {
@@ -261,6 +265,7 @@ function AdminPluginsPageInner({
         if (settled.status === "fulfilled") {
           const hasUpdate = Boolean(settled.value.has_update);
           if (hasUpdate) hexUpdateCount += 1;
+          autoCheckedHexKeysRef.current.add(`${pkg.id}@${(pkg.version || "").trim()}`);
           nextHexUpdates[pkg.id] = {
             latestVersion: (settled.value.latest_version || "").trim(),
             hasUpdate,
@@ -291,6 +296,45 @@ function AdminPluginsPageInner({
       }
     },
   });
+
+  useEffect(() => {
+    const packages = hexPackages.data?.packages ?? [];
+    const pending = packages.filter((pkg) => {
+      if (!pkg.installed || !pkg.can_upgrade) return false;
+      const key = `${pkg.id}@${(pkg.version || "").trim()}`;
+      return !autoCheckedHexKeysRef.current.has(key);
+    });
+    if (pending.length === 0) return;
+    for (const pkg of pending) {
+      autoCheckedHexKeysRef.current.add(`${pkg.id}@${(pkg.version || "").trim()}`);
+    }
+    let cancelled = false;
+    void Promise.allSettled(pending.map((pkg) => api.checkAdminHexPluginUpdate(pkg.id))).then((results) => {
+      if (cancelled) return;
+      const updates: Record<string, { latestVersion: string; hasUpdate: boolean }> = {};
+      let hasAny = false;
+      for (let index = 0; index < results.length; index += 1) {
+        const pkg = pending[index];
+        const settled = results[index];
+        if (!pkg || !settled) continue;
+        if (settled.status === "fulfilled") {
+          hasAny = true;
+          updates[pkg.id] = {
+            latestVersion: (settled.value.latest_version || "").trim(),
+            hasUpdate: Boolean(settled.value.has_update),
+          };
+        } else {
+          autoCheckedHexKeysRef.current.delete(`${pkg.id}@${(pkg.version || "").trim()}`);
+        }
+      }
+      if (hasAny) {
+        setHexUpdateMap((current) => ({ ...current, ...updates }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hexPackages.data]);
 
   useEffect(() => {
     if (store.data?.urls && (!storeDialogOpen || !storeUrlsDirty)) setStoreUrls(store.data.urls);

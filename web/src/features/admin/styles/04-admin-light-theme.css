@@ -96,13 +96,17 @@ html[data-lux-theme="light"] .lux-admin-plugin-card { border: 0; box-shadow: 0 1
 
 html[data-lux-theme="light"] .lux-admin-plugin-category { border-color: color-mix(in srgb, var(--lux-accent) 24%, transparent); color: color-mix(in srgb, var(--lux-accent) 70%, #000); background: color-mix(in srgb, var(--lux-accent) 10%, transparent); }
 
-html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-installed { color: var(--lux-text); background: rgba(28,28,34,.1); box-shadow: 0 4px 12px rgba(0,0,0,.06); }
+html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-installed { color: var(--lux-muted); background: rgba(28,28,34,.07); box-shadow: none; }
 
 html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-install { border-color: var(--lux-hairline); color: var(--lux-text); background: var(--lux-surface-tint); }
 
 html[data-lux-theme="light"] .lux-admin-plugin-install-status.is-install:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); }
 
 html[data-lux-theme="light"] .lux-admin-plugin-config-button:hover { border-color: var(--lux-hairline); color: var(--lux-text); background: var(--lux-surface-hover); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-config-button.is-primary { border-color: var(--lux-hairline); color: var(--lux-text); background: var(--lux-surface-tint); }
+
+html[data-lux-theme="light"] .lux-admin-plugin-config-button.is-primary:hover { border-color: var(--lux-line); background: var(--lux-surface-hover); }
 
 html[data-lux-theme="light"] .lux-admin-plugin-dialog { border-color: var(--lux-glass-border); color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: 0 24px 72px rgba(0,0,0,.18); }
 

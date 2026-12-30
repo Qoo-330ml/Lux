@@ -447,5 +447,81 @@ describe("Unified AdminPluginsPage (Lux + Hexgate)", () => {
     const updatedCard = container.querySelector<HTMLElement>('[data-plugin-id="dian115"]');
     expect(updatedCard?.textContent).toContain("v0.2.2");
     expect(updatedCard?.textContent).not.toContain("最新 v0.2.2");
+    expect(updatedCard?.querySelector('button[aria-label="更新插件 颠影 115"]')).toBeNull();
+  });
+
+  it("hides the Hexgate upgrade button when already on latest version and reveals it automatically when an update exists", async () => {
+    hexPackages = [
+      ...hexPackages,
+      makeHexPkg({
+        id: "hdhaven",
+        display_name: "栖影 HDHaven",
+        category: "source",
+        source: "external",
+        builtin: false,
+        installed: true,
+        enabled: true,
+        configured: true,
+        running: true,
+        status: "ready",
+        removable: true,
+        can_upgrade: true,
+        version: "0.3.0",
+        instance_count: 1,
+      }),
+      makeHexPkg({
+        id: "dian115",
+        display_name: "颠影 115",
+        category: "source",
+        source: "external",
+        builtin: false,
+        installed: true,
+        enabled: true,
+        configured: true,
+        running: true,
+        status: "ready",
+        removable: true,
+        can_upgrade: true,
+        version: "0.2.2",
+        instance_count: 1,
+      }),
+    ];
+
+    vi.spyOn(api, "checkAdminHexPluginUpdate").mockImplementation(async (pluginId) => {
+      if (pluginId === "hdhaven") {
+        return {
+          plugin_id: "hdhaven",
+          current_version: "0.3.0",
+          latest_version: "0.3.0",
+          has_update: false,
+        };
+      }
+      return {
+        plugin_id: "dian115",
+        current_version: "0.2.2",
+        latest_version: "0.3.0",
+        has_update: true,
+      };
+    });
+
+    await renderPage();
+
+    const installedTab = container.querySelector<HTMLButtonElement>('[aria-pressed="false"]');
+    await act(async () => {
+      installedTab?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const hdhavenCard = container.querySelector<HTMLElement>('[data-plugin-id="hdhaven"]');
+    expect(hdhavenCard?.textContent).toContain("v0.3.0");
+    expect(hdhavenCard?.querySelector('button[aria-label="更新插件 栖影 HDHaven"]')).toBeNull();
+
+    const dianCard = container.querySelector<HTMLElement>('[data-plugin-id="dian115"]');
+    const dianUpgradeBtn = dianCard?.querySelector<HTMLButtonElement>('button[aria-label="更新插件 颠影 115"]');
+    expect(dianUpgradeBtn).not.toBeNull();
+    expect(dianUpgradeBtn?.textContent).toContain("更新至 v0.3.0");
   });
 });

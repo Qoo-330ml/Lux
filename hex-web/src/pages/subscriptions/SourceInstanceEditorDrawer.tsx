@@ -14,6 +14,7 @@ import SlidePanel from "@/components/SlidePanel"
 import PluginAuthModal from "@/components/PluginAuthModal"
 import PluginSchemaForm from "@/components/PluginSchemaForm"
 import { JoinedTGChannelsDialog, type JoinedTGChannel } from "./SourceAuxDialogs"
+import SourceMultiAccountSection from "./SourceMultiAccountSection"
 import {
   groupPluginConfigFields,
   hasOAuthFlowAuth,
@@ -58,8 +59,12 @@ export default function SourceInstanceEditorDrawer({
   const [hasPassword, setHasPassword] = useState(false)
   const [hasPasskey, setHasPasskey] = useState(false)
   const [autoRSSURL, setAutoRSSURL] = useState("")
+  const [legacyUsername, setLegacyUsername] = useState("")
   const [discoveringFormRSS, setDiscoveringFormRSS] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [activeInstanceId, setActiveInstanceId] = useState("")
+  const [accountsRefreshNonce, setAccountsRefreshNonce] = useState(0)
+  const [accountSubDialogOpen, setAccountSubDialogOpen] = useState(false)
 
   const [authModalFlow, setAuthModalFlow] = useState<PluginAuthFlowSpec | null>(null)
   const [oauthAccountLabel, setOAuthAccountLabel] = useState("")
@@ -71,9 +76,14 @@ export default function SourceInstanceEditorDrawer({
     () => selectedPlugin?.manifest.auth_flows?.find(f => f.kind === "oauth") ?? null,
     [selectedPlugin],
   )
+  const supportsMultiAccount = useMemo(() => {
+    const actions = selectedPlugin?.manifest.actions || []
+    return actions.some(a => a.id === "add_account") && actions.some(a => a.id === "remove_account")
+  }, [selectedPlugin])
 
   useEffect(() => {
     if (!draft) return
+    setActiveInstanceId(draft.editingId)
     setName(draft.name)
     setEnabled(draft.enabled)
     setUseProxy(Boolean(draft.useProxy))
@@ -84,7 +94,10 @@ export default function SourceInstanceEditorDrawer({
     setHasPassword(draft.hasPassword)
     setHasPasskey(draft.hasPasskey)
     setAutoRSSURL(draft.autoRSSURL)
+    setLegacyUsername(draft.legacyUsername || "")
     setAuthModalFlow(null)
+    setAccountSubDialogOpen(false)
+    setAccountsRefreshNonce(0)
     const labelKey =
       draft.plugin?.manifest.auth_flows?.find(f => f.kind === "oauth")?.account_label_field ||
       "channel_account_label"
@@ -146,43 +159,88 @@ export default function SourceInstanceEditorDrawer({
       ? oauthAccountLabel
       : activeOAuthChannelOption?.label || activeOAuthChannel || "已授权"
 
+  const buildInstancePayload = (targetId: string) => {
+    if (!selectedPlugin) return null
+    const extra: Record<string, unknown> = {}
+    const payload: Record<string, unknown> = {
+      id: targetId || undefined,
+      name: name.trim(),
+      category: "source",
+      type: selectedPlugin.id,
+      enabled,
+      use_proxy: useProxy,
+      host_policy: {
+        min_interval_sec: Number(minInterval) || 1.5,
+        jitter_ratio: Number(jitterRatio) || 0.2,
+        max_concurrent: 2,
+      },
+      extra,
+    }
+    for (const f of selectedPlugin.manifest.config_schema?.fields || []) {
+      const v = fieldValues[f.key]
+      if (TOP_LEVEL_FIELDS.has(f.key)) {
+        if (f.type === "password" && v === "") continue
+        payload[f.key] = v
+      } else {
+        extra[f.key] = f.type === "number" ? Number(v) || 0 : v
+      }
+    }
+    if (!("username" in payload) && legacyUsername) {
+      payload.username = legacyUsername
+    }
+    return payload
+  }
+
+  const ensureInstanceSaved = async (): Promise<string | null> => {
+    if (activeInstanceId) return activeInstanceId
+    if (!selectedPlugin) return null
+    if (!name.trim()) {
+      toast({ variant: "error", text: "请先填写实例名称" })
+      return null
+    }
+    const payload = buildInstancePayload("")
+    if (!payload) return null
+    setSaving(true)
+    try {
+      const res = await apiFetch(`/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+      const savedJson = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(savedJson.error || "自动创建实例失败")
+      }
+      const createdId = String(savedJson?.id || savedJson?.instance?.id || "").trim()
+      if (!createdId) {
+        throw new Error("创建实例成功但未返回实例 ID")
+      }
+      setActiveInstanceId(createdId)
+      await onSaved()
+      return createdId
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "创建实例失败") })
+      return null
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const saveInstance = async () => {
     if (!selectedPlugin) return
     if (!name.trim()) {
       toast({ variant: "error", text: "实例名称不能为空" })
       return
     }
+    const targetId = activeInstanceId || editingId
+    const payload = buildInstancePayload(targetId)
+    if (!payload) return
     setSaving(true)
     try {
-      const extra: Record<string, unknown> = {}
-      const payload: Record<string, unknown> = {
-        id: editingId || undefined,
-        name: name.trim(),
-        category: "source",
-        type: selectedPlugin.id,
-        enabled,
-        use_proxy: useProxy,
-        host_policy: {
-          min_interval_sec: Number(minInterval) || 1.5,
-          jitter_ratio: Number(jitterRatio) || 0.2,
-          max_concurrent: 2,
-        },
-        extra,
-      }
-      for (const f of selectedPlugin.manifest.config_schema?.fields || []) {
-        const v = fieldValues[f.key]
-        if (TOP_LEVEL_FIELDS.has(f.key)) {
-          if (f.type === "password" && v === "") continue
-          payload[f.key] = v
-        } else {
-          extra[f.key] = f.type === "number" ? Number(v) || 0 : v
-        }
-      }
-      const endpoint = editingId
-        ? `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances/${encodeURIComponent(editingId)}`
+      const endpoint = targetId
+        ? `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances/${encodeURIComponent(targetId)}`
         : `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances`
       const res = await apiFetch(endpoint, {
-        method: editingId ? "PUT" : "POST",
+        method: targetId ? "PUT" : "POST",
         body: JSON.stringify(payload),
       })
       const savedJson = await res.json().catch(() => ({}))
@@ -207,12 +265,13 @@ export default function SourceInstanceEditorDrawer({
   }
 
   const deleteInstance = async () => {
-    if (!editingId || !selectedPlugin) return
-    const label = name || editingId
+    const targetId = activeInstanceId || editingId
+    if (!targetId || !selectedPlugin) return
+    const label = name || targetId
     if (!window.confirm(`确定删除资源源「${label}」吗？`)) return
     try {
       const res = await apiFetch(
-        `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances/${encodeURIComponent(editingId)}`,
+        `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances/${encodeURIComponent(targetId)}`,
         { method: "DELETE" },
       )
       if (!res.ok) throw new Error("删除失败")
@@ -451,10 +510,10 @@ export default function SourceInstanceEditorDrawer({
       <SlidePanel
         open={open}
         onClose={() => {
-          if (authModalFlow || channelPickerOpen) return
+          if (authModalFlow || channelPickerOpen || accountSubDialogOpen) return
           onClose()
         }}
-        title={editingId ? `编辑：${name || "资源源"}` : `新增 ${selectedPlugin?.manifest.display_name || "资源源"}`}
+        title={activeInstanceId ? `编辑：${name || "资源源"}` : `新增 ${selectedPlugin?.manifest.display_name || "资源源"}`}
         description="所有凭据仅保存在本机配置中"
         width="576px"
       >
@@ -485,8 +544,64 @@ export default function SourceInstanceEditorDrawer({
             <Switch checked={useProxy} onCheckedChange={setUseProxy} />
           </label>
 
-          {/* Generic Plugin OAuth Login Card (Manifest-driven) */}
-          {oauthFlow && (
+          {/* Multi-Account Cards & Popup Login (Manifest-driven: add_account + remove_account) */}
+          {supportsMultiAccount && selectedPlugin ? (
+            <SourceMultiAccountSection
+              plugin={selectedPlugin}
+              instanceId={activeInstanceId}
+              oauthFlow={oauthFlow}
+              refreshNonce={accountsRefreshNonce}
+              onEnsureInstance={ensureInstanceSaved}
+              onOpenOAuth={targetId => {
+                if (targetId && targetId !== activeInstanceId) {
+                  setActiveInstanceId(targetId)
+                }
+                if (oauthFlow) {
+                  openAuthWizard(oauthFlow)
+                }
+              }}
+              onConfigPatched={patch => {
+                if ("username" in patch) {
+                  setLegacyUsername(typeof patch.username === "string" ? patch.username : "")
+                }
+                const extraPatch =
+                  patch.extra && typeof patch.extra === "object"
+                    ? (patch.extra as Record<string, unknown>)
+                    : null
+                if (extraPatch) {
+                  const knownFieldKeys = new Set(
+                    (selectedPlugin.manifest.config_schema?.fields || []).map(f => f.key),
+                  )
+                  const labelKey = oauthFlow?.account_label_field || "oauth_account_label"
+                  setFieldValues(prev => {
+                    const next = { ...prev }
+                    for (const [k, v] of Object.entries(extraPatch)) {
+                      if (!knownFieldKeys.has(k)) continue
+                      if (v === "__CLEAR__" || v === null || v === undefined) {
+                        next[k] = ""
+                      } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+                        next[k] = v
+                      }
+                    }
+                    return next
+                  })
+                  if (labelKey in extraPatch) {
+                    const rawLbl = extraPatch[labelKey]
+                    setOAuthAccountLabel(
+                      rawLbl === "__CLEAR__" || rawLbl === null || rawLbl === undefined
+                        ? ""
+                        : String(rawLbl).trim(),
+                    )
+                  }
+                }
+              }}
+              onAccountsChanged={() => {
+                void onSaved()
+              }}
+              onSubDialogOpenChange={setAccountSubDialogOpen}
+            />
+          ) : oauthFlow ? (
+            /* Generic Plugin OAuth Login Card (Single-account Manifest-driven) */
             <div className="space-y-2.5 rounded-xl border border-border/80 bg-muted/25 p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium text-foreground">
@@ -545,13 +660,13 @@ export default function SourceInstanceEditorDrawer({
                 </Button>
               </div>
             </div>
-          )}
+          ) : null}
 
           {/* Structured SettingsSchema (Phase 6) or Legacy Primary Plugin Fields */}
           {selectedPlugin?.manifest.settings_schema && selectedPlugin.manifest.settings_schema.sections.length > 0 ? (
             <PluginSchemaForm
               pluginId={selectedPlugin.id}
-              instanceId={editingId || undefined}
+              instanceId={activeInstanceId || undefined}
               schema={selectedPlugin.manifest.settings_schema}
               values={fieldValues}
               savedSecretKeys={[
@@ -706,7 +821,7 @@ export default function SourceInstanceEditorDrawer({
 
           {/* Drawer Action Footer */}
           <div className="flex items-center justify-between gap-2 border-t border-border pt-3">
-            {editingId && selectedPlugin ? (
+            {activeInstanceId && selectedPlugin ? (
               <Button
                 type="button"
                 variant="ghost"
@@ -738,9 +853,10 @@ export default function SourceInstanceEditorDrawer({
         pluginId={selectedPlugin?.id || ""}
         flow={authModalFlow}
         startParams={(() => {
+          const targetId = activeInstanceId || editingId || ""
           if (authModalFlow?.kind === "oauth") {
             const params: Record<string, unknown> = {
-              instance_id: editingId || "",
+              instance_id: targetId,
               callback_origin: window.location.origin,
               use_proxy: useProxy,
             }
@@ -750,7 +866,7 @@ export default function SourceInstanceEditorDrawer({
             return params
           }
           return {
-            instance_id: editingId || "",
+            instance_id: targetId,
             api_id: Number(fieldValues.api_id) || 0,
             api_hash: String(fieldValues.api_hash ?? "").trim(),
             proxy_url: String(fieldValues.proxy_url ?? "").trim(),
@@ -759,6 +875,7 @@ export default function SourceInstanceEditorDrawer({
         })()}
         onClose={() => setAuthModalFlow(null)}
         onCompleted={result => {
+          const targetId = activeInstanceId || editingId
           if (authModalFlow?.kind === "oauth") {
             const account = String(result.account || result.nickname || result.username || "").trim()
             const persistExtra =
@@ -788,13 +905,14 @@ export default function SourceInstanceEditorDrawer({
             if (account) {
               setOAuthAccountLabel(account)
             }
-            if (editingId) {
+            if (targetId) {
+              setAccountsRefreshNonce(n => n + 1)
               void onSaved()
             }
             const pluginLabel = selectedPlugin?.manifest.display_name || selectedPlugin?.id || "插件"
             toast({
               variant: "success",
-              text: editingId
+              text: targetId
                 ? `${pluginLabel} 授权成功（${account || "已授权"}），授权信息已自动保存`
                 : `${pluginLabel} 授权成功（${account || "已授权"}），点击底部「保存实例」即可生效`,
             })

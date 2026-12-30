@@ -69,6 +69,13 @@ export function HexPluginCard({
   const isExternal = pkg.source === "external" || pkg.source === "override";
   const editionBadge = pluginEditionBadge(pkg.compatible_editions?.length ? pkg.compatible_editions : ["lux-hexgate"]);
   const canUninstall = pkg.removable === true && (!isBuiltin || pkg.source === "override");
+  const currentVersion = (pkg.version || "").trim();
+  const latestVersion = (updateInfo?.latestVersion || "").trim();
+  const hasAvailableUpdate = Boolean(
+    pkg.can_upgrade &&
+      updateInfo?.hasUpdate &&
+      (!latestVersion || !currentVersion || latestVersion !== currentVersion),
+  );
   const configRoute = hexPluginConfigRoute(pkg);
 
   const closeUninstallDialog = useCallback(() => {
@@ -103,62 +110,29 @@ export function HexPluginCard({
     : pkg.enabled
       ? "已启用"
       : "已禁用";
+  const showUpdateAction = pkg.installed && (hasAvailableUpdate || upgrading);
+  const showUninstallAction = installedManagement && pkg.installed && canUninstall;
+  const showFooter = pkg.installed;
 
   return (
     <article className="lux-admin-plugin-card" data-plugin-origin="hex" data-plugin-id={pkg.id}>
-      <div className="lux-admin-plugin-icon" aria-hidden="true">
-        <HexCategoryIcon category={pkg.category} />
-      </div>
-      <div className="lux-admin-plugin-content">
-        <div className="lux-admin-plugin-heading-line">
-          <h2>{displayName}</h2>
-          <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
+      <header className="lux-admin-plugin-header">
+        <div className="lux-admin-plugin-identity">
+          <div className="lux-admin-plugin-icon" aria-hidden="true">
+            <HexCategoryIcon category={pkg.category} />
+          </div>
+          <div className="lux-admin-plugin-heading-line">
+            <h2 title={displayName}>{displayName}</h2>
             <span className="lux-admin-plugin-version">
               {pkg.version ? `v${pkg.version}` : "版本未知"}
               {updateInfo?.hasUpdate && updateInfo.latestVersion && updateInfo.latestVersion !== pkg.version
                 ? ` · 最新 v${updateInfo.latestVersion}`
                 : ""}
             </span>
-            <span className="lux-admin-plugin-category">{hexPluginCategoryLabel(pkg.category)}</span>
-            <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>
-              {editionBadge.label}
-            </span>
-            {isBuiltin ? <span className="lux-admin-plugin-builtin-badge">内置</span> : null}
-            {isExternal ? (
-              <span className="lux-admin-plugin-api-badge">
-                {pkg.source === "override" ? "外置覆盖" : "外置"}
-              </span>
-            ) : null}
-            {pkg.installed && !pkg.configured ? (
-              <span className="lux-admin-plugin-pending-badge">待配置</span>
-            ) : null}
-            {pkg.installed && pkg.configured ? (
-              <span className="lux-admin-plugin-config-count">已配置 {pkg.instance_count} 项</span>
-            ) : null}
           </div>
         </div>
-        <p title={pkg.description}>{pkg.description || `管理 ${displayName} 连接与实例配置。`}</p>
-      </div>
-      <div className="lux-admin-plugin-actions">
-        {installedManagement && pkg.installed ? (
-          <>
-            {pkg.can_upgrade ? (
-              <LuxButton
-                tone="secondary"
-                className="lux-admin-plugin-update-button"
-                type="button"
-                aria-label={`更新插件 ${displayName}`}
-                disabled={upgrading || uninstalling}
-                onClick={onUpgrade}
-              >
-                <RefreshCw size={14} />{" "}
-                {upgrading
-                  ? "更新中…"
-                  : updateInfo?.hasUpdate && updateInfo.latestVersion
-                    ? `更新至 v${updateInfo.latestVersion}`
-                    : "更新插件"}
-              </LuxButton>
-            ) : null}
+        <div className="lux-admin-plugin-header-control">
+          {installedManagement && pkg.installed ? (
             <button
               className={`lux-admin-plugin-enable-switch${pkg.enabled ? " is-enabled" : ""}`}
               type="button"
@@ -176,7 +150,54 @@ export function HexPluginCard({
               <span className="lux-admin-plugin-enable-switch-track" aria-hidden="true"><span /></span>
               <span>{switchLabel}</span>
             </button>
-            {canUninstall ? (
+          ) : pkg.installed ? (
+            <span
+              className="lux-admin-plugin-install-status is-installed"
+              role="status"
+              aria-label={isBuiltin ? "插件状态：内置" : "插件状态：已安装"}
+            >
+              <CheckCircle2 size={14} /> {isBuiltin ? "内置" : "已安装"}
+            </span>
+          ) : (
+            <button
+              className="lux-admin-plugin-install-status is-install"
+              type="button"
+              aria-label={`安装 ${displayName}`}
+              disabled={installing}
+              onClick={onInstall}
+            >
+              <Download size={14} /> {installing ? "安装中…" : "安装"}
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="lux-admin-plugin-content">
+        <p title={pkg.description}>{pkg.description || `管理 ${displayName} 连接与实例配置。`}</p>
+        <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
+          <span className="lux-admin-plugin-category">{hexPluginCategoryLabel(pkg.category)}</span>
+          <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>
+            {editionBadge.label}
+          </span>
+          {isBuiltin ? <span className="lux-admin-plugin-builtin-badge">内置</span> : null}
+          {isExternal ? (
+            <span className="lux-admin-plugin-api-badge">
+              {pkg.source === "override" ? "外置覆盖" : "外置"}
+            </span>
+          ) : null}
+          {pkg.installed && !pkg.configured ? (
+            <span className="lux-admin-plugin-pending-badge">待配置</span>
+          ) : null}
+          {pkg.installed && pkg.configured ? (
+            <span className="lux-admin-plugin-config-count">已配置 {pkg.instance_count} 项</span>
+          ) : null}
+        </div>
+      </div>
+
+      {showFooter ? (
+        <footer className="lux-admin-plugin-actions">
+          {showUninstallAction ? (
+            <div className="lux-admin-plugin-actions-secondary">
               <button
                 ref={uninstallTriggerRef}
                 className="lux-admin-plugin-uninstall-button"
@@ -187,38 +208,37 @@ export function HexPluginCard({
               >
                 <Trash2 size={14} /> {pkg.has_builtin_fallback ? "回退" : "卸载"}
               </button>
+            </div>
+          ) : null}
+          <div className="lux-admin-plugin-actions-primary">
+            {showUpdateAction ? (
+              <LuxButton
+                tone="secondary"
+                className="lux-admin-plugin-update-button"
+                type="button"
+                aria-label={`更新插件 ${displayName}`}
+                disabled={upgrading || uninstalling}
+                onClick={onUpgrade}
+              >
+                <RefreshCw size={14} />{" "}
+                {upgrading
+                  ? "更新中…"
+                  : updateInfo?.latestVersion
+                    ? `更新至 v${updateInfo.latestVersion}`
+                    : "更新插件"}
+              </LuxButton>
             ) : null}
-          </>
-        ) : pkg.installed ? (
-          <span
-            className="lux-admin-plugin-install-status is-installed"
-            role="status"
-            aria-label={isBuiltin ? "插件状态：内置" : "插件状态：已安装"}
-          >
-            <CheckCircle2 size={15} /> {isBuiltin ? "内置" : "已安装"}
-          </span>
-        ) : (
-          <button
-            className="lux-admin-plugin-install-status is-install"
-            type="button"
-            aria-label={`安装 ${displayName}`}
-            disabled={installing}
-            onClick={onInstall}
-          >
-            <Download size={15} /> {installing ? "安装中…" : "安装"}
-          </button>
-        )}
-        {pkg.installed ? (
-          <button
-            className="lux-admin-plugin-config-button"
-            type="button"
-            aria-label={`配置 ${displayName}`}
-            onClick={() => onConfigure(configRoute)}
-          >
-            <Settings2 size={15} /> 配置
-          </button>
-        ) : null}
-      </div>
+            <button
+              className="lux-admin-plugin-config-button is-primary"
+              type="button"
+              aria-label={`配置 ${displayName}`}
+              onClick={() => onConfigure(configRoute)}
+            >
+              <Settings2 size={14} /> 配置
+            </button>
+          </div>
+        </footer>
+      ) : null}
 
       {canUninstall && uninstallDialogOpen && portalTarget ? createPortal(
         <div

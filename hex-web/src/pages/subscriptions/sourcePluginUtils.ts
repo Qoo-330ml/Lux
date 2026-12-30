@@ -25,6 +25,7 @@ export type SourceEditorDraft = {
   hasPassword: boolean
   hasPasskey: boolean
   autoRSSURL: string
+  legacyUsername?: string
 }
 
 export const TOP_LEVEL_FIELDS = new Set([
@@ -402,6 +403,7 @@ export function buildEditDraft(inst: PluginInstance, plugins: PluginDescriptor[]
     hasPassword: Boolean(inst.password),
     hasPasskey: Boolean(getExtraString(inst, "passkey")),
     autoRSSURL: getExtraString(inst, "auto_rss_url"),
+    legacyUsername: inst.username || "",
   }
 }
 

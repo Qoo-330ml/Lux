@@ -321,7 +321,7 @@ describe("AdminPluginsPage plugin cards", () => {
     }
   });
 
-  it("lays out plugin cards two per row on desktop", async () => {
+  it("lays out plugin cards two per row on desktop with a 3-zone header/body/footer structure", async () => {
     vi.mocked(api.adminPlugins).mockResolvedValue({
       plugins: [configuredPlugin, { ...configuredPlugin, id: "org.lux.utility", name: "工具插件" }],
       total: 2,
@@ -332,9 +332,10 @@ describe("AdminPluginsPage plugin cards", () => {
     expect(grid).toBeTruthy();
     expect(grid?.querySelectorAll(":scope > .lux-admin-plugin-card")).toHaveLength(2);
     expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/s);
-    expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-card\s*\{[^}]*align-items:\s*center;/s);
-    expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-heading-line\s*\{[^}]*align-items:\s*baseline;/s);
-    expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-actions\s*\{[^}]*justify-content:\s*center;/s);
+    expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-card\s*\{[^}]*flex-direction:\s*column;/s);
+    expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-header\s*\{[^}]*justify-content:\s*space-between;/s);
+    expect(pluginLibraryCss).toMatch(/\.lux-admin-plugin-actions\s*\{[^}]*justify-content:\s*space-between;/s);
+    expect(pluginLibraryCss).not.toMatch(/align-self:\s*flex-end;/);
   });
 
   it("keeps plugin rows aligned when the responsive layout becomes one column", () => {
