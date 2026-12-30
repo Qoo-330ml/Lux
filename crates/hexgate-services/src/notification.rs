@@ -17,7 +17,7 @@ use hexgate_core::config::{
     WeChatWorkAppNotificationConfig, WebhookNotificationConfig,
 };
 use hexgate_core::hexlog::redact_sensitive_share_secrets;
-use hexgate_core::{HexError, Result};
+use hexgate_core::{HexError, HostNotificationBridge, HostNotificationEvent, Result};
 use hexgate_db::{AnomalyThrottleDecision, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -189,6 +189,7 @@ pub struct NotificationService {
     store: Arc<RwLock<Option<Store>>>,
     channels: Arc<RwLock<Vec<NotificationChannel>>>,
     go_config: Arc<RwLock<Option<GoNotificationConfig>>>,
+    host_notifications: Arc<RwLock<Option<Arc<dyn HostNotificationBridge>>>>,
     serverchan_host_override: Arc<RwLock<Option<String>>>,
     telegram_api_base_override: Arc<RwLock<Option<String>>>,
 }
@@ -224,6 +225,7 @@ impl NotificationService {
             store: Arc::new(RwLock::new(None)),
             channels: Arc::new(RwLock::new(Vec::new())),
             go_config: Arc::new(RwLock::new(None)),
+            host_notifications: Arc::new(RwLock::new(None)),
             serverchan_host_override: Arc::new(RwLock::new(None)),
             telegram_api_base_override: Arc::new(RwLock::new(None)),
         }
@@ -299,6 +301,45 @@ impl NotificationService {
         if let Ok(mut g) = self.go_config.write() {
             *g = Some(cfg);
         }
+    }
+
+    pub fn set_host_notifications(&self, bridge: Option<Arc<dyn HostNotificationBridge>>) {
+        if let Ok(mut g) = self.host_notifications.write() {
+            *g = bridge;
+        }
+    }
+
+    pub fn host_notifications(&self) -> Option<Arc<dyn HostNotificationBridge>> {
+        self.host_notifications.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Dispatches a notification through the host bridge (Lux unified plugin notifiers) when
+    /// running embedded. Returns `None` in standalone mode so callers fall back to legacy channels.
+    pub async fn send_host_notification(
+        &self,
+        event_name: Option<&str>,
+        msg: &RichNotificationMessage,
+        dedupe_key: Option<String>,
+    ) -> Option<Result<usize>> {
+        let bridge = self.host_notifications()?;
+        let mut safe = sanitize_rich_message(msg);
+        if safe.title.is_empty() {
+            safe.title = "Lux 通知".into();
+        }
+        if safe.content.is_empty() {
+            safe.content = safe.title.clone();
+        }
+        let image_url = (!safe.image.trim().is_empty()).then(|| safe.image.trim().to_owned());
+        let detail_url = (!safe.link.trim().is_empty()).then(|| safe.link.trim().to_owned());
+        let event = HostNotificationEvent {
+            source_event: event_name.unwrap_or("system").trim().to_owned(),
+            title: safe.title,
+            content: safe.content,
+            image_url,
+            detail_url,
+            dedupe_key,
+        };
+        Some(bridge.dispatch_notification(event).await)
     }
 
     /// Override ServerChan³ base URL (e.g. `http://127.0.0.1:PORT`) for local integration tests.
@@ -649,6 +690,13 @@ impl NotificationService {
     /// Dispatch a [`RichNotificationPayload`] across all channels and/or `GoNotificationConfig`
     /// attached to this `NotificationService`.
     pub async fn send_rich_notification(&self, payload: &RichNotificationPayload) -> Result<usize> {
+        let rich_msg = RichNotificationMessage::from(payload);
+        if let Some(res) = self
+            .send_host_notification(payload.event_type.as_deref(), &rich_msg, None)
+            .await
+        {
+            return res;
+        }
         let channels = self.channels.read().map(|g| g.clone()).unwrap_or_default();
         let go_cfg = self.go_config.read().ok().and_then(|g| g.clone());
 

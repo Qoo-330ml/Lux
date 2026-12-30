@@ -132,7 +132,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/debug/115/clear", post(clear_debug_115))
         .route("/api/ip/{ip}", get(lookup_ip))
         .route(
-            "/api/wechatwork/callback/{index}",
+            "/api/wechatwork/callback/{target}",
             get(wechatwork_callback_get).post(wechatwork_callback_post),
         )
         .route("/api/shortcut/search", get(shortcut_search))
@@ -4869,6 +4869,40 @@ fn wecom_apps_changed(old_cfg: &HexgateConfig, new_cfg: &HexgateConfig) -> bool 
     normalize(old_cfg) != normalize(new_cfg)
 }
 
+fn host_wecom_app_to_config(
+    app: hexgate_core::HostWecomAppConfig,
+) -> WeChatWorkAppNotificationConfig {
+    let mut extra = std::collections::BTreeMap::new();
+    let admin_users = app.admin_users.trim().to_owned();
+    let to_user = app.to_user.trim();
+    if admin_users.is_empty() && !to_user.is_empty() && !to_user.eq_ignore_ascii_case("@all") {
+        extra.insert(
+            "touser".to_owned(),
+            serde_yaml_ng::Value::String(to_user.to_owned()),
+        );
+    }
+    WeChatWorkAppNotificationConfig {
+        name: app.name,
+        enabled: app.enabled,
+        corp_id: app.corp_id,
+        agent_id: app.agent_id,
+        secret: app.secret,
+        proxy_url: app.proxy_url,
+        token: app.token,
+        encoding_aes_key: app.encoding_aes_key,
+        admin_users,
+        extra,
+    }
+}
+
+pub(crate) async fn sync_wecom_menu_for_host_app_inner(
+    state: &AppState,
+    app: hexgate_core::HostWecomAppConfig,
+) -> std::result::Result<(), String> {
+    let cfg = host_wecom_app_to_config(app);
+    sync_wecom_menu_for_app(state, &cfg).await
+}
+
 async fn sync_wecom_menu_for_app(
     state: &AppState,
     app: &WeChatWorkAppNotificationConfig,
@@ -4883,13 +4917,26 @@ async fn sync_wecom_menu_for_app(
 }
 
 async fn sync_wecom_menus(state: &AppState, cfg: &HexgateConfig, force: bool) -> Value {
+    let host_apps = if let Some(bridge) = state.host_notifications() {
+        bridge.list_wecom_apps().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let all_apps: Vec<WeChatWorkAppNotificationConfig> = cfg
+        .notification
+        .wechat_work_apps
+        .iter()
+        .cloned()
+        .chain(host_apps.into_iter().map(host_wecom_app_to_config))
+        .collect();
+
     let cache = WECOM_MENU_SYNCED_HASH.get_or_init(|| Mutex::new(HashMap::new()));
     let mut pending: Vec<(usize, WeChatWorkAppNotificationConfig, String, String)> = Vec::new();
     let mut active_keys = HashSet::new();
     let mut seen_pending = HashSet::new();
 
     if let Ok(mut guard) = cache.lock() {
-        for (idx, app) in cfg.notification.wechat_work_apps.iter().enumerate() {
+        for (idx, app) in all_apps.iter().enumerate() {
             if !app.enabled
                 || app.corp_id.trim().is_empty()
                 || app.secret.trim().is_empty()
@@ -4973,6 +5020,8 @@ async fn sync_wecom_menus(state: &AppState, cfg: &HexgateConfig, force: bool) ->
 struct SyncWeComMenuReq {
     #[serde(default)]
     index: Option<usize>,
+    #[serde(default)]
+    destination_id: Option<String>,
 }
 
 async fn sync_wecom_menu_handler(
@@ -4981,6 +5030,31 @@ async fn sync_wecom_menu_handler(
     body: Option<Json<SyncWeComMenuReq>>,
 ) -> Response {
     let cfg = state.config_snapshot();
+    if let Some(Json(ref req)) = body
+        && let Some(dest_id) = req
+            .destination_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let Some(bridge) = state.host_notifications() else {
+            return api_err(StatusCode::NOT_FOUND, "指定的企业微信应用不存在");
+        };
+        let app = match bridge.get_wecom_app(dest_id).await {
+            Ok(Some(a)) => host_wecom_app_to_config(a),
+            Ok(None) => return api_err(StatusCode::NOT_FOUND, "指定的企业微信应用不存在"),
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        return match sync_wecom_menu_for_app(&state, &app).await {
+            Ok(()) => api_ok(json!({
+                "ok": true,
+                "synced": 1,
+                "failed": 0,
+                "message": "企业微信自定义菜单已同步",
+            })),
+            Err(e) => api_err(StatusCode::BAD_GATEWAY, e),
+        };
+    }
     if let Some(Json(req)) = body
         && let Some(idx) = req.index
     {
@@ -5007,6 +5081,11 @@ async fn sync_wecom_menu_handler(
         };
     }
 
+    let host_apps = if let Some(bridge) = state.host_notifications() {
+        bridge.list_wecom_apps().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let enabled_count = cfg
         .notification
         .wechat_work_apps
@@ -5017,7 +5096,16 @@ async fn sync_wecom_menu_handler(
                 && !a.secret.trim().is_empty()
                 && !a.agent_id.trim().is_empty()
         })
-        .count();
+        .count()
+        + host_apps
+            .iter()
+            .filter(|a| {
+                a.enabled
+                    && !a.corp_id.trim().is_empty()
+                    && !a.secret.trim().is_empty()
+                    && !a.agent_id.trim().is_empty()
+            })
+            .count();
     if enabled_count == 0 {
         return api_err(
             StatusCode::BAD_REQUEST,
@@ -6211,12 +6299,41 @@ async fn handle_wecom_interaction(
     }
 }
 
-fn load_wecom_app(
+async fn load_wecom_app(
     state: &AppState,
-    index: usize,
+    target: &str,
 ) -> Result<WeChatWorkAppNotificationConfig, Response> {
-    let cfg = state.config.read();
-    let Some(app) = cfg.notification.wechat_work_apps.get(index).cloned() else {
+    let target = target.trim();
+    let app = if let Some(bridge) = state.host_notifications() {
+        if let Ok(Some(host_app)) = bridge.get_wecom_app(target).await {
+            host_wecom_app_to_config(host_app)
+        } else if let Ok(index) = target.parse::<usize>() {
+            let legacy = {
+                let cfg = state.config.read();
+                cfg.notification.wechat_work_apps.get(index).cloned()
+            };
+            if let Some(a) = legacy {
+                a
+            } else if let Some(host_app) = bridge
+                .list_wecom_apps()
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().nth(index))
+            {
+                host_wecom_app_to_config(host_app)
+            } else {
+                return Err((StatusCode::NOT_FOUND, "wechat work app not found").into_response());
+            }
+        } else {
+            return Err((StatusCode::NOT_FOUND, "wechat work app not found").into_response());
+        }
+    } else if let Ok(index) = target.parse::<usize>() {
+        let cfg = state.config.read();
+        let Some(a) = cfg.notification.wechat_work_apps.get(index).cloned() else {
+            return Err((StatusCode::NOT_FOUND, "wechat work app not found").into_response());
+        };
+        a
+    } else {
         return Err((StatusCode::NOT_FOUND, "wechat work app not found").into_response());
     };
     // P1-36: Reject callbacks targeting a disabled WeChat Work app.
@@ -6236,7 +6353,7 @@ fn load_wecom_app(
 async fn wechatwork_callback_get(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(index): Path<usize>,
+    Path(target): Path<String>,
     Query(q): Query<WeComCallbackQuery>,
 ) -> Response {
     if let Err(resp) = verify_scoped_token_or_admin(
@@ -6249,7 +6366,7 @@ async fn wechatwork_callback_get(
     {
         return resp;
     }
-    let app = match load_wecom_app(&state, index) {
+    let app = match load_wecom_app(&state, &target).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -6270,7 +6387,7 @@ async fn wechatwork_callback_get(
 async fn wechatwork_callback_post(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(index): Path<usize>,
+    Path(target): Path<String>,
     Query(q): Query<WeComCallbackQuery>,
     body: Bytes,
 ) -> Response {
@@ -6284,7 +6401,7 @@ async fn wechatwork_callback_post(
     {
         return resp;
     }
-    let app = match load_wecom_app(&state, index) {
+    let app = match load_wecom_app(&state, &target).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -6307,7 +6424,7 @@ async fn wechatwork_callback_post(
     ) {
         Ok(plain) => {
             let app_name = if app.name.trim().is_empty() {
-                index.to_string()
+                target.clone()
             } else {
                 app.name.trim().to_owned()
             };
@@ -6320,7 +6437,7 @@ async fn wechatwork_callback_post(
                 ),
                 Some(json!({
                     "action": "wecom.callback_received",
-                    "app_index": index,
+                    "app_target": target,
                     "app_name": app_name,
                     "bytes": plain.len(),
                 })),
@@ -9330,6 +9447,116 @@ mod tests {
         assert!(
             !embedded.iter().any(|t| t["id"] == "emby_shadow_sync"),
             "embedded Lux summary should hide emby_shadow_sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_notification_bridge_routes_events_and_resolves_wecom_destination() {
+        use hexgate_core::{HostNotificationBridge, HostNotificationEvent, HostWecomAppConfig};
+        use std::sync::Mutex as StdMutex;
+
+        struct StubNotificationBridge {
+            events: StdMutex<Vec<HostNotificationEvent>>,
+            app: HostWecomAppConfig,
+        }
+
+        #[async_trait::async_trait]
+        impl HostNotificationBridge for StubNotificationBridge {
+            async fn dispatch_notification(
+                &self,
+                event: HostNotificationEvent,
+            ) -> hexgate_core::Result<usize> {
+                self.events.lock().unwrap().push(event);
+                Ok(1)
+            }
+
+            async fn get_wecom_app(
+                &self,
+                destination_id: &str,
+            ) -> hexgate_core::Result<Option<HostWecomAppConfig>> {
+                if destination_id == self.app.destination_id {
+                    Ok(Some(self.app.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            async fn list_wecom_apps(&self) -> hexgate_core::Result<Vec<HostWecomAppConfig>> {
+                Ok(vec![self.app.clone()])
+            }
+        }
+
+        let (_dir, state, _app, _tok) = setup_app().await;
+        let bridge = Arc::new(StubNotificationBridge {
+            events: StdMutex::new(Vec::new()),
+            app: HostWecomAppConfig {
+                destination_id: "dest-wecom-uuid-1".into(),
+                name: "Lux 企微通道".into(),
+                enabled: true,
+                corp_id: "ww_lux".into(),
+                agent_id: "1000010".into(),
+                secret: "lux_sec".into(),
+                to_user: "@all".into(),
+                token: "cb_tok".into(),
+                encoding_aes_key: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
+                admin_users: "AdminOne".into(),
+                proxy_url: String::new(),
+            },
+        });
+        state.set_host_notifications(Some(bridge.clone()));
+
+        // 1. Rich notifications route through the host bridge with secret sanitization.
+        let sent = state
+            .services
+            .notifications
+            .send_rich_notification(&hexgate_services::RichNotificationPayload {
+                title: "STRM 更新完成".into(),
+                content: "新增 12 部影片".into(),
+                image_url: Some("https://image.tmdb.org/t/p/w500/p.jpg".into()),
+                detail_url: Some("https://lux.example.com/admin/cloud".into()),
+                event_type: Some("strm_generated".into()),
+                markdown: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(sent, 1);
+        {
+            let recorded = bridge.events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].source_event, "strm_generated");
+            assert_eq!(recorded[0].title, "STRM 更新完成");
+            assert_eq!(
+                recorded[0].image_url.as_deref(),
+                Some("https://image.tmdb.org/t/p/w500/p.jpg")
+            );
+        }
+
+        // 2. Callback target resolves Lux destination UUID via host bridge.
+        let resolved = load_wecom_app(&state, "dest-wecom-uuid-1")
+            .await
+            .expect("host-managed WeCom app should resolve by destination UUID");
+        assert_eq!(resolved.corp_id, "ww_lux");
+        assert_eq!(resolved.agent_id, "1000010");
+        assert_eq!(resolved.token, "cb_tok");
+        assert_eq!(resolved.admin_users, "AdminOne");
+
+        // 3. Fail-closed: empty admin_users must NOT fall back to "@all",
+        //    and non-"@all" to_user is carried via `extra["touser"]`.
+        let mut all_app = bridge.app.clone();
+        all_app.admin_users.clear();
+        all_app.to_user = "@all".into();
+        let cfg_all = host_wecom_app_to_config(all_app);
+        assert!(cfg_all.admin_users.is_empty());
+        assert!(cfg_all.extra.get("touser").is_none());
+
+        let mut single_user_app = bridge.app.clone();
+        single_user_app.admin_users.clear();
+        single_user_app.to_user = "SpecificAdmin".into();
+        let cfg_single = host_wecom_app_to_config(single_user_app);
+        assert!(cfg_single.admin_users.is_empty());
+        assert_eq!(
+            cfg_single.extra.get("touser").and_then(|v| v.as_str()),
+            Some("SpecificAdmin")
         );
     }
 }

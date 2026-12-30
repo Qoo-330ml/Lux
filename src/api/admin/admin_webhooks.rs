@@ -21,6 +21,14 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             post(admin_rotate_webhook_secret),
         )
         .route(
+            "/api/v1/admin/notification-destinations/{destination_id}/wecom-callback",
+            get(admin_get_wecom_callback).put(admin_update_wecom_callback),
+        )
+        .route(
+            "/api/v1/admin/notification-destinations/{destination_id}/wecom-callback/sync-menu",
+            post(admin_sync_wecom_menu),
+        )
+        .route(
             "/api/v1/admin/notification-deliveries",
             get(admin_list_webhook_deliveries),
         )
@@ -68,6 +76,18 @@ pub(crate) struct WebhookDestinationUpdateRequest {
 pub(crate) struct WebhookSecretRotateRequest {
     /// Required for providers that declare a secret field; ignored for the built-in webhook.
     pub(crate) secret: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WecomCallbackUpdateRequest {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    pub(crate) token: Option<String>,
+    pub(crate) encoding_aes_key: Option<String>,
+    pub(crate) admin_users: Option<String>,
+    #[serde(default)]
+    pub(crate) clear_secrets: bool,
 }
 
 const fn default_enabled() -> bool {
@@ -179,6 +199,22 @@ pub(crate) async fn admin_update_webhook_destination(
         )
         .await
         .api_err(&headers)?;
+    if destination.provider_plugin_id == crate::application::webhooks::WECOM_APP_PROVIDER_ID
+        && destination.enabled
+        && let Some(hexgate) = state.hexgate()
+        && let Ok(Some(app)) = service.resolve_wecom_app_for_bridge(&destination.id).await
+        && app.enabled
+        && !app.corp_id.is_empty()
+        && !app.agent_id.is_empty()
+        && !app.secret.is_empty()
+    {
+        let hexgate_state = hexgate.state().clone();
+        tokio::spawn(async move {
+            if let Err(error) = hexgate_state.sync_wecom_menu_for_host_app(app).await {
+                tracing::debug!(%error, "background WeCom custom menu sync skipped/failed");
+            }
+        });
+    }
     Ok(Json(json!({ "destination": destination })))
 }
 
@@ -230,6 +266,130 @@ pub(crate) async fn admin_rotate_webhook_secret(
         .await
         .api_err(&headers)?;
     Ok(Json(json!({ "secret": secret })))
+}
+
+pub(crate) async fn admin_get_wecom_callback(
+    _admin: AdminUser,
+    headers: HeaderMap,
+    Path(destination_id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let webhook_key = state
+        .admin_api_key()
+        .first_token_for_scope(crate::auth::admin_api_key::ApiTokenScope::Webhook)
+        .await
+        .ok()
+        .flatten();
+    let view = service
+        .get_wecom_callback_config(&destination_id, webhook_key.as_deref())
+        .await
+        .api_err(&headers)?;
+    Ok(Json(json!({ "wecomCallback": view })))
+}
+
+pub(crate) async fn admin_update_wecom_callback(
+    _admin: AdminCsrfUser,
+    headers: HeaderMap,
+    Path(destination_id): Path<String>,
+    State(state): State<ReadyAppState>,
+    Json(request): Json<WecomCallbackUpdateRequest>,
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let webhook_key = state
+        .admin_api_key()
+        .first_token_for_scope(crate::auth::admin_api_key::ApiTokenScope::Webhook)
+        .await
+        .ok()
+        .flatten();
+    let view = service
+        .update_wecom_callback_config(
+            &destination_id,
+            request.enabled,
+            request.token.as_deref(),
+            request.encoding_aes_key.as_deref(),
+            request.admin_users.as_deref(),
+            request.clear_secrets,
+            webhook_key.as_deref(),
+        )
+        .await
+        .api_err(&headers)?;
+
+    let mut menu_synced = false;
+    let mut menu_sync_error: Option<String> = None;
+    if view.enabled
+        && let Some(hexgate) = state.hexgate()
+        && let Ok(Some(app)) = service.resolve_wecom_app_for_bridge(&destination_id).await
+        && app.enabled
+        && !app.corp_id.is_empty()
+        && !app.agent_id.is_empty()
+        && !app.secret.is_empty()
+    {
+        match hexgate.state().sync_wecom_menu_for_host_app(app).await {
+            Ok(()) => {
+                menu_synced = true;
+            }
+            Err(error) => {
+                menu_sync_error = Some(error);
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "wecomCallback": view,
+        "menuSynced": menu_synced,
+        "menuSyncError": menu_sync_error,
+    })))
+}
+
+pub(crate) async fn admin_sync_wecom_menu(
+    _admin: AdminCsrfUser,
+    headers: HeaderMap,
+    Path(destination_id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let service = state
+        .webhooks()
+        .ok_or_else(|| webhook_service_unavailable(&headers))?;
+    let Some(hexgate) = state.hexgate() else {
+        return Err(ApiError::service_unavailable(
+            &headers,
+            "云盘与订阅引擎尚未就绪，暂时无法同步企业微信菜单",
+        ));
+    };
+    let Some(app) = service
+        .resolve_wecom_app_for_bridge(&destination_id)
+        .await
+        .api_err(&headers)?
+    else {
+        return Err(ApiError::not_found(&headers, "企业微信应用通知目标不存在"));
+    };
+    if app.corp_id.is_empty() || app.agent_id.is_empty() || app.secret.is_empty() {
+        return Err(ApiError::bad_request(
+            &headers,
+            "企业微信应用的 CorpID、AgentId 或 Secret 配置不完整",
+        ));
+    }
+    hexgate
+        .state()
+        .sync_wecom_menu_for_host_app(app)
+        .await
+        .map_err(|error| {
+            ApiError::from(api_error(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::PluginUnavailable,
+                &format!("同步企业微信自定义菜单失败：{error}"),
+            ))
+        })?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": "企业微信自定义菜单已同步",
+    })))
 }
 
 #[derive(Deserialize, Default)]

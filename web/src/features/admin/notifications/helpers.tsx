@@ -3,11 +3,42 @@ import { Link2, Mail, MessageSquare, Send, Smartphone } from "lucide-react";
 import { queryKeys } from "../../../lib/api/query-keys";
 import type { AdminPlugin, AdminPluginConfigField, AdminWebhookDestination } from "../../../lib/api/types";
 
+export const WECOM_APP_PROVIDER_ID = "org.lux.notifier.wecom-app";
+
+export const EVENT_GROUPS = [
+  {
+    id: "media",
+    title: "媒体与播放事件",
+    options: [
+      ["MEDIA_ADDED", "媒体新增"],
+      ["MEDIA_REMOVED", "媒体移除"],
+      ["SCAN_COMPLETED", "扫描完成"],
+      ["SCAN_FAILED", "扫描失败"],
+      ["METADATA_UPDATED", "元数据更新"],
+      ["JOB_FAILED", "后台任务失败"],
+      ["PLAYBACK_STARTED", "开始播放"],
+      ["PLAYBACK_PAUSED", "暂停播放"],
+      ["PLAYBACK_PROGRESS", "播放进度"],
+      ["PLAYBACK_STOPPED", "停止播放"],
+    ] as const,
+  },
+  {
+    id: "cloud",
+    title: "云盘、订阅与风控事件",
+    options: [
+      ["CLOUD_STRM", "STRM 生成"],
+      ["CLOUD_ORGANIZER", "网盘整理"],
+      ["CLOUD_UPLOAD", "文件上传"],
+      ["CLOUD_SUBSCRIPTION", "订阅与追更"],
+      ["CLOUD_ACCOUNT", "网盘账号与风控"],
+      ["CLOUD_SYSTEM", "系统异常"],
+    ] as const,
+  },
+] as const;
+
 export const EVENT_OPTIONS = [
-  ["MEDIA_ADDED", "媒体新增"], ["MEDIA_REMOVED", "媒体移除"], ["SCAN_COMPLETED", "扫描完成"],
-  ["SCAN_FAILED", "扫描失败"], ["METADATA_UPDATED", "元数据更新"], ["JOB_FAILED", "后台任务失败"],
-  ["PLAYBACK_STARTED", "开始播放"], ["PLAYBACK_PAUSED", "暂停播放"], ["PLAYBACK_PROGRESS", "播放进度"],
-  ["PLAYBACK_STOPPED", "停止播放"],
+  ...EVENT_GROUPS[0].options,
+  ...EVENT_GROUPS[1].options,
 ] as const;
 
 export const DELIVERY_PAGE_SIZE = 20;

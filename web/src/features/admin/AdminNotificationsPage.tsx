@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BellRing, Cloud, Link2, Plus, Search, Server, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BellRing, Link2, Plus, Search, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
@@ -17,34 +17,34 @@ import {
   DELIVERY_PAGE_SIZE,
   destinationDisplayUrl,
   EMPTY_FORM,
-  EVENT_OPTIONS,
+  EVENT_GROUPS,
   invalidateNotificationQueries,
   providerNeedsTargetUrl,
   providerSecretField,
   toggleEvent,
+  WECOM_APP_PROVIDER_ID,
   type DestinationStatusFilter,
   type NotificationForm,
 } from "./notifications/helpers";
 import { NotificationConfigFields } from "./notifications/NotificationConfigFields";
 
-const AdminHexNotificationsPanel = lazy(() =>
-  import("../hex/AdminHexNotificationsPanel").then(({ AdminHexNotificationsPanel }) => ({ default: AdminHexNotificationsPanel })),
-);
-
 export function AdminNotificationsPage() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeScope = searchParams.get("tab") === "cloud" ? "cloud" : "media";
-  const switchScope = (next: "media" | "cloud") => {
-    const nextParams = new URLSearchParams(searchParams);
-    if (next === "media") nextParams.delete("tab");
-    else nextParams.set("tab", "cloud");
-    setSearchParams(nextParams, { replace: true });
-  };
   const adminRealtimeState = useAdminRealtimeConnectionState();
   const providers = useQuery({ queryKey: queryKeys.adminNotificationProviders, queryFn: () => api.adminNotificationProviders() });
   const destinations = useQuery({ queryKey: queryKeys.adminWebhookDestinations, queryFn: () => api.adminWebhookDestinations() });
-  const [tab, setTab] = useState<"destinations" | "deliveries">("destinations");
+  const [tab, setTab] = useState<"destinations" | "deliveries">(() =>
+    searchParams.get("tab") === "deliveries" ? "deliveries" : "destinations",
+  );
+  const switchTab = (next: "destinations" | "deliveries") => {
+    setTab(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === "deliveries") nextParams.set("tab", "deliveries");
+    else nextParams.delete("tab");
+    setSearchParams(nextParams, { replace: true });
+  };
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<DestinationStatusFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -128,6 +128,9 @@ export function AdminNotificationsPage() {
       setCreateOpen(false);
       setForm({ ...EMPTY_FORM, providerPluginId: selectedProvider?.id ?? "", providerConfig: selectedProvider ? defaultProviderConfig(selectedProvider) : {} });
       if (!createSecretField && result.secret) setSecretNotice(result.secret);
+      if (result.destination.providerPluginId === WECOM_APP_PROVIDER_ID) {
+        setSaveNotice(`已创建“${result.destination.name}”，点击「编辑」可开启企业微信双向回调并一键同步自定义菜单。`);
+      }
       void invalidateNotificationQueries(queryClient);
     },
   });
@@ -199,10 +202,8 @@ export function AdminNotificationsPage() {
     });
   }, [allProviderItems, destinationItems, searchQuery, statusFilter]);
 
-  if (activeScope === "media") {
-    if (destinations.error && !destinations.data) return <AdminNotificationsState label={destinations.error.message || "通知目标加载失败"} error />;
-    if (destinations.isPending) return <AdminNotificationsState label="正在读取通知目标…" />;
-  }
+  if (destinations.error && !destinations.data) return <AdminNotificationsState label={destinations.error.message || "通知目标加载失败"} error />;
+  if (destinations.isPending) return <AdminNotificationsState label="正在读取通知目标…" />;
 
   const deliveryItems = deliveries.data?.deliveries ?? [];
 
@@ -211,38 +212,19 @@ export function AdminNotificationsPage() {
       <header className="lux-admin-page-heading lux-notifications-heading">
         <div>
           <h1>通知</h1>
-          <p>统一管理媒体服务事件通知，以及云盘、订阅与风控推送通道。</p>
+          <p>统一管理媒体、播放、云盘、订阅与风控通知通道及投递记录。</p>
         </div>
         <BellRing size={20} className="lux-admin-panel-icon" />
       </header>
 
-      <div className="lux-admin-hex-switch" role="group" aria-label="通知分类">
-        <button
-          type="button"
-          aria-pressed={activeScope === "media"}
-          className={activeScope === "media" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
-          onClick={() => switchScope("media")}
-        >
-          <Server size={14} aria-hidden="true" />
-          <span>媒体通知</span>
-        </button>
-        <button
-          type="button"
-          aria-pressed={activeScope === "cloud"}
-          className={activeScope === "cloud" ? "lux-admin-hex-switch-btn is-active" : "lux-admin-hex-switch-btn"}
-          onClick={() => switchScope("cloud")}
-        >
-          <Cloud size={14} aria-hidden="true" />
-          <span>云盘与订阅推送</span>
-        </button>
-      </div>
-
-      {activeScope === "cloud" ? (
-        <Suspense fallback={<AdminNotificationsState label="正在读取云盘与订阅推送配置…" />}>
-          <AdminHexNotificationsPanel />
-        </Suspense>
-      ) : (
-        <>
+      {saveNotice ? (
+        <div className="lux-notification-save-banner" role="status">
+          <span>{saveNotice}</span>
+          <LuxIconButton size="small" type="button" aria-label="关闭提示" onClick={() => setSaveNotice(null)}>
+            <X size={14} />
+          </LuxIconButton>
+        </div>
+      ) : null}
       {providers.isPending ? <p className="lux-admin-muted" role="status">通知目标已加载，正在读取通知器插件…</p> : null}
       {providers.error ? <p className="lux-error-copy" role="alert">通知器插件加载失败：{providers.error.message}</p> : null}
 
@@ -274,19 +256,26 @@ export function AdminNotificationsPage() {
             >
               <fieldset className="lux-notification-section">
                 <legend>通知内容</legend>
-                <div className="lux-notification-event-grid">
-                  {EVENT_OPTIONS.map(([value, label]) => (
-                    <LuxCheckbox
-                      key={value}
-                      id={`event-${value}`}
-                      name={`event-${value}`}
-                      checked={form.eventTypes.includes(value)}
-                      onChange={() => setForm((current) => ({ ...current, eventTypes: toggleEvent(current.eventTypes, value) }))}
-                      label={<>{label}</>}
-                    />
+                <div className="lux-notification-event-groups">
+                  {EVENT_GROUPS.map((group) => (
+                    <div key={group.id} className="lux-notification-event-group">
+                      <span className="lux-notification-event-group-title">{group.title}</span>
+                      <div className="lux-notification-event-grid">
+                        {group.options.map(([value, label]) => (
+                          <LuxCheckbox
+                            key={value}
+                            id={`event-${value}`}
+                            name={`event-${value}`}
+                            checked={form.eventTypes.includes(value)}
+                            onChange={() => setForm((current) => ({ ...current, eventTypes: toggleEvent(current.eventTypes, value) }))}
+                            label={<>{label}</>}
+                          />
+                        ))}
+                      </div>
+                    </div>
                   ))}
                 </div>
-                <small>不勾选表示接收全部事件。</small>
+                <small>不勾选表示接收全部媒体、播放、云盘与订阅事件。</small>
               </fieldset>
               <fieldset className="lux-notification-section">
                 <legend>通知器</legend>
@@ -324,6 +313,11 @@ export function AdminNotificationsPage() {
                   </label>
                 )}
                 {selectedProvider ? <p className="lux-notification-provider-description">{selectedProvider.description || selectedProvider.id}</p> : null}
+                {form.providerPluginId === WECOM_APP_PROVIDER_ID ? (
+                  <p className="lux-notification-wecom-create-hint">
+                    支持企微自建应用双向回调与自定义菜单（搜片、转存、订阅）；保存后点击「编辑」即可获取专属回调 URL 并一键同步菜单。
+                  </p>
+                ) : null}
               </fieldset>
               {selectedProvider ? (
                 <NotificationConfigFields
@@ -405,7 +399,7 @@ export function AdminNotificationsPage() {
           aria-selected={tab === "destinations"}
           aria-controls="notification-tabpanel"
           className={tab === "destinations" ? "is-active" : ""}
-          onClick={() => setTab("destinations")}
+          onClick={() => switchTab("destinations")}
         >
           通知目标<span className="lux-status-pill">{destinationItems.length}</span>
         </button>
@@ -417,7 +411,7 @@ export function AdminNotificationsPage() {
           aria-selected={tab === "deliveries"}
           aria-controls="notification-tabpanel"
           className={tab === "deliveries" ? "is-active" : ""}
-          onClick={() => setTab("deliveries")}
+          onClick={() => switchTab("deliveries")}
         >
           投递记录
         </button>
@@ -574,16 +568,15 @@ export function AdminNotificationsPage() {
           providers={providerItems}
           allProviders={allProviderItems}
           onClose={() => setEditingDestination(null)}
-          onSaved={() => {
+          onSaved={(notice) => {
             setEditingDestination(null);
+            if (notice) setSaveNotice(notice);
             void invalidateNotificationQueries(queryClient);
           }}
         />
       ) : null}
 
       {secretNotice ? <SecretNotice secret={secretNotice} onClose={() => setSecretNotice(null)} /> : null}
-        </>
-      )}
     </div>
   );
 }

@@ -31,7 +31,8 @@
 .lux-notification-tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--lux-line-soft); }
 .lux-notification-tabs button { display: inline-flex; align-items: center; gap: 8px; margin-bottom: -1px; padding: 8px 0; border: 0; border-bottom: 2px solid transparent; color: var(--lux-muted); background: none; font: inherit; font-size: .86rem; cursor: pointer; }
 .lux-notification-tabs button.is-active { border-bottom-color: var(--lux-text); color: var(--lux-text); }
-.lux-notification-tabpanel { display: grid; gap: 16px; }
+.lux-notification-tabpanel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.lux-notification-tabpanel > * { min-width: 0; }
 
 /* 方案 A：概览条 + 筛选工具栏 */
 .lux-notification-stats {
@@ -310,10 +311,12 @@
 .lux-notification-dialog-close { min-width: 36px; width: 36px; height: 36px; }
 
 /* 投递记录表格 */
+.lux-notification-deliveries { min-width: 0; }
 .lux-notifications-page .lux-admin-panel-heading { margin-bottom: 14px; }
+.lux-notifications-page .lux-admin-panel-heading > div:first-child { min-width: 0; }
 .lux-notifications-page .lux-admin-panel-heading h2 { font-size: 1.02rem; }
 .lux-notification-delivery-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 12px; }
-.lux-notification-status-filter { display: flex; gap: 4px; }
+.lux-notification-status-filter { display: flex; flex-wrap: wrap; gap: 4px; }
 .lux-notification-status-filter button { padding: 5px 12px; border: 0; border-radius: 99px; color: var(--lux-muted); background: none; font: inherit; font-size: .76rem; cursor: pointer; }
 .lux-notification-status-filter button.is-active { color: var(--lux-bg); background: var(--lux-text); }
 .lux-notification-table-wrap { overflow-x: auto; }
@@ -350,6 +353,115 @@
   .lux-notification-stat + .lux-notification-stat { border-left: 0; border-top: 1px solid var(--lux-line-soft); }
   .lux-notification-target-grid, .lux-notification-config-grid { grid-template-columns: 1fr; }
   .lux-notifications-panel-actions { width: 100%; flex-wrap: wrap; justify-content: space-between; }
+  .lux-notification-deliveries .lux-admin-panel-heading {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .lux-notification-delivery-toolbar {
+    align-items: stretch;
+  }
+  .lux-notification-delivery-toolbar .lux-select-field,
+  .lux-notification-delivery-toolbar .lux-field {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .lux-notification-table-wrap {
+    overflow-x: visible;
+  }
+  .lux-notification-delivery-table,
+  .lux-notification-delivery-table tbody {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    width: 100%;
+  }
+  .lux-notification-delivery-table thead {
+    display: none;
+  }
+  .lux-notification-delivery-table tbody tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "status status time"
+      "content content content"
+      "event dest action";
+    align-items: center;
+    gap: 8px 10px;
+    padding: 12px 14px;
+    border: 1px solid var(--lux-hairline);
+    border-radius: 12px;
+    background: var(--lux-surface-tint);
+  }
+  .lux-notification-delivery-table tbody tr:hover td {
+    background: transparent;
+  }
+  .lux-notification-delivery-table td {
+    max-width: none;
+    padding: 0;
+    border-bottom: 0;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-status {
+    grid-area: status;
+    justify-self: start;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-time {
+    grid-area: time;
+    justify-self: end;
+    font-size: .72rem;
+    white-space: nowrap;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-cell {
+    grid-area: content;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-cell strong {
+    display: block;
+    margin: 0 0 2px;
+    font-size: .84rem;
+    line-height: 1.4;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-cell span {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: .76rem;
+    line-height: 1.45;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-cell small {
+    margin-top: 4px;
+    white-space: normal;
+    text-overflow: clip;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-event {
+    grid-area: event;
+    justify-self: start;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--lux-bg-pill);
+    color: var(--lux-muted);
+    font-size: .7rem;
+    white-space: nowrap;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-dest {
+    grid-area: dest;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--lux-subtle);
+    font-size: .72rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lux-notification-delivery-table td.lux-notification-delivery-action {
+    grid-area: action;
+    justify-self: end;
+  }
   .lux-notification-search { flex: 1 1 180px; min-width: 0; height: var(--lux-button-height-touch); }
   .lux-notification-event-chips, .lux-notification-row-feedback { padding-left: 0; }
   .lux-notification-dialog { padding: 20px; }
@@ -371,3 +483,87 @@ html[data-lux-theme="light"] .lux-notification-search { background: var(--lux-in
 html[data-lux-theme="light"] .lux-notification-menu { box-shadow: 0 16px 44px rgba(0, 0, 0, .14); }
 html[data-lux-theme="light"] .lux-notification-menu button:hover:not(:disabled) { background: var(--lux-surface-hover); }
 html[data-lux-theme="light"] .lux-notification-delivery-table tbody tr:hover td { background: var(--lux-surface-hover); }
+
+/* 统一通知中心：事件分组与企微双向回调 */
+.lux-notification-save-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid rgba(52, 199, 89, .28);
+  border-radius: 12px;
+  background: rgba(52, 199, 89, .08);
+  color: var(--lux-text);
+  font-size: .82rem;
+}
+.lux-notification-event-groups {
+  display: grid;
+  gap: 14px;
+}
+.lux-notification-event-group {
+  display: grid;
+  gap: 8px;
+}
+.lux-notification-event-group-title {
+  color: var(--lux-subtle);
+  font-size: .74rem;
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+.lux-notification-wecom-create-hint {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--lux-surface-tint);
+  color: var(--lux-muted);
+  font-size: .78rem;
+  line-height: 1.5;
+}
+.lux-notification-wecom-callback {
+  display: grid;
+  gap: 12px;
+}
+.lux-notification-wecom-url-block {
+  display: grid;
+  gap: 6px;
+}
+.lux-notification-wecom-url-label {
+  color: var(--lux-muted);
+  font-size: .76rem;
+  font-weight: 500;
+}
+.lux-notification-wecom-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.lux-notification-wecom-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--lux-hairline);
+  border-radius: 8px;
+  background: var(--lux-surface-tint);
+  color: var(--lux-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .75rem;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.lux-notification-wecom-admins-field {
+  grid-column: 1 / -1;
+}
+.lux-notification-wecom-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .lux-notification-wecom-url-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

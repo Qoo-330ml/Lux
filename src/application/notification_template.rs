@@ -2,6 +2,7 @@ use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const MAX_DISPLAY_TEXT_CHARS: usize = 512;
+const MAX_CLOUD_CONTENT_CHARS: usize = 3_072;
 const MAX_PREVIEW_TEXT_CHARS: usize = 160;
 const MAX_SAMPLE_ITEMS: usize = 10;
 const MAX_FAILED_SAMPLES: usize = 5;
@@ -96,7 +97,22 @@ fn readable_title(event_type: &str, data: &Map<String, Value>) -> String {
         }
         "JOB_FAILED" if is_test_notification(data) => "🔔 Lux 通知测试成功".to_owned(),
         "JOB_FAILED" => format!("❌ {}", job_failed_title(data)),
+        "CLOUD_STRM" => cloud_title(data, "☁️ STRM 同步通知"),
+        "CLOUD_ORGANIZER" => cloud_title(data, "🗂️ 云盘整理通知"),
+        "CLOUD_UPLOAD" => cloud_title(data, "⬆️ 上传与离线通知"),
+        "CLOUD_SUBSCRIPTION" => cloud_title(data, "📌 订阅追更通知"),
+        "CLOUD_ACCOUNT" => cloud_title(data, "🛡️ 账号与风控告警"),
+        "CLOUD_SYSTEM" => cloud_title(data, "⚙️ 系统通知"),
         _ => "🔔 Lux 通知".to_owned(),
+    }
+}
+
+fn cloud_title(data: &Map<String, Value>, fallback: &str) -> String {
+    let custom = string_value(data, "title");
+    if custom.is_empty() {
+        fallback.to_owned()
+    } else {
+        bounded_display_text(&custom)
     }
 }
 
@@ -267,7 +283,27 @@ fn readable_content(event_type: &str, data: &Map<String, Value>) -> String {
         "MEDIA_REMOVED" => media_removed_content(data),
         "METADATA_UPDATED" => metadata_updated_content(data),
         "SCAN_COMPLETED" | "SCAN_FAILED" | "JOB_FAILED" => scan_or_job_content(event_type, data),
+        "CLOUD_STRM" | "CLOUD_ORGANIZER" | "CLOUD_UPLOAD" | "CLOUD_SUBSCRIPTION"
+        | "CLOUD_ACCOUNT" | "CLOUD_SYSTEM" => cloud_content(data),
         _ => "收到新的 Lux 事件".to_owned(),
+    }
+}
+
+fn cloud_content(data: &Map<String, Value>) -> String {
+    let content = data
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if content.is_empty() {
+        let title = string_value(data, "title");
+        if title.is_empty() {
+            "收到新的云盘与系统通知".to_owned()
+        } else {
+            bounded_display_text(&title)
+        }
+    } else {
+        truncate_chars(content, MAX_CLOUD_CONTENT_CHARS)
     }
 }
 

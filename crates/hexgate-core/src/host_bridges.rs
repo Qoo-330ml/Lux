@@ -506,3 +506,54 @@ pub trait HostApiTokenBridge: Send + Sync {
     }
 }
 
+// =============================================================================
+// 8. Host Unified Notification & WeCom Callback Bridge (Lux Plugin Notifiers SSOT)
+// =============================================================================
+
+/// Normalized outbound notification dispatched from embedded Hexgate to the host's unified
+/// plugin notification pipeline (Lux `WebhookService`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostNotificationEvent {
+    /// Hexgate logical event name (`"strm"`, `"organizer"`, `"upload"`, `"subscription"`,
+    /// `"account"`, `"emby_risk"`, `"payment_anomaly"`, `"system"`, etc.).
+    pub source_event: String,
+    pub title: String,
+    pub content: String,
+    pub image_url: Option<String>,
+    pub detail_url: Option<String>,
+    pub dedupe_key: Option<String>,
+}
+
+/// WeChat Work (企业微信) self-built application configuration backed by a host notification
+/// destination (`org.lux.notifier.wecom-app`) with bidirectional callback enabled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostWecomAppConfig {
+    pub destination_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub corp_id: String,
+    pub agent_id: String,
+    pub secret: String,
+    pub proxy_url: String,
+    pub token: String,
+    pub encoding_aes_key: String,
+    pub admin_users: String,
+    pub to_user: String,
+}
+
+#[async_trait]
+pub trait HostNotificationBridge: Send + Sync {
+    /// Dispatches a cloud/automation/risk notification through Lux's unified notifier queue
+    /// and delivery log. Returns the number of enqueued/matched destinations (0 if none).
+    async fn dispatch_notification(&self, event: HostNotificationEvent) -> Result<usize>;
+
+    /// Looks up a host-managed WeCom self-built app destination by its Lux destination ID.
+    async fn get_wecom_app(&self, _destination_id: &str) -> Result<Option<HostWecomAppConfig>> {
+        Ok(None)
+    }
+
+    /// Lists all host-managed WeCom self-built app destinations that have callback/menu enabled.
+    async fn list_wecom_apps(&self) -> Result<Vec<HostWecomAppConfig>> {
+        Ok(Vec::new())
+    }
+}

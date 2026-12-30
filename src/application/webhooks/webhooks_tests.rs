@@ -1996,3 +1996,231 @@ async fn emby_audience_routing_separates_emby_and_non_emby_subscribers()
     assert!(plugin_lux_json.get("itemId").is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn publish_cloud_event_records_deliveries_and_renders_readable_content()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let database = test_database(&temp_dir).await?;
+    let service = super::WebhookService::new(database, test_config_dir(&temp_dir))?;
+    let (all_dest, _) = service
+        .create_destination(
+            "统一推送",
+            "http://127.0.0.1:8787/all",
+            true,
+            true,
+            &[],
+            None,
+        )
+        .await?;
+    let (cloud_only_dest, _) = service
+        .create_destination(
+            "仅订阅通知",
+            "http://127.0.0.1:8787/cloud",
+            true,
+            true,
+            &["CLOUD_SUBSCRIPTION".to_owned()],
+            None,
+        )
+        .await?;
+    let (media_only_dest, _) = service
+        .create_destination(
+            "仅媒体通知",
+            "http://127.0.0.1:8787/media",
+            true,
+            true,
+            &["MEDIA_ADDED".to_owned()],
+            None,
+        )
+        .await?;
+
+    service
+        .publish_cloud_event(
+            WebhookEventType::CloudSubscription,
+            "cloud:sub:test-1",
+            1_700_000_000,
+            "订阅追更命中",
+            "已转存《三体》第 8 集并触发 STRM 更新",
+            Some("https://image.tmdb.org/t/p/w500/poster.jpg"),
+            Some("https://lux.example.com/admin/discover"),
+            Some("subscription_matched"),
+        )
+        .await?;
+
+    let (deliveries, total) = service.list_deliveries(0, 20, None, None).await?;
+    assert_eq!(
+        total, 2,
+        "media-only destination must not receive cloud events"
+    );
+    let dest_ids: std::collections::BTreeSet<&str> = deliveries
+        .iter()
+        .map(|d| d.destination_id.as_str())
+        .collect();
+    assert!(dest_ids.contains(all_dest.id.as_str()));
+    assert!(dest_ids.contains(cloud_only_dest.id.as_str()));
+    assert!(!dest_ids.contains(media_only_dest.id.as_str()));
+    for delivery in deliveries {
+        assert_eq!(delivery.event_type, "CLOUD_SUBSCRIPTION");
+        assert_eq!(delivery.title.as_deref(), Some("订阅追更命中"));
+        assert!(
+            delivery
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("《三体》第 8 集")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wecom_callback_config_validates_preserves_secrets_bridges_and_cleans_up()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config_dir = test_config_dir(&temp_dir);
+    let database = test_database(&temp_dir).await?;
+    let plugin_dir = config_dir.join(format!("plugins/{}/binaries", super::WECOM_APP_PROVIDER_ID));
+    tokio::fs::create_dir_all(&plugin_dir).await?;
+    tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+    let manifest = json!({
+        "formatVersion": 1,
+        "id": super::WECOM_APP_PROVIDER_ID,
+        "name": "企业微信自建应用",
+        "description": "WeCom app notifier",
+        "version": "0.1.0",
+        "apiVersion": 1,
+        "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+        "type": "notification",
+        "category": "NOTIFICATION",
+        "capabilities": ["notification.send"],
+        "configFields": [
+            {"key": "corpId", "label": "企业 ID", "type": "text", "required": true},
+            {"key": "agentId", "label": "AgentId", "type": "number", "required": true},
+            {"key": "toUser", "label": "接收成员", "type": "text", "required": false, "defaultValue": "@all"},
+            {"key": "secret", "label": "应用 Secret", "type": "password", "required": true, "sensitive": true}
+        ],
+        "permissions": {"network": [], "filesystem": []},
+        "files": []
+    });
+    tokio::fs::write(
+        config_dir.join(format!(
+            "plugins/{}/manifest.json",
+            super::WECOM_APP_PROVIDER_ID
+        )),
+        serde_json::to_vec_pretty(&manifest)?,
+    )
+    .await?;
+    database
+        .install_plugin(super::WECOM_APP_PROVIDER_ID)
+        .await?;
+    let plugins =
+        crate::application::plugins::PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+    let service = super::WebhookService::new(database, config_dir)?.with_plugins(plugins);
+
+    let (destination, _) = service
+        .create_destination_with_provider(
+            "企微主通道",
+            "",
+            true,
+            false,
+            &[],
+            Some("wecom-app-secret-123"),
+            "LUX",
+            super::WECOM_APP_PROVIDER_ID,
+            &json!({"corpId": "ww123456", "agentId": 1000002, "toUser": "@all"}),
+        )
+        .await?;
+
+    let initial = service
+        .get_wecom_callback_config(&destination.id, Some("wk-demo-key"))
+        .await?;
+    assert!(initial.supported);
+    assert!(!initial.enabled);
+    assert!(!initial.token_configured);
+    assert!(!initial.encoding_aes_key_configured);
+    assert!(initial.webhook_key_configured);
+    assert_eq!(
+        initial.callback_path,
+        format!(
+            "/api/hex/wechatwork/callback/{}?key=wk-demo-key",
+            destination.id
+        )
+    );
+
+    // Invalid EncodingAESKey length must fail validation
+    let bad_aes = service
+        .update_wecom_callback_config(
+            &destination.id,
+            true,
+            Some("cb-token"),
+            Some("too-short"),
+            Some("AdminA"),
+            false,
+            Some("wk-demo-key"),
+        )
+        .await;
+    assert!(bad_aes.is_err());
+
+    let valid_aes = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+    let updated = service
+        .update_wecom_callback_config(
+            &destination.id,
+            true,
+            Some("cb-token-1"),
+            Some(valid_aes),
+            Some("AdminA,AdminB"),
+            false,
+            Some("wk-demo-key"),
+        )
+        .await?;
+    assert!(updated.enabled);
+    assert!(updated.token_configured);
+    assert!(updated.encoding_aes_key_configured);
+    assert_eq!(updated.admin_users, "AdminA,AdminB");
+
+    // Updating admin_users without passing secrets preserves existing Token & EncodingAESKey
+    let preserved = service
+        .update_wecom_callback_config(
+            &destination.id,
+            true,
+            None,
+            None,
+            Some("AdminA"),
+            false,
+            Some("wk-demo-key"),
+        )
+        .await?;
+    assert!(preserved.token_configured);
+    assert!(preserved.encoding_aes_key_configured);
+    assert_eq!(preserved.admin_users, "AdminA");
+
+    let bridged = service
+        .resolve_wecom_app_for_bridge(&destination.id)
+        .await?
+        .expect("wecom app should resolve for bridge");
+    assert_eq!(bridged.destination_id, destination.id);
+    assert_eq!(bridged.corp_id, "ww123456");
+    assert_eq!(bridged.agent_id, "1000002");
+    assert_eq!(bridged.secret, "wecom-app-secret-123");
+    assert_eq!(bridged.token, "cb-token-1");
+    assert_eq!(bridged.encoding_aes_key, valid_aes);
+    assert_eq!(bridged.admin_users, "AdminA");
+    assert!(bridged.enabled);
+
+    let listed = service.list_wecom_apps_for_bridge().await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].destination_id, destination.id);
+
+    // Deleting destination must remove stored callback secrets
+    service.delete_destination(&destination.id).await?;
+    assert!(
+        service
+            .resolve_wecom_app_for_bridge(&destination.id)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}

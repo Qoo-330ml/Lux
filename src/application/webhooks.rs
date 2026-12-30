@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use reqwest::{Client, ClientBuilder, StatusCode, redirect::Policy};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -40,8 +40,13 @@ use crate::storage::{
 
 pub const BUILTIN_WEBHOOK_PROVIDER_ID: &str = "builtin.webhook";
 pub const WEBHOOK_PLUGIN_PROVIDER_ID: &str = "org.lux.webhook";
+pub const WECOM_APP_PROVIDER_ID: &str = "org.lux.notifier.wecom-app";
 
 pub const WEBHOOK_SECRET_FILE: &str = "lux_webhook_secrets.json";
+pub const WECOM_CALLBACK_SECRET_FILE: &str = "lux_wecom_callback_secrets.json";
+const MAX_WECOM_TOKEN_CHARS: usize = 256;
+const WECOM_AES_KEY_LEN: usize = 43;
+const MAX_WECOM_ADMIN_USERS_CHARS: usize = 1_024;
 const MAX_NAME_LENGTH: usize = 128;
 const MAX_URL_LENGTH: usize = 2048;
 const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
@@ -773,6 +778,9 @@ impl WebhookService {
         })
         .await?;
         self.invalidate_enabled_destinations_cache().await;
+        if next_provider_id != WECOM_APP_PROVIDER_ID {
+            let _ = self.remove_wecom_callback_config(id).await;
+        }
         self.view_by_id(id).await?.ok_or(WebhookError::NotFound)
     }
 
@@ -786,6 +794,7 @@ impl WebhookService {
             return Err(WebhookError::NotFound);
         }
         self.invalidate_enabled_destinations_cache().await;
+        let _ = self.remove_wecom_callback_config(id).await;
         self.set_secret(id, None).await
     }
 
@@ -822,6 +831,43 @@ impl WebhookService {
         let secret = normalize_provider_credential(submitted)?;
         self.set_secret(id, Some(&secret)).await?;
         Ok(secret)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_cloud_event(
+        &self,
+        event_type: WebhookEventType,
+        dedupe_key: &str,
+        occurred_at: i64,
+        title: &str,
+        content: &str,
+        image_url: Option<&str>,
+        detail_url: Option<&str>,
+        source_event: Option<&str>,
+    ) -> Result<Option<String>, WebhookError> {
+        let mut data = Map::new();
+        data.insert("title".to_owned(), json!(title.trim()));
+        data.insert("content".to_owned(), json!(content.trim()));
+        if let Some(image) = image_url.map(str::trim).filter(|value| !value.is_empty()) {
+            data.insert("imageUrl".to_owned(), json!(image));
+        }
+        if let Some(link) = detail_url.map(str::trim).filter(|value| !value.is_empty()) {
+            data.insert("detailUrl".to_owned(), json!(link));
+        }
+        if let Some(source) = source_event
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            data.insert("sourceEvent".to_owned(), json!(source));
+        }
+        self.publish_to_audience(
+            event_type,
+            dedupe_key,
+            occurred_at,
+            Value::Object(data),
+            WebhookDeliveryAudience::All,
+        )
+        .await
     }
 
     pub async fn publish(
@@ -952,77 +998,6 @@ impl WebhookService {
             let dispatch_event_id = first_event_id
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
-            if let Some(hexgate) = self.hexgate.read().ok().and_then(|guard| guard.clone())
-                && let Ok(rendered) = payloads::build_event_payload(
-                    &self.server_id,
-                    &dispatch_event_id,
-                    event_type,
-                    occurred_at,
-                    data.clone(),
-                )
-            {
-                let title = rendered
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(event_name)
-                    .to_owned();
-                let content = rendered
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(event_name)
-                    .to_owned();
-                let image_url = rendered
-                    .get("image")
-                    .and_then(Value::as_str)
-                    .or_else(|| rendered.get("imageUrl").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let mut detail_url = rendered
-                    .get("link")
-                    .and_then(Value::as_str)
-                    .or_else(|| rendered.get("detailUrl").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                if detail_url.is_none() {
-                    detail_url =
-                        crate::application::settings::read_public_base_url(&self.database, None)
-                            .await
-                            .map(|url| url.trim().trim_end_matches('/').to_owned())
-                            .filter(|url| !url.is_empty());
-                }
-                let event_type_owned = event_name.to_owned();
-                tokio::spawn(async move {
-                    let mut payload =
-                        hexgate_server::hexgate_services::RichNotificationPayload::new(
-                            title, content,
-                        )
-                        .with_event_type(event_type_owned);
-                    if let Some(url) = image_url {
-                        payload = payload.with_image_url(url);
-                    }
-                    if let Some(url) = detail_url {
-                        payload = payload.with_detail_url(url);
-                    }
-                    if let Err(err) = hexgate
-                        .state()
-                        .services
-                        .notifications
-                        .send_rich_notification(&payload)
-                        .await
-                    {
-                        tracing::debug!(
-                            error = %err,
-                            "forwarding Lux notification event to Hexgate NotificationService failed"
-                        );
-                    }
-                });
-            }
             if let Some(plugins) = self.plugins.as_ref()
                 && plugins.has_event_subscribers(event_name).await
             {
@@ -1220,6 +1195,387 @@ impl WebhookService {
     fn secret_path(&self) -> PathBuf {
         self.config_dir.join(WEBHOOK_SECRET_FILE)
     }
+
+    fn wecom_callback_secret_path(&self) -> PathBuf {
+        self.config_dir.join(WECOM_CALLBACK_SECRET_FILE)
+    }
+
+    async fn read_wecom_callback_map(
+        &self,
+    ) -> Result<BTreeMap<String, StoredWecomCallbackConfig>, WebhookError> {
+        read_wecom_callback_map_file(&self.wecom_callback_secret_path()).await
+    }
+
+    async fn remove_wecom_callback_config(&self, id: &str) -> Result<(), WebhookError> {
+        let _guard = self.secret_lock.lock().await;
+        let path = self.wecom_callback_secret_path();
+        let mut entries = read_wecom_callback_map_file(&path).await?;
+        if entries.remove(id).is_some() {
+            write_wecom_callback_map_file(&path, &entries).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn public_base_url(&self) -> Option<String> {
+        crate::application::settings::read_public_base_url(&self.database, None)
+            .await
+            .map(|url| url.trim().trim_end_matches('/').to_owned())
+            .filter(|url| !url.is_empty())
+    }
+
+    pub async fn get_wecom_callback_config(
+        &self,
+        destination_id: &str,
+        webhook_key: Option<&str>,
+    ) -> Result<WecomCallbackConfigView, WebhookError> {
+        let destination = self
+            .database
+            .notifications()
+            .find_notification_destination(destination_id)
+            .await?
+            .ok_or(WebhookError::NotFound)?;
+        let supported = destination.provider_plugin_id == WECOM_APP_PROVIDER_ID;
+        let stored = if supported {
+            self.read_wecom_callback_map()
+                .await?
+                .remove(destination_id)
+                .unwrap_or_default()
+        } else {
+            StoredWecomCallbackConfig::default()
+        };
+        let public_base = self.public_base_url().await;
+        Ok(build_wecom_callback_view(
+            destination_id,
+            supported,
+            &stored,
+            public_base.as_deref(),
+            webhook_key,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_wecom_callback_config(
+        &self,
+        destination_id: &str,
+        enabled: bool,
+        token: Option<&str>,
+        encoding_aes_key: Option<&str>,
+        admin_users: Option<&str>,
+        clear_secrets: bool,
+        webhook_key: Option<&str>,
+    ) -> Result<WecomCallbackConfigView, WebhookError> {
+        let destination = self
+            .database
+            .notifications()
+            .find_notification_destination(destination_id)
+            .await?
+            .ok_or(WebhookError::NotFound)?;
+        if destination.provider_plugin_id != WECOM_APP_PROVIDER_ID {
+            return Err(WebhookError::Invalid(
+                "仅企业微信自建应用通知目标支持双向回调配置".to_owned(),
+            ));
+        }
+
+        let normalized_token = match token.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => {
+                if value.chars().count() > MAX_WECOM_TOKEN_CHARS
+                    || value.chars().any(char::is_control)
+                {
+                    return Err(WebhookError::Invalid("企业微信回调 Token 无效".to_owned()));
+                }
+                Some(value.to_owned())
+            }
+            None => None,
+        };
+        let normalized_aes_key = match encoding_aes_key
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => {
+                if value.len() != WECOM_AES_KEY_LEN
+                    || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                {
+                    return Err(WebhookError::Invalid(
+                        "EncodingAESKey 必须是 43 位字母或数字".to_owned(),
+                    ));
+                }
+                Some(value.to_owned())
+            }
+            None => None,
+        };
+        let normalized_admin_users = match admin_users {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.chars().count() > MAX_WECOM_ADMIN_USERS_CHARS
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(WebhookError::Invalid(
+                        "双向交互管理员 UserID 列表过长或包含非法字符".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        let saved = {
+            let _guard = self.secret_lock.lock().await;
+            let path = self.wecom_callback_secret_path();
+            let mut entries = read_wecom_callback_map_file(&path).await?;
+            let mut next = entries.get(destination_id).cloned().unwrap_or_default();
+            next.enabled = enabled;
+            if clear_secrets {
+                next.token.clear();
+                next.encoding_aes_key.clear();
+            }
+            if let Some(value) = normalized_token {
+                next.token = value;
+            }
+            if let Some(value) = normalized_aes_key {
+                next.encoding_aes_key = value;
+            }
+            if let Some(value) = normalized_admin_users {
+                next.admin_users = value;
+            }
+            entries.insert(destination_id.to_owned(), next.clone());
+            write_wecom_callback_map_file(&path, &entries).await?;
+            next
+        };
+
+        let public_base = self.public_base_url().await;
+        Ok(build_wecom_callback_view(
+            destination_id,
+            true,
+            &saved,
+            public_base.as_deref(),
+            webhook_key,
+        ))
+    }
+
+    /// Resolves a Lux `org.lux.notifier.wecom-app` destination (with secrets) for Hexgate's
+    /// WeCom self-built app callback handler and custom menu sync.
+    pub async fn resolve_wecom_app_for_bridge(
+        &self,
+        destination_id: &str,
+    ) -> Result<Option<hexgate_core::HostWecomAppConfig>, WebhookError> {
+        let Some(destination) = self
+            .database
+            .notifications()
+            .find_notification_destination(destination_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if destination.provider_plugin_id != WECOM_APP_PROVIDER_ID {
+            return Ok(None);
+        }
+        let secrets = self.read_secrets().await?;
+        let callback_map = self.read_wecom_callback_map().await?;
+        let callback = callback_map
+            .get(&destination.id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(build_host_wecom_app(
+            &destination,
+            secrets.get(&destination.id).map(String::as_str),
+            &callback,
+        ))
+    }
+
+    /// Lists all Lux `org.lux.notifier.wecom-app` destinations that have bidirectional callback
+    /// enabled for menu synchronization and legacy index fallback.
+    pub async fn list_wecom_apps_for_bridge(
+        &self,
+    ) -> Result<Vec<hexgate_core::HostWecomAppConfig>, WebhookError> {
+        let destinations = self
+            .database
+            .notifications()
+            .list_notification_destinations(0, 200)
+            .await?;
+        let secrets = self.read_secrets().await?;
+        let callback_map = self.read_wecom_callback_map().await?;
+        let mut apps = Vec::new();
+        for destination in &destinations {
+            if destination.provider_plugin_id != WECOM_APP_PROVIDER_ID {
+                continue;
+            }
+            let Some(callback) = callback_map.get(&destination.id) else {
+                continue;
+            };
+            if !callback.enabled {
+                continue;
+            }
+            if let Some(app) = build_host_wecom_app(
+                destination,
+                secrets.get(&destination.id).map(String::as_str),
+                callback,
+            ) {
+                apps.push(app);
+            }
+        }
+        Ok(apps)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredWecomCallbackConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    encoding_aes_key: String,
+    #[serde(default)]
+    admin_users: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WecomCallbackConfigView {
+    pub supported: bool,
+    pub enabled: bool,
+    pub token_configured: bool,
+    pub encoding_aes_key_configured: bool,
+    pub admin_users: String,
+    pub callback_path: String,
+    pub callback_url: Option<String>,
+    pub webhook_key_configured: bool,
+}
+
+fn build_wecom_callback_view(
+    destination_id: &str,
+    supported: bool,
+    stored: &StoredWecomCallbackConfig,
+    public_base_url: Option<&str>,
+    webhook_key: Option<&str>,
+) -> WecomCallbackConfigView {
+    let callback_path = format!("/api/hex/wechatwork/callback/{destination_id}");
+    let key = webhook_key.map(str::trim).filter(|value| !value.is_empty());
+    let path_with_key = match key {
+        Some(k) => format!("{callback_path}?key={k}"),
+        None => format!("{callback_path}?key=<你的 Webhook 令牌>"),
+    };
+    let callback_url = public_base_url
+        .map(str::trim)
+        .map(|base| base.trim_end_matches('/'))
+        .filter(|base| !base.is_empty())
+        .map(|base| format!("{base}{path_with_key}"));
+    WecomCallbackConfigView {
+        supported,
+        enabled: stored.enabled,
+        token_configured: !stored.token.trim().is_empty(),
+        encoding_aes_key_configured: !stored.encoding_aes_key.trim().is_empty(),
+        admin_users: stored.admin_users.clone(),
+        callback_path: path_with_key,
+        callback_url,
+        webhook_key_configured: key.is_some(),
+    }
+}
+
+fn build_host_wecom_app(
+    destination: &StoredNotificationDestination,
+    secret: Option<&str>,
+    callback: &StoredWecomCallbackConfig,
+) -> Option<hexgate_core::HostWecomAppConfig> {
+    let config: Value = serde_json::from_str(&destination.provider_config_json).ok()?;
+    let corp_id = config
+        .get("corpId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let agent_id = match config.get("agentId") {
+        Some(Value::Number(num)) => num.to_string(),
+        Some(Value::String(text)) => text.trim().to_owned(),
+        _ => String::new(),
+    };
+    let to_user = config
+        .get("toUser")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("@all")
+        .to_owned();
+    let proxy_url = config
+        .get("apiBase")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    Some(hexgate_core::HostWecomAppConfig {
+        destination_id: destination.id.clone(),
+        name: destination.name.clone(),
+        enabled: destination.enabled && callback.enabled,
+        corp_id,
+        agent_id,
+        secret: secret.map(str::trim).unwrap_or_default().to_owned(),
+        proxy_url,
+        token: callback.token.trim().to_owned(),
+        encoding_aes_key: callback.encoding_aes_key.trim().to_owned(),
+        admin_users: callback.admin_users.trim().to_owned(),
+        to_user,
+    })
+}
+
+async fn read_wecom_callback_map_file(
+    path: &Path,
+) -> Result<BTreeMap<String, StoredWecomCallbackConfig>, WebhookError> {
+    let contents = match fs::read_to_string(path).await {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(WebhookError::Io(error)),
+    };
+    serde_json::from_str(&contents).map_err(|error| WebhookError::Serialization(error.to_string()))
+}
+
+async fn write_wecom_callback_map_file(
+    path: &Path,
+    entries: &BTreeMap<String, StoredWecomCallbackConfig>,
+) -> Result<(), WebhookError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let contents = serde_json::to_vec_pretty(entries)
+        .map_err(|error| WebhookError::Serialization(error.to_string()))?;
+    let path = path.to_owned();
+    let temporary = path.with_file_name(format!(
+        ".{WECOM_CALLBACK_SECRET_FILE}.{}.tmp",
+        uuid::Uuid::now_v7()
+    ));
+    tokio::task::spawn_blocking(move || {
+        use std::{fs::OpenOptions, io::Write};
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let write_result = file.write_all(&contents).and_then(|()| file.sync_all());
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| WebhookError::Io(io::Error::other(error.to_string())))?
+    .map_err(WebhookError::Io)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1241,6 +1597,12 @@ pub enum WebhookEventType {
     PlaybackPaused,
     PlaybackProgress,
     PlaybackStopped,
+    CloudStrm,
+    CloudOrganizer,
+    CloudUpload,
+    CloudSubscription,
+    CloudAccount,
+    CloudSystem,
 }
 
 /// A pending change of the destination secret.
@@ -1287,7 +1649,19 @@ impl WebhookEventType {
         )
     }
 
-    pub const ALL: [Self; 10] = [
+    pub(crate) const fn is_cloud(self) -> bool {
+        matches!(
+            self,
+            Self::CloudStrm
+                | Self::CloudOrganizer
+                | Self::CloudUpload
+                | Self::CloudSubscription
+                | Self::CloudAccount
+                | Self::CloudSystem
+        )
+    }
+
+    pub const ALL: [Self; 16] = [
         Self::MediaAdded,
         Self::MediaRemoved,
         Self::ScanCompleted,
@@ -1298,6 +1672,12 @@ impl WebhookEventType {
         Self::PlaybackPaused,
         Self::PlaybackProgress,
         Self::PlaybackStopped,
+        Self::CloudStrm,
+        Self::CloudOrganizer,
+        Self::CloudUpload,
+        Self::CloudSubscription,
+        Self::CloudAccount,
+        Self::CloudSystem,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1312,6 +1692,12 @@ impl WebhookEventType {
             Self::PlaybackPaused => "PLAYBACK_PAUSED",
             Self::PlaybackProgress => "PLAYBACK_PROGRESS",
             Self::PlaybackStopped => "PLAYBACK_STOPPED",
+            Self::CloudStrm => "CLOUD_STRM",
+            Self::CloudOrganizer => "CLOUD_ORGANIZER",
+            Self::CloudUpload => "CLOUD_UPLOAD",
+            Self::CloudSubscription => "CLOUD_SUBSCRIPTION",
+            Self::CloudAccount => "CLOUD_ACCOUNT",
+            Self::CloudSystem => "CLOUD_SYSTEM",
         }
     }
 

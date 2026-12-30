@@ -27,6 +27,8 @@ import type {
   AdminPluginStore,
   AdminWebhookDelivery,
   AdminWebhookDestination,
+  AdminWecomCallbackConfig,
+  AdminWecomCallbackUpdateResult,
   ChapterSource,
   MetadataRefreshMode,
   AdminDirectoryPage,
@@ -218,6 +220,31 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
     return this.request<{ secret: string }>(
       `/api/v1/admin/notification-destinations/${encodeURIComponent(destinationId)}/rotate-secret`,
       secret ? { method: "POST", body: JSON.stringify({ secret }) } : { method: "POST" },
+    );
+  }
+
+  adminWecomCallback(destinationId: string) {
+    return this.request<{ wecomCallback: AdminWecomCallbackConfig }>(
+      `/api/v1/admin/notification-destinations/${encodeURIComponent(destinationId)}/wecom-callback`,
+    );
+  }
+
+  updateAdminWecomCallback(destinationId: string, input: {
+    enabled: boolean;
+    token?: string;
+    encodingAesKey?: string;
+    adminUsers?: string;
+  }) {
+    return this.request<AdminWecomCallbackUpdateResult>(
+      `/api/v1/admin/notification-destinations/${encodeURIComponent(destinationId)}/wecom-callback`,
+      { method: "PUT", body: JSON.stringify(input) },
+    );
+  }
+
+  syncAdminWecomMenu(destinationId: string) {
+    return this.request<{ synced: boolean; message: string }>(
+      `/api/v1/admin/notification-destinations/${encodeURIComponent(destinationId)}/wecom-callback/sync-menu`,
+      { method: "POST" },
     );
   }
 

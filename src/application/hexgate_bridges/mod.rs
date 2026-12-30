@@ -15,6 +15,7 @@ mod catalog;
 mod config;
 mod deletion;
 mod metadata;
+mod notifications;
 mod playback;
 mod scan;
 mod segments;
@@ -27,7 +28,7 @@ use std::{path::PathBuf, sync::Arc};
 use crate::{
     application::{
         hexgate::EmbeddedHexgateHandle, plugins::PluginService, scanner::ScanJobService,
-        user_avatars::UserAvatarService,
+        user_avatars::UserAvatarService, webhooks::WebhookService,
     },
     auth::{admin_api_key::AdminApiKeyService, users::UserStore},
     observability::resources::ResourceMetrics,
@@ -41,6 +42,7 @@ pub(crate) use catalog::{LuxCatalogBridge, LuxLibraryLookup};
 pub(crate) use config::LuxRuntimeConfigBridge;
 pub(crate) use deletion::{DeletedStrmSource, on_lux_strm_sources_deleted};
 pub(crate) use metadata::{LuxMetadataCacheBridge, record_lux_manual_selection_to_hexgate};
+pub(crate) use notifications::LuxNotificationBridge;
 pub(crate) use playback::{record_lux_playback_event_to_hexgate, schedule_detail_preheat_for_strm};
 pub(crate) use scan::{LuxScanBridge, StrmIngestHintCache};
 #[allow(unused_imports)]
@@ -71,6 +73,7 @@ pub(crate) fn wire_hexgate_bridges(
     admin_api_key: AdminApiKeyService,
     config_dir: Option<PathBuf>,
     plugins: Option<&PluginService>,
+    webhooks: Option<&WebhookService>,
 ) {
     let hint_cache = scan_jobs.strm_ingest_hints();
     let scan_bridge =
@@ -117,6 +120,13 @@ pub(crate) fn wire_hexgate_bridges(
 
     let api_token_bridge = Arc::new(LuxApiTokenBridge::new(admin_api_key));
     hexgate.state().set_host_api_tokens(Some(api_token_bridge));
+
+    if let Some(webhooks) = webhooks {
+        let notification_bridge = Arc::new(LuxNotificationBridge::new(webhooks.clone()));
+        hexgate
+            .state()
+            .set_host_notifications(Some(notification_bridge));
+    }
 
     if let Some(plugins) = plugins {
         plugins.set_hexgate(Some(hexgate.clone()));

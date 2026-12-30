@@ -461,6 +461,12 @@ pub(super) fn emby_event_name(event_type: WebhookEventType) -> &'static str {
         WebhookEventType::PlaybackPaused => "playback.pause",
         WebhookEventType::PlaybackProgress => "playback.progress",
         WebhookEventType::PlaybackStopped => "playback.stop",
+        WebhookEventType::CloudStrm => "lux.cloud.strm",
+        WebhookEventType::CloudOrganizer => "lux.cloud.organizer",
+        WebhookEventType::CloudUpload => "lux.cloud.upload",
+        WebhookEventType::CloudSubscription => "lux.cloud.subscription",
+        WebhookEventType::CloudAccount => "lux.cloud.account",
+        WebhookEventType::CloudSystem => "lux.cloud.system",
     }
 }
 
@@ -499,7 +505,14 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
                 | WebhookEventType::PlaybackPaused
                 | WebhookEventType::PlaybackProgress
                 | WebhookEventType::PlaybackStopped
+                | WebhookEventType::CloudStrm
+                | WebhookEventType::CloudOrganizer
+                | WebhookEventType::CloudUpload
+                | WebhookEventType::CloudSubscription
+                | WebhookEventType::CloudAccount
+                | WebhookEventType::CloudSystem
         ),
+        "title" | "content" | "sourceEvent" => event_type.is_cloud(),
         "removedSource" | "sourceId" | "deletedFileCount" => {
             matches!(event_type, WebhookEventType::MediaRemoved)
         }

@@ -172,6 +172,23 @@ export type AdminWebhookDestination = {
   updatedAt: number;
 };
 
+export type AdminWecomCallbackConfig = {
+  supported: boolean;
+  enabled: boolean;
+  tokenConfigured: boolean;
+  encodingAesKeyConfigured: boolean;
+  adminUsers: string;
+  callbackPath: string;
+  callbackUrl?: string | null;
+  webhookKeyConfigured: boolean;
+};
+
+export type AdminWecomCallbackUpdateResult = {
+  wecomCallback: AdminWecomCallbackConfig;
+  menuSynced?: boolean | null;
+  menuSyncError?: string | null;
+};
+
 export type AdminWebhookDelivery = {
   id: string;
   eventId: string;

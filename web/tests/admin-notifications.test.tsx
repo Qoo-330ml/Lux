@@ -127,6 +127,36 @@ describe("AdminNotificationsPage", () => {
     vi.spyOn(api, "retryAdminWebhookDelivery").mockResolvedValue(undefined);
     vi.spyOn(api, "testAdminWebhookDestination").mockResolvedValue({ status: 204 });
     vi.spyOn(api, "rotateAdminWebhookSecret").mockResolvedValue({ secret: "rotated-secret" });
+    vi.spyOn(api, "adminWecomCallback").mockResolvedValue({
+      wecomCallback: {
+        supported: true,
+        enabled: false,
+        tokenConfigured: false,
+        encodingAesKeyConfigured: false,
+        adminUsers: "",
+        callbackPath: "/api/hex/wechatwork/callback/destination-wecom",
+        callbackUrl: "https://lux.example.com/api/hex/wechatwork/callback/destination-wecom",
+        webhookKeyConfigured: true,
+      },
+    });
+    vi.spyOn(api, "updateAdminWecomCallback").mockResolvedValue({
+      wecomCallback: {
+        supported: true,
+        enabled: true,
+        tokenConfigured: true,
+        encodingAesKeyConfigured: true,
+        adminUsers: "AdminA",
+        callbackPath: "/api/hex/wechatwork/callback/destination-wecom",
+        callbackUrl: "https://lux.example.com/api/hex/wechatwork/callback/destination-wecom",
+        webhookKeyConfigured: true,
+      },
+      menuSynced: true,
+      menuSyncError: null,
+    });
+    vi.spyOn(api, "syncAdminWecomMenu").mockResolvedValue({
+      synced: true,
+      message: "企业微信自定义菜单已同步",
+    });
     vi.spyOn(api, "updateAdminWebhookDestination").mockResolvedValue({
       destination: {
         id: "destination-1",
@@ -1229,5 +1259,272 @@ describe("AdminNotificationsPage", () => {
       pluginLink!.dispatchEvent(clickEvent);
     });
     expect(clickEvent.defaultPrevented).toBe(true);
+  });
+
+  it("renders a unified notifications center with grouped media + cloud events and mobile delivery cell hooks", async () => {
+    vi.mocked(api.adminWebhookDeliveries).mockResolvedValueOnce({
+      deliveries: [{
+        id: "delivery-cloud-1",
+        eventId: "event-cloud-1",
+        destinationId: "destination-1",
+        destinationName: "本地接收器",
+        eventType: "CLOUD_SUBSCRIPTION",
+        status: "DELIVERED",
+        attemptCount: 1,
+        nextAttemptAt: 1_700_000_200,
+        lastHttpStatus: 200,
+        lastError: null,
+        title: "订阅追更命中",
+        content: "已转存第 8 集并触发 STRM 更新",
+        deliveredAt: 1_700_000_120,
+        createdAt: 1_700_000_100,
+        updatedAt: 1_700_000_120,
+      }],
+      page: 1,
+      pageSize: 20,
+      total: 1,
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, { initialEntries: ["/admin/notifications?tab=cloud"] }, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    // No fragmented Media vs Cloud top-level switch anymore
+    expect(container.querySelector(".lux-admin-hex-switch")).toBeNull();
+    expect(container.textContent).not.toContain("云盘与订阅推送");
+
+    // Create dialog exposes both media and cloud event groups
+    await act(async () => {
+      (container.querySelector('button[aria-label="新建通知"]') as HTMLButtonElement).click();
+    });
+    expect(container.textContent).toContain("媒体与播放事件");
+    expect(container.textContent).toContain("云盘、订阅与风控事件");
+    expect(container.querySelector('input[id="event-CLOUD_SUBSCRIPTION"]')).toBeTruthy();
+    expect(container.querySelector('input[id="event-CLOUD_STRM"]')).toBeTruthy();
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="关闭新建通知"]') as HTMLButtonElement).click();
+    });
+
+    // Delivery log displays cloud event label and mobile semantic table cell classes
+    await openDeliveriesTab();
+    expect(container.textContent).toContain("订阅与追更");
+    expect(container.querySelector("td.lux-notification-delivery-status")).toBeTruthy();
+    expect(container.querySelector("td.lux-notification-delivery-time")).toBeTruthy();
+    expect(container.querySelector("td.lux-notification-delivery-event")).toBeTruthy();
+    expect(container.querySelector("td.lux-notification-delivery-cell")).toBeTruthy();
+    expect(container.querySelector("td.lux-notification-delivery-dest")).toBeTruthy();
+    expect(container.querySelector("td.lux-notification-delivery-action")).toBeTruthy();
+  });
+
+  it("configures WeCom self-built app bidirectional callback and custom menu inside the edit dialog", async () => {
+    vi.mocked(api.adminWebhookDestinations).mockResolvedValueOnce({
+      destinations: [{
+        id: "destination-wecom",
+        name: "企微自建应用",
+        url: "",
+        payloadFormat: "LUX",
+        providerPluginId: "org.lux.notifier.wecom-app",
+        providerConfig: {
+          corpId: "ww123456",
+          agentId: 1000002,
+          toUser: "@all",
+        },
+        enabled: true,
+        allowPrivateNetwork: false,
+        eventTypes: ["MEDIA_ADDED", "CLOUD_SUBSCRIPTION"],
+        secretConfigured: true,
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_100,
+      }],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.mocked(api.adminNotificationProviders).mockResolvedValueOnce({
+      plugins: [{
+        id: "org.lux.notifier.wecom-app",
+        name: "企业微信自建应用",
+        description: "通过企业微信自建应用发送通知并支持双向回调菜单",
+        category: "NOTIFICATION",
+        version: "0.1.0",
+        runtime: "process",
+        capabilities: ["notification.send"],
+        status: "READY",
+        running: true,
+        installed: true,
+        enabled: true,
+        configured: true,
+        available: true,
+        configurable: true,
+        secretField: { key: "secret", label: "应用 Secret", type: "password", required: true, sensitive: true },
+        configFields: [
+          { key: "corpId", label: "企业 ID", type: "text", required: true, sensitive: false },
+          { key: "agentId", label: "应用 AgentId", type: "number", required: true, sensitive: false },
+          { key: "toUser", label: "成员 ID", type: "text", required: false, sensitive: false, defaultValue: "@all" },
+        ],
+        configSource: "PLUGIN_DEFAULT",
+      }],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const editButton = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("编辑"));
+    expect(editButton).toBeTruthy();
+    await act(async () => {
+      editButton!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(api.adminWecomCallback).toHaveBeenCalledWith("destination-wecom");
+    expect(container.textContent).toContain("企业微信双向回调与自定义菜单");
+    expect(container.textContent).toContain("https://lux.example.com/api/hex/wechatwork/callback/destination-wecom");
+
+    // Toggle bidirectional callback on and fill Token / EncodingAESKey / Admin UserIDs
+    const callbackToggle = [...container.querySelectorAll<HTMLInputElement>('.lux-notification-wecom-callback input[type="checkbox"]')][0];
+    expect(callbackToggle).toBeTruthy();
+    await act(async () => {
+      callbackToggle!.click();
+    });
+
+    const tokenInput = container.querySelector<HTMLInputElement>("#wecom-callback-token")!;
+    const aesInput = container.querySelector<HTMLInputElement>("#wecom-callback-aes-key")!;
+    const adminsInput = container.querySelector<HTMLInputElement>("#wecom-callback-admins")!;
+    const validAesKey = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(tokenInput, "wecom-cb-token");
+      tokenInput.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(aesInput, validAesKey);
+      aesInput.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(adminsInput, "AdminA,AdminB");
+      adminsInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLFormElement>(".lux-notification-edit-form")!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(api.updateAdminWebhookDestination).toHaveBeenCalledWith(
+      "destination-wecom",
+      expect.objectContaining({ providerPluginId: "org.lux.notifier.wecom-app" }),
+    );
+    expect(api.updateAdminWecomCallback).toHaveBeenCalledWith("destination-wecom", {
+      enabled: true,
+      token: "wecom-cb-token",
+      encodingAesKey: validAesKey,
+      adminUsers: "AdminA,AdminB",
+    });
+    expect(container.textContent).toContain("通知已保存，企业微信自定义菜单已同步。");
+  });
+
+  it("triggers manual WeCom custom menu sync when callback is already enabled", async () => {
+    vi.mocked(api.adminWebhookDestinations).mockResolvedValueOnce({
+      destinations: [{
+        id: "destination-wecom",
+        name: "企微自建应用",
+        url: "",
+        payloadFormat: "LUX",
+        providerPluginId: "org.lux.notifier.wecom-app",
+        providerConfig: { corpId: "ww123456", agentId: 1000002, toUser: "@all" },
+        enabled: true,
+        allowPrivateNetwork: false,
+        eventTypes: [],
+        secretConfigured: true,
+        createdAt: 1_700_000_000,
+        updatedAt: 1_700_000_100,
+      }],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.mocked(api.adminNotificationProviders).mockResolvedValueOnce({
+      plugins: [{
+        id: "org.lux.notifier.wecom-app",
+        name: "企业微信自建应用",
+        description: "通过企业微信自建应用发送通知并支持双向回调菜单",
+        category: "NOTIFICATION",
+        version: "0.1.0",
+        runtime: "process",
+        capabilities: ["notification.send"],
+        status: "READY",
+        running: true,
+        installed: true,
+        enabled: true,
+        configured: true,
+        available: true,
+        configurable: true,
+        secretField: { key: "secret", label: "应用 Secret", type: "password", required: true, sensitive: true },
+        configFields: [
+          { key: "corpId", label: "企业 ID", type: "text", required: true, sensitive: false },
+          { key: "agentId", label: "应用 AgentId", type: "number", required: true, sensitive: false },
+        ],
+        configSource: "PLUGIN_DEFAULT",
+      }],
+      total: 1,
+      page: 1,
+      pageSize: 50,
+    });
+    vi.mocked(api.adminWecomCallback).mockResolvedValueOnce({
+      wecomCallback: {
+        supported: true,
+        enabled: true,
+        tokenConfigured: true,
+        encodingAesKeyConfigured: true,
+        adminUsers: "AdminA",
+        callbackPath: "/api/hex/wechatwork/callback/destination-wecom",
+        callbackUrl: "https://lux.example.com/api/hex/wechatwork/callback/destination-wecom",
+        webhookKeyConfigured: true,
+      },
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(MemoryRouter, null, createElement(AdminNotificationsPage)),
+      ));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const editButton = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("编辑"));
+    await act(async () => {
+      editButton!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    const syncButton = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+      button.textContent?.includes("同步自定义菜单"),
+    );
+    expect(syncButton).toBeTruthy();
+    expect(syncButton?.disabled).toBe(false);
+    await act(async () => {
+      syncButton!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.syncAdminWecomMenu).toHaveBeenCalledWith("destination-wecom");
+    expect(container.textContent).toContain("企业微信自定义菜单已同步");
   });
 });

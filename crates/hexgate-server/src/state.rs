@@ -17,10 +17,9 @@ use hexgate_core::config::{
 use hexgate_core::hexlog::{HEXLOG_SCHEMA_VERSION, HexLogEvent, HexLogFact, parse_hexlog_payload};
 use hexgate_core::{
     EventBus, HexError, HexgateConfig, HostApiTokenBridge, HostCatalogLookup,
-    HostMetadataCacheBridge,
-    HostRuntimeConfigBridge, HostSegmentsSyncCallback, HostTelemetryBridge,
-    HostUserProvisioningBridge, Result, StorageDriver, StreamResolution, StrmIngestHint,
-    UploadOutcome, VfsKind, normalize_cloud_path,
+    HostMetadataCacheBridge, HostNotificationBridge, HostRuntimeConfigBridge,
+    HostSegmentsSyncCallback, HostTelemetryBridge, HostUserProvisioningBridge, Result,
+    StorageDriver, StreamResolution, StrmIngestHint, UploadOutcome, VfsKind, normalize_cloud_path,
 };
 use hexgate_db::{
     ApiRequestLogEntry, BINDING_GENERATION_GLOBAL_SCOPE, Database, LogBatcher, Store,
@@ -1096,6 +1095,7 @@ fn build_anomaly_notification_hook(
             }
             let level = entry.level.trim().to_ascii_lowercase();
             let event_name = notification_event_for_system_log(&entry);
+            let has_host_notifications = notifications.host_notifications().is_some();
             let (enabled, go_cfg, rust_channels, fallback_link) = {
                 let cfg = config.read();
                 (
@@ -1105,13 +1105,13 @@ fn build_anomaly_notification_hook(
                     crate::routes::emby_segments::hexgate_public_base_url(&cfg).unwrap_or_default(),
                 )
             };
-            if !enabled {
+            if !has_host_notifications && !enabled {
                 return;
             }
 
             let go_allowed = go_cfg.enabled && is_notification_event_enabled(&go_cfg, &event_name);
             let has_rust_channels = rust_channels.iter().any(|c| c.enabled);
-            if !go_allowed && !has_rust_channels {
+            if !has_host_notifications && !go_allowed && !has_rust_channels {
                 return;
             }
 
@@ -1148,6 +1148,19 @@ fn build_anomaly_notification_hook(
                         body, decision.suppressed_before
                     );
                 }
+            }
+
+            if has_host_notifications {
+                let rich = RichNotificationMessage {
+                    title: title.clone(),
+                    content: body.clone(),
+                    link: fallback_link,
+                    ..Default::default()
+                };
+                let _ = notifications
+                    .send_host_notification(Some(&event_name), &rich, None)
+                    .await;
+                return;
             }
 
             if go_allowed {
@@ -3764,6 +3777,23 @@ impl AppState {
 
     pub fn host_api_tokens(&self) -> Option<Arc<dyn HostApiTokenBridge>> {
         self.host_api_tokens.read().clone()
+    }
+
+    pub fn set_host_notifications(&self, bridge: Option<Arc<dyn HostNotificationBridge>>) {
+        self.services.notifications.set_host_notifications(bridge);
+    }
+
+    pub fn host_notifications(&self) -> Option<Arc<dyn HostNotificationBridge>> {
+        self.services.notifications.host_notifications()
+    }
+
+    /// Synchronizes the WeCom self-built app custom menu for a host-managed notification
+    /// destination (`org.lux.notifier.wecom-app`).
+    pub async fn sync_wecom_menu_for_host_app(
+        &self,
+        app: hexgate_core::HostWecomAppConfig,
+    ) -> std::result::Result<(), String> {
+        crate::routes::auth_sys::sync_wecom_menu_for_host_app_inner(self, app).await
     }
 
     /// Synchronize Lux host runtime configuration (outbound proxy URL, trusted proxy CIDRs,
@@ -6971,7 +7001,8 @@ impl AppState {
             (cfg.notification.clone(), list, fallback_link)
         };
 
-        if channels.is_empty() && !go_cfg.enabled {
+        let has_host_notifications = self.services.notifications.host_notifications().is_some();
+        if !has_host_notifications && channels.is_empty() && !go_cfg.enabled {
             return (0, Vec::new());
         }
 
@@ -7063,6 +7094,23 @@ impl AppState {
                 .should_suppress(key, msg.throttle_secs.max(60))
         {
             return (0, Vec::new());
+        }
+
+        if has_host_notifications {
+            let mut rich = RichNotificationMessage::from(msg);
+            if rich.link.trim().is_empty() && !fallback_link.is_empty() {
+                rich.link = fallback_link;
+            }
+            return match self
+                .services
+                .notifications
+                .send_host_notification(None, &rich, None)
+                .await
+            {
+                Some(Ok(n)) => (n, Vec::new()),
+                Some(Err(e)) => (0, vec![format!("host_notification: {e}")]),
+                None => (0, Vec::new()),
+            };
         }
 
         let mut dispatch_msg = msg.clone();

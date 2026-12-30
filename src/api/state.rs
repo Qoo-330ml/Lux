@@ -1305,6 +1305,7 @@ impl AppState {
                     ready.admin_api_key.clone(),
                     config_dir,
                     Some(&ready.plugins),
+                    ready.webhooks.as_ref(),
                 );
             }
             ready.deletion.set_hexgate(Some(hexgate.clone()));
@@ -1342,6 +1343,7 @@ impl AppState {
                     ready.admin_api_key.clone(),
                     Some(config_dir),
                     Some(&ready.plugins),
+                    ready.webhooks.as_ref(),
                 );
             }
             let legacy_webhook_key = {

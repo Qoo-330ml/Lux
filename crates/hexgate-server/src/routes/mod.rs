@@ -10,7 +10,7 @@
 //! - `hexpool_pt_mcp`: HexPool collaborative assist, PT custom adapters & extension sync, OpenAPI & MCP
 //! - `plugins`: Multi-cloud storage, source & downloader plugin instance registry
 
-mod auth_sys;
+pub(crate) mod auth_sys;
 mod economy_pay;
 pub(crate) mod emby_segments;
 mod files_storage;

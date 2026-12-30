@@ -1188,13 +1188,9 @@ async fn deliver_rich_notification(
     event_name: Option<&str>,
     rich: &RichNotificationMessage,
 ) {
-    let (go_cfg, rust_channels_enabled, fallback_link) = {
+    let fallback_link = {
         let cfg = state.config.read();
-        (
-            cfg.notification.clone(),
-            cfg.notifications.enabled && cfg.notifications.channels.iter().any(|c| c.enabled),
-            default_arrival_link(&cfg),
-        )
+        default_arrival_link(&cfg)
     };
     let effective_rich = if rich.link.trim().is_empty() && !fallback_link.is_empty() {
         let mut cloned = rich.clone();
@@ -1202,6 +1198,24 @@ async fn deliver_rich_notification(
         std::borrow::Cow::Owned(cloned)
     } else {
         std::borrow::Cow::Borrowed(rich)
+    };
+    if let Some(res) = state
+        .services
+        .notifications
+        .send_host_notification(event_name, effective_rich.as_ref(), None)
+        .await
+    {
+        if let Err(e) = res {
+            warn!(error = %e, "failed to dispatch host notification");
+        }
+        return;
+    }
+    let (go_cfg, rust_channels_enabled) = {
+        let cfg = state.config.read();
+        (
+            cfg.notification.clone(),
+            cfg.notifications.enabled && cfg.notifications.channels.iter().any(|c| c.enabled),
+        )
     };
     if go_cfg.enabled
         && let Err(e) = state

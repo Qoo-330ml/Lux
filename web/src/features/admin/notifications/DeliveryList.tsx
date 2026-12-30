@@ -104,7 +104,7 @@ export function DeliveryList({ deliveries, total, page, pageSize, status, destin
             <tbody>
               {deliveries.map((delivery) => (
                 <tr key={delivery.id} className={`is-${delivery.status.toLowerCase()}`}>
-                  <td>
+                  <td className="lux-notification-delivery-status">
                     <span className={delivery.status === "DELIVERED" ? "lux-user-badge is-ok" : delivery.status === "FAILED" ? "lux-user-badge is-warn" : "lux-user-badge"}>
                       {deliveryStatusLabel(delivery.status)}
                     </span>
@@ -112,14 +112,14 @@ export function DeliveryList({ deliveries, total, page, pageSize, status, destin
                   <td className="lux-notification-delivery-time">
                     <time dateTime={new Date(delivery.createdAt * 1000).toISOString()}>{formatDeliveryTime(delivery.createdAt)}</time>
                   </td>
-                  <td>{eventLabel(delivery.eventType)}</td>
+                  <td className="lux-notification-delivery-event">{eventLabel(delivery.eventType)}</td>
                   <td className="lux-notification-delivery-cell" title={delivery.content || undefined}>
                     <strong>{delivery.title || eventLabel(delivery.eventType)}</strong>
                     {delivery.content ? <span>{delivery.content.replace(/\s+/g, " ")}</span> : null}
                     {delivery.status !== "DELIVERED" ? <small>{delivery.lastError || `尝试 ${delivery.attemptCount} 次`}</small> : null}
                   </td>
-                  <td>{delivery.destinationName}</td>
-                  <td>
+                  <td className="lux-notification-delivery-dest">{delivery.destinationName}</td>
+                  <td className="lux-notification-delivery-action">
                     {delivery.status === "FAILED" ? (
                       <LuxIconButton
                         className="lux-icon-button-small"
