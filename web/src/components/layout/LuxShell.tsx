@@ -1,6 +1,7 @@
 import {
   ArrowLeft,
   Blocks,
+  ChevronDown,
   ChevronLeft,
   Compass,
   CreditCard,
@@ -56,6 +57,7 @@ import { LuxIconButton } from "../ui";
 import { ShellContext } from "./shell-context";
 
 const DEFAULT_BROWSER_TITLE = "Lux Server - Lux";
+const SIDEBAR_LIBRARIES_EXPANDED_KEY_PREFIX = "lux.sidebar.libraries-expanded.v1";
 
 const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
   "/discover": () => import("../../features/discover/DiscoverPage"),
@@ -89,6 +91,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   const [avatarImageFailed, setAvatarImageFailed] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [librariesExpanded, setLibrariesExpanded] = useState(() => readSidebarLibrariesExpanded(user.id));
   const [sidebarQuery, setSidebarQuery] = useState(() => readSearchQuery(location.pathname, location.search));
   const [theme, setTheme] = useState<LuxTheme>(() => readAccountSettings(user.id).theme);
 
@@ -208,6 +211,7 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   useEffect(() => {
     setAvatarUrl(api.avatarUrl());
     setAvatarImageFailed(false);
+    setLibrariesExpanded(readSidebarLibrariesExpanded(user.id));
   }, [user.id]);
 
   useEffect(() => {
@@ -452,39 +456,50 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                 <History size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>历史</span>
               </NavLink>
-              <NavLink className={navClass} to="/portal" onPointerEnter={() => preload("/portal")} onFocus={() => preload("/portal")}>
-                <Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />
-                <span>会员与积分</span>
-              </NavLink>
-              <NavLink className={navClass} to="/pay" onPointerEnter={() => preload("/pay")} onFocus={() => preload("/pay")}>
-                <CreditCard size={16} strokeWidth={1.9} aria-hidden="true" />
-                <span>会员购买</span>
-              </NavLink>
 
-              <div className="lux-sidebar-group-label lux-sidebar-group-spaced">媒体库</div>
-              <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
-                <Library size={16} strokeWidth={1.9} aria-hidden="true" />
-                <span>全部媒体库</span>
-                {libraries.length > 0 ? <span className="lux-nav-count">{libraries.length}</span> : null}
-              </NavLink>
-              {libraries.map((library) => {
-                const Icon = librarySidebarIcon(library);
-                return (
-                  <NavLink
-                    key={library.id}
-                    className={navClass}
-                    to={`/libraries/${encodeURIComponent(library.id)}`}
-                    onPointerEnter={() => void prefetchLibraryPage(queryClient, library)}
-                    onFocus={() => void prefetchLibraryPage(queryClient, library)}
-                  >
-                    <Icon size={16} strokeWidth={1.85} aria-hidden="true" />
-                    <span className="lux-nav-label">{library.name}</span>
-                    {library.itemCount != null ? (
-                      <span className="lux-nav-count">{library.itemCount.toLocaleString("zh-CN")}</span>
-                    ) : null}
+              <details
+                className="lux-sidebar-collapsible lux-sidebar-group-spaced"
+                open={librariesExpanded}
+                onToggle={(event) => {
+                  const next = event.currentTarget.open;
+                  if (next === librariesExpanded) return;
+                  setLibrariesExpanded(next);
+                  writeSidebarLibrariesExpanded(user.id, next);
+                }}
+              >
+                <summary className="lux-sidebar-group-label lux-sidebar-group-toggle">
+                  <ChevronDown size={13} strokeWidth={2.2} className="lux-sidebar-group-chevron" aria-hidden="true" />
+                  <span>媒体库</span>
+                  {!librariesExpanded && libraries.length > 0 ? (
+                    <span className="lux-sidebar-group-count">{libraries.length}</span>
+                  ) : null}
+                </summary>
+                <div className="lux-sidebar-collapsible-list">
+                  <NavLink className={navClass} to="/libraries" end onPointerEnter={() => preload("/libraries")} onFocus={() => preload("/libraries")}>
+                    <Library size={16} strokeWidth={1.9} aria-hidden="true" />
+                    <span>全部媒体库</span>
+                    {libraries.length > 0 ? <span className="lux-nav-count">{libraries.length}</span> : null}
                   </NavLink>
-                );
-              })}
+                  {libraries.map((library) => {
+                    const Icon = librarySidebarIcon(library);
+                    return (
+                      <NavLink
+                        key={library.id}
+                        className={navClass}
+                        to={`/libraries/${encodeURIComponent(library.id)}`}
+                        onPointerEnter={() => void prefetchLibraryPage(queryClient, library)}
+                        onFocus={() => void prefetchLibraryPage(queryClient, library)}
+                      >
+                        <Icon size={16} strokeWidth={1.85} aria-hidden="true" />
+                        <span className="lux-nav-label">{library.name}</span>
+                        {library.itemCount != null ? (
+                          <span className="lux-nav-count">{library.itemCount.toLocaleString("zh-CN")}</span>
+                        ) : null}
+                      </NavLink>
+                    );
+                  })}
+                </div>
+              </details>
 
               {user.canManageServer ? (
                 <>
@@ -516,7 +531,19 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                     <span>资源订阅</span>
                   </NavLink>
                 </>
-              ) : null}
+              ) : (
+                <>
+                  <div className="lux-sidebar-group-label lux-sidebar-group-spaced">会员服务</div>
+                  <NavLink className={navClass} to="/portal" onPointerEnter={() => preload("/portal")} onFocus={() => preload("/portal")}>
+                    <Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />
+                    <span>会员与积分</span>
+                  </NavLink>
+                  <NavLink className={navClass} to="/pay" onPointerEnter={() => preload("/pay")} onFocus={() => preload("/pay")}>
+                    <CreditCard size={16} strokeWidth={1.9} aria-hidden="true" />
+                    <span>会员购买</span>
+                  </NavLink>
+                </>
+              )}
             </nav>
           </div>
 
@@ -793,4 +820,29 @@ function mobileSearchOrbClass({ isActive }: { isActive: boolean }) {
 function preloadShellRoute(to: string) {
   const load = shellRouteLoaders[to];
   if (load) void load().catch(() => undefined);
+}
+
+function sidebarLibrariesStorageKey(userId: string): string {
+  return `${SIDEBAR_LIBRARIES_EXPANDED_KEY_PREFIX}:${userId}`;
+}
+
+function readSidebarLibrariesExpanded(userId: string): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = window.localStorage.getItem(sidebarLibrariesStorageKey(userId));
+    if (raw === "0") return false;
+    if (raw === "1") return true;
+  } catch {
+    // Ignore storage access errors in restricted browsing contexts.
+  }
+  return true;
+}
+
+function writeSidebarLibrariesExpanded(userId: string, expanded: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(sidebarLibrariesStorageKey(userId), expanded ? "1" : "0");
+  } catch {
+    // Ignore storage write errors in restricted browsing contexts.
+  }
 }

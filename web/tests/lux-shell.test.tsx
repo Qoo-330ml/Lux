@@ -282,6 +282,17 @@ describe("LuxShell user control", () => {
     expect(container.querySelector('.lux-desktop-nav a[href="/portal"]')?.textContent).toBe("会员与积分");
     expect(container.querySelector('.lux-desktop-nav a[href="/pay"]')?.textContent).toBe("会员购买");
     expect(container.querySelector('.lux-desktop-nav a[href="/search"]')).toBeNull();
+    const groupLabels = [...container.querySelectorAll(".lux-desktop-nav .lux-sidebar-group-label")].map((el) => el.textContent);
+    expect(groupLabels).toEqual(["浏览", "媒体库", "会员服务"]);
+    const navChildren = [...container.querySelectorAll(".lux-desktop-nav > *")];
+    const membershipHeaderIndex = navChildren.findIndex((el) => el.textContent === "会员服务");
+    const librariesGroupIndex = navChildren.findIndex((el) => el.tagName === "DETAILS");
+    const portalIndex = navChildren.findIndex((el) => el.getAttribute("href") === "/portal");
+    const payIndex = navChildren.findIndex((el) => el.getAttribute("href") === "/pay");
+    expect(librariesGroupIndex).toBeGreaterThan(0);
+    expect(membershipHeaderIndex).toBeGreaterThan(librariesGroupIndex);
+    expect(portalIndex).toBe(membershipHeaderIndex + 1);
+    expect(payIndex).toBe(membershipHeaderIndex + 2);
     const mobileTabs = [...container.querySelectorAll(".lux-mobile-tabbar-pill a")].map((el) => ({
       href: el.getAttribute("href"),
       label: el.textContent,
@@ -325,6 +336,13 @@ describe("LuxShell user control", () => {
     ]);
     expect(container.querySelector(".lux-mobile-tabbar-pill.is-four-tabs")).not.toBeNull();
     expect(container.querySelector('.lux-desktop-nav a[href="/discover"]')).not.toBeNull();
+    expect(container.querySelector('.lux-desktop-nav a[href="/portal"]')).toBeNull();
+    expect(container.querySelector('.lux-desktop-nav a[href="/pay"]')).toBeNull();
+    expect([...container.querySelectorAll(".lux-desktop-nav .lux-sidebar-group-label")].map((el) => el.textContent)).toEqual([
+      "浏览",
+      "媒体库",
+      "服务端",
+    ]);
     expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();
     expect(container.querySelector(".lux-mobile-back-link")).toBeNull();
     expect(container.querySelector(".lux-app.is-mobile-discover-route")).not.toBeNull();
@@ -953,6 +971,67 @@ describe("LuxShell user control", () => {
 
     expect(container.querySelector('.lux-sidebar a[href="/admin"]')?.getAttribute("aria-current")).toBeNull();
     expect(container.querySelector('.lux-sidebar a[href="/admin/libraries"]')?.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("allows collapsing and expanding the sidebar media libraries group with per-user persistence", async () => {
+    vi.spyOn(api, "homeLibraries").mockResolvedValue({
+      libraries: [
+        { id: "lib-1", name: "电影库", kind: "MOVIE", itemCount: 12 },
+        { id: "lib-2", name: "剧集库", kind: "SERIES", itemCount: 8 },
+      ],
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      renderWithProviders(root,
+        <MemoryRouter>
+          <LuxShell user={{ id: "user-1", usernameNormalized: "alice" }} />
+        </MemoryRouter>,
+      );
+    });
+    await vi.waitFor(() => expect(container.querySelector('.lux-sidebar a[href="/libraries/lib-1"]')).not.toBeNull());
+
+    const details = container.querySelector<HTMLDetailsElement>(".lux-sidebar-collapsible");
+    const summary = container.querySelector<HTMLElement>(".lux-sidebar-group-toggle");
+    expect(details).not.toBeNull();
+    expect(summary).not.toBeNull();
+    expect(details?.open).toBe(true);
+    expect(summary?.querySelector(".lux-sidebar-group-count")).toBeNull();
+
+    // Collapse the media libraries section and verify collapsed badge + persistence.
+    await act(async () => {
+      details!.open = false;
+      details!.dispatchEvent(new Event("toggle"));
+    });
+    expect(details?.open).toBe(false);
+    expect(summary?.querySelector(".lux-sidebar-group-count")?.textContent).toBe("2");
+    expect(localStorage.getItem("lux.sidebar.libraries-expanded.v1:user-1")).toBe("0");
+
+    // Remounting for the same user restores the collapsed state.
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => {
+      renderWithProviders(root,
+        <MemoryRouter>
+          <LuxShell user={{ id: "user-1", usernameNormalized: "alice" }} />
+        </MemoryRouter>,
+      );
+    });
+    expect(container.querySelector<HTMLDetailsElement>(".lux-sidebar-collapsible")?.open).toBe(false);
+
+    // Another user defaults to expanded independently.
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => {
+      renderWithProviders(root,
+        <MemoryRouter>
+          <LuxShell user={{ id: "user-2", usernameNormalized: "bob" }} />
+        </MemoryRouter>,
+      );
+    });
+    expect(container.querySelector<HTMLDetailsElement>(".lux-sidebar-collapsible")?.open).toBe(true);
   });
 
   it("removes theme-color at the top of immersive routes and restores it on scroll or non-immersive routes", () => {

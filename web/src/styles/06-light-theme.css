@@ -105,6 +105,8 @@ html[data-lux-theme="light"] .lux-nav-link { color: var(--lux-text); }
 
 html[data-lux-theme="light"] .lux-nav-link:hover { color: var(--lux-text); background: rgba(28,28,34,.06); }
 
+html[data-lux-theme="light"] .lux-sidebar-group-toggle:hover { color: var(--lux-text); background: rgba(28,28,34,.06); }
+
 html[data-lux-theme="light"] .lux-nav-link.is-active { color: var(--lux-accent); background: color-mix(in srgb, var(--lux-accent) 12%, transparent); }
 
 html[data-lux-theme="light"] .lux-icon-button { border-color: transparent; color: var(--lux-text); background: transparent; }
