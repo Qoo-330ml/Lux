@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { useToast } from "@/lib/toast"
-import { apiFetch, copyText, isEmbeddedInLux } from "@/lib/utils"
+import { apiFetch, copyText, fetchEmbeddedLuxTokenForScope, isEmbeddedInLux } from "@/lib/utils"
 import {
   type ConfigData,
   type ConfigValue,
@@ -31,6 +31,7 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [apiPathCopied, setAPIPathCopied] = useState(false)
+  const [embeddedShareToken, setEmbeddedShareToken] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -51,6 +52,11 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
       .finally(() => {
         if (active) setLoading(false)
       })
+    if (isEmbeddedInLux()) {
+      void fetchEmbeddedLuxTokenForScope("share_transfer").then(token => {
+        if (active) setEmbeddedShareToken(token)
+      })
+    }
     return () => { active = false }
   }, [open, toast])
 
@@ -87,8 +93,10 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
   }
 
   const embedded = isEmbeddedInLux()
-  const webhookKey = config.system.webhook_api_key
-  const encodedKey = webhookKey ? encodeURIComponent(webhookKey) : "<外部接口 API Key>"
+  const webhookKey = embedded ? embeddedShareToken : config.system.webhook_api_key
+  const encodedKey = webhookKey
+    ? encodeURIComponent(webhookKey)
+    : (embedded ? "<请先在服务器设置→API 令牌中创建“分享转存”令牌>" : "<外部接口 API Key>")
   const publicHost = normalizePublicHost(config.system.public_host)
   const originFallback = embedded && typeof window !== "undefined" ? window.location.origin : ""
   const apiPrefix = embedded ? "/api/hex" : "/api"

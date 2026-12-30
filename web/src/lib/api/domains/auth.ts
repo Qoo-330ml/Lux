@@ -14,6 +14,10 @@ import type {
   PublicUserRegistrationResendInput,
   RegistrationMode,
   AdminApiKey,
+  AdminApiTokenListResponse,
+  AdminApiTokenResponse,
+  CreateAdminApiTokenInput,
+  UpdateAdminApiTokenInput,
   DatabaseSetupInput,
   LibraryKind,
   UserLibraryOrder,
@@ -267,6 +271,36 @@ export class AuthApiClient extends LuxApiTransport {
 
   revokeAdminApiKey() {
     return this.request<void>("/api/v1/admin/api-key", { method: "DELETE" });
+  }
+
+  adminApiTokens() {
+    return this.request<AdminApiTokenListResponse>("/api/v1/admin/api-tokens");
+  }
+
+  createAdminApiToken(input: CreateAdminApiTokenInput) {
+    return this.request<AdminApiTokenResponse>("/api/v1/admin/api-tokens", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  updateAdminApiToken(id: string, input: UpdateAdminApiTokenInput) {
+    return this.request<AdminApiTokenResponse>(`/api/v1/admin/api-tokens/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  rotateAdminApiToken(id: string) {
+    return this.request<AdminApiTokenResponse>(`/api/v1/admin/api-tokens/${encodeURIComponent(id)}/rotate`, {
+      method: "POST",
+    });
+  }
+
+  deleteAdminApiToken(id: string) {
+    return this.request<void>(`/api/v1/admin/api-tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
   }
 
   avatarUrl(cacheKey?: string) {

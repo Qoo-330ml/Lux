@@ -127,7 +127,7 @@ export function hexRoute(path: string): string {
     next.set("tab", "sources")
     return `/admin/sources?${next.toString()}`
   }
-  if (pathname === "/settings/notify") return withQuery("/admin/notifications", { tab: "cloud" })
+  if (pathname === "/settings/notify") return withQuery("/admin/notifications")
   if (pathname === "/settings/general" || pathname === "/settings" || pathname === "/config" || pathname === "/about") {
     return withQuery("/admin/settings")
   }
@@ -447,4 +447,30 @@ export async function apiFetch(path: string, options?: RequestInit) {
     }
   }
   return res
+}
+
+export async function fetchEmbeddedLuxTokenForScope(
+  scope: "admin" | "share_transfer" | "webhook",
+): Promise<string | null> {
+  if (!isEmbeddedInLux()) return null
+  try {
+    const res = await fetch("/api/v1/admin/api-tokens", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    })
+    if (!res.ok) return null
+    const payload = (await res.json()) as {
+      tokens?: Array<{ token?: string; scopes?: string[] }>
+    }
+    const matched = payload.tokens?.find(
+      item =>
+        typeof item.token === "string" &&
+        item.token.trim().length > 0 &&
+        Array.isArray(item.scopes) &&
+        item.scopes.includes(scope),
+    )
+    return matched?.token?.trim() || null
+  } catch {
+    return null
+  }
 }

@@ -469,3 +469,40 @@ pub trait HostTelemetryBridge: Send + Sync {
     /// Non-blocking snapshot from host `ResourceMetrics` (never spawns subprocesses or blocks Tokio).
     fn sample_non_blocking(&self) -> Option<HostTelemetrySnapshot>;
 }
+
+// =============================================================================
+// 7. Host Unified Scoped API Token Bridge (Lux SSOT -> Hexgate Webhooks & 302)
+// =============================================================================
+
+/// Scopes granted by unified Lux API tokens and enforced by embedded Hexgate routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostApiTokenScope {
+    Admin,
+    ShareTransfer,
+    Webhook,
+}
+
+/// Result of verifying a presented credential against the host's scoped API token store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostApiTokenCheck {
+    Authorized,
+    Unauthorized,
+    NotConfigured,
+}
+
+#[async_trait]
+pub trait HostApiTokenBridge: Send + Sync {
+    /// Verifies `candidate` in constant time against host tokens granting `scope`.
+    async fn verify_token(
+        &self,
+        candidate: Option<&str>,
+        scope: HostApiTokenScope,
+    ) -> HostApiTokenCheck;
+
+    /// Returns the first configured token plaintext granting `scope`, if any.
+    async fn first_token_for_scope(&self, _scope: HostApiTokenScope) -> Option<String> {
+        None
+    }
+}
+

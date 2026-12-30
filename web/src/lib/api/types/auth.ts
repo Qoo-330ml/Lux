@@ -167,3 +167,31 @@ export type AdminApiKey = {
   configured: boolean;
   apiKey?: string | null;
 };
+
+export type ApiTokenScope = "admin" | "share_transfer" | "webhook";
+
+export type AdminApiToken = {
+  id: string;
+  name: string;
+  token: string;
+  scopes: ApiTokenScope[];
+  createdAt: string;
+};
+
+export type AdminApiTokenListResponse = {
+  tokens: AdminApiToken[];
+};
+
+export type AdminApiTokenResponse = {
+  token: AdminApiToken;
+};
+
+export type CreateAdminApiTokenInput = {
+  name: string;
+  scopes: ApiTokenScope[];
+};
+
+export type UpdateAdminApiTokenInput = {
+  name?: string;
+  scopes?: ApiTokenScope[];
+};

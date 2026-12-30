@@ -79,6 +79,7 @@ describe("AdminSettingsPage network proxy", () => {
   beforeEach(() => {
     vi.spyOn(api, "adminSettings").mockResolvedValue(settings);
     vi.spyOn(api, "adminPlugins").mockResolvedValue({ plugins: [] });
+    vi.spyOn(api, "adminApiTokens").mockResolvedValue({ tokens: [] });
     vi.spyOn(api, "adminHexConfig").mockResolvedValue({
       data: {
         system: { webhook_api_key: "", proxy: "http://192.168.1.2:7890/" },
@@ -345,11 +346,19 @@ describe("AdminSettingsPage network proxy", () => {
     }));
   });
 
-  it("shows the shared API key in server settings", async () => {
-    vi.spyOn(api, "adminApiKey").mockResolvedValue({ configured: false, apiKey: null });
-    const rotate = vi.spyOn(api, "rotateAdminApiKey").mockResolvedValue({
-      configured: true,
-      apiKey: "lux_test_shared_key",
+  it("creates, displays, and copies unified scoped API tokens in server settings", async () => {
+    const createdToken = {
+      id: "tok-share-1",
+      name: "iOS 分享转存",
+      token: "lux_test_shared_key",
+      scopes: ["share_transfer" as const],
+      createdAt: "2026-04-20T08:00:00Z",
+    };
+    let storedTokens: typeof createdToken[] = [];
+    vi.mocked(api.adminApiTokens).mockImplementation(async () => ({ tokens: storedTokens }));
+    const create = vi.spyOn(api, "createAdminApiToken").mockImplementation(async (input) => {
+      storedTokens = [{ ...createdToken, name: input.name, scopes: [...input.scopes] as typeof createdToken["scopes"] }];
+      return { token: storedTokens[0]! };
     });
     Object.assign(navigator, { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -367,22 +376,51 @@ describe("AdminSettingsPage network proxy", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(container.textContent).toContain("共享管理员 API Key");
+    expect(container.textContent).toContain("API 令牌");
     await act(async () => {
-      container.querySelector<HTMLButtonElement>(".lux-account-api-key-generate")?.click();
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("新建令牌"))
+        ?.click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(rotate).toHaveBeenCalledOnce();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    const nameInput = dialog?.querySelector<HTMLInputElement>("input[type='text']");
+    expect(nameInput).toBeTruthy();
+    const checkboxes = [...(dialog?.querySelectorAll<HTMLInputElement>("input[type='checkbox']") ?? [])];
+    expect(checkboxes.length).toBe(3);
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(nameInput, "iOS 分享转存");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      // Uncheck default "admin" (index 0) and check "share_transfer" (index 1)
+      checkboxes[0]?.click();
+      checkboxes[1]?.click();
+    });
+
+    await act(async () => {
+      [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .find((button) => button.textContent?.includes("创建令牌"))
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(create).toHaveBeenCalledWith({
+      name: "iOS 分享转存",
+      scopes: ["share_transfer"],
+    });
+    expect(container.textContent).toContain("iOS 分享转存");
     expect(container.textContent).toContain("lux_test_shared_key");
 
     await act(async () => {
       [...container.querySelectorAll<HTMLButtonElement>("button")]
-        .find((button) => button.textContent?.includes("复制 Key"))
+        .find((button) => button.textContent?.trim() === "复制")
         ?.click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith("lux_test_shared_key");
-    expect(container.textContent).toContain("API Key 已复制到剪贴板");
+    expect(container.textContent).toContain("已复制令牌「iOS 分享转存」");
   });
 
   it("tests the four network targets and shows egress details", async () => {
@@ -470,8 +508,18 @@ describe("AdminSettingsPage network proxy", () => {
     expect(proxyInput?.value).toBe("http://10.0.0.5:7890");
   });
 
-  it("falls back to execCommand when copying the shared API key on non-HTTPS origins", async () => {
-    vi.spyOn(api, "adminApiKey").mockResolvedValue({ configured: true, apiKey: "lux_lan_key" });
+  it("falls back to execCommand when copying an API token on non-HTTPS origins", async () => {
+    vi.mocked(api.adminApiTokens).mockResolvedValue({
+      tokens: [
+        {
+          id: "tok-lan",
+          name: "默认管理员令牌",
+          token: "lux_lan_key",
+          scopes: ["admin"],
+          createdAt: "2026-04-20T08:00:00Z",
+        },
+      ],
+    });
     const originalClipboard = navigator.clipboard;
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
     const execCommand = vi.fn().mockReturnValue(true);
@@ -492,12 +540,12 @@ describe("AdminSettingsPage network proxy", () => {
 
       await act(async () => {
         [...container.querySelectorAll<HTMLButtonElement>("button")]
-          .find((button) => button.textContent?.includes("复制 Key"))
+          .find((button) => button.textContent?.trim() === "复制")
           ?.click();
         await Promise.resolve();
       });
       expect(execCommand).toHaveBeenCalledWith("copy");
-      expect(container.textContent).toContain("API Key 已复制到剪贴板");
+      expect(container.textContent).toContain("已复制令牌「默认管理员令牌」");
     } finally {
       Object.defineProperty(navigator, "clipboard", { configurable: true, value: originalClipboard });
     }
@@ -641,16 +689,14 @@ describe("AdminSettingsPage network proxy", () => {
     expect(container.textContent).not.toContain("302 与刮削网络");
     expect(container.textContent).not.toContain("服务信息");
     expect(container.textContent).toContain("高级扩展设置");
-    expect(container.textContent).toContain("回调密钥已配置 · TMDB 独立覆盖");
+    expect(container.textContent).toContain("TMDB 独立覆盖");
+    expect(container.textContent).not.toContain("回调密钥已配置");
 
-    const webhookInput = container.querySelector<HTMLInputElement>("input[aria-label='外部回调与分享转存密钥']");
+    expect(container.querySelector<HTMLInputElement>("input[aria-label='外部回调与分享转存密钥']")).toBeNull();
     const tmdbInput = container.querySelector<HTMLInputElement>("input[aria-label='TMDB API Key 可选覆盖']");
-    expect(webhookInput?.value).toBe("hexgate-oldkey");
     expect(tmdbInput?.value).toBe("tmdb-old");
 
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(webhookInput, "hexgate-newkey");
-      webhookInput?.dispatchEvent(new Event("input", { bubbles: true }));
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(tmdbInput, "");
       tmdbInput?.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -664,7 +710,7 @@ describe("AdminSettingsPage network proxy", () => {
     expect(updateHex).toHaveBeenCalledWith({
       revision: "rev-42",
       data: {
-        system: { webhook_api_key: "hexgate-newkey", proxy: "http://192.168.1.2:7890/" },
+        system: { webhook_api_key: "hexgate-oldkey", proxy: "http://192.168.1.2:7890/" },
         organizer: { tmdb_api_key: "", language: "zh-CN" },
         strm: { tasks: [{ id: "t1" }] },
       },

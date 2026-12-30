@@ -34,6 +34,18 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
         )
         .route("/api/v1/admin/api-key/rotate", post(admin_rotate_api_key))
         .route(
+            "/api/v1/admin/api-tokens",
+            get(admin_list_api_tokens).post(admin_create_api_token),
+        )
+        .route(
+            "/api/v1/admin/api-tokens/{id}",
+            patch(admin_update_api_token).delete(admin_delete_api_token),
+        )
+        .route(
+            "/api/v1/admin/api-tokens/{id}/rotate",
+            post(admin_rotate_api_token),
+        )
+        .route(
             "/api/v1/admin/settings/network-proxy/test",
             post(admin_test_network_proxy),
         )
@@ -462,6 +474,180 @@ pub(crate) async fn admin_revoke_api_key(
         "ADMIN_API_KEY_REVOKED",
         Some("admin_api_key"),
         None,
+        "{}",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateApiTokenRequest {
+    name: String,
+    scopes: Vec<crate::auth::admin_api_key::ApiTokenScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateApiTokenRequest {
+    name: Option<String>,
+    scopes: Option<Vec<crate::auth::admin_api_key::ApiTokenScope>>,
+}
+
+fn map_api_token_error(
+    headers: &HeaderMap,
+    error: crate::auth::admin_api_key::AdminApiKeyError,
+) -> ApiError {
+    match error {
+        crate::auth::admin_api_key::AdminApiKeyError::InvalidInput(message) => {
+            ApiError::bad_request(headers, &message)
+        }
+        crate::auth::admin_api_key::AdminApiKeyError::Io(_)
+        | crate::auth::admin_api_key::AdminApiKeyError::TokenGeneration(_) => {
+            StatusCode::SERVICE_UNAVAILABLE.into()
+        }
+    }
+}
+
+async fn admin_list_api_tokens(
+    _admin: AdminWebSession,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let tokens = state
+        .admin_api_key()
+        .list_tokens()
+        .await
+        .map_err(|error| map_api_token_error(&headers, error))?;
+    Ok(Json(json!({ "tokens": tokens })))
+}
+
+async fn admin_create_api_token(
+    AdminWebSessionCsrf(actor): AdminWebSessionCsrf,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    Json(request): Json<CreateApiTokenRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let token = state
+        .admin_api_key()
+        .create_token(&request.name, request.scopes)
+        .await
+        .map_err(|error| map_api_token_error(&headers, error))?;
+    let metadata = json!({
+        "name": token.name,
+        "scopes": token.scopes,
+    })
+    .to_string();
+    record_audit_event_for_actor(
+        &state,
+        &actor,
+        "API_TOKEN_CREATED",
+        Some("api_token"),
+        Some(&token.id),
+        &metadata,
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(json!({ "token": token }))))
+}
+
+async fn admin_update_api_token(
+    AdminWebSessionCsrf(actor): AdminWebSessionCsrf,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<ReadyAppState>,
+    Json(request): Json<UpdateApiTokenRequest>,
+) -> JsonResult {
+    let updated = state
+        .admin_api_key()
+        .update_token(&id, request.name.as_deref(), request.scopes)
+        .await
+        .map_err(|error| map_api_token_error(&headers, error))?;
+    let Some(token) = updated else {
+        return Err(ApiError::from(api_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            lux::ApiErrorCode::NotFound,
+            "未找到指定的 API 令牌",
+        )));
+    };
+    let metadata = json!({
+        "name": token.name,
+        "scopes": token.scopes,
+    })
+    .to_string();
+    record_audit_event_for_actor(
+        &state,
+        &actor,
+        "API_TOKEN_UPDATED",
+        Some("api_token"),
+        Some(&token.id),
+        &metadata,
+    )
+    .await;
+    Ok(Json(json!({ "token": token })))
+}
+
+async fn admin_rotate_api_token(
+    AdminWebSessionCsrf(actor): AdminWebSessionCsrf,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let rotated = state
+        .admin_api_key()
+        .rotate_token(&id)
+        .await
+        .map_err(|error| map_api_token_error(&headers, error))?;
+    let Some(token) = rotated else {
+        return Err(ApiError::from(api_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            lux::ApiErrorCode::NotFound,
+            "未找到指定的 API 令牌",
+        )));
+    };
+    let metadata = json!({
+        "name": token.name,
+        "scopes": token.scopes,
+    })
+    .to_string();
+    record_audit_event_for_actor(
+        &state,
+        &actor,
+        "API_TOKEN_ROTATED",
+        Some("api_token"),
+        Some(&token.id),
+        &metadata,
+    )
+    .await;
+    Ok(Json(json!({ "token": token })))
+}
+
+async fn admin_delete_api_token(
+    AdminWebSessionCsrf(actor): AdminWebSessionCsrf,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> ApiResult<StatusCode> {
+    let deleted = state
+        .admin_api_key()
+        .delete_token(&id)
+        .await
+        .map_err(|error| map_api_token_error(&headers, error))?;
+    if !deleted {
+        return Err(ApiError::from(api_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            lux::ApiErrorCode::NotFound,
+            "未找到指定的 API 令牌",
+        )));
+    }
+    record_audit_event_for_actor(
+        &state,
+        &actor,
+        "API_TOKEN_REVOKED",
+        Some("api_token"),
+        Some(&id),
         "{}",
     )
     .await;

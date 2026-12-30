@@ -1302,6 +1302,7 @@ impl AppState {
                     resources,
                     ready.auth.user_store().clone(),
                     ready.user_avatars.clone(),
+                    ready.admin_api_key.clone(),
                     config_dir,
                     Some(&ready.plugins),
                 );
@@ -1338,8 +1339,25 @@ impl AppState {
                     resources,
                     ready.auth.user_store().clone(),
                     ready.user_avatars.clone(),
+                    ready.admin_api_key.clone(),
                     Some(config_dir),
                     Some(&ready.plugins),
+                );
+            }
+            let legacy_webhook_key = {
+                let raw = handle.state().config.read().system.webhook_api_key.clone();
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            if let Err(error) = ready
+                .admin_api_key
+                .import_legacy_keys(legacy_webhook_key.as_deref())
+                .await
+            {
+                tracing::warn!(
+                    event = "legacy_api_key_import_failed",
+                    %error,
+                    "failed to import legacy admin/webhook API keys into unified token store"
                 );
             }
             crate::application::hexgate_bridges::migrate_legacy_hexgate_ban_states_to_lux(

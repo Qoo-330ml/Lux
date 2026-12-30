@@ -4,7 +4,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { SegmentedControl } from "@/components/ui/segmented-control"
 import { useToast } from "@/lib/toast"
-import { apiFetch, isEmbeddedInLux } from "@/lib/utils"
+import { apiFetch, fetchEmbeddedLuxTokenForScope, isEmbeddedInLux } from "@/lib/utils"
 import {
   type ConfigData,
   type ConfigValue,
@@ -48,6 +48,7 @@ function ConfigContent({
   const [loaded, setLoaded] = useState(false)
   const [savedTick, setSavedTick] = useState(0)
   const [activeTab, setActiveTab] = useState<ConfigTab>(forcedSection ?? "system")
+  const [embeddedWebhookToken, setEmbeddedWebhookToken] = useState<string | null>(null)
   const currentTab = forcedSection ?? activeTab
 
   const showMsg = useCallback((type: "success" | "error", text: string) => {
@@ -73,6 +74,15 @@ function ConfigContent({
     return () => { active = false }
   }, [showMsg])
 
+  useEffect(() => {
+    if (!isEmbeddedInLux()) return
+    let active = true
+    void fetchEmbeddedLuxTokenForScope("webhook").then(token => {
+      if (active) setEmbeddedWebhookToken(token)
+    })
+    return () => { active = false }
+  }, [])
+
   const persistConfig = async (nextConfig: ConfigData) => {
     const res = await apiFetch("/api/config", {
       method: "PUT",
@@ -97,7 +107,10 @@ function ConfigContent({
   const originFallback = embedded && typeof window !== "undefined" ? window.location.origin : "http://你的Lux地址:8097"
   const apiPrefix = embedded ? "/api/hex" : "/api"
   const publicHost = normalizePublicHost(config.system.public_host)
-  const encodedWebhookKey = config.system.webhook_api_key ? encodeURIComponent(config.system.webhook_api_key) : "<外部接口 API Key>"
+  const effectiveWebhookKey = embedded ? embeddedWebhookToken : config.system.webhook_api_key
+  const encodedWebhookKey = effectiveWebhookKey
+    ? encodeURIComponent(effectiveWebhookKey)
+    : (embedded ? "<请先在服务器设置→API 令牌中创建“外部回调”令牌>" : "<外部接口 API Key>")
   const embyWebhookPath = `${publicHost || originFallback}${apiPrefix}/emby/event?key=${encodedWebhookKey}`
   const wechatWorkCallbackPath = (index: number) => `${publicHost || originFallback}${apiPrefix}/wechatwork/callback/${index}?key=${encodedWebhookKey}`
 

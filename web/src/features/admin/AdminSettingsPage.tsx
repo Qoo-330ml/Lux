@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, RefreshCw, Save, Settings2 } from "lucide-react";
+import { Check, Save, Settings2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Navigate, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
@@ -20,13 +20,6 @@ const emptyNetworkProxy: AdminNetworkProxySettings = {
   source: "none",
   restartRequired: true,
 };
-
-function generateWebhookApiKey(): string {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  const bytes = new Uint8Array(20);
-  crypto.getRandomValues(bytes);
-  return `lux-${Array.from(bytes, (byte) => chars[byte % chars.length]).join("")}`;
-}
 
 export function AdminSettingsPage() {
   const queryClient = useQueryClient();
@@ -49,7 +42,6 @@ export function AdminSettingsPage() {
   const [loginBackgroundSource, setLoginBackgroundSource] = useState<LoginBackgroundSource>("STATIC");
   const [proxyUrl, setProxyUrl] = useState("");
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
-  const [webhookApiKey, setWebhookApiKey] = useState("");
   const [tmdbApiKeyOverride, setTmdbApiKeyOverride] = useState("");
   const [saved, setSaved] = useState(false);
   const [loginBackgroundSaved, setLoginBackgroundSaved] = useState(false);
@@ -85,7 +77,6 @@ export function AdminSettingsPage() {
   useEffect(() => {
     const raw = hexConfig.data?.data;
     if (!raw || hexAdvancedDirtyRef.current) return;
-    setWebhookApiKey(typeof raw.system?.webhook_api_key === "string" ? raw.system.webhook_api_key : "");
     setTmdbApiKeyOverride(typeof raw.organizer?.tmdb_api_key === "string" ? raw.organizer.tmdb_api_key : "");
   }, [hexConfig.data]);
 
@@ -165,14 +156,9 @@ export function AdminSettingsPage() {
       if (!latest?.data) {
         throw new Error("无法读取高级扩展配置，请刷新后重试。");
       }
-      const nextWebhookKey = webhookApiKey.trim();
       const nextTmdbKey = tmdbApiKeyOverride.trim();
       const nextData = {
         ...latest.data,
-        system: {
-          ...(latest.data.system ?? {}),
-          webhook_api_key: nextWebhookKey,
-        },
         organizer: {
           ...(latest.data.organizer ?? {}),
           tmdb_api_key: nextTmdbKey,
@@ -183,14 +169,12 @@ export function AdminSettingsPage() {
         revision: latest.revision,
       });
       return {
-        webhookApiKey: nextWebhookKey,
         tmdbApiKeyOverride: nextTmdbKey,
         reloadError: result?.reload_error,
       };
     },
     onSuccess: (result) => {
       hexAdvancedDirtyRef.current = false;
-      setWebhookApiKey(result.webhookApiKey);
       setTmdbApiKeyOverride(result.tmdbApiKeyOverride);
       setHexAdvancedSaved(
         result.reloadError
@@ -210,7 +194,7 @@ export function AdminSettingsPage() {
 
   const legacySection = searchParams.get("section");
   if (legacySection === "notify") {
-    return <Navigate to="/admin/notifications?tab=cloud" replace />;
+    return <Navigate to="/admin/notifications" replace />;
   }
   if (legacySection === "hexpool" || searchParams.get("hexpool") === "1") {
     return <Navigate to="/admin/sources?tab=hexpool" replace />;
@@ -240,9 +224,6 @@ export function AdminSettingsPage() {
   const loginBackgroundStatusMessage = loginBackgroundSource === savedLoginBackgroundSource
     ? getLoginBackgroundStatusMessage(settings.data?.loginBackgroundSourceStatus)
     : null;
-  const savedWebhookApiKey = typeof hexConfig.data?.data?.system?.webhook_api_key === "string"
-    ? hexConfig.data.data.system.webhook_api_key.trim()
-    : "";
   const savedTmdbApiKeyOverride = typeof hexConfig.data?.data?.organizer?.tmdb_api_key === "string"
     ? hexConfig.data.data.organizer.tmdb_api_key.trim()
     : "";
@@ -250,7 +231,9 @@ export function AdminSettingsPage() {
     ? "读取中…"
     : hexConfig.error
       ? "暂时不可用"
-      : `${savedWebhookApiKey ? "回调密钥已配置" : "回调密钥未配置"} · ${savedTmdbApiKeyOverride ? "TMDB 独立覆盖" : "TMDB 跟随内置插件"}`;
+      : savedTmdbApiKeyOverride
+        ? "TMDB 独立覆盖"
+        : "TMDB 跟随内置插件";
 
   return (
     <div className="lux-admin-page">
@@ -438,39 +421,6 @@ export function AdminSettingsPage() {
           <p className="lux-error-copy" role="alert">高级扩展设置暂时无法读取：{hexConfig.error.message}</p>
         ) : (
           <div className="lux-admin-settings-form">
-            <label>
-              <span>外部回调 / 分享转存密钥</span>
-              <small>用于分享转存、企业微信回调等外部自动化入口鉴权（与上方共享管理员 API Key 独立）。</small>
-              <div className="lux-admin-settings-inline-row">
-                <LuxTextField
-                  type="text"
-                  aria-label="外部回调与分享转存密钥"
-                  autoComplete="off"
-                  placeholder="留空则禁用需要密钥的外部回调接口"
-                  value={webhookApiKey}
-                  onChange={(event) => {
-                    hexAdvancedDirtyRef.current = true;
-                    setHexAdvancedSaved(null);
-                    saveHexAdvanced.reset();
-                    setWebhookApiKey(event.target.value);
-                  }}
-                />
-                <LuxButton
-                  tone="secondary"
-                  size="compact"
-                  type="button"
-                  onClick={() => {
-                    hexAdvancedDirtyRef.current = true;
-                    setHexAdvancedSaved(null);
-                    saveHexAdvanced.reset();
-                    setWebhookApiKey(generateWebhookApiKey());
-                  }}
-                >
-                  <RefreshCw size={14} /> 生成
-                </LuxButton>
-              </div>
-            </label>
-
             <label>
               <span>TMDB API Key（可选覆盖）</span>
               <small>默认自动复用 Lux 内置 TMDB 刮削插件密钥、语言/地区与缓存；仅需为整理与订阅指定独立密钥时填写。</small>

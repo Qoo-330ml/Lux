@@ -614,7 +614,7 @@ pub fn extract_emby_token(headers: &HeaderMap, query: Option<&str>) -> Option<St
     ) {
         return Some(q);
     }
-    for name in ["x-emby-token", "x-mediabrowser-token"] {
+    for name in ["x-emby-token", "x-mediabrowser-token", "x-lux-api-key"] {
         if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -2073,71 +2073,85 @@ pub async fn verify_playback_auth(
         }
     }
 
-    // 4. Emby API key / Token or webhook API key
+    // 4. Emby API key / Token or unified Lux admin API token (standalone falls back to webhook_api_key)
     if authed_method.is_none()
         && let Some(tok) = extract_emby_token(headers, query)
     {
-        let (primary_url, primary_key, additional, webhook_key) = {
-            let cfg = state.config.read();
-            let add: Vec<(String, String)> = cfg
-                .emby
-                .additional_servers
-                .iter()
-                .filter(|s| s.enabled)
-                .map(|s| (s.url.clone(), s.api_key.clone()))
-                .collect();
-            (
-                cfg.emby.url.clone(),
-                cfg.emby.api_key.clone(),
-                add,
-                cfg.system.webhook_api_key.clone(),
-            )
-        };
+        if let Some(host_tokens) = state.host_api_tokens() {
+            if host_tokens
+                .verify_token(Some(&tok), hexgate_core::HostApiTokenScope::Admin)
+                .await
+                == hexgate_core::HostApiTokenCheck::Authorized
+            {
+                authed_method = Some("lux_admin_api_key");
+                verified_uid = claimed_uid.clone();
+            }
+        }
 
-        let matches_emby_api_key = (!primary_key.trim().is_empty()
-            && constant_time_eq(tok.as_bytes(), primary_key.trim().as_bytes()))
-            || additional.iter().any(|(_, k)| {
-                !k.trim().is_empty() && constant_time_eq(tok.as_bytes(), k.trim().as_bytes())
-            });
+        if authed_method.is_none() {
+            let (primary_url, primary_key, additional, webhook_key) = {
+                let cfg = state.config.read();
+                let add: Vec<(String, String)> = cfg
+                    .emby
+                    .additional_servers
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .map(|s| (s.url.clone(), s.api_key.clone()))
+                    .collect();
+                (
+                    cfg.emby.url.clone(),
+                    cfg.emby.api_key.clone(),
+                    add,
+                    cfg.system.webhook_api_key.clone(),
+                )
+            };
 
-        if matches_emby_api_key {
-            authed_method = Some("emby_api_key");
-            verified_uid = claimed_uid.clone();
-        } else if !webhook_key.trim().is_empty()
-            && constant_time_eq(tok.as_bytes(), webhook_key.trim().as_bytes())
-        {
-            authed_method = Some("webhook_api_key");
-            verified_uid = claimed_uid.clone();
-        } else if !primary_url.trim().is_empty()
-            && let Some(uid) = verify_emby_token_for_upstream(
-                state,
-                &primary_url,
-                &primary_key,
-                &tok,
-                (!claimed_uid.is_empty()).then_some(claimed_uid.as_str()),
-                device_id.as_deref(),
-            )
-            .await
-        {
-            // P0 #7: NEVER fall back to unverified `claimed_uid` when upstream returned empty uid!
-            authed_method = Some("emby_token");
-            verified_uid = uid;
-        } else {
-            for (extra_url, extra_key) in &additional {
-                if !extra_url.trim().is_empty()
-                    && let Some(uid) = verify_emby_token_for_upstream(
-                        state,
-                        extra_url,
-                        extra_key,
-                        &tok,
-                        (!claimed_uid.is_empty()).then_some(claimed_uid.as_str()),
-                        device_id.as_deref(),
-                    )
-                    .await
-                {
-                    authed_method = Some("emby_token");
-                    verified_uid = uid;
-                    break;
+            let matches_emby_api_key = (!primary_key.trim().is_empty()
+                && constant_time_eq(tok.as_bytes(), primary_key.trim().as_bytes()))
+                || additional.iter().any(|(_, k)| {
+                    !k.trim().is_empty() && constant_time_eq(tok.as_bytes(), k.trim().as_bytes())
+                });
+
+            if matches_emby_api_key {
+                authed_method = Some("emby_api_key");
+                verified_uid = claimed_uid.clone();
+            } else if state.host_api_tokens().is_none()
+                && !webhook_key.trim().is_empty()
+                && constant_time_eq(tok.as_bytes(), webhook_key.trim().as_bytes())
+            {
+                authed_method = Some("webhook_api_key");
+                verified_uid = claimed_uid.clone();
+            } else if !primary_url.trim().is_empty()
+                && let Some(uid) = verify_emby_token_for_upstream(
+                    state,
+                    &primary_url,
+                    &primary_key,
+                    &tok,
+                    (!claimed_uid.is_empty()).then_some(claimed_uid.as_str()),
+                    device_id.as_deref(),
+                )
+                .await
+            {
+                // P0 #7: NEVER fall back to unverified `claimed_uid` when upstream returned empty uid!
+                authed_method = Some("emby_token");
+                verified_uid = uid;
+            } else {
+                for (extra_url, extra_key) in &additional {
+                    if !extra_url.trim().is_empty()
+                        && let Some(uid) = verify_emby_token_for_upstream(
+                            state,
+                            extra_url,
+                            extra_key,
+                            &tok,
+                            (!claimed_uid.is_empty()).then_some(claimed_uid.as_str()),
+                            device_id.as_deref(),
+                        )
+                        .await
+                    {
+                        authed_method = Some("emby_token");
+                        verified_uid = uid;
+                        break;
+                    }
                 }
             }
         }

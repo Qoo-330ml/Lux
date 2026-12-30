@@ -10,6 +10,7 @@
 //! - `users`: Host user provisioning, access scope/limits, live playback sessions, and assets.
 //! - `config`: Host runtime config SSOT (outbound proxy URL, trusted proxy CIDRs).
 
+mod api_tokens;
 mod catalog;
 mod config;
 mod deletion;
@@ -28,10 +29,12 @@ use crate::{
         hexgate::EmbeddedHexgateHandle, plugins::PluginService, scanner::ScanJobService,
         user_avatars::UserAvatarService,
     },
-    auth::users::UserStore,
+    auth::{admin_api_key::AdminApiKeyService, users::UserStore},
     observability::resources::ResourceMetrics,
     storage::Database,
 };
+
+pub(crate) use api_tokens::LuxApiTokenBridge;
 
 #[allow(unused_imports)]
 pub(crate) use catalog::{LuxCatalogBridge, LuxLibraryLookup};
@@ -65,6 +68,7 @@ pub(crate) fn wire_hexgate_bridges(
     resources: ResourceMetrics,
     users: UserStore,
     avatars: UserAvatarService,
+    admin_api_key: AdminApiKeyService,
     config_dir: Option<PathBuf>,
     plugins: Option<&PluginService>,
 ) {
@@ -110,6 +114,9 @@ pub(crate) fn wire_hexgate_bridges(
         .state()
         .telemetry
         .set_host_telemetry(Some(telemetry_bridge));
+
+    let api_token_bridge = Arc::new(LuxApiTokenBridge::new(admin_api_key));
+    hexgate.state().set_host_api_tokens(Some(api_token_bridge));
 
     if let Some(plugins) = plugins {
         plugins.set_hexgate(Some(hexgate.clone()));

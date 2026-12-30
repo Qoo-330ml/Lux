@@ -47,7 +47,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::auth::{AdminAuth, extract_client_ip};
-use crate::routes::{api_err, verify_webhook_or_admin};
+use crate::routes::{api_err, verify_scoped_token_or_admin};
 use crate::state::AppState;
 
 static SHADOW_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -514,7 +514,7 @@ struct WebhookKeyQuery {
     path: String,
 }
 
-fn verify_emby_webhook_auth(
+async fn verify_emby_webhook_auth(
     state: &AppState,
     headers: &HeaderMap,
     query_key: &str,
@@ -528,7 +528,13 @@ fn verify_emby_webhook_auth(
             let q = query_key.trim();
             (!q.is_empty()).then_some(q)
         });
-    verify_webhook_or_admin(state, headers, effective_key)
+    verify_scoped_token_or_admin(
+        state,
+        headers,
+        effective_key,
+        hexgate_core::HostApiTokenScope::Webhook,
+    )
+    .await
 }
 
 fn first_nested_str(val: &Value, pointers: &[&str]) -> String {
@@ -2268,7 +2274,7 @@ async fn emby_webhook_event(
     Query(q): Query<WebhookKeyQuery>,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = verify_emby_webhook_auth(&state, &headers, &q.api_key) {
+    if let Err(resp) = verify_emby_webhook_auth(&state, &headers, &q.api_key).await {
         return resp;
     }
     let val: Value = match serde_json::from_slice(&body) {

@@ -370,7 +370,7 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
         <AdvancedSection
           title="高级参数"
           summary={embedded
-            ? `回调密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB 语言与地区跟随 Lux 媒体策略`
+            ? "外部回调与分享转存密钥已统一并入 Lux「API 令牌」· TMDB 语言与地区跟随 Lux 媒体策略"
             : `${trustedProxySummary} · 外部接口密钥${config.system.webhook_api_key ? "已配置" : "未配置"} · TMDB ${config.organizer?.language || "zh-CN"} / ${config.organizer?.region || "CN"}`}
         >
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -405,19 +405,25 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
                 </div>
               </div>
             )}
-            <div className="space-y-1.5 sm:col-span-2">
-              <Label htmlFor="system_webhook_key">{embedded ? "外部回调 / 分享转存密钥" : "外部接口 API Key"}</Label>
-              <div className="flex items-center gap-2">
-                <Input
-                  id="system_webhook_key"
-                  value={config.system.webhook_api_key}
-                  onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
-                  placeholder={embedded ? "仅用于分享转存、企业微信回调等外部入口鉴权（与管理员 API Key 独立）" : "Emby Webhook 与分享转存公开接口共用"}
-                  className="min-w-0 flex-1"
-                />
-                <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
+            {embedded ? (
+              <div className="space-y-1 sm:col-span-2 rounded-xl border border-border/60 bg-muted/20 p-3.5 text-xs text-muted-foreground">
+                外部回调与分享转存密钥已统一合并到 Lux「服务器设置 → API 令牌」，请前往创建并勾选「分享转存」或「外部回调」权限。
               </div>
-            </div>
+            ) : (
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label htmlFor="system_webhook_key">外部接口 API Key</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="system_webhook_key"
+                    value={config.system.webhook_api_key}
+                    onChange={e => updateConfig(["system", "webhook_api_key"], e.target.value)}
+                    placeholder="Emby Webhook 与分享转存公开接口共用"
+                    className="min-w-0 flex-1"
+                  />
+                  <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => updateConfig(["system", "webhook_api_key"], generateWebhookAPIKey())}>生成</Button>
+                </div>
+              </div>
+            )}
             {!embedded && (
               <>
                 <div className="space-y-1.5">

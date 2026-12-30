@@ -532,10 +532,11 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
 
     // Bridge 1 (`LuxScanBridge`): Hexgate STRM notifier triggers Lux incremental scan in-process
     // without configuring any Emby/Lux HTTP URL.
-    let before_jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE library_id = ?")
-        .bind(movie_lib.id.to_string())
-        .fetch_one(database.pool())
-        .await?;
+    let before_jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM scan_jobs WHERE library_id = ?")
+            .bind(movie_lib.id.to_string())
+            .fetch_one(database.pool())
+            .await?;
     let notify_result = hexgate
         .state()
         .notifier
@@ -610,7 +611,10 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
     let shadow_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM emby_shadow_episodes")
         .fetch_one(hexgate.state().store.pool())
         .await?;
-    assert_eq!(shadow_count, 0, "embedded mode must not need shadow library rows");
+    assert_eq!(
+        shadow_count, 0,
+        "embedded mode must not need shadow library rows"
+    );
     let lookup = hexgate
         .state()
         .subscription
@@ -741,10 +745,9 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
     // Playback stats write runs in a spawned background task; wait briefly for it to commit.
     let mut stat_total = 0_i64;
     for _ in 0..20 {
-        stat_total =
-            sqlx::query_scalar("SELECT COALESCE(SUM(count), 0) FROM playback_daily_stats")
-                .fetch_one(hexgate.state().store.pool())
-                .await?;
+        stat_total = sqlx::query_scalar("SELECT COALESCE(SUM(count), 0) FROM playback_daily_stats")
+            .fetch_one(hexgate.state().store.pool())
+            .await?;
         if stat_total >= 1 {
             break;
         }
@@ -760,5 +763,178 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
         .await
         .expect("embedded Hexgate shutdown should finish within 5s");
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_hexgate_unified_scoped_api_tokens_and_302_auth_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let config_dir = temp.path().join("config");
+    std::fs::create_dir_all(&config_dir)?;
+    let config = Config {
+        http_addr: "127.0.0.1:0".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let database = Database::connect(&config).await?;
+    let users = UserStore::new(database.clone())?;
+    users
+        .create_initial_admin("admin", "Admin", "correct horse battery staple")
+        .await?;
+    let setup = SetupService::new(database.clone())?;
+
+    let hex_dir = config_dir.join("hexgate");
+    let hexgate = EmbeddedHexgateHandle::start(EmbeddedHexgateConfig {
+        config_path: hex_dir.join("config.yaml"),
+        db_path: hex_dir.join("hexgate.db"),
+        playback_listen_addr: None,
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    hexgate.state().config.write().system.webhook_api_key = "legacy-yaml-secret".to_owned();
+
+    let web_auth = WebAuthService::new(database.clone())?;
+    let emby_auth = EmbyAuthService::new(database.clone())?;
+    let state = AppState::ready(config, database.clone(), setup, web_auth, emby_auth)
+        .with_hexgate(hexgate.clone());
+    assert!(
+        hexgate.state().host_api_tokens().is_some(),
+        "with_hexgate must wire LuxApiTokenBridge onto embedded Hexgate"
+    );
+
+    let app = app_with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({
+            "username": "admin",
+            "password": "correct horse battery staple",
+        }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let session = cookie_value(login.headers(), "lux_session");
+    let csrf = cookie_value(login.headers(), "lux_csrf");
+    let cookies = format!("lux_session={session}; lux_csrf={csrf}");
+
+    // Helper to create a scoped token via Lux Admin API.
+    let create_token = |name: &'static str, scopes: serde_json::Value| {
+        let client = client.clone();
+        let base_url = base_url.clone();
+        let cookies = cookies.clone();
+        let csrf = csrf.clone();
+        async move {
+            let resp = client
+                .post(format!("{base_url}/api/v1/admin/api-tokens"))
+                .header("Cookie", cookies)
+                .header("X-CSRF-Token", csrf)
+                .json(&json!({ "name": name, "scopes": scopes }))
+                .send()
+                .await
+                .expect("create token request");
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            resp.json::<serde_json::Value>().await.expect("token json")["token"]["token"]
+                .as_str()
+                .expect("token secret")
+                .to_owned()
+        }
+    };
+
+    let admin_tok = create_token("仅服务器管理", json!(["admin"])).await;
+    let share_tok = create_token("仅分享转存", json!(["share_transfer"])).await;
+    let webhook_tok = create_token("仅外部回调", json!(["webhook"])).await;
+
+    // 1. /api/hex/share-transfer accepts ONLY share_transfer scope (400 missing url proves auth passed).
+    let share_ok = client
+        .get(format!("{base_url}/api/hex/share-transfer?key={share_tok}"))
+        .send()
+        .await?;
+    assert_ne!(share_ok.status(), StatusCode::UNAUTHORIZED);
+    assert_ne!(share_ok.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    for denied in [&webhook_tok, &admin_tok, &"legacy-yaml-secret".to_owned()] {
+        let resp = client
+            .get(format!("{base_url}/api/hex/share-transfer?key={denied}"))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "share-transfer must reject non-share_transfer token"
+        );
+    }
+
+    // 2. /api/hex/emby/event accepts ONLY webhook scope.
+    let webhook_ok = client
+        .post(format!("{base_url}/api/hex/emby/event?key={webhook_tok}"))
+        .json(&json!({ "Event": "system.test" }))
+        .send()
+        .await?;
+    assert_ne!(webhook_ok.status(), StatusCode::UNAUTHORIZED);
+    assert_ne!(webhook_ok.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    for denied in [&share_tok, &admin_tok, &"legacy-yaml-secret".to_owned()] {
+        let resp = client
+            .post(format!("{base_url}/api/hex/emby/event?key={denied}"))
+            .json(&json!({ "Event": "system.test" }))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "emby webhook must reject non-webhook token"
+        );
+    }
+
+    // 3. 302 playback auth fallback accepts ONLY Admin-scoped token via bridge; rejects low-privilege & legacy keys.
+    let empty_headers = axum::http::HeaderMap::new();
+    let admin_uri: axum::http::Uri = format!("/d/p115/movie.mkv?api_key={admin_tok}").parse()?;
+    assert!(
+        hexgate_server::auth::verify_playback_auth(
+            hexgate.state(),
+            &empty_headers,
+            &admin_uri,
+            None,
+            "p115",
+            "pc1",
+            "/movie.mkv",
+        )
+        .await
+        .is_ok(),
+        "302 playback auth must accept admin-scoped token"
+    );
+
+    for denied in [&share_tok, &webhook_tok, &"legacy-yaml-secret".to_owned()] {
+        let denied_uri: axum::http::Uri = format!("/d/p115/movie.mkv?api_key={denied}").parse()?;
+        assert!(
+            hexgate_server::auth::verify_playback_auth(
+                hexgate.state(),
+                &empty_headers,
+                &denied_uri,
+                None,
+                "p115",
+                "pc1",
+                "/movie.mkv",
+            )
+            .await
+            .is_err(),
+            "302 playback auth must reject non-admin/legacy token when embedded in Lux"
+        );
+    }
+
+    state.signal_websocket_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), hexgate.shutdown())
+        .await
+        .expect("embedded Hexgate shutdown should finish within 5s");
+    server.abort();
+    database.close().await;
     Ok(())
 }

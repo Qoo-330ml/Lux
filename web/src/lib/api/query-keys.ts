@@ -105,6 +105,7 @@ export const queryKeys = {
   adminPluginHealth: (pluginId: string) => ["admin", "plugins", pluginId, "health"] as const,
   adminNotificationProviders: ["admin", "notification-providers"] as const,
   adminWebhookDestinations: ["admin", "webhook-destinations"] as const,
+  adminWecomCallback: (destinationId: string) => ["admin", "webhook-destinations", destinationId, "wecom-callback"] as const,
   adminWebhookDeliveries: ["admin", "webhook-deliveries"] as const,
   adminUsers: ["admin", "users"] as const,
   adminUsersPage: (page: number, pageSize: number, search: string, status: string, sortBy: string, sortOrder: string) =>
@@ -177,6 +178,7 @@ export const queryKeys = {
   adminTranscodingHistory: (page: number, pageSize: number) =>
     ["admin", "transcoding", "history", page, pageSize] as const,
   adminApiKey: ["admin", "api-key"] as const,
+  adminApiTokens: ["admin", "api-tokens"] as const,
   adminEmbyMigrations: (page = 1) => ["admin", "emby-migrations", page] as const,
   adminEmbyMigrationSourceUsers: (page = 1, search = "") => ["admin", "emby-migration", "source-users", page, search] as const,
   adminEmbyMigration: (jobId: string) => ["admin", "emby-migration", jobId] as const,

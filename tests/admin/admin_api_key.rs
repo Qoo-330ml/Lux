@@ -685,6 +685,199 @@ async fn only_web_admins_can_manage_the_shared_key() -> Result<(), Box<dyn std::
     Ok(())
 }
 
+#[tokio::test]
+async fn scoped_api_tokens_crud_and_least_privilege_boundaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:0".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let users = UserStore::new(database.clone())?;
+    users
+        .create_initial_admin("admin", "Administrator", "admin password")
+        .await?;
+    let setup = SetupService::new(database.clone())?;
+    let app = app_with_state(AppState::ready(
+        config.clone(),
+        database.clone(),
+        setup,
+        WebAuthService::new(database.clone())?,
+        EmbyAuthService::new(database.clone())?,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client");
+    let login = client
+        .post(format!("http://{address}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "admin password" }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let session = cookie_value(login.headers(), "lux_session")?;
+    let csrf = cookie_value(login.headers(), "lux_csrf")?;
+    let admin_cookies = format!("lux_session={session}; lux_csrf={csrf}");
+
+    // Empty initial list.
+    let initial = client
+        .get(format!("http://{address}/api/v1/admin/api-tokens"))
+        .header("Cookie", &admin_cookies)
+        .send()
+        .await?;
+    assert_eq!(initial.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        initial.json::<serde_json::Value>().await?["tokens"],
+        json!([])
+    );
+
+    // Create a low-privilege share_transfer + webhook token.
+    let created_low = client
+        .post(format!("http://{address}/api/v1/admin/api-tokens"))
+        .header("Cookie", &admin_cookies)
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "name": "企微与分享转存",
+            "scopes": ["share_transfer", "webhook"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(created_low.status(), reqwest::StatusCode::CREATED);
+    let low_body = created_low.json::<serde_json::Value>().await?;
+    let low_id = low_body["token"]["id"]
+        .as_str()
+        .ok_or("missing low token id")?
+        .to_owned();
+    let low_secret = low_body["token"]["token"]
+        .as_str()
+        .ok_or("missing low token secret")?
+        .to_owned();
+
+    // Low-privilege token MUST be rejected by Lux admin endpoints.
+    let low_health = client
+        .get(format!("http://{address}/api/v1/admin/health"))
+        .header("X-Lux-Api-Key", &low_secret)
+        .send()
+        .await?;
+    assert_eq!(low_health.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Create an admin-scoped token.
+    let created_admin = client
+        .post(format!("http://{address}/api/v1/admin/api-tokens"))
+        .header("Cookie", &admin_cookies)
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "name": "脚本管理",
+            "scopes": ["admin"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(created_admin.status(), reqwest::StatusCode::CREATED);
+    let admin_body = created_admin.json::<serde_json::Value>().await?;
+    let admin_id = admin_body["token"]["id"]
+        .as_str()
+        .ok_or("missing admin token id")?
+        .to_owned();
+    let admin_secret = admin_body["token"]["token"]
+        .as_str()
+        .ok_or("missing admin token secret")?
+        .to_owned();
+
+    // Admin-scoped token CAN access admin health, but CANNOT manage /api-tokens itself.
+    let admin_health = client
+        .get(format!("http://{address}/api/v1/admin/health"))
+        .header("X-Lux-Api-Key", &admin_secret)
+        .send()
+        .await?;
+    assert_eq!(admin_health.status(), reqwest::StatusCode::OK);
+
+    let self_manage = client
+        .get(format!("http://{address}/api/v1/admin/api-tokens"))
+        .header("X-Lux-Api-Key", &admin_secret)
+        .send()
+        .await?;
+    assert_eq!(self_manage.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Update the low token to also grant admin scope -> immediately unlocks admin health.
+    let updated = client
+        .patch(format!("http://{address}/api/v1/admin/api-tokens/{low_id}"))
+        .header("Cookie", &admin_cookies)
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "name": "升级后令牌",
+            "scopes": ["admin", "share_transfer"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(updated.status(), reqwest::StatusCode::OK);
+
+    let upgraded_health = client
+        .get(format!("http://{address}/api/v1/admin/health"))
+        .header("X-Lux-Api-Key", &low_secret)
+        .send()
+        .await?;
+    assert_eq!(upgraded_health.status(), reqwest::StatusCode::OK);
+
+    // Rotate invalidates the old secret immediately.
+    let rotated = client
+        .post(format!(
+            "http://{address}/api/v1/admin/api-tokens/{admin_id}/rotate"
+        ))
+        .header("Cookie", &admin_cookies)
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(rotated.status(), reqwest::StatusCode::OK);
+    let rotated_secret = rotated.json::<serde_json::Value>().await?["token"]["token"]
+        .as_str()
+        .ok_or("missing rotated token secret")?
+        .to_owned();
+    assert_ne!(rotated_secret, admin_secret);
+
+    let old_secret_health = client
+        .get(format!("http://{address}/api/v1/admin/health"))
+        .header("X-Lux-Api-Key", &admin_secret)
+        .send()
+        .await?;
+    assert_eq!(
+        old_secret_health.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    let new_secret_health = client
+        .get(format!("http://{address}/api/v1/admin/health"))
+        .header("X-Lux-Api-Key", &rotated_secret)
+        .send()
+        .await?;
+    assert_eq!(new_secret_health.status(), reqwest::StatusCode::OK);
+
+    // Delete revokes the token cleanly.
+    let deleted = client
+        .delete(format!(
+            "http://{address}/api/v1/admin/api-tokens/{admin_id}"
+        ))
+        .header("Cookie", &admin_cookies)
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let deleted_health = client
+        .get(format!("http://{address}/api/v1/admin/health"))
+        .header("X-Lux-Api-Key", &rotated_secret)
+        .send()
+        .await?;
+    assert_eq!(deleted_health.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    server.abort();
+    database.close().await;
+    Ok(())
+}
+
 fn cookie_value(
     headers: &reqwest::header::HeaderMap,
     name: &str,

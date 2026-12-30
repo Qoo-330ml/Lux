@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use crate::auth::AdminAuth;
 use crate::pluginhost::RemoteVfsDriver;
-use crate::routes::{api_err, api_ok, verify_webhook_or_admin};
+use crate::routes::{api_err, api_ok, verify_scoped_token_or_admin};
 use crate::state::{
     collect_allowed_local_deletion_roots, resolve_safe_local_deletion_path, AppState,
 };
@@ -5473,7 +5473,14 @@ async fn public_share_transfer_get(
     Query(req): Query<ShareTransferReq>,
 ) -> Response {
     let key = extract_share_transfer_header_key(&headers, &req.api_key);
-    if let Err(resp) = verify_webhook_or_admin(&state, &headers, key) {
+    if let Err(resp) = verify_scoped_token_or_admin(
+        &state,
+        &headers,
+        key,
+        hexgate_core::HostApiTokenScope::ShareTransfer,
+    )
+    .await
+    {
         return resp;
     }
     execute_share_transfer_pipeline(&state, &req, true).await
@@ -5495,7 +5502,14 @@ async fn public_share_transfer_post(
 
     let Some(body_req) = parsed_body else {
         let key = extract_share_transfer_header_key(&headers, &query_req.api_key);
-        if let Err(resp) = verify_webhook_or_admin(&state, &headers, key) {
+        if let Err(resp) = verify_scoped_token_or_admin(
+            &state,
+            &headers,
+            key,
+            hexgate_core::HostApiTokenScope::ShareTransfer,
+        )
+        .await
+        {
             return resp;
         }
         return api_err(
@@ -5506,7 +5520,14 @@ async fn public_share_transfer_post(
 
     let merged = merge_share_transfer_req(query_req, body_req);
     let key = extract_share_transfer_header_key(&headers, &merged.api_key);
-    if let Err(resp) = verify_webhook_or_admin(&state, &headers, key) {
+    if let Err(resp) = verify_scoped_token_or_admin(
+        &state,
+        &headers,
+        key,
+        hexgate_core::HostApiTokenScope::ShareTransfer,
+    )
+    .await
+    {
         return resp;
     }
     execute_share_transfer_pipeline(&state, &merged, true).await

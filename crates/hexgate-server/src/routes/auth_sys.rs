@@ -50,7 +50,7 @@ use crate::auth::{
     AdminAuth, constant_time_eq, extract_bearer_header, extract_client_ip, hash_password,
     issue_admin_token, verify_password,
 };
-use crate::routes::{api_err, api_ok, ensure_avatars_dir, verify_webhook_or_admin};
+use crate::routes::{api_err, api_ok, ensure_avatars_dir, verify_scoped_token_or_admin};
 use crate::state::{AppState, DownloaderMediaHintEntry, ManualOfflineTrackEntry};
 
 const CONFIG_REVISION_HEADER: &str = "x-hexgate-config-revision";
@@ -6239,7 +6239,14 @@ async fn wechatwork_callback_get(
     Path(index): Path<usize>,
     Query(q): Query<WeComCallbackQuery>,
 ) -> Response {
-    if let Err(resp) = verify_webhook_or_admin(&state, &headers, Some(&q.key)) {
+    if let Err(resp) = verify_scoped_token_or_admin(
+        &state,
+        &headers,
+        Some(&q.key),
+        hexgate_core::HostApiTokenScope::Webhook,
+    )
+    .await
+    {
         return resp;
     }
     let app = match load_wecom_app(&state, index) {
@@ -6267,7 +6274,14 @@ async fn wechatwork_callback_post(
     Query(q): Query<WeComCallbackQuery>,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = verify_webhook_or_admin(&state, &headers, Some(&q.key)) {
+    if let Err(resp) = verify_scoped_token_or_admin(
+        &state,
+        &headers,
+        Some(&q.key),
+        hexgate_core::HostApiTokenScope::Webhook,
+    )
+    .await
+    {
         return resp;
     }
     let app = match load_wecom_app(&state, index) {

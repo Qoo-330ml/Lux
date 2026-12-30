@@ -8,8 +8,46 @@
 
 .lux-account-api-key-status { margin: 0; color: var(--lux-subtle); font-size: .74rem; }
 
-.lux-account-api-key-value { display: grid; gap: 11px; padding: 14px 16px; border: 1px solid var(--lux-hairline); border-radius: 12px; background: var(--lux-surface-tint); }
+.lux-api-token-empty { padding: 16px; border: 1px dashed var(--lux-hairline); border-radius: 12px; color: var(--lux-muted); font-size: .76rem; }
 
-.lux-account-api-key-value code { overflow-wrap: anywhere; color: var(--lux-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; line-height: 1.5; }
+.lux-api-token-empty p { margin: 0; }
 
-.lux-account-api-key-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.lux-api-token-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+
+.lux-api-token-card { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--lux-hairline); border-radius: 12px; background: var(--lux-surface-tint); }
+
+.lux-api-token-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+
+.lux-api-token-title-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+
+.lux-api-token-title-row strong { color: var(--lux-text); font-size: .82rem; font-weight: 600; }
+
+.lux-api-token-meta { color: var(--lux-subtle); font-size: .7rem; }
+
+.lux-api-token-scopes { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.lux-api-token-scope-badge { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--lux-hairline); border-radius: 999px; background: var(--lux-surface); color: var(--lux-muted); font-size: .69rem; font-weight: 500; }
+
+.lux-api-token-scope-badge.is-high { border-color: color-mix(in srgb, var(--lux-status-warning) 45%, var(--lux-hairline)); background: color-mix(in srgb, var(--lux-status-warning) 14%, transparent); color: var(--lux-text); }
+
+.lux-api-token-secret-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+
+.lux-api-token-secret-row code { overflow-wrap: anywhere; color: var(--lux-text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; line-height: 1.5; }
+
+.lux-account-api-key-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.lux-api-token-editor { display: grid; gap: 16px; }
+
+.lux-api-token-field { display: grid; gap: 6px; }
+
+.lux-api-token-field span { color: var(--lux-text); font-size: .78rem; font-weight: 500; }
+
+.lux-api-token-scope-group { margin: 0; padding: 0; border: 0; display: grid; gap: 10px; }
+
+.lux-api-token-scope-group legend { padding: 0; color: var(--lux-text); font-size: .78rem; font-weight: 500; }
+
+.lux-api-token-scope-options { display: grid; gap: 10px; }
+
+.lux-api-token-scope-option { padding: 10px 12px; border: 1px solid var(--lux-hairline); border-radius: 10px; background: var(--lux-surface-tint); }
+
+.lux-api-token-scope-option.is-high { border-color: color-mix(in srgb, var(--lux-status-warning) 35%, var(--lux-hairline)); }

@@ -16,7 +16,8 @@ use hexgate_core::config::{
 };
 use hexgate_core::hexlog::{HEXLOG_SCHEMA_VERSION, HexLogEvent, HexLogFact, parse_hexlog_payload};
 use hexgate_core::{
-    EventBus, HexError, HexgateConfig, HostCatalogLookup, HostMetadataCacheBridge,
+    EventBus, HexError, HexgateConfig, HostApiTokenBridge, HostCatalogLookup,
+    HostMetadataCacheBridge,
     HostRuntimeConfigBridge, HostSegmentsSyncCallback, HostTelemetryBridge,
     HostUserProvisioningBridge, Result, StorageDriver, StreamResolution, StrmIngestHint,
     UploadOutcome, VfsKind, normalize_cloud_path,
@@ -765,6 +766,7 @@ pub struct AppState {
     host_tmdb_region: Arc<RwLock<String>>,
     host_segments_callback: Arc<RwLock<Option<Arc<dyn HostSegmentsSyncCallback>>>>,
     host_runtime_config: Arc<RwLock<Option<Arc<dyn HostRuntimeConfigBridge>>>>,
+    host_api_tokens: Arc<RwLock<Option<Arc<dyn HostApiTokenBridge>>>>,
 }
 
 fn resolve_or_persist_secret_file(
@@ -3573,6 +3575,7 @@ impl AppState {
             host_tmdb_region: Arc::new(RwLock::new(String::new())),
             host_segments_callback: Arc::new(RwLock::new(None)),
             host_runtime_config: Arc::new(RwLock::new(None)),
+            host_api_tokens: Arc::new(RwLock::new(None)),
         };
 
         // Start any installed external UDS plugin binaries & hydrate custom PT adapters BEFORE
@@ -3753,6 +3756,14 @@ impl AppState {
 
     pub fn host_runtime_config(&self) -> Option<Arc<dyn HostRuntimeConfigBridge>> {
         self.host_runtime_config.read().clone()
+    }
+
+    pub fn set_host_api_tokens(&self, bridge: Option<Arc<dyn HostApiTokenBridge>>) {
+        *self.host_api_tokens.write() = bridge;
+    }
+
+    pub fn host_api_tokens(&self) -> Option<Arc<dyn HostApiTokenBridge>> {
+        self.host_api_tokens.read().clone()
     }
 
     /// Synchronize Lux host runtime configuration (outbound proxy URL, trusted proxy CIDRs,

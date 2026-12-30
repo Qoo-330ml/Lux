@@ -54,13 +54,19 @@ pub(crate) fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-/// Verify an external webhook/automation API key (`system.webhook_api_key`) in constant time,
-/// or accept a valid Admin JWT bearer token. Fails closed (503) if `webhook_api_key` is unconfigured
-/// and no valid Admin JWT was presented.
-pub(crate) fn verify_webhook_or_admin(
+/// Verify an external webhook/automation API token in constant time, or accept a valid Admin JWT
+/// bearer token.
+///
+/// When embedded in Lux (`state.host_api_tokens()` is wired), verification delegates exclusively
+/// to Lux's unified scoped API token store for `required_scope` (returning 503 if no token with
+/// that scope is configured, or 401 on missing/invalid/insufficiently-scoped credentials).
+/// In standalone mode, verifies `system.webhook_api_key` in constant time and fails closed (503)
+/// when unconfigured.
+pub(crate) async fn verify_scoped_token_or_admin(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     query_key: Option<&str>,
+    required_scope: hexgate_core::HostApiTokenScope,
 ) -> Result<(), Response> {
     if let Some(bearer) = crate::auth::extract_bearer_header(headers)
         && let Ok(claims) = crate::auth::decode_token(&state.jwt_secret(), &bearer)
@@ -69,17 +75,11 @@ pub(crate) fn verify_webhook_or_admin(
         return Ok(());
     }
 
-    let expected = state.config.read().system.webhook_api_key.trim().to_owned();
-    if expected.is_empty() {
-        return Err(api_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "webhook_api_key is not configured",
-        ));
-    }
-
     let presented = headers
         .get("x-api-key")
         .or_else(|| headers.get("x-webhook-key"))
+        .or_else(|| headers.get("x-lux-api-key"))
+        .or_else(|| headers.get("x-emby-token"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -91,6 +91,30 @@ pub(crate) fn verify_webhook_or_admin(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         });
+
+    if let Some(bridge) = state.host_api_tokens() {
+        return match bridge
+            .verify_token(presented.as_deref(), required_scope)
+            .await
+        {
+            hexgate_core::HostApiTokenCheck::Authorized => Ok(()),
+            hexgate_core::HostApiTokenCheck::NotConfigured => Err(api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no API token with required scope is configured",
+            )),
+            hexgate_core::HostApiTokenCheck::Unauthorized => {
+                Err(api_err(StatusCode::UNAUTHORIZED, "invalid or missing API key"))
+            }
+        };
+    }
+
+    let expected = state.config.read().system.webhook_api_key.trim().to_owned();
+    if expected.is_empty() {
+        return Err(api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "webhook_api_key is not configured",
+        ));
+    }
 
     match presented {
         Some(k) if crate::auth::constant_time_eq(k.as_bytes(), expected.as_bytes()) => Ok(()),
@@ -1199,5 +1223,125 @@ mod tests {
         }
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_api_token_bridge_enforces_scopes_and_narrows_playback_auth() {
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use hexgate_core::{HostApiTokenBridge, HostApiTokenCheck, HostApiTokenScope};
+
+        struct StubHostTokenBridge;
+
+        #[async_trait]
+        impl HostApiTokenBridge for StubHostTokenBridge {
+            async fn verify_token(
+                &self,
+                candidate: Option<&str>,
+                scope: HostApiTokenScope,
+            ) -> HostApiTokenCheck {
+                match scope {
+                    HostApiTokenScope::Admin => match candidate {
+                        Some("tok-admin") => HostApiTokenCheck::Authorized,
+                        _ => HostApiTokenCheck::Unauthorized,
+                    },
+                    HostApiTokenScope::ShareTransfer => match candidate {
+                        Some("tok-share") => HostApiTokenCheck::Authorized,
+                        _ => HostApiTokenCheck::Unauthorized,
+                    },
+                    HostApiTokenScope::Webhook => HostApiTokenCheck::NotConfigured,
+                }
+            }
+        }
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+        state.config.write().system.webhook_api_key = "legacy-yaml-webhook".into();
+        state.set_host_api_tokens(Some(Arc::new(StubHostTokenBridge)));
+
+        let empty_headers = axum::http::HeaderMap::new();
+
+        // 1. ShareTransfer accepts tok-share, rejects tok-admin and legacy yaml key.
+        assert!(
+            verify_scoped_token_or_admin(
+                &state,
+                &empty_headers,
+                Some("tok-share"),
+                HostApiTokenScope::ShareTransfer,
+            )
+            .await
+            .is_ok()
+        );
+        let err_admin = verify_scoped_token_or_admin(
+            &state,
+            &empty_headers,
+            Some("tok-admin"),
+            HostApiTokenScope::ShareTransfer,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_admin.status(), StatusCode::UNAUTHORIZED);
+
+        let err_legacy = verify_scoped_token_or_admin(
+            &state,
+            &empty_headers,
+            Some("legacy-yaml-webhook"),
+            HostApiTokenScope::ShareTransfer,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_legacy.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Unconfigured Webhook scope fails closed with 503.
+        let err_unconfigured = verify_scoped_token_or_admin(
+            &state,
+            &empty_headers,
+            Some("tok-share"),
+            HostApiTokenScope::Webhook,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_unconfigured.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. 302 playback auth accepts ONLY Admin-scoped token via bridge; rejects share & legacy webhook key.
+        let ok_uri: axum::http::Uri = "/d/p115/movie.mkv?api_key=tok-admin".parse().unwrap();
+        let ok_res = crate::auth::verify_playback_auth(
+            &state,
+            &empty_headers,
+            &ok_uri,
+            None,
+            "p115",
+            "pc1",
+            "/movie.mkv",
+        )
+        .await;
+        assert!(ok_res.is_ok());
+
+        for rejected_key in ["tok-share", "legacy-yaml-webhook"] {
+            let bad_uri: axum::http::Uri = format!("/d/p115/movie.mkv?api_key={rejected_key}")
+                .parse()
+                .unwrap();
+            let bad_res = crate::auth::verify_playback_auth(
+                &state,
+                &empty_headers,
+                &bad_uri,
+                None,
+                "p115",
+                "pc1",
+                "/movie.mkv",
+            )
+            .await;
+            assert!(
+                bad_res.is_err(),
+                "playback auth must reject non-admin key {rejected_key} when host bridge is active"
+            );
+        }
     }
 }
