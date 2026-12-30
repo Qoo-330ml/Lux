@@ -65,6 +65,7 @@ export type AdminPlugin = {
   name: string;
   description: string;
   category: string;
+  iconUrl?: string | null;
   apiVersion?: number;
   version?: string | null;
   runtime?: string | null;

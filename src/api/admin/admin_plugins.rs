@@ -60,6 +60,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             get(admin_plugin_health),
         )
         .route(
+            "/api/v1/admin/plugins/{plugin_id}/icon",
+            get(admin_plugin_icon),
+        )
+        .route(
             "/api/v1/admin/plugins/{plugin_id}/ui",
             any(admin_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
                 crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
@@ -975,6 +979,45 @@ async fn admin_plugin_ui_proxy(
     response
 }
 
+pub(crate) async fn admin_plugin_icon(
+    _admin: AdminUser,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let icon = match state.plugins().load_plugin_icon(&plugin_id).await {
+        Ok(Some(icon)) => icon,
+        Ok(None) => {
+            return api_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "插件未提供图标",
+            )
+            .into_response();
+        }
+        Err(error) => return plugin_error(&headers, error),
+    };
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(icon.content_type),
+    );
+    response_headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response_headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    response_headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    (StatusCode::OK, response_headers, icon.bytes).into_response()
+}
+
 pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> Value {
     let secret_field = plugin.secret_field.as_ref().map(|field| {
         json!({
@@ -1020,6 +1063,7 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "id": plugin.id,
         "name": plugin.name,
         "description": plugin.description,
+        "iconUrl": plugin.icon_url,
         "category": plugin.category,
         "apiVersion": plugin.api_version,
         "version": plugin.version,

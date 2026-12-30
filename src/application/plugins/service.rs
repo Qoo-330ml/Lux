@@ -86,6 +86,7 @@ impl PluginService {
             dynamic_plugin_config_update_lock: Arc::new(Mutex::new(())),
             supervisor,
             store,
+            icon_cache: Arc::new(Mutex::new(HashMap::new())),
             provider_cache: ProviderResponseCache::new(Some(
                 config_dir.join("metadata/provider-responses.json"),
             )),
@@ -99,6 +100,120 @@ impl PluginService {
             host_api_handler,
             event_dispatch_semaphore: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    /// Loads the verified icon bytes for a plugin from its installed package (`manifest.icon`)
+    /// or, if absent locally, from the configured plugin store index (`entry.icon_url`).
+    pub async fn load_plugin_icon(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<PluginIconAsset>, PluginServiceError> {
+        let requested_id = plugin_id.trim();
+        if requested_id.is_empty() {
+            return Ok(None);
+        }
+        let catalog = self.catalog_snapshot().await;
+        let canonical_id = self.canonical_plugin_id(requested_id, &catalog);
+        if let Some(plugin) = catalog.get(&canonical_id)
+            && !plugin.is_builtin()
+            && let Some(icon_path) = plugin.icon_path.clone()
+        {
+            let root_path = plugin.root_path.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                let canonical_root = std::fs::canonicalize(&root_path).ok()?;
+                let canonical_icon = std::fs::canonicalize(&icon_path).ok()?;
+                if !canonical_icon.starts_with(&canonical_root) {
+                    return None;
+                }
+                let metadata = std::fs::metadata(&canonical_icon).ok()?;
+                if !metadata.is_file()
+                    || metadata.len() == 0
+                    || metadata.len()
+                        > crate::application::plugin_protocol::MAX_PLUGIN_ICON_BYTES as u64
+                {
+                    return None;
+                }
+                let bytes = std::fs::read(&canonical_icon).ok()?;
+                let content_type =
+                    crate::application::plugin_protocol::detect_plugin_icon_content_type(&bytes)?;
+                Some(PluginIconAsset {
+                    bytes,
+                    content_type,
+                })
+            })
+            .await
+            .map_err(|error| PluginServiceError::ConfigIo(io::Error::other(error.to_string())))?;
+            if let Some(asset) = loaded {
+                return Ok(Some(asset));
+            }
+        }
+
+        let store_entry = self
+            .store_index()
+            .await
+            .plugins
+            .into_iter()
+            .filter(|entry| !entry.is_hexgate_vfs())
+            .find(|entry| {
+                entry.id == canonical_id
+                    || entry.id == requested_id
+                    || entry
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(requested_id))
+            });
+        let Some(remote_url) = store_entry.and_then(|entry| entry.icon_url) else {
+            return Ok(None);
+        };
+        let cache_key = canonical_id.clone();
+        {
+            let guard = self.icon_cache.lock().await;
+            if let Some(cached) = guard.get(&cache_key)
+                && cached.source_url == remote_url
+                && cached.loaded_at.elapsed() < PLUGIN_ICON_CACHE_TTL
+            {
+                return Ok(Some(cached.asset.clone()));
+            }
+        }
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let (bytes, content_type) = match store.fetch_icon(&remote_url).await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(
+                    plugin_id = %canonical_id,
+                    %error,
+                    "failed to fetch remote plugin store icon"
+                );
+                return Ok(None);
+            }
+        };
+        let asset = PluginIconAsset {
+            bytes,
+            content_type,
+        };
+        {
+            let mut guard = self.icon_cache.lock().await;
+            if guard.len() >= MAX_CACHED_PLUGIN_ICONS && !guard.contains_key(&cache_key) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.loaded_at)
+                    .map(|(key, _)| key.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                cache_key,
+                CachedPluginIcon {
+                    source_url: remote_url,
+                    loaded_at: Instant::now(),
+                    asset: asset.clone(),
+                },
+            );
+        }
+        Ok(Some(asset))
     }
 
     pub(crate) fn set_host_scan_trigger(

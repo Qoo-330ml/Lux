@@ -15,9 +15,10 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::application::plugin_protocol::{
-    PLUGIN_CATEGORY_DOWNLOADER, PLUGIN_CATEGORY_SOURCE, PLUGIN_CATEGORY_STORAGE,
-    PLUGIN_FORMAT_VERSION_V2, PLUGIN_TYPE_VFS_DOWNLOADER, PLUGIN_TYPE_VFS_SOURCE,
-    PLUGIN_TYPE_VFS_STORAGE, editions_support,
+    MAX_PLUGIN_ICON_BYTES, PLUGIN_CATEGORY_DOWNLOADER, PLUGIN_CATEGORY_SOURCE,
+    PLUGIN_CATEGORY_STORAGE, PLUGIN_FORMAT_VERSION_V2, PLUGIN_TYPE_VFS_DOWNLOADER,
+    PLUGIN_TYPE_VFS_SOURCE, PLUGIN_TYPE_VFS_STORAGE, detect_plugin_icon_content_type,
+    editions_support,
 };
 use crate::network::client_builder_from_env_or;
 
@@ -31,6 +32,7 @@ const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PLUGIN_COUNT: usize = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const ICON_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const PACKAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -57,6 +59,8 @@ pub struct PluginStoreEntry {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, rename = "iconUrl", alias = "icon_url", alias = "icon")]
+    pub icon_url: Option<String>,
     pub category: String,
     #[serde(default, rename = "type")]
     pub plugin_type: String,
@@ -449,6 +453,55 @@ impl PluginStore {
         }
     }
 
+    pub async fn fetch_icon(
+        &self,
+        icon_url: &str,
+    ) -> Result<(Vec<u8>, &'static str), PluginStoreError> {
+        let icon_url = validate_store_source(icon_url)?;
+        let safe_url = sanitize_url_for_log(icon_url);
+        let response = self
+            .client
+            .get(icon_url)
+            .timeout(ICON_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    url = %safe_url,
+                    is_timeout = error.is_timeout(),
+                    is_connect = error.is_connect(),
+                    %error,
+                    "plugin store icon HTTP request failed"
+                );
+                PluginStoreError::Http(error)
+            })?
+            .error_for_status()
+            .map_err(|error| {
+                tracing::warn!(
+                    url = %safe_url,
+                    status = error.status().map(|s| s.as_u16()),
+                    %error,
+                    "plugin store icon returned non-success HTTP status"
+                );
+                PluginStoreError::Http(error)
+            })?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_PLUGIN_ICON_BYTES as u64)
+        {
+            return Err(PluginStoreError::InvalidPackage);
+        }
+        let bytes = read_limited_body(
+            response,
+            MAX_PLUGIN_ICON_BYTES,
+            PluginStoreError::InvalidPackage,
+        )
+        .await?;
+        let content_type =
+            detect_plugin_icon_content_type(&bytes).ok_or(PluginStoreError::InvalidPackage)?;
+        Ok((bytes, content_type))
+    }
+
     pub fn default_index() -> Result<PluginStoreIndex, PluginStoreError> {
         let mut index: PluginStoreIndex = serde_json::from_str(DEFAULT_PLUGIN_INDEX_JSON)
             .map_err(|_| PluginStoreError::InvalidCatalog)?;
@@ -777,6 +830,26 @@ fn validate_catalog(
         {
             return Err(PluginStoreError::InvalidCatalog);
         }
+        if let Some(raw_icon) = entry.icon_url.as_deref() {
+            let trimmed = raw_icon.trim();
+            if trimmed.is_empty() {
+                entry.icon_url = None;
+            } else {
+                let icon_url = catalog_url
+                    .join(trimmed)
+                    .map_err(|_| PluginStoreError::InvalidCatalog)?;
+                if icon_url.scheme() != "https"
+                    || icon_url.host_str().is_none()
+                    || !icon_url.username().is_empty()
+                    || icon_url.password().is_some()
+                    || icon_url.fragment().is_some()
+                    || icon_url.as_str().len() > MAX_STORE_URL_LENGTH
+                {
+                    return Err(PluginStoreError::InvalidCatalog);
+                }
+                entry.icon_url = Some(icon_url.to_string());
+            }
+        }
         let mut seen_editions = HashSet::new();
         if entry.compatible_editions.len() > 8
             || entry.compatible_editions.iter().any(|edition| {
@@ -876,6 +949,7 @@ mod tests {
             id: id.to_owned(),
             name: format!("Plugin {id}"),
             description: String::new(),
+            icon_url: None,
             category: "UTILITY".to_owned(),
             plugin_type: String::new(),
             version: version.to_owned(),
@@ -929,6 +1003,7 @@ mod tests {
                 runtime: "process".to_owned(),
                 transport: "uds-http".to_owned(),
                 manifest_url: None,
+                icon_url: None,
                 provider_key: None,
                 aliases: Vec::new(),
                 compatible_editions: vec!["lux".to_owned()],
@@ -1029,6 +1104,7 @@ mod tests {
             id: "org.lux.example".to_owned(),
             name: "Example".to_owned(),
             description: String::new(),
+            icon_url: None,
             category: "UTILITY".to_owned(),
             plugin_type: String::new(),
             version: "1.0.0".to_owned(),
@@ -1175,5 +1251,65 @@ mod tests {
             sanitize_url_for_log("https://user:secret@example.com/a/b.zip?token=abc#frag"),
             "https://example.com/a/b.zip"
         );
+    }
+
+    #[test]
+    fn resolves_and_validates_store_entry_icon_urls() {
+        let base =
+            Url::parse("https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/index.json")
+                .expect("base url");
+        let mut index: PluginStoreIndex = serde_json::from_value(serde_json::json!({
+            "formatVersion": 1,
+            "plugins": [
+                {
+                    "id": "org.lux.tmdb",
+                    "name": "TMDb",
+                    "category": "SCRAPER",
+                    "version": "0.1.14",
+                    "icon": "icons/tmdb.svg",
+                    "package": "packages/tmdb.zip",
+                    "sha256": "a".repeat(64)
+                },
+                {
+                    "id": "org.lux.douban",
+                    "name": "Douban",
+                    "category": "SCRAPER",
+                    "version": "0.1.4",
+                    "iconUrl": "https://cdn.example.com/icons/douban.png",
+                    "package": "packages/douban.zip",
+                    "sha256": "b".repeat(64)
+                }
+            ]
+        }))
+        .expect("parse store index");
+        validate_catalog(&mut index, &base).expect("valid icon urls");
+        assert_eq!(
+            index.plugins[0].icon_url.as_deref(),
+            Some("https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/icons/tmdb.svg")
+        );
+        assert_eq!(
+            index.plugins[1].icon_url.as_deref(),
+            Some("https://cdn.example.com/icons/douban.png")
+        );
+
+        let mut bad_index: PluginStoreIndex = serde_json::from_value(serde_json::json!({
+            "formatVersion": 1,
+            "plugins": [
+                {
+                    "id": "org.lux.bad",
+                    "name": "Bad",
+                    "category": "UTILITY",
+                    "version": "0.1.0",
+                    "iconUrl": "http://insecure.example.com/icon.png",
+                    "package": "packages/bad.zip",
+                    "sha256": "c".repeat(64)
+                }
+            ]
+        }))
+        .expect("parse bad store index");
+        assert!(matches!(
+            validate_catalog(&mut bad_index, &base),
+            Err(PluginStoreError::InvalidCatalog)
+        ));
     }
 }

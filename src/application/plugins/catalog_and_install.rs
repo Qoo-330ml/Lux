@@ -114,6 +114,12 @@ impl PluginService {
                     view.compatible_editions = entry.compatible_editions.clone();
                     view.compatible = entry.supports_edition(current_edition);
                 }
+                if view.icon_url.is_none() && entry.icon_url.is_some() {
+                    view.icon_url = Some(plugin_icon_endpoint_url(
+                        &view.id,
+                        view.version.as_deref().or(Some(entry.version.as_str())),
+                    ));
+                }
                 views.push(view);
             } else {
                 views.push(remote_plugin_view(
@@ -1157,6 +1163,9 @@ impl PluginService {
             id: plugin.manifest.id.clone(),
             name: plugin.manifest.name.clone(),
             description: plugin.manifest.description.clone().unwrap_or_default(),
+            icon_url: plugin.icon_path.as_ref().map(|_| {
+                plugin_icon_endpoint_url(&plugin.manifest.id, Some(&plugin.manifest.version))
+            }),
             category: plugin.manifest.category.clone(),
             api_version: plugin.manifest.api_version,
             version: Some(plugin.manifest.version.clone()),
@@ -1235,6 +1244,10 @@ pub(super) fn remote_plugin_view(
         id: entry.id.clone(),
         name: entry.name.clone(),
         description: entry.description.clone(),
+        icon_url: entry
+            .icon_url
+            .as_ref()
+            .map(|_| plugin_icon_endpoint_url(&entry.id, Some(&entry.version))),
         category: entry.category.clone(),
         api_version: PLUGIN_API_VERSION,
         version: Some(entry.version.clone()),
@@ -1285,6 +1298,16 @@ pub(super) fn remote_plugin_view(
         latest_version: Some(entry.version.clone()),
         update_available: false,
     }
+}
+
+pub(super) fn plugin_icon_endpoint_url(plugin_id: &str, version: Option<&str>) -> String {
+    let mut url = format!("/api/v1/admin/plugins/{plugin_id}/icon");
+    if let Some(version) = version.map(str::trim).filter(|value| !value.is_empty()) {
+        let encoded_version = version.replace('+', "%2B");
+        url.push_str("?v=");
+        url.push_str(&encoded_version);
+    }
+    url
 }
 
 pub(super) async fn remove_plugin_files(plugin: &DiscoveredPlugin) -> io::Result<()> {

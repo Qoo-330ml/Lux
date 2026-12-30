@@ -81,6 +81,7 @@ mod plugin_update_tests {
             source_path: std::path::PathBuf::from("tmdb"),
             root_path: std::path::PathBuf::from("tmdb"),
             entrypoint: std::path::PathBuf::from("tmdb/binaries/plugin"),
+            icon_path: None,
             is_archive: false,
         };
         let normalized = normalize_plugin_config_for_fields(&tmdb_plugin, &fields, values);
@@ -1665,6 +1666,118 @@ for raw in sys.stdin:
         assert!(
             !other_log.exists(),
             "unrelated strm_resolver plugin must never be called for lux-plugin:// targets"
+        );
+
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovers_and_serves_manifest_icon_while_ignoring_symlink_escapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let valid_id = "org.example.with-icon";
+        let valid_dir = config_dir.join("plugins").join(valid_id);
+        tokio::fs::create_dir_all(valid_dir.join("binaries")).await?;
+        tokio::fs::create_dir_all(valid_dir.join("assets")).await?;
+        let valid_bin = valid_dir.join("binaries/plugin");
+        tokio::fs::write(&valid_bin, "#!/bin/sh\nexit 0\n").await?;
+        tokio::fs::set_permissions(&valid_bin, std::fs::Permissions::from_mode(0o700)).await?;
+        let svg_bytes =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>"#;
+        tokio::fs::write(valid_dir.join("assets/icon.svg"), svg_bytes).await?;
+        tokio::fs::write(
+            valid_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": valid_id,
+                "name": "Plugin With Icon",
+                "version": "1.2.3",
+                "apiVersion": 1,
+                "icon": "assets/icon.svg",
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "capabilities": ["metadata.search"],
+                "permissions": {"network": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        // Plugin whose manifest.icon symlinks outside its root directory must still load,
+        // but its icon_path / icon_url must be omitted.
+        let escape_id = "org.example.escape-icon";
+        let escape_dir = config_dir.join("plugins").join(escape_id);
+        tokio::fs::create_dir_all(escape_dir.join("binaries")).await?;
+        let escape_bin = escape_dir.join("binaries/plugin");
+        tokio::fs::write(&escape_bin, "#!/bin/sh\nexit 0\n").await?;
+        tokio::fs::set_permissions(&escape_bin, std::fs::Permissions::from_mode(0o700)).await?;
+        let outside_svg = root.path().join("outside.svg");
+        tokio::fs::write(&outside_svg, svg_bytes).await?;
+        symlink(&outside_svg, escape_dir.join("icon.svg"))?;
+        tokio::fs::write(
+            escape_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": escape_id,
+                "name": "Escape Icon Plugin",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "icon": "icon.svg",
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "capabilities": ["metadata.search"],
+                "permissions": {"network": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service =
+            PluginService::new_without_login_background_worker_for_test(database, config_dir);
+        let page = service.list(0, 50).await?;
+
+        let valid_view = page
+            .plugins
+            .iter()
+            .find(|item| item.id == valid_id)
+            .expect("valid plugin view");
+        assert_eq!(
+            valid_view.icon_url.as_deref(),
+            Some("/api/v1/admin/plugins/org.example.with-icon/icon?v=1.2.3")
+        );
+
+        let escape_view = page
+            .plugins
+            .iter()
+            .find(|item| item.id == escape_id)
+            .expect("escape plugin view");
+        assert_eq!(escape_view.icon_url, None);
+
+        let asset = service
+            .load_plugin_icon(valid_id)
+            .await?
+            .expect("local plugin icon asset");
+        assert_eq!(asset.content_type, "image/svg+xml");
+        assert_eq!(asset.bytes.as_slice(), svg_bytes);
+
+        assert!(service.load_plugin_icon(escape_id).await?.is_none());
+        assert!(
+            service
+                .load_plugin_icon("org.example.missing")
+                .await?
+                .is_none()
         );
 
         service.shutdown().await;

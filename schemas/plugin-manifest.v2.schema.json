@@ -200,6 +200,15 @@
       "const": 1,
       "type": "integer"
     },
+    "icon": {
+      "description": "Optional relative path to a plugin icon image inside the package (.svg, .png, .webp, .jpg, .jpeg, .ico).",
+      "maxLength": 256,
+      "minLength": 1,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "id": {
       "maxLength": 128,
       "minLength": 1,

@@ -29,11 +29,12 @@ use super::plugin_protocol::{
     ALL_HOST_API_PERMISSIONS, EVENTS_SUBSCRIBE_CAPABILITY, HEXGATE_PLUGIN_MAGIC_ENV,
     HEXGATE_PLUGIN_MAGIC_VALUE, HOST_RPC_BUSY_CODE, HOST_RPC_NOT_ENABLED_CODE,
     LUX_HOST_CALLBACK_TOKEN_ENV, LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE,
-    LUX_PLUGIN_STATE_DIR_ENV, PLUGIN_API_VERSION_V2, PLUGIN_CONFIG_CHANGED_METHOD,
-    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION,
-    PLUGIN_TYPE_NOTIFICATION, PluginConfigChangedRpcRequest, PluginHealthRpcResult,
-    PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginManifestError,
-    PluginRequest, PluginResponse, PluginRpcError, PluginWireMessage,
+    LUX_PLUGIN_STATE_DIR_ENV, MAX_PLUGIN_ICON_BYTES, PLUGIN_API_VERSION_V2,
+    PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD,
+    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_NOTIFICATION,
+    PluginConfigChangedRpcRequest, PluginHealthRpcResult, PluginHelloRpcRequest,
+    PluginHelloRpcResult, PluginManifest, PluginManifestError, PluginRequest, PluginResponse,
+    PluginRpcError, PluginWireMessage, validate_plugin_icon_path,
 };
 use lux_plugin_supervisor::{
     DEFAULT_HEALTH_READY_DEADLINE, HostCallbackDispatcher, HostCallbackFuture, HostCallbackServer,
@@ -131,6 +132,7 @@ pub struct DiscoveredPlugin {
     pub source_path: PathBuf,
     pub root_path: PathBuf,
     pub entrypoint: PathBuf,
+    pub icon_path: Option<PathBuf>,
     pub is_archive: bool,
 }
 
@@ -2135,11 +2137,13 @@ fn discover_directory(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryEr
     let manifest = read_manifest(&path.join("manifest.json"))?;
     let entrypoint = resolve_entrypoint(path, &manifest)?;
     verify_declared_files(path, &manifest)?;
+    let icon_path = resolve_icon_path(path, &manifest);
     Ok(DiscoveredPlugin {
         manifest,
         source_path: path.to_owned(),
         root_path: path.to_owned(),
         entrypoint,
+        icon_path,
         is_archive: false,
     })
 }
@@ -2173,13 +2177,43 @@ fn discover_archive(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryErro
     extract_archive(&mut archive, &extracted_root)?;
     let entrypoint = resolve_entrypoint(&extracted_root, &manifest)?;
     verify_declared_files(&extracted_root, &manifest)?;
+    let icon_path = resolve_icon_path(&extracted_root, &manifest);
     Ok(DiscoveredPlugin {
         manifest,
         source_path: path.to_owned(),
         root_path: extracted_root,
         entrypoint,
+        icon_path,
         is_archive: true,
     })
+}
+
+fn resolve_icon_path(root: &Path, manifest: &PluginManifest) -> Option<PathBuf> {
+    let rel_icon = manifest.icon.as_deref()?;
+    if validate_plugin_icon_path(rel_icon).is_err() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let candidate = root.join(rel_icon);
+    let canonical_icon = fs::canonicalize(&candidate).ok()?;
+    if !canonical_icon.starts_with(&canonical_root) {
+        warn!(
+            plugin_id = %manifest.id,
+            icon = %rel_icon,
+            "ignoring plugin icon path escaping plugin package root"
+        );
+        return None;
+    }
+    let metadata = fs::metadata(&canonical_icon).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PLUGIN_ICON_BYTES as u64 {
+        warn!(
+            plugin_id = %manifest.id,
+            icon = %rel_icon,
+            "ignoring plugin icon that is not a non-empty regular file within size limits"
+        );
+        return None;
+    }
+    Some(canonical_icon)
 }
 
 fn read_manifest(path: &Path) -> Result<PluginManifest, PluginDiscoveryError> {
@@ -2586,6 +2620,7 @@ wait
             entrypoint: config_dir
                 .path()
                 .join("plugins/org.lux.login-background-test/binaries/plugin"),
+            icon_path: None,
             is_archive: false,
         };
         let supervisor = PluginSupervisor::new(PluginCatalog::default())
@@ -2620,6 +2655,7 @@ wait
             entrypoint: config_dir
                 .path()
                 .join("plugins/org.example.danmaku/binaries/plugin"),
+            icon_path: None,
             is_archive: false,
         };
         assert!(matches!(
