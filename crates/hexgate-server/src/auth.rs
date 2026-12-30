@@ -2077,15 +2077,14 @@ pub async fn verify_playback_auth(
     if authed_method.is_none()
         && let Some(tok) = extract_emby_token(headers, query)
     {
-        if let Some(host_tokens) = state.host_api_tokens() {
-            if host_tokens
+        if let Some(host_tokens) = state.host_api_tokens()
+            && host_tokens
                 .verify_token(Some(&tok), hexgate_core::HostApiTokenScope::Admin)
                 .await
                 == hexgate_core::HostApiTokenCheck::Authorized
-            {
-                authed_method = Some("lux_admin_api_key");
-                verified_uid = claimed_uid.clone();
-            }
+        {
+            authed_method = Some("lux_admin_api_key");
+            verified_uid = claimed_uid.clone();
         }
 
         if authed_method.is_none() {

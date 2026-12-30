@@ -88,6 +88,31 @@ fn media_added_item_provider_ids(
     })
 }
 
+fn media_added_item_series_provider_ids(
+    item: &crate::storage::StoredRecentLibraryAddedItem,
+) -> Option<serde_json::Map<String, Value>> {
+    let provider_ids = crate::application::metadata::parse_normalized_provider_ids_json(
+        item.series_provider_ids_json.as_deref(),
+    );
+    (!provider_ids.is_empty()).then(|| {
+        provider_ids
+            .into_iter()
+            .map(|(key, value)| (key, json!(value)))
+            .collect()
+    })
+}
+
+fn media_added_item_quality_summary(
+    item: &crate::storage::StoredRecentLibraryAddedItem,
+) -> Option<String> {
+    let relative = item.relative_path.as_deref()?;
+    let file_name = Path::new(relative)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(relative);
+    crate::application::notification_template::extract_quality_summary_from_filename(file_name)
+}
+
 fn non_empty_bounded_text(value: Option<&str>) -> Option<String> {
     let text = value.map(crate::application::notification_template::bounded_display_text)?;
     (!text.is_empty()).then_some(text)
@@ -451,8 +476,23 @@ impl ScanJobService {
                 {
                     object.insert("rating".to_owned(), json!(rating));
                 }
+                if let Some(series_id) = item.series_id.as_deref() {
+                    object.insert("seriesId".to_owned(), json!(series_id));
+                }
                 if let Some(series_title) = non_empty_bounded_text(item.series_title.as_deref()) {
                     object.insert("seriesTitle".to_owned(), json!(series_title));
+                }
+                if let Some(provider_ids) = media_added_item_provider_ids(item) {
+                    object.insert("providerIds".to_owned(), Value::Object(provider_ids));
+                }
+                if let Some(series_provider_ids) = media_added_item_series_provider_ids(item) {
+                    object.insert(
+                        "seriesProviderIds".to_owned(),
+                        Value::Object(series_provider_ids),
+                    );
+                }
+                if let Some(quality) = media_added_item_quality_summary(item) {
+                    object.insert("qualitySummary".to_owned(), json!(quality));
                 }
                 if let Some(season_number) = item.season_number.filter(|value| *value >= 0) {
                     object.insert("seasonNumber".to_owned(), json!(season_number));
@@ -493,8 +533,21 @@ impl ScanJobService {
                     .all(|item| item.series_id.as_deref() == Some(first_series_id))
             {
                 object.insert("itemType".to_owned(), json!("EPISODE"));
+                object.insert("seriesId".to_owned(), json!(first_series_id));
                 if let Some(series_title) = non_empty_bounded_text(first.series_title.as_deref()) {
                     object.insert("seriesTitle".to_owned(), json!(series_title));
+                }
+                if let Some(provider_ids) = media_added_item_provider_ids(first) {
+                    object.insert("providerIds".to_owned(), Value::Object(provider_ids));
+                }
+                if let Some(series_provider_ids) = media_added_item_series_provider_ids(first) {
+                    object.insert(
+                        "seriesProviderIds".to_owned(),
+                        Value::Object(series_provider_ids),
+                    );
+                }
+                if let Some(quality) = media_added_item_quality_summary(first) {
+                    object.insert("qualitySummary".to_owned(), json!(quality));
                 }
                 if let Some(year) = first.production_year.filter(|value| *value > 0) {
                     object.insert("productionYear".to_owned(), json!(year));
@@ -643,6 +696,15 @@ impl ScanJobService {
                 }
                 if let Some(provider_ids) = provider_ids {
                     object.insert("providerIds".to_owned(), Value::Object(provider_ids));
+                }
+                if let Some(series_provider_ids) = media_added_item_series_provider_ids(&item) {
+                    object.insert(
+                        "seriesProviderIds".to_owned(),
+                        Value::Object(series_provider_ids),
+                    );
+                }
+                if let Some(quality) = media_added_item_quality_summary(&item) {
+                    object.insert("qualitySummary".to_owned(), json!(quality));
                 }
                 if let Some(series_id) = item.series_id.as_deref() {
                     object.insert("seriesId".to_owned(), json!(series_id));

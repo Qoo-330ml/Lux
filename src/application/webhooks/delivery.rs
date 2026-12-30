@@ -256,6 +256,9 @@ impl WebhookService {
         secrets: Arc<BTreeMap<String, String>>,
     ) -> Result<(), WebhookError> {
         let secret = secrets.get(&delivery.destination_id).cloned();
+        let effective_payload = self
+            .enrich_delivery_payload_if_needed(&delivery.event_type, &delivery.payload_json)
+            .await;
         let result = if delivery.provider_plugin_id == BUILTIN_WEBHOOK_PROVIDER_ID {
             match secret.as_deref() {
                 Some(secret) => {
@@ -265,14 +268,15 @@ impl WebhookService {
                         secret,
                         &delivery.event_id,
                         &delivery.event_type,
-                        delivery.payload_json.as_bytes(),
+                        effective_payload.as_bytes(),
                     )
                     .await
                 }
                 None => Err(WebhookError::SecretUnavailable),
             }
         } else {
-            self.send_plugin(&delivery, secret.as_ref()).await
+            self.send_plugin(&delivery, &effective_payload, secret.as_ref())
+                .await
         };
         match result {
             Ok(status) => {
@@ -323,9 +327,132 @@ impl WebhookService {
         Ok(())
     }
 
+    /// Enriches a queued Lux-format media/playback delivery payload in the background delivery
+    /// worker via embedded Hexgate's TMDB client (filling missing/non-public cover artwork,
+    /// year, rating, overview, and detail URL) without blocking user HTTP requests or mutating
+    /// Emby-format payloads.
+    pub(super) async fn enrich_delivery_payload_if_needed<'a>(
+        &self,
+        event_type: &str,
+        payload_json: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        let Some(hexgate) = self.hexgate.read().ok().and_then(|guard| guard.clone()) else {
+            return std::borrow::Cow::Borrowed(payload_json);
+        };
+        if !matches!(
+            event_type,
+            "MEDIA_ADDED"
+                | "METADATA_UPDATED"
+                | "PLAYBACK_STARTED"
+                | "PLAYBACK_PAUSED"
+                | "PLAYBACK_PROGRESS"
+                | "PLAYBACK_STOPPED"
+        ) {
+            return std::borrow::Cow::Borrowed(payload_json);
+        }
+        let Ok(Value::Object(mut payload)) = serde_json::from_str::<Value>(payload_json) else {
+            return std::borrow::Cow::Borrowed(payload_json);
+        };
+        if payload.get("eventType").and_then(Value::as_str) != Some(event_type) {
+            return std::borrow::Cow::Borrowed(payload_json);
+        }
+        let Some(occurred_at) = payload.get("occurredAt").and_then(Value::as_i64) else {
+            return std::borrow::Cow::Borrowed(payload_json);
+        };
+
+        let before_image = payload.get("imageUrl").cloned();
+        let before_detail = payload.get("detailUrl").cloned();
+        let before_year = payload.get("productionYear").cloned();
+        let before_rating = payload.get("rating").cloned();
+        let before_overview = payload.get("overview").cloned();
+
+        // Transiently hydrate local provider IDs from the database so TMDB lookup resolves by
+        // exact ID when available, then strip them before re-rendering/serializing so outbound
+        // Lux webhook payloads keep their existing allow-list contract.
+        let mut resolved_series_id = payload
+            .get("seriesId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(item_id) = payload
+            .get("itemId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && let Ok(Some((meta, _))) = self
+                .database
+                .find_media_item_metadata_with_active_state(item_id)
+                .await
+        {
+            if let Some(provider_ids) = meta
+                .provider_ids_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
+                .filter(|map| !map.is_empty())
+            {
+                payload.insert("providerIds".to_owned(), Value::Object(provider_ids));
+            }
+            if resolved_series_id.is_none() {
+                resolved_series_id = meta.series_item_id;
+            }
+        }
+        if let Some(series_id) = resolved_series_id.as_deref()
+            && let Ok(Some(raw)) = self
+                .database
+                .find_media_item_provider_ids_json(series_id)
+                .await
+            && let Ok(provider_ids) = serde_json::from_str::<Map<String, Value>>(&raw)
+            && !provider_ids.is_empty()
+        {
+            payload.insert("seriesProviderIds".to_owned(), Value::Object(provider_ids));
+        }
+
+        hexgate
+            .state()
+            .enrich_lux_notification_data(event_type, &mut payload)
+            .await;
+        payload.remove("providerIds");
+        payload.remove("seriesProviderIds");
+
+        let detail_missing = payload
+            .get("detailUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if detail_missing
+            && let Some(public_base_url) =
+                crate::application::settings::read_public_base_url(&self.database, None)
+                    .await
+                    .map(|url| url.trim().trim_end_matches('/').to_owned())
+                    .filter(|url| !url.is_empty())
+        {
+            payload.insert("detailUrl".to_owned(), json!(public_base_url));
+        }
+
+        let changed = payload.get("imageUrl") != before_image.as_ref()
+            || payload.get("detailUrl") != before_detail.as_ref()
+            || payload.get("productionYear") != before_year.as_ref()
+            || payload.get("rating") != before_rating.as_ref()
+            || payload.get("overview") != before_overview.as_ref();
+        if !changed {
+            return std::borrow::Cow::Borrowed(payload_json);
+        }
+
+        let display_fields = notification_template::render(event_type, occurred_at, &payload);
+        payload.extend(display_fields);
+        match serde_json::to_string(&Value::Object(payload)) {
+            Ok(serialized) if serialized.len() <= MAX_EVENT_PAYLOAD_BYTES => {
+                std::borrow::Cow::Owned(serialized)
+            }
+            _ => std::borrow::Cow::Borrowed(payload_json),
+        }
+    }
+
     pub(super) async fn send_plugin(
         &self,
         delivery: &StoredNotificationDelivery,
+        payload_json: &str,
         secret: Option<&String>,
     ) -> Result<u16, WebhookError> {
         self.send_plugin_payload(
@@ -333,7 +460,7 @@ impl WebhookService {
             &delivery.destination_url,
             delivery.allow_private_network,
             &delivery.provider_config_json,
-            &delivery.payload_json,
+            payload_json,
             secret,
         )
         .await
@@ -463,5 +590,118 @@ impl WebhookService {
     #[cfg(test)]
     pub(super) fn cached_pinned_client_count(&self) -> usize {
         self.http_clients.pinned_len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::hexgate::{EmbeddedHexgateConfig, EmbeddedHexgateHandle};
+
+    #[tokio::test]
+    async fn delivery_enrichment_fills_detail_link_rerenders_lux_payload_and_skips_emby()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let database = crate::storage::Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        })
+        .await?;
+        let service = WebhookService::new(database, config_dir)?;
+
+        let lux_payload = payloads::external_event_payload(
+            "server-1",
+            "evt-1",
+            WebhookEventType::MediaAdded,
+            1_700_000_000,
+            json!({
+                "libraryName": "每日更新",
+                "addedCount": 1,
+                "itemId": "ep-1",
+                "itemType": "EPISODE",
+                "itemTitle": "第5集",
+                "seriesTitle": "雪中悍刀行",
+                "seasonNumber": 1,
+                "episodeNumber": 5,
+                "qualitySummary": "2160P · SDR · HEVC",
+                "container": "STRM",
+                "size": 221,
+            }),
+        )?;
+        let lux_json = serde_json::to_string(&lux_payload)?;
+
+        // Without embedded Hexgate attached, delivery enrichment is a zero-allocation no-op.
+        let untouched = service
+            .enrich_delivery_payload_if_needed("MEDIA_ADDED", &lux_json)
+            .await;
+        assert!(matches!(untouched, std::borrow::Cow::Borrowed(_)));
+
+        // Prepare embedded Hexgate with public_host set and empty TMDB API key (no network I/O).
+        let hexgate_dir = temp_dir.path().join("hexgate");
+        std::fs::create_dir_all(&hexgate_dir)?;
+        let hexgate = EmbeddedHexgateHandle::prepare(EmbeddedHexgateConfig {
+            config_path: hexgate_dir.join("config.yaml"),
+            db_path: hexgate_dir.join("hexgate.db"),
+            playback_listen_addr: None,
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        {
+            let mut cfg = hexgate.state().config.write();
+            cfg.organizer.tmdb_api_key.clear();
+            cfg.system.public_host = "https://lux.example.com/".to_owned();
+        }
+        service.set_hexgate(Some(hexgate));
+
+        // Enriched Lux payload picks up public_host as detailUrl & re-rendered link, keeps emby
+        // envelope intact, and never leaks providerIds.
+        let enriched = service
+            .enrich_delivery_payload_if_needed("MEDIA_ADDED", &lux_json)
+            .await;
+        assert!(matches!(enriched, std::borrow::Cow::Owned(_)));
+        let parsed: Value = serde_json::from_str(&enriched)?;
+        assert_eq!(parsed["detailUrl"], "https://lux.example.com");
+        assert_eq!(parsed["link"], "https://lux.example.com");
+        assert!(parsed.get("providerIds").is_none());
+        assert!(parsed.get("seriesProviderIds").is_none());
+        assert_eq!(parsed["emby"]["Event"], "library.new");
+
+        // Emby-format payload (no `eventType`) is skipped verbatim.
+        let emby_payload = payloads::build_event_payload_for_format(
+            "server-1",
+            "evt-2",
+            WebhookEventType::MediaAdded,
+            1_700_000_000,
+            WebhookPayloadFormat::Emby,
+            json!({
+                "libraryName": "每日更新",
+                "addedCount": 1,
+                "itemId": "ep-1",
+                "itemType": "EPISODE",
+                "itemTitle": "第5集",
+            }),
+        )?;
+        let emby_json = serde_json::to_string(&emby_payload)?;
+        let emby_out = service
+            .enrich_delivery_payload_if_needed("MEDIA_ADDED", &emby_json)
+            .await;
+        assert!(matches!(emby_out, std::borrow::Cow::Borrowed(_)));
+
+        // Non-media events are skipped verbatim.
+        let scan_payload = payloads::build_event_payload(
+            "server-1",
+            "evt-3",
+            WebhookEventType::ScanCompleted,
+            1_700_000_000,
+            json!({ "libraryName": "每日更新", "status": "COMPLETED" }),
+        )?;
+        let scan_json = serde_json::to_string(&scan_payload)?;
+        let scan_out = service
+            .enrich_delivery_payload_if_needed("SCAN_COMPLETED", &scan_json)
+            .await;
+        assert!(matches!(scan_out, std::borrow::Cow::Borrowed(_)));
+
+        Ok(())
     }
 }

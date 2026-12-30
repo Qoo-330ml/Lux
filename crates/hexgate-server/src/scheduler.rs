@@ -1188,6 +1188,12 @@ async fn deliver_rich_notification(
     event_name: Option<&str>,
     rich: &RichNotificationMessage,
 ) {
+    // In embedded Lux mode, Lux core's `MEDIA_ADDED` scanner webhook is the single canonical
+    // arrival notification exit (enriched with Hexgate's TMDB client). Suppress Hexgate's own
+    // `media_arrival` channel so arrivals never split across two divergent templates or duplicate.
+    if event_name == Some("media_arrival") && state.is_embedded_in_lux() {
+        return;
+    }
     let fallback_link = {
         let cfg = state.config.read();
         default_arrival_link(&cfg)
@@ -2168,26 +2174,21 @@ fn spawn_scheduled_organizer_task_inner(
                     );
                     handle.complete(&summary);
                     if rep.succeeded > 0 {
-                        let (post_reports, post_notified) =
-                            if !task.dry_run && !rep.strm_paths.is_empty() {
-                                crate::routes::organizer_sub::run_post_organize_hooks(
-                                    &state,
-                                    &cfg,
-                                    &task,
-                                    true,
-                                    "local",
-                                    &rep.strm_paths,
-                                )
-                                .await
-                            } else {
-                                (0, 0)
-                            };
-                        // In embedded mode, once Lux incremental scan is triggered, Lux core
-                        // publishes the canonical `MEDIA_ADDED` arrival notification; avoid
-                        // firing a duplicate Hexgate `media_arrival` for the same files.
-                        let lux_handles_arrival =
-                            state.is_embedded_in_lux() && (post_reports > 0 || post_notified > 0);
-                        if !lux_handles_arrival {
+                        if !task.dry_run && !rep.strm_paths.is_empty() {
+                            let _ = crate::routes::organizer_sub::run_post_organize_hooks(
+                                &state,
+                                &cfg,
+                                &task,
+                                true,
+                                "local",
+                                &rep.strm_paths,
+                            )
+                            .await;
+                        }
+                        // In embedded mode, Lux core's `MEDIA_ADDED` scanner notification is the
+                        // single canonical arrival exit for all media. Keep Hexgate's organizer
+                        // arrival notification for standalone mode only.
+                        if !state.is_embedded_in_lux() {
                             let mut arrivals: Vec<ArrivalItem> = rep
                                 .items
                                 .iter()
@@ -2296,7 +2297,6 @@ fn spawn_scheduled_organizer_task_inner(
                 handle.complete(&summary);
 
                 if !rep.dry_run && rep.succeeded > 0 {
-                    let mut lux_notified_for_scan = false;
                     if task.auto_generate_strm && !rep.strm_paths.is_empty() {
                         let strm_indexes = [task.strm_task_index];
                         let (reports, local_strms) = run_targeted_strm_for_paths(
@@ -2306,13 +2306,12 @@ fn spawn_scheduled_organizer_task_inner(
                             &rep.strm_paths,
                         )
                         .await;
-                        lux_notified_for_scan = !local_strms.is_empty()
-                            || reports
-                                .iter()
-                                .any(|r| r.strm_written > 0 || !r.added_entries.is_empty());
                         notify_emby_and_lux_targeted(&state, &local_strms, &reports).await;
                     }
-                    if !(state.is_embedded_in_lux() && lux_notified_for_scan) {
+                    // In embedded mode, Lux core's `MEDIA_ADDED` scanner notification is the
+                    // single canonical arrival exit (even when `auto_generate_strm = false` and
+                    // a separate STRM sync brings the file into Lux later).
+                    if !state.is_embedded_in_lux() {
                         let mut arrivals = build_arrivals_from_organize_report(&rep);
                         enrich_arrival_items(&state, &mut arrivals).await;
                         record_arrival_cross_path_dedupe(&state, &arrivals);
@@ -6900,11 +6899,7 @@ async fn execute_single_media_pipeline_job(
     // Stage 4: Coalesced Arrival Notification + SSE + System Logs + Succeeded
     // -------------------------------------------------------------------------
     let total_strm_written: usize = strm_reports.iter().map(|r| r.strm_written).sum();
-    let lux_handles_arrival = state.is_embedded_in_lux()
-        && (!created_local_strms.is_empty()
-            || total_strm_written > 0
-            || strm_reports.iter().any(|r| !r.added_entries.is_empty()));
-    if !lux_handles_arrival {
+    if !state.is_embedded_in_lux() {
         if arrival_items.is_empty() && (!merged_paths.is_empty() || total_strm_written > 0) {
             let title = if !job.canonical_title.trim().is_empty() {
                 job.canonical_title.clone()
@@ -7308,24 +7303,26 @@ async fn handle_watched_upload_batch_inner(
                         "uploaded": uploaded,
                     }),
                 );
-                let arrivals: Vec<ArrivalItem> = batch
-                    .paths
-                    .iter()
-                    .filter_map(|p| {
-                        let name = p.file_name()?.to_str()?.trim().to_owned();
-                        (!name.is_empty()).then(|| ArrivalItem {
-                            key: format!("upload:{}:{name}", task.name),
-                            title: name,
-                            media_type: "upload".into(),
-                            source: task.name.clone(),
-                            ..Default::default()
+                if !state.is_embedded_in_lux() {
+                    let arrivals: Vec<ArrivalItem> = batch
+                        .paths
+                        .iter()
+                        .filter_map(|p| {
+                            let name = p.file_name()?.to_str()?.trim().to_owned();
+                            (!name.is_empty()).then(|| ArrivalItem {
+                                key: format!("upload:{}:{name}", task.name),
+                                title: name,
+                                media_type: "upload".into(),
+                                source: task.name.clone(),
+                                ..Default::default()
+                            })
                         })
-                    })
-                    .collect();
-                if !arrivals.is_empty()
-                    && let Some(c) = coalescer
-                {
-                    c.add(&arrivals);
+                        .collect();
+                    if !arrivals.is_empty()
+                        && let Some(c) = coalescer
+                    {
+                        c.add(&arrivals);
+                    }
                 }
                 WatchedUploadOutcome::Uploaded
             } else {
@@ -26887,5 +26884,65 @@ mod tests {
                 .notifications
                 .should_suppress(&next_ep_key, 180)
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_mode_suppresses_hexgate_media_arrival_rich_notification() {
+        use axum::{Router, extract::State, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/hook",
+                post(|State(hits): State<Arc<AtomicUsize>>| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "ok"
+                }),
+            )
+            .with_state(hits.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.notification.enabled = true;
+            cfg.notification.channel_type = "webhook".into();
+            cfg.notification.webhooks = vec![hexgate_core::WebhookNotificationConfig {
+                name: "test".into(),
+                enabled: true,
+                url: format!("http://{addr}/hook"),
+                ..Default::default()
+            }];
+        }
+        let msg = RichNotificationMessage {
+            title: "📺 新剧入库 · 雪中悍刀行".into(),
+            content: "第1季 第5集（S01E05）".into(),
+            icon: String::new(),
+            image: String::new(),
+            link: String::new(),
+        };
+
+        // Embedded mode: Hexgate `media_arrival` must be suppressed so Lux MEDIA_ADDED is the
+        // single canonical arrival exit.
+        state.set_embedded_in_lux(true);
+        deliver_rich_notification(&state, Some("media_arrival"), &msg).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Standalone mode: Hexgate `media_arrival` delivers normally.
+        state.set_embedded_in_lux(false);
+        deliver_rich_notification(&state, Some("media_arrival"), &msg).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
     }
 }

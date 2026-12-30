@@ -5233,6 +5233,197 @@ impl AppState {
         *self.tmdb_client.write() = Some(client);
     }
 
+    /// Enriches a Lux notification event's JSON data map with TMDB backdrop/poster artwork and
+    /// missing metadata (year, rating, overview) before embedded Hexgate notification delivery.
+    ///
+    /// - Replaces missing or private/LAN `imageUrl` (which external WeCom/Telegram servers cannot
+    ///   fetch) with a public TMDB w780 backdrop (fallback w500 poster).
+    /// - Fills missing `productionYear`, `rating`, and `overview` on `MEDIA_ADDED` and
+    ///   `METADATA_UPDATED` events (e.g. when a newly scanned `.strm` fires before scraping).
+    /// - Fills missing `detailUrl` from Hexgate's configured public host / Emby URL.
+    pub async fn enrich_lux_notification_data(
+        &self,
+        event_type: &str,
+        data: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        let is_media_arrival_or_meta = matches!(event_type, "MEDIA_ADDED" | "METADATA_UPDATED");
+        let is_playback = matches!(
+            event_type,
+            "PLAYBACK_STARTED" | "PLAYBACK_PAUSED" | "PLAYBACK_STOPPED"
+        );
+        if !is_media_arrival_or_meta && !is_playback {
+            return;
+        }
+
+        // Fill missing detailUrl from Hexgate public host / Emby URL so WeCom cards remain clickable.
+        let has_detail_url = data
+            .get("detailUrl")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_detail_url {
+            let fallback_link = {
+                let cfg = self.config.read();
+                crate::routes::emby_segments::hexgate_public_base_url(&cfg).or_else(|| {
+                    let emby_url = cfg.emby.url.trim().trim_end_matches('/');
+                    ((emby_url.starts_with("http://") || emby_url.starts_with("https://"))
+                        && !emby_url.contains("请填写"))
+                    .then(|| emby_url.to_owned())
+                })
+            };
+            if let Some(link) = fallback_link {
+                data.insert("detailUrl".to_owned(), serde_json::Value::String(link));
+            }
+        }
+
+        let existing_image = data
+            .get("imageUrl")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let needs_image = existing_image.is_empty() || is_non_public_image_url(existing_image);
+
+        let needs_year = is_media_arrival_or_meta
+            && data
+                .get("productionYear")
+                .and_then(|v| v.as_i64())
+                .is_none_or(|y| y <= 0);
+        let needs_rating = is_media_arrival_or_meta
+            && data
+                .get("rating")
+                .and_then(|v| v.as_f64())
+                .is_none_or(|r| !r.is_finite() || r <= 0.0);
+        let needs_overview = is_media_arrival_or_meta
+            && data
+                .get("overview")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty());
+
+        if !needs_image && !needs_year && !needs_rating && !needs_overview {
+            return;
+        }
+
+        let Some(tmdb) = self.shared_tmdb_client() else {
+            return;
+        };
+
+        let item_type = data
+            .get("itemType")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let series_title = data
+            .get("seriesTitle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let item_title = data
+            .get("itemTitle")
+            .or_else(|| data.get("itemName"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_episodes = data
+            .get("episodeLabels")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+
+        let is_tv = item_type.eq_ignore_ascii_case("EPISODE")
+            || item_type.eq_ignore_ascii_case("SERIES")
+            || item_type.eq_ignore_ascii_case("SEASON")
+            || series_title.is_some()
+            || has_episodes;
+        let is_movie = !is_tv && item_type.eq_ignore_ascii_case("MOVIE");
+        if !is_tv && !is_movie {
+            return;
+        }
+
+        let series_tmdb_id =
+            extract_provider_tmdb_id(data.get("seriesProviderIds").and_then(|v| v.as_object()));
+        let item_tmdb_id =
+            extract_provider_tmdb_id(data.get("providerIds").and_then(|v| v.as_object()));
+        let query_year = data
+            .get("productionYear")
+            .and_then(|v| v.as_i64())
+            .filter(|y| *y > 1800 && *y < 2200)
+            .and_then(|y| i32::try_from(y).ok());
+
+        let matched = if is_tv {
+            let mut found = None;
+            if let Some(id) = series_tmdb_id
+                && let Ok(Ok(Some(m))) =
+                    tokio::time::timeout(Duration::from_secs(3), tmdb.get_by_id("tv", id)).await
+            {
+                found = Some(m);
+            }
+            if found.is_none()
+                && let Some(id) = item_tmdb_id
+                && series_tmdb_id != Some(id)
+                && let Ok(Ok(Some(m))) =
+                    tokio::time::timeout(Duration::from_secs(3), tmdb.get_by_id("tv", id)).await
+            {
+                found = Some(m);
+            }
+            if found.is_none()
+                && let Some(title) = series_title.or(item_title)
+                && let Ok(Ok(Some(m))) =
+                    tokio::time::timeout(Duration::from_secs(3), tmdb.search_tv(title, query_year))
+                        .await
+            {
+                found = Some(m);
+            }
+            found
+        } else {
+            let mut found = None;
+            if let Some(id) = item_tmdb_id
+                && let Ok(Ok(Some(m))) =
+                    tokio::time::timeout(Duration::from_secs(3), tmdb.get_by_id("movie", id)).await
+            {
+                found = Some(m);
+            }
+            if found.is_none()
+                && let Some(title) = item_title
+                && let Ok(Ok(Some(m))) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tmdb.search_movie(title, query_year),
+                )
+                .await
+            {
+                found = Some(m);
+            }
+            found
+        };
+
+        let Some(m) = matched else {
+            return;
+        };
+
+        if needs_image {
+            let tmdb_image = format_tmdb_backdrop_or_poster(&m.backdrop_path, &m.poster_path);
+            if !tmdb_image.is_empty() {
+                data.insert("imageUrl".to_owned(), serde_json::Value::String(tmdb_image));
+            }
+        }
+        if needs_year && let Some(year) = m.year.filter(|y| *y > 0) {
+            data.insert(
+                "productionYear".to_owned(),
+                serde_json::Value::Number(serde_json::Number::from(year)),
+            );
+        }
+        if needs_rating
+            && m.vote_average.is_finite()
+            && m.vote_average > 0.0
+            && let Some(num) = serde_json::Number::from_f64(m.vote_average)
+        {
+            data.insert("rating".to_owned(), serde_json::Value::Number(num));
+        }
+        if needs_overview && !m.overview.trim().is_empty() {
+            data.insert(
+                "overview".to_owned(),
+                serde_json::Value::String(m.overview.trim().to_owned()),
+            );
+        }
+    }
+
     /// Return a shared cached `Arc<DoubanClient>`. Douban is a domestic service and does not
     /// inherit global `system.proxy` (which defaults to TMDB only).
     pub fn shared_douban_client(&self) -> Arc<DoubanClient> {
@@ -7019,6 +7210,23 @@ impl AppState {
             return (0, Vec::new());
         }
 
+        if has_host_notifications {
+            let mut rich = RichNotificationMessage::from(msg);
+            if rich.link.trim().is_empty() && !fallback_link.is_empty() {
+                rich.link = fallback_link;
+            }
+            return match self
+                .services
+                .notifications
+                .send_host_notification(None, &rich, None)
+                .await
+            {
+                Some(Ok(n)) => (n, Vec::new()),
+                Some(Err(e)) => (0, vec![format!("host_notification: {e}")]),
+                None => (0, Vec::new()),
+            };
+        }
+
         let mut dispatch_msg = msg.clone();
         dispatch_msg.throttle_key = None;
 
@@ -7094,23 +7302,6 @@ impl AppState {
                 .should_suppress(key, msg.throttle_secs.max(60))
         {
             return (0, Vec::new());
-        }
-
-        if has_host_notifications {
-            let mut rich = RichNotificationMessage::from(msg);
-            if rich.link.trim().is_empty() && !fallback_link.is_empty() {
-                rich.link = fallback_link;
-            }
-            return match self
-                .services
-                .notifications
-                .send_host_notification(None, &rich, None)
-                .await
-            {
-                Some(Ok(n)) => (n, Vec::new()),
-                Some(Err(e)) => (0, vec![format!("host_notification: {e}")]),
-                None => (0, Vec::new()),
-            };
         }
 
         let mut dispatch_msg = msg.clone();
@@ -7897,6 +8088,85 @@ impl AppState {
     pub fn record_hexpool_ws_event(&self) {
         self.hexpool_sync_telemetry.write().ws_last_event_at =
             Some(chrono::Utc::now().to_rfc3339());
+    }
+}
+
+fn extract_provider_tmdb_id(
+    map: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<i64> {
+    let map = map?;
+    for (key, value) in map {
+        if !key.eq_ignore_ascii_case("tmdb") && !key.eq_ignore_ascii_case("tmdbid") {
+            continue;
+        }
+        if let Some(id) = value.as_i64().filter(|id| *id > 0) {
+            return Some(id);
+        }
+        if let Some(raw) = value.as_str()
+            && let Ok(id) = raw.trim().parse::<i64>()
+            && id > 0
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn format_tmdb_backdrop_or_poster(backdrop_path: &str, poster_path: &str) -> String {
+    let format_one = |path: &str, size: &str| -> Option<String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed.to_owned());
+        }
+        let normalized = if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
+        Some(format!("https://image.tmdb.org/t/p/{size}{normalized}"))
+    };
+    format_one(backdrop_path, "w780")
+        .or_else(|| format_one(poster_path, "w500"))
+        .unwrap_or_default()
+}
+
+fn is_non_public_image_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return true;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".local")
+                || d.ends_with(".lan")
+                || d.ends_with(".internal")
+                || d.ends_with(".home.arpa")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let octets = ip.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || is_cgnat
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            ip.is_loopback() || ip.is_unspecified() || is_unique_local || is_link_local
+        }
+        None => true,
     }
 }
 
@@ -12513,5 +12783,149 @@ UnixServer(sock, Handler).serve_forever()
             state.shared_tmdb_client().is_none(),
             "clearing host TMDB key must drop cached shared client when local key is empty"
         );
+    }
+
+    #[tokio::test]
+    async fn enrich_lux_notification_data_fills_tmdb_backdrop_and_metadata_for_arrival_and_playback()
+     {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let tmdb_app = Router::new()
+            .route(
+                "/3/search/tv",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "results": [{
+                            "id": 99001,
+                            "name": "心诉",
+                            "original_name": "心诉",
+                            "first_air_date": "2026-04-01",
+                            "backdrop_path": "/xinsu_bg.jpg",
+                            "poster_path": "/xinsu_poster.jpg",
+                            "vote_average": 8.6,
+                            "overview": "一部扣人心弦的悬疑剧集。"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/3/tv/88002",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": 88002,
+                        "name": "广州风云",
+                        "original_name": "广州风云",
+                        "first_air_date": "2025-11-10",
+                        "backdrop_path": "/gzfy_bg.jpg",
+                        "poster_path": "/gzfy_poster.jpg",
+                        "vote_average": 8.2,
+                        "overview": "商海沉浮的故事。"
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, tmdb_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.tmdb_api_key = "test-key".into();
+            cfg.organizer.tmdb_language = "zh-CN".into();
+            cfg.organizer.region = String::new();
+            cfg.system.public_host = "https://lux.example.com".into();
+        }
+        let mock_client = Arc::new(
+            TmdbClient::with_options("test-key", "zh-CN", "", None)
+                .with_base_urls(vec![format!("http://{addr}/3")]),
+        );
+        state.set_test_tmdb_client(mock_client);
+
+        // 1. Freshly scanned STRM arrival without imageUrl or metadata -> enriched by TMDB search
+        let mut arrival = serde_json::json!({
+            "addedCount": 1,
+            "itemType": "EPISODE",
+            "seriesTitle": "心诉",
+            "itemTitle": "第29集",
+            "seasonNumber": 1,
+            "episodeNumber": 29,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        state
+            .enrich_lux_notification_data("MEDIA_ADDED", &mut arrival)
+            .await;
+        assert_eq!(
+            arrival.get("imageUrl").and_then(|v| v.as_str()),
+            Some("https://image.tmdb.org/t/p/w780/xinsu_bg.jpg")
+        );
+        assert_eq!(
+            arrival.get("detailUrl").and_then(|v| v.as_str()),
+            Some("https://lux.example.com")
+        );
+        assert_eq!(
+            arrival.get("productionYear").and_then(|v| v.as_i64()),
+            Some(2026)
+        );
+        assert!(
+            (arrival
+                .get("rating")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                - 8.6)
+                .abs()
+                < 0.01
+        );
+        assert_eq!(
+            arrival.get("overview").and_then(|v| v.as_str()),
+            Some("一部扣人心弦的悬疑剧集。")
+        );
+
+        // 2. Playback with LAN-only imageUrl + seriesProviderIds -> replaced with public TMDB backdrop
+        let mut playback = serde_json::json!({
+            "itemType": "EPISODE",
+            "seriesTitle": "广州风云",
+            "itemTitle": "险销船货，初得厚利",
+            "seriesProviderIds": { "Tmdb": "88002" },
+            "imageUrl": "http://192.168.1.10:8096/emby/Items/s2/Images/Backdrop?maxWidth=960",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        state
+            .enrich_lux_notification_data("PLAYBACK_STARTED", &mut playback)
+            .await;
+        assert_eq!(
+            playback.get("imageUrl").and_then(|v| v.as_str()),
+            Some("https://image.tmdb.org/t/p/w780/gzfy_bg.jpg")
+        );
+
+        // 3. Playback with already-public imageUrl -> preserved untouched
+        let mut playback_public = serde_json::json!({
+            "itemType": "EPISODE",
+            "seriesTitle": "广州风云",
+            "seriesProviderIds": { "Tmdb": "88002" },
+            "imageUrl": "https://lux.example.com/emby/Items/s2/Images/Backdrop?maxWidth=960",
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        state
+            .enrich_lux_notification_data("PLAYBACK_STARTED", &mut playback_public)
+            .await;
+        assert_eq!(
+            playback_public.get("imageUrl").and_then(|v| v.as_str()),
+            Some("https://lux.example.com/emby/Items/s2/Images/Backdrop?maxWidth=960")
+        );
+
+        srv.abort();
     }
 }

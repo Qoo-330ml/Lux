@@ -1071,6 +1071,7 @@ struct PlaybackNotificationContext {
     rating: Option<f64>,
     runtime_ticks: Option<i64>,
     provider_ids: Option<serde_json::Map<String, Value>>,
+    series_provider_ids: Option<serde_json::Map<String, Value>>,
     item_path: Option<String>,
     file_name: Option<String>,
     media_source: Option<Value>,
@@ -1146,15 +1147,47 @@ async fn playback_notification_context(
         source
             .map(extract_playback_stream_specs)
             .unwrap_or_default();
+    let series_season_count = series
+        .as_ref()
+        .and_then(|series| series.season_count)
+        .filter(|count| *count > 0);
+    let series_provider_ids = series
+        .as_ref()
+        .filter(|series| !series.provider_ids.is_empty())
+        .map(|series| {
+            series
+                .provider_ids
+                .iter()
+                .map(|(key, value)| (key.clone(), json!(value)))
+                .collect()
+        });
+    let effective_production_year = item.production_year.filter(|value| *value > 0).or_else(|| {
+        series
+            .as_ref()
+            .and_then(|series| series.production_year)
+            .filter(|value| *value > 0)
+    });
+    let effective_rating = item
+        .rating
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .or_else(|| {
+            series
+                .as_ref()
+                .and_then(|series| series.rating)
+                .filter(|value| value.is_finite() && *value > 0.0)
+        });
+    let effective_overview = bounded_playback_overview(item.overview.as_deref()).or_else(|| {
+        series
+            .as_ref()
+            .and_then(|series| bounded_playback_overview(series.overview.as_deref()))
+    });
     PlaybackNotificationContext {
         item_title: bounded_playback_text(Some(&item.title)),
         series_id: item.series_id.clone(),
         series_title,
         season_number: item.season_number.filter(|number| *number >= 0),
         episode_number: item.episode_number.filter(|number| *number > 0),
-        series_season_count: series
-            .and_then(|series| series.season_count)
-            .filter(|count| *count > 0),
+        series_season_count,
         library_name,
         container: source.and_then(|source| bounded_playback_text(source.container.as_deref())),
         video_resolution,
@@ -1165,16 +1198,14 @@ async fn playback_notification_context(
         subtitle_summary,
         size: source.and_then(|source| source.size.filter(|value| *value >= 0)),
         bitrate: source.and_then(|source| source.bitrate.filter(|value| *value >= 0)),
-        overview: bounded_playback_overview(item.overview.as_deref()),
+        overview: effective_overview,
         play_method,
         item_path,
         file_name,
         media_source: source.map(|source| playback_media_source_json(item_id, source)),
         item_type: bounded_playback_text(Some(&item.item_type)),
-        production_year: item.production_year.filter(|value| *value > 0),
-        rating: item
-            .rating
-            .filter(|value| value.is_finite() && *value > 0.0),
+        production_year: effective_production_year,
+        rating: effective_rating,
         runtime_ticks: item.runtime_ticks.filter(|value| *value >= 0),
         provider_ids: (!item.provider_ids.is_empty()).then(|| {
             item.provider_ids
@@ -1182,6 +1213,7 @@ async fn playback_notification_context(
                 .map(|(key, value)| (key.clone(), json!(value)))
                 .collect()
         }),
+        series_provider_ids,
     }
 }
 
@@ -1552,6 +1584,12 @@ pub(in super::super) async fn publish_playback_webhook(
     data_map.insert("rating".to_owned(), json!(context.rating));
     data_map.insert("runtimeTicks".to_owned(), json!(context.runtime_ticks));
     data_map.insert("providerIds".to_owned(), json!(context.provider_ids));
+    if let Some(series_provider_ids) = context.series_provider_ids {
+        data_map.insert(
+            "seriesProviderIds".to_owned(),
+            Value::Object(series_provider_ids),
+        );
+    }
     data_map.insert("itemPath".to_owned(), json!(context.item_path));
     data_map.insert("fileName".to_owned(), json!(context.file_name));
     data_map.insert("mediaSource".to_owned(), json!(context.media_source));

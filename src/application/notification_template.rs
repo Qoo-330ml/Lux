@@ -421,18 +421,114 @@ fn append_media_meta_line(
     {
         parts.push(format!("★ {rating:.1}"));
     }
-    let container = string_value(data, "container").to_ascii_uppercase();
-    if !container.is_empty() {
+    let container = normalize_container_label(&string_value(data, "container"));
+    let is_strm = container == "STRM";
+    let quality = string_value(data, "qualitySummary");
+    if !quality.is_empty() {
+        parts.push(quality);
+    } else if !container.is_empty() && !is_strm {
         parts.push(container);
     }
-    if let Some(size) = format_bytes(data.get("size").and_then(Value::as_i64)) {
-        parts.push(size);
-    } else if let Some(bitrate) = format_bitrate(data.get("bitrate").and_then(Value::as_i64)) {
-        parts.push(bitrate);
+    if !is_strm {
+        if let Some(size) = format_bytes(data.get("size").and_then(Value::as_i64)) {
+            parts.push(size);
+        } else if let Some(bitrate) = format_bitrate(data.get("bitrate").and_then(Value::as_i64)) {
+            parts.push(bitrate);
+        }
     }
     if !parts.is_empty() {
         lines.push(parts.join(" · "));
     }
+}
+
+fn normalize_container_label(raw: &str) -> String {
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return String::new();
+    }
+    match upper.as_str() {
+        "MATROSKA,WEBM" | "MATROSKA" => "MKV".to_owned(),
+        "MOV,MP4,M4A,3GP,3G2,MJ2" => "MP4".to_owned(),
+        "MPEGTS" => "TS".to_owned(),
+        _ => upper,
+    }
+}
+
+pub(crate) fn extract_quality_summary_from_filename(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| {
+            matches!(
+                ch,
+                '.' | '_'
+                    | '-'
+                    | ' '
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '/'
+                    | '\\'
+                    | '【'
+                    | '】'
+                    | '（'
+                    | '）'
+            )
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let resolution = if tokens.iter().any(|t| matches!(*t, "2160p" | "4k" | "uhd")) {
+        Some("2160P")
+    } else if tokens.iter().any(|t| matches!(*t, "1080p" | "1080i")) {
+        Some("1080P")
+    } else if tokens.iter().any(|t| matches!(*t, "720p")) {
+        Some("720P")
+    } else {
+        None
+    };
+
+    let hdr = if tokens.iter().any(|t| matches!(*t, "dovi" | "dv"))
+        || lower.contains("dolby vision")
+        || lower.contains("dolby.vision")
+    {
+        Some("DV")
+    } else if tokens
+        .iter()
+        .any(|t| matches!(*t, "hdr10+" | "hdr10plus" | "hdr10p"))
+    {
+        Some("HDR10+")
+    } else if tokens.iter().any(|t| matches!(*t, "hdr10" | "hdr" | "hlg")) {
+        Some("HDR")
+    } else if tokens.contains(&"sdr") {
+        Some("SDR")
+    } else {
+        None
+    };
+
+    let codec = if tokens.contains(&"av1") {
+        Some("AV1")
+    } else if tokens
+        .iter()
+        .any(|t| matches!(*t, "hevc" | "x265" | "h265"))
+        || lower.contains("h.265")
+    {
+        Some("HEVC")
+    } else if tokens.iter().any(|t| matches!(*t, "h264" | "x264" | "avc"))
+        || lower.contains("h.264")
+    {
+        Some("H264")
+    } else if tokens.contains(&"vp9") {
+        Some("VP9")
+    } else {
+        None
+    };
+
+    let parts: Vec<&str> = [resolution, hdr, codec].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn append_overview_line(lines: &mut Vec<String>, data: &Map<String, Value>) {
@@ -797,7 +893,7 @@ fn playback_content(event_type: &str, data: &Map<String, Value>) -> String {
     let duration = number_value(data, "durationTicks");
     let progress = format_playback_progress(event_type, position, duration, data);
 
-    let container = string_value(data, "container").to_ascii_uppercase();
+    let container = normalize_container_label(&string_value(data, "container"));
     let method = match string_value(data, "playMethod")
         .to_ascii_lowercase()
         .as_str()
@@ -808,7 +904,7 @@ fn playback_content(event_type: &str, data: &Map<String, Value>) -> String {
         _ => "直接播放",
     };
     let mut media_parts = Vec::new();
-    if !container.is_empty() {
+    if !container.is_empty() && container != "STRM" {
         media_parts.push(container);
     }
     media_parts.push(method.to_owned());
@@ -1082,7 +1178,9 @@ fn format_timestamp(timestamp: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_display_text, compact_episode_codes, render};
+    use super::{
+        bounded_display_text, compact_episode_codes, extract_quality_summary_from_filename, render,
+    };
     use serde_json::{Value, json};
 
     fn playback_title(data: Value) -> String {
@@ -1254,6 +1352,94 @@ mod tests {
             rendered["content"],
             "已更新：S01E15–E17（共 3 集）\n剧集 · 2025 · ★ 8.4\n媒体库：每日更新"
         );
+    }
+
+    #[test]
+    fn media_added_strm_hides_strm_size_noise_and_shows_quality_badges() {
+        assert_eq!(
+            extract_quality_summary_from_filename("雪中悍刀行.S01E05.2160p.WEB-DL.SDR.H265.strm")
+                .as_deref(),
+            Some("2160P · SDR · HEVC")
+        );
+        assert_eq!(
+            extract_quality_summary_from_filename("Movie.2025.4K.DoVi.AV1.strm").as_deref(),
+            Some("2160P · DV · AV1")
+        );
+        assert_eq!(
+            extract_quality_summary_from_filename("Adventure.DVD.S01E01.strm"),
+            None
+        );
+
+        let with_quality = json!({
+            "addedCount": 1,
+            "itemType": "EPISODE",
+            "seriesTitle": "心诉",
+            "itemTitle": "第29集",
+            "seasonNumber": 1,
+            "episodeNumber": 29,
+            "productionYear": 2026,
+            "rating": 8.6,
+            "container": "strm",
+            "size": 221_i64,
+            "qualitySummary": "2160P · SDR · HEVC",
+            "libraryName": "每日更新",
+            "overview": "一部悬疑剧集。",
+        });
+        let rendered = render(
+            "MEDIA_ADDED",
+            1_700_000_000,
+            with_quality.as_object().expect("object"),
+        );
+        assert_eq!(
+            rendered["content"],
+            "第1季 第29集（S01E29）\n剧集 · 2026 · ★ 8.6 · 2160P · SDR · HEVC\n媒体库：每日更新\n简介：一部悬疑剧集。"
+        );
+
+        let without_quality = json!({
+            "addedCount": 1,
+            "itemType": "EPISODE",
+            "seriesTitle": "心诉",
+            "itemTitle": "第29集",
+            "seasonNumber": 1,
+            "episodeNumber": 29,
+            "productionYear": 2026,
+            "container": "strm",
+            "size": 221_i64,
+            "libraryName": "每日更新",
+        });
+        let rendered_plain = render(
+            "MEDIA_ADDED",
+            1_700_000_000,
+            without_quality.as_object().expect("object"),
+        );
+        assert_eq!(
+            rendered_plain["content"],
+            "第1季 第29集（S01E29）\n剧集 · 2026\n媒体库：每日更新"
+        );
+    }
+
+    #[test]
+    fn playback_normalizes_ffmpeg_demuxer_container_names() {
+        let fields = json!({
+            "userName": "大佬",
+            "itemType": "EPISODE",
+            "seriesTitle": "广州风云",
+            "itemTitle": "险销船货，初得厚利",
+            "seasonNumber": 1,
+            "episodeNumber": 2,
+            "seriesSeasonCount": 1,
+            "positionTicks": 180_000_000_i64,
+            "playMethod": "DirectStream",
+            "container": "matroska,webm",
+            "videoResolution": "4K",
+            "videoCodec": "HEVC",
+        });
+        let rendered = render(
+            "PLAYBACK_STARTED",
+            1_700_000_000,
+            fields.as_object().expect("object"),
+        );
+        assert_eq!(rendered["content"], "已播 00:18\nMKV · 直接串流 · 4K HEVC");
     }
 
     #[test]

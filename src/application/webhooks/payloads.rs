@@ -496,7 +496,7 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
             event_type,
             WebhookEventType::MediaAdded | WebhookEventType::MediaRemoved
         ),
-        "episodeLabels" => matches!(event_type, WebhookEventType::MediaAdded),
+        "episodeLabels" | "qualitySummary" => matches!(event_type, WebhookEventType::MediaAdded),
         "imageUrl" | "detailUrl" => matches!(
             event_type,
             WebhookEventType::MediaAdded
@@ -572,16 +572,18 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
                 | WebhookEventType::PlaybackProgress
                 | WebhookEventType::PlaybackStopped
         ),
-        "seriesTitle" | "seasonNumber" | "episodeNumber" | "seriesSeasonCount" => matches!(
-            event_type,
-            WebhookEventType::MediaAdded
-                | WebhookEventType::MediaRemoved
-                | WebhookEventType::MetadataUpdated
-                | WebhookEventType::PlaybackStarted
-                | WebhookEventType::PlaybackPaused
-                | WebhookEventType::PlaybackProgress
-                | WebhookEventType::PlaybackStopped
-        ),
+        "seriesId" | "seriesTitle" | "seasonNumber" | "episodeNumber" | "seriesSeasonCount" => {
+            matches!(
+                event_type,
+                WebhookEventType::MediaAdded
+                    | WebhookEventType::MediaRemoved
+                    | WebhookEventType::MetadataUpdated
+                    | WebhookEventType::PlaybackStarted
+                    | WebhookEventType::PlaybackPaused
+                    | WebhookEventType::PlaybackProgress
+                    | WebhookEventType::PlaybackStopped
+            )
+        }
         "container" | "size" | "bitrate" => matches!(
             event_type,
             WebhookEventType::MediaAdded

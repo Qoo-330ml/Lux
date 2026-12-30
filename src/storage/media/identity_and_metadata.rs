@@ -627,6 +627,9 @@ impl Database {
                         mi.provider_ids_json,
                         mi.series_id,
                         series.title AS series_title,
+                        series.production_year AS series_production_year,
+                        series.overview AS series_overview,
+                        series.rating AS series_rating,
                         series.provider_ids_json AS series_provider_ids_json,
                         season.id AS season_id,
                         season.title AS season_title,
@@ -672,14 +675,28 @@ impl Database {
             .map(|row| {
                 let item_type: String = row.get("item_type");
                 let title: String = row.get("title");
-                let production_year: Option<i64> = row.get("production_year");
+                let item_production_year: Option<i64> = row.get("production_year");
+                let series_production_year: Option<i64> = row.get("series_production_year");
+                let production_year = item_production_year
+                    .filter(|year| *year > 0)
+                    .or_else(|| series_production_year.filter(|year| *year > 0));
+                let item_overview: Option<String> = row.get("overview");
+                let series_overview: Option<String> = row.get("series_overview");
+                let overview = item_overview
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| series_overview.filter(|text| !text.trim().is_empty()));
+                let item_rating: Option<f64> = row.get("rating");
+                let series_rating: Option<f64> = row.get("series_rating");
+                let rating = item_rating
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .or_else(|| series_rating.filter(|value| value.is_finite() && *value > 0.0));
                 let series_title: Option<String> = row.get("series_title");
                 let season_number: Option<i64> = row.get("season_number");
                 let episode_number: Option<i64> = row.get("episode_number");
                 let display_label = format_notification_media_label(
                     &item_type,
                     &title,
-                    production_year,
+                    item_production_year,
                     series_title.as_deref(),
                     season_number,
                     episode_number,
@@ -690,8 +707,8 @@ impl Database {
                     title,
                     display_label,
                     production_year,
-                    overview: row.get("overview"),
-                    rating: row.get("rating"),
+                    overview,
+                    rating,
                     runtime_ticks: row.get("runtime_ticks"),
                     provider_ids_json: row.get("provider_ids_json"),
                     series_id: row.get("series_id"),
