@@ -838,7 +838,8 @@ fn format_notification_media_label(
             (None, Some(e)) => Some(e.to_owned()),
             (None, None) => None,
         };
-        let ep_title = (episode.as_deref() != Some(title)).then_some(title.to_owned());
+        let ep_title = (episode.as_deref() != Some(title) && !title.eq_ignore_ascii_case(series))
+            .then_some(title.to_owned());
         let parts = [Some(series.to_owned()), position, ep_title]
             .into_iter()
             .flatten()
@@ -853,4 +854,57 @@ fn format_notification_media_label(
         }
     }
     Some(title.to_owned())
+}
+
+#[cfg(test)]
+mod notification_label_tests {
+    use super::format_notification_media_label;
+
+    #[test]
+    fn omits_episode_title_when_it_repeats_series_or_episode_number() {
+        assert_eq!(
+            format_notification_media_label(
+                "EPISODE",
+                "古乐风华录",
+                None,
+                Some("古乐风华录"),
+                Some(1),
+                Some(9),
+            ),
+            Some("古乐风华录 · 第1季 第9集".to_owned())
+        );
+        assert_eq!(
+            format_notification_media_label(
+                "EPISODE",
+                "第9集",
+                None,
+                Some("古乐风华录"),
+                Some(1),
+                Some(9),
+            ),
+            Some("古乐风华录 · 第1季 第9集".to_owned())
+        );
+        assert_eq!(
+            format_notification_media_label(
+                "EPISODE",
+                "show name",
+                None,
+                Some("Show Name"),
+                Some(1),
+                Some(2),
+            ),
+            Some("Show Name · 第1季 第2集".to_owned())
+        );
+        assert_eq!(
+            format_notification_media_label(
+                "EPISODE",
+                "第二夜",
+                None,
+                Some("九门"),
+                Some(2),
+                Some(5),
+            ),
+            Some("九门 · 第2季 第5集 · 第二夜".to_owned())
+        );
+    }
 }

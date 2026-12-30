@@ -127,3 +127,141 @@ fn parses_emby_tmdb_id_tags_from_series_and_episode_names() {
     assert_eq!(episode.title, "The Vampire Diaries");
     assert_eq!(episode.provider_ids.get("Tmdb"), Some(&"18148".to_owned()));
 }
+
+#[test]
+fn strips_audio_channels_and_truncates_trailing_release_noise() {
+    for (filename, expected_title, expected_season, expected_episode, expected_quality) in [
+        (
+            "古乐风华录 - S01E09 - 2160p - WEB-DL - HEVC - DDP 5.1 - 古乐风华录.strm",
+            "古乐风华录",
+            Some(1),
+            Some(9),
+            Some("2160p"),
+        ),
+        (
+            "古乐风华录 - S01E02 - 2160p - WEB-DL - HEVC - DDP 5.1.strm",
+            "古乐风华录",
+            Some(1),
+            Some(2),
+            Some("2160p"),
+        ),
+        (
+            "古乐风华录 - S01E09 - 古乐风华录.strm",
+            "古乐风华录",
+            Some(1),
+            Some(9),
+            None,
+        ),
+        (
+            "Show.S01E01.1080p.WEB-DL.DDP5.1.H264-GROUP.mkv",
+            "Show",
+            Some(1),
+            Some(1),
+            Some("1080p"),
+        ),
+        ("Show.S01E01.AAC2.0.mkv", "Show", Some(1), Some(1), None),
+        (
+            "Show.S01E01.EAC3.5.1.Atmos-NTb.mkv",
+            "Show",
+            Some(1),
+            Some(1),
+            None,
+        ),
+        (
+            "Show.S01E01.DTS-HD.MA.7.1.4.mkv",
+            "Show",
+            Some(1),
+            Some(1),
+            None,
+        ),
+        ("Show.S01E01.DD+5.1.mkv", "Show", Some(1), Some(1), None),
+        ("Show.S01E01.DDP 5 1.mkv", "Show", Some(1), Some(1), None),
+        ("Show.S01E01.5.1.mkv", "Show", Some(1), Some(1), None),
+        ("Show.S01E01.2.0ch.mkv", "Show", Some(1), Some(1), None),
+        (
+            "[DDP 5.1] 古乐风华录 S01E01.mkv",
+            "古乐风华录",
+            Some(1),
+            Some(1),
+            None,
+        ),
+        (
+            "[4K] 古乐风华录 - S01E01 - 2160p - DDP 5.1.strm",
+            "古乐风华录",
+            Some(1),
+            Some(1),
+            Some("4K"),
+        ),
+        (
+            "绿灯军团 - S01E01 - 先导片 - 2160p - WEB-DL - Dolby Vision - HEVC - DDP Atmos 5.1 - ZZH.mkv",
+            "绿灯军团 先导片",
+            Some(1),
+            Some(1),
+            Some("2160p"),
+        ),
+        (
+            "Breaking.Bad.S01E02.Cat's.in.the.Bag.1080p.BluRay.x264-DEMAND.mkv",
+            "Breaking Bad Cat's in the Bag",
+            Some(1),
+            Some(2),
+            Some("1080p"),
+        ),
+    ] {
+        let parsed = parse_media_name(filename, MediaKind::Episode).expect("episode name");
+        assert_eq!(parsed.title, expected_title, "filename={filename}");
+        assert_eq!(parsed.season, expected_season, "filename={filename}");
+        assert_eq!(parsed.episode, expected_episode, "filename={filename}");
+        assert_eq!(
+            parsed.quality_label.as_deref(),
+            expected_quality,
+            "filename={filename}"
+        );
+    }
+}
+
+#[test]
+fn preserves_decimal_movie_titles_and_ignores_technical_audio_suffixes() {
+    let decimal_only = parse_media_name("2.0 (2018).mkv", MediaKind::Movie).expect("movie name");
+    assert_eq!(decimal_only.title, "2.0");
+    assert_eq!(decimal_only.production_year, Some(2018));
+
+    let decimal_sequel =
+        parse_media_name("Robot 2.0 (2018).mkv", MediaKind::Movie).expect("movie name");
+    assert_eq!(decimal_sequel.title, "Robot 2.0");
+    assert_eq!(decimal_sequel.production_year, Some(2018));
+
+    let single_digit_episode =
+        parse_media_name("Show.S1E5.1.mkv", MediaKind::Episode).expect("episode name");
+    assert_eq!(
+        (single_digit_episode.season, single_digit_episode.episode),
+        (Some(1), Some(5))
+    );
+
+    let ddp_suffix =
+        parse_media_name("Movie (2024)-2160p-DDP-5.1.mkv", MediaKind::Movie).expect("movie name");
+    assert_eq!(ddp_suffix.title, "Movie");
+    assert_eq!(ddp_suffix.edition_name, None);
+    assert_eq!(ddp_suffix.quality_label.as_deref(), Some("2160p"));
+
+    let aac_suffix =
+        parse_media_name("Movie (2024)-AAC2.0.mkv", MediaKind::Movie).expect("movie name");
+    assert_eq!(aac_suffix.title, "Movie");
+    assert_eq!(aac_suffix.edition_name, None);
+
+    let yearless_movie = parse_media_name(
+        "Movie.Name.2160p.WEB-DL.HEVC.DDP.5.1-HHWEB.mkv",
+        MediaKind::Movie,
+    )
+    .expect("movie name");
+    assert_eq!(yearless_movie.title, "Movie Name");
+    assert_eq!(yearless_movie.quality_label.as_deref(), Some("2160p"));
+
+    let edition_after_tech =
+        parse_media_name("Movie.Name.1080p.Director's.Cut.mkv", MediaKind::Movie)
+            .expect("movie name");
+    assert_eq!(edition_after_tech.title, "Movie Name (Director's Cut)");
+    assert_eq!(
+        edition_after_tech.edition_name.as_deref(),
+        Some("Director's Cut")
+    );
+}

@@ -369,16 +369,72 @@ fn normalize_separators(value: &str) -> String {
             index += 4;
             continue;
         }
-        let character = characters[index];
-        result.push(match character {
-            '.' | '_' | '-' | '(' | ')' | '[' | ']' | '{' | '}' | '（' | '）' | '【' | '】' => {
-                ' '
+        if let Some(channel_len) = audio_channel_layout_len(&characters, index, &result) {
+            if !result.ends_with(char::is_whitespace) && !result.is_empty() {
+                result.push(' ');
             }
-            _ => character,
+            for &character in &characters[index..index + channel_len] {
+                result.push(character);
+            }
+            index += channel_len;
+            continue;
+        }
+        let character = characters[index];
+        result.push(if is_separator_char(character) {
+            ' '
+        } else {
+            character
         });
         index += 1;
     }
     result
+}
+
+fn is_separator_char(character: char) -> bool {
+    matches!(
+        character,
+        '.' | '_' | '-' | '(' | ')' | '[' | ']' | '{' | '}' | '（' | '）' | '【' | '】'
+    )
+}
+
+fn audio_channel_layout_len(characters: &[char], index: usize, result: &str) -> Option<usize> {
+    let remaining = &characters[index..];
+    let len = if matches!(
+        remaining.get(..5),
+        Some(
+            ['5', '.', '1', '.', '2']
+                | ['5', '.', '1', '.', '4']
+                | ['7', '.', '1', '.', '2']
+                | ['7', '.', '1', '.', '4']
+        )
+    ) {
+        5
+    } else if matches!(
+        remaining.get(..3),
+        Some(
+            ['2', '.', '0'] | ['2', '.', '1'] | ['5', '.', '1'] | ['6', '.', '1'] | ['7', '.', '1']
+        )
+    ) {
+        3
+    } else {
+        return None;
+    };
+    let end = index + len;
+    if end < characters.len() && characters[end].is_ascii_digit() {
+        return None;
+    }
+    if index == 0
+        || characters[index - 1].is_whitespace()
+        || is_separator_char(characters[index - 1])
+    {
+        return Some(len);
+    }
+    // Split channel layouts glued directly onto an audio codec token (e.g. `DDP5.1`, `AAC2.0`,
+    // `DD+5.1`, `EAC35.1`) while avoiding false matches like `S1E5.1`.
+    let trailing_token = result
+        .rsplit_once(char::is_whitespace)
+        .map_or(result, |(_, tail)| tail);
+    is_audio_codec_word(&trailing_token.to_ascii_lowercase()).then_some(len)
 }
 
 fn strip_source_variant_suffix(value: &str) -> (String, Option<String>) {
@@ -392,7 +448,7 @@ fn strip_source_variant_suffix(value: &str) -> (String, Option<String>) {
     let suffix = characters[boundary + 2..].iter().collect::<String>();
     let normalized_suffix = normalize_separators(&suffix);
     let suffix_words = normalized_suffix.split_whitespace().collect::<Vec<_>>();
-    if suffix_words.is_empty() || suffix_words.iter().all(|word| is_technical_word(word)) {
+    if suffix_words.is_empty() || all_technical_tokens(&suffix_words) {
         return (value.to_owned(), None);
     }
     let title = characters[..=boundary].iter().collect::<String>();
@@ -576,13 +632,18 @@ fn clean_title_from_tokens(
         (Some(season), Some(episode)) => Some(format!("S{season:02}E{episode:02}")),
         _ => None,
     };
-    let mut result = Vec::with_capacity(words.len());
+    let mut before_sequence = Vec::with_capacity(words.len());
+    let mut after_sequence = Vec::new();
+    let mut seen_sequence = false;
     let mut skip_chinese_number = false;
-    for &word in words {
+    for (index, &word) in words.iter().enumerate() {
         if parse_compact_sequence(word).is_some() {
+            seen_sequence = true;
+            skip_chinese_number = false;
             continue;
         }
         if word == "第" || matches!(word, "季" | "集" | "话" | "話") {
+            seen_sequence = true;
             skip_chinese_number = word == "第";
             continue;
         }
@@ -591,17 +652,296 @@ fn clean_title_from_tokens(
             continue;
         }
         skip_chinese_number = false;
+        let has_title_word = !before_sequence.is_empty() || !after_sequence.is_empty();
+        if has_title_word && is_technical_truncation_trigger(words, index) {
+            break;
+        }
         if (production_year.is_some() && parse_year(word) == production_year)
-            || is_technical_word(word)
+            || is_technical_word_at(words, index)
             || episode_marker
                 .as_deref()
                 .is_some_and(|marker| word == marker)
         {
             continue;
         }
-        result.push(word);
+        if seen_sequence {
+            after_sequence.push(word);
+        } else {
+            before_sequence.push(word);
+        }
     }
-    result.join(" ")
+    if !before_sequence.is_empty()
+        && before_sequence.len() == after_sequence.len()
+        && before_sequence
+            .iter()
+            .zip(after_sequence.iter())
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    {
+        after_sequence.clear();
+    }
+    before_sequence.extend(after_sequence);
+    before_sequence.join(" ")
+}
+
+fn normalize_technical_token(value: &str) -> String {
+    value.to_ascii_lowercase().replace(' ', "")
+}
+
+fn is_audio_codec_word(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "aac"
+            | "ac3"
+            | "eac3"
+            | "ec3"
+            | "dd"
+            | "dd+"
+            | "ddp"
+            | "ddp+"
+            | "ddpa"
+            | "dts"
+            | "dtshd"
+            | "dts-hd"
+            | "dtsx"
+            | "dts-x"
+            | "dtshdma"
+            | "dtsma"
+            | "truehd"
+            | "atmos"
+            | "flac"
+            | "lpcm"
+            | "pcm"
+            | "opus"
+            | "heaac"
+            | "he-aac"
+            | "alac"
+            | "mp3"
+            | "mp2"
+            | "vorbis"
+    )
+}
+
+fn is_surround_channel_layout(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "5.1" | "6.1" | "7.1" | "5.1.2" | "5.1.4" | "7.1.2" | "7.1.4"
+    )
+}
+
+fn is_stereo_channel_layout(normalized: &str) -> bool {
+    matches!(normalized, "2.0" | "2.1")
+}
+
+fn is_channel_suffix_token(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "2ch"
+            | "6ch"
+            | "8ch"
+            | "2.0ch"
+            | "2.1ch"
+            | "5.1ch"
+            | "6.1ch"
+            | "7.1ch"
+            | "5.1.2ch"
+            | "5.1.4ch"
+            | "7.1.2ch"
+            | "7.1.4ch"
+    )
+}
+
+fn all_technical_tokens(words: &[&str]) -> bool {
+    (0..words.len()).all(|index| is_technical_word_at(words, index))
+}
+
+fn is_space_separated_audio_channel_pair(first: &str, second: &str) -> bool {
+    matches!(
+        (first, second),
+        ("2", "0") | ("2", "1") | ("5", "1") | ("6", "1") | ("7", "1")
+    )
+}
+
+fn is_technical_word_at(words: &[&str], index: usize) -> bool {
+    let normalized = normalize_technical_token(words[index]);
+    if is_technical_word(&normalized) {
+        return true;
+    }
+    let prev = index
+        .checked_sub(1)
+        .map(|position| normalize_technical_token(words[position]));
+    let prev2 = index
+        .checked_sub(2)
+        .map(|position| normalize_technical_token(words[position]));
+    let next = words
+        .get(index + 1)
+        .map(|word| normalize_technical_token(word));
+
+    if is_stereo_channel_layout(&normalized)
+        && prev
+            .as_deref()
+            .is_some_and(|word| is_audio_codec_word(word) || matches!(word, "ma" | "hd" | "plus"))
+    {
+        return true;
+    }
+    if normalized == "dolby" && matches!(next.as_deref(), Some("vision" | "atmos" | "digital")) {
+        return true;
+    }
+    if matches!(normalized.as_str(), "vision" | "digital") && prev.as_deref() == Some("dolby") {
+        return true;
+    }
+    if normalized == "blu" && next.as_deref() == Some("ray") {
+        return true;
+    }
+    if normalized == "ray" && prev.as_deref() == Some("blu") {
+        return true;
+    }
+    if matches!(normalized.as_str(), "hd" | "x" | "es" | "ma")
+        && matches!(prev.as_deref(), Some("dts" | "dtshd" | "hd"))
+    {
+        return true;
+    }
+    if normalized == "e" && next.as_deref() == Some("ac3") {
+        return true;
+    }
+    if normalized == "ac" && next.as_deref() == Some("3") {
+        return true;
+    }
+    if normalized == "3" && prev.as_deref() == Some("ac") {
+        return true;
+    }
+    if normalized == "vc" && next.as_deref() == Some("1") {
+        return true;
+    }
+    if normalized == "1" && prev.as_deref() == Some("vc") {
+        return true;
+    }
+    // Space-separated channel pairs right after an audio codec (e.g. `DDP 5 1`, `AAC 2 0`).
+    if let (Some(prev), Some(next)) = (prev.as_deref(), next.as_deref())
+        && is_audio_codec_word(prev)
+        && is_space_separated_audio_channel_pair(&normalized, next)
+    {
+        return true;
+    }
+    if let (Some(prev2), Some(prev)) = (prev2.as_deref(), prev.as_deref())
+        && is_audio_codec_word(prev2)
+        && is_space_separated_audio_channel_pair(prev, &normalized)
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `words[index..]` begins an unambiguous technical specification block
+/// (resolution, source/rip, video/HDR/audio codec, or surround channel layout).
+///
+/// Edition and generic words (`final`, `special`, `extended`, `cut`, `director`) and ambiguous
+/// single tokens (`web`, `h`, `dd`, `2.0`) are intentionally excluded unless paired with their
+/// technical companion so normal titles stay intact.
+fn is_technical_truncation_trigger(words: &[&str], index: usize) -> bool {
+    let normalized = normalize_technical_token(words[index]);
+    let next = words
+        .get(index + 1)
+        .map(|word| normalize_technical_token(word));
+    if is_surround_channel_layout(&normalized) || is_channel_suffix_token(&normalized) {
+        return true;
+    }
+    if is_audio_codec_word(&normalized) && normalized != "dd" {
+        return true;
+    }
+    if normalized == "dd"
+        && matches!(
+            next.as_deref(),
+            Some("plus" | "2.0" | "2.1" | "5.1" | "6.1" | "7.1" | "2" | "5" | "6" | "7")
+        )
+    {
+        return true;
+    }
+    if normalized == "h" && matches!(next.as_deref(), Some("264" | "265" | "266")) {
+        return true;
+    }
+    if normalized == "web" && matches!(next.as_deref(), Some("dl" | "rip")) {
+        return true;
+    }
+    if normalized == "blu" && next.as_deref() == Some("ray") {
+        return true;
+    }
+    if normalized == "dolby" && matches!(next.as_deref(), Some("vision" | "atmos" | "digital")) {
+        return true;
+    }
+    if normalized == "e" && next.as_deref() == Some("ac3") {
+        return true;
+    }
+    if normalized == "ac" && next.as_deref() == Some("3") {
+        return true;
+    }
+    if normalized == "vc" && next.as_deref() == Some("1") {
+        return true;
+    }
+    matches!(
+        normalized.as_str(),
+        "4k" | "8k"
+            | "uhd"
+            | "2160p"
+            | "1440p"
+            | "1080p"
+            | "1080i"
+            | "720p"
+            | "720i"
+            | "576p"
+            | "576i"
+            | "480p"
+            | "480i"
+            | "360p"
+            | "hdr"
+            | "hdr10"
+            | "hdr10+"
+            | "hdr10plus"
+            | "dv"
+            | "dovi"
+            | "dolbyvision"
+            | "hlg"
+            | "sdr"
+            | "webdl"
+            | "web-dl"
+            | "webrip"
+            | "web-rip"
+            | "bluray"
+            | "blu-ray"
+            | "bdrip"
+            | "bdremux"
+            | "uhdbluray"
+            | "hdtv"
+            | "dvdrip"
+            | "hdrip"
+            | "brrip"
+            | "remux"
+            | "proper"
+            | "repack"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "h266"
+            | "hevc"
+            | "avc"
+            | "av1"
+            | "xvid"
+            | "divx"
+            | "vp9"
+            | "mpeg2"
+            | "mpeg4"
+            | "vc1"
+            | "8bit"
+            | "10bit"
+            | "12bit"
+            | "hi10p"
+            | "24fps"
+            | "25fps"
+            | "30fps"
+            | "50fps"
+            | "60fps"
+            | "120fps"
+    )
 }
 
 fn is_technical_word(value: &str) -> bool {
@@ -618,7 +958,11 @@ fn is_technical_word(value: &str) -> bool {
             .insert(value.to_ascii_lowercase().replace(' ', ""))
             .as_str()
     };
-    if is_multi_part_marker(normalized) {
+    if is_multi_part_marker(normalized)
+        || is_audio_codec_word(normalized)
+        || is_surround_channel_layout(normalized)
+        || is_channel_suffix_token(normalized)
+    {
         return true;
     }
     if normalized == "h"
@@ -626,32 +970,50 @@ fn is_technical_word(value: &str) -> bool {
             .chars()
             .all(|character| character.is_ascii_digit())
     {
-        return normalized == "h" || normalized == "264" || normalized == "265";
+        return normalized == "h"
+            || normalized == "264"
+            || normalized == "265"
+            || normalized == "266";
     }
     matches!(
         normalized,
         "4k" | "8k"
             | "uhd"
             | "2160p"
+            | "1440p"
             | "1080p"
+            | "1080i"
             | "720p"
+            | "720i"
             | "576p"
+            | "576i"
             | "480p"
+            | "480i"
+            | "360p"
             | "hdr"
             | "hdr10"
             | "hdr10+"
+            | "hdr10plus"
             | "dv"
             | "dovi"
+            | "dolbyvision"
+            | "hlg"
             | "sdr"
             | "web"
             | "dl"
             | "webdl"
             | "web-dl"
             | "webrip"
+            | "web-rip"
             | "bluray"
             | "blu-ray"
             | "bdrip"
+            | "bdremux"
+            | "uhdbluray"
             | "hdtv"
+            | "dvdrip"
+            | "hdrip"
+            | "brrip"
             | "remux"
             | "proper"
             | "repack"
@@ -659,17 +1021,26 @@ fn is_technical_word(value: &str) -> bool {
             | "x265"
             | "h264"
             | "h265"
+            | "h266"
             | "hevc"
+            | "avc"
             | "av1"
+            | "xvid"
+            | "divx"
+            | "vp9"
+            | "mpeg2"
+            | "mpeg4"
+            | "vc1"
             | "8bit"
             | "10bit"
-            | "aac"
-            | "ac3"
-            | "dd"
-            | "ddp"
-            | "dts"
-            | "truehd"
-            | "atmos"
+            | "12bit"
+            | "hi10p"
+            | "24fps"
+            | "25fps"
+            | "30fps"
+            | "50fps"
+            | "60fps"
+            | "120fps"
             | "chdweb"
             | "chd"
             | "chs"
