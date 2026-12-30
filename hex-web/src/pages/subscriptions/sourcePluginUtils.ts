@@ -322,6 +322,9 @@ export function groupPluginConfigFields(plugin: PluginDescriptor | null) {
   const advanced: PluginConfigField[] = []
 
   allFields.forEach((f, idx) => {
+    if (f.type === "hidden" || f.hidden) {
+      return
+    }
     if (oauthChannelField && f.key === oauthChannelField) {
       return
     }

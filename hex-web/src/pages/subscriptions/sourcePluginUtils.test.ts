@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 
 import {
   ANIME_SITE_ICON_MAP,
+  groupPluginConfigFields,
   PT_SITE_ICON_MAP,
   resolveSourceIconAsset,
 } from "./sourcePluginUtils.ts"
@@ -80,4 +81,36 @@ test("resolveSourceIconAsset resolves built-in sources, anime sites, PT sites, d
     { src: "/third-party-tools/plugin/custom/icon.svg", frame: "padded" },
   )
   assert.equal(resolveSourceIconAsset({ type: "custom_plugin" }), null)
+})
+
+test("groupPluginConfigFields excludes hidden and type=hidden fields from rendered groups", () => {
+  const grouped = groupPluginConfigFields({
+    id: "hdhaven",
+    category: "source",
+    manifest: {
+      id: "hdhaven",
+      category: "source",
+      display_name: "栖影 HDHaven",
+      version: "0.3.2",
+      capabilities: [],
+      config_schema: {
+        fields: [
+          { key: "base_url", label: "站点地址", type: "url" },
+          { key: "accounts", label: "附加账号池", type: "hidden", secret: true, hidden: true, advanced: true },
+          { key: "internal_flag", label: "内部标记", type: "text", hidden: true },
+          { key: "timeout_sec", label: "超时", type: "number", advanced: true },
+        ],
+      },
+    },
+  })
+
+  assert.deepEqual(
+    grouped.primary.map(f => f.key),
+    ["base_url"],
+  )
+  assert.deepEqual(
+    grouped.advanced.map(f => f.key),
+    ["timeout_sec"],
+  )
+  assert.deepEqual(grouped.tgAuth, [])
 })

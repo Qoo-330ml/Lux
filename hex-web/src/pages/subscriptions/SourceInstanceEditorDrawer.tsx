@@ -67,6 +67,7 @@ export default function SourceInstanceEditorDrawer({
   const [accountSubDialogOpen, setAccountSubDialogOpen] = useState(false)
 
   const [authModalFlow, setAuthModalFlow] = useState<PluginAuthFlowSpec | null>(null)
+  const [authModalInstanceId, setAuthModalInstanceId] = useState("")
   const [oauthAccountLabel, setOAuthAccountLabel] = useState("")
   const [channelPickerOpen, setChannelPickerOpen] = useState(false)
   const [loadingChannels, setLoadingChannels] = useState(false)
@@ -96,6 +97,7 @@ export default function SourceInstanceEditorDrawer({
     setAutoRSSURL(draft.autoRSSURL)
     setLegacyUsername(draft.legacyUsername || "")
     setAuthModalFlow(null)
+    setAuthModalInstanceId("")
     setAccountSubDialogOpen(false)
     setAccountsRefreshNonce(0)
     const labelKey =
@@ -177,11 +179,16 @@ export default function SourceInstanceEditorDrawer({
       extra,
     }
     for (const f of selectedPlugin.manifest.config_schema?.fields || []) {
+      const isHidden = f.type === "hidden" || Boolean(f.hidden)
+      if (isHidden && targetId) {
+        continue
+      }
       const v = fieldValues[f.key]
       if (TOP_LEVEL_FIELDS.has(f.key)) {
         if (f.type === "password" && v === "") continue
         payload[f.key] = v
       } else {
+        if (isHidden && (v === undefined || v === null || v === "")) continue
         extra[f.key] = f.type === "number" ? Number(v) || 0 : v
       }
     }
@@ -349,7 +356,7 @@ export default function SourceInstanceEditorDrawer({
     }
   }
 
-  const openAuthWizard = (flow: PluginAuthFlowSpec) => {
+  const openAuthWizard = (flow: PluginAuthFlowSpec, explicitInstanceId?: string) => {
     if (!selectedPlugin) return
     if (selectedPlugin.id === "tg") {
       const apiId = Number(fieldValues.api_id) || 0
@@ -359,6 +366,7 @@ export default function SourceInstanceEditorDrawer({
         return
       }
     }
+    setAuthModalInstanceId(explicitInstanceId ?? activeInstanceId ?? editingId ?? "")
     setAuthModalFlow(flow)
   }
 
@@ -426,7 +434,9 @@ export default function SourceInstanceEditorDrawer({
     toast({ variant: "success", text: added > 0 ? `已追加 ${added} 个频道到频道列表` : "所选频道均已在列表中" })
   }
 
-  const renderConfigField = (f: PluginConfigField) => (
+  const renderConfigField = (f: PluginConfigField) => {
+    if (f.type === "hidden" || f.hidden) return null
+    return (
     <div key={f.key} className="space-y-1">
       <div className="flex items-center justify-between gap-2">
         <Label className="text-xs">
@@ -503,7 +513,8 @@ export default function SourceInstanceEditorDrawer({
       )}
       {f.help && <p className="text-[11px] text-muted-foreground">{f.help}</p>}
     </div>
-  )
+    )
+  }
 
   return (
     <>
@@ -557,7 +568,7 @@ export default function SourceInstanceEditorDrawer({
                   setActiveInstanceId(targetId)
                 }
                 if (oauthFlow) {
-                  openAuthWizard(oauthFlow)
+                  openAuthWizard(oauthFlow, targetId)
                 }
               }}
               onConfigPatched={patch => {
@@ -853,7 +864,7 @@ export default function SourceInstanceEditorDrawer({
         pluginId={selectedPlugin?.id || ""}
         flow={authModalFlow}
         startParams={(() => {
-          const targetId = activeInstanceId || editingId || ""
+          const targetId = authModalInstanceId || activeInstanceId || editingId || ""
           if (authModalFlow?.kind === "oauth") {
             const params: Record<string, unknown> = {
               instance_id: targetId,
@@ -873,9 +884,12 @@ export default function SourceInstanceEditorDrawer({
             use_proxy: useProxy,
           }
         })()}
-        onClose={() => setAuthModalFlow(null)}
+        onClose={() => {
+          setAuthModalFlow(null)
+          setAuthModalInstanceId("")
+        }}
         onCompleted={result => {
-          const targetId = activeInstanceId || editingId
+          const targetId = authModalInstanceId || activeInstanceId || editingId
           if (authModalFlow?.kind === "oauth") {
             const account = String(result.account || result.nickname || result.username || "").trim()
             const persistExtra =

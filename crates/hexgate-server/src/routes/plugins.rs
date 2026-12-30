@@ -307,7 +307,9 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/plugins/{id}/instances/{instance_id}/ui-config",
-            get(get_instance_ui_config).patch(patch_instance_ui_config),
+            get(get_instance_ui_config)
+                .patch(patch_instance_ui_config)
+                .put(patch_instance_ui_config),
         )
 }
 
@@ -13242,6 +13244,7 @@ mod tests {
                             "config_schema": {
                                 "fields": [
                                     { "key": "oauth_token", "label": "OAuth Token", "type": "password", "secret": true },
+                                    { "key": "accounts", "label": "Extra Accounts", "type": "hidden", "secret": true, "hidden": true },
                                     { "key": "account_uid", "label": "Account UID", "type": "text" }
                                 ]
                             }
@@ -13256,6 +13259,7 @@ mod tests {
                                 "oauth_token": "ext_live_tok_555",
                                 "persist_extra": {
                                     "oauth_token": "ext_live_tok_555",
+                                    "accounts": "二号 (#2002):ext_live_tok_666",
                                     "account_uid": "uid_42",
                                     "disallowed_field": "should_be_ignored"
                                 }
@@ -13326,6 +13330,7 @@ mod tests {
                 .find(|i| i.id == "ext-oauth-1")
                 .unwrap();
             assert_eq!(extra_str(inst, "oauth_token"), "ext_live_tok_555");
+            assert_eq!(extra_str(inst, "accounts"), "二号 (#2002):ext_live_tok_666");
             assert_eq!(extra_str(inst, "account_uid"), "uid_42");
             assert!(
                 extra_str(inst, "disallowed_field").is_empty(),

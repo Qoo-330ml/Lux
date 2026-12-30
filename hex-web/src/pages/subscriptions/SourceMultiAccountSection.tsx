@@ -139,7 +139,7 @@ export default function SourceMultiAccountSection({
   const persistConfigPatch = async (targetInstanceId: string, patch: Record<string, unknown>) => {
     const res = await apiFetch(
       `/api/plugins/${encodeURIComponent(pluginId)}/instances/${encodeURIComponent(targetInstanceId)}/ui-config`,
-      { method: "PUT", body: JSON.stringify(patch) },
+      { method: "PATCH", body: JSON.stringify(patch) },
     )
     const json = await res.json().catch(() => ({}))
     if (!res.ok) {
