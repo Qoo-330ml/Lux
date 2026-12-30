@@ -591,13 +591,9 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-library-card { position: relative; overflow: visible; min-width: 0; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); color: var(--lux-library-text); background: var(--lux-library-card-bg); box-shadow: 0 8px 24px rgba(0,0,0,.22); transition: transform .22s var(--lux-ease), box-shadow .22s ease, border-color .2s ease; }
 
-.lux-admin-library-card:hover { transform: translateY(-2px); border-color: var(--lux-line); }
-
 .lux-admin-library-cover-wrap { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: calc(var(--lux-radius-lg) - 1px) calc(var(--lux-radius-lg) - 1px) 0 0; background: var(--lux-surface-raised); }
 
 .lux-admin-library-cover-wrap::after { position: absolute; inset: 0; z-index: 1; background: rgba(0,0,0,.42); content: ""; opacity: 0; transition: opacity .2s ease; pointer-events: none; }
-
-.lux-admin-library-card:hover .lux-admin-library-cover-wrap::after { opacity: 1; }
 
 .lux-admin-library-cover-trigger { position: absolute; inset: 0; z-index: 0; display: block; width: 100%; height: 100%; padding: 0; border: 0; color: inherit; background: transparent; text-align: inherit; cursor: pointer; }
 
@@ -605,15 +601,23 @@ html[data-lux-theme="light"] .lux-admin-job-details { background: rgba(28,28,34,
 
 .lux-admin-library-cover { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .35s var(--lux-ease), filter .2s ease; }
 
-.lux-admin-library-card:hover .lux-admin-library-cover { filter: saturate(.86); transform: scale(1.035); }
-
 .lux-admin-library-cover-placeholder { display: grid; place-items: center; width: 100%; height: 100%; color: rgba(255,255,255,.42); background: radial-gradient(circle at 50% 20%, rgba(107,107,118,.28), transparent 44%), linear-gradient(145deg, #27272c, #101013); }
 
 .lux-admin-library-overflow { position: absolute; z-index: 2; right: 10px; bottom: 10px; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; color: #34343a; background: rgba(255,255,255,.96); box-shadow: 0 4px 12px rgba(0,0,0,.16); opacity: 0; transform: translateY(4px); transition: opacity .2s ease, transform .2s var(--lux-ease), background .2s ease; }
 
-.lux-admin-library-card:hover .lux-admin-library-overflow, .lux-admin-library-overflow:focus-visible { opacity: 1; transform: translateY(0); }
+.lux-admin-library-overflow:focus-visible, .lux-admin-library-overflow[aria-expanded="true"] { opacity: 1; transform: translateY(0); }
 
-.lux-admin-library-overflow:hover { background: #fff; }
+@media (hover: hover) and (pointer: fine) {
+  .lux-admin-library-card:hover { transform: translateY(-2px); border-color: var(--lux-line); }
+  .lux-admin-library-card:hover .lux-admin-library-cover-wrap::after { opacity: 1; }
+  .lux-admin-library-card:hover .lux-admin-library-cover { filter: saturate(.86); transform: scale(1.035); }
+  .lux-admin-library-card:hover .lux-admin-library-overflow { opacity: 1; transform: translateY(0); }
+  .lux-admin-library-overflow:hover { background: #fff; }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .lux-admin-library-overflow { opacity: 1; transform: none; }
+}
 
 .lux-admin-library-copy { min-width: 0; padding: 9px 12px 13px; text-align: center; }
 

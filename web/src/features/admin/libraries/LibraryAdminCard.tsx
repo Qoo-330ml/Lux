@@ -17,11 +17,12 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type FormEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { LuxButton, LuxRadio, LuxSelect, LuxSelectField, LuxSwitch, LuxTextField } from "../../../components/ui";
 import { api } from "../../../lib/api/client";
 import { queryKeys } from "../../../lib/api/query-keys";
+import { positionPopoverForTrigger, usePopoverPosition } from "../../media/usePopoverPosition";
 import type {
   AdminLibrary,
   AdminLibraryDeletionJob,
@@ -60,7 +61,7 @@ export function LibraryAdminCard({
   onDeleteAccepted: (libraryName: string) => void;
 }) {
   const queryClient = useQueryClient();
-  const menuRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const dialogCloseRef = useRef<HTMLButtonElement>(null);
   const editReturnFocusRef = useRef<HTMLElement | null>(null);
   const directoryPickerOpenRef = useRef(false);
@@ -169,14 +170,25 @@ export function LibraryAdminCard({
     onError: (error) => setRemoveError(error.message || "删除媒体库失败，请重试"),
   });
 
-  useEffect(() => {
-    if (!menuOpen) return undefined;
-    const closeMenu = (event: MouseEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
-    };
-    document.addEventListener("mousedown", closeMenu);
-    return () => document.removeEventListener("mousedown", closeMenu);
-  }, [menuOpen]);
+  const { menuRef, position: menuPosition } = usePopoverPosition({
+    open: menuOpen,
+    onClose: (reason) => {
+      setMenuOpen(false);
+      if (reason === "escape") {
+        menuTriggerRef.current?.focus();
+      }
+    },
+    isInside: (target) => Boolean(menuTriggerRef.current?.contains(target)),
+    closeOnResize: true,
+    closeOnContextMenu: true,
+    fallbackMenuSize: { width: 226, height: 360 },
+    getPosition: (menu, viewport) => {
+      const triggerRect = menuTriggerRef.current?.getBoundingClientRect();
+      return triggerRect
+        ? positionPopoverForTrigger(triggerRect, menu, viewport)
+        : { left: 12, top: 12 };
+    },
+  });
 
   useEffect(() => {
     if (!editOpen) return undefined;
@@ -202,7 +214,7 @@ export function LibraryAdminCard({
   function closeDeleteDialog() {
     if (remove.isPending) return;
     setDeleteOpen(false);
-    menuRef.current?.querySelector<HTMLButtonElement>(".lux-admin-library-overflow")?.focus();
+    menuTriggerRef.current?.focus();
   }
 
   useEffect(() => {
@@ -226,7 +238,7 @@ export function LibraryAdminCard({
 
   const openEdit = () => {
     editReturnFocusRef.current = menuOpen
-      ? menuRef.current?.querySelector<HTMLButtonElement>(".lux-admin-library-overflow") ?? null
+      ? menuTriggerRef.current
       : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setMenuOpen(false);
     setEditOpen(true);
@@ -312,16 +324,29 @@ export function LibraryAdminCard({
   const portalTarget = typeof document !== "undefined" ? document.body : null;
 
   return (
-    <article className="lux-admin-library-card" ref={menuRef}>
+    <article className="lux-admin-library-card">
       <div className="lux-admin-library-cover-wrap">
         <button className="lux-admin-library-cover-trigger" type="button" aria-label={`编辑 ${library.name} 媒体库`} onClick={openEdit}>
           {library.coverImageUrl ? <img className="lux-admin-library-cover" src={library.coverImageUrl} alt="" /> : <span className="lux-admin-library-cover-placeholder"><Image size={30} aria-hidden="true" /></span>}
         </button>
-        <button className="lux-admin-library-overflow" type="button" aria-label={`打开 ${library.name} 操作菜单`} aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><MoreHorizontal size={20} /></button>
+        <button ref={menuTriggerRef} className="lux-admin-library-overflow" type="button" aria-label={`打开 ${library.name} 操作菜单`} aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}><MoreHorizontal size={20} /></button>
       </div>
       <div className="lux-admin-library-copy"><strong>{library.name}</strong><span>{libraryKindLabel(library.kind)}</span><small>{library.roots.length > 1 ? `${library.roots.length}个文件夹` : library.roots[0]?.displayPath ?? "尚未配置根路径"}</small></div>
       {cardError ? <p className="lux-error-copy" role="alert">{cardError}</p> : null}
-      {menuOpen ? <LibraryActionMenu library={library} onEdit={openEdit} onRefresh={() => { setMenuOpen(false); refresh.mutate(); }} refreshMode={refreshMode} refreshing={refresh.isPending} onScan={() => { setMenuOpen(false); scan.mutate(); }} onRemove={deleteLibrary} /> : null}
+      {menuOpen && portalTarget ? createPortal(
+        <LibraryActionMenu
+          menuRef={menuRef}
+          position={menuPosition}
+          library={library}
+          onEdit={openEdit}
+          onRefresh={() => { setMenuOpen(false); refresh.mutate(); }}
+          refreshMode={refreshMode}
+          refreshing={refresh.isPending}
+          onScan={() => { setMenuOpen(false); scan.mutate(); }}
+          onRemove={deleteLibrary}
+        />,
+        portalTarget,
+      ) : null}
       {editOpen && portalTarget ? createPortal(<div className="lux-library-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeEditDialog(); }}>
         <div className="lux-library-dialog" role="dialog" aria-modal="true" aria-labelledby={`edit-library-title-${library.id}`}>
           <div className="lux-library-dialog-header"><div><h2 id={`edit-library-title-${library.id}`}>{library.name}</h2></div><button ref={dialogCloseRef} className="lux-library-dialog-close" type="button" aria-label={`关闭 ${library.name} 编辑弹窗`} onClick={closeEditDialog}><X size={20} /></button></div>
@@ -477,7 +502,7 @@ function cloneStrategy(strategy: MediaStrategySettings): MediaStrategySettings {
   return { ...strategy, images: { ...strategy.images }, subtitles: { ...strategy.subtitles, languages: [...strategy.subtitles.languages] } };
 }
 
-function LibraryActionMenu({ library, onEdit, onRefresh, refreshMode, refreshing, onScan, onRemove }: { library: AdminLibrary; onEdit: () => void; onRefresh: () => void; refreshMode: MetadataRefreshMode; refreshing: boolean; onScan: () => void; onRemove: () => void }) {
+function LibraryActionMenu({ menuRef, position, library, onEdit, onRefresh, refreshMode, refreshing, onScan, onRemove }: { menuRef: RefObject<HTMLDivElement | null>; position: { left: number; top: number }; library: AdminLibrary; onEdit: () => void; onRefresh: () => void; refreshMode: MetadataRefreshMode; refreshing: boolean; onScan: () => void; onRemove: () => void }) {
   const actions: Array<{ label: string; icon: LucideIcon; onClick?: () => void; disabled?: boolean; title?: string }> = [
     { label: "添加到“合集”", icon: ListPlus, disabled: true, title: "合集功能将在后续版本提供" },
     { label: "更改内容类型", icon: Folder, onClick: onEdit },
@@ -488,5 +513,20 @@ function LibraryActionMenu({ library, onEdit, onRefresh, refreshMode, refreshing
     { label: "移除", icon: MinusCircle, onClick: onRemove },
     { label: "重命名", icon: Pencil, onClick: onEdit },
   ];
-  return <div className="lux-library-action-menu" role="menu" aria-label={`${library.name} 操作`}><div className="lux-library-action-menu-heading">{library.coverImageUrl ? <img src={library.coverImageUrl} alt="" /> : <span><Database size={16} /></span>}<strong>{library.name}</strong></div>{actions.map(({ label, icon: Icon, onClick, disabled, title }, index) => <span key={label}>{index === 6 ? <i className="lux-library-action-divider" aria-hidden="true" /> : null}<button type="button" role="menuitem" onClick={onClick} disabled={disabled} title={title}><Icon size={18} /><span>{label}</span></button></span>)}</div>;
+  return (
+    <div
+      ref={menuRef}
+      className="lux-library-action-menu is-context"
+      role="menu"
+      aria-label={`${library.name} 操作`}
+      onContextMenu={(event) => event.preventDefault()}
+      style={{
+        "--lux-menu-left": `${position.left}px`,
+        "--lux-menu-top": `${position.top}px`,
+      } as CSSProperties}
+    >
+      <div className="lux-library-action-menu-heading">{library.coverImageUrl ? <img src={library.coverImageUrl} alt="" /> : <span><Database size={16} /></span>}<strong>{library.name}</strong></div>
+      {actions.map(({ label, icon: Icon, onClick, disabled, title }, index) => <span key={label}>{index === 6 ? <i className="lux-library-action-divider" aria-hidden="true" /> : null}<button type="button" role="menuitem" onClick={onClick} disabled={disabled} title={title}><Icon size={18} /><span>{label}</span></button></span>)}
+    </div>
+  );
 }

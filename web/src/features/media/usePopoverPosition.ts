@@ -5,6 +5,24 @@ export type PopoverSize = { width: number; height: number };
 export type PopoverViewport = { width: number; height: number };
 export type PopoverCloseReason = "escape" | "outside-pointer" | "outside-contextmenu" | "resize";
 
+export function positionPopoverForTrigger(
+  trigger: Pick<DOMRect, "top" | "bottom" | "left" | "right">,
+  menu: PopoverSize,
+  viewport: PopoverViewport,
+  edge = 12,
+  gap = 8,
+): PopoverPosition {
+  const maxLeft = Math.max(edge, viewport.width - menu.width - edge);
+  const maxTop = Math.max(edge, viewport.height - menu.height - edge);
+  const left = Math.min(Math.max(edge, trigger.right - menu.width), maxLeft);
+  const below = trigger.bottom + gap;
+  const above = trigger.top - menu.height - gap;
+  const top = below + menu.height + edge <= viewport.height || above < edge
+    ? Math.min(Math.max(edge, below), maxTop)
+    : Math.min(Math.max(edge, above), maxTop);
+  return { left, top };
+}
+
 type UsePopoverPositionOptions = {
   open: boolean;
   repositionKey?: unknown;

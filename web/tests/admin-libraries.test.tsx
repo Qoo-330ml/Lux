@@ -474,7 +474,7 @@ describe("AdminLibrariesPage library cards", () => {
     expect(container.textContent).not.toContain("/media/strm/video/每日更新");
   });
 
-  it("opens the library actions menu from the card overflow button", async () => {
+  it("opens the library actions menu in a document.body portal from the card overflow button", async () => {
     await renderPage();
 
     const menuButton = container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']");
@@ -482,8 +482,77 @@ describe("AdminLibrariesPage library cards", () => {
 
     await act(async () => menuButton?.click());
 
-    expect(container.querySelector('[role="menu"]')?.textContent).toContain("编辑");
-    expect(container.querySelector('[role="menu"]')?.textContent).toContain("扫描媒体库文件");
+    expect(container.querySelector('[role="menu"]')).toBeNull();
+    const menu = document.body.querySelector<HTMLElement>('[role="menu"]');
+    expect(menu?.classList.contains("lux-library-action-menu")).toBe(true);
+    expect(menu?.classList.contains("is-context")).toBe(true);
+    expect(menu?.textContent).toContain("编辑");
+    expect(menu?.textContent).toContain("扫描媒体库文件");
+  });
+
+  it("clamps a left-column card menu inside the viewport, flips near the bottom, and dismisses cleanly", async () => {
+    const originalInnerWidth = window.innerWidth;
+    const originalInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 700 });
+
+    let triggerRect = { left: 136, right: 168, top: 200, bottom: 232, width: 32, height: 32 };
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("lux-admin-library-overflow")) {
+        return { ...triggerRect, x: triggerRect.left, y: triggerRect.top, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.classList.contains("lux-library-action-menu")) {
+        return { left: 0, right: 226, top: 0, bottom: 320, width: 226, height: 320, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+
+    try {
+      await renderPage();
+
+      const menuButton = container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']");
+      expect(menuButton).toBeTruthy();
+
+      await act(async () => menuButton?.click());
+
+      // trigger.right (168) - menu.width (226) = -58 -> clamped to 12px from left viewport edge.
+      const menu = document.body.querySelector<HTMLElement>('[role="menu"]');
+      expect(menu?.style.getPropertyValue("--lux-menu-left")).toBe("12px");
+      expect(menu?.style.getPropertyValue("--lux-menu-top")).toBe("240px");
+
+      // Moving trigger near bottom edge flips the menu above the trigger on scroll.
+      triggerRect = { left: 560, right: 592, top: 620, bottom: 652, width: 32, height: 32 };
+      await act(async () => {
+        window.dispatchEvent(new Event("scroll"));
+      });
+      expect(menu?.style.getPropertyValue("--lux-menu-left")).toBe("366px");
+      expect(menu?.style.getPropertyValue("--lux-menu-top")).toBe("292px");
+
+      // Escape closes the portaled menu and restores focus to the trigger.
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(document.body.querySelector('[role="menu"]')).toBeNull();
+      expect(document.activeElement).toBe(menuButton);
+
+      // Re-open and verify outside pointerdown dismisses while inside menu does not.
+      await act(async () => menuButton?.click());
+      const reopened = document.body.querySelector<HTMLElement>('[role="menu"]');
+      expect(reopened).toBeTruthy();
+      await act(async () => {
+        reopened?.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      });
+      expect(document.body.querySelector('[role="menu"]')).toBeTruthy();
+      await act(async () => {
+        document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      });
+      expect(document.body.querySelector('[role="menu"]')).toBeNull();
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight });
+    }
   });
 
   it("opens a Lux-styled delete confirmation and lets the admin cancel", async () => {
@@ -494,7 +563,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
-    const removeAction = [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    const removeAction = [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("移除"));
     await act(async () => removeAction?.click());
 
@@ -518,7 +587,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
-    const removeAction = [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    const removeAction = [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("移除"));
     expect(removeAction).toBeTruthy();
 
@@ -559,7 +628,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
-    const removeAction = [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    const removeAction = [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("移除"));
     await act(async () => removeAction?.click());
     await act(async () => {
@@ -609,7 +678,7 @@ describe("AdminLibrariesPage library cards", () => {
   const refreshActionLabels = ["补全缺失元数据", "全量刷新元数据"];
 
   function metadataRefreshMenuActions() {
-    return [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    return [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .filter((button) => refreshActionLabels.includes(button.textContent?.trim() ?? ""));
   }
 
@@ -693,7 +762,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
-    const editAction = [...container.querySelectorAll<HTMLButtonElement>('[role="menu"] button')]
+    const editAction = [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] button')]
       .find((button) => button.textContent?.includes("编辑"));
     expect(editAction).toBeTruthy();
 
@@ -720,7 +789,7 @@ describe("AdminLibrariesPage library cards", () => {
     await renderPage();
 
     await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click());
-    await act(async () => [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("编辑"))?.click());
 
     const dialog = document.querySelector('[role="dialog"]');
@@ -764,7 +833,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -789,7 +858,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -814,7 +883,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -858,7 +927,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -916,7 +985,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -954,7 +1023,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -984,7 +1053,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -1036,7 +1105,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -1063,7 +1132,7 @@ describe("AdminLibrariesPage library cards", () => {
     await renderPage();
 
     await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click());
-    await act(async () => [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("编辑"))?.click());
 
     const dialog = document.querySelector('[role="dialog"]');
@@ -1102,7 +1171,7 @@ describe("AdminLibrariesPage library cards", () => {
     await renderPage();
 
     await act(async () => container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click());
-    await act(async () => [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.includes("编辑"))?.click());
 
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("org.lux.removed（暂不可用）");
@@ -1291,7 +1360,7 @@ describe("AdminLibrariesPage library cards", () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
     await act(async () => {
-      [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
         .find((button) => button.textContent?.includes("编辑"))
         ?.click();
     });
@@ -1493,7 +1562,7 @@ describe("AdminLibrariesPage library cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
     });
-    const refreshButton = [...container.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+    const refreshButton = [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
       .find((button) => button.textContent?.trim() === "补全缺失元数据");
     await act(async () => {
       refreshButton?.click();

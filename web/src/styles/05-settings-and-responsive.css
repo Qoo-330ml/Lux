@@ -272,7 +272,9 @@
     top: auto;
     right: 16px;
     bottom: calc(16px + env(safe-area-inset-bottom));
-    width: min(320px, calc(100vw - 32px));
+    left: 16px;
+    width: min(360px, calc(100vw - 32px));
+    margin-inline: auto;
     max-height: calc(100vh - 32px - env(safe-area-inset-bottom));
     max-height: calc(100dvh - 32px - env(safe-area-inset-bottom));
     overflow-x: hidden;
@@ -282,7 +284,7 @@
     -webkit-overflow-scrolling: touch;
   }
   .lux-library-action-menu.is-context {
-    left: auto;
+    left: 16px;
     top: auto;
     right: 16px;
   }
