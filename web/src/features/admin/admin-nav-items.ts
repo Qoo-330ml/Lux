@@ -17,9 +17,9 @@ import {
 export const adminNav = [
   { to: "/admin", label: "仪表盘", icon: Activity, end: true },
   { to: "/admin/libraries", label: "媒体库", icon: Database },
-  { to: "/admin/discover", label: "订阅", icon: Compass },
   { to: "/admin/cloud", label: "云盘", icon: Cloud },
   { to: "/admin/sources", label: "订阅引擎", icon: SlidersHorizontal },
+  { to: "/admin/discover", label: "订阅", icon: Compass },
   { to: "/admin/playback", label: "播放", icon: Radio },
   { to: "/admin/payments", label: "支付", icon: CreditCard },
   { to: "/admin/plugins", label: "插件库", icon: PackageOpen },

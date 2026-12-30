@@ -492,6 +492,7 @@ html[data-lux-theme="light"] .lux-workbench-scope-badge {
     color: var(--lux-muted);
     font: inherit;
     font-size: .66rem;
+    white-space: nowrap;
     cursor: pointer;
     transition: color .2s ease, background .2s ease;
   }

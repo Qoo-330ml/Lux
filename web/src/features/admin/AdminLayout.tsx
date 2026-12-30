@@ -12,10 +12,12 @@ import { HexAdminEventsBridge } from "../hex/HexAdminEventsBridge";
 
 export { adminNav };
 
-/** Phone bottom bar shows the first entries; the rest live in the "more" sheet. */
+/** Phone bottom bar shows the first entries; the rest live in the "more" sheet.
+ * `/admin/discover` lives in the outer mobile tabbar and is excluded from the console bar/sheet. */
+const mobileConsoleNav = adminNav.filter(({ to }) => to !== "/admin/discover");
 const primaryNavCount = 4;
-const primaryNav = adminNav.slice(0, primaryNavCount);
-const secondaryNav = adminNav.slice(primaryNavCount);
+const primaryNav = mobileConsoleNav.slice(0, primaryNavCount);
+const secondaryNav = mobileConsoleNav.slice(primaryNavCount);
 
 /** Routes already pinned directly under "服务端" in LuxShell's left sidebar. */
 const sidebarPinnedAdminRoutes = new Set([
