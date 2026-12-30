@@ -9,7 +9,7 @@ const VIEW_TABS: Array<{ key: UsersViewKey; label: string; href: string }> = [
   { key: "users", label: "用户", href: "/admin/users" },
   { key: "pending", label: "待审批", href: "/admin/users?view=pending" },
   { key: "invitations", label: "邀请", href: "/admin/users?view=invitations" },
-  { key: "groups", label: "分组与配额", href: "/admin/users?view=groups" },
+  { key: "groups", label: "用户组", href: "/admin/users?view=groups" },
   { key: "deleted", label: "回收站", href: "/admin/users?view=deleted" },
 ];
 

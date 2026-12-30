@@ -31,13 +31,16 @@ const USER_GROUP_KEYS = [queryKeys.users.root] as const
 
 export default function UserListPage({
   embedded = false,
+  groupsOnly = false,
   defaultTab = "users",
 }: {
   embedded?: boolean
+  groupsOnly?: boolean
   defaultTab?: UserTab
 } = {}) {
   const embeddedInLux = isEmbeddedInLux()
-  const [tab, setTab] = useState<UserTab>(defaultTab)
+  const [tab, setTab] = useState<UserTab>(groupsOnly ? "groups" : defaultTab)
+  const activeTab: UserTab = groupsOnly ? "groups" : tab
   const [statusFilter, setStatusFilter] = useState<UserStatusFilter>("all")
   const [searchQuery, setSearchQuery] = useState("")
   const embyUsersQuery = useApiQuery<{ data?: EmbyUser[] }>("/api/users/emby", {
@@ -154,30 +157,36 @@ export default function UserListPage({
     <div className="space-y-4">
       {embedded ? (
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/40 p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setTab("groups")}
-              className={`rounded-full px-3 py-1 font-medium transition-colors ${
-                tab === "groups" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              用户组
-              <span className="ml-1 text-[11px] opacity-75 tabular-nums">{groups.length}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("users")}
-              className={`rounded-full px-3 py-1 font-medium transition-colors ${
-                tab === "users" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {embeddedInLux ? "到期与 IP 阈值" : "用户列表"}
-              <span className="ml-1 text-[11px] opacity-75 tabular-nums">{stats.total}</span>
-            </button>
-          </div>
+          {groupsOnly ? (
+            <p className="text-xs text-muted-foreground">
+              共 <span className="font-medium text-foreground tabular-nums">{groups.length}</span> 个用户组，可按组批量调整封号、到期时间与并发 IP 阈值
+            </p>
+          ) : (
+            <div className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted/40 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setTab("groups")}
+                className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                  activeTab === "groups" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                用户组
+                <span className="ml-1 text-[11px] opacity-75 tabular-nums">{groups.length}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("users")}
+                className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                  activeTab === "users" ? "bg-card text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {embeddedInLux ? "到期与 IP 阈值" : "用户列表"}
+                <span className="ml-1 text-[11px] opacity-75 tabular-nums">{stats.total}</span>
+              </button>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
-            {!embeddedInLux && (
+            {!embeddedInLux && !groupsOnly && (
               <Button size="xs" variant="outline" onClick={() => setInvitesOpen(true)}>
                 <Link2 className="h-3.5 w-3.5" />
                 邀请链接
@@ -208,7 +217,7 @@ export default function UserListPage({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <SegmentedControl<UserTab>
-              value={tab}
+              value={activeTab}
               options={[
                 { value: "users", label: "用户列表" },
                 { value: "groups", label: "用户组" },
@@ -234,7 +243,7 @@ export default function UserListPage({
         </div>
       )}
 
-      {tab === "users" && (
+      {!groupsOnly && activeTab === "users" && (
         <UserTableSection
           users={users}
           totalCount={allUsers.length}
@@ -251,7 +260,7 @@ export default function UserListPage({
         />
       )}
 
-      {tab === "groups" && (
+      {activeTab === "groups" && (
         <UserGroupsSection
           groups={groups}
           allUsers={allUsers}
@@ -259,22 +268,26 @@ export default function UserListPage({
         />
       )}
 
-      <UserDetailPanel
-        key={detailUser?.emby_user_id ?? "none"}
-        user={detailUser}
-        groups={groups}
-        busy={busy}
-        onClose={() => setDetailUser(null)}
-        onUpdateUser={setDetailUser}
-        onToggleDisabled={toggleDisabled}
-        onMutate={mutate}
-      />
+      {!groupsOnly && (
+        <>
+          <UserDetailPanel
+            key={detailUser?.emby_user_id ?? "none"}
+            user={detailUser}
+            groups={groups}
+            busy={busy}
+            onClose={() => setDetailUser(null)}
+            onUpdateUser={setDetailUser}
+            onToggleDisabled={toggleDisabled}
+            onMutate={mutate}
+          />
 
-      <EmbyInvitesDialog
-        open={invitesOpen}
-        onClose={() => setInvitesOpen(false)}
-        groups={groups}
-      />
+          <EmbyInvitesDialog
+            open={invitesOpen}
+            onClose={() => setInvitesOpen(false)}
+            groups={groups}
+          />
+        </>
+      )}
     </div>
   )
 }

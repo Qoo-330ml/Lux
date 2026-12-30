@@ -20,6 +20,15 @@ export interface HexAdminUserSummary {
   ban_message?: string;
 }
 
+export interface HexUserGroup {
+  id: string;
+  name: string;
+  members?: string[];
+  member_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface HexWalletTransaction {
   id: string;
   emby_user_id: string;
@@ -42,6 +51,7 @@ export interface HexTransactionsPage {
 }
 
 export const hexAdminUsersQueryKey = ["admin", "hex-users"] as const;
+export const hexUserGroupsQueryKey = ["admin", "hex-user-groups"] as const;
 
 export function hexUserTransactionsQueryKey(userId: string, page: number) {
   return ["admin", "hex-user-transactions", userId, page] as const;
@@ -165,6 +175,22 @@ export function formatHexExpiry(summary?: HexAdminUserSummary | null): {
   return { label: `${dateOnly} 到期`, tone: "ok" };
 }
 
+export function formatHexIpThreshold(summary?: HexAdminUserSummary | null): {
+  label: string;
+  isCustom: boolean;
+} {
+  if (!summary) return { label: "—", isCustom: false };
+  if (summary.ip_threshold && summary.ip_threshold > 0) {
+    return { label: `${summary.ip_threshold} IP`, isCustom: true };
+  }
+  return { label: `默认 ${summary.effective_ip_threshold || 2} IP`, isCustom: false };
+}
+
+export function formatHexDateInputValue(value?: string | null): string {
+  if (!value) return "";
+  return value.slice(0, 10);
+}
+
 export function formatHexDateTime(value?: string | null): string {
   if (!value) return "—";
   const parsed = new Date(value);
@@ -230,12 +256,7 @@ export async function fetchHexUserTransactions(
   };
 }
 
-export async function airdropHexUserPoints(payload: {
-  emby_user_id: string;
-  emby_user_name: string;
-  amount: number;
-  note?: string;
-}): Promise<{ batch_id: string; target_count: number; credited_count: number; total_granules: number }> {
+function hexJsonHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/json",
     "Content-Type": "application/json",
@@ -244,10 +265,162 @@ export async function airdropHexUserPoints(payload: {
   if (csrf) {
     headers["X-CSRF-Token"] = csrf;
   }
+  return headers;
+}
+
+async function parseHexMutationResponse<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError: string,
+): Promise<T> {
+  const body = (await res.json().catch(() => null)) as (T & { error?: string; message?: string }) | null;
+  if (!res.ok) {
+    throw new Error(body?.error || body?.message || `${fallbackError} (${res.status})`);
+  }
+  return (body ?? {}) as T;
+}
+
+export async function fetchHexUserGroups(signal?: AbortSignal): Promise<HexUserGroup[]> {
+  try {
+    const res = await fetch("/api/hex/users/emby/groups", {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal,
+    });
+    if (!res.ok) return [];
+    const payload = (await res.json().catch(() => null)) as { data?: HexUserGroup[] | null } | null;
+    return Array.isArray(payload?.data) ? payload.data : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function updateHexUserExpiry(
+  userId: string,
+  payload: { expires_at: string; never_expires: boolean },
+): Promise<void> {
+  const res = await fetch(`/api/hex/users/emby/${encodeURIComponent(userId)}/expiry`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: hexJsonHeaders(),
+    body: JSON.stringify(payload),
+  });
+  await parseHexMutationResponse(res, "更新到期时间失败");
+}
+
+export async function updateHexUserIpThreshold(userId: string, ipThreshold: number): Promise<void> {
+  const res = await fetch(`/api/hex/users/emby/${encodeURIComponent(userId)}/ip-threshold`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: hexJsonHeaders(),
+    body: JSON.stringify({ ip_threshold: ipThreshold }),
+  });
+  await parseHexMutationResponse(res, "更新并发 IP 阈值失败");
+}
+
+export async function syncHexUserGroups(
+  userId: string,
+  addGroupIds: readonly string[],
+  removeGroupIds: readonly string[],
+): Promise<void> {
+  await Promise.all([
+    ...addGroupIds.map(async (groupId) => {
+      const res = await fetch(`/api/hex/users/emby/groups/${encodeURIComponent(groupId)}/members`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: hexJsonHeaders(),
+        body: JSON.stringify({ user_id: userId }),
+      });
+      await parseHexMutationResponse(res, "加入用户组失败");
+    }),
+    ...removeGroupIds.map(async (groupId) => {
+      const res = await fetch(
+        `/api/hex/users/emby/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}`,
+        {
+          method: "DELETE",
+          credentials: "same-origin",
+          headers: hexJsonHeaders(),
+        },
+      );
+      await parseHexMutationResponse(res, "移出用户组失败");
+    }),
+  ]);
+}
+
+export async function batchAddHexUserExpiry(userIds: readonly string[], days: number): Promise<number> {
+  const res = await fetch("/api/hex/users/emby/batch-expiry", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: hexJsonHeaders(),
+    body: JSON.stringify({ user_ids: userIds, days }),
+  });
+  const data = await parseHexMutationResponse<{ updated?: number; success_count?: number }>(res, "批量增加到期天数失败");
+  return Number(data.success_count ?? data.updated ?? userIds.length);
+}
+
+export async function batchSetHexUserNeverExpire(userIds: readonly string[]): Promise<number> {
+  const res = await fetch("/api/hex/users/emby/batch-never-expire", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: hexJsonHeaders(),
+    body: JSON.stringify({ user_ids: userIds, never_expires: true }),
+  });
+  const data = await parseHexMutationResponse<{ updated?: number; success_count?: number }>(res, "批量设为永不过期失败");
+  return Number(data.success_count ?? data.updated ?? userIds.length);
+}
+
+export async function batchClearHexUserExpiry(userIds: readonly string[]): Promise<number> {
+  const res = await fetch("/api/hex/users/emby/batch-clear-expiry", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: hexJsonHeaders(),
+    body: JSON.stringify({ user_ids: userIds }),
+  });
+  const data = await parseHexMutationResponse<{ updated?: number; success_count?: number }>(res, "批量清除到期时间失败");
+  return Number(data.success_count ?? data.updated ?? userIds.length);
+}
+
+export async function batchSetHexUserExpiryDate(
+  userIds: readonly string[],
+  expiresAt: string,
+): Promise<Array<{ userId: string; success: boolean; error?: string }>> {
+  return Promise.all(
+    userIds.map(async (userId) => {
+      try {
+        await updateHexUserExpiry(userId, { expires_at: expiresAt, never_expires: false });
+        return { userId, success: true };
+      } catch (err) {
+        return { userId, success: false, error: err instanceof Error ? err.message : "设置失败" };
+      }
+    }),
+  );
+}
+
+export async function batchSetHexUserIpThreshold(
+  userIds: readonly string[],
+  ipThreshold: number,
+): Promise<Array<{ userId: string; success: boolean; error?: string }>> {
+  return Promise.all(
+    userIds.map(async (userId) => {
+      try {
+        await updateHexUserIpThreshold(userId, ipThreshold);
+        return { userId, success: true };
+      } catch (err) {
+        return { userId, success: false, error: err instanceof Error ? err.message : "设置失败" };
+      }
+    }),
+  );
+}
+
+export async function airdropHexUserPoints(payload: {
+  emby_user_id: string;
+  emby_user_name: string;
+  amount: number;
+  note?: string;
+}): Promise<{ batch_id: string; target_count: number; credited_count: number; total_granules: number }> {
   const res = await fetch("/api/hex/admin/points/airdrop", {
     method: "POST",
     credentials: "same-origin",
-    headers,
+    headers: hexJsonHeaders(),
     body: JSON.stringify({
       scope: "single",
       emby_user_id: payload.emby_user_id,

@@ -12,14 +12,25 @@ import { AdminUserPreferenceCopyDialog } from "./AdminUserPreferenceCopyDialog";
 import { AdminUserInvitationsPanel } from "./AdminUserInvitationsPanel";
 import { AdminUserRegistrationsPanel } from "./AdminUserRegistrationsPanel";
 import { CreateUserDrawer, type CreateUserFormState } from "./users/CreateUserDrawer";
-import { UserBatchResultsPanel, type BatchPresetResultState, type BatchStatusResultState } from "./users/UserBatchResultsPanel";
+import {
+  UserBatchResultsPanel,
+  type BatchMembershipResultState,
+  type BatchPresetResultState,
+  type BatchStatusResultState,
+} from "./users/UserBatchResultsPanel";
 import { accessTags, ActiveUserRow, avatarInitial, UserMenu, UserStatusBadge } from "./users/UserRowAndMenu";
 import { UserSelectionBar } from "./users/UserSelectionBar";
 import { useAdminUsersActions } from "./users/useAdminUsersActions";
 import { useCurrentUserId } from "./users/useCurrentUserId";
 import { UsersWorkspace, type UsersViewKey } from "./users/UsersWorkspace";
 import { formatRelativeTime, formatTimestamp } from "./users/format";
-import { fetchHexAdminUsers, findHexUserSummary, formatHexExpiry, hexAdminUsersQueryKey } from "./users/hex-membership";
+import {
+  fetchHexAdminUsers,
+  findHexUserSummary,
+  formatHexExpiry,
+  formatHexIpThreshold,
+  hexAdminUsersQueryKey,
+} from "./users/hex-membership";
 import { LuxButton, LuxSelectField, LuxTextField, luxButtonClass } from "../../components/ui";
 
 const AdminHexUserGroupsPanel = lazy(() =>
@@ -30,9 +41,46 @@ const VIEW_LABELS: Record<UsersViewKey, string> = {
   users: "全部用户",
   pending: "待审批",
   invitations: "邀请",
-  groups: "分组与配额",
+  groups: "用户组",
   deleted: "回收站",
 };
+
+type UsersListFilter = "all" | "active" | "disabled" | "expired" | "never";
+
+const EXPIRY_FILTER_PAGE_SIZE = 100;
+const EXPIRY_FILTER_MAX_PAGES = 20;
+
+async function fetchAllAdminUsersForExpiryFilter(params: {
+  search: string;
+  sortBy: AdminUserSortBy;
+  sortOrder: AdminUserSortOrder;
+}): Promise<AdminUser[]> {
+  const first = await api.adminUsers({
+    page: 1,
+    pageSize: EXPIRY_FILTER_PAGE_SIZE,
+    search: params.search,
+    status: "all",
+    sortBy: params.sortBy,
+    sortOrder: params.sortOrder,
+  });
+  const collected = [...first.users];
+  const totalCount = first.totalCount ?? first.users.length;
+  const pageSize = first.pageSize || EXPIRY_FILTER_PAGE_SIZE;
+  const totalPages = Math.min(EXPIRY_FILTER_MAX_PAGES, Math.ceil(totalCount / pageSize));
+  for (let currentPage = 2; currentPage <= totalPages; currentPage += 1) {
+    const next = await api.adminUsers({
+      page: currentPage,
+      pageSize,
+      search: params.search,
+      status: "all",
+      sortBy: params.sortBy,
+      sortOrder: params.sortOrder,
+    });
+    collected.push(...next.users);
+    if (next.users.length < pageSize) break;
+  }
+  return collected;
+}
 
 const SORT_BY_LABELS: Record<AdminUserSortBy, string> = {
   lastActivityAt: "最近活动",
@@ -67,7 +115,7 @@ export function AdminUsersPage() {
   const [pageSize, setPageSize] = useState(20);
   const [searchInput, setSearchInput] = useState("");
   const search = useDebouncedValue(searchInput.trim(), 250);
-  const [status, setStatus] = useState<AdminUserListStatus>("all");
+  const [filter, setFilter] = useState<UsersListFilter>("all");
   const [sortBy, setSortBy] = useState<AdminUserSortBy>("lastActivityAt");
   const [sortOrder, setSortOrder] = useState<AdminUserSortOrder>("desc");
   const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
@@ -81,6 +129,8 @@ export function AdminUsersPage() {
   const [batchError, setBatchError] = useState("");
   const [batchStatusResults, setBatchStatusResults] = useState<BatchStatusResultState | null>(null);
   const [batchStatusError, setBatchStatusError] = useState("");
+  const [batchMembershipResults, setBatchMembershipResults] = useState<BatchMembershipResultState | null>(null);
+  const [batchMembershipError, setBatchMembershipError] = useState("");
   const [preferenceCopyDialog, setPreferenceCopyDialog] = useState<CopyDialogState | null>(null);
   const [permissionCopyDialog, setPermissionCopyDialog] = useState<CopyDialogState | null>(null);
   const anyCopyDialogOpen = preferenceCopyDialog !== null || permissionCopyDialog !== null;
@@ -92,7 +142,7 @@ export function AdminUsersPage() {
   const batchPanelHeadingRef = useRef<HTMLHeadingElement>(null);
   const listHeadingRef = useRef<HTMLHeadingElement>(null);
 
-  useEffect(() => setPage(1), [view, pageSize, search, status, sortBy, sortOrder]);
+  useEffect(() => setPage(1), [view, pageSize, search, filter, sortBy, sortOrder]);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -118,20 +168,29 @@ export function AdminUsersPage() {
     setBatchError("");
     setBatchStatusResults(null);
     setBatchStatusError("");
+    setBatchMembershipResults(null);
+    setBatchMembershipError("");
     setActionError("");
-  }, [view, page, pageSize, searchInput, status, sortBy, sortOrder]);
+  }, [view, page, pageSize, searchInput, filter, sortBy, sortOrder]);
 
-  const queryStatus: AdminUserListStatus = view === "deleted" ? "deleted" : status;
+  const isExpiryFilter = view === "users" && (filter === "expired" || filter === "never");
+  const queryStatus: AdminUserListStatus =
+    view === "deleted" ? "deleted" : isExpiryFilter ? "all" : (filter as AdminUserListStatus);
   const users = useQuery({
     queryKey: queryKeys.adminUsersPage(page, pageSize, search, queryStatus, sortBy, sortOrder),
     queryFn: () => api.adminUsers({ page, pageSize, search, status: queryStatus, sortBy, sortOrder }),
-    enabled: view === "users" || view === "deleted",
+    enabled: view === "deleted" || (view === "users" && !isExpiryFilter),
     placeholderData: (previousData, previousQuery) => {
       const previousStatus = previousQuery?.queryKey[5] ?? "all";
       const previousDeleted = previousStatus === "deleted";
       const currentDeleted = queryStatus === "deleted";
       return previousDeleted === currentDeleted ? previousData : undefined;
     },
+  });
+  const expiryPoolUsers = useQuery({
+    queryKey: [...queryKeys.adminUsers, "expiry-pool", search, sortBy, sortOrder] as const,
+    queryFn: () => fetchAllAdminUsersForExpiryFilter({ search, sortBy, sortOrder }),
+    enabled: isExpiryFilter,
   });
   const settings = useQuery({ queryKey: queryKeys.adminSettings, queryFn: () => api.adminSettings(), enabled: view === "users" || view === "deleted" });
   const permissionPresets = useQuery({
@@ -148,18 +207,52 @@ export function AdminUsersPage() {
   });
   const hexUsers = useMemo(() => hexUsersQuery.data ?? [], [hexUsersQuery.data]);
   const deletionGraceDays = settings.data?.userDeletionGraceDays;
-  const items = users.data?.users ?? [];
+  const expiryFilteredUsers = useMemo(() => {
+    if (!isExpiryFilter) return [];
+    const pool = expiryPoolUsers.data ?? [];
+    return pool.filter((entry) => {
+      const summary = findHexUserSummary(hexUsers, entry.id, entry.usernameNormalized);
+      if (filter === "expired") return Boolean(summary?.is_expired && !summary?.never_expires);
+      if (filter === "never") return Boolean(summary?.never_expires);
+      return true;
+    });
+  }, [expiryPoolUsers.data, filter, hexUsers, isExpiryFilter]);
+  const items = useMemo(() => {
+    if (!isExpiryFilter) return users.data?.users ?? [];
+    const start = (page - 1) * pageSize;
+    return expiryFilteredUsers.slice(start, start + pageSize);
+  }, [expiryFilteredUsers, isExpiryFilter, page, pageSize, users.data?.users]);
   const disabledCount = useMemo(() => {
     const fromHex = hexUsers.filter((entry) => Boolean(entry.banned || entry.is_disabled)).length;
     const fromPage = items.filter((entry) => Boolean(entry.isDisabled)).length;
     return Math.max(fromHex, fromPage);
   }, [hexUsers, items]);
-  const totalCount = users.data?.totalCount ?? 0;
+  const expiredCount = useMemo(
+    () => hexUsers.filter((entry) => Boolean(entry.is_expired && !entry.never_expires)).length,
+    [hexUsers],
+  );
+  const neverExpiresCount = useMemo(
+    () => hexUsers.filter((entry) => Boolean(entry.never_expires)).length,
+    [hexUsers],
+  );
+  const activeQueryPending = isExpiryFilter ? (expiryPoolUsers.isPending || hexUsersQuery.isPending) : users.isPending;
+  const activeQueryFetching = isExpiryFilter ? (expiryPoolUsers.isFetching || hexUsersQuery.isFetching) : users.isFetching;
+  const activeQueryError = isExpiryFilter ? expiryPoolUsers.error : users.error;
+  const activeQueryHasData = isExpiryFilter ? expiryPoolUsers.data !== undefined : users.data !== undefined;
+  const refetchActiveList = () => {
+    if (isExpiryFilter) {
+      void expiryPoolUsers.refetch();
+      void hexUsersQuery.refetch();
+    } else {
+      void users.refetch();
+    }
+  };
+  const totalCount = isExpiryFilter ? expiryFilteredUsers.length : (users.data?.totalCount ?? 0);
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
   useEffect(() => {
-    if (users.data && page > totalPages) setPage(totalPages);
-  }, [page, totalPages, users.data]);
+    if (activeQueryHasData && page > totalPages) setPage(totalPages);
+  }, [activeQueryHasData, page, totalPages]);
   const isCurrentUser = (user: AdminUser) => Boolean(currentUserId && user.id === currentUserId);
   const selectableItems = items.filter((user) => !isCurrentUser(user));
   const selectedOnCurrentPage = selectableItems.filter((user) => selectedUserIds.includes(user.id));
@@ -172,10 +265,12 @@ export function AdminUsersPage() {
     restoreUser,
     applyBatchPreset,
     updateBatchStatus,
+    updateBatchMembership,
     batchActionPending,
     actionsDisabled,
     confirmBatchPreset,
     confirmBatchUserStatus,
+    confirmBatchMembership,
     confirmDisable,
     confirmEnable,
     confirmDelete,
@@ -194,6 +289,8 @@ export function AdminUsersPage() {
     setBatchError,
     setBatchStatusResults,
     setBatchStatusError,
+    setBatchMembershipResults,
+    setBatchMembershipError,
     selectedOnCurrentPage,
     batchPresetId,
     presets,
@@ -233,8 +330,10 @@ export function AdminUsersPage() {
       : current.filter((id) => id !== userId));
     setBatchError("");
     setBatchStatusError("");
+    setBatchMembershipError("");
     setBatchResults(null);
     setBatchStatusResults(null);
+    setBatchMembershipResults(null);
   }
 
   function toggleCurrentPageSelection() {
@@ -247,8 +346,10 @@ export function AdminUsersPage() {
     }
     setBatchError("");
     setBatchStatusError("");
+    setBatchMembershipError("");
     setBatchResults(null);
     setBatchStatusResults(null);
+    setBatchMembershipResults(null);
   }
 
   function openPermissionCopy(user: AdminUser, trigger?: HTMLButtonElement | null) {
@@ -306,7 +407,7 @@ export function AdminUsersPage() {
         ) : view === "invitations" ? (
           <AdminUserInvitationsPanel />
         ) : view === "groups" ? (
-          <Suspense fallback={<p className="lux-admin-muted" role="status">正在加载用户分组与配额…</p>}>
+          <Suspense fallback={<p className="lux-admin-muted" role="status">正在加载用户组…</p>}>
             <AdminHexUserGroupsPanel />
           </Suspense>
         ) : (
@@ -323,11 +424,19 @@ export function AdminUsersPage() {
                 />
               </label>
               {view === "users" ? (
-                <div className="lux-users-chips" role="group" aria-label="账号状态">
-                  {([["all", "全部"], ["active", "正常"], ["disabled", "已禁用"]] as const).map(([value, label]) => (
-                    <button key={value} type="button" aria-pressed={status === value} onClick={() => setStatus(value)}>
+                <div className="lux-users-chips" role="group" aria-label="账号状态与到期筛选">
+                  {(
+                    [
+                      ["all", "全部", 0, ""],
+                      ["active", "正常", 0, ""],
+                      ["disabled", "已禁用", disabledCount, ""],
+                      ["expired", "已到期", expiredCount, "is-warn"],
+                      ["never", "永不过期", neverExpiresCount, "is-neutral"],
+                    ] as const
+                  ).map(([value, label, count, countTone]) => (
+                    <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>
                       {label}
-                      {value === "disabled" && disabledCount > 0 ? <span className="lux-users-chip-count">{disabledCount}</span> : null}
+                      {count > 0 ? <span className={`lux-users-chip-count${countTone ? ` ${countTone}` : ""}`}>{count}</span> : null}
                     </button>
                   ))}
                 </div>
@@ -354,25 +463,25 @@ export function AdminUsersPage() {
                 </div>
               ) : null}
             </section>
-            <section className="lux-users-card lux-users-table-card" aria-labelledby="lux-users-list-title" aria-busy={users.isFetching}>
+            <section className="lux-users-card lux-users-table-card" aria-labelledby="lux-users-list-title" aria-busy={activeQueryFetching}>
               <h2 className="lux-visually-hidden" id="lux-users-list-title" ref={listHeadingRef} tabIndex={-1}>{view === "deleted" ? "已删除用户" : "全部用户"}</h2>
               {view === "deleted" ? <p className="lux-users-note">账号会保留 {deletionGraceDays ?? "配置的"} 天后自动清理。</p> : null}
               {actionError ? <p className="lux-error-copy" role="alert" style={{ padding: "10px 20px 0" }}>{actionError}</p> : null}
-              {users.error && users.data ? (
+              {activeQueryError && activeQueryHasData ? (
                 <div className="lux-error-copy" role="alert" style={{ padding: "10px 20px 0", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <span>列表更新失败：{users.error.message}</span>
-                  <LuxButton tone="secondary" size="compact" type="button" disabled={users.isFetching} onClick={() => void users.refetch()}>
-                    {users.isFetching ? "正在重试…" : "重试"}
+                  <span>列表更新失败：{activeQueryError.message}</span>
+                  <LuxButton tone="secondary" size="compact" type="button" disabled={activeQueryFetching} onClick={refetchActiveList}>
+                    {activeQueryFetching ? "正在重试…" : "重试"}
                   </LuxButton>
                 </div>
               ) : null}
-              {users.isPending && !users.data ? (
+              {activeQueryPending && !activeQueryHasData ? (
                 <p className="lux-users-empty" role="status">正在读取用户列表…</p>
-              ) : users.error && !users.data ? (
+              ) : activeQueryError && !activeQueryHasData ? (
                 <div className="lux-users-empty" role="alert">
-                  <p>用户数据加载失败：{users.error.message || "请稍后重试"}</p>
-                  <LuxButton tone="secondary" size="compact" type="button" disabled={users.isFetching} onClick={() => void users.refetch()}>
-                    {users.isFetching ? "正在重试…" : "重试"}
+                  <p>用户数据加载失败：{activeQueryError.message || "请稍后重试"}</p>
+                  <LuxButton tone="secondary" size="compact" type="button" disabled={activeQueryFetching} onClick={refetchActiveList}>
+                    {activeQueryFetching ? "正在重试…" : "重试"}
                   </LuxButton>
                 </div>
               ) : items.length ? (
@@ -511,7 +620,12 @@ export function AdminUsersPage() {
                           />
                           <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
                           <div className="lux-users-account-copy">
-                            <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{displayName}</Link>
+                            <div className="lux-users-account-head">
+                              <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{displayName}</Link>
+                              {membership?.groups?.map((groupName) => (
+                                <span key={groupName} className="lux-users-tag is-group">{groupName}</span>
+                              ))}
+                            </div>
                             <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link></span>
                           </div>
                           <UserStatusBadge user={user} membership={membership} isCurrentUser={isCurrentUser(user)} />
@@ -534,9 +648,11 @@ export function AdminUsersPage() {
                         <div className="lux-users-tags">{accessTags(user)}</div>
                         {membership ? (() => {
                           const expiry = formatHexExpiry(membership);
+                          const ip = formatHexIpThreshold(membership);
                           return (
                             <Link className="lux-users-card-membership" to={`/admin/users/${encodeURIComponent(user.id)}?section=membership`}>
                               <span className="lux-users-membership-points">{(membership.granules ?? 0).toLocaleString("zh-CN")} 积分</span>
+                              <span className={`lux-users-ip-pill${ip.isCustom ? " is-custom" : ""}`}>{ip.label}</span>
                               <span className={`lux-users-membership-sub is-${expiry.tone}`}>{expiry.label}</span>
                               {(membership.checkin_streak ?? 0) > 0 ? (
                                 <span className="lux-users-membership-sub">连签 {membership.checkin_streak} 天</span>
@@ -569,7 +685,17 @@ export function AdminUsersPage() {
                   </div>
                 </>
               ) : (
-                <p className="lux-users-empty">{view === "deleted" ? "回收站为空。" : search ? "没有找到匹配的用户。" : "当前没有用户。"}</p>
+                <p className="lux-users-empty">
+                  {view === "deleted"
+                    ? "回收站为空。"
+                    : search
+                      ? "没有找到匹配的用户。"
+                      : filter === "expired"
+                        ? "当前没有已到期用户。"
+                        : filter === "never"
+                          ? "当前没有永不过期用户。"
+                          : "当前没有用户。"}
+                </p>
               )}
               <footer className="lux-admin-user-pagination lux-users-pager" aria-label="用户列表分页">
                 <span>{totalCount ? `显示 ${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, totalCount)} 条，共 ${totalCount} 条` : "共 0 条"}</span>
@@ -580,17 +706,19 @@ export function AdminUsersPage() {
                     <option value={100}>每页 100 条</option>
                   </LuxSelectField>
                   <span>第 {page} / {totalPages} 页</span>
-                  <LuxButton tone="secondary" size="compact" type="button" aria-label="上一页" disabled={page <= 1 || users.isFetching} onClick={() => setPage((current) => Math.max(1, current - 1))}>上一页</LuxButton>
-                  <LuxButton tone="secondary" size="compact" type="button" aria-label="下一页" disabled={page >= totalPages || users.isFetching} onClick={() => setPage((current) => Math.min(totalPages, current + 1))}>下一页</LuxButton>
+                  <LuxButton tone="secondary" size="compact" type="button" aria-label="上一页" disabled={page <= 1 || activeQueryFetching} onClick={() => setPage((current) => Math.max(1, current - 1))}>上一页</LuxButton>
+                  <LuxButton tone="secondary" size="compact" type="button" aria-label="下一页" disabled={page >= totalPages || activeQueryFetching} onClick={() => setPage((current) => Math.min(totalPages, current + 1))}>下一页</LuxButton>
                 </div>
               </footer>
             </section>
             <UserBatchResultsPanel
               batchResults={batchResults}
               batchStatusResults={batchStatusResults}
+              batchMembershipResults={batchMembershipResults}
               onClear={() => {
                 setBatchResults(null);
                 setBatchStatusResults(null);
+                setBatchMembershipResults(null);
               }}
             />
             {view === "users" && selectedOnCurrentPage.length > 0 ? (
@@ -603,14 +731,17 @@ export function AdminUsersPage() {
                 anyCopyDialogOpen={anyCopyDialogOpen}
                 updatingStatusTo={updateBatchStatus.isPending ? updateBatchStatus.variables?.isDisabled : undefined}
                 applyingPreset={applyBatchPreset.isPending}
+                updatingMembership={updateBatchMembership.isPending}
                 presetsPending={permissionPresets.isPending}
                 presetsErrorMessage={permissionPresets.error?.message}
                 presets={presets}
                 batchPresetId={batchPresetId}
                 batchError={batchError}
                 batchStatusError={batchStatusError}
+                batchMembershipError={batchMembershipError}
                 onChangeBatchPresetId={setBatchPresetId}
                 onConfirmBatchStatus={confirmBatchUserStatus}
+                onConfirmBatchMembership={confirmBatchMembership}
                 onOpenCopyPreference={() => setPreferenceCopyDialog({ targets: selectedOnCurrentPage, mode: "batch" })}
                 onOpenCopyPermission={() => setPermissionCopyDialog({ targets: selectedOnCurrentPage, mode: "batch" })}
                 onConfirmBatchPreset={confirmBatchPreset}

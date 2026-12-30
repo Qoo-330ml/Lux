@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton, luxButtonClass } from "../../../components/ui";
 import { formatRelativeTime } from "./format";
-import { formatHexExpiry, resolveUserDisabledState, type HexAdminUserSummary } from "./hex-membership";
+import { formatHexExpiry, formatHexIpThreshold, resolveUserDisabledState, type HexAdminUserSummary } from "./hex-membership";
 
 function getEnabledMenuItems(menu: HTMLElement | null): HTMLElement[] {
   if (!menu) return [];
@@ -57,7 +57,12 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
         <div className="lux-users-account">
           <Link className="lux-users-avatar" to={detailHref} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
           <div className="lux-users-account-copy">
-            <Link className="lux-users-account-name" to={detailHref}>{displayName}</Link>
+            <div className="lux-users-account-head">
+              <Link className="lux-users-account-name" to={detailHref}>{displayName}</Link>
+              {membership?.groups?.map((groupName) => (
+                <span key={groupName} className="lux-users-tag is-group">{groupName}</span>
+              ))}
+            </div>
             <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={detailHref} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
           </div>
         </div>
@@ -67,18 +72,27 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
       </td>
       <td className="lux-users-col-membership">
         <Link className="lux-users-membership-cell" to={`${detailHref}?section=membership`}>
-          {membership ? (
-            <>
-              <span className="lux-users-membership-points">
-                <Coins size={13} aria-hidden="true" />
-                {(membership.granules ?? 0).toLocaleString("zh-CN")} 积分
-              </span>
-              <span className={`lux-users-membership-sub is-${formatHexExpiry(membership).tone}`}>
-                {formatHexExpiry(membership).label}
-                {(membership.checkin_streak ?? 0) > 0 ? ` · 连签 ${membership.checkin_streak} 天` : ""}
-              </span>
-            </>
-          ) : (
+          {membership ? (() => {
+            const expiry = formatHexExpiry(membership);
+            const ip = formatHexIpThreshold(membership);
+            return (
+              <>
+                <span className="lux-users-membership-top">
+                  <span className="lux-users-membership-points">
+                    <Coins size={13} aria-hidden="true" />
+                    {(membership.granules ?? 0).toLocaleString("zh-CN")} 积分
+                  </span>
+                  <span className={`lux-users-ip-pill${ip.isCustom ? " is-custom" : ""}`} title={`并发 IP 阈值：${ip.label}`}>
+                    {ip.label}
+                  </span>
+                </span>
+                <span className={`lux-users-membership-sub is-${expiry.tone}`}>
+                  {expiry.label}
+                  {(membership.checkin_streak ?? 0) > 0 ? ` · 连签 ${membership.checkin_streak} 天` : ""}
+                </span>
+              </>
+            );
+          })() : (
             <span className="lux-users-membership-sub">—</span>
           )}
         </Link>

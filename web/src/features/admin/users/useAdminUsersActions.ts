@@ -5,8 +5,23 @@ import { api } from "../../../lib/api/client";
 import { queryKeys } from "../../../lib/api/query-keys";
 import type { AdminUser, AdminUserPermissionPreset } from "../../../lib/api/types";
 import type { CreateUserFormState } from "./CreateUserDrawer";
-import { hexAdminUsersQueryKey, resolveUserDisabledState, type HexAdminUserSummary } from "./hex-membership";
-import type { BatchPresetResultState, BatchStatusResultState } from "./UserBatchResultsPanel";
+import {
+  batchAddHexUserExpiry,
+  batchClearHexUserExpiry,
+  batchSetHexUserExpiryDate,
+  batchSetHexUserIpThreshold,
+  batchSetHexUserNeverExpire,
+  hexAdminUsersQueryKey,
+  hexUserGroupsQueryKey,
+  resolveUserDisabledState,
+  type HexAdminUserSummary,
+} from "./hex-membership";
+import type {
+  BatchMembershipResultState,
+  BatchPresetResultState,
+  BatchStatusResultState,
+} from "./UserBatchResultsPanel";
+import type { BatchMembershipActionInput } from "./UserSelectionBar";
 
 type UseAdminUsersActionsOptions = {
   form: CreateUserFormState;
@@ -21,6 +36,8 @@ type UseAdminUsersActionsOptions = {
   setBatchError: Dispatch<SetStateAction<string>>;
   setBatchStatusResults: Dispatch<SetStateAction<BatchStatusResultState | null>>;
   setBatchStatusError: Dispatch<SetStateAction<string>>;
+  setBatchMembershipResults: Dispatch<SetStateAction<BatchMembershipResultState | null>>;
+  setBatchMembershipError: Dispatch<SetStateAction<string>>;
   selectedOnCurrentPage: AdminUser[];
   batchPresetId: string;
   presets: readonly AdminUserPermissionPreset[];
@@ -42,6 +59,8 @@ export function useAdminUsersActions({
   setBatchError,
   setBatchStatusResults,
   setBatchStatusError,
+  setBatchMembershipResults,
+  setBatchMembershipError,
   selectedOnCurrentPage,
   batchPresetId,
   presets,
@@ -57,6 +76,7 @@ export function useAdminUsersActions({
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUserRoot }),
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUserAccessRoot }),
     queryClient.invalidateQueries({ queryKey: hexAdminUsersQueryKey }),
+    queryClient.invalidateQueries({ queryKey: hexUserGroupsQueryKey }),
   ]);
 
   const create = useMutation({
@@ -149,7 +169,47 @@ export function useAdminUsersActions({
     onError: (error) => setBatchStatusError(error.message),
   });
 
-  const batchActionPending = applyBatchPreset.isPending || updateBatchStatus.isPending;
+  const updateBatchMembership = useMutation({
+    mutationFn: async ({
+      userIds,
+      action,
+      userNames,
+    }: {
+      userIds: string[];
+      action: BatchMembershipActionInput;
+      userNames: Record<string, string>;
+      title: string;
+    }) => {
+      if (action.kind === "never_expire") {
+        await batchSetHexUserNeverExpire(userIds);
+        return userIds.map((userId) => ({ userId, userName: userNames[userId] ?? userId, success: true }));
+      }
+      if (action.kind === "clear_expiry") {
+        await batchClearHexUserExpiry(userIds);
+        return userIds.map((userId) => ({ userId, userName: userNames[userId] ?? userId, success: true }));
+      }
+      if (action.kind === "add_days") {
+        await batchAddHexUserExpiry(userIds, action.days);
+        return userIds.map((userId) => ({ userId, userName: userNames[userId] ?? userId, success: true }));
+      }
+      if (action.kind === "set_date") {
+        const results = await batchSetHexUserExpiryDate(userIds, action.date);
+        return results.map((result) => ({ ...result, userName: userNames[result.userId] ?? result.userId }));
+      }
+      const results = await batchSetHexUserIpThreshold(userIds, action.threshold);
+      return results.map((result) => ({ ...result, userName: userNames[result.userId] ?? result.userId }));
+    },
+    onSuccess: (results, variables) => {
+      setBatchMembershipResults({ title: variables.title, results });
+      setBatchMembershipError("");
+      setSelectedUserIds([]);
+      void invalidateUsers();
+    },
+    onError: (error) => setBatchMembershipError(error instanceof Error ? error.message : "批量操作失败"),
+  });
+
+  const batchActionPending =
+    applyBatchPreset.isPending || updateBatchStatus.isPending || updateBatchMembership.isPending;
   const rowActionPending = disableUser.isPending || enableUser.isPending || deleteUser.isPending || restoreUser.isPending || purgeUser.isPending;
   const actionsDisabled = batchActionPending || anyCopyDialogOpen || rowActionPending;
 
@@ -163,6 +223,8 @@ export function useAdminUsersActions({
     setBatchError("");
     setBatchStatusResults(null);
     setBatchStatusError("");
+    setBatchMembershipResults(null);
+    setBatchMembershipError("");
     applyBatchPreset.mutate({
       userIds: targets.map((user) => user.id),
       presetId: preset.id,
@@ -184,9 +246,42 @@ export function useAdminUsersActions({
     setBatchStatusError("");
     setBatchResults(null);
     setBatchError("");
+    setBatchMembershipResults(null);
+    setBatchMembershipError("");
     updateBatchStatus.mutate({
       userIds: targets.map((user) => user.id),
       isDisabled,
+      userNames: Object.fromEntries(targets.map((user) => [user.id, user.displayName || user.usernameNormalized])),
+    });
+  }
+
+  async function confirmBatchMembership(action: BatchMembershipActionInput) {
+    const targets = selectedOnCurrentPage.filter((user) => !currentUserId || user.id !== currentUserId);
+    if (targets.length === 0 || batchActionPending || anyCopyDialogOpen) return;
+    const names = targets.map((user) => user.displayName || user.usernameNormalized).join("、");
+    const actionLabel =
+      action.kind === "never_expire"
+        ? "设为永不过期"
+        : action.kind === "clear_expiry"
+          ? "清除到期时间"
+          : action.kind === "add_days"
+            ? `${action.days > 0 ? `增加 ${action.days}` : `扣减 ${Math.abs(action.days)}`} 天到期时间`
+            : action.kind === "set_date"
+              ? `将到期时间设为 ${action.date}`
+              : action.threshold === 0
+                ? "将并发 IP 阈值恢复为系统默认"
+                : `将并发 IP 阈值设为 ${action.threshold} IP`;
+    if (!(await confirm(`仅对当前页已选的 ${targets.length} 个用户${actionLabel}吗？\n${names}`))) return;
+    setBatchResults(null);
+    setBatchError("");
+    setBatchStatusResults(null);
+    setBatchStatusError("");
+    setBatchMembershipResults(null);
+    setBatchMembershipError("");
+    updateBatchMembership.mutate({
+      userIds: targets.map((user) => user.id),
+      action,
+      title: `批量${actionLabel}结果`,
       userNames: Object.fromEntries(targets.map((user) => [user.id, user.displayName || user.usernameNormalized])),
     });
   }
@@ -255,10 +350,12 @@ export function useAdminUsersActions({
     restoreUser,
     applyBatchPreset,
     updateBatchStatus,
+    updateBatchMembership,
     batchActionPending,
     actionsDisabled,
     confirmBatchPreset,
     confirmBatchUserStatus,
+    confirmBatchMembership,
     confirmDisable,
     confirmEnable,
     confirmDelete,

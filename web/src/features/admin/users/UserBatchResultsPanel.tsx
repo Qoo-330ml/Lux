@@ -11,16 +11,23 @@ export type BatchStatusResultState = {
   results: Array<{ userId: string; userName: string; success: boolean; errorCode: AdminUserStatusBatchErrorCode | null }>;
 };
 
+export type BatchMembershipResultState = {
+  title: string;
+  results: Array<{ userId: string; userName: string; success: boolean; error?: string }>;
+};
+
 export function UserBatchResultsPanel({
   batchResults,
   batchStatusResults,
+  batchMembershipResults,
   onClear,
 }: {
   batchResults: BatchPresetResultState | null;
   batchStatusResults: BatchStatusResultState | null;
+  batchMembershipResults?: BatchMembershipResultState | null;
   onClear: () => void;
 }) {
-  if (!batchResults && !batchStatusResults) return null;
+  if (!batchResults && !batchStatusResults && !batchMembershipResults) return null;
   return (
     <section className="lux-users-card" aria-label="批量结果">
       <div className="lux-users-card-heading">
@@ -31,7 +38,7 @@ export function UserBatchResultsPanel({
         {batchResults ? (
           <div role="status" aria-label="批量应用结果">
             <strong style={{ fontSize: ".8rem" }}>角色预设“{batchResults.presetName}”的应用结果</strong>
-            <ul style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>
+            <ul className="lux-users-selection-results" style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>
               {batchResults.results.map((result) => (
                 <li key={result.userId} className={result.success ? "is-success" : "is-failure"}>
                   {result.userName}：{result.success ? "成功" : batchPermissionPresetErrorMessage(result.errorCode)}
@@ -43,10 +50,22 @@ export function UserBatchResultsPanel({
         {batchStatusResults ? (
           <div role="status" aria-label="批量账号状态结果">
             <strong style={{ fontSize: ".8rem" }}>批量{batchStatusResults.isDisabled ? "禁用" : "启用"}结果</strong>
-            <ul style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>
+            <ul className="lux-users-selection-results" style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>
               {batchStatusResults.results.map((result) => (
                 <li key={result.userId} className={result.success ? "is-success" : "is-failure"}>
                   {result.userName}：{result.success ? "成功" : batchUserStatusErrorMessage(result.errorCode)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {batchMembershipResults ? (
+          <div role="status" aria-label="批量到期与 IP 结果">
+            <strong style={{ fontSize: ".8rem" }}>{batchMembershipResults.title}</strong>
+            <ul className="lux-users-selection-results" style={{ display: "grid", gap: 4, margin: "8px 0 0", padding: 0, listStyle: "none", fontSize: ".76rem" }}>
+              {batchMembershipResults.results.map((result) => (
+                <li key={result.userId} className={result.success ? "is-success" : "is-failure"}>
+                  {result.userName}：{result.success ? "成功" : result.error || "操作失败"}
                 </li>
               ))}
             </ul>
