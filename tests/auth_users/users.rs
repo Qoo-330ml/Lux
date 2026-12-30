@@ -6442,6 +6442,7 @@ async fn admin_access_blacklist_uses_peer_and_complete_trusted_proxy_chain()
     let admin_csrf = cookie_value(login.headers(), "lux_csrf");
     let global_path = format!("{base_url}/api/v1/admin/access-blacklist/global");
 
+    database.set_trust_private_proxies(false).await?;
     let spoofed_xff_rule = client
         .post(&global_path)
         .header(COOKIE, &admin_cookie)
@@ -6759,6 +6760,7 @@ async fn web_login_and_existing_sessions_enforce_ip_blacklists_through_trusted_p
         .await?;
     }
 
+    database.set_trust_private_proxies(false).await?;
     let untrusted_header_login = client
         .post(format!("{base_url}/api/v1/auth/login"))
         .header("X-Forwarded-For", "198.51.100.7")

@@ -77,6 +77,15 @@ pub const PLUGIN_PROXY_BYPASS_FILE: &str = "plugin_proxy_bypass";
 /// want to mount another file.
 pub const PLUGIN_PROXY_BYPASS_ENV: &str = "LUX_PLUGIN_PROXY_BYPASS";
 const MAX_TRUSTED_PROXY_CIDRS: usize = 100;
+pub(crate) const DEFAULT_TRUST_PRIVATE_PROXIES: bool = true;
+pub(crate) const PRIVATE_PROXY_CIDRS: [&str; 6] = [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::1/128",
+    "fc00::/7",
+];
 pub const DEFAULT_LOGIN_BACKGROUND_SOURCE: &str = "STATIC";
 pub const RECENTLY_ADDED_LOGIN_BACKGROUND_SOURCE: &str = "RECENTLY_ADDED";
 pub const LOGIN_BACKGROUND_PLUGIN_SOURCE_PREFIX: &str = "PLUGIN:";
@@ -347,6 +356,7 @@ pub(crate) struct AdminSettingsSnapshot {
     pub(crate) force_admin_library_order: bool,
     pub(crate) user_deletion_grace_days: i64,
     pub(crate) user_activity_retention_days: i64,
+    pub(crate) trust_private_proxies: bool,
     pub(crate) trusted_proxy_cidrs: Vec<String>,
     pub(crate) new_user_permissions: NewUserPermissions,
     pub(crate) login_background_source: String,
@@ -376,6 +386,7 @@ pub(crate) struct AdminSettingsUpdate {
     pub(crate) force_admin_library_order: Option<bool>,
     pub(crate) user_deletion_grace_days: Option<i64>,
     pub(crate) user_activity_retention_days: Option<i64>,
+    pub(crate) trust_private_proxies: Option<bool>,
     pub(crate) trusted_proxy_cidrs: Option<Vec<String>>,
     pub(crate) new_user_permissions: Option<NewUserPermissions>,
     pub(crate) login_background_source: Option<String>,
@@ -410,6 +421,7 @@ struct StoredAdminSettings {
     force_admin_library_order: bool,
     user_deletion_grace_days: i64,
     user_activity_retention_days: i64,
+    trust_private_proxies: bool,
     trusted_proxy_cidrs: Vec<String>,
     new_user_permissions: NewUserPermissions,
     login_background_source: String,
@@ -417,13 +429,14 @@ struct StoredAdminSettings {
     transcoding: TranscodingSettings,
 }
 
-const ADMIN_SETTINGS_KEYS: [&str; 12] = [
+const ADMIN_SETTINGS_KEYS: [&str; 13] = [
     "resume_played_percent",
     "resume_min_ticks",
     "media_strategy",
     "force_admin_library_order",
     "user_deletion_grace_days",
     "user_activity_retention_days",
+    "trust_private_proxies",
     "trusted_proxy_cidrs",
     "new_user_permissions",
     "login_background_source",
@@ -450,6 +463,7 @@ pub(crate) async fn read_admin_settings(
         force_admin_library_order: stored.force_admin_library_order,
         user_deletion_grace_days: stored.user_deletion_grace_days,
         user_activity_retention_days: stored.user_activity_retention_days,
+        trust_private_proxies: stored.trust_private_proxies,
         trusted_proxy_cidrs: stored.trusted_proxy_cidrs,
         new_user_permissions: stored.new_user_permissions,
         login_background_source: stored.login_background_source,
@@ -530,6 +544,9 @@ pub(crate) async fn update_admin_settings(
     if !(1..=3_650).contains(&user_activity_retention_days) {
         return Err(AdminSettingsError::InvalidUserActivityRetentionDays);
     }
+    let trust_private_proxies = update
+        .trust_private_proxies
+        .unwrap_or(current.trust_private_proxies);
     let trusted_proxy_cidrs = match update.trusted_proxy_cidrs {
         Some(values) => normalize_trusted_proxy_cidrs(values)?,
         None => current.trusted_proxy_cidrs,
@@ -611,6 +628,7 @@ pub(crate) async fn update_admin_settings(
             force_admin_library_order,
             user_deletion_grace_days,
             user_activity_retention_days,
+            trust_private_proxies,
             trusted_proxy_cidrs_json: &trusted_proxy_cidrs_json,
             new_user_permissions_json: &new_user_permissions_json,
             login_background_source: &login_background_source,
@@ -636,6 +654,7 @@ pub(crate) async fn update_admin_settings(
         force_admin_library_order,
         user_deletion_grace_days,
         user_activity_retention_days,
+        trust_private_proxies,
         trusted_proxy_cidrs,
         new_user_permissions,
         login_background_source,
@@ -683,6 +702,8 @@ fn parse_stored_admin_settings(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|days| (1..=3_650).contains(days))
         .unwrap_or(7);
+    let trust_private_proxies =
+        parse_trust_private_proxies(values.get("trust_private_proxies").map(String::as_str))?;
     let trusted_proxy_cidrs = match values.get("trusted_proxy_cidrs") {
         Some(stored) => {
             let parsed = serde_json::from_str::<Vec<String>>(stored).map_err(|_| ())?;
@@ -736,12 +757,27 @@ fn parse_stored_admin_settings(
         force_admin_library_order,
         user_deletion_grace_days,
         user_activity_retention_days,
+        trust_private_proxies,
         trusted_proxy_cidrs,
         new_user_permissions,
         login_background_source,
         media_strategy,
         transcoding,
     })
+}
+
+fn parse_trust_private_proxies(raw: Option<&str>) -> Result<bool, ()> {
+    match raw.map(str::trim) {
+        None => Ok(DEFAULT_TRUST_PRIVATE_PROXIES),
+        Some("1") | Some("true") => Ok(true),
+        Some("0") | Some("false") => Ok(false),
+        Some(_) => Err(()),
+    }
+}
+
+pub(crate) async fn read_trust_private_proxies(database: &Database) -> Result<bool, ()> {
+    let stored = database.trust_private_proxies_raw().await.map_err(|_| ())?;
+    parse_trust_private_proxies(stored.as_deref())
 }
 
 pub(crate) async fn read_trusted_proxy_cidrs(database: &Database) -> Result<Vec<String>, ()> {
@@ -751,6 +787,41 @@ pub(crate) async fn read_trusted_proxy_cidrs(database: &Database) -> Result<Vec<
     };
     let values = serde_json::from_str::<Vec<String>>(&stored).map_err(|_| ())?;
     normalize_trusted_proxy_cidrs(values).map_err(|_| ())
+}
+
+pub(crate) async fn read_effective_trusted_proxy_cidrs(
+    database: &Database,
+) -> Result<Vec<String>, ()> {
+    let values = database
+        .list_server_settings(&["trust_private_proxies", "trusted_proxy_cidrs"])
+        .await
+        .map_err(|_| ())?;
+    let trust_private_proxies =
+        parse_trust_private_proxies(values.get("trust_private_proxies").map(String::as_str))?;
+    let custom_cidrs = match values.get("trusted_proxy_cidrs") {
+        Some(stored) => {
+            let parsed = serde_json::from_str::<Vec<String>>(stored).map_err(|_| ())?;
+            normalize_trusted_proxy_cidrs(parsed).map_err(|_| ())?
+        }
+        None => Vec::new(),
+    };
+    let mut effective = Vec::with_capacity(
+        custom_cidrs.len()
+            + if trust_private_proxies {
+                PRIVATE_PROXY_CIDRS.len()
+            } else {
+                0
+            },
+    );
+    if trust_private_proxies {
+        effective.extend(PRIVATE_PROXY_CIDRS.iter().map(|cidr| (*cidr).to_owned()));
+    }
+    for cidr in custom_cidrs {
+        if !effective.iter().any(|existing| existing == &cidr) {
+            effective.push(cidr);
+        }
+    }
+    Ok(effective)
 }
 
 fn normalize_trusted_proxy_cidrs(values: Vec<String>) -> Result<Vec<String>, AdminSettingsError> {
@@ -1106,6 +1177,7 @@ pub(crate) struct AdminSettingsWrite<'a> {
     pub(crate) force_admin_library_order: bool,
     pub(crate) user_deletion_grace_days: i64,
     pub(crate) user_activity_retention_days: i64,
+    pub(crate) trust_private_proxies: bool,
     pub(crate) trusted_proxy_cidrs_json: &'a str,
     pub(crate) new_user_permissions_json: &'a str,
     pub(crate) login_background_source: &'a str,
@@ -1136,6 +1208,10 @@ pub(crate) async fn write_admin_settings(
         .map_err(|_| ())?;
     database
         .set_user_activity_retention_days(settings.user_activity_retention_days)
+        .await
+        .map_err(|_| ())?;
+    database
+        .set_trust_private_proxies(settings.trust_private_proxies)
         .await
         .map_err(|_| ())?;
     database

@@ -195,6 +195,7 @@ async fn admin_dashboard_returns_server_playback_and_activity_data()
         initial_settings["newUserPermissions"]["maxSimultaneousPlaybacks"],
         2
     );
+    assert_eq!(initial_settings["trustPrivateProxies"], json!(true));
     assert_eq!(initial_settings["trustedProxyCidrs"], json!([]));
 
     let missing_csrf_proxy_update = client
@@ -220,6 +221,7 @@ async fn admin_dashboard_returns_server_playback_and_activity_data()
     assert_eq!(trusted_proxy_update.status(), reqwest::StatusCode::OK);
     let trusted_proxy_body: Value = trusted_proxy_update.json().await?;
     let canonical_trusted_proxies = json!(["10.0.0.0/8", "2001:db8::/32"]);
+    assert_eq!(trusted_proxy_body["trustPrivateProxies"], json!(true));
     assert_eq!(
         trusted_proxy_body["trustedProxyCidrs"],
         canonical_trusted_proxies
@@ -409,11 +411,15 @@ async fn admin_dashboard_returns_server_playback_and_activity_data()
         .patch(format!("{base_url}/api/v1/admin/settings"))
         .header(COOKIE, &cookies)
         .header("X-CSRF-Token", &csrf_cookie)
-        .json(&json!({ "trustedProxyCidrs": [] }))
+        .json(&json!({ "trustPrivateProxies": false, "trustedProxyCidrs": [] }))
         .send()
         .await?;
     assert_eq!(cleared_trusted_proxies.status(), reqwest::StatusCode::OK);
     let cleared_trusted_proxy_body: Value = cleared_trusted_proxies.json().await?;
+    assert_eq!(
+        cleared_trusted_proxy_body["trustPrivateProxies"],
+        json!(false)
+    );
     assert_eq!(cleared_trusted_proxy_body["trustedProxyCidrs"], json!([]));
 
     for invalid_days in [0, 3_651] {
@@ -554,8 +560,9 @@ async fn admin_dashboard_returns_server_playback_and_activity_data()
     assert_eq!(body["nowPlaying"][0]["output"]["videoBitrate"], 1_000_000);
     assert_eq!(body["nowPlaying"][0]["output"]["audioBitrate"], 192_000);
     assert_eq!(body["nowPlaying"][0]["output"]["container"], "ts");
-    // Trusted proxies were cleared above, so the raw X-Forwarded-For header must be ignored.
-    assert_eq!(body["nowPlaying"][0]["remoteIp"], "127.0.0.1");
+    // Playback started before `trustPrivateProxies` was disabled, so loopback forwarding was
+    // honoured by default; logins after disabling it fall back to `127.0.0.1`.
+    assert_eq!(body["nowPlaying"][0]["remoteIp"], "203.0.113.10");
     assert!(body["nowPlaying"][0]["remoteIpLocation"].is_null());
     let events = body["activity"].as_array().ok_or("missing activity")?;
     assert!(
@@ -589,8 +596,8 @@ async fn admin_dashboard_returns_server_playback_and_activity_data()
         .iter()
         .find(|event| event["eventType"] == "PLAYBACK_STARTED")
         .ok_or("missing playback activity")?;
-    assert_eq!(playback_activity["remoteIp"], "127.0.0.1");
-    assert_eq!(playback_activity["metadata"]["remoteIp"], "127.0.0.1");
+    assert_eq!(playback_activity["remoteIp"], "203.0.113.10");
+    assert_eq!(playback_activity["metadata"]["remoteIp"], "203.0.113.10");
     assert_eq!(playback_activity["targetSeriesTitle"], "九门");
     assert_eq!(playback_activity["targetSeasonNumber"], 1);
     assert_eq!(playback_activity["targetSeriesSeasonCount"], 2);

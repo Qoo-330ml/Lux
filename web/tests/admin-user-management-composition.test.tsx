@@ -107,16 +107,24 @@ describe("admin user management page composition", () => {
     expect(container.querySelectorAll("#lux-admin-mail-settings-title, #lux-admin-mail-credentials-title, #lux-admin-mail-connection-title")).toHaveLength(3);
   });
 
-  it("edits and saves trusted proxy CIDRs from the blocklist settings section", async () => {
+  it("edits and saves trusted proxy CIDRs and toggles trustPrivateProxies from the blocklist settings section", async () => {
     mockSettingsApis();
     vi.spyOn(api, "adminSettings").mockResolvedValue({
       ...makeAdminSettings(),
+      trustPrivateProxies: true,
       trustedProxyCidrs: ["192.168.1.1/32"],
     });
-    const update = vi.spyOn(api, "updateAdminSettings").mockResolvedValue({
-      ...makeAdminSettings(),
-      trustedProxyCidrs: ["10.0.0.1/32", "192.168.10.0/24"],
-    });
+    const update = vi.spyOn(api, "updateAdminSettings")
+      .mockResolvedValueOnce({
+        ...makeAdminSettings(),
+        trustPrivateProxies: false,
+        trustedProxyCidrs: ["192.168.1.1/32"],
+      })
+      .mockResolvedValueOnce({
+        ...makeAdminSettings(),
+        trustPrivateProxies: false,
+        trustedProxyCidrs: ["10.0.0.1/32", "192.168.10.0/24"],
+      });
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -136,6 +144,15 @@ describe("admin user management page composition", () => {
       });
     });
 
+    const toggle = container.querySelector<HTMLInputElement>("input[role='switch'][aria-label='信任私网前置反代']")!;
+    expect(toggle.checked).toBe(true);
+    await act(async () => {
+      toggle.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(update).toHaveBeenNthCalledWith(1, { trustPrivateProxies: false });
+    expect(container.textContent).toContain("已关闭信任私网前置反代");
+
     const textarea = container.querySelector<HTMLTextAreaElement>("textarea[aria-label='可信代理 IP 或 CIDR 列表']")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
@@ -151,7 +168,7 @@ describe("admin user management page composition", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    expect(update).toHaveBeenCalledWith({
+    expect(update).toHaveBeenNthCalledWith(2, {
       trustedProxyCidrs: ["10.0.0.1/32", "192.168.10.0/24"],
     });
     expect(container.textContent).toContain("已保存 2 条可信代理规则，并已全局生效");

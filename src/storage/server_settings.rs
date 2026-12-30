@@ -165,6 +165,38 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn trust_private_proxies_raw(&self) -> Result<Option<String>, StorageError> {
+        self.query_scalar(
+            "SELECT value FROM server_settings
+             WHERE key = 'trust_private_proxies'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
+    }
+
+    /// Stores whether private/loopback reverse proxies (`127.0.0.0/8`, `10.0.0.0/8`,
+    /// `172.16.0.0/12`, `192.168.0.0/16`, `::1/128`, `fc00::/7`) are trusted by default.
+    ///
+    /// Invalidates the access-IP resolver cache after commit in the same way as
+    /// [`Self::set_trusted_proxy_cidrs_json`].
+    pub async fn set_trust_private_proxies(&self, enabled: bool) -> Result<(), StorageError> {
+        self.query(
+            "INSERT INTO server_settings (key, value)
+             VALUES ('trust_private_proxies', ?)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value, updated_at = unixepoch()",
+        )
+        .bind(if enabled { "1" } else { "0" })
+        .execute(&self.pool)
+        .await
+        .map_err(self.sqlx_err())?;
+        self.access_changes.invalidate_trusted_proxy_cidrs();
+        self.server_settings_cache
+            .invalidate_key("trust_private_proxies");
+        Ok(())
+    }
+
     pub(crate) async fn new_user_permissions_json(&self) -> Result<Option<String>, StorageError> {
         self.query_scalar(
             "SELECT value FROM server_settings
@@ -306,7 +338,10 @@ impl Database {
         self.cached_hot_server_setting("public_base_url").await
     }
 
-    pub(crate) async fn set_public_base_url(&self, value: Option<&str>) -> Result<(), StorageError> {
+    pub(crate) async fn set_public_base_url(
+        &self,
+        value: Option<&str>,
+    ) -> Result<(), StorageError> {
         match value.map(str::trim).filter(|v| !v.is_empty()) {
             Some(url) => {
                 self.query(

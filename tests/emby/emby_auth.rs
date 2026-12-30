@@ -1265,8 +1265,9 @@ async fn emby_authenticated_access_refreshes_device_activity()
     assert!(refreshed_device.1 > 1);
     assert_eq!(refreshed_device.2.as_deref(), Some("203.0.113.11"));
 
-    // Once the proxy allowlist is gone the forwarded header must not be believed: the recorded
-    // address has to fall back to the connection peer.
+    // Once both private-proxy trust and the custom allowlist are off, the forwarded header must
+    // not be believed: the recorded address has to fall back to the connection peer.
+    database.set_trust_private_proxies(false).await?;
     database.set_trusted_proxy_cidrs_json("[]").await?;
     let untrusted_forward = client
         .post(format!("http://{address}/Users/AuthenticateByName"))
@@ -2040,6 +2041,7 @@ async fn emby_login_and_existing_tokens_enforce_ip_blacklists_through_trusted_pr
     .execute(database.pool())
     .await?;
 
+    database.set_trust_private_proxies(false).await?;
     let untrusted_xff = login("198.51.100.7").send().await?;
     assert_eq!(untrusted_xff.status(), reqwest::StatusCode::OK);
     let untrusted_token = untrusted_xff.json::<serde_json::Value>().await?["AccessToken"]
