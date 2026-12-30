@@ -198,7 +198,7 @@ pub(in super::super) async fn emby_playing(
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
-    handle_emby_playback_event(headers, query, state, request, "PLAYING").await
+    handle_emby_playback_event(headers, query, state, request, "PLAYING", false).await
 }
 
 pub(in super::super) async fn emby_playing_progress(
@@ -216,7 +216,7 @@ pub(in super::super) async fn emby_playing_progress(
     } else {
         "PLAYING"
     };
-    handle_emby_playback_event(headers, query, state, request, state_name).await
+    handle_emby_playback_event(headers, query, state, request, state_name, true).await
 }
 
 pub(in super::super) async fn emby_playing_stopped(
@@ -229,7 +229,7 @@ pub(in super::super) async fn emby_playing_stopped(
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
-    handle_emby_playback_event(headers, query, state, request, "STOPPED").await
+    handle_emby_playback_event(headers, query, state, request, "STOPPED", false).await
 }
 
 pub(in super::super) async fn handle_emby_playback_event(
@@ -238,6 +238,7 @@ pub(in super::super) async fn handle_emby_playback_event(
     state: ReadyAppState,
     request: PlaybackEventRequest,
     state_name: &'static str,
+    is_progress_callback: bool,
 ) -> Response {
     let user = match require_emby_user(&headers, &state, query.api_key.as_deref()).await {
         Ok(user) => user,
@@ -834,6 +835,12 @@ pub(in super::super) async fn handle_emby_playback_event(
                 } else {
                     None
                 };
+                let hex_state = emby_hexgate_playback_state(
+                    state_name,
+                    is_progress_callback,
+                    previous_session.as_ref(),
+                    &internal_item_id,
+                );
                 crate::application::hexgate_bridges::record_lux_playback_event_to_hexgate(
                     hexgate,
                     &user.id.to_string(),
@@ -841,7 +848,7 @@ pub(in super::super) async fn handle_emby_playback_event(
                     &play_session_id,
                     activity_remote_ip.unwrap_or(""),
                     client_user_agent(&headers).unwrap_or(""),
-                    state_name,
+                    hex_state,
                     request.position_ticks,
                     external_url.as_deref(),
                 )
@@ -871,6 +878,31 @@ pub(in super::super) async fn handle_emby_playback_event(
             );
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
+    }
+}
+
+/// Maps an Emby playback callback state to the Hexgate bridge lifecycle state.
+///
+/// Continuing playback of the same item (periodic `/Sessions/Playing/Progress` heartbeats, seeks,
+/// unpauses, or duplicate `/Sessions/Playing` starts on an already-playing session) maps to
+/// `"PROGRESS"` so Hexgate renews the 8-second lease without duplicating `playback_stats` rows or
+/// re-triggering next-episode preheating.
+pub(super) fn emby_hexgate_playback_state(
+    state_name: &'static str,
+    is_progress_callback: bool,
+    previous_session: Option<&StoredPlaybackSession>,
+    item_id: &str,
+) -> &'static str {
+    if state_name != "PLAYING" {
+        return state_name;
+    }
+    let continuing_same_item = previous_session.is_some_and(|session| {
+        session.item_id == item_id && (is_progress_callback || session.state == "PLAYING")
+    });
+    if continuing_same_item {
+        "PROGRESS"
+    } else {
+        "PLAYING"
     }
 }
 
@@ -2248,5 +2280,76 @@ mod notification_context_tests {
             true,
             start + Duration::from_secs(1),
         ));
+    }
+
+    #[test]
+    fn emby_hexgate_playback_state_maps_progress_and_duplicate_starts_to_progress() {
+        use super::emby_hexgate_playback_state;
+        use crate::storage::StoredPlaybackSession;
+
+        let playing_session = StoredPlaybackSession {
+            id: "sess-1".to_owned(),
+            user_id: "u1".to_owned(),
+            item_id: "ep-21".to_owned(),
+            media_source_id: Some("src-21".to_owned()),
+            play_session_id: "ps-1".to_owned(),
+            device_id: "dev-1".to_owned(),
+            client: Some("SenPlayer".to_owned()),
+            device_name: None,
+            client_version: None,
+            device_type: None,
+            remote_ip: Some("203.0.113.10".to_owned()),
+            state: "PLAYING".to_owned(),
+            position_ticks: 60_000_000,
+            duration_ticks: Some(27_000_000_000),
+            is_paused: false,
+            started_at: 100,
+            last_event_at: 120,
+        };
+        let paused_session = StoredPlaybackSession {
+            state: "PAUSED".to_owned(),
+            is_paused: true,
+            ..playing_session.clone()
+        };
+
+        // Initial /Sessions/Playing with no stored session starts playback ("PLAYING").
+        assert_eq!(
+            emby_hexgate_playback_state("PLAYING", false, None, "ep-21"),
+            "PLAYING"
+        );
+        // Periodic /Sessions/Playing/Progress heartbeat and seek callbacks map to "PROGRESS".
+        assert_eq!(
+            emby_hexgate_playback_state("PLAYING", true, Some(&playing_session), "ep-21"),
+            "PROGRESS"
+        );
+        // Resuming from PAUSED via /Sessions/Playing/Progress on the same item maps to "PROGRESS".
+        assert_eq!(
+            emby_hexgate_playback_state("PLAYING", true, Some(&paused_session), "ep-21"),
+            "PROGRESS"
+        );
+        // Duplicate /Sessions/Playing on an already-playing session for the same item maps to "PROGRESS".
+        assert_eq!(
+            emby_hexgate_playback_state("PLAYING", false, Some(&playing_session), "ep-21"),
+            "PROGRESS"
+        );
+        // Client sending /Sessions/Playing/Progress without an earlier /Playing still fires once.
+        assert_eq!(
+            emby_hexgate_playback_state("PLAYING", true, None, "ep-21"),
+            "PLAYING"
+        );
+        // Switching to a different episode on the same play_session_id starts a new episode ("PLAYING").
+        assert_eq!(
+            emby_hexgate_playback_state("PLAYING", true, Some(&playing_session), "ep-22"),
+            "PLAYING"
+        );
+        // Pause and stop states pass through unchanged.
+        assert_eq!(
+            emby_hexgate_playback_state("PAUSED", true, Some(&playing_session), "ep-21"),
+            "PAUSED"
+        );
+        assert_eq!(
+            emby_hexgate_playback_state("STOPPED", false, Some(&playing_session), "ep-21"),
+            "STOPPED"
+        );
     }
 }

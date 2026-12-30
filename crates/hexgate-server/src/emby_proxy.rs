@@ -32,6 +32,7 @@ use futures_util::{SinkExt, StreamExt};
 use hexgate_core::config::EmbyAdditionalServerConfig;
 use hexgate_core::{HexgateConfig, StreamRequest};
 use hexgate_db::{ApiRequestLogEntry, PlaybackStatEvent};
+use hexgate_core::budget::RequestPriority;
 use hexgate_p115::PlaybackRouteContext;
 use hexgate_services::{
     inject_emby_chapters, normalize_imdb_id, EmbyItemDetail, MediaSegmentBackfillWorker,
@@ -55,8 +56,9 @@ use crate::auth::{
 use crate::redirect302::{
     build_content_disposition, compute_source_key, expired_notice_stream_response,
     extract_user_agent, fetch_emby_user_group_ids, ip_matches_trusted_proxies,
-    is_expired_notice_enabled, resolve_source_with_context, serve_resolved_playback,
-    should_proxy_stream, OptionalPeerIp,
+    is_expired_notice_enabled, resolve_source_with_context,
+    resolve_source_with_context_and_priority, serve_resolved_playback, should_proxy_stream,
+    OptionalPeerIp,
 };
 use crate::state::{effective_emby_detail_preheat_debounce_ms, AppState};
 
@@ -2709,7 +2711,16 @@ fn spawn_background_preheat(
             ParsedCloudSource::PickCode { storage, pick_code } => (storage, String::new(), Some(pick_code)),
             ParsedCloudSource::StoragePath { storage, path } => (storage, path, None),
         };
-        let _ = resolve_source_with_context(&state, &stor, &path_s, pc_opt, &route_ctx, false).await;
+        let _ = resolve_source_with_context_and_priority(
+            &state,
+            &stor,
+            &path_s,
+            pc_opt,
+            &route_ctx,
+            false,
+            RequestPriority::Background,
+        )
+        .await;
         state.services.playbackstate.finish_detail_preheat(&sf_key);
     });
 }
@@ -2783,7 +2794,13 @@ fn schedule_detail_preheat(
                 let groups = route_ctx.group_ids();
                 let _ = st
                     .pool115
-                    .resolve_download_with_groups(&req, &route_ctx, &groups, false)
+                    .resolve_download_with_groups_and_priority(
+                        &req,
+                        &route_ctx,
+                        &groups,
+                        false,
+                        RequestPriority::Background,
+                    )
                     .await;
             } else {
                 spawn_background_preheat(st, scoped_iid_bg, src, route_ctx);

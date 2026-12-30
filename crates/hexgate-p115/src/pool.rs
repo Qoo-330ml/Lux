@@ -332,7 +332,9 @@ struct PoolEntry {
     account_key: String,
     cookie_fingerprint: String,
     driver: Arc<Driver115>,
-    last_playback_at: RwLock<Option<Instant>>,
+    /// Active 8-second foreground playback leases keyed by `sticky_key` so same-user bursts stay
+    /// sticky to their cached account while concurrent other users still spread across idle accounts.
+    active_playbacks: RwLock<HashMap<String, Instant>>,
     runtime_disabled_until: RwLock<Option<Instant>>,
     permanently_disabled: AtomicBool,
     disabled_reason: RwLock<Option<String>>,
@@ -1196,7 +1198,7 @@ impl Pool115 {
                 account_key,
                 cookie_fingerprint: fp,
                 driver: Arc::new(driver),
-                last_playback_at: RwLock::new(None),
+                active_playbacks: RwLock::new(HashMap::new()),
                 runtime_disabled_until: RwLock::new(None),
                 permanently_disabled: AtomicBool::new(false),
                 disabled_reason: RwLock::new(None),
@@ -1387,7 +1389,7 @@ impl Pool115 {
                 account_key,
                 cookie_fingerprint: fp,
                 driver: Arc::new(driver),
-                last_playback_at: RwLock::new(None),
+                active_playbacks: RwLock::new(HashMap::new()),
                 runtime_disabled_until: RwLock::new(None),
                 permanently_disabled: AtomicBool::new(false),
                 disabled_reason: RwLock::new(None),
@@ -1528,7 +1530,7 @@ impl Pool115 {
                 account_key,
                 cookie_fingerprint: fp,
                 driver: Arc::new(driver),
-                last_playback_at: RwLock::new(None),
+                active_playbacks: RwLock::new(HashMap::new()),
                 runtime_disabled_until: RwLock::new(None),
                 permanently_disabled: AtomicBool::new(false),
                 disabled_reason: RwLock::new(None),
@@ -2256,13 +2258,14 @@ impl Pool115 {
             (tier1, tier2, tier3a, tier3b)
         };
 
+        let sticky_key = route_ctx.sticky_key(fallback_client_ip);
         let sort_idle_first = |mut list: Vec<GuestAccountSpec>| -> Vec<GuestAccountSpec> {
             list.retain(&is_healthy_guest);
             if list.len() > 1 {
                 list.sort_by_key(|g| {
                     entry_map
                         .get(&g.name)
-                        .is_some_and(|e| is_actively_playing(e, now_inst))
+                        .is_some_and(|e| is_actively_playing_by_other(e, now_inst, &sticky_key))
                 });
             }
             list
@@ -2275,7 +2278,6 @@ impl Pool115 {
 
         // Apply sticky assignment on Tier 3b general shared guest pool keyed by Emby user key
         // (falling back to client_ip only when no Emby user identity is supplied).
-        let sticky_key = route_ctx.sticky_key(fallback_client_ip);
         if t3b_ready.len() > 1 && !sticky_key.is_empty() {
             let guest_sticky_key = format!("guest:{sticky_key}");
             let sticky_ttl = *self.sticky_ttl.read();
@@ -2286,15 +2288,15 @@ impl Pool115 {
                         .iter()
                         .position(|g| g.name.eq_ignore_ascii_case(&binding.account_name))
                     {
-                        let busy = entry_map
-                            .get(&t3b_ready[pos].name)
-                            .is_some_and(|e| is_actively_playing(e, now_inst));
+                        let busy = entry_map.get(&t3b_ready[pos].name).is_some_and(|e| {
+                            is_actively_playing_by_other(e, now_inst, &sticky_key)
+                        });
                         if !busy {
                             sticky_pos = Some(pos);
                         } else if let Some(idle_pos) = t3b_ready.iter().position(|g| {
-                            !entry_map
-                                .get(&g.name)
-                                .is_some_and(|e| is_actively_playing(e, now_inst))
+                            !entry_map.get(&g.name).is_some_and(|e| {
+                                is_actively_playing_by_other(e, now_inst, &sticky_key)
+                            })
                         }) {
                             sticky_pos = Some(idle_pos);
                         } else {
@@ -2452,12 +2454,12 @@ impl Pool115 {
                     .position(|e| e.name.eq_ignore_ascii_case(&binding.account_name))
                 {
                     let candidate = &pool[pos];
-                    if !is_actively_playing(candidate, now) {
+                    if !is_actively_playing_by_other(candidate, now, sticky_key) {
                         preferred_idx = Some(pos);
                     } else if let Some((idle_idx, _)) = pool
                         .iter()
                         .enumerate()
-                        .find(|(_, e)| !is_actively_playing(e, now))
+                        .find(|(_, e)| !is_actively_playing_by_other(e, now, sticky_key))
                     {
                         preferred_idx = Some(idle_idx);
                     } else {
@@ -2535,10 +2537,30 @@ impl Pool115 {
         group_ids: &[String],
         force_refresh: bool,
     ) -> Result<StreamResolution> {
+        self.resolve_download_with_groups_and_priority(
+            req,
+            route_ctx,
+            group_ids,
+            force_refresh,
+            RequestPriority::Foreground,
+        )
+        .await
+    }
+
+    /// Resolve a 115 PickCode merging multiple Emby group memberships with explicit
+    /// `RequestPriority` (`Background` skips foreground playback leases and CoPlay cloning).
+    pub async fn resolve_download_with_groups_and_priority(
+        &self,
+        req: &StreamRequest,
+        route_ctx: &PlaybackRouteContext,
+        group_ids: &[String],
+        force_refresh: bool,
+        priority: RequestPriority,
+    ) -> Result<StreamResolution> {
         let merged_ctx = route_ctx.with_groups(group_ids);
         let mut eff_req = req.clone();
         eff_req.force_refresh = req.force_refresh || force_refresh;
-        self.resolve_download_with_context(&eff_req, &merged_ctx)
+        self.resolve_download_with_context_and_options(&eff_req, &merged_ctx, priority, true)
             .await
     }
 
@@ -2642,14 +2664,16 @@ impl Pool115 {
                         .await
                     {
                         Ok(tr) => {
-                            self.instant_transfer.mark_account_playing(&tr.account_name);
-                            if let Some(entry) = self
-                                .entries
-                                .read()
-                                .iter()
-                                .find(|e| e.name.eq_ignore_ascii_case(&tr.account_name))
-                            {
-                                *entry.last_playback_at.write() = Some(Instant::now());
+                            if priority == RequestPriority::Foreground {
+                                self.instant_transfer.mark_account_playing(&tr.account_name);
+                                if let Some(entry) = self
+                                    .entries
+                                    .read()
+                                    .iter()
+                                    .find(|e| e.name.eq_ignore_ascii_case(&tr.account_name))
+                                {
+                                    record_playback_lease(entry, &sticky_key, Instant::now());
+                                }
                             }
                             match primary_tier {
                                 Some(PlaybackRouteDecision::GuestTier1UserBound) => {
@@ -2788,7 +2812,9 @@ impl Pool115 {
                     self.routing_counters
                         .last_issued_protection_hits
                         .fetch_add(1, Ordering::Relaxed);
-                    *entry.last_playback_at.write() = Some(now_inst);
+                    if priority == RequestPriority::Foreground {
+                        record_playback_lease(entry, &sticky_key, now_inst);
+                    }
                     if is_debug_115_enabled() {
                         record_debug_115_event(Debug115Event::new(
                             "pool",
@@ -2818,7 +2844,9 @@ impl Pool115 {
                 self.routing_counters
                     .url_cache_hits
                     .fetch_add(1, Ordering::Relaxed);
-                *entry.last_playback_at.write() = Some(now_inst);
+                if priority == RequestPriority::Foreground {
+                    record_playback_lease(entry, &sticky_key, now_inst);
+                }
 
                 // Stale-While-Revalidate: within final ~15% TTL window, return cached URL
                 // immediately while spawning a singleflight-deduplicated background refresh.
@@ -2835,6 +2863,7 @@ impl Pool115 {
                             effective_pick_code.clone(),
                             norm_ua.clone(),
                             coplay_trace.clone(),
+                            sticky_key.clone(),
                             RequestPriority::Background,
                             false,
                             true,
@@ -2852,6 +2881,7 @@ impl Pool115 {
                 effective_pick_code.clone(),
                 norm_ua.clone(),
                 coplay_trace.clone(),
+                sticky_key.clone(),
                 priority,
                 req.force_refresh,
                 false,
@@ -2903,6 +2933,7 @@ impl Pool115 {
         eff_pc: String,
         ua_clone: String,
         trace_clone: Option<String>,
+        sticky_key: String,
         priority: RequestPriority,
         force_refresh: bool,
         is_swr: bool,
@@ -3090,7 +3121,9 @@ impl Pool115 {
                                 },
                             );
                             swr_last_triggered.remove(&cache_key_clone);
-                            *entry_clone.last_playback_at.write() = Some(Instant::now());
+                            if priority == RequestPriority::Foreground && !is_swr {
+                                record_playback_lease(&entry_clone, &sticky_key, Instant::now());
+                            }
                             let _ = tx.send(Ok(resolution));
                         }
                         Ok(Err(err)) => {
@@ -3384,6 +3417,21 @@ impl Pool115 {
         req: &StreamRequest,
         route_ctx: &PlaybackRouteContext,
     ) -> Result<(StreamResolution, Option<VfsFile>)> {
+        self.resolve_path_stream_with_context_and_priority(
+            req,
+            route_ctx,
+            RequestPriority::Foreground,
+        )
+        .await
+    }
+
+    /// Path-based 115 stream resolution with explicit `RequestPriority`.
+    pub async fn resolve_path_stream_with_context_and_priority(
+        &self,
+        req: &StreamRequest,
+        route_ctx: &PlaybackRouteContext,
+        priority: RequestPriority,
+    ) -> Result<(StreamResolution, Option<VfsFile>)> {
         let norm_path = normalize_cloud_path(&req.path);
         if norm_path == "/" || norm_path.is_empty() {
             return Err(HexError::InvalidInput("empty 115 path".into()));
@@ -3443,7 +3491,7 @@ impl Pool115 {
                 force_refresh: req.force_refresh,
             };
             let res = self
-                .resolve_download_with_context(&stream_req, route_ctx)
+                .resolve_download_with_context_and_options(&stream_req, route_ctx, priority, true)
                 .await?;
             return Ok((res, Some(file)));
         }
@@ -3490,7 +3538,7 @@ impl Pool115 {
                         SINGLEFLIGHT_TIMEOUT,
                         entry_clone
                             .driver
-                            .get_file_by_path_with_priority(&path_clone, RequestPriority::Foreground),
+                            .get_file_by_path_with_priority(&path_clone, priority),
                     )
                     .await;
                     match outcome {
@@ -3550,7 +3598,7 @@ impl Pool115 {
             force_refresh: req.force_refresh,
         };
         let res = self
-            .resolve_download_with_context(&stream_req, route_ctx)
+            .resolve_download_with_context_and_options(&stream_req, route_ctx, priority, true)
             .await?;
         Ok((res, Some(file)))
     }
@@ -3761,11 +3809,27 @@ fn cookie_fingerprint(cookie: &str) -> String {
     hex::encode(Sha256::digest(cookie.trim().as_bytes()))
 }
 
+fn record_playback_lease(entry: &PoolEntry, sticky_key: &str, now: Instant) {
+    let mut leases = entry.active_playbacks.write();
+    leases.retain(|_, ts| now.saturating_duration_since(*ts) < PLAYBACK_LEASE_TTL);
+    leases.insert(sticky_key.to_owned(), now);
+}
+
 fn is_actively_playing(entry: &PoolEntry, now: Instant) -> bool {
     entry
-        .last_playback_at
+        .active_playbacks
         .read()
-        .is_some_and(|t| now.saturating_duration_since(t) < PLAYBACK_LEASE_TTL)
+        .values()
+        .any(|t| now.saturating_duration_since(*t) < PLAYBACK_LEASE_TTL)
+}
+
+fn is_actively_playing_by_other(entry: &PoolEntry, now: Instant, sticky_key: &str) -> bool {
+    if sticky_key.is_empty() {
+        return is_actively_playing(entry, now);
+    }
+    entry.active_playbacks.read().iter().any(|(holder, t)| {
+        now.saturating_duration_since(*t) < PLAYBACK_LEASE_TTL && holder != sticky_key
+    })
 }
 
 fn normalize_ua(ua: &str) -> String {
@@ -5269,5 +5333,351 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn same_sticky_user_burst_stays_on_sticky_main_account_and_other_user_spreads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let downurl_hits = Arc::new(AtomicUsize::new(0));
+        let downurl_hits_srv = downurl_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = downurl_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = format!(
+                        r#"{{"state":true,"code":0,"data":{{"f1":{{"file_name":"Ep22.mp4","file_size":4096,"pick_code":"pc_ep22","url":{{"url":"https://cdn.test/Ep22.mp4?hit={n}"}}}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let open_a = Arc::new(
+            Open115Client::new("tok-a", "ref-a")
+                .unwrap()
+                .with_account_name("MainA")
+                .with_user_id("111001")
+                .with_base_urls(&base, &base, &base),
+        );
+        let open_b = Arc::new(
+            Open115Client::new("tok-b", "ref-b")
+                .unwrap()
+                .with_account_name("MainB")
+                .with_user_id("111002")
+                .with_base_urls(&base, &base, &base),
+        );
+
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        pool.sync_cookies_config(
+            &CookiesConfig {
+                main_cookies: vec![
+                    CookieAccount {
+                        name: "MainA".into(),
+                        enabled: true,
+                        cookie: "UID=111001_A1_1; CID=ca; SEID=sa".into(),
+                        ..Default::default()
+                    },
+                    CookieAccount {
+                        name: "MainB".into(),
+                        enabled: true,
+                        cookie: "UID=111002_A1_1; CID=cb; SEID=sb".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        pool.set_open_clients(vec![open_a, open_b]);
+
+        let req_u1 = StreamRequest {
+            path: "/Shows/Ep22.mp4".into(),
+            pick_code: Some("pc_ep22".into()),
+            user_agent: "SenPlayer/6.4.3".into(),
+            client_ip: "203.0.113.10".into(),
+            force_refresh: false,
+        };
+        let ctx_u1 = PlaybackRouteContext {
+            emby_user_id: "user-1".into(),
+            client_ip: "203.0.113.10".into(),
+            user_agent: "SenPlayer/6.4.3".into(),
+            ..Default::default()
+        };
+
+        // 3 rapid requests from the same user within the 8s lease window must stay on the same
+        // sticky account and hit cache instead of hopping across cookies.
+        let r1 = pool
+            .resolve_download_with_context(&req_u1, &ctx_u1)
+            .await
+            .unwrap();
+        assert!(!r1.cache_hit);
+        assert_eq!(downurl_hits.load(Ordering::SeqCst), 1);
+
+        let r2 = pool
+            .resolve_download_with_context(&req_u1, &ctx_u1)
+            .await
+            .unwrap();
+        let r3 = pool
+            .resolve_download_with_context(&req_u1, &ctx_u1)
+            .await
+            .unwrap();
+        assert_eq!(r2.account_name, r1.account_name);
+        assert_eq!(r3.account_name, r1.account_name);
+        assert!(r2.cache_hit);
+        assert!(r3.cache_hit);
+        assert_eq!(
+            downurl_hits.load(Ordering::SeqCst),
+            1,
+            "same-user burst within 8s must reuse cached direct URL on the sticky account"
+        );
+
+        // Another user bound to the same sticky account within 8s must still spread to the idle
+        // account so concurrent users do not collide on one cookie.
+        let ctx_u2 = PlaybackRouteContext {
+            emby_user_id: "user-2".into(),
+            client_ip: "203.0.113.20".into(),
+            user_agent: "SenPlayer/6.4.3".into(),
+            ..Default::default()
+        };
+        let u2_sticky_key = ctx_u2.sticky_key(&ctx_u2.client_ip);
+        pool.insert_sticky_binding(
+            format!("main:{u2_sticky_key}"),
+            r1.account_name.clone(),
+            Duration::from_secs(3600),
+        );
+        let u2_candidates = pool.ordered_main_candidates(&u2_sticky_key);
+        assert_ne!(
+            u2_candidates[0].name, r1.account_name,
+            "a different concurrent user must still fail over to an idle main account"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn background_preheat_does_not_mark_account_actively_playing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let downurl_hits = Arc::new(AtomicUsize::new(0));
+        let downurl_hits_srv = downurl_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = downurl_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"state":true,"code":0,"data":{"f1":{"file_name":"Ep22.mp4","file_size":4096,"pick_code":"pc_preheat","url":{"url":"https://cdn.test/Ep22.mp4"}}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let open_a = Arc::new(
+            Open115Client::new("tok-a", "ref-a")
+                .unwrap()
+                .with_account_name("MainA")
+                .with_user_id("222001")
+                .with_base_urls(&base, &base, &base),
+        );
+        let open_b = Arc::new(
+            Open115Client::new("tok-b", "ref-b")
+                .unwrap()
+                .with_account_name("MainB")
+                .with_user_id("222002")
+                .with_base_urls(&base, &base, &base),
+        );
+
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        pool.sync_cookies_config(
+            &CookiesConfig {
+                main_cookies: vec![
+                    CookieAccount {
+                        name: "MainA".into(),
+                        enabled: true,
+                        cookie: "UID=222001_A1_1; CID=ca; SEID=sa".into(),
+                        ..Default::default()
+                    },
+                    CookieAccount {
+                        name: "MainB".into(),
+                        enabled: true,
+                        cookie: "UID=222002_A1_1; CID=cb; SEID=sb".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        pool.set_open_clients(vec![open_a, open_b]);
+
+        let req = StreamRequest {
+            path: "/Shows/Ep22.mp4".into(),
+            pick_code: Some("pc_preheat".into()),
+            user_agent: "SenPlayer/6.4.3".into(),
+            client_ip: "203.0.113.10".into(),
+            force_refresh: false,
+        };
+        let ctx = PlaybackRouteContext {
+            emby_user_id: "user-1".into(),
+            client_ip: "203.0.113.10".into(),
+            user_agent: "SenPlayer/6.4.3".into(),
+            ..Default::default()
+        };
+
+        let preheated = pool
+            .resolve_download_with_groups_and_priority(
+                &req,
+                &ctx,
+                &[],
+                false,
+                RequestPriority::Background,
+            )
+            .await
+            .unwrap();
+        assert!(!preheated.cache_hit);
+        assert_eq!(downurl_hits.load(Ordering::SeqCst), 1);
+
+        // Background preheat must NOT set the foreground playback lease on any account.
+        let snap = pool.debug_snapshot();
+        for acct in snap["accounts"].as_array().unwrap() {
+            assert_eq!(
+                acct["actively_playing"].as_bool(),
+                Some(false),
+                "background preheat must not mark account actively_playing: {acct}"
+            );
+        }
+
+        // Foreground playback immediately afterwards must hit the preheated cache on the same
+        // sticky account and then mark that account actively playing.
+        let fg = pool
+            .resolve_download_with_context(&req, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(fg.account_name, preheated.account_name);
+        assert!(fg.cache_hit);
+        assert_eq!(downurl_hits.load(Ordering::SeqCst), 1);
+
+        let snap_after = pool.debug_snapshot();
+        let active_acct = snap_after["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"].as_str() == Some(fg.account_name.as_str()))
+            .unwrap();
+        assert_eq!(active_acct["actively_playing"].as_bool(), Some(true));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn same_sticky_user_burst_stays_on_sticky_guest_account_while_other_user_spreads() {
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        pool.sync_cookies_config(
+            &CookiesConfig {
+                transfer_mode: "on".into(),
+                main_cookies: vec![CookieAccount {
+                    name: "MainA".into(),
+                    enabled: true,
+                    cookie: "UID=333001_A1_1; CID=cm; SEID=sm".into(),
+                    ..Default::default()
+                }],
+                guest_cookies: vec![
+                    CookieAccount {
+                        name: "GuestA".into(),
+                        enabled: true,
+                        cookie: "UID=333002_A1_1; CID=ga; SEID=sga".into(),
+                        load_balance_enabled: true,
+                        public_pool_scope: "all".into(),
+                        ..Default::default()
+                    },
+                    CookieAccount {
+                        name: "GuestB".into(),
+                        enabled: true,
+                        cookie: "UID=333003_A1_1; CID=gb; SEID=sgb".into(),
+                        load_balance_enabled: true,
+                        public_pool_scope: "all".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let ctx_u1 = PlaybackRouteContext {
+            emby_user_id: "guest-user-1".into(),
+            client_ip: "203.0.113.30".into(),
+            ..Default::default()
+        };
+        let ctx_u2 = PlaybackRouteContext {
+            emby_user_id: "guest-user-2".into(),
+            client_ip: "203.0.113.31".into(),
+            ..Default::default()
+        };
+        let key_u1 = ctx_u1.sticky_key(&ctx_u1.client_ip);
+        let key_u2 = ctx_u2.sticky_key(&ctx_u2.client_ip);
+
+        // Bind both users to GuestA and record a foreground playback lease for user-1 on GuestA.
+        pool.insert_sticky_binding(
+            format!("guest:{key_u1}"),
+            "GuestA".into(),
+            Duration::from_secs(3600),
+        );
+        pool.insert_sticky_binding(
+            format!("guest:{key_u2}"),
+            "GuestA".into(),
+            Duration::from_secs(3600),
+        );
+        {
+            let entries = pool.entries.read();
+            let guest_a = entries.iter().find(|e| e.name == "GuestA").unwrap();
+            record_playback_lease(guest_a, &key_u1, Instant::now());
+        }
+
+        let u1_guests = pool.resolve_v2_guest_candidates(&ctx_u1);
+        assert_eq!(
+            u1_guests[0].name, "GuestA",
+            "same user must stay on their sticky guest account within 8s"
+        );
+
+        let u2_guests = pool.resolve_v2_guest_candidates(&ctx_u2);
+        assert_eq!(
+            u2_guests[0].name, "GuestB",
+            "a different concurrent user must spread to the idle guest account"
+        );
     }
 }

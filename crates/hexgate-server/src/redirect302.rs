@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use dashmap::DashMap;
+use hexgate_core::budget::RequestPriority;
 use hexgate_core::trusted_proxy::{is_ip_trusted, parse_trusted_proxy_prefixes};
 use hexgate_core::{StreamRequest, StreamResolution};
 use hexgate_db::{
@@ -1149,6 +1150,27 @@ pub(crate) async fn resolve_source_with_context(
     route_ctx: &PlaybackRouteContext,
     force_refresh: bool,
 ) -> Result<StreamResolution, (StatusCode, String)> {
+    resolve_source_with_context_and_priority(
+        state,
+        storage,
+        path,
+        pick_code,
+        route_ctx,
+        force_refresh,
+        RequestPriority::Foreground,
+    )
+    .await
+}
+
+pub(crate) async fn resolve_source_with_context_and_priority(
+    state: &AppState,
+    storage: &str,
+    path: &str,
+    pick_code: Option<String>,
+    route_ctx: &PlaybackRouteContext,
+    force_refresh: bool,
+    priority: RequestPriority,
+) -> Result<StreamResolution, (StatusCode, String)> {
     let client_ip = route_ctx.client_ip.clone();
     let user_agent = if route_ctx.user_agent.trim().is_empty() {
         "Mozilla/5.0".to_owned()
@@ -1213,7 +1235,13 @@ pub(crate) async fn resolve_source_with_context(
         };
         match state
             .pool115
-            .resolve_download_with_groups(&req, &effective_ctx, &all_groups, force_refresh)
+            .resolve_download_with_groups_and_priority(
+                &req,
+                &effective_ctx,
+                &all_groups,
+                force_refresh,
+                priority,
+            )
             .await
         {
             Ok(res) => return Ok(res),
@@ -1246,7 +1274,11 @@ pub(crate) async fn resolve_source_with_context(
                     };
                     if let Ok((res, maybe_file)) = state
                         .pool115
-                        .resolve_path_stream_with_context(&heal_req, &effective_ctx)
+                        .resolve_path_stream_with_context_and_priority(
+                            &heal_req,
+                            &effective_ctx,
+                            priority,
+                        )
                         .await
                     {
                         let fresh_pc = maybe_file
@@ -1295,7 +1327,7 @@ pub(crate) async fn resolve_source_with_context(
         };
         return match state
             .pool115
-            .resolve_path_stream_with_context(&req, &effective_ctx)
+            .resolve_path_stream_with_context_and_priority(&req, &effective_ctx, priority)
             .await
         {
             Ok((res, maybe_file)) => {
@@ -2206,13 +2238,14 @@ pub async fn resolve_direct_url_for_probe(
         },
     };
     Some(
-        resolve_source_with_context(
+        resolve_source_with_context_and_priority(
             state,
             &target.storage,
             &target.path,
             target.pick_code,
             &route_ctx,
             target.force_refresh,
+            RequestPriority::Background,
         )
         .await
         .map(|res| ResolvedProbeTarget {
@@ -2254,13 +2287,14 @@ pub async fn preheat_strm_target(
             user_agent.trim().to_owned()
         },
     };
-    resolve_source_with_context(
+    resolve_source_with_context_and_priority(
         state,
         &target.storage,
         &target.path,
         target.pick_code,
         &route_ctx,
         false,
+        RequestPriority::Background,
     )
     .await
     .is_ok()
@@ -4210,5 +4244,147 @@ mod tests {
             .is_none(),
             "unrelated external URLs must stay on Lux's standard STRM redirect path"
         );
+    }
+
+    #[tokio::test]
+    async fn preheat_strm_target_uses_background_priority_and_warms_sticky_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let downurl_hits = Arc::new(AtomicUsize::new(0));
+        let downurl_hits_srv = downurl_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = downurl_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"state":true,"code":0,"data":{"f1":{"file_name":"Ep22.mp4","file_size":4096,"pick_code":"pc_preheat_302","url":{"url":"https://cdn.test/Ep22.mp4"}}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let base = format!("http://{addr}");
+        let open_a = Arc::new(
+            hexgate_p115::Open115Client::new("tok-a", "ref-a")
+                .unwrap()
+                .with_account_name("MainA")
+                .with_user_id("444001")
+                .with_base_urls(&base, &base, &base),
+        );
+        let open_b = Arc::new(
+            hexgate_p115::Open115Client::new("tok-b", "ref-b")
+                .unwrap()
+                .with_account_name("MainB")
+                .with_user_id("444002")
+                .with_base_urls(&base, &base, &base),
+        );
+        state
+            .pool115
+            .sync_cookies_config(
+                &hexgate_core::CookiesConfig {
+                    main_cookies: vec![
+                        hexgate_core::CookieAccount {
+                            name: "MainA".into(),
+                            enabled: true,
+                            cookie: "UID=444001_A1_1; CID=ca; SEID=sa".into(),
+                            ..Default::default()
+                        },
+                        hexgate_core::CookieAccount {
+                            name: "MainB".into(),
+                            enabled: true,
+                            cookie: "UID=444002_A1_1; CID=cb; SEID=sb".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        state.pool115.set_open_clients(vec![open_a, open_b]);
+
+        let ok = preheat_strm_target(
+            &state,
+            "lux://strm/api/302?storage=115&path=/Shows/Ep22.mp4&pickcode=pc_preheat_302",
+            "user-1",
+            "SenPlayer/6.4.3",
+            "203.0.113.10",
+        )
+        .await;
+        assert!(ok, "preheat_strm_target should succeed");
+        assert_eq!(downurl_hits.load(Ordering::SeqCst), 1);
+
+        let snap = state.pool115.debug_snapshot();
+        for acct in snap["accounts"].as_array().unwrap() {
+            assert_eq!(
+                acct["actively_playing"].as_bool(),
+                Some(false),
+                "preheat_strm_target must not mark accounts actively_playing"
+            );
+        }
+
+        let route_ctx = PlaybackRouteContext {
+            emby_user_id: "user-1".into(),
+            client_ip: "203.0.113.10".into(),
+            user_agent: "SenPlayer/6.4.3".into(),
+            ..Default::default()
+        };
+        let fg1 = resolve_source_with_context(
+            &state,
+            "115",
+            "/Shows/Ep22.mp4",
+            Some("pc_preheat_302".into()),
+            &route_ctx,
+            false,
+        )
+        .await
+        .unwrap();
+        let fg2 = resolve_source_with_context(
+            &state,
+            "115",
+            "/Shows/Ep22.mp4",
+            Some("pc_preheat_302".into()),
+            &route_ctx,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fg1.cache_hit,
+            "first foreground play should hit preheated cache"
+        );
+        assert!(
+            fg2.cache_hit,
+            "second rapid foreground play should stay on cached account"
+        );
+        assert_eq!(fg1.account_name, fg2.account_name);
+        assert_eq!(
+            downurl_hits.load(Ordering::SeqCst),
+            1,
+            "preheat + two foreground plays must only fetch 115 direct URL once"
+        );
+
+        srv.abort();
     }
 }
