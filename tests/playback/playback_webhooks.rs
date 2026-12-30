@@ -161,7 +161,7 @@ async fn playback_webhooks_and_home_events_follow_emby_progress()
     assert_eq!(started["source"], "lux");
     assert_eq!(
         started["title"],
-        "Admin开始播放 Playback Hook Show · 第2季 第1集 · Second Night"
+        "▶️ Admin 开始播放 · Playback Hook Show · 第2季 第1集 · Second Night"
     );
     assert_eq!(started["body"], started["content"]);
     assert!(started["content"].as_str().is_some_and(|value| {

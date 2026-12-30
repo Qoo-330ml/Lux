@@ -177,6 +177,15 @@ pub(super) fn build_event_payload_for_format(
         WebhookEventType::JobFailed if is_test => json!("Test Notification Description"),
         _ => json!(text("content").unwrap_or("")),
     };
+    let payload_image_url = text("imageUrl");
+    if let Some(image_url) = payload_image_url {
+        payload["ImageUrl"] = json!(image_url);
+        if image_url.contains("/Images/Backdrop") {
+            payload["BackdropImageUrl"] = json!(image_url);
+        } else {
+            payload["PrimaryImageUrl"] = json!(image_url);
+        }
+    }
     if let Some(item_id) = item_id {
         payload["Item"] = json!({ "Id": item_id });
         payload["ItemID"] = json!(item_id);
@@ -481,6 +490,16 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
             event_type,
             WebhookEventType::MediaAdded | WebhookEventType::MediaRemoved
         ),
+        "episodeLabels" => matches!(event_type, WebhookEventType::MediaAdded),
+        "imageUrl" | "detailUrl" => matches!(
+            event_type,
+            WebhookEventType::MediaAdded
+                | WebhookEventType::MetadataUpdated
+                | WebhookEventType::PlaybackStarted
+                | WebhookEventType::PlaybackPaused
+                | WebhookEventType::PlaybackProgress
+                | WebhookEventType::PlaybackStopped
+        ),
         "removedSource" | "sourceId" | "deletedFileCount" => {
             matches!(event_type, WebhookEventType::MediaRemoved)
         }
@@ -513,13 +532,18 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
                 WebhookEventType::MetadataUpdated | WebhookEventType::JobFailed
             )
         }
-        "rating" | "providerSummary" | "identificationStatus" => {
+        "rating" => matches!(
+            event_type,
+            WebhookEventType::MediaAdded | WebhookEventType::MetadataUpdated
+        ),
+        "providerSummary" | "identificationStatus" => {
             matches!(event_type, WebhookEventType::MetadataUpdated)
         }
         "test" => matches!(event_type, WebhookEventType::JobFailed),
         "itemTitle" => matches!(
             event_type,
-            WebhookEventType::MediaRemoved
+            WebhookEventType::MediaAdded
+                | WebhookEventType::MediaRemoved
                 | WebhookEventType::MetadataUpdated
                 | WebhookEventType::PlaybackStarted
                 | WebhookEventType::PlaybackPaused
@@ -528,7 +552,8 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
         ),
         "overview" => matches!(
             event_type,
-            WebhookEventType::MetadataUpdated
+            WebhookEventType::MediaAdded
+                | WebhookEventType::MetadataUpdated
                 | WebhookEventType::PlaybackStarted
                 | WebhookEventType::PlaybackPaused
                 | WebhookEventType::PlaybackProgress
@@ -536,18 +561,27 @@ pub(super) fn event_field_allowed(event_type: WebhookEventType, key: &str) -> bo
         ),
         "seriesTitle" | "seasonNumber" | "episodeNumber" | "seriesSeasonCount" => matches!(
             event_type,
-            WebhookEventType::MediaRemoved
+            WebhookEventType::MediaAdded
+                | WebhookEventType::MediaRemoved
                 | WebhookEventType::MetadataUpdated
                 | WebhookEventType::PlaybackStarted
                 | WebhookEventType::PlaybackPaused
                 | WebhookEventType::PlaybackProgress
                 | WebhookEventType::PlaybackStopped
         ),
-        "userName" | "container" | "size" | "bitrate" | "playMethod" | "resumed"
-        | "mediaSourceId" | "playSessionId" | "state" | "positionTicks" | "durationTicks"
-        | "isPaused" | "client" | "deviceName" | "deviceType" | "clientVersion"
-        | "videoResolution" | "videoCodec" | "videoRange" | "audioCodec" | "audioChannels"
-        | "subtitleSummary" | "playedToCompletion" | "remoteIp" => matches!(
+        "container" | "size" | "bitrate" => matches!(
+            event_type,
+            WebhookEventType::MediaAdded
+                | WebhookEventType::PlaybackStarted
+                | WebhookEventType::PlaybackPaused
+                | WebhookEventType::PlaybackProgress
+                | WebhookEventType::PlaybackStopped
+        ),
+        "userName" | "playMethod" | "resumed" | "mediaSourceId" | "playSessionId" | "state"
+        | "positionTicks" | "durationTicks" | "isPaused" | "client" | "deviceName"
+        | "deviceType" | "clientVersion" | "videoResolution" | "videoCodec" | "videoRange"
+        | "audioCodec" | "audioChannels" | "subtitleSummary" | "playedToCompletion"
+        | "remoteIp" => matches!(
             event_type,
             WebhookEventType::PlaybackStarted
                 | WebhookEventType::PlaybackPaused

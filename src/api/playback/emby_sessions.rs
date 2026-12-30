@@ -979,6 +979,7 @@ pub(in super::super) fn playback_resumed(
 #[derive(Clone, Debug, Default)]
 struct PlaybackNotificationContext {
     item_title: Option<String>,
+    series_id: Option<String>,
     series_title: Option<String>,
     season_number: Option<i64>,
     episode_number: Option<i64>,
@@ -1077,6 +1078,7 @@ async fn playback_notification_context(
             .unwrap_or_default();
     PlaybackNotificationContext {
         item_title: bounded_playback_text(Some(&item.title)),
+        series_id: item.series_id.clone(),
         series_title,
         season_number: item.season_number.filter(|number| *number >= 0),
         episode_number: item.episode_number.filter(|number| *number > 0),
@@ -1455,6 +1457,9 @@ pub(in super::super) async fn publish_playback_webhook(
         requested_play_method,
     )
     .await;
+    let (image_url, detail_url) = webhooks
+        .resolve_item_media_urls(item_id, context.series_id.as_deref())
+        .await;
     let item_name_parent = context.season_number.map(|number| {
         if number == 0 {
             "Specials".to_owned()
@@ -1523,6 +1528,12 @@ pub(in super::super) async fn publish_playback_webhook(
     data_map.insert("size".to_owned(), json!(context.size));
     data_map.insert("bitrate".to_owned(), json!(context.bitrate));
     data_map.insert("overview".to_owned(), json!(context.overview));
+    if let Some(image_url) = image_url {
+        data_map.insert("imageUrl".to_owned(), json!(image_url));
+    }
+    if let Some(detail_url) = detail_url {
+        data_map.insert("detailUrl".to_owned(), json!(detail_url));
+    }
     data_map.insert("playMethod".to_owned(), json!(context.play_method));
     data_map.insert("remoteIp".to_owned(), json!(remote_ip.map(str::to_owned)));
     data_map.insert("resumed".to_owned(), json!(resumed));

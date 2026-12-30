@@ -314,7 +314,7 @@ async fn webhook_destination_api_publishes_signed_events_and_hides_secret()
                 })
             })
             .ok_or("missing scan delivery content")?["content"],
-        "扫描已完成\n媒体库：library-1"
+        "媒体库：library-1"
     );
 
     let updated = client

@@ -334,6 +334,10 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn public_base_url(&self) -> Result<Option<String>, StorageError> {
+        self.cached_hot_server_setting("public_base_url").await
+    }
+
     pub(crate) async fn media_strategy_settings(&self) -> Result<Option<String>, StorageError> {
         self.cached_hot_server_setting("media_strategy").await
     }

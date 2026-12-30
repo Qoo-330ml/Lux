@@ -1007,6 +1007,42 @@ pub(crate) fn normalize_server_name(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+fn normalize_public_base_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some(trimmed.trim_end_matches('/').to_owned())
+}
+
+pub(crate) async fn read_public_base_url(
+    database: &Database,
+    config_dir: Option<&Path>,
+) -> Option<String> {
+    if let Ok(Some(raw)) = database.public_base_url().await
+        && let Some(normalized) = normalize_public_base_url(&raw)
+    {
+        return Some(normalized);
+    }
+    if let Some(dir) = config_dir
+        && let Ok(Some(mail_settings)) = crate::application::mail::read_mail_settings(dir).await
+        && let Some(normalized) = normalize_public_base_url(&mail_settings.site_url)
+    {
+        return Some(normalized);
+    }
+    None
+}
+
 pub(crate) fn validate_media_strategy(settings: &MediaStrategySettings) -> bool {
     valid_strategy_code(&settings.metadata_language, 32)
         && valid_optional_strategy_code(&settings.image_language, 32)

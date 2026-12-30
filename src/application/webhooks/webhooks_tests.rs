@@ -317,7 +317,7 @@ fn playback_display_fields_are_whitelisted_without_exposing_paths() {
     assert_eq!(payload["source"], "lux");
     assert_eq!(
         payload["title"],
-        "alice停止播放 示例剧集 · 第2季 第5集 · 第二集"
+        "⏹️ alice 停止播放 · 示例剧集 · 第2季 第5集 · 第二集"
     );
     assert_eq!(
         payload["content"],
@@ -359,7 +359,7 @@ fn playback_started_includes_media_specs_ip_and_overview() {
         }),
     )
     .expect("playback start payload should be accepted");
-    assert_eq!(payload["title"], "alice开始播放 盗梦空间（2010）");
+    assert_eq!(payload["title"], "▶️ alice 开始播放 · 盗梦空间（2010）");
     assert_eq!(
         payload["content"],
         "○○○○○○○○○○ 0.0% · 00:00 / 2:28:00\nMKV · 直接播放 · 4K HEVC · TRUEHD 7.1\n大小：52.4GB · 48Mbps\n媒体库：电影库\n设备：Infuse · Apple TV\nIP：192.0.2.10\n简介：梦中梦的盗窃行动。"
@@ -387,10 +387,10 @@ fn scan_display_fields_include_human_readable_summary_changes_and_duration() {
         }),
     )
     .expect("scan display payload should be accepted");
-    assert_eq!(payload["title"], "电影库扫描完成");
+    assert_eq!(payload["title"], "✅ 电影库扫描完成");
     assert_eq!(
         payload["content"],
-        "扫描已完成\n媒体库：电影库\n任务：全量校验\n处理：12,480 / 12,480 项\n变更：新增 12 · 更新 3 · 移除 1\n状态：已完成\n总耗时：1小时1分1秒"
+        "媒体库：电影库 · 全量校验\n变更：新增 12 · 更新 3 · 移除 1\n处理 12,480 / 12,480 项 · 耗时 1小时1分1秒"
     );
     assert_eq!(payload["body"], payload["content"]);
     assert_eq!(payload["libraryName"], "电影库");
@@ -416,10 +416,10 @@ fn media_added_display_fields_include_sample_titles_and_scan_context() {
         }),
     )
     .expect("media added payload should be accepted");
-    assert_eq!(payload["title"], "电影库新增 3 个媒体");
+    assert_eq!(payload["title"], "✨ 电影库新入库 3 项");
     assert_eq!(
         payload["content"],
-        "新增媒体：3 个\n新增清单：\n· 盗梦空间（2010）\n· 星际穿越（2014）\n· … 等共 3 项\n媒体库：电影库\n任务：全量校验\n处理：12,480 / 12,480 项\n状态：已完成\n总耗时：1小时1分1秒"
+        "· 盗梦空间（2010）\n· 星际穿越（2014）\n· … 等共 3 项\n媒体库：电影库"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
@@ -443,10 +443,10 @@ fn media_removed_display_fields_identify_item_source_and_file_count() {
         }),
     )
     .expect("media removed payload should be accepted");
-    assert_eq!(payload["title"], "示例电影（2024）已移除");
+    assert_eq!(payload["title"], "🗑️ 媒体已移除 · 示例电影（2024）");
     assert_eq!(
         payload["content"],
-        "媒体已移除（手动删除）\n媒体库：电影库\n类型：电影\n移除媒体：1 个\n删除文件：3 个"
+        "手动删除 · 电影 · 移除 1 项 · 删除 3 个文件\n媒体库：电影库"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
@@ -474,10 +474,10 @@ fn metadata_updated_display_fields_include_match_details_and_overview() {
         }),
     )
     .expect("metadata updated payload should be accepted");
-    assert_eq!(payload["title"], "示例电影（2024）元数据已更新");
+    assert_eq!(payload["title"], "🏷️ 元数据已更新 · 示例电影（2024）");
     assert_eq!(
         payload["content"],
-        "元数据已更新\n媒体库：电影库\n媒体：电影 · 2024 · 评分 8.4\n匹配：已识别 · TMDb 27205 · IMDb tt1375666\n模式：补全缺失\n状态：已完成\n候选：1 个\n简介：一部关于梦境与潜意识的科幻影片。"
+        "电影 · 2024 · ★ 8.4\n匹配：已识别 · TMDb 27205 · IMDb tt1375666\n媒体库：电影库 · 补全缺失\n简介：一部关于梦境与潜意识的科幻影片。"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
@@ -503,10 +503,10 @@ fn job_failed_display_fields_translate_task_error_progress_and_samples() {
         }),
     )
     .expect("job failed payload should be accepted");
-    assert_eq!(payload["title"], "电影库元数据刷新失败");
+    assert_eq!(payload["title"], "❌ 电影库元数据刷新失败");
     assert_eq!(
         payload["content"],
-        "任务执行失败\n媒体库：电影库\n任务：元数据刷新\n模式：刷新全部\n处理：8 / 12 项\n失败：4 项\n失败条目：\n· 电影A\n· 电影B\n状态：失败\n总耗时：2分5秒\n错误：媒体项目处理失败（ITEM_FAILED）"
+        "媒体库：电影库 · 元数据刷新（刷新全部）\n处理 8 / 12 项 · 耗时 2分5秒\n失败 4 项\n失败条目：\n· 电影A\n· 电影B\n错误：媒体项目处理失败（ITEM_FAILED）"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
@@ -521,10 +521,10 @@ fn job_test_notification_has_a_meaningful_display() {
         json!({"test": true}),
     )
     .expect("test notification payload should be accepted");
-    assert_eq!(payload["title"], "通知测试成功");
+    assert_eq!(payload["title"], "🔔 Lux 通知测试成功");
     assert_eq!(
         payload["content"],
-        "通知测试成功\n这是 Lux 核心模板测试通知"
+        "当前通知通道配置正常，可正常接收 Lux 入库与系统提醒。"
     );
     assert_eq!(payload["body"], payload["content"]);
 }
@@ -928,10 +928,10 @@ fn external_provider_receives_an_envelope_with_data_separated() {
     assert_eq!(envelope["data"]["libraryId"], "library-1");
     assert_eq!(envelope["data"]["addedCount"], 2);
     assert_eq!(envelope["data"]["source"], "lux");
-    assert_eq!(envelope["data"]["title"], "新增 2 个媒体");
+    assert_eq!(envelope["data"]["title"], "✨ 新入库 2 项");
     assert_eq!(
         envelope["data"]["content"],
-        "新增媒体：2 个\n媒体库：library-1"
+        "新增 2 项媒体\n媒体库：library-1"
     );
     assert_eq!(envelope["data"]["body"], envelope["data"]["content"]);
     assert!(envelope["data"].get("eventId").is_none());
@@ -1731,7 +1731,7 @@ fn emby_library_new_single_item_payload_includes_provider_ids_series_and_path() 
     )
     .expect("Emby movie library.new payload should build");
     assert_eq!(emby_movie["Event"], "library.new");
-    assert_eq!(emby_movie["Title"], "电影库新增媒体：盗梦空间（2010）");
+    assert_eq!(emby_movie["Title"], "🎬 新片入库 · 盗梦空间（2010）");
     assert_eq!(emby_movie["Item"]["ServerId"], "server-1");
     assert_eq!(emby_movie["Item"]["Id"], "movie-1");
     assert_eq!(emby_movie["Item"]["Type"], "Movie");
