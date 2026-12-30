@@ -489,6 +489,7 @@ fn wrap_external_plugin_descriptor(
     ext: &ExternalPluginSnapshot,
     source_label: &str,
     aliases: Value,
+    installed_version: Option<&str>,
 ) -> Value {
     let mut manifest = ext.manifest.clone();
     if !manifest.is_object() {
@@ -507,9 +508,16 @@ fn wrap_external_plugin_descriptor(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&ext.category)
         .to_owned();
-    let version = manifest
-        .get("version")
-        .and_then(Value::as_str)
+    let version = installed_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            manifest
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
         .to_owned();
     let description = manifest
@@ -524,6 +532,9 @@ fn wrap_external_plugin_descriptor(
             .or_insert_with(|| json!(display_name));
         obj.entry("category").or_insert_with(|| json!(category));
         obj.entry("kind").or_insert_with(|| json!(category));
+        if !version.is_empty() {
+            obj.insert("version".into(), json!(version));
+        }
         obj.entry("api_version").or_insert_with(|| json!("vfs.v1"));
         obj.entry("auth_flows").or_insert_with(|| json!([]));
         obj.entry("actions").or_insert_with(|| json!([]));
@@ -581,15 +592,22 @@ fn wrap_external_plugin_descriptor(
 
 fn merged_plugin_catalog(state: &AppState) -> Vec<Value> {
     let mut catalog = builtin_plugin_catalog();
+    let records = state.plugin_installer.list_installed_records();
     for ext in state.plugin_host.list_known_external_plugins() {
+        let installed_ver = records.get(&ext.id).map(|r| r.version.as_str());
         if let Some(slot) = catalog
             .iter_mut()
             .find(|item| item.get("id").and_then(Value::as_str) == Some(ext.id.as_str()))
         {
             let aliases = slot.get("aliases").cloned().unwrap_or_else(|| json!([]));
-            *slot = wrap_external_plugin_descriptor(&ext, "override", aliases);
+            *slot = wrap_external_plugin_descriptor(&ext, "override", aliases, installed_ver);
         } else {
-            catalog.push(wrap_external_plugin_descriptor(&ext, "external", json!([])));
+            catalog.push(wrap_external_plugin_descriptor(
+                &ext,
+                "external",
+                json!([]),
+                installed_ver,
+            ));
         }
     }
     catalog
@@ -9127,17 +9145,21 @@ async fn list_plugin_packages(
             .unwrap_or(&id)
             .to_owned();
 
-        let version = snap
-            .and_then(|s| s.manifest.get("version").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
+        let version = rec
+            .filter(|_| source != "builtin")
+            .map(|r| r.version.trim())
+            .filter(|s| !s.is_empty())
             .or_else(|| {
-                rec.map(|r| r.version.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                snap.and_then(|s| s.manifest.get("version").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
             })
             .or_else(|| {
                 existing_builtin
                     .as_ref()
                     .and_then(|b| b.get("version").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
             })
             .unwrap_or("")
             .to_owned();
@@ -9172,7 +9194,7 @@ async fn list_plugin_packages(
 
         let socket_path = snap.map(|s| s.socket_path.clone()).unwrap_or_default();
 
-        let manifest = snap
+        let mut manifest = snap
             .map(|s| s.manifest.clone())
             .or_else(|| {
                 existing_builtin
@@ -9189,6 +9211,11 @@ async fn list_plugin_packages(
                     "description": description,
                 })
             });
+        if !version.is_empty()
+            && let Some(obj) = manifest.as_object_mut()
+        {
+            obj.insert("version".into(), json!(version));
+        }
 
         let install_method = rec
             .map(|r| r.install_method.clone())
@@ -9427,6 +9454,7 @@ async fn install_package_upload(
                 allow_overwrite,
                 source_url: None,
                 install_method: Some("upload".into()),
+                package_version: None,
             },
         )
         .await
@@ -13630,6 +13658,76 @@ mod tests {
         assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 2);
 
         proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_29b_package_list_and_descriptor_prefer_installed_record_version() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let snap = ExternalPluginSnapshot {
+            id: "dian115".into(),
+            category: "source".into(),
+            binary_path: "/plugins/sources/hexgate-source-dian115".into(),
+            socket_path: "/run/dian115.sock".into(),
+            boot_id: "boot-1".into(),
+            source: "external".into(),
+            removable: true,
+            has_builtin_fallback: false,
+            running: true,
+            manifest: json!({
+                "id": "dian115",
+                "category": "source",
+                "display_name": "颠影 115",
+                "version": "0.1.0",
+                "api_version": "vfs.v1"
+            }),
+        };
+        let desc = wrap_external_plugin_descriptor(&snap, "external", json!([]), Some("0.2.2"));
+        assert_eq!(desc["version"], "0.2.2");
+        assert_eq!(desc["manifest"]["version"], "0.2.2");
+
+        let fallback_desc = wrap_external_plugin_descriptor(&snap, "external", json!([]), None);
+        assert_eq!(fallback_desc["version"], "0.1.0");
+        assert_eq!(fallback_desc["manifest"]["version"], "0.1.0");
+
+        let install_root =
+            std::path::PathBuf::from(state.plugin_installer.host_info().install_root);
+        std::fs::create_dir_all(&install_root).unwrap();
+        let installed_meta = json!({
+            "version": 1,
+            "plugins": {
+                "dian115": {
+                    "id": "dian115",
+                    "category": "source",
+                    "display_name": "颠影 115",
+                    "version": "0.2.2",
+                    "api_version": "vfs.v1",
+                    "binary_name": "hexgate-source-dian115",
+                    "binary_path": install_root.join("sources/hexgate-source-dian115").to_string_lossy(),
+                    "sha256": "5dd5c216",
+                    "source_url": "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json",
+                    "install_method": "manifest_url",
+                    "installed_at": "2026-12-28T12:31:32Z",
+                    "updated_at": "2026-12-30T05:51:11Z"
+                }
+            }
+        });
+        std::fs::write(
+            install_root.join("installed.json"),
+            serde_json::to_vec_pretty(&installed_meta).unwrap(),
+        )
+        .unwrap();
+
+        let (st, _, body) = send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        let pkg = payload["packages"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|item| item["id"] == "dian115"))
+            .expect("dian115 package entry");
+        assert_eq!(pkg["version"], "0.2.2");
+        assert_eq!(pkg["manifest"]["version"], "0.2.2");
+        assert_eq!(pkg["can_upgrade"], true);
     }
 
     #[tokio::test]

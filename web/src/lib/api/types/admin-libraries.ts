@@ -242,3 +242,29 @@ export type AdminHexPluginPackagesResponse = {
     install_enabled?: boolean;
   } | null;
 };
+
+export type AdminHexPluginUpgradeResponse = {
+  ok: boolean;
+  replaced?: boolean;
+  previous_version?: string;
+  package?: {
+    id?: string;
+    manifest?: {
+      display_name?: string;
+      version?: string;
+    };
+    install_meta?: {
+      version?: string;
+    };
+  };
+};
+
+export type AdminHexPluginCheckUpdateResponse = {
+  plugin_id: string;
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  released_at?: string;
+  source_url?: string;
+  platform_ok?: boolean;
+};

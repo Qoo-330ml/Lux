@@ -92,6 +92,8 @@ function AdminPluginsPageInner({
   const [storeUrlError, setStoreUrlError] = useState("");
   const [storeDialogOpen, setStoreDialogOpen] = useState(false);
   const [hexInstallDialogOpen, setHexInstallDialogOpen] = useState(false);
+  const [hexUpdateMap, setHexUpdateMap] = useState<Record<string, { latestVersion: string; hasUpdate: boolean }>>({});
+  const [pageNotice, setPageNotice] = useState<string | null>(null);
   const storeDialogCloseRef = useRef<HTMLButtonElement>(null);
 
   const closeStoreDialog = useCallback(() => {
@@ -207,12 +209,86 @@ function AdminPluginsPageInner({
   });
   const upgradeHex = useMutation({
     mutationFn: (pluginId: string) => api.upgradeAdminHexPlugin(pluginId),
-    onSuccess: invalidatePluginDependents,
+    onMutate: () => {
+      setPageNotice(null);
+    },
+    onSuccess: (data, pluginId) => {
+      const targetPkg = (hexPackages.data?.packages ?? []).find((pkg) => pkg.id === pluginId);
+      const displayName =
+        data?.package?.manifest?.display_name || targetPkg?.display_name || targetPkg?.name || pluginId;
+      const nextVersion = (
+        data?.package?.install_meta?.version ||
+        data?.package?.manifest?.version ||
+        ""
+      ).trim();
+      const prevVersion = (data?.previous_version || targetPkg?.version || "").trim();
+      setHexUpdateMap((current) => ({
+        ...current,
+        [pluginId]: {
+          latestVersion: nextVersion || current[pluginId]?.latestVersion || "",
+          hasUpdate: false,
+        },
+      }));
+      if (nextVersion && prevVersion && nextVersion !== prevVersion) {
+        setPageNotice(`已将「${displayName}」从 v${prevVersion} 更新至 v${nextVersion}。`);
+      } else if (nextVersion) {
+        setPageNotice(`「${displayName}」已更新并确认处于最新版本 v${nextVersion}。`);
+      } else {
+        setPageNotice(`已更新「${displayName}」。`);
+      }
+      invalidatePluginDependents();
+    },
   });
 
   const checkUpdates = useMutation({
     mutationFn: async () => {
-      await Promise.all([plugins.refetch(), installedPlugins.refetch(), hexPackages.refetch()]);
+      const [luxStoreRes, luxInstalledRes, hexRes] = await Promise.all([
+        plugins.refetch(),
+        installedPlugins.refetch(),
+        hexPackages.refetch(),
+      ]);
+      const upgradableHex = (hexRes.data?.packages ?? []).filter((pkg) => pkg.installed && pkg.can_upgrade);
+      const hexCheckResults = await Promise.allSettled(
+        upgradableHex.map((pkg) => api.checkAdminHexPluginUpdate(pkg.id)),
+      );
+      const nextHexUpdates: Record<string, { latestVersion: string; hasUpdate: boolean }> = {};
+      let hexUpdateCount = 0;
+      let hexFailedCount = 0;
+      for (let index = 0; index < hexCheckResults.length; index += 1) {
+        const pkg = upgradableHex[index];
+        const settled = hexCheckResults[index];
+        if (!pkg || !settled) continue;
+        if (settled.status === "fulfilled") {
+          const hasUpdate = Boolean(settled.value.has_update);
+          if (hasUpdate) hexUpdateCount += 1;
+          nextHexUpdates[pkg.id] = {
+            latestVersion: (settled.value.latest_version || "").trim(),
+            hasUpdate,
+          };
+        } else {
+          hexFailedCount += 1;
+        }
+      }
+      const luxPlugins = luxInstalledRes.data?.plugins ?? luxStoreRes.data?.plugins ?? [];
+      const luxUpdateCount = luxPlugins.filter((plugin) => !plugin.builtin && plugin.updateAvailable).length;
+      return {
+        nextHexUpdates,
+        totalUpdates: luxUpdateCount + hexUpdateCount,
+        hexFailedCount,
+      };
+    },
+    onMutate: () => {
+      setPageNotice(null);
+    },
+    onSuccess: ({ nextHexUpdates, totalUpdates, hexFailedCount }) => {
+      setHexUpdateMap(nextHexUpdates);
+      if (totalUpdates > 0) {
+        setPageNotice(`检查完成，发现 ${totalUpdates} 个可更新插件。`);
+      } else if (hexFailedCount > 0) {
+        setPageNotice(`检查完成，有 ${hexFailedCount} 个外部扩展包检查更新失败，请检查代理或来源链接。`);
+      } else {
+        setPageNotice("检查完成，所有已安装插件均为最新版本。");
+      }
     },
   });
 
@@ -329,6 +405,11 @@ function AdminPluginsPageInner({
 
       {auxiliaryLoading ? <p className="lux-admin-muted" role="status">当前列表已加载，正在读取其他插件数据…</p> : null}
       {auxiliaryError ? <p className="lux-error-copy" role="alert">部分插件数据加载失败：{auxiliaryError.message}</p> : null}
+      {pageNotice && !pageActionError ? (
+        <p className="lux-admin-plugin-feedback" role="status" aria-live="polite">
+          {pageNotice}
+        </p>
+      ) : null}
 
       {storeDialogOpen ? (
         <div
@@ -520,6 +601,7 @@ function AdminPluginsPageInner({
                 toggling={toggleHexEnabled.isPending && toggleHexEnabled.variables?.pluginId === pkg.id}
                 uninstalling={uninstallHex.isPending && uninstallHex.variables?.pluginId === pkg.id}
                 upgrading={upgradeHex.isPending && upgradeHex.variables === pkg.id}
+                updateInfo={hexUpdateMap[pkg.id]}
                 onInstall={() => installHex.mutate(pkg.id)}
                 onToggleEnabled={(enabled) => toggleHexEnabled.mutate({ pluginId: pkg.id, enabled })}
                 onConfigure={onNavigate}

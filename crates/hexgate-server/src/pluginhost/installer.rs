@@ -21,7 +21,9 @@ use flate2::read::GzDecoder;
 use futures_util::StreamExt as _;
 use hexgate_core::{HexError, Result};
 use parking_lot::RwLock;
-use reqwest::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -35,9 +37,9 @@ use super::binfmt::{
     validate_binary_file_for_current_platform,
 };
 use super::manager::{
-    category_subdir_and_prefix, ensure_executable, is_valid_plugin_id, normalize_plugin_id,
-    validate_category, DirCleanupGuard, ExternalPluginSnapshot, PluginHostManager,
-    ProbedPluginInfo, PLUGIN_BINARY_PREFIXES,
+    DirCleanupGuard, ExternalPluginSnapshot, PLUGIN_BINARY_PREFIXES, PluginHostManager,
+    ProbedPluginInfo, category_subdir_and_prefix, ensure_executable, is_valid_plugin_id,
+    normalize_plugin_id, validate_category,
 };
 
 pub const PLUGIN_PACKAGE_SCHEMA_V1: &str = "hexgate.plugin.v1";
@@ -254,6 +256,8 @@ pub struct InstallBytesOptions {
     pub source_url: Option<String>,
     #[serde(default)]
     pub install_method: Option<String>,
+    #[serde(default)]
+    pub package_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -433,8 +437,7 @@ pub fn extract_remote_url_and_auth(
             effective_auth = Some(format!("Bearer {user}"));
         } else if !pass_trimmed.is_empty() {
             match user.to_ascii_lowercase().as_str() {
-                "" | "bearer" | "token" | "x-access-token" | "oauth2" | "pat" | "gh"
-                | "github" => {
+                "" | "bearer" | "token" | "x-access-token" | "oauth2" | "pat" | "gh" | "github" => {
                     effective_auth = Some(format!("Bearer {pass_trimmed}"));
                 }
                 _ => {
@@ -713,13 +716,22 @@ impl PluginInstaller {
         let slots = self.manager.discover_binary_slots();
         let records = self.load_installed_metadata().plugins;
 
+        let record_version = records
+            .get(&id)
+            .map(|r| r.version.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+
         if let Some(snap) = running {
-            let ver = snap
-                .manifest
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| records.get(&id).map(|r| r.version.clone()))
+            let ver = record_version
+                .or_else(|| {
+                    snap.manifest
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
                 .unwrap_or_default();
             return Some((ver, snap.source));
         }
@@ -800,7 +812,10 @@ impl PluginInstaller {
             .await
             .map_err(|e| HexError::Network(format!("读取远端响应失败: {e}")))?
             .unwrap_or_default();
-        let first_non_ws = first_chunk.iter().copied().find(|b| !b.is_ascii_whitespace());
+        let first_non_ws = first_chunk
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace());
         let looks_json = content_type.contains("json") || first_non_ws == Some(b'{');
 
         if looks_json {
@@ -1006,8 +1021,9 @@ impl PluginInstaller {
         std::fs::create_dir_all(&staging_dir)?;
         let _staging_guard = DirCleanupGuard::new(staging_dir.clone());
 
-        let candidate_bin =
-            extract_or_resolve_binary(bytes, filename, &staging_dir.join("extracted"))?;
+        let extracted =
+            extract_or_resolve_binary_with_meta(bytes, filename, &staging_dir.join("extracted"))?;
+        let candidate_bin = extracted.binary_path;
 
         validate_binary_file_for_current_platform(&candidate_bin)?;
         ensure_executable(&candidate_bin)?;
@@ -1019,6 +1035,19 @@ impl PluginInstaller {
         } else {
             self.manager.probe_binary(&candidate_bin).await?
         };
+        let declared_version = opts
+            .package_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                extracted
+                    .manifest_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
 
         let plugin_id = normalize_plugin_id(&probed.id);
         if !is_valid_plugin_id(&plugin_id) {
@@ -1060,7 +1089,9 @@ impl PluginInstaller {
             return Err(InstallError::Conflict {
                 plugin_id,
                 existing_version: prev_version,
-                incoming_version: probed.version.clone(),
+                incoming_version: declared_version
+                    .clone()
+                    .unwrap_or_else(|| probed.version.clone()),
                 existing_source,
             });
         }
@@ -1100,41 +1131,40 @@ impl PluginInstaller {
         }
 
         // Start newly installed binary; automatically roll back to `.bak` on startup failure.
-        let live_snapshot: ExternalPluginSnapshot = if let Some(ref mock_probed) =
-            test_probe_override
-        {
-            let has_builtin = self.manager.has_builtin(&plugin_id);
-            ExternalPluginSnapshot {
-                id: plugin_id.clone(),
-                category: category.to_owned(),
-                binary_path: target_path.to_string_lossy().into_owned(),
-                socket_path: String::new(),
-                boot_id: Uuid::new_v4().to_string(),
-                source: if has_builtin {
-                    "override".to_owned()
-                } else {
-                    "external".to_owned()
-                },
-                removable: true,
-                has_builtin_fallback: has_builtin,
-                running: false,
-                manifest: mock_probed.manifest.clone(),
-            }
-        } else {
-            match self.manager.reload_plugin(&plugin_id).await {
-                Ok(snap) => snap,
-                Err(start_err) => {
-                    let _ = std::fs::remove_file(&target_path);
-                    if let Some(ref bak) = backup_path {
-                        let _ = std::fs::rename(bak, &target_path);
-                        let _ = self.manager.reload_plugin(&plugin_id).await;
-                    }
-                    return Err(InstallError::Hex(HexError::Network(format!(
-                        "新插件启动失败并已自动回滚: {start_err}"
-                    ))));
+        let live_snapshot: ExternalPluginSnapshot =
+            if let Some(ref mock_probed) = test_probe_override {
+                let has_builtin = self.manager.has_builtin(&plugin_id);
+                ExternalPluginSnapshot {
+                    id: plugin_id.clone(),
+                    category: category.to_owned(),
+                    binary_path: target_path.to_string_lossy().into_owned(),
+                    socket_path: String::new(),
+                    boot_id: Uuid::new_v4().to_string(),
+                    source: if has_builtin {
+                        "override".to_owned()
+                    } else {
+                        "external".to_owned()
+                    },
+                    removable: true,
+                    has_builtin_fallback: has_builtin,
+                    running: false,
+                    manifest: mock_probed.manifest.clone(),
                 }
-            }
-        };
+            } else {
+                match self.manager.reload_plugin(&plugin_id).await {
+                    Ok(snap) => snap,
+                    Err(start_err) => {
+                        let _ = std::fs::remove_file(&target_path);
+                        if let Some(ref bak) = backup_path {
+                            let _ = std::fs::rename(bak, &target_path);
+                            let _ = self.manager.reload_plugin(&plugin_id).await;
+                        }
+                        return Err(InstallError::Hex(HexError::Network(format!(
+                            "新插件启动失败并已自动回滚: {start_err}"
+                        ))));
+                    }
+                }
+            };
 
         if let Some(ref bak) = backup_path {
             let _ = std::fs::remove_file(bak);
@@ -1163,6 +1193,18 @@ impl PluginInstaller {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| now_str.clone());
 
+        let effective_version = declared_version
+            .or_else(|| {
+                live_snapshot
+                    .manifest
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| probed.version.clone());
+
         let record = InstalledPluginRecord {
             id: plugin_id.clone(),
             category: live_snapshot.category.clone(),
@@ -1172,12 +1214,7 @@ impl PluginInstaller {
                 .and_then(Value::as_str)
                 .unwrap_or(&probed.display_name)
                 .to_owned(),
-            version: live_snapshot
-                .manifest
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or(&probed.version)
-                .to_owned(),
+            version: effective_version.clone(),
             api_version: live_snapshot
                 .manifest
                 .get("api_version")
@@ -1196,6 +1233,13 @@ impl PluginInstaller {
         meta.plugins.insert(plugin_id.clone(), record.clone());
         self.save_installed_metadata(meta)?;
 
+        let mut view_manifest = live_snapshot.manifest;
+        if !effective_version.is_empty()
+            && let Some(obj) = view_manifest.as_object_mut()
+        {
+            obj.insert("version".into(), Value::String(effective_version));
+        }
+
         let can_upgrade = install_method == "manifest_url" && !source_url.is_empty();
         let view = InstalledPluginView {
             id: live_snapshot.id,
@@ -1206,7 +1250,7 @@ impl PluginInstaller {
             source: live_snapshot.source,
             removable: live_snapshot.removable,
             has_builtin_fallback: live_snapshot.has_builtin_fallback,
-            manifest: live_snapshot.manifest,
+            manifest: view_manifest,
             install_meta: Some(record),
             can_upgrade,
         };
@@ -1233,7 +1277,11 @@ impl PluginInstaller {
         req: InstallUrlRequest,
         depth: u8,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<InstallResult, InstallError>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = std::result::Result<InstallResult, InstallError>>
+                + Send
+                + 'a,
+        >,
     > {
         Box::pin(async move {
             if !is_install_enabled() {
@@ -1261,56 +1309,65 @@ impl PluginInstaller {
                 })
                 .await?;
 
-            let (download_url, expected_sha256, expected_plugin_id, source_url, install_method) =
-                match inspected.kind.as_str() {
-                    "registry" => {
-                        let target_id = req
-                            .plugin_id
-                            .as_deref()
-                            .map(normalize_plugin_id)
-                            .unwrap_or_default();
-                        if target_id.is_empty() {
-                            return Err(InstallError::Hex(HexError::InvalidInput(
-                                "该链接为多插件索引，请指定要安装的 plugin_id".into(),
-                            )));
-                        }
-                        let reg = inspected.registry.ok_or_else(|| {
-                            InstallError::Hex(HexError::InvalidInput("仓库索引为空".into()))
-                        })?;
-                        let entry = reg
-                            .plugins
-                            .into_iter()
-                            .find(|e| e.id == target_id)
-                            .ok_or_else(|| {
-                                InstallError::Hex(HexError::NotFound(format!(
-                                    "仓库索引中未找到插件: {target_id}"
-                                )))
-                            })?;
-                        let next_auth = inherited_auth_for_target(
-                            &origin_url,
-                            &entry.manifest_url,
-                            effective_auth.as_deref(),
-                        );
-                        let inherited_sha = req.sha256.or_else(|| {
-                            let s = entry.artifact_sha256.trim();
-                            (!s.is_empty()).then(|| s.to_owned())
-                        });
-                        let sub_req = InstallUrlRequest {
-                            url: entry.manifest_url,
-                            plugin_id: Some(entry.id),
-                            sha256: inherited_sha,
-                            auth_header: next_auth,
-                            use_proxy: req.use_proxy,
-                            proxy_url: req.proxy_url,
-                            allow_overwrite: req.allow_overwrite,
-                        };
-                        return self.install_from_url_depth(sub_req, depth + 1).await;
+            let (
+                download_url,
+                expected_sha256,
+                expected_plugin_id,
+                source_url,
+                install_method,
+                package_version,
+            ) = match inspected.kind.as_str() {
+                "registry" => {
+                    let target_id = req
+                        .plugin_id
+                        .as_deref()
+                        .map(normalize_plugin_id)
+                        .unwrap_or_default();
+                    if target_id.is_empty() {
+                        return Err(InstallError::Hex(HexError::InvalidInput(
+                            "该链接为多插件索引，请指定要安装的 plugin_id".into(),
+                        )));
                     }
-                    "manifest" => {
-                        let mf = inspected.manifest.ok_or_else(|| {
-                            InstallError::Hex(HexError::InvalidInput("插件清单为空".into()))
+                    let reg = inspected.registry.ok_or_else(|| {
+                        InstallError::Hex(HexError::InvalidInput("仓库索引为空".into()))
+                    })?;
+                    let entry = reg
+                        .plugins
+                        .into_iter()
+                        .find(|e| e.id == target_id)
+                        .ok_or_else(|| {
+                            InstallError::Hex(HexError::NotFound(format!(
+                                "仓库索引中未找到插件: {target_id}"
+                            )))
                         })?;
-                        let art = inspected.matched_artifact.filter(|_| inspected.platform_supported).ok_or_else(|| {
+                    let next_auth = inherited_auth_for_target(
+                        &origin_url,
+                        &entry.manifest_url,
+                        effective_auth.as_deref(),
+                    );
+                    let inherited_sha = req.sha256.or_else(|| {
+                        let s = entry.artifact_sha256.trim();
+                        (!s.is_empty()).then(|| s.to_owned())
+                    });
+                    let sub_req = InstallUrlRequest {
+                        url: entry.manifest_url,
+                        plugin_id: Some(entry.id),
+                        sha256: inherited_sha,
+                        auth_header: next_auth,
+                        use_proxy: req.use_proxy,
+                        proxy_url: req.proxy_url,
+                        allow_overwrite: req.allow_overwrite,
+                    };
+                    return self.install_from_url_depth(sub_req, depth + 1).await;
+                }
+                "manifest" => {
+                    let mf = inspected.manifest.ok_or_else(|| {
+                        InstallError::Hex(HexError::InvalidInput("插件清单为空".into()))
+                    })?;
+                    let art = inspected
+                        .matched_artifact
+                        .filter(|_| inspected.platform_supported)
+                        .ok_or_else(|| {
                             InstallError::Hex(HexError::InvalidInput(format!(
                                 "插件「{}」不提供当前平台（{}）的构建产物，可用平台: {}",
                                 mf.id,
@@ -1318,33 +1375,36 @@ impl PluginInstaller {
                                 inspected.available_platforms.join(", ")
                             )))
                         })?;
-                        let sha = if !art.sha256.trim().is_empty() {
-                            Some(art.sha256)
-                        } else {
-                            req.sha256.clone()
-                        };
-                        (
-                            art.url,
-                            sha,
-                            Some(mf.id),
-                            Some(inspected.url),
-                            "manifest_url".to_owned(),
-                        )
-                    }
-                    _ => (
-                        req_url,
-                        req.sha256.clone(),
-                        req.plugin_id.clone(),
+                    let sha = if !art.sha256.trim().is_empty() {
+                        Some(art.sha256)
+                    } else {
+                        req.sha256.clone()
+                    };
+                    let pkg_ver = {
+                        let v = mf.version.trim();
+                        (!v.is_empty()).then(|| v.to_owned())
+                    };
+                    (
+                        art.url,
+                        sha,
+                        Some(mf.id),
                         Some(inspected.url),
-                        "url".to_owned(),
-                    ),
-                };
+                        "manifest_url".to_owned(),
+                        pkg_ver,
+                    )
+                }
+                _ => (
+                    req_url,
+                    req.sha256.clone(),
+                    req.plugin_id.clone(),
+                    Some(inspected.url),
+                    "url".to_owned(),
+                    None,
+                ),
+            };
 
-            let dl_inherited_auth = inherited_auth_for_target(
-                &origin_url,
-                &download_url,
-                effective_auth.as_deref(),
-            );
+            let dl_inherited_auth =
+                inherited_auth_for_target(&origin_url, &download_url, effective_auth.as_deref());
             let (dl_fetch_url, dl_auth, _) =
                 extract_remote_url_and_auth(&download_url, dl_inherited_auth.as_deref())?;
             let client = self.build_http_client(
@@ -1387,8 +1447,8 @@ impl PluginInstaller {
             let mut payload = Vec::new();
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk
-                    .map_err(|e| HexError::Network(format!("读取插件包下载流失败: {e}")))?;
+                let chunk =
+                    chunk.map_err(|e| HexError::Network(format!("读取插件包下载流失败: {e}")))?;
                 if payload.len() + chunk.len() > MAX_UPLOAD_BYTES {
                     return Err(InstallError::Hex(HexError::InvalidInput(format!(
                         "插件包体积超过限制（最大 {} MiB）",
@@ -1407,6 +1467,7 @@ impl PluginInstaller {
                     allow_overwrite: req.allow_overwrite,
                     source_url,
                     install_method: Some(install_method),
+                    package_version,
                 },
             )
             .await
@@ -1459,21 +1520,22 @@ impl PluginInstaller {
         let mf = inspected
             .manifest
             .filter(|_| inspected.kind == "manifest")
-            .ok_or_else(|| {
-                HexError::InvalidInput("来源链接不再返回有效的插件清单 JSON".into())
-            })?;
+            .ok_or_else(|| HexError::InvalidInput("来源链接不再返回有效的插件清单 JSON".into()))?;
 
-        let current_version = self
-            .manager
-            .get_running_plugin(&plugin_id)
-            .and_then(|s| {
-                s.manifest
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
+        let current_version = Some(rec.version.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.manager.get_running_plugin(&plugin_id).and_then(|s| {
+                    s.manifest
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
             })
-            .unwrap_or_else(|| rec.version.clone());
+            .unwrap_or_default();
 
         let latest_version = mf.version;
         let has_update = !latest_version.is_empty()
@@ -1607,11 +1669,26 @@ impl PluginInstaller {
 // Safe Archive Extraction & Binary Discovery
 // ============================================================================
 
+struct ExtractedPluginArtifact {
+    binary_path: PathBuf,
+    manifest_version: Option<String>,
+}
+
+#[cfg(test)]
 fn extract_or_resolve_binary(
     payload_bytes: &[u8],
     original_name: &str,
     extract_dir: &Path,
 ) -> Result<PathBuf> {
+    extract_or_resolve_binary_with_meta(payload_bytes, original_name, extract_dir)
+        .map(|extracted| extracted.binary_path)
+}
+
+fn extract_or_resolve_binary_with_meta(
+    payload_bytes: &[u8],
+    original_name: &str,
+    extract_dir: &Path,
+) -> Result<ExtractedPluginArtifact> {
     let lower_name = original_name.trim().to_ascii_lowercase();
     let is_gzip = payload_bytes.len() >= 2 && payload_bytes[0] == 0x1F && payload_bytes[1] == 0x8B;
     let is_zip = payload_bytes.len() >= 4
@@ -1622,21 +1699,37 @@ fn extract_or_resolve_binary(
 
     if is_gzip || lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
         extract_tar_gz_safe(payload_bytes, extract_dir)?;
-        return pick_extracted_plugin_binary(extract_dir);
+        let (entrypoint, manifest_version) = resolve_unified_zip_manifest(extract_dir)?;
+        let binary_path = match entrypoint {
+            Some(path) => path,
+            None => pick_extracted_plugin_binary(extract_dir)?,
+        };
+        return Ok(ExtractedPluginArtifact {
+            binary_path,
+            manifest_version,
+        });
     }
     if is_zip || lower_name.ends_with(".zip") {
         extract_zip_safe(payload_bytes, extract_dir)?;
-        if let Some(entrypoint) = resolve_unified_zip_manifest_entrypoint(extract_dir)? {
-            return Ok(entrypoint);
-        }
-        return pick_extracted_plugin_binary(extract_dir);
+        let (entrypoint, manifest_version) = resolve_unified_zip_manifest(extract_dir)?;
+        let binary_path = match entrypoint {
+            Some(path) => path,
+            None => pick_extracted_plugin_binary(extract_dir)?,
+        };
+        return Ok(ExtractedPluginArtifact {
+            binary_path,
+            manifest_version,
+        });
     }
 
     // Raw executable binary directly uploaded.
     std::fs::create_dir_all(extract_dir)?;
     let raw_path = extract_dir.join("payload.bin");
     std::fs::write(&raw_path, payload_bytes)?;
-    Ok(raw_path)
+    Ok(ExtractedPluginArtifact {
+        binary_path: raw_path,
+        manifest_version: None,
+    })
 }
 
 /// Safely extracts a `.tar.gz` / `.tgz` archive enforcing ZipSlip checks, symlink/hardlink
@@ -1651,8 +1744,8 @@ pub(crate) fn extract_tar_gz_safe(archive_bytes: &[u8], dest_dir: &Path) -> Resu
 
     let mut total_written: u64 = 0;
     for entry_res in entries {
-        let mut entry = entry_res
-            .map_err(|e| HexError::InvalidInput(format!("读取 tar.gz 条目失败: {e}")))?;
+        let mut entry =
+            entry_res.map_err(|e| HexError::InvalidInput(format!("读取 tar.gz 条目失败: {e}")))?;
         let raw_name_bytes = entry.path_bytes();
         let raw_name = std::str::from_utf8(&raw_name_bytes)
             .map_err(|_| HexError::InvalidInput("压缩包包含非 UTF-8 路径条目".into()))?;
@@ -1710,9 +1803,7 @@ pub(crate) fn extract_zip_safe(archive_bytes: &[u8], dest_dir: &Path) -> Result<
             .map_err(|e| HexError::InvalidInput(format!("读取 zip 条目名称失败: {e}")))?
             .into_owned();
 
-        let is_unix_symlink = zf
-            .unix_mode()
-            .is_some_and(|m| (m & 0o170_000) == 0o120_000);
+        let is_unix_symlink = zf.unix_mode().is_some_and(|m| (m & 0o170_000) == 0o120_000);
         if zf.is_symlink() || is_unix_symlink {
             return Err(HexError::InvalidInput(format!(
                 "压缩包不允许包含符号链接条目: {raw_name:?}"
@@ -1807,10 +1898,8 @@ fn parse_unified_lux_index_as_hexgate_registry(val: &Value) -> Option<PluginRegi
             .get("category")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let is_hexgate = matches!(
-            plugin_type,
-            "vfs_storage" | "vfs_source" | "vfs_downloader"
-        ) || matches!(raw_category, "STORAGE" | "SOURCE" | "DOWNLOADER")
+        let is_hexgate = matches!(plugin_type, "vfs_storage" | "vfs_source" | "vfs_downloader")
+            || matches!(raw_category, "STORAGE" | "SOURCE" | "DOWNLOADER")
             || raw_id.starts_with("org.hexgate.");
         if !is_hexgate {
             continue;
@@ -1856,9 +1945,7 @@ fn parse_unified_lux_index_as_hexgate_registry(val: &Value) -> Option<PluginRegi
 
         let (manifest_url, artifact_sha256) = if let Some(url) = explicit_manifest {
             (url, String::new())
-        } else if let Some((url, sha)) =
-            select_unified_package_for_host(item, cur_os, cur_arch)
-        {
+        } else if let Some((url, sha)) = select_unified_package_for_host(item, cur_os, cur_arch) {
             (url, sha)
         } else {
             continue;
@@ -1907,7 +1994,10 @@ fn select_unified_package_for_host(
 ) -> Option<(String, String)> {
     let packages = item.get("packages").and_then(Value::as_array)?;
     for pkg in packages {
-        let p_os = pkg.get("platform").and_then(Value::as_str).unwrap_or_default();
+        let p_os = pkg
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let p_arch = pkg.get("arch").and_then(Value::as_str).unwrap_or_default();
         let os_match = p_os.eq_ignore_ascii_case(cur_os) || p_os == "*";
         let arch_match = match cur_arch {
@@ -1934,14 +2024,20 @@ fn select_unified_package_for_host(
     None
 }
 
-fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<PathBuf>> {
+fn resolve_unified_zip_manifest(extract_dir: &Path) -> Result<(Option<PathBuf>, Option<String>)> {
     let manifest_path = extract_dir.join("manifest.json");
     if !manifest_path.is_file() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let bytes = std::fs::read(&manifest_path)?;
     let val: Value = serde_json::from_slice(&bytes)
         .map_err(|e| HexError::InvalidInput(format!("解析插件包内 manifest.json 失败: {e}")))?;
+    let manifest_version = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     if let Some(files) = val.get("files").and_then(Value::as_array) {
         for file_entry in files {
@@ -1978,7 +2074,7 @@ fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, manifest_version));
     };
     let rel = sanitize_archive_member_path(entrypoint_raw)?;
     let full = extract_dir.join(&rel);
@@ -1987,7 +2083,7 @@ fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<
             "插件压缩包缺少 runtime.entrypoint 指定的可执行文件: {rel}"
         )));
     }
-    Ok(Some(full))
+    Ok((Some(full), manifest_version))
 }
 
 fn pick_extracted_plugin_binary(extract_dir: &Path) -> Result<PathBuf> {
@@ -2147,11 +2243,11 @@ mod tests {
     use std::collections::HashSet;
     use std::io::Write as _;
 
-    use axum::http::{header, StatusCode};
+    use axum::http::{StatusCode, header};
     use axum::routing::get;
     use axum::{Json, Router};
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use serde_json::json;
     use tokio::net::TcpListener;
     use zip::write::SimpleFileOptions;
@@ -2368,13 +2464,18 @@ mod tests {
                 "hexgate-driver-customx",
                 &bin,
                 InstallBytesOptions {
-                    expected_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+                    expected_sha256: Some(
+                        "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                    ),
                     ..Default::default()
                 },
             )
             .await
             .unwrap_err();
-        assert!(matches!(sha_err, InstallError::Hex(HexError::InvalidInput(_))));
+        assert!(matches!(
+            sha_err,
+            InstallError::Hex(HexError::InvalidInput(_))
+        ));
         assert!(sha_err.to_string().contains("SHA-256"));
 
         // 2. Successful install persists installed.json
@@ -2476,7 +2577,10 @@ mod tests {
             .expect("overwrite v2");
         assert!(upgraded.replaced);
         assert_eq!(upgraded.previous_version, "1.0.0");
-        assert_eq!(installer.list_installed_records()["customx"].version, "2.0.0");
+        assert_eq!(
+            installer.list_installed_records()["customx"].version,
+            "2.0.0"
+        );
 
         // 5. Uninstall removes binary & installed.json entry
         let uninstalled = installer
@@ -2743,7 +2847,10 @@ mod tests {
 
         // 3. Updating installer's live default_proxy_url makes legacy check_update(..., true) use it too
         installer.set_default_proxy_url(Some(proxy_url.clone()));
-        assert_eq!(installer.default_proxy_url().as_deref(), Some(proxy_url.as_str()));
+        assert_eq!(
+            installer.default_proxy_url().as_deref(),
+            Some(proxy_url.as_str())
+        );
         let chk2 = installer
             .check_update("proxydemo", None, true)
             .await
@@ -3103,7 +3210,11 @@ mod tests {
     #[test]
     fn parse_unified_lux_index_filters_hexgate_vfs_plugins() {
         let cur_os = host_os();
-        let cur_arch = if host_arch() == "amd64" { "x86_64" } else { "aarch64" };
+        let cur_arch = if host_arch() == "amd64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
         let val = json!({
             "formatVersion": 1,
             "plugins": [
@@ -3149,15 +3260,18 @@ mod tests {
             ]
         });
 
-        let reg = parse_unified_lux_index_as_hexgate_registry(&val)
-            .expect("unified index should parse");
+        let reg =
+            parse_unified_lux_index_as_hexgate_registry(&val).expect("unified index should parse");
         assert_eq!(reg.plugins.len(), 2);
         assert_eq!(reg.plugins[0].id, "webdav");
         assert_eq!(reg.plugins[0].category, "storage");
         assert_eq!(reg.plugins[0].manifest_url, "hexgate/webdav/manifest.json");
         assert_eq!(reg.plugins[1].id, "hdhive");
         assert_eq!(reg.plugins[1].category, "source");
-        assert_eq!(reg.plugins[1].manifest_url, "https://example.com/hdhive.zip");
+        assert_eq!(
+            reg.plugins[1].manifest_url,
+            "https://example.com/hdhive.zip"
+        );
         assert_eq!(reg.plugins[1].artifact_sha256, "a".repeat(64));
     }
 
@@ -3220,5 +3334,170 @@ mod tests {
         let err = extract_or_resolve_binary(&bad_zip, "bad.zip", &tmp.path().join("bad"))
             .expect_err("corrupted sha256 must fail");
         assert!(err.to_string().contains("SHA-256"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn package_version_overrides_hardcoded_binary_version_in_record_view_and_update_check() {
+        let dir = external_tempdir();
+        let installer = make_installer(dir.path(), &[]);
+        let plat = host_platform();
+        let bin_bytes = make_synthetic_binary(host_os(), host_arch());
+        let bin_sha = sha256_hex(&bin_bytes);
+
+        let zip_buf = {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("bin/hexgate-source-dian115", opts).unwrap();
+            zw.write_all(&bin_bytes).unwrap();
+            zw.start_file("manifest.json", opts).unwrap();
+            let mf = json!({
+                "formatVersion": 2,
+                "id": "org.hexgate.dian115",
+                "version": "0.2.2",
+                "apiVersion": 3,
+                "runtime": {
+                    "kind": "process",
+                    "transport": "uds-http",
+                    "entrypoint": "bin/hexgate-source-dian115"
+                },
+                "files": [
+                    { "path": "bin/hexgate-source-dian115", "sha256": bin_sha }
+                ]
+            });
+            zw.write_all(mf.to_string().as_bytes()).unwrap();
+            zw.finish().unwrap();
+            cursor.into_inner()
+        };
+
+        let hardcoded_probe = ProbedPluginInfo {
+            id: "dian115".into(),
+            category: "source".into(),
+            display_name: "颠影 115".into(),
+            version: "0.1.0".into(),
+            api_version: "vfs.v1".into(),
+            manifest: json!({
+                "id": "dian115",
+                "category": "source",
+                "display_name": "颠影 115",
+                "version": "0.1.0",
+                "api_version": "vfs.v1"
+            }),
+        };
+
+        // 1. Installing a unified zip without explicit package_version adopts zip manifest.json version.
+        let installed = installer
+            .install_from_bytes_inner(
+                "org.hexgate.dian115-0.2.2-linux-x86_64.zip",
+                &zip_buf,
+                InstallBytesOptions {
+                    expected_sha256: Some(sha256_hex(&zip_buf)),
+                    install_method: Some("upload".into()),
+                    ..Default::default()
+                },
+                Some(hardcoded_probe.clone()),
+            )
+            .await
+            .expect("install unified zip");
+        assert_eq!(installed.package.manifest["version"], "0.2.2");
+        assert_eq!(
+            installed.package.install_meta.as_ref().unwrap().version,
+            "0.2.2"
+        );
+        assert_eq!(
+            installer.list_installed_records()["dian115"].version,
+            "0.2.2"
+        );
+
+        // 2. Conflict reports manifest package versions rather than binary's hardcoded 0.1.0.
+        let conflict = installer
+            .install_from_bytes_inner(
+                "org.hexgate.dian115-0.2.3-linux-x86_64.zip",
+                &zip_buf,
+                InstallBytesOptions {
+                    allow_overwrite: false,
+                    package_version: Some("0.2.3".into()),
+                    ..Default::default()
+                },
+                Some(hardcoded_probe.clone()),
+            )
+            .await
+            .expect_err("conflict without overwrite");
+        match conflict {
+            InstallError::Conflict {
+                existing_version,
+                incoming_version,
+                ..
+            } => {
+                assert_eq!(existing_version, "0.2.2");
+                assert_eq!(incoming_version, "0.2.3");
+            }
+            other => panic!("expected InstallError::Conflict, got {other:?}"),
+        }
+
+        // 3. Overwrite with manifest_url + package_version 0.2.3 updates record & satisfies check_update.
+        let plat_clone = plat.clone();
+        let app = Router::new().route(
+            "/manifest.json",
+            get(move || {
+                let p = plat_clone.clone();
+                async move {
+                    Json(json!({
+                        "schema": PLUGIN_PACKAGE_SCHEMA_V1,
+                        "id": "dian115",
+                        "category": "source",
+                        "display_name": "颠影 115",
+                        "version": "0.2.3",
+                        "api_version": "vfs.v1",
+                        "artifacts": {
+                            p: {
+                                "url": "./dian115.zip",
+                                "sha256": "deadbeef",
+                                "size": 128
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let manifest_url = format!("http://{addr}/manifest.json");
+        let upgraded = installer
+            .install_from_bytes_inner(
+                "org.hexgate.dian115-0.2.3-linux-x86_64.zip",
+                &zip_buf,
+                InstallBytesOptions {
+                    allow_overwrite: true,
+                    install_method: Some("manifest_url".into()),
+                    source_url: Some(manifest_url),
+                    package_version: Some("0.2.3".into()),
+                    ..Default::default()
+                },
+                Some(hardcoded_probe),
+            )
+            .await
+            .expect("upgrade to 0.2.3");
+        assert!(upgraded.replaced);
+        assert_eq!(upgraded.previous_version, "0.2.2");
+        assert_eq!(upgraded.package.manifest["version"], "0.2.3");
+        assert_eq!(
+            installer.list_installed_records()["dian115"].version,
+            "0.2.3"
+        );
+
+        let chk = installer
+            .check_update_with_proxy("dian115", None, false, None)
+            .await
+            .expect("check update after upgrade");
+        assert_eq!(chk.current_version, "0.2.3");
+        assert_eq!(chk.latest_version, "0.2.3");
+        assert!(!chk.has_update);
+
+        server.abort();
     }
 }

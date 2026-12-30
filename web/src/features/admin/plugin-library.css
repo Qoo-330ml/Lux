@@ -21,6 +21,17 @@
   flex-wrap: wrap;
 }
 
+.lux-admin-plugin-feedback {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--lux-accent) 30%, var(--lux-hairline));
+  border-radius: var(--lux-radius-md);
+  color: var(--lux-text);
+  background: color-mix(in srgb, var(--lux-accent) 10%, var(--lux-surface-raised));
+  font-size: .78rem;
+  line-height: 1.45;
+}
+
 .lux-admin-plugin-store-trigger:hover {
   border-color: var(--lux-line);
   background: var(--lux-surface-hover);

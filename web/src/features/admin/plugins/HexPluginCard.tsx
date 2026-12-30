@@ -38,6 +38,7 @@ export function HexPluginCard({
   toggling,
   uninstalling,
   upgrading,
+  updateInfo,
   onInstall,
   onToggleEnabled,
   onConfigure,
@@ -50,6 +51,7 @@ export function HexPluginCard({
   toggling: boolean;
   uninstalling: boolean;
   upgrading: boolean;
+  updateInfo?: { latestVersion: string; hasUpdate: boolean };
   onInstall: () => void;
   onToggleEnabled: (enabled: boolean) => void;
   onConfigure: (route: string) => void;
@@ -111,7 +113,12 @@ export function HexPluginCard({
         <div className="lux-admin-plugin-heading-line">
           <h2>{displayName}</h2>
           <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
-            <span className="lux-admin-plugin-version">{pkg.version ? `v${pkg.version}` : "版本未知"}</span>
+            <span className="lux-admin-plugin-version">
+              {pkg.version ? `v${pkg.version}` : "版本未知"}
+              {updateInfo?.hasUpdate && updateInfo.latestVersion && updateInfo.latestVersion !== pkg.version
+                ? ` · 最新 v${updateInfo.latestVersion}`
+                : ""}
+            </span>
             <span className="lux-admin-plugin-category">{hexPluginCategoryLabel(pkg.category)}</span>
             <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>
               {editionBadge.label}
@@ -144,7 +151,12 @@ export function HexPluginCard({
                 disabled={upgrading || uninstalling}
                 onClick={onUpgrade}
               >
-                <RefreshCw size={14} /> {upgrading ? "更新中…" : "更新插件"}
+                <RefreshCw size={14} />{" "}
+                {upgrading
+                  ? "更新中…"
+                  : updateInfo?.hasUpdate && updateInfo.latestVersion
+                    ? `更新至 v${updateInfo.latestVersion}`
+                    : "更新插件"}
               </LuxButton>
             ) : null}
             <button

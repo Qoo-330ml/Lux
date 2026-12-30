@@ -356,4 +356,96 @@ describe("Unified AdminPluginsPage (Lux + Hexgate)", () => {
     expect(incompatibleBtn?.disabled).toBe(true);
     expect(incompatibleBtn?.textContent).toContain("当前版本不适用");
   });
+
+  it("checks Hexgate package updates and shows clear upgrade feedback after upgrading", async () => {
+    hexPackages = [
+      ...hexPackages,
+      makeHexPkg({
+        id: "dian115",
+        display_name: "颠影 115",
+        category: "source",
+        source: "external",
+        builtin: false,
+        installed: true,
+        enabled: true,
+        configured: true,
+        running: true,
+        status: "ready",
+        removable: true,
+        can_upgrade: true,
+        version: "0.2.1",
+        instance_count: 1,
+      }),
+    ];
+
+    vi.spyOn(api, "checkAdminHexPluginUpdate").mockResolvedValue({
+      plugin_id: "dian115",
+      current_version: "0.2.1",
+      latest_version: "0.2.2",
+      has_update: true,
+    });
+    vi.spyOn(api, "upgradeAdminHexPlugin").mockImplementation(async () => {
+      hexPackages = hexPackages.map((pkg) =>
+        pkg.id === "dian115" ? { ...pkg, version: "0.2.2" } : pkg,
+      );
+      return {
+        ok: true,
+        replaced: true,
+        previous_version: "0.2.1",
+        package: {
+          id: "dian115",
+          manifest: {
+            display_name: "颠影 115",
+            version: "0.2.2",
+          },
+          install_meta: {
+            version: "0.2.2",
+          },
+        },
+      };
+    });
+
+    await renderPage();
+
+    const installedTab = container.querySelector<HTMLButtonElement>('[aria-pressed="false"]');
+    await act(async () => {
+      installedTab?.click();
+    });
+
+    const checkBtn = container.querySelector<HTMLButtonElement>('button[aria-label="检查插件更新"]');
+    expect(checkBtn).not.toBeNull();
+    await act(async () => {
+      checkBtn?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(api.checkAdminHexPluginUpdate).toHaveBeenCalledWith("dian115");
+    expect(container.querySelector(".lux-admin-plugin-feedback")?.textContent).toContain(
+      "检查完成，发现 1 个可更新插件。",
+    );
+
+    const dianCard = container.querySelector<HTMLElement>('[data-plugin-id="dian115"]');
+    expect(dianCard?.textContent).toContain("v0.2.1 · 最新 v0.2.2");
+
+    const upgradeBtn = dianCard?.querySelector<HTMLButtonElement>('button[aria-label="更新插件 颠影 115"]');
+    expect(upgradeBtn?.textContent).toContain("更新至 v0.2.2");
+    await act(async () => {
+      upgradeBtn?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(api.upgradeAdminHexPlugin).toHaveBeenCalledWith("dian115");
+    expect(container.querySelector(".lux-admin-plugin-feedback")?.textContent).toContain(
+      "已将「颠影 115」从 v0.2.1 更新至 v0.2.2。",
+    );
+    const updatedCard = container.querySelector<HTMLElement>('[data-plugin-id="dian115"]');
+    expect(updatedCard?.textContent).toContain("v0.2.2");
+    expect(updatedCard?.textContent).not.toContain("最新 v0.2.2");
+  });
 });

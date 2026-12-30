@@ -17,7 +17,9 @@ import type {
   AdminEmbyMigrationPersonFavorite,
   AdminEmbyMigrationUserLink,
   AdminMetadataReidentifyStart,
+  AdminHexPluginCheckUpdateResponse,
   AdminHexPluginPackagesResponse,
+  AdminHexPluginUpgradeResponse,
   AdminPlugin,
   AdminPluginConfigImageUpload,
   AdminPluginHealthReport,
@@ -337,8 +339,15 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
     );
   }
 
+  checkAdminHexPluginUpdate(pluginId: string) {
+    return this.request<AdminHexPluginCheckUpdateResponse>(
+      `/api/hex/plugins/packages/${encodeURIComponent(pluginId)}/check-update`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
   upgradeAdminHexPlugin(pluginId: string) {
-    return this.request<Record<string, unknown>>(
+    return this.request<AdminHexPluginUpgradeResponse>(
       `/api/hex/plugins/packages/${encodeURIComponent(pluginId)}/upgrade`,
       { method: "POST", body: JSON.stringify({}) },
     );
