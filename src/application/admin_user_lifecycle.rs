@@ -24,6 +24,8 @@ pub(crate) struct BatchUserStatusItemResult {
     pub(crate) error_code: Option<BatchUserStatusErrorCode>,
     #[serde(skip)]
     pub(crate) hls_session_ids: Vec<String>,
+    #[serde(skip)]
+    pub(crate) username: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,6 +48,7 @@ pub(crate) async fn update_users_disabled_status(
                 success: false,
                 error_code: Some(BatchUserStatusErrorCode::InvalidUserId),
                 hls_session_ids: Vec::new(),
+                username: None,
             });
             continue;
         };
@@ -60,29 +63,33 @@ pub(crate) async fn update_users_disabled_status(
             )
             .await
         {
-            Ok(Some((_, hls_session_ids))) => BatchUserStatusItemResult {
+            Ok(Some((updated_user, hls_session_ids))) => BatchUserStatusItemResult {
                 user_id,
                 success: true,
                 error_code: None,
                 hls_session_ids,
+                username: Some(updated_user.username_normalized),
             },
             Ok(None) => BatchUserStatusItemResult {
                 user_id,
                 success: false,
                 error_code: Some(BatchUserStatusErrorCode::UserNotFound),
                 hls_session_ids: Vec::new(),
+                username: None,
             },
             Err(UserStoreError::LastManager) => BatchUserStatusItemResult {
                 user_id,
                 success: false,
                 error_code: Some(BatchUserStatusErrorCode::LastManager),
                 hls_session_ids: Vec::new(),
+                username: None,
             },
             Err(_) => BatchUserStatusItemResult {
                 user_id,
                 success: false,
                 error_code: Some(BatchUserStatusErrorCode::StorageUnavailable),
                 hls_session_ids: Vec::new(),
+                username: None,
             },
         };
         results.push(outcome);

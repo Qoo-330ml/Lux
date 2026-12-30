@@ -7,9 +7,10 @@ import type { AdminUser } from "../../../../lib/api/types";
 import { LuxButton, LuxSwitch, useLuxConfirm } from "../../../../components/ui";
 import { DetailDisclosure } from "../../users/DetailDisclosure";
 import { formatTimestamp } from "../../users/format";
+import { formatHexBanReason, hexAdminUsersQueryKey, type HexAdminUserSummary } from "../../users/hex-membership";
 import { useCurrentUserId } from "../../users/useCurrentUserId";
 
-export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
+export function AdminUserLifecycleActions({ user, hexSummary }: { user: AdminUser; hexSummary?: HexAdminUserSummary }) {
   const confirm = useLuxConfirm();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -28,6 +29,7 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
       return { user: merged };
     });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+    void queryClient.invalidateQueries({ queryKey: hexAdminUsersQueryKey });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserWebSessionsRoot(user.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserEmbySessionsRoot(user.id) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminUserPlaybackSessionsRoot(user.id) });
@@ -47,6 +49,7 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
       queryClient.removeQueries({ queryKey: queryKeys.adminUser(user.id) });
       queryClient.removeQueries({ queryKey: queryKeys.adminUserAccess(user.id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers });
+      void queryClient.invalidateQueries({ queryKey: hexAdminUsersQueryKey });
       void queryClient.invalidateQueries({ queryKey: queryKeys.adminDashboard });
     },
     onError: (cause) => setError(cause.message),
@@ -65,8 +68,14 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
     disable.mutate();
   }
 
+  const hasDisableReason = user.deletedAt == null && Boolean(hexSummary?.banned);
+  const disableReasonText = hasDisableReason ? formatHexBanReason(hexSummary?.ban_reason, hexSummary?.ban_message) : "";
+
   async function confirmEnable() {
-    if (pending || !(await confirm(`启用“${displayName}”后，用户可以重新登录。确定继续吗？`))) return;
+    const prompt = hasDisableReason
+      ? `启用“${displayName}”后将同步清除「${disableReasonText}」限制并恢复登录。确定继续吗？`
+      : `启用“${displayName}”后，用户可以重新登录。确定继续吗？`;
+    if (pending || !(await confirm(prompt))) return;
     setError("");
     enable.mutate();
   }
@@ -112,13 +121,15 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
     updateRole.mutate(next);
   }
 
-  const statusLabel = user.deletedAt != null ? "回收站" : user.isDisabled ? "已禁用" : "正常";
+  const isDisabled = user.deletedAt == null && (user.isDisabled || hasDisableReason);
+  const statusLabel = user.deletedAt != null ? "回收站" : isDisabled ? "已禁用" : "正常";
 
   return (
     <section className="lux-admin-panel lux-admin-user-lifecycle-panel" aria-labelledby="lux-admin-user-lifecycle-title">
-      <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-lifecycle-title">账号状态</h2></div><span className={user.deletedAt != null || user.isDisabled ? "lux-user-badge is-warn" : "lux-user-badge is-ok"}>{statusLabel}</span></div>
+      <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-user-lifecycle-title">账号状态</h2></div><span className={user.deletedAt != null || isDisabled ? "lux-user-badge is-warn" : "lux-user-badge is-ok"}>{statusLabel}</span></div>
       <dl className="lux-admin-user-lifecycle-facts">
         <div><dt>登录状态</dt><dd>{statusLabel}</dd></div>
+        {hasDisableReason ? <div><dt>禁用原因</dt><dd>{disableReasonText}</dd></div> : null}
         <div><dt>角色</dt><dd>{user.canManageServer ? "服务器管理员" : "普通用户"}</dd></div>
         {user.deletedAt != null ? <div><dt>移入回收站</dt><dd>{formatTimestamp(user.deletedAt)}</dd></div> : null}
         {user.deletedAt != null && user.deletionPurgeAt != null ? <div><dt>计划清理</dt><dd>{formatTimestamp(user.deletionPurgeAt)}</dd></div> : null}
@@ -140,7 +151,7 @@ export function AdminUserLifecycleActions({ user }: { user: AdminUser }) {
             <LuxButton tone="secondary" type="button" onClick={requestRestore} disabled={pending}>{restore.isPending ? "恢复中…" : "恢复账号"}</LuxButton>
             <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmPurge} disabled={pending || isCurrentUser}>{purge.isPending ? "删除中…" : "彻底删除"}</LuxButton>
           </> : <>
-            {user.isDisabled
+            {isDisabled
               ? <LuxButton tone="secondary" type="button" onClick={confirmEnable} disabled={pending}>{enable.isPending ? "启用中…" : "启用账号"}</LuxButton>
               : <LuxButton tone="secondary" type="button" onClick={confirmDisable} disabled={pending || isCurrentUser}>{disable.isPending ? "禁用中…" : "禁用账号"}</LuxButton>}
             <LuxButton tone="secondary" className="lux-admin-purge-user" type="button" onClick={confirmDelete} disabled={pending || isCurrentUser}>{remove.isPending ? "移入回收站…" : "移入回收站"}</LuxButton>

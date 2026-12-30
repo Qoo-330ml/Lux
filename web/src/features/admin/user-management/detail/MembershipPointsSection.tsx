@@ -103,7 +103,7 @@ export function AdminUserMembershipPointsSection({ user }: { user: AdminUser }) 
             <p>查看该用户的积分余额、签到连签、到期有效期与分组，并支持直接发放积分。</p>
           </div>
           <div className="lux-membership-head-actions">
-            <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to="/admin/users?view=groups">
+            <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to="/admin/users?view=groups&subtab=users">
               编辑到期与分组
             </Link>
             <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to="/admin/payments?tab=points">
@@ -132,11 +132,6 @@ export function AdminUserMembershipPointsSection({ user }: { user: AdminUser }) 
             <div className="lux-membership-metric">
               <span className="lux-membership-metric-label">会员到期</span>
               <strong className={`lux-membership-metric-value is-${expiry.tone}`}>{expiry.label}</strong>
-              {summary?.banned ? (
-                <span className="lux-membership-metric-sub is-warn">
-                  封禁中{summary.ban_reason ? `：${summary.ban_reason}` : ""}
-                </span>
-              ) : null}
             </div>
             <div className="lux-membership-metric">
               <span className="lux-membership-metric-label">并发 IP 阈值</span>

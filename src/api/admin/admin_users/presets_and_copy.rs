@@ -319,12 +319,22 @@ pub(super) async fn admin_batch_update_user_status(
     };
     let metadata_json = json!({ "batch": true, "isDisabled": request.is_disabled }).to_string();
     let mut audit_events = Vec::new();
+    let hexgate = state.hexgate();
     for item in result.results.iter().filter(|item| item.success) {
         if request.is_disabled {
             state
                 .web_playback()
                 .stop_server_hls_sessions(&item.hls_session_ids)
                 .await;
+        }
+        if let Some(hexgate) = hexgate {
+            crate::application::hexgate_bridges::sync_lux_user_disabled_state_to_hexgate(
+                hexgate,
+                &item.user_id,
+                item.username.as_deref().unwrap_or_default(),
+                request.is_disabled,
+            )
+            .await;
         }
         audit_events.push(PendingAuditEvent {
             event_type,

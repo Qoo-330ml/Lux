@@ -5666,13 +5666,14 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
         group_names_by_user.entry(uid).or_default().push(gname);
     }
 
-    let bans: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "SELECT emby_user_id, reason FROM emby_user_ban_states WHERE active = 1",
+    let bans: HashMap<String, (String, String)> = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT emby_user_id, reason, message FROM emby_user_ban_states WHERE active = 1",
     )
     .fetch_all(state.store.pool())
     .await
     .unwrap_or_default()
     .into_iter()
+    .map(|(uid, reason, message)| (uid, (reason, message)))
     .collect();
 
     let (emby_cfg, default_ip_threshold) = {
@@ -5748,7 +5749,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
         }
         let remote_opt = remote_users_map.get(&uid);
         let is_current = remote_opt.is_some();
-        let ban_reason = bans.get(&uid).cloned().unwrap_or_default();
+        let (ban_reason, ban_message) = bans.get(&uid).cloned().unwrap_or_default();
         let is_banned = !ban_reason.is_empty();
         let is_disabled = match remote_opt {
             Some(r) => r.is_disabled || is_banned,
@@ -5815,6 +5816,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
             obj.insert("primary_image_tag".into(), json!(primary_image_tag));
             obj.insert("banned".into(), json!(is_banned));
             obj.insert("ban_reason".into(), json!(ban_reason));
+            obj.insert("ban_message".into(), json!(ban_message));
             if let Some(login_ts) = last_login_at {
                 obj.insert("last_login_at".into(), json!(login_ts));
             }
@@ -5831,7 +5833,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
         let Some(remote) = remote_users_map.get(&uid) else {
             continue;
         };
-        let ban_reason = bans.get(&uid).cloned().unwrap_or_default();
+        let (ban_reason, ban_message) = bans.get(&uid).cloned().unwrap_or_default();
         let is_banned = !ban_reason.is_empty();
         let is_disabled = remote.is_disabled || is_banned;
         let gids = group_ids_by_user.get(&uid).cloned().unwrap_or_default();
@@ -5870,6 +5872,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
             "primary_image_tag": primary_image_tag,
             "banned": is_banned,
             "ban_reason": ban_reason,
+            "ban_message": ban_message,
             "granules": 0,
             "invite_quota": 0,
             "checkin_streak": 0,

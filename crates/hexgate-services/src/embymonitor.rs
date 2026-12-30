@@ -1558,6 +1558,18 @@ impl EmbyMonitorService {
         ban_message: &str,
         now: &str,
     ) -> Result<u64> {
+        self.sync_local_user_disabled_state_with_name(emby_user_id, "", disabled, ban_message, now)
+            .await
+    }
+
+    async fn sync_local_user_disabled_state_with_name(
+        &self,
+        emby_user_id: &str,
+        fallback_user_name: &str,
+        disabled: bool,
+        ban_message: &str,
+        now: &str,
+    ) -> Result<u64> {
         let mut tx = self.store.begin_immediate().await?;
         let res = sqlx::query(
             "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
@@ -1569,7 +1581,7 @@ impl EmbyMonitorService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
         if disabled {
-            let user_name: String = sqlx::query_scalar(
+            let stored_name: String = sqlx::query_scalar(
                 "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
             )
             .bind(emby_user_id)
@@ -1577,7 +1589,12 @@ impl EmbyMonitorService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?
             .unwrap_or_default();
-            sqlx::query(
+            let user_name = if stored_name.trim().is_empty() {
+                fallback_user_name.trim().to_owned()
+            } else {
+                stored_name
+            };
+            let ban_res = sqlx::query(
                 r#"INSERT INTO emby_user_ban_states
                    (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
                    VALUES (?, ?, 'admin_manual', 1, ?, ?, ?, NULL)
@@ -1600,8 +1617,12 @@ impl EmbyMonitorService {
             .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            Ok(res.rows_affected().max(ban_res.rows_affected()))
         } else {
-            sqlx::query(
+            let ban_res = sqlx::query(
                 "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1",
             )
             .bind(now)
@@ -1610,11 +1631,36 @@ impl EmbyMonitorService {
             .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            Ok(res.rows_affected().max(ban_res.rows_affected()))
         }
-        tx.commit()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
-        Ok(res.rows_affected())
+    }
+
+    /// Synchronizes Hexgate's local `emby_user_accounts` and `emby_user_ban_states` tables when
+    /// the host platform (Lux) disables or re-enables a user directly, without calling back into
+    /// `HostUserProvisioningBridge`.
+    pub async fn sync_host_user_disabled_state(
+        &self,
+        emby_user_id: &str,
+        emby_user_name: &str,
+        disabled: bool,
+        ban_message: &str,
+    ) -> Result<u64> {
+        let uid = emby_user_id.trim();
+        if uid.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        self.sync_local_user_disabled_state_with_name(
+            uid,
+            emby_user_name,
+            disabled,
+            ban_message,
+            &now,
+        )
+        .await
     }
 
     pub async fn set_user_disabled(&self, emby_user_id: &str, disabled: bool) -> Result<()> {
@@ -3270,5 +3316,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total_rows, 503);
+    }
+
+    #[tokio::test]
+    async fn sync_host_user_disabled_state_clears_active_bans_and_writes_admin_manual() {
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let monitor = EmbyMonitorService::new(store.clone());
+        let now_iso = Utc::now().to_rfc3339();
+
+        // Seed a locally tracked account that was banned by risk control.
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, never_expires, enabled, created_at, updated_at) VALUES ('u-ban-1', 'alice', 'Alice', 0, 0, ?, ?)",
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('u-ban-1', 'alice', 'risk:multi_ip', 1, 'active on 3 networks', ?, ?, NULL)",
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Enabling from Lux clears the active ban state and restores enabled=1.
+        let affected = monitor
+            .sync_host_user_disabled_state("u-ban-1", "alice", false, "enabled by admin")
+            .await
+            .unwrap();
+        assert_eq!(affected, 1);
+
+        let enabled: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-ban-1'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(enabled, 1);
+
+        let (active, cleared_at): (i64, Option<String>) = sqlx::query_as(
+            "SELECT active, cleared_at FROM emby_user_ban_states WHERE emby_user_id = 'u-ban-1' AND reason = 'risk:multi_ip'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(active, 0);
+        assert!(cleared_at.is_some());
+
+        // Disabling from Lux marks enabled=0 and writes an active admin_manual ban state.
+        let affected_disable = monitor
+            .sync_host_user_disabled_state("u-ban-1", "alice", true, "disabled by admin")
+            .await
+            .unwrap();
+        assert_eq!(affected_disable, 1);
+
+        let enabled_after: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-ban-1'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(enabled_after, 0);
+
+        let (manual_active, manual_message): (i64, String) = sqlx::query_as(
+            "SELECT active, message FROM emby_user_ban_states WHERE emby_user_id = 'u-ban-1' AND reason = 'admin_manual'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(manual_active, 1);
+        assert_eq!(manual_message, "disabled by admin");
+
+        // Even if a user only has an active ban row without an emby_user_accounts row,
+        // enabling clears the ban state cleanly.
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('u-ban-only', 'bob', 'expired_grace_exhausted', 1, 'grace exhausted', ?, ?, NULL)",
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let cleared_only = monitor
+            .sync_host_user_disabled_state("u-ban-only", "bob", false, "enabled by admin")
+            .await
+            .unwrap();
+        assert_eq!(cleared_only, 1);
+        let active_only: i64 = sqlx::query_scalar(
+            "SELECT active FROM emby_user_ban_states WHERE emby_user_id = 'u-ban-only' AND reason = 'expired_grace_exhausted'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(active_only, 0);
     }
 }

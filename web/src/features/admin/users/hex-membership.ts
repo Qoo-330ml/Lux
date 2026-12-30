@@ -17,6 +17,7 @@ export interface HexAdminUserSummary {
   invite_quota?: number;
   banned?: boolean;
   ban_reason?: string;
+  ban_message?: string;
 }
 
 export interface HexWalletTransaction {
@@ -70,6 +71,46 @@ const TX_TYPE_LABELS: Record<string, string> = {
 
 export function formatHexTxType(type: string): string {
   return TX_TYPE_LABELS[type] || type || "其他变动";
+}
+
+const DISABLE_REASON_LABELS: Record<string, string> = {
+  expired_grace_exhausted: "到期宽限耗尽",
+  grace_period_expired: "到期宽限耗尽",
+  admin_manual: "管理员禁用",
+  admin_manual_ban: "管理员禁用",
+  "risk:multi_ip": "多 IP 并发风控",
+  "risk:concurrent_stream": "并发播放风控",
+  "risk:client_control": "客户端风控",
+};
+
+const GENERIC_DISABLE_MESSAGES = new Set([
+  "disabled by admin",
+  "enabled by admin",
+  "manual ban",
+]);
+
+export function formatHexBanReason(reason?: string | null, message?: string | null): string {
+  const normalizedReason = reason?.trim() || "";
+  let baseLabel = "";
+  if (normalizedReason) {
+    if (DISABLE_REASON_LABELS[normalizedReason]) {
+      baseLabel = DISABLE_REASON_LABELS[normalizedReason];
+    } else if (normalizedReason.startsWith("risk:")) {
+      baseLabel = `风控限制（${normalizedReason.slice(5)}）`;
+    } else {
+      baseLabel = normalizedReason;
+    }
+  }
+  const normalizedMessage = message?.trim() || "";
+  const showMessage =
+    Boolean(normalizedMessage)
+    && !GENERIC_DISABLE_MESSAGES.has(normalizedMessage.toLowerCase())
+    && normalizedMessage !== normalizedReason
+    && normalizedMessage !== baseLabel;
+  if (baseLabel && showMessage) {
+    return `${baseLabel}：${normalizedMessage}`;
+  }
+  return baseLabel || (showMessage ? normalizedMessage : "账号已禁用");
 }
 
 export function formatHexExpiry(summary?: HexAdminUserSummary | null): {

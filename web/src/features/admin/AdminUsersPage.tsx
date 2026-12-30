@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Plus, RotateCcw, Search, Trash2 } from "lucide-react";
+import { Plus, RotateCcw, Search, Trash2, UserCheck } from "lucide-react";
 import { FormEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import "./user-management.css";
@@ -147,6 +147,10 @@ export function AdminUsersPage() {
     staleTime: 30_000,
   });
   const hexUsers = useMemo(() => hexUsersQuery.data ?? [], [hexUsersQuery.data]);
+  const disabledCount = useMemo(
+    () => hexUsers.filter((entry) => Boolean(entry.banned || entry.is_disabled)).length,
+    [hexUsers],
+  );
   const deletionGraceDays = settings.data?.userDeletionGraceDays;
   const items = users.data?.users ?? [];
   const totalCount = users.data?.totalCount ?? 0;
@@ -320,7 +324,10 @@ export function AdminUsersPage() {
               {view === "users" ? (
                 <div className="lux-users-chips" role="group" aria-label="账号状态">
                   {([["all", "全部"], ["active", "正常"], ["disabled", "已禁用"]] as const).map(([value, label]) => (
-                    <button key={value} type="button" aria-pressed={status === value} onClick={() => setStatus(value)}>{label}</button>
+                    <button key={value} type="button" aria-pressed={status === value} onClick={() => setStatus(value)}>
+                      {label}
+                      {value === "disabled" && disabledCount > 0 ? <span className="lux-users-chip-count">{disabledCount}</span> : null}
+                    </button>
                   ))}
                 </div>
               ) : (
@@ -436,7 +443,7 @@ export function AdminUsersPage() {
                             onToggleMenu={() => setOpenMenuId((current) => current === `table:${user.id}` ? null : `table:${user.id}`)}
                             onCloseMenu={() => setOpenMenuId(null)}
                             onDisable={() => confirmDisable(user)}
-                            onEnable={() => confirmEnable(user)}
+                            onEnable={() => confirmEnable(user, findHexUserSummary(hexUsers, user.id, user.usernameNormalized))}
                             onDelete={() => confirmDelete(user)}
                             onCopyPermission={(trigger) => openPermissionCopy(user, trigger)}
                             onCopyPreference={(trigger) => openPreferenceCopy(user, trigger)}
@@ -486,12 +493,16 @@ export function AdminUsersPage() {
                           </LuxButton>
                         </div>
                       </article>
-                    ) : (
+                    ) : (() => {
+                      const membership = findHexUserSummary(hexUsers, user.id, user.usernameNormalized);
+                      const isDisabled = Boolean(user.isDisabled || membership?.banned);
+                      const displayName = user.displayName || user.usernameNormalized;
+                      return (
                       <article className="lux-users-card-item" key={user.id}>
                         <div className="lux-users-card-item-head">
                           <input
                             type="checkbox"
-                            aria-label={isCurrentUser(user) ? `当前登录账号${user.displayName || user.usernameNormalized}不可批量选择` : `选择${user.displayName || user.usernameNormalized}`}
+                            aria-label={isCurrentUser(user) ? `当前登录账号${displayName}不可批量选择` : `选择${displayName}`}
                             title={isCurrentUser(user) ? "当前登录账号不可参与批量操作" : undefined}
                             checked={!isCurrentUser(user) && selectedUserIds.includes(user.id)}
                             disabled={actionsDisabled || isCurrentUser(user)}
@@ -499,12 +510,13 @@ export function AdminUsersPage() {
                           />
                           <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
                           <div className="lux-users-account-copy">
-                            <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{user.displayName || user.usernameNormalized}</Link>
+                            <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{displayName}</Link>
                             <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link></span>
                           </div>
-                          <UserStatusBadge user={user} isCurrentUser={isCurrentUser(user)} />
+                          <UserStatusBadge user={user} membership={membership} isCurrentUser={isCurrentUser(user)} />
                           <UserMenu
                             user={user}
+                            membership={membership}
                             graceDays={deletionGraceDays}
                             isCurrentUser={isCurrentUser(user)}
                             open={openMenuId === `card:${user.id}`}
@@ -512,16 +524,14 @@ export function AdminUsersPage() {
                             onToggle={() => setOpenMenuId((current) => current === `card:${user.id}` ? null : `card:${user.id}`)}
                             onClose={() => setOpenMenuId(null)}
                             onDisable={() => confirmDisable(user)}
-                            onEnable={() => confirmEnable(user)}
+                            onEnable={() => confirmEnable(user, membership)}
                             onDelete={() => confirmDelete(user)}
                             onCopyPermission={(trigger) => openPermissionCopy(user, trigger)}
                             onCopyPreference={(trigger) => openPreferenceCopy(user, trigger)}
                           />
                         </div>
                         <div className="lux-users-tags">{accessTags(user)}</div>
-                        {(() => {
-                          const membership = findHexUserSummary(hexUsers, user.id, user.usernameNormalized);
-                          if (!membership) return null;
+                        {membership ? (() => {
                           const expiry = formatHexExpiry(membership);
                           return (
                             <Link className="lux-users-card-membership" to={`/admin/users/${encodeURIComponent(user.id)}?section=membership`}>
@@ -532,13 +542,29 @@ export function AdminUsersPage() {
                               ) : null}
                             </Link>
                           );
-                        })()}
+                        })() : null}
                         <div className="lux-users-card-item-foot">
                           <span>{formatRelativeTime(sortBy === "lastLoginAt" ? user.lastLoginAt : sortBy === "createdAt" ? user.createdAt : user.lastActivityAt)}</span>
-                          <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
+                          <div className="lux-users-card-item-foot-actions">
+                            {isDisabled && !isCurrentUser(user) ? (
+                              <LuxButton
+                                tone="primary"
+                                size="compact"
+                                type="button"
+                                aria-label={`快捷启用${displayName}（卡片视图）`}
+                                disabled={actionsDisabled}
+                                onClick={() => confirmEnable(user, membership)}
+                              >
+                                <UserCheck size={14} aria-hidden="true" />
+                                启用
+                              </LuxButton>
+                            ) : null}
+                            <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
+                          </div>
                         </div>
                       </article>
-                    ))}
+                      );
+                    })())}
                   </div>
                 </>
               ) : (

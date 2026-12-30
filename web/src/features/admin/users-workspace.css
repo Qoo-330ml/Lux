@@ -112,6 +112,10 @@
 .lux-users-chips { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--lux-hairline); border-radius: 11px; background: rgba(118, 118, 128, .16); }
 
 .lux-users-chips button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   min-height: 30px;
   padding: 0 12px;
   border: 0;
@@ -123,6 +127,21 @@
   font-weight: 560;
   cursor: pointer;
   transition: color .16s ease, background .16s ease, box-shadow .16s ease;
+}
+
+.lux-users-chip-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--lux-danger) 20%, transparent);
+  color: var(--lux-danger);
+  font-size: .64rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .lux-users-chips button:hover { color: var(--lux-text); }
@@ -193,7 +212,9 @@
 
 .lux-users-col-check { width: 44px; padding-right: 0 !important; }
 
-.lux-users-col-actions { width: 132px; text-align: right; white-space: nowrap; }
+.lux-users-col-actions { width: 196px; text-align: right; white-space: nowrap; }
+
+.lux-users-row-unban { margin-right: 6px; }
 
 .lux-users-table th.lux-users-col-actions { text-align: right; }
 
@@ -250,7 +271,17 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 
 .lux-users-tag.is-strong { color: var(--lux-text); }
 
-.lux-users-status { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.lux-users-status { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+
+.lux-users-status-reason {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--lux-danger);
+  font-size: .68rem;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* ---------- 行内菜单 ---------- */
 
@@ -449,6 +480,8 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 
 .lux-users-card-item-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--lux-subtle); font-size: .7rem; }
 
+.lux-users-card-item-foot-actions { display: inline-flex; align-items: center; gap: 6px; }
+
 .lux-users-card-item-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 .lux-users-card-item-actions .lux-button { flex: 1 1 auto; justify-content: center; }
@@ -510,6 +543,54 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 .lux-users-detail-tags { margin-top: 10px; }
 
 .lux-users-detail-facts span + span::before { content: "·"; margin: 0 8px; color: var(--lux-subtle); }
+
+.lux-users-ban-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--lux-danger) 42%, var(--lux-line-soft));
+  border-radius: var(--lux-radius-lg);
+  background: color-mix(in srgb, var(--lux-danger) 10%, var(--lux-canvas-card));
+}
+
+.lux-users-ban-banner-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.lux-users-ban-banner-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--lux-danger);
+}
+
+.lux-users-ban-banner-copy strong {
+  display: block;
+  color: var(--lux-text);
+  font-size: .86rem;
+  font-weight: 680;
+}
+
+.lux-users-ban-banner-copy p {
+  margin: 4px 0 0;
+  color: var(--lux-muted);
+  font-size: .76rem;
+  line-height: 1.5;
+}
+
+.lux-users-ban-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
 
 .lux-users-segments {
   display: flex;
@@ -774,5 +855,13 @@ html[data-lux-theme="light"] .lux-membership-tx-delta.is-positive { color: var(-
 
 html[data-lux-theme="light"] .lux-membership-tx-delta.is-negative,
 html[data-lux-theme="light"] .lux-users-membership-sub.is-warn,
+html[data-lux-theme="light"] .lux-users-status-reason,
+html[data-lux-theme="light"] .lux-users-chip-count,
+html[data-lux-theme="light"] .lux-users-ban-banner-icon,
 html[data-lux-theme="light"] .lux-membership-metric-value.is-warn,
 html[data-lux-theme="light"] .lux-membership-metric-sub.is-warn { color: var(--lux-status-danger); }
+
+html[data-lux-theme="light"] .lux-users-ban-banner {
+  border-color: color-mix(in srgb, var(--lux-status-danger) 35%, var(--lux-hairline));
+  background: color-mix(in srgb, var(--lux-status-danger) 7%, var(--lux-canvas-card));
+}

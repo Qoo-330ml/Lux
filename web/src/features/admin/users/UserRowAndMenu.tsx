@@ -2,9 +2,9 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties
 import { Ban, Coins, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
-import { LuxIconButton, luxButtonClass } from "../../../components/ui";
+import { LuxButton, LuxIconButton, luxButtonClass } from "../../../components/ui";
 import { formatRelativeTime } from "./format";
-import { formatHexExpiry, type HexAdminUserSummary } from "./hex-membership";
+import { formatHexBanReason, formatHexExpiry, type HexAdminUserSummary } from "./hex-membership";
 
 function getEnabledMenuItems(menu: HTMLElement | null): HTMLElement[] {
   if (!menu) return [];
@@ -33,13 +33,14 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
 }) {
   const displayName = user.displayName || user.usernameNormalized;
   const detailHref = `/admin/users/${encodeURIComponent(user.id)}`;
+  const isDisabled = Boolean(user.isDisabled || membership?.banned);
   const timestamp = sortBy === "lastLoginAt"
     ? user.lastLoginAt
     : sortBy === "createdAt"
       ? user.createdAt
       : user.lastActivityAt;
   return (
-    <tr className={`lux-users-row${selected ? " is-selected" : ""}${user.isDisabled ? " is-disabled" : ""}`}>
+    <tr className={`lux-users-row${selected ? " is-selected" : ""}${isDisabled ? " is-disabled" : ""}`}>
       <td className="lux-users-col-check">
         <label className="lux-admin-user-select" title={isCurrentUser ? "当前登录账号不可参与批量操作" : undefined}>
           <input
@@ -83,11 +84,26 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
         </Link>
       </td>
       <td><RelativeTime value={timestamp} /></td>
-      <td><UserStatusBadge user={user} isCurrentUser={isCurrentUser} /></td>
+      <td><UserStatusBadge user={user} membership={membership} isCurrentUser={isCurrentUser} /></td>
       <td className="lux-users-col-actions">
+        {isDisabled && !isCurrentUser ? (
+          <LuxButton
+            tone="primary"
+            size="compact"
+            type="button"
+            className="lux-users-row-unban"
+            aria-label={`快捷启用${displayName}`}
+            disabled={disabled}
+            onClick={onEnable}
+          >
+            <UserCheck size={14} aria-hidden="true" />
+            启用
+          </LuxButton>
+        ) : null}
         <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
         <UserMenu
           user={user}
+          membership={membership}
           graceDays={graceDays}
           isCurrentUser={isCurrentUser}
           open={menuOpen}
@@ -105,8 +121,9 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
   );
 }
 
-export function UserMenu({ user, graceDays, isCurrentUser = false, open, disabled, onToggle, onClose, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
+export function UserMenu({ user, membership, graceDays, isCurrentUser = false, open, disabled, onToggle, onClose, onDisable, onEnable, onDelete, onCopyPermission, onCopyPreference }: {
   user: AdminUser;
+  membership?: HexAdminUserSummary;
   graceDays?: number;
   isCurrentUser?: boolean;
   open: boolean;
@@ -120,6 +137,7 @@ export function UserMenu({ user, graceDays, isCurrentUser = false, open, disable
   onCopyPreference: (trigger?: HTMLButtonElement | null) => void;
 }) {
   const displayName = user.displayName || user.usernameNormalized;
+  const isDisabled = Boolean(user.isDisabled || membership?.banned);
   const wrapRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -252,7 +270,7 @@ export function UserMenu({ user, graceDays, isCurrentUser = false, open, disable
           <button role="menuitem" type="button" onClick={() => runMenuAction(() => onCopyPermission(triggerRef.current))}><ShieldCheck size={14} aria-hidden="true" />复制权限…</button>
           <button role="menuitem" type="button" onClick={() => runMenuAction(() => onCopyPreference(triggerRef.current))}><KeyRound size={14} aria-hidden="true" />复制偏好…</button>
           <div className="lux-users-menu-divider" role="separator" />
-          {user.isDisabled ? (
+          {isDisabled ? (
             <button role="menuitem" type="button" aria-label={`启用${displayName}账户`} onClick={() => runMenuAction(onEnable)}><UserCheck size={14} aria-hidden="true" />启用用户</button>
           ) : (
             <button
@@ -283,12 +301,15 @@ export function UserMenu({ user, graceDays, isCurrentUser = false, open, disable
   );
 }
 
-export function UserStatusBadge({ user, isCurrentUser = false }: { user: AdminUser; isCurrentUser?: boolean }) {
+export function UserStatusBadge({ user, membership, isCurrentUser = false }: { user: AdminUser; membership?: HexAdminUserSummary; isCurrentUser?: boolean }) {
+  const isDisabled = Boolean(user.isDisabled || membership?.banned);
+  const disableReason = membership?.banned ? formatHexBanReason(membership.ban_reason, membership.ban_message) : "";
   return (
     <span className="lux-users-status">
-      {user.isDisabled
-        ? <span className="lux-user-badge is-warn">已禁用</span>
+      {isDisabled
+        ? <span className="lux-user-badge is-warn" title={disableReason || undefined}>已禁用</span>
         : <span className="lux-user-badge is-ok">正常</span>}
+      {disableReason ? <span className="lux-users-status-reason" title={disableReason}>{disableReason}</span> : null}
       {isCurrentUser ? <span className="lux-user-badge">当前账号</span> : null}
       {(user.currentPlaybackCount ?? 0) > 0 ? <span className="lux-user-badge">播放中 {user.currentPlaybackCount}</span> : null}
     </span>

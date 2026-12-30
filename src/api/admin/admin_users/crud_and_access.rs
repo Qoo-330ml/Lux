@@ -570,6 +570,17 @@ pub(crate) async fn admin_update_user(
         .web_playback()
         .stop_server_hls_sessions(&hls_session_ids)
         .await;
+    if let Some(is_disabled) = request.is_disabled
+        && let Some(hexgate) = state.hexgate()
+    {
+        crate::application::hexgate_bridges::sync_lux_user_disabled_state_to_hexgate(
+            hexgate,
+            &user.id.to_string(),
+            &user.username_normalized,
+            is_disabled,
+        )
+        .await;
+    }
     let event_type = if request.is_disabled == Some(true) {
         "USER_DISABLED"
     } else {
@@ -639,6 +650,17 @@ pub(crate) async fn admin_restore_user(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !entry.user.is_disabled
+        && let Some(hexgate) = state.hexgate()
+    {
+        crate::application::hexgate_bridges::sync_lux_user_disabled_state_to_hexgate(
+            hexgate,
+            &entry.user.id.to_string(),
+            &entry.user.username_normalized,
+            false,
+        )
+        .await;
+    }
     record_audit_event_for_actor(
         &state,
         &actor,

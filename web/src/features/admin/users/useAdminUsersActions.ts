@@ -5,6 +5,7 @@ import { api } from "../../../lib/api/client";
 import { queryKeys } from "../../../lib/api/query-keys";
 import type { AdminUser, AdminUserPermissionPreset } from "../../../lib/api/types";
 import type { CreateUserFormState } from "./CreateUserDrawer";
+import { formatHexBanReason, hexAdminUsersQueryKey, type HexAdminUserSummary } from "./hex-membership";
 import type { BatchPresetResultState, BatchStatusResultState } from "./UserBatchResultsPanel";
 
 type UseAdminUsersActionsOptions = {
@@ -55,6 +56,7 @@ export function useAdminUsersActions({
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUsers }),
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUserRoot }),
     queryClient.invalidateQueries({ queryKey: queryKeys.adminUserAccessRoot }),
+    queryClient.invalidateQueries({ queryKey: hexAdminUsersQueryKey }),
   ]);
 
   const create = useMutation({
@@ -202,11 +204,15 @@ export function useAdminUsersActions({
     disableUser.mutate(user.id);
   }
 
-  async function confirmEnable(user: AdminUser) {
+  async function confirmEnable(user: AdminUser, membership?: HexAdminUserSummary) {
     const displayName = user.displayName || user.usernameNormalized;
+    const hasReason = Boolean(membership?.banned);
     setOpenMenuId(null);
-    if (actionsDisabled || !user.isDisabled) return;
-    if (!(await confirm(`确定要启用账户“${displayName}”吗？账户将恢复登录。`))) return;
+    if (actionsDisabled || (!user.isDisabled && !hasReason)) return;
+    const prompt = hasReason
+      ? `确定要启用账户“${displayName}”吗？启用后将清除「${formatHexBanReason(membership?.ban_reason, membership?.ban_message)}」限制并恢复登录。`
+      : `确定要启用账户“${displayName}”吗？账户将恢复登录。`;
+    if (!(await confirm(prompt))) return;
     setActionError("");
     enableUser.mutate(user.id);
   }

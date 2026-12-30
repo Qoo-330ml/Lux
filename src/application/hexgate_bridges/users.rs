@@ -18,13 +18,47 @@ use hexgate_core::{
 };
 
 use crate::{
-    application::user_avatars::UserAvatarService,
+    application::{hexgate::EmbeddedHexgateHandle, user_avatars::UserAvatarService},
     auth::users::{UserRecord, UserStore, UserStoreError, UserUpdate},
     domain::ids::UserId,
     storage::{Database, PLAYBACK_SESSION_STALE_AFTER_SECONDS, UserPlaybackPolicy},
 };
 
 const MAX_POSTER_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Synchronizes a Lux admin disable/enable action into embedded Hexgate's `emby_user_accounts`
+/// and `emby_user_ban_states` tables and broadcasts an SSE update on the `emby` topic.
+pub(crate) async fn sync_lux_user_disabled_state_to_hexgate(
+    hexgate: &EmbeddedHexgateHandle,
+    user_id: &str,
+    username: &str,
+    is_disabled: bool,
+) {
+    let message = if is_disabled {
+        "disabled by admin"
+    } else {
+        "enabled by admin"
+    };
+    if let Err(error) = hexgate
+        .state()
+        .services
+        .monitor
+        .sync_host_user_disabled_state(user_id, username, is_disabled, message)
+        .await
+    {
+        tracing::warn!(
+            %error,
+            user_id = %user_id,
+            is_disabled,
+            "failed to sync Lux user disabled state into embedded Hexgate"
+        );
+        return;
+    }
+    hexgate.state().emit_topic_event(
+        "emby",
+        serde_json::json!({ "user_id": user_id, "disabled": is_disabled }),
+    );
+}
 
 pub(crate) struct LuxUserProvisioningBridge {
     database: Database,
@@ -622,5 +656,77 @@ mod tests {
                 .expect("get after rollback")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn sync_lux_user_disabled_state_to_hexgate_clears_active_ban_and_records_disable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hexgate =
+            EmbeddedHexgateHandle::prepare(crate::application::hexgate::EmbeddedHexgateConfig {
+                config_path: tmp.path().join("config.yaml"),
+                db_path: tmp.path().join("hex.db"),
+                playback_listen_addr: None,
+            })
+            .await
+            .expect("prepare embedded hexgate");
+
+        let pool = hexgate.state().db.pool();
+        let now = "2026-01-01T00:00:00Z";
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, never_expires, enabled, created_at, updated_at) VALUES ('lux-u-1', 'viewer', 'Viewer', 0, 0, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("insert emby_user_accounts");
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at) VALUES ('lux-u-1', 'viewer', 'risk:multi_ip', 1, '3 IPs active', ?, ?, NULL)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("insert ban state");
+
+        // Unbanning from Lux clears active HexGate ban and re-enables account row.
+        sync_lux_user_disabled_state_to_hexgate(&hexgate, "lux-u-1", "viewer", false).await;
+
+        let enabled: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'lux-u-1'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("select enabled");
+        assert_eq!(enabled, 1);
+
+        let active_bans: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM emby_user_ban_states WHERE emby_user_id = 'lux-u-1' AND active = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count active bans");
+        assert_eq!(active_bans, 0);
+
+        // Disabling from Lux marks HexGate account disabled and records admin_manual ban.
+        sync_lux_user_disabled_state_to_hexgate(&hexgate, "lux-u-1", "viewer", true).await;
+
+        let enabled_after: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'lux-u-1'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("select enabled after disable");
+        assert_eq!(enabled_after, 0);
+
+        let manual_reason: Option<String> = sqlx::query_scalar(
+            "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = 'lux-u-1' AND active = 1",
+        )
+        .fetch_optional(pool)
+        .await
+        .expect("select manual reason");
+        assert_eq!(manual_reason.as_deref(), Some("admin_manual"));
+
+        hexgate.shutdown().await;
     }
 }
