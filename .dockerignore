@@ -23,7 +23,6 @@ web/vitest.config.ts
 hex-web/node_modules
 hex-web/dist
 hex-web/tests
-hex-web/public
 docs
 tests
 scripts
