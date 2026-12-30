@@ -8741,12 +8741,40 @@ fn parse_loose_bool(raw: &str) -> bool {
     )
 }
 
-fn resolve_package_proxy_opts(state: &AppState, use_proxy: Option<bool>) -> (bool, Option<String>) {
+fn resolve_package_proxy_opts(
+    state: &AppState,
+    use_proxy: Option<bool>,
+    target_url: Option<&str>,
+) -> (bool, Option<String>) {
     let sys_proxy = state.config.read().system.proxy.trim().to_owned();
+    let has_sys_proxy = !sys_proxy.is_empty()
+        && !matches!(
+            sys_proxy.to_ascii_lowercase().as_str(),
+            "direct" | "none" | "off"
+        );
     match use_proxy {
         Some(true) => (true, (!sys_proxy.is_empty()).then_some(sys_proxy)),
-        Some(false) | None => (false, None),
+        Some(false) => (false, None),
+        None => {
+            let is_public = target_url
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty() && !crate::state::is_private_or_local_base_url(u));
+            if has_sys_proxy && is_public {
+                (true, Some(sys_proxy))
+            } else {
+                (false, None)
+            }
+        }
     }
+}
+
+fn installed_package_source_url(state: &AppState, plugin_id: &str) -> Option<String> {
+    state
+        .plugin_installer
+        .list_installed_records()
+        .get(plugin_id)
+        .map(|rec| rec.source_url.trim().to_owned())
+        .filter(|url| !url.is_empty())
 }
 
 async fn list_plugin_packages(
@@ -9142,7 +9170,8 @@ async fn inspect_package_url(
     State(state): State<AppState>,
     Json(body): Json<InspectPackageUrlBody>,
 ) -> Response {
-    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, body.use_proxy);
+    let (use_proxy, proxy_url) =
+        resolve_package_proxy_opts(&state, body.use_proxy, Some(&body.url));
     match state
         .plugin_installer
         .inspect_url(InspectUrlRequest {
@@ -9301,7 +9330,8 @@ async fn install_package_url(
     State(state): State<AppState>,
     Json(body): Json<InstallPackageUrlBody>,
 ) -> Response {
-    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, body.use_proxy);
+    let (use_proxy, proxy_url) =
+        resolve_package_proxy_opts(&state, body.use_proxy, Some(&body.url));
     match state
         .plugin_installer
         .install_from_url(InstallUrlRequest {
@@ -9350,7 +9380,9 @@ async fn check_package_update(
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
     let req = body.map(|b| b.0).unwrap_or_default();
-    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, req.use_proxy);
+    let source_url = installed_package_source_url(&state, &plugin_id);
+    let (use_proxy, proxy_url) =
+        resolve_package_proxy_opts(&state, req.use_proxy, source_url.as_deref());
     match state
         .plugin_installer
         .check_update_with_proxy(
@@ -9377,7 +9409,9 @@ async fn upgrade_package(
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
     let req = body.map(|b| b.0).unwrap_or_default();
-    let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, req.use_proxy);
+    let source_url = installed_package_source_url(&state, &plugin_id);
+    let (use_proxy, proxy_url) =
+        resolve_package_proxy_opts(&state, req.use_proxy, source_url.as_deref());
     match state
         .plugin_installer
         .upgrade_from_manifest_with_proxy(
@@ -9432,9 +9466,7 @@ async fn install_builtin_package(
         && !state.plugin_host.is_known_external_plugin(&plugin_id)
         && let Some(registry_url) = configured_hexgate_plugin_registry_url()
     {
-        let sys_proxy = state.config.read().system.proxy.trim().to_owned();
-        let use_proxy = !sys_proxy.is_empty();
-        let proxy_url = use_proxy.then_some(sys_proxy);
+        let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, None, Some(&registry_url));
         if let Ok(inspect) = state
             .plugin_installer
             .inspect_url(InspectUrlRequest {
@@ -13086,23 +13118,63 @@ mod tests {
 
     #[tokio::test]
     async fn p1_29_package_check_update_and_upgrade_use_live_system_proxy() {
-        let (_dir, state, app, tok) = test_app_and_token().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // 1. Verify resolve_package_proxy_opts defaults to direct (None => false) and tracks live config.system.proxy when opted in (Some(true))
-        assert_eq!(resolve_package_proxy_opts(&state, None), (false, None));
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let public_manifest_url =
+            "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json";
+        let local_manifest_url = "http://127.0.0.1:18080/manifest.json";
+
+        // 1. Verify resolve_package_proxy_opts:
+        //    - When system.proxy is empty, omitted/None stays direct for all URLs.
+        //    - When system.proxy is configured, omitted/None inherits it for public URLs
+        //      and keeps private/local URLs direct.
+        //    - Explicit Some(true) / Some(false) always override auto selection.
+        assert_eq!(resolve_package_proxy_opts(&state, None, None), (false, None));
+        assert_eq!(
+            resolve_package_proxy_opts(&state, None, Some(public_manifest_url)),
+            (false, None)
+        );
         {
             let mut cfg = state.config.read().clone();
             cfg.system.proxy = "http://127.0.0.1:19999".into();
             state.persist_config(None, cfg).unwrap();
         }
-        assert_eq!(resolve_package_proxy_opts(&state, None), (false, None));
+        assert_eq!(resolve_package_proxy_opts(&state, None, None), (false, None));
         assert_eq!(
-            resolve_package_proxy_opts(&state, Some(true)),
+            resolve_package_proxy_opts(&state, None, Some(local_manifest_url)),
+            (false, None)
+        );
+        assert_eq!(
+            resolve_package_proxy_opts(&state, None, Some(public_manifest_url)),
             (true, Some("http://127.0.0.1:19999".into()))
         );
-        assert_eq!(resolve_package_proxy_opts(&state, Some(false)), (false, None));
+        assert_eq!(
+            resolve_package_proxy_opts(&state, Some(true), Some(local_manifest_url)),
+            (true, Some("http://127.0.0.1:19999".into()))
+        );
+        assert_eq!(
+            resolve_package_proxy_opts(&state, Some(false), Some(public_manifest_url)),
+            (false, None)
+        );
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy = "direct".into();
+            state.persist_config(None, cfg).unwrap();
+        }
+        assert_eq!(
+            resolve_package_proxy_opts(&state, None, Some(public_manifest_url)),
+            (false, None)
+        );
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy.clear();
+            state.persist_config(None, cfg).unwrap();
+        }
 
-        // 2. Seed an installed.json manifest_url record and verify check-update uses live proxy
+        // 2. Seed an installed.json manifest_url record for a local URL and verify
+        //    check-update keeps local URLs direct by default while honoring explicit use_proxy=true.
         let host_plat = crate::pluginhost::host_platform();
         let manifest_json = json!({
             "schema": crate::pluginhost::PLUGIN_PACKAGE_SCHEMA_V1,
@@ -13112,7 +13184,7 @@ mod tests {
             "version": "2.0.0",
             "api_version": "vfs.v1",
             "artifacts": {
-                host_plat: {
+                host_plat.clone(): {
                     "url": "./demo.bin",
                     "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                     "size": 128
@@ -13147,6 +13219,20 @@ mod tests {
                     "install_method": "manifest_url",
                     "installed_at": "2026-12-26T00:00:00Z",
                     "updated_at": "2026-12-26T00:00:00Z"
+                },
+                "demo-public-proxy": {
+                    "id": "demo-public-proxy",
+                    "category": "source",
+                    "display_name": "Demo Public Proxy",
+                    "version": "1.0.0",
+                    "api_version": "vfs.v1",
+                    "binary_name": "hexgate-source-demo-public-proxy",
+                    "binary_path": install_root.join("sources/demo-public-proxy").to_string_lossy(),
+                    "sha256": "bbb",
+                    "source_url": "http://plugin-proxy-test.invalid/manifest.json",
+                    "install_method": "manifest_url",
+                    "installed_at": "2026-12-26T00:00:00Z",
+                    "updated_at": "2026-12-26T00:00:00Z"
                 }
             }
         });
@@ -13171,7 +13257,7 @@ mod tests {
         assert_eq!(direct_val["latest_version"], "2.0.0");
 
         // With live invalid proxy URL in config.system.proxy:
-        // - default (omitted use_proxy) stays direct and succeeds against local mock manifest
+        // - local URL with omitted use_proxy stays direct and succeeds against local mock manifest
         // - explicit use_proxy=true MUST attempt live proxy and fail rather than ignoring config.system.proxy!
         {
             let mut cfg = state.config.read().clone();
@@ -13189,7 +13275,7 @@ mod tests {
         assert_eq!(
             st_default_direct,
             StatusCode::OK,
-            "omitted use_proxy must default to direct even when system.proxy is set: {body_default_direct}"
+            "local source_url with omitted use_proxy must stay direct even when system.proxy is set: {body_default_direct}"
         );
         let (st_proxied, _, _) = send_req(
             &app,
@@ -13204,6 +13290,124 @@ mod tests {
             StatusCode::OK,
             "check-update with use_proxy=true must honor live config.system.proxy instead of silently bypassing it"
         );
+
+        // 3. Public source_url with omitted use_proxy (`{}`) MUST inherit live config.system.proxy
+        //    for both check-update and upgrade (manifest + artifact fetch), while explicit
+        //    use_proxy=false bypasses the proxy.
+        let proxy_manifest_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_artifact_hits = Arc::new(AtomicUsize::new(0));
+        let mh = proxy_manifest_hits.clone();
+        let ah = proxy_artifact_hits.clone();
+        let plat_for_proxy = host_plat.clone();
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_url = format!("http://{proxy_addr}");
+
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = proxy_listener.accept().await {
+                let mh = mh.clone();
+                let ah = ah.clone();
+                let p = plat_for_proxy.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, content_type, body) = if first_line.contains("/manifest.json") {
+                        mh.fetch_add(1, Ordering::SeqCst);
+                        let manifest = json!({
+                            "schema": crate::pluginhost::PLUGIN_PACKAGE_SCHEMA_V1,
+                            "id": "demo-public-proxy",
+                            "category": "source",
+                            "display_name": "Demo Public Proxy",
+                            "version": "2.0.0",
+                            "api_version": "vfs.v1",
+                            "artifacts": {
+                                p: {
+                                    "url": "http://plugin-proxy-test.invalid/pkg/demo-public-proxy.bin",
+                                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                                }
+                            }
+                        })
+                        .to_string();
+                        ("200 OK", "application/json", manifest.into_bytes())
+                    } else if first_line.contains("/pkg/demo-public-proxy.bin") {
+                        ah.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            b"fake-payload-for-sha-mismatch".to_vec(),
+                        )
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".into())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.system.proxy = proxy_url;
+            state.persist_config(None, cfg).unwrap();
+        }
+
+        // 3a. Omitted use_proxy on public check-update routes via system.proxy and succeeds
+        let (st_pub_check, _, body_pub_check) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/demo-public-proxy/check-update",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_pub_check, StatusCode::OK, "body={body_pub_check}");
+        let pub_check_val: Value = serde_json::from_str(&body_pub_check).unwrap();
+        assert_eq!(pub_check_val["has_update"], true);
+        assert_eq!(pub_check_val["latest_version"], "2.0.0");
+        assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 1);
+
+        // 3b. Omitted use_proxy on public upgrade routes BOTH manifest and artifact via system.proxy
+        //     (stops cleanly at SHA-256 mismatch with 400 rather than 502 network error)
+        let (st_pub_upgrade, _, body_pub_upgrade) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/demo-public-proxy/upgrade",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            st_pub_upgrade,
+            StatusCode::BAD_REQUEST,
+            "expected SHA-256 validation error after proxied download, got {st_pub_upgrade}: {body_pub_upgrade}"
+        );
+        assert!(
+            body_pub_upgrade.contains("SHA-256"),
+            "expected SHA-256 error message, got: {body_pub_upgrade}"
+        );
+        assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy_artifact_hits.load(Ordering::SeqCst), 1);
+
+        // 3c. Explicit use_proxy=false bypasses system.proxy (does not hit mock proxy)
+        let (st_pub_direct, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/demo-public-proxy/check-update",
+            Some(&tok),
+            Some(json!({ "use_proxy": false })),
+        )
+        .await;
+        assert_eq!(st_pub_direct, StatusCode::BAD_GATEWAY);
+        assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 2);
+
+        proxy_task.abort();
     }
 
     #[tokio::test]
