@@ -96,6 +96,11 @@ export type AdminPlugin = {
   updateAvailable?: boolean;
   builtin?: boolean;
   uninstallable?: boolean;
+  hasUiPanel?: boolean;
+  uiPanel?: {
+    title?: string | null;
+    entryPath?: string | null;
+  } | null;
 };
 
 export type AdminPluginLogEntry = {

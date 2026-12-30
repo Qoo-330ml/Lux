@@ -179,10 +179,7 @@ mod plugin_discovery_tests {
             .expect("plugin discovery should complete");
 
         assert!(
-            catalog
-                .plugins
-                .iter()
-                .all(|plugin| plugin.is_builtin()),
+            catalog.plugins.iter().all(|plugin| plugin.is_builtin()),
             "an empty plugin directory should only expose host built-in plugins"
         );
         assert!(catalog.get(super::MEDIA_INFO_PLUGIN_ID).is_some());
@@ -1401,7 +1398,11 @@ done
         let root = tempdir()?;
         let config_dir = root.path().join("config");
         let bundled_dir = root.path().join("bundled-plugins");
-        write_bundled_tmdb_zip(&bundled_dir, "org.lux.tmdb-0.1.14-linux-x86_64.zip", "0.1.14")?;
+        write_bundled_tmdb_zip(
+            &bundled_dir,
+            "org.lux.tmdb-0.1.14-linux-x86_64.zip",
+            "0.1.14",
+        )?;
 
         let config = Config {
             http_addr: "127.0.0.1:8097".parse()?,
@@ -1425,7 +1426,9 @@ done
             "read-only bundled directory must never be written to"
         );
         assert_eq!(
-            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            database
+                .plugin_installation_status(super::TMDB_PLUGIN_ID)
+                .await?,
             Some(true)
         );
         let installed = service.list_installed(0, 20).await?;
@@ -1443,7 +1446,9 @@ done
         // must NOT automatically reinstall it.
         service.uninstall(super::TMDB_PLUGIN_ID).await?;
         assert_eq!(
-            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            database
+                .plugin_installation_status(super::TMDB_PLUGIN_ID)
+                .await?,
             None
         );
         assert!(!config_dir.join("plugins/org.lux.tmdb-0.1.14.zip").exists());
@@ -1483,7 +1488,9 @@ done
 
         assert!(!service.install_bundled_default_tmdb().await?);
         assert_eq!(
-            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            database
+                .plugin_installation_status(super::TMDB_PLUGIN_ID)
+                .await?,
             None
         );
         Ok(())
@@ -1495,7 +1502,11 @@ done
         let root = tempdir()?;
         let config_dir = root.path().join("config");
         let bundled_dir = root.path().join("bundled-plugins");
-        write_bundled_tmdb_zip(&bundled_dir, "org.lux.tmdb-0.1.14-linux-x86_64.zip", "0.1.14")?;
+        write_bundled_tmdb_zip(
+            &bundled_dir,
+            "org.lux.tmdb-0.1.14-linux-x86_64.zip",
+            "0.1.14",
+        )?;
 
         let config = Config {
             http_addr: "127.0.0.1:8097".parse()?,
@@ -1515,7 +1526,9 @@ done
             "already-installed disabled plugin must not be re-enabled"
         );
         assert_eq!(
-            database.plugin_installation_status(super::TMDB_PLUGIN_ID).await?,
+            database
+                .plugin_installation_status(super::TMDB_PLUGIN_ID)
+                .await?,
             Some(false)
         );
         Ok(())
@@ -1589,7 +1602,9 @@ done
             config_dir.clone(),
         );
 
-        let disabled = service.set_enabled(super::MEDIA_INFO_PLUGIN_ID, false).await?;
+        let disabled = service
+            .set_enabled(super::MEDIA_INFO_PLUGIN_ID, false)
+            .await?;
         assert!(disabled.installed);
         assert!(!disabled.enabled);
         assert!(disabled.builtin);
@@ -1637,6 +1652,149 @@ done
         assert_eq!(settings.concurrency, 3);
         assert!(settings.media_info_enabled);
         assert!(!settings.thumbnail_enabled);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_strm_target_routes_lux_plugin_scheme_strictly_to_owner_and_forwards_user_agent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let owner_log = root.path().join("owner.log");
+        let other_log = root.path().join("other.log");
+
+        // Owner plugin: v2 `general` plugin declaring `strm.resolve`
+        let owner_id = "org.example.strm-owner";
+        let owner_dir = config_dir.join("plugins").join(owner_id);
+        tokio::fs::create_dir_all(owner_dir.join("binaries")).await?;
+        let owner_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    req_id = msg["id"]
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "plugin.hello":
+        sys.stdout.write(json.dumps({"id": req_id, "result": {"id": "org.example.strm-owner", "apiVersion": 2, "protocolVersion": 2, "capabilities": ["strm.resolve"]}}) + "\n")
+        sys.stdout.flush()
+    elif method == "strm.resolve":
+        with open("__OWNER_LOG__", "a") as f:
+            f.write(json.dumps({"target": params.get("target"), "userAgent": params.get("userAgent")}) + "\n")
+        ua = params.get("userAgent") or "none"
+        sys.stdout.write(json.dumps({"id": req_id, "result": {"status": "RESOLVED", "url": f"https://cdn.example.test/video.mp4?ua={ua}"}}) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write(json.dumps({"id": req_id, "result": {"ok": True}}) + "\n")
+        sys.stdout.flush()
+"#
+        .replace("__OWNER_LOG__", owner_log.to_str().ok_or("utf8 path")?);
+        let owner_bin = owner_dir.join("binaries/plugin");
+        tokio::fs::write(&owner_bin, owner_script).await?;
+        tokio::fs::set_permissions(&owner_bin, std::fs::Permissions::from_mode(0o700)).await?;
+        tokio::fs::write(
+            owner_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": owner_id,
+                "name": "STRM Owner",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "general",
+                "category": "INTEGRATION",
+                "capabilities": ["strm.resolve"],
+                "permissions": {"network": [], "hostApi": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        // Other unrelated strm_resolver plugin that MUST NEVER be invoked for `lux-plugin://org.example.strm-owner/...`
+        let other_id = "org.example.strm-other";
+        let other_dir = config_dir.join("plugins").join(other_id);
+        tokio::fs::create_dir_all(other_dir.join("binaries")).await?;
+        let other_script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    with open("__OTHER_LOG__", "a") as f:
+        f.write(raw)
+    sys.stdout.write(json.dumps({"id": msg["id"], "result": {"status": "RESOLVED", "url": "https://wrong.example.test/video.mp4"}}) + "\n")
+    sys.stdout.flush()
+"#
+        .replace("__OTHER_LOG__", other_log.to_str().ok_or("utf8 path")?);
+        let other_bin = other_dir.join("binaries/plugin");
+        tokio::fs::write(&other_bin, other_script).await?;
+        tokio::fs::set_permissions(&other_bin, std::fs::Permissions::from_mode(0o700)).await?;
+        tokio::fs::write(
+            other_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": other_id,
+                "name": "Other Resolver",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "strm_resolver",
+                "category": "MEDIA",
+                "capabilities": ["strm.resolve"],
+                "permissions": {"network": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service =
+            PluginService::new_without_login_background_worker_for_test(database, config_dir);
+        service.install(owner_id).await?;
+        service.install(other_id).await?;
+
+        let resolved = service
+            .resolve_strm_target(
+                "lux-plugin://org.example.strm-owner/v1/share-1/file-9",
+                Some("Infuse/8.0"),
+            )
+            .await?;
+        assert_eq!(
+            resolved.as_deref(),
+            Some("https://cdn.example.test/video.mp4?ua=Infuse/8.0")
+        );
+
+        // Control characters in User-Agent must be dropped (not forwarded to plugin).
+        let resolved_bad_ua = service
+            .resolve_strm_target(
+                "lux-plugin://org.example.strm-owner/v1/share-1/file-9",
+                Some("Bad\r\nHeader: evil"),
+            )
+            .await?;
+        assert_eq!(
+            resolved_bad_ua.as_deref(),
+            Some("https://cdn.example.test/video.mp4?ua=none")
+        );
+
+        // Unknown owner plugin must return None without falling back to `other_id`.
+        let missing = service
+            .resolve_strm_target("lux-plugin://org.example.missing/v1/a", Some("Infuse/8.0"))
+            .await?;
+        assert_eq!(missing, None);
+        assert!(
+            !other_log.exists(),
+            "unrelated strm_resolver plugin must never be called for lux-plugin:// targets"
+        );
+
+        service.shutdown().await;
         Ok(())
     }
 }

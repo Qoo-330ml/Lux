@@ -43,24 +43,25 @@ use crate::{
             EMBY_MIGRATION_CAPABILITY, EVENT_DISPATCH_METHOD, EventDispatchRpcRequest,
             IP_LOCATION_CAPABILITY, IpLocationRpcRequest, IpLocationRpcResult,
             LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD, LUX_EDITION_HEXGATE,
-            LUX_EDITION_STANDARD, LoginBackgroundRpcResult,
-            MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
-            MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
-            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_API_VERSION,
-            PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
+            LUX_EDITION_STANDARD, LoginBackgroundRpcResult, MAX_SUBTITLE_BYTES,
+            MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult,
+            MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD,
+            NotificationSendRpcResult, PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2,
+            PLUGIN_API_VERSION_V3, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
             PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
             PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU,
-            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
-            PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
-            PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption, PluginEmbyRouteRequest,
-            PluginEmbyRouteResponse, SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY,
-            STRM_RESOLVE_METHOD, SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD,
-            SUBTITLE_SEARCH_CAPABILITY, SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest,
-            StrmResolveRpcResult, StrmResolveStatus, SubtitleDownloadRpcRequest,
-            SubtitleDownloadRpcResult, SubtitleSearchRpcRequest, SubtitleSearchRpcResult,
-            TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, TaskCancelRpcRequest,
-            TaskCancelRpcResult, TaskRunRpcRequest, declares_danmaku_manual_match,
-            is_plugin_custom_task_type, is_valid_login_background_asset_id,
+            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION,
+            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
+            PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption,
+            PluginEmbyRouteRequest, PluginEmbyRouteResponse, PluginUiPanelConfig,
+            SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD,
+            SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_CAPABILITY,
+            SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
+            SubtitleDownloadRpcRequest, SubtitleDownloadRpcResult, SubtitleSearchRpcRequest,
+            SubtitleSearchRpcResult, TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY,
+            TaskCancelRpcRequest, TaskCancelRpcResult, TaskRunRpcRequest, UI_PANEL_CAPABILITY,
+            declares_danmaku_manual_match, is_plugin_custom_task_type,
+            is_valid_login_background_asset_id,
         },
         plugin_runtime::{
             DiscoveredPlugin, PluginCatalog, PluginHealthReport, PluginLogEntry,
@@ -443,6 +444,7 @@ pub struct PluginService {
     /// it so the timeout path does not have to wait the full 30 s.
     danmaku_call_timeout: Duration,
     task_tracker: Arc<host_api::PluginTaskTracker>,
+    host_api_handler: Arc<host_api::PluginHostApiHandler>,
     event_dispatch_semaphore: Arc<Semaphore>,
     hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
 }
@@ -529,6 +531,8 @@ pub struct PluginView {
     pub compatible_editions: Vec<String>,
     pub compatible: bool,
     pub capabilities: Vec<String>,
+    pub has_ui_panel: bool,
+    pub ui_panel: Option<PluginUiPanelConfig>,
     pub subscribed_events: Vec<String>,
     pub declared_network_permissions: Vec<String>,
     pub declared_host_api: Vec<String>,
@@ -606,7 +610,10 @@ impl fmt::Display for PluginServiceError {
                 required.join(", ")
             ),
             Self::BuiltinPluginCannotBeUninstalled(plugin_id) => {
-                write!(formatter, "built-in plugin cannot be uninstalled: {plugin_id}")
+                write!(
+                    formatter,
+                    "built-in plugin cannot be uninstalled: {plugin_id}"
+                )
             }
             Self::IncompatibleEdition {
                 plugin_id,
@@ -860,13 +867,33 @@ fn current_epoch_seconds() -> i64 {
 }
 
 fn is_strm_resolver_plugin(plugin: &DiscoveredPlugin) -> bool {
-    plugin.manifest.plugin_type == PLUGIN_TYPE_STRM_RESOLVER
-        && plugin.manifest.category == crate::application::plugin_protocol::PLUGIN_CATEGORY_MEDIA
+    let declares_resolve = plugin
+        .manifest
+        .capabilities
+        .iter()
+        .any(|capability| capability == STRM_RESOLVE_CAPABILITY);
+    if !declares_resolve {
+        return false;
+    }
+    if plugin.manifest.plugin_type == PLUGIN_TYPE_STRM_RESOLVER {
+        plugin.manifest.category == crate::application::plugin_protocol::PLUGIN_CATEGORY_MEDIA
+    } else {
+        plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+            && plugin.manifest.plugin_type == PLUGIN_TYPE_GENERAL
+    }
+}
+
+pub(super) fn is_ui_panel_plugin(plugin: &DiscoveredPlugin) -> bool {
+    plugin.manifest.api_version >= PLUGIN_API_VERSION_V3
+        && plugin
+            .manifest
+            .runtime
+            .is_uds_http(plugin.manifest.api_version)
         && plugin
             .manifest
             .capabilities
             .iter()
-            .any(|capability| capability == STRM_RESOLVE_CAPABILITY)
+            .any(|capability| capability == UI_PANEL_CAPABILITY)
 }
 
 fn is_media_probe_plugin(plugin: &DiscoveredPlugin) -> bool {

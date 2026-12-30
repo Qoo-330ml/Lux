@@ -1,6 +1,8 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
     path::{Component, Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
@@ -23,31 +25,248 @@ use crate::{
             ALLOWED_SUBTITLE_FORMATS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
             HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD,
             HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD,
-            HOST_LIBRARY_LIST_METHOD, HOST_PERMISSION_DENIED_CODE,
+            HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_PERMISSION_DENIED_CODE,
             HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
             HOST_PLAYBACK_USER_STATE_METHOD, HOST_QUOTA_EXCEEDED_CODE,
             HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
+            HOST_STRM_DELETE_METHOD, HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD,
             HOST_TASK_REPORT_PROGRESS_METHOD, HostItemGetRequest, HostItemGetResult,
             HostItemListRequest, HostItemListResult, HostItemSummary,
             HostItemUpsertChaptersRequest, HostItemUpsertChaptersResult,
             HostItemUpsertRatingsRequest, HostItemUpsertRatingsResult, HostKvDeleteRequest,
             HostKvDeleteResult, HostKvGetRequest, HostKvGetResult, HostKvListEntry,
             HostKvListRequest, HostKvListResult, HostKvSetRequest, HostKvSetResult,
-            HostLibraryListResult, HostLibrarySummary, HostPlaybackMarkPlayedRequest,
+            HostLibraryListResult, HostLibrarySummary, HostMetadataSearchItem,
+            HostMetadataSearchRequest, HostMetadataSearchResult, HostPlaybackMarkPlayedRequest,
             HostPlaybackUpdateProgressRequest, HostPlaybackUserStateEntry,
             HostPlaybackUserStateRequest, HostPlaybackUserStateResult, HostPlaybackWriteResult,
             HostSidecarWriteDanmakuRequest, HostSidecarWriteDanmakuResult,
-            HostSidecarWriteSubtitleRequest, HostSidecarWriteSubtitleResult,
-            HostTaskReportProgressRequest, HostTaskReportProgressResult, MAX_PLUGIN_KV_KEY_CHARS,
-            MAX_PLUGIN_KV_TOTAL_BYTES, MAX_PLUGIN_KV_VALUE_BYTES, MAX_SUBTITLE_BYTES,
-            PluginRpcError, required_host_api_permission,
+            HostSidecarWriteSubtitleRequest, HostSidecarWriteSubtitleResult, HostStrmDeleteRequest,
+            HostStrmDeleteResult, HostStrmTriggerScanRequest, HostStrmTriggerScanResult,
+            HostStrmUpsertRequest, HostStrmUpsertResult, HostTaskReportProgressRequest,
+            HostTaskReportProgressResult, MAX_PLUGIN_KV_KEY_CHARS, MAX_PLUGIN_KV_TOTAL_BYTES,
+            MAX_PLUGIN_KV_VALUE_BYTES, MAX_PLUGIN_STRM_CONTENT_BYTES, MAX_PLUGIN_STRM_SCAN_PATHS,
+            MAX_SUBTITLE_BYTES, METADATA_SEARCH_CAPABILITY, PLUGIN_TYPE_METADATA, PluginRpcError,
+            parse_plugin_strm_target, required_host_api_permission,
         },
         plugin_runtime::{HostPermissionsFuture, HostRpcFuture, HostRpcHandler, PluginCatalog},
+        scanner::{IncrementalScanChange, ScanJobService},
+        scraper::{ScraperItemType, ScraperSearchRequest, ScraperSearchResult},
+        watch::ChangeKind,
     },
+    domain::ids::LibraryId,
     storage::{
-        Database, NewDanmakuTrack, NewMediaChapterMarker, PluginKvSetOutcome, StoredPluginHostItem,
+        Database, NewDanmakuTrack, NewMediaChapterMarker, PluginKvSetOutcome, StoredLibraryRoot,
+        StoredPluginHostItem,
     },
 };
+
+pub(crate) type HostStrmScanFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, PluginRpcError>> + Send + 'a>>;
+
+pub(crate) trait HostStrmScanTrigger: Send + Sync + 'static {
+    fn enqueue_incremental_strm_scan<'a>(
+        &'a self,
+        library_id: LibraryId,
+        root_id: String,
+        upsert_paths: Vec<String>,
+        deleted_paths: Vec<String>,
+    ) -> HostStrmScanFuture<'a>;
+}
+
+pub(crate) type HostMetadataSearchFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<HostMetadataSearchResult, PluginRpcError>> + Send + 'a>>;
+
+pub(crate) trait HostMetadataSearcher: Send + Sync + 'static {
+    fn search_metadata<'a>(
+        &'a self,
+        request: HostMetadataSearchRequest,
+    ) -> HostMetadataSearchFuture<'a>;
+}
+
+/// Bridges `host.strm.triggerScan` to Lux's bounded incremental scanner (`ScanJobService`).
+pub(crate) struct ScanJobHostStrmTrigger {
+    scan_jobs: ScanJobService,
+}
+
+impl ScanJobHostStrmTrigger {
+    pub(crate) fn new(scan_jobs: ScanJobService) -> Self {
+        Self { scan_jobs }
+    }
+}
+
+impl HostStrmScanTrigger for ScanJobHostStrmTrigger {
+    fn enqueue_incremental_strm_scan<'a>(
+        &'a self,
+        library_id: LibraryId,
+        root_id: String,
+        upsert_paths: Vec<String>,
+        deleted_paths: Vec<String>,
+    ) -> HostStrmScanFuture<'a> {
+        Box::pin(async move {
+            let mut changes = Vec::with_capacity(upsert_paths.len() + deleted_paths.len());
+            for relative_path in upsert_paths {
+                changes.push(IncrementalScanChange {
+                    root_id: root_id.clone(),
+                    relative_path,
+                    kind: ChangeKind::Modify,
+                });
+            }
+            for relative_path in deleted_paths {
+                changes.push(IncrementalScanChange {
+                    root_id: root_id.clone(),
+                    relative_path,
+                    kind: ChangeKind::Remove,
+                });
+            }
+            let job = self
+                .scan_jobs
+                .enqueue_incremental_changes(library_id, changes)
+                .await
+                .map_err(|error| rpc_error("HOST_SCAN_ERROR", error.to_string()))?;
+            Ok(Some(job.id))
+        })
+    }
+}
+
+/// Bridges `host.metadata.search` to Lux's configured metadata scraper plugins + response cache.
+pub(crate) struct ScraperHostMetadataSearcher {
+    plugins: super::PluginService,
+}
+
+impl ScraperHostMetadataSearcher {
+    pub(crate) fn new(plugins: super::PluginService) -> Self {
+        Self { plugins }
+    }
+}
+
+impl HostMetadataSearcher for ScraperHostMetadataSearcher {
+    fn search_metadata<'a>(
+        &'a self,
+        request: HostMetadataSearchRequest,
+    ) -> HostMetadataSearchFuture<'a> {
+        Box::pin(async move {
+            let item_type = match request.item_type.as_str() {
+                "MOVIE" => ScraperItemType::Movie,
+                "SERIES" => ScraperItemType::Series,
+                _ => {
+                    return Err(rpc_error(
+                        "INVALID_PARAMS",
+                        "itemType must be MOVIE or SERIES",
+                    ));
+                }
+            };
+            let language = request
+                .language
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "zh-CN".to_owned());
+            let limit = usize::try_from(request.limit.unwrap_or(10).clamp(1, 25)).unwrap_or(10);
+            let search_req =
+                ScraperSearchRequest::new(item_type, request.query.clone(), request.year, language);
+
+            // Use the first enabled metadata plugin supporting `metadata.search`
+            // (preferring `org.lux.tmdb` when available).
+            let catalog = self.plugins.catalog_snapshot().await;
+            let mut candidates: Vec<String> = catalog
+                .plugins
+                .iter()
+                .filter(|plugin| {
+                    plugin.manifest.plugin_type == PLUGIN_TYPE_METADATA
+                        && plugin
+                            .manifest
+                            .capabilities
+                            .iter()
+                            .any(|cap| cap == METADATA_SEARCH_CAPABILITY)
+                })
+                .map(|plugin| plugin.manifest.id.clone())
+                .collect();
+            candidates.sort_by_key(|id| if id == super::TMDB_PLUGIN_ID { 0 } else { 1 });
+
+            for plugin_id in candidates {
+                if let Ok(client) = self.plugins.scraper_client(&plugin_id).await {
+                    if !client.supports_item_type(item_type.as_str()) {
+                        continue;
+                    }
+                    if let Ok(response) = client.search(search_req.clone()).await {
+                        return Ok(project_host_metadata_search_result(
+                            response.items,
+                            &request.item_type,
+                            client.provider_key(),
+                            limit,
+                        ));
+                    }
+                }
+            }
+
+            Ok(HostMetadataSearchResult {
+                provider_key: String::new(),
+                items: Vec::new(),
+            })
+        })
+    }
+}
+
+fn project_host_metadata_search_result(
+    items: Vec<ScraperSearchResult>,
+    fallback_item_type: &str,
+    default_provider: &str,
+    limit: usize,
+) -> HostMetadataSearchResult {
+    let projected = items
+        .into_iter()
+        .take(limit)
+        .filter_map(|item| {
+            let title = item.title?.trim().to_owned();
+            if title.is_empty() {
+                return None;
+            }
+            let poster_url = item.image_url.and_then(|url| {
+                let trimmed = url.trim();
+                (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    .then(|| trimmed.to_owned())
+            });
+            let overview = item.overview.and_then(|text| {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(512).collect())
+            });
+            let item_type = item
+                .item_type
+                .as_deref()
+                .map(|value| value.trim().to_ascii_uppercase())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| fallback_item_type.to_owned());
+            let provider_id = item
+                .provider_ids
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(default_provider))
+                .or_else(|| {
+                    item.provider_ids
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("tmdb"))
+                })
+                .or_else(|| item.provider_ids.iter().next())
+                .map(|(_, value)| value.trim().to_owned())
+                .unwrap_or_default();
+            Some(HostMetadataSearchItem {
+                provider_id,
+                title,
+                original_title: item
+                    .original_title
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+                year: item.production_year,
+                overview,
+                poster_url,
+                item_type,
+            })
+        })
+        .collect();
+    HostMetadataSearchResult {
+        provider_key: default_provider.to_owned(),
+        items: projected,
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginTaskProgressSnapshot {
@@ -197,6 +416,8 @@ pub(crate) struct PluginHostApiHandler {
     catalog: Arc<RwLock<Arc<PluginCatalog>>>,
     task_tracker: Arc<PluginTaskTracker>,
     runtime_cache: Arc<RwLock<super::PluginRuntimeCache>>,
+    strm_scan_trigger: Arc<std::sync::RwLock<Option<Arc<dyn HostStrmScanTrigger>>>>,
+    metadata_searcher: Arc<std::sync::RwLock<Option<Arc<dyn HostMetadataSearcher>>>>,
 }
 
 impl PluginHostApiHandler {
@@ -211,6 +432,20 @@ impl PluginHostApiHandler {
             catalog,
             task_tracker,
             runtime_cache,
+            strm_scan_trigger: Arc::new(std::sync::RwLock::new(None)),
+            metadata_searcher: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    pub(crate) fn set_strm_scan_trigger(&self, trigger: Option<Arc<dyn HostStrmScanTrigger>>) {
+        if let Ok(mut guard) = self.strm_scan_trigger.write() {
+            *guard = trigger;
+        }
+    }
+
+    pub(crate) fn set_metadata_searcher(&self, searcher: Option<Arc<dyn HostMetadataSearcher>>) {
+        if let Ok(mut guard) = self.metadata_searcher.write() {
+            *guard = searcher;
         }
     }
 
@@ -322,6 +557,10 @@ impl PluginHostApiHandler {
             HOST_ITEM_UPSERT_CHAPTERS_METHOD => self.item_upsert_chapters(plugin_id, params).await,
             HOST_ITEM_UPSERT_RATINGS_METHOD => self.item_upsert_ratings(plugin_id, params).await,
             HOST_TASK_REPORT_PROGRESS_METHOD => self.task_report_progress(plugin_id, params).await,
+            HOST_STRM_UPSERT_METHOD => self.strm_upsert(plugin_id, params).await,
+            HOST_STRM_DELETE_METHOD => self.strm_delete(plugin_id, params).await,
+            HOST_STRM_TRIGGER_SCAN_METHOD => self.strm_trigger_scan(plugin_id, params).await,
+            HOST_METADATA_SEARCH_METHOD => self.metadata_search(params).await,
             _ => Err(rpc_error(
                 "METHOD_NOT_FOUND",
                 format!("unknown host RPC method: {method}"),
@@ -944,6 +1183,453 @@ impl PluginHostApiHandler {
             ratings_count: normalized_entries.len().max(1),
         })
     }
+
+    async fn resolve_target_library_root(
+        &self,
+        library_id: &str,
+    ) -> Result<(LibraryId, StoredLibraryRoot), PluginRpcError> {
+        let library_id_trimmed = validate_id("libraryId", library_id)?;
+        let parsed_library_id = library_id_trimmed
+            .parse::<LibraryId>()
+            .map_err(|_| rpc_error("INVALID_PARAMS", "libraryId must be a valid UUID"))?;
+        let roots = self
+            .database
+            .list_library_roots(library_id_trimmed)
+            .await
+            .map_err(|_| rpc_error("HOST_STORAGE_ERROR", "failed to list library roots"))?;
+        if roots.is_empty() {
+            return Err(rpc_error(
+                "HOST_NOT_FOUND",
+                "library has no configured root directory",
+            ));
+        }
+        let selected = roots
+            .iter()
+            .find(|root| root.is_available && root.is_writable)
+            .or_else(|| roots.iter().find(|root| root.is_available))
+            .or_else(|| roots.first())
+            .cloned()
+            .ok_or_else(|| rpc_error("HOST_NOT_FOUND", "library root missing"))?;
+        Ok((parsed_library_id, selected))
+    }
+
+    async fn strm_upsert(&self, plugin_id: &str, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostStrmUpsertRequest = parse_params(params)?;
+        let (_, root) = self
+            .resolve_target_library_root(&request.library_id)
+            .await?;
+        let (clean_rel, rel_components) =
+            validate_plugin_strm_relative_path(&request.relative_path)?;
+        let content_line = validate_plugin_owned_strm_content(plugin_id, &request.content)?;
+        let payload = format!("{content_line}\n");
+
+        let root_path = PathBuf::from(&root.canonical_path);
+        let (target_abs, existed) = tokio::task::spawn_blocking(move || {
+            let canonical_root = std::fs::canonicalize(&root_path)
+                .map_err(|_| rpc_error("HOST_NOT_FOUND", "library root is unavailable on disk"))?;
+            let (file_name, parent_segments) = rel_components
+                .split_last()
+                .ok_or_else(|| rpc_error("HOST_UNSAFE_PATH", "relativePath is empty"))?;
+            let mut cursor = canonical_root.clone();
+            for segment in parent_segments {
+                cursor.push(segment);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(rpc_error(
+                                "HOST_UNSAFE_PATH",
+                                "parent directory cannot traverse a symlink",
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(rpc_error(
+                                "HOST_CONFLICT",
+                                "a non-directory file blocks the parent path",
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&cursor).map_err(|_| {
+                            rpc_error("HOST_IO_ERROR", "failed to create parent directory")
+                        })?;
+                    }
+                    Err(_) => {
+                        return Err(rpc_error(
+                            "HOST_IO_ERROR",
+                            "failed to inspect parent directory",
+                        ));
+                    }
+                }
+            }
+            let canonical_parent = std::fs::canonicalize(&cursor)
+                .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to canonicalize parent dir"))?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                return Err(rpc_error(
+                    "HOST_UNSAFE_PATH",
+                    "resolved parent escapes library root",
+                ));
+            }
+            let target_abs = canonical_parent.join(file_name);
+            let existed = match std::fs::symlink_metadata(&target_abs) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(rpc_error(
+                            "HOST_UNSAFE_PATH",
+                            "target path must be a regular file",
+                        ));
+                    }
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => {
+                    return Err(rpc_error(
+                        "HOST_IO_ERROR",
+                        "failed to inspect target .strm path",
+                    ));
+                }
+            };
+            Ok::<_, PluginRpcError>((target_abs, existed))
+        })
+        .await
+        .map_err(|_| rpc_error("HOST_IO_ERROR", "strm path validation task failed"))??;
+
+        let bytes = payload.as_bytes();
+        write_file_atomically(
+            &target_abs,
+            bytes,
+            AtomicWriteOptions {
+                temp_suffix: "strm.tmp",
+                reject_symlink_target: true,
+                overwrite: request.overwrite,
+                private_mode_0600: false,
+                require_parent_and_name: true,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            AtomicWriteError::AlreadyExists(_) => rpc_error(
+                "HOST_CONFLICT",
+                ".strm file already exists (set overwrite=true to replace)",
+            ),
+            AtomicWriteError::SymlinkTarget(_) => {
+                rpc_error("HOST_UNSAFE_PATH", ".strm target cannot be a symlink")
+            }
+            AtomicWriteError::InvalidPath(_) => {
+                rpc_error("HOST_UNSAFE_PATH", ".strm target path is invalid")
+            }
+            AtomicWriteError::Io { .. } => rpc_error("HOST_IO_ERROR", "failed to write .strm file"),
+        })?;
+
+        info!(
+            plugin_id = %plugin_id,
+            library_id = %request.library_id,
+            created = !existed,
+            bytes = bytes.len(),
+            "plugin wrote .strm file via host.strm.upsert"
+        );
+        to_result_value(HostStrmUpsertResult {
+            ok: true,
+            library_id: request.library_id,
+            relative_path: clean_rel,
+            bytes: bytes.len(),
+            created: !existed,
+        })
+    }
+
+    async fn strm_delete(&self, plugin_id: &str, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostStrmDeleteRequest = parse_params(params)?;
+        let (_, root) = self
+            .resolve_target_library_root(&request.library_id)
+            .await?;
+        let (clean_rel, rel_components) =
+            validate_plugin_strm_relative_path(&request.relative_path)?;
+        let plugin_id_owned = plugin_id.to_owned();
+        let root_path = PathBuf::from(&root.canonical_path);
+
+        let deleted = tokio::task::spawn_blocking(move || {
+            let canonical_root = std::fs::canonicalize(&root_path)
+                .map_err(|_| rpc_error("HOST_NOT_FOUND", "library root is unavailable on disk"))?;
+            let mut target = canonical_root.clone();
+            for segment in &rel_components {
+                target.push(segment);
+            }
+            let meta = match std::fs::symlink_metadata(&target) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok::<_, PluginRpcError>(false);
+                }
+                Err(_) => {
+                    return Err(rpc_error(
+                        "HOST_IO_ERROR",
+                        "failed to inspect target .strm file",
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(rpc_error(
+                    "HOST_UNSAFE_PATH",
+                    "target path is not a regular file",
+                ));
+            }
+            let canonical_target = std::fs::canonicalize(&target)
+                .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to canonicalize target file"))?;
+            if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root
+            {
+                return Err(rpc_error(
+                    "HOST_UNSAFE_PATH",
+                    "target file escapes library root",
+                ));
+            }
+            if meta.len() > MAX_PLUGIN_STRM_CONTENT_BYTES as u64 + 16 {
+                return Err(rpc_error(
+                    HOST_PERMISSION_DENIED_CODE,
+                    "cannot delete .strm file not owned by this plugin",
+                ));
+            }
+            let existing = std::fs::read_to_string(&canonical_target)
+                .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to read existing .strm file"))?;
+            let first_line = existing
+                .lines()
+                .map(|line| line.trim().trim_start_matches('\u{feff}').trim())
+                .find(|line| !line.is_empty() && !line.starts_with('#'));
+            let is_owned = first_line
+                .and_then(parse_plugin_strm_target)
+                .is_some_and(|(owner, _)| owner == plugin_id_owned);
+            if !is_owned {
+                return Err(rpc_error(
+                    HOST_PERMISSION_DENIED_CODE,
+                    "cannot delete .strm file not owned by this plugin",
+                ));
+            }
+            std::fs::remove_file(&canonical_target)
+                .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to remove .strm file"))?;
+            let mut current = canonical_target.parent().map(Path::to_path_buf);
+            while let Some(dir) = current {
+                if dir == canonical_root || !dir.starts_with(&canonical_root) {
+                    break;
+                }
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => {
+                        current = dir.parent().map(Path::to_path_buf);
+                    }
+                    Err(_) => break,
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|_| rpc_error("HOST_IO_ERROR", "strm delete task failed"))??;
+
+        info!(
+            plugin_id = %plugin_id,
+            library_id = %request.library_id,
+            deleted,
+            "plugin deleted .strm file via host.strm.delete"
+        );
+        to_result_value(HostStrmDeleteResult {
+            ok: true,
+            deleted,
+            library_id: request.library_id,
+            relative_path: clean_rel,
+        })
+    }
+
+    async fn strm_trigger_scan(
+        &self,
+        plugin_id: &str,
+        params: Value,
+    ) -> Result<Value, PluginRpcError> {
+        let request: HostStrmTriggerScanRequest = parse_params(params)?;
+        let total_requested = request.paths.len() + request.deleted_paths.len();
+        if total_requested == 0 {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "paths or deletedPaths must not be empty",
+            ));
+        }
+        if total_requested > MAX_PLUGIN_STRM_SCAN_PATHS {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                format!(
+                    "paths + deletedPaths exceeds maximum batch size of {MAX_PLUGIN_STRM_SCAN_PATHS}"
+                ),
+            ));
+        }
+        let (library_id, root) = self
+            .resolve_target_library_root(&request.library_id)
+            .await?;
+        let mut upsert_paths = Vec::with_capacity(request.paths.len());
+        let mut seen_upserts = HashSet::with_capacity(request.paths.len());
+        for raw_path in &request.paths {
+            let clean = validate_plugin_scan_relative_path(raw_path)?;
+            if seen_upserts.insert(clean.clone()) {
+                upsert_paths.push(clean);
+            }
+        }
+        let mut deleted_paths = Vec::with_capacity(request.deleted_paths.len());
+        let mut seen_deletes = HashSet::with_capacity(request.deleted_paths.len());
+        for raw_path in &request.deleted_paths {
+            let clean = validate_plugin_scan_relative_path(raw_path)?;
+            if seen_deletes.insert(clean.clone()) {
+                deleted_paths.push(clean);
+            }
+        }
+        let trigger = self
+            .strm_scan_trigger
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                rpc_error(
+                    "HOST_UNAVAILABLE",
+                    "incremental scan trigger is not available",
+                )
+            })?;
+        let queued_paths = upsert_paths.len() + deleted_paths.len();
+        let job_id = trigger
+            .enqueue_incremental_strm_scan(library_id, root.id, upsert_paths, deleted_paths)
+            .await?;
+        info!(
+            plugin_id = %plugin_id,
+            library_id = %request.library_id,
+            queued_paths,
+            job_id = ?job_id,
+            "plugin enqueued incremental scan via host.strm.triggerScan"
+        );
+        to_result_value(HostStrmTriggerScanResult {
+            ok: true,
+            library_id: request.library_id,
+            job_id,
+            queued_paths,
+        })
+    }
+
+    async fn metadata_search(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let mut request: HostMetadataSearchRequest = parse_params(params)?;
+        let query = request.query.trim();
+        if query.is_empty() || query.chars().count() > 200 || query.chars().any(char::is_control) {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "query must be 1-200 non-control characters",
+            ));
+        }
+        request.query = query.to_owned();
+        let item_type = request.item_type.trim().to_ascii_uppercase();
+        if !matches!(item_type.as_str(), "MOVIE" | "SERIES") {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "itemType must be MOVIE or SERIES",
+            ));
+        }
+        request.item_type = item_type;
+        if let Some(year) = request.year
+            && !(1850..=2150).contains(&year)
+        {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "year must be between 1850 and 2150",
+            ));
+        }
+        if let Some(language) = request.language.as_deref() {
+            let trimmed = language.trim();
+            if trimmed.len() > 32 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error("INVALID_PARAMS", "invalid language tag"));
+            }
+            request.language = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        request.limit = Some(request.limit.unwrap_or(10).clamp(1, 25));
+
+        let searcher = self
+            .metadata_searcher
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                rpc_error("HOST_UNAVAILABLE", "host metadata search is not available")
+            })?;
+        let result = searcher.search_metadata(request).await?;
+        to_result_value(result)
+    }
+}
+
+fn validate_plugin_scan_relative_path(raw: &str) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 512
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(rpc_error(
+            "HOST_UNSAFE_PATH",
+            "relative path must be a clean relative path without control characters",
+        ));
+    }
+    let mut parts = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(rpc_error(
+                "HOST_UNSAFE_PATH",
+                "relative path contains empty or traversal segments",
+            ));
+        }
+        parts.push(segment);
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_plugin_strm_relative_path(raw: &str) -> Result<(String, Vec<String>), PluginRpcError> {
+    let clean = validate_plugin_scan_relative_path(raw)?;
+    let path = Path::new(&clean);
+    let is_strm = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"));
+    let has_stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| !stem.trim().is_empty() && !stem.starts_with('.'));
+    if !is_strm || !has_stem {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "relativePath must end with a valid .strm filename",
+        ));
+    }
+    let parts = clean.split('/').map(str::to_owned).collect();
+    Ok((clean, parts))
+}
+
+fn validate_plugin_owned_strm_content(
+    plugin_id: &str,
+    content: &str,
+) -> Result<String, PluginRpcError> {
+    let trimmed = content.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PLUGIN_STRM_CONTENT_BYTES
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!(
+                "strm content must be a single line within {MAX_PLUGIN_STRM_CONTENT_BYTES} bytes"
+            ),
+        ));
+    }
+    let Some((owner_plugin_id, _)) = parse_plugin_strm_target(trimmed) else {
+        return Err(rpc_error(
+            HOST_PERMISSION_DENIED_CODE,
+            "strm content must use lux-plugin://<plugin_id>/<opaque> targeting the calling plugin",
+        ));
+    };
+    if owner_plugin_id != plugin_id {
+        return Err(rpc_error(
+            HOST_PERMISSION_DENIED_CODE,
+            "strm content must target the calling plugin's own lux-plugin://<plugin_id>/ namespace",
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 impl HostRpcHandler for PluginHostApiHandler {
@@ -1361,4 +2047,489 @@ fn is_sensitive_event_key(key: &str) -> bool {
             | "password"
             | "email"
     )
+}
+
+#[cfg(test)]
+mod strm_and_metadata_host_api_tests {
+    use super::*;
+    use crate::{
+        application::{
+            libraries::LibraryService,
+            plugin_protocol::{
+                HOST_API_METADATA_READ, HOST_API_STRM_WRITE, MAX_PLUGIN_STRM_SCAN_PATHS,
+            },
+            plugins::PluginRuntimeCache,
+        },
+        config::Config,
+        library::LibraryKind,
+    };
+    use serde_json::json;
+    use std::sync::Mutex as StdMutex;
+    use tempfile::tempdir;
+
+    #[derive(Default)]
+    struct RecordedScanCall {
+        library_id: Option<LibraryId>,
+        root_id: String,
+        upsert_paths: Vec<String>,
+        deleted_paths: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct MockScanTrigger {
+        calls: StdMutex<Vec<RecordedScanCall>>,
+    }
+
+    impl HostStrmScanTrigger for MockScanTrigger {
+        fn enqueue_incremental_strm_scan<'a>(
+            &'a self,
+            library_id: LibraryId,
+            root_id: String,
+            upsert_paths: Vec<String>,
+            deleted_paths: Vec<String>,
+        ) -> HostStrmScanFuture<'a> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(RecordedScanCall {
+                        library_id: Some(library_id),
+                        root_id,
+                        upsert_paths,
+                        deleted_paths,
+                    });
+                Ok(Some("scan-job-1".to_owned()))
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct MockMetadataSearcher {
+        last_request: StdMutex<Option<HostMetadataSearchRequest>>,
+    }
+
+    impl HostMetadataSearcher for MockMetadataSearcher {
+        fn search_metadata<'a>(
+            &'a self,
+            request: HostMetadataSearchRequest,
+        ) -> HostMetadataSearchFuture<'a> {
+            Box::pin(async move {
+                *self.last_request.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(request.clone());
+                Ok(HostMetadataSearchResult {
+                    provider_key: "tmdb".to_owned(),
+                    items: vec![HostMetadataSearchItem {
+                        provider_id: "438631".to_owned(),
+                        title: "Dune".to_owned(),
+                        original_title: Some("Dune".to_owned()),
+                        year: Some(2021),
+                        overview: Some("A mythic hero's journey.".to_owned()),
+                        poster_url: Some("https://image.tmdb.org/t/p/w500/dune.jpg".to_owned()),
+                        item_type: request.item_type,
+                    }],
+                })
+            })
+        }
+    }
+
+    async fn setup_host_api_fixture(
+        plugin_id: &str,
+        declared_host_api: &[&str],
+        granted_host_api: &[&str],
+    ) -> Result<
+        (
+            tempfile::TempDir,
+            PathBuf,
+            LibraryId,
+            PluginHostApiHandler,
+            Arc<MockScanTrigger>,
+            Arc<MockMetadataSearcher>,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let media_root = root.path().join("media");
+        tokio::fs::create_dir_all(&media_root).await?;
+        let plugin_dir = config_dir.join("plugins").join(plugin_id);
+        tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
+        tokio::fs::write(plugin_dir.join("binaries/plugin"), "#!/bin/sh\n").await?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": plugin_id,
+                "name": "STRM Author Test",
+                "version": "1.0.0",
+                "apiVersion": 3,
+                "runtime": { "kind": "process", "entrypoint": "binaries/plugin", "transport": "uds-http" },
+                "type": "general",
+                "category": "INTEGRATION",
+                "capabilities": ["strm.resolve", "ui.panel"],
+                "uiPanel": { "title": "STRM Workbench", "entryPath": "/" },
+                "permissions": {
+                    "network": [],
+                    "hostApi": declared_host_api
+                },
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Virtual Movies", LibraryKind::Movie, false)
+            .await?;
+        libraries
+            .add_root(library.id, &media_root.to_string_lossy())
+            .await?;
+
+        database
+            .install_plugin_with_enabled(plugin_id, true)
+            .await?;
+        if !granted_host_api.is_empty() {
+            let grants: Vec<String> = granted_host_api.iter().map(|s| (*s).to_owned()).collect();
+            database
+                .set_plugin_enabled_with_grants(plugin_id, true, Some(&grants))
+                .await?;
+        }
+
+        let catalog = Arc::new(RwLock::new(Arc::new(PluginCatalog::discover(
+            &config_dir.join("plugins"),
+        ))));
+        let handler = PluginHostApiHandler::new(
+            database,
+            catalog,
+            Arc::new(PluginTaskTracker::default()),
+            Arc::new(RwLock::new(PluginRuntimeCache::default())),
+        );
+        let scan_trigger = Arc::new(MockScanTrigger::default());
+        let metadata_searcher = Arc::new(MockMetadataSearcher::default());
+        handler.set_strm_scan_trigger(Some(scan_trigger.clone()));
+        handler.set_metadata_searcher(Some(metadata_searcher.clone()));
+
+        Ok((
+            root,
+            media_root,
+            library.id,
+            handler,
+            scan_trigger,
+            metadata_searcher,
+        ))
+    }
+
+    #[tokio::test]
+    async fn host_strm_upsert_delete_scan_and_metadata_enforce_ownership_and_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plugin_id = "org.example.strm-author";
+        let (_tmp, media_root, library_id, handler, scan_trigger, metadata_searcher) =
+            setup_host_api_fixture(
+                plugin_id,
+                &[HOST_API_STRM_WRITE, HOST_API_METADATA_READ],
+                &[HOST_API_STRM_WRITE, HOST_API_METADATA_READ],
+            )
+            .await?;
+
+        // 1. Upsert creates nested directories and writes plugin-owned .strm atomically.
+        let created: HostStrmUpsertResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_STRM_UPSERT_METHOD,
+                    json!({
+                        "libraryId": library_id.to_string(),
+                        "relativePath": "Dune (2021)/Dune (2021).strm",
+                        "content": "lux-plugin://org.example.strm-author/item-1",
+                        "overwrite": false
+                    }),
+                )
+                .await
+                .expect("upsert should succeed"),
+        )?;
+        assert!(created.ok);
+        assert!(created.created);
+        assert_eq!(created.relative_path, "Dune (2021)/Dune (2021).strm");
+        let strm_path = media_root.join("Dune (2021)/Dune (2021).strm");
+        assert_eq!(
+            tokio::fs::read_to_string(&strm_path).await?,
+            "lux-plugin://org.example.strm-author/item-1\n"
+        );
+
+        // 2. overwrite=false rejects existing file with HOST_CONFLICT.
+        let conflict = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Dune (2021)/Dune (2021).strm",
+                    "content": "lux-plugin://org.example.strm-author/item-2",
+                    "overwrite": false
+                }),
+            )
+            .await
+            .expect_err("overwrite=false must reject");
+        assert_eq!(conflict.code, "HOST_CONFLICT");
+
+        // 3. overwrite=true updates content.
+        let updated: HostStrmUpsertResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_STRM_UPSERT_METHOD,
+                    json!({
+                        "libraryId": library_id.to_string(),
+                        "relativePath": "Dune (2021)/Dune (2021).strm",
+                        "content": "lux-plugin://org.example.strm-author/item-2",
+                        "overwrite": true
+                    }),
+                )
+                .await
+                .expect("overwrite=true should succeed"),
+        )?;
+        assert!(!updated.created);
+        assert_eq!(
+            tokio::fs::read_to_string(&strm_path).await?,
+            "lux-plugin://org.example.strm-author/item-2\n"
+        );
+
+        // 4. Rejects cross-plugin namespace, plain HTTP target, path traversal, and non-.strm files.
+        let wrong_owner = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Other/Other.strm",
+                    "content": "lux-plugin://org.example.other/item-1"
+                }),
+            )
+            .await
+            .expect_err("cross-plugin namespace must be rejected");
+        assert_eq!(wrong_owner.code, HOST_PERMISSION_DENIED_CODE);
+
+        let plain_http = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Other/Http.strm",
+                    "content": "https://cdn.example.com/movie.mp4"
+                }),
+            )
+            .await
+            .expect_err("plain HTTP URL must be rejected");
+        assert_eq!(plain_http.code, HOST_PERMISSION_DENIED_CODE);
+
+        let traversal = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "../escape.strm",
+                    "content": "lux-plugin://org.example.strm-author/item-1"
+                }),
+            )
+            .await
+            .expect_err("path traversal must be rejected");
+        assert_eq!(traversal.code, "HOST_UNSAFE_PATH");
+
+        let non_strm = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Dune (2021)/evil.sh",
+                    "content": "lux-plugin://org.example.strm-author/item-1"
+                }),
+            )
+            .await
+            .expect_err("non-.strm extension must be rejected");
+        assert_eq!(non_strm.code, "INVALID_PARAMS");
+
+        // 5. Delete refuses non-owned .strm files, leaves them intact on disk.
+        let foreign_path = media_root.join("Foreign.strm");
+        tokio::fs::write(&foreign_path, "https://cdn.example.com/foreign.mp4\n").await?;
+        let foreign_del = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_DELETE_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Foreign.strm"
+                }),
+            )
+            .await
+            .expect_err("foreign .strm deletion must be denied");
+        assert_eq!(foreign_del.code, HOST_PERMISSION_DENIED_CODE);
+        assert!(foreign_path.is_file());
+
+        // 6. Delete removes owned .strm and prunes empty parent directory without removing root.
+        let deleted: HostStrmDeleteResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_STRM_DELETE_METHOD,
+                    json!({
+                        "libraryId": library_id.to_string(),
+                        "relativePath": "Dune (2021)/Dune (2021).strm"
+                    }),
+                )
+                .await
+                .expect("owned .strm delete should succeed"),
+        )?;
+        assert!(deleted.ok);
+        assert!(deleted.deleted);
+        assert!(!strm_path.exists());
+        assert!(!media_root.join("Dune (2021)").exists());
+        assert!(media_root.is_dir());
+
+        // Deleting a non-existent file is idempotent.
+        let deleted_again: HostStrmDeleteResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_STRM_DELETE_METHOD,
+                    json!({
+                        "libraryId": library_id.to_string(),
+                        "relativePath": "Dune (2021)/Dune (2021).strm"
+                    }),
+                )
+                .await
+                .expect("idempotent delete should succeed"),
+        )?;
+        assert!(deleted_again.ok);
+        assert!(!deleted_again.deleted);
+
+        // 7. host.strm.triggerScan validates bounds and delegates to incremental scan trigger.
+        let empty_scan = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_TRIGGER_SCAN_METHOD,
+                json!({ "libraryId": library_id.to_string(), "paths": [], "deletedPaths": [] }),
+            )
+            .await
+            .expect_err("empty scan paths must fail");
+        assert_eq!(empty_scan.code, "INVALID_PARAMS");
+
+        let too_many: Vec<String> = (0..=MAX_PLUGIN_STRM_SCAN_PATHS)
+            .map(|i| format!("Movie-{i}.strm"))
+            .collect();
+        let over_limit = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_TRIGGER_SCAN_METHOD,
+                json!({ "libraryId": library_id.to_string(), "paths": too_many }),
+            )
+            .await
+            .expect_err("over-limit scan paths must fail");
+        assert_eq!(over_limit.code, "INVALID_PARAMS");
+
+        let scan_res: HostStrmTriggerScanResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_STRM_TRIGGER_SCAN_METHOD,
+                    json!({
+                        "libraryId": library_id.to_string(),
+                        "paths": ["Dune (2021)/Dune (2021).strm", "Dune (2021)/Dune (2021).strm"],
+                        "deletedPaths": ["Old/Old.strm"]
+                    }),
+                )
+                .await
+                .expect("valid scan trigger should succeed"),
+        )?;
+        assert!(scan_res.ok);
+        assert_eq!(scan_res.queued_paths, 2);
+        assert_eq!(scan_res.job_id.as_deref(), Some("scan-job-1"));
+        {
+            let calls = scan_trigger.calls.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].library_id, Some(library_id));
+            assert_eq!(calls[0].upsert_paths, vec!["Dune (2021)/Dune (2021).strm"]);
+            assert_eq!(calls[0].deleted_paths, vec!["Old/Old.strm"]);
+        }
+
+        // 8. host.metadata.search validates params and returns sanitized matches.
+        let bad_type = handler
+            .dispatch(
+                plugin_id,
+                HOST_METADATA_SEARCH_METHOD,
+                json!({ "query": "Dune", "itemType": "ALBUM" }),
+            )
+            .await
+            .expect_err("invalid itemType must fail");
+        assert_eq!(bad_type.code, "INVALID_PARAMS");
+
+        let search_res: HostMetadataSearchResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_METADATA_SEARCH_METHOD,
+                    json!({ "query": " Dune ", "itemType": "movie", "year": 2021, "limit": 99 }),
+                )
+                .await
+                .expect("metadata search should succeed"),
+        )?;
+        assert_eq!(search_res.provider_key, "tmdb");
+        assert_eq!(search_res.items.len(), 1);
+        assert_eq!(search_res.items[0].provider_id, "438631");
+        let last_req = metadata_searcher
+            .last_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("search request captured");
+        assert_eq!(last_req.query, "Dune");
+        assert_eq!(last_req.item_type, "MOVIE");
+        assert_eq!(last_req.limit, Some(25));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_strm_and_metadata_require_granted_permissions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let plugin_id = "org.example.ungranted";
+        let (_tmp, _media_root, library_id, handler, _, _) = setup_host_api_fixture(
+            plugin_id,
+            &[HOST_API_STRM_WRITE, HOST_API_METADATA_READ],
+            &[],
+        )
+        .await?;
+
+        let strm_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Dune.strm",
+                    "content": "lux-plugin://org.example.ungranted/1"
+                }),
+            )
+            .await
+            .expect_err("ungranted strm.write must fail");
+        assert_eq!(strm_err.code, HOST_PERMISSION_DENIED_CODE);
+
+        let meta_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_METADATA_SEARCH_METHOD,
+                json!({ "query": "Dune", "itemType": "MOVIE" }),
+            )
+            .await
+            .expect_err("ungranted metadata.read must fail");
+        assert_eq!(meta_err.code, HOST_PERMISSION_DENIED_CODE);
+
+        Ok(())
+    }
 }

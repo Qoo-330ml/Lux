@@ -2376,6 +2376,7 @@ fn target_kind_label(kind: StrmTargetKind) -> &'static str {
         StrmTargetKind::Path => "local_path",
         StrmTargetKind::Smb => "smb",
         StrmTargetKind::Ftp => "ftp",
+        StrmTargetKind::Plugin => "plugin",
         StrmTargetKind::Empty => "empty",
         StrmTargetKind::Unsupported => "unsupported",
     }
@@ -2398,6 +2399,7 @@ async fn probe_target(
             .map(|path| path.to_string_lossy().into_owned())
             .map_err(|_| "STRM local target is missing or not a file"),
         StrmTargetKind::Smb => Err("STRM SMB targets cannot be probed"),
+        StrmTargetKind::Plugin => Err("STRM plugin targets cannot be probed"),
         StrmTargetKind::Empty | StrmTargetKind::Unsupported => {
             Err("STRM target protocol is not supported for probing")
         }

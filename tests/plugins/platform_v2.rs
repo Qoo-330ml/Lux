@@ -1127,3 +1127,343 @@ async fn v2_admin_subtitle_plugin_search_and_download_http_end_to_end()
     server.abort();
     Ok(())
 }
+
+#[cfg(unix)]
+const V3_UI_WORKBENCH_SCRIPT: &str = r#"#!/usr/bin/env python3
+import argparse
+import http.server
+import json
+import os
+import socketserver
+import urllib.parse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--socket", required=True)
+args, _ = parser.parse_known_args()
+
+if os.path.exists(args.socket):
+    os.unlink(args.socket)
+
+class UnixHttpServer(socketserver.UnixStreamServer):
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):
+        pass
+
+    def _send_json(self, status, payload, extra_headers=None):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/v1/health":
+            self._send_json(200, {
+                "status": "ok",
+                "pluginId": "org.example.ui-workbench",
+                "protocol": "lux-uds.v1",
+                "apiVersion": 3,
+                "version": "0.1.0",
+            })
+            return
+        if parsed.path in ("/ui", "/ui/"):
+            state_dir = os.environ.get("LUX_PLUGIN_STATE_DIR", "")
+            state_writable = bool(state_dir and os.path.isdir(state_dir))
+            if state_writable:
+                with open(os.path.join(state_dir, "boot.txt"), "w", encoding="utf-8") as f:
+                    f.write("ready")
+            payload = {
+                "uiBase": self.headers.get("X-Lux-Plugin-Ui-Base"),
+                "actor": self.headers.get("X-Lux-Admin-Actor"),
+                "leakedCookie": self.headers.get("Cookie") is not None,
+                "leakedAuth": self.headers.get("Authorization") is not None,
+                "leakedCsrf": self.headers.get("X-CSRF-Token") is not None,
+                "stateWritable": state_writable,
+            }
+            html = f"<!doctype html><html><body><pre id='meta'>{json.dumps(payload)}</pre></body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            # Deliberately attempt unsafe headers to prove host proxy strips/overrides them.
+            self.send_header("Set-Cookie", "evil=1; Path=/")
+            self.send_header("X-Frame-Options", "ALLOWALL")
+            self.end_headers()
+            self.wfile.write(html)
+            return
+        self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length > 0 else b""
+        if parsed.path == "/v1/lifecycle/shutdown":
+            self._send_json(200, {"result": {"ok": True}})
+            return
+        if parsed.path == "/v1/rpc/plugin.hello":
+            self._send_json(200, {
+                "result": {
+                    "id": "org.example.ui-workbench",
+                    "version": "0.1.0",
+                    "apiVersion": 3,
+                    "protocolVersion": 2,
+                    "supportsBidirectionalRpc": True,
+                    "capabilities": ["ui.panel"]
+                }
+            })
+            return
+        if parsed.path == "/ui/api/echo":
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            self._send_json(200, {
+                "query": parsed.query,
+                "body": body,
+                "uiBase": self.headers.get("X-Lux-Plugin-Ui-Base"),
+                "leakedCookie": self.headers.get("Cookie") is not None,
+                "leakedCsrf": self.headers.get("X-CSRF-Token") is not None,
+            })
+            return
+        self._send_json(404, {"error": "not found"})
+
+server = UnixHttpServer(args.socket, Handler)
+server.serve_forever()
+"#;
+
+#[cfg(unix)]
+async fn seed_v3_ui_workbench_plugin(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let plugin_dir = config_dir.join("plugins/org.example.ui-workbench");
+    let bin_dir = plugin_dir.join("binaries");
+    tokio::fs::create_dir_all(&bin_dir).await?;
+    let entrypoint = bin_dir.join("plugin");
+    tokio::fs::write(&entrypoint, V3_UI_WORKBENCH_SCRIPT).await?;
+    std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+    let manifest = json!({
+        "formatVersion": 1,
+        "id": "org.example.ui-workbench",
+        "name": "UI Workbench Demo",
+        "description": "v3 uds-http plugin exposing a generic admin workbench panel",
+        "version": "0.1.0",
+        "apiVersion": 3,
+        "runtime": {
+            "kind": "process",
+            "entrypoint": "binaries/plugin",
+            "transport": "uds-http"
+        },
+        "type": "general",
+        "category": "INTEGRATION",
+        "capabilities": ["ui.panel"],
+        "uiPanel": {
+            "title": "Demo Workbench",
+            "entryPath": "/"
+        },
+        "permissions": {
+            "network": [],
+            "hostApi": []
+        },
+        "files": []
+    });
+    tokio::fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v3_uds_plugin_ui_proxy_enforces_auth_csrf_headers_and_state_dir()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let config_dir = root.path().join("config");
+    seed_v3_ui_workbench_plugin(&config_dir).await?;
+
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: config_dir.clone(),
+    };
+    let (base_url, server) = start_server(config).await?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let (cookie, csrf) = setup_and_login_admin(&client, &base_url).await?;
+
+    // 1. Unauthenticated requests must be rejected with 401.
+    let unauth = client
+        .get(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/ui/"
+        ))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), 401);
+
+    // 2. Non-ui.panel plugin returns 404.
+    let unsupported = client
+        .get(format!(
+            "{base_url}/api/v1/admin/plugins/org.lux.strm-media-info/ui/"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(unsupported.status(), 404);
+
+    // 3. Install plugin (starts enabled by default for plugins without hostApi), then disable and check 503.
+    let install_res = client
+        .post(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/install"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .send()
+        .await?;
+    assert_eq!(install_res.status(), 201);
+
+    let disable_res = client
+        .patch(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/enabled"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await?;
+    assert_eq!(disable_res.status(), 200);
+
+    let disabled_ui = client
+        .get(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/ui/"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(disabled_ui.status(), 503);
+
+    // Re-enable plugin.
+    let enable_res = client
+        .patch(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/enabled"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await?;
+    assert_eq!(enable_res.status(), 200);
+
+    // 4. Installed plugin list exposes hasUiPanel + uiPanel metadata.
+    let installed_body: Value = client
+        .get(format!("{base_url}/api/v1/admin/plugins/installed"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let plugin_entry = installed_body["plugins"]
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|entry| entry["id"] == "org.example.ui-workbench")
+        })
+        .expect("ui workbench plugin in installed list");
+    assert_eq!(plugin_entry["hasUiPanel"], true);
+    assert_eq!(plugin_entry["uiPanel"]["title"], "Demo Workbench");
+    assert_eq!(plugin_entry["uiPanel"]["entryPath"], "/");
+
+    // 5. GET /ui/ proxies HTML, strips Cookie/Auth/Set-Cookie, injects X-Lux-Plugin-Ui-Base & security headers.
+    let ui_res = client
+        .get(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/ui/"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    let ui_status = ui_res.status();
+    if ui_status != 200 {
+        let body = ui_res.text().await?;
+        panic!("expected 200 from GET /ui/, got {ui_status}: {body}");
+    }
+    assert_eq!(
+        ui_res
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+    assert_eq!(
+        ui_res
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("frame-ancestors 'self'")
+    );
+    assert_eq!(
+        ui_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        ui_res.headers().get(SET_COOKIE).is_none(),
+        "Set-Cookie from plugin UI must never be forwarded"
+    );
+    let html = ui_res.text().await?;
+    let meta_start = html.find("<pre id='meta'>").expect("meta tag") + "<pre id='meta'>".len();
+    let meta_end = html[meta_start..].find("</pre>").expect("meta close") + meta_start;
+    let meta: Value = serde_json::from_str(&html[meta_start..meta_end])?;
+    assert_eq!(
+        meta["uiBase"],
+        "/api/v1/admin/plugins/org.example.ui-workbench/ui"
+    );
+    assert_eq!(meta["actor"], "admin");
+    assert_eq!(meta["leakedCookie"], false);
+    assert_eq!(meta["leakedAuth"], false);
+    assert_eq!(meta["leakedCsrf"], false);
+    assert_eq!(meta["stateWritable"], true);
+    assert!(
+        config_dir
+            .join("plugin-state/org.example.ui-workbench/boot.txt")
+            .is_file(),
+        "LUX_PLUGIN_STATE_DIR should map to config/plugin-state/<plugin_id>"
+    );
+
+    // 6. Mutating POST without X-CSRF-Token is rejected with 403.
+    let no_csrf = client
+        .post(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/ui/api/echo?mode=dry"
+        ))
+        .header(COOKIE, &cookie)
+        .json(&json!({ "action": "preview" }))
+        .send()
+        .await?;
+    assert_eq!(no_csrf.status(), 403);
+
+    // 7. Mutating POST with valid X-CSRF-Token succeeds and strips CSRF/Cookie before plugin sees it.
+    let with_csrf = client
+        .post(format!(
+            "{base_url}/api/v1/admin/plugins/org.example.ui-workbench/ui/api/echo?mode=dry"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "action": "preview" }))
+        .send()
+        .await?;
+    assert_eq!(with_csrf.status(), 200);
+    let echo: Value = with_csrf.json().await?;
+    assert_eq!(echo["query"], "mode=dry");
+    assert_eq!(echo["body"]["action"], "preview");
+    assert_eq!(
+        echo["uiBase"],
+        "/api/v1/admin/plugins/org.example.ui-workbench/ui"
+    );
+    assert_eq!(echo["leakedCookie"], false);
+    assert_eq!(echo["leakedCsrf"], false);
+
+    server.abort();
+    Ok(())
+}

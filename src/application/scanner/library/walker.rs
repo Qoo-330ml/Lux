@@ -240,7 +240,10 @@ pub(in crate::application::scanner) fn strm_target_kind_name(target: &StrmTarget
         StrmTargetKind::Empty => "EMPTY",
         StrmTargetKind::Url => "URL",
         StrmTargetKind::Path => "PATH",
-        StrmTargetKind::Smb | StrmTargetKind::Ftp | StrmTargetKind::Unsupported => "OPAQUE",
+        StrmTargetKind::Smb
+        | StrmTargetKind::Ftp
+        | StrmTargetKind::Plugin
+        | StrmTargetKind::Unsupported => "OPAQUE",
     }
 }
 

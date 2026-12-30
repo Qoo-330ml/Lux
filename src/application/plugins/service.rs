@@ -62,7 +62,7 @@ impl PluginService {
             .with_config_dir(config_dir.clone())
             .with_network_proxy_url(proxy_url.clone())
             .with_proxy_bypass(proxy_bypass)
-            .with_host_rpc_handler(host_api_handler);
+            .with_host_rpc_handler(host_api_handler.clone());
         let danmaku_call_timeout = Duration::from_secs(60).max(supervisor.call_timeout());
         let store = match PluginStore::new(config_dir.clone(), proxy_url.clone()) {
             Ok(store) => Some(store),
@@ -98,9 +98,64 @@ impl PluginService {
             login_background_asset_upload_lock: Arc::new(Mutex::new(())),
             danmaku_call_timeout,
             task_tracker,
+            host_api_handler,
             event_dispatch_semaphore: Arc::new(Semaphore::new(8)),
             hexgate: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_host_scan_trigger(
+        &self,
+        trigger: Option<Arc<dyn host_api::HostStrmScanTrigger>>,
+    ) {
+        self.host_api_handler.set_strm_scan_trigger(trigger);
+    }
+
+    pub(crate) fn set_host_metadata_searcher(
+        &self,
+        searcher: Option<Arc<dyn host_api::HostMetadataSearcher>>,
+    ) {
+        self.host_api_handler.set_metadata_searcher(searcher);
+    }
+
+    /// Proxies an admin UI HTTP request to an installed, enabled `ui.panel` plugin over its UDS.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_ui_http(
+        &self,
+        plugin_id: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> Result<lux_plugin_supervisor::UdsHttpResponse, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if !is_ui_panel_plugin(plugin) {
+            return Err(PluginServiceError::Unsupported(UI_PANEL_CAPABILITY));
+        }
+        let installed_enabled = self.cached_installation_status(&plugin_id).await?;
+        if installed_enabled != Some(true) {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        self.supervisor
+            .proxy_ui_http(
+                &plugin_id,
+                method,
+                sub_path,
+                query,
+                headers,
+                body,
+                max_response_bytes,
+                timeout,
+            )
+            .await
+            .map_err(PluginServiceError::Runtime)
     }
 
     pub(crate) fn set_hexgate(

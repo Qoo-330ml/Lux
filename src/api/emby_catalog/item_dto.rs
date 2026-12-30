@@ -1505,7 +1505,7 @@ impl Serialize for EmbyMediaSourceView<'_> {
         let is_resolver_target = self.strm_resolver_available
             && matches!(
                 strm_target_kind,
-                Some(StrmTargetKind::Smb | StrmTargetKind::Ftp)
+                Some(StrmTargetKind::Smb | StrmTargetKind::Ftp | StrmTargetKind::Plugin)
             );
         let direct_stream_url = if source.source_kind == "LOCAL_FILE"
             || is_proxy_compatible_strm_target
@@ -1677,7 +1677,7 @@ pub(in super::super) fn emby_source_needs_strm_resolver(
         && source.external_url.as_deref().is_some_and(|target| {
             matches!(
                 classify_strm_target(target).kind,
-                StrmTargetKind::Smb | StrmTargetKind::Ftp
+                StrmTargetKind::Smb | StrmTargetKind::Ftp | StrmTargetKind::Plugin
             )
         })
 }

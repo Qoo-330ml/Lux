@@ -134,6 +134,7 @@ impl DownloadService {
                 StrmTargetKind::Url
                 | StrmTargetKind::Smb
                 | StrmTargetKind::Ftp
+                | StrmTargetKind::Plugin
                 | StrmTargetKind::Empty
                 | StrmTargetKind::Unsupported => Err(DownloadError::UnsupportedStrmTarget),
             }

@@ -11,9 +11,10 @@ use crate::{
     EVENTS_SUBSCRIBE_CAPABILITY, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
     HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_DELETE_METHOD,
     HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD,
-    HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
-    HOST_PLAYBACK_USER_STATE_METHOD, HOST_SIDECAR_WRITE_DANMAKU_METHOD,
-    HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD,
+    HOST_METADATA_SEARCH_METHOD, HOST_PLAYBACK_MARK_PLAYED_METHOD,
+    HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
+    HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_STRM_DELETE_METHOD,
+    HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD,
     MEDIA_SOURCE_KIND_LOCAL_FILE, MEDIA_SOURCE_KIND_STRM_URL, PLUGIN_API_VERSION,
     PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_AUTOMATION, PLUGIN_CATEGORY_INTEGRATION,
     PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK,
@@ -24,7 +25,7 @@ use crate::{
     PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_METADATA,
     PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE,
     SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_METHOD, TASK_CANCEL_METHOD, TASK_RUN_METHOD,
-    TASKS_RUN_CAPABILITY,
+    TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY,
 };
 
 pub const MANIFEST_SCHEMA_FILENAME: &str = "plugin-manifest.v1.schema.json";
@@ -488,10 +489,19 @@ pub fn manifest_v2_schema() -> Value {
                 "type": "array",
                 "default": [],
                 "description": format!(
-                    "Declared capabilities (e.g. {}, {}, or domain slot capabilities).",
-                    EVENTS_SUBSCRIBE_CAPABILITY, TASKS_RUN_CAPABILITY
+                    "Declared capabilities (e.g. {}, {}, {}, or domain slot capabilities).",
+                    EVENTS_SUBSCRIBE_CAPABILITY, TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY
                 ),
                 "items": { "type": "string", "minLength": 1 }
+            },
+            "uiPanel": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "description": "Optional admin workbench panel metadata for apiVersion >= 3 uds-http plugins declaring ui.panel.",
+                "properties": {
+                    "title": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+                    "entryPath": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 }
+                }
             },
             "subscribedEvents": {
                 "type": "array",
@@ -661,7 +671,11 @@ pub fn rpc_v2_schema() -> Value {
                     HOST_SIDECAR_WRITE_DANMAKU_METHOD,
                     HOST_ITEM_UPSERT_CHAPTERS_METHOD,
                     HOST_ITEM_UPSERT_RATINGS_METHOD,
-                    HOST_TASK_REPORT_PROGRESS_METHOD
+                    HOST_TASK_REPORT_PROGRESS_METHOD,
+                    HOST_STRM_UPSERT_METHOD,
+                    HOST_STRM_DELETE_METHOD,
+                    HOST_STRM_TRIGGER_SCAN_METHOD,
+                    HOST_METADATA_SEARCH_METHOD
                 ]
             },
             "helloResult": {

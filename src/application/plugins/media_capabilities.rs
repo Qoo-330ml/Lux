@@ -583,17 +583,32 @@ impl PluginService {
     pub async fn resolve_strm_target(
         &self,
         target: &str,
+        user_agent: Option<&str>,
     ) -> Result<Option<String>, PluginServiceError> {
-        if !matches!(
-            classify_strm_target(target).kind,
-            StrmTargetKind::Smb | StrmTargetKind::Ftp
-        ) {
-            return Ok(None);
-        }
+        let kind = classify_strm_target(target).kind;
+        let plugin_ids = match kind {
+            StrmTargetKind::Smb | StrmTargetKind::Ftp => self.available_strm_resolver_ids().await?,
+            StrmTargetKind::Plugin => {
+                let Some((owner_plugin_id, _)) =
+                    crate::application::plugin_protocol::parse_plugin_strm_target(target)
+                else {
+                    return Ok(None);
+                };
+                let available = self.available_strm_resolver_ids().await?;
+                if available.iter().any(|id| id == owner_plugin_id) {
+                    vec![owner_plugin_id.to_owned()]
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        };
+        let sanitized_user_agent = sanitize_strm_user_agent(user_agent);
         let mut first_error = None;
-        for plugin_id in self.available_strm_resolver_ids().await? {
+        for plugin_id in plugin_ids {
             let request = StrmResolveRpcRequest {
                 target: target.to_owned(),
+                user_agent: sanitized_user_agent.clone(),
             };
             let params =
                 serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?;
@@ -744,13 +759,12 @@ impl PluginService {
             let mut extra_headers: Vec<(String, String)> = Vec::new();
 
             if let Some(hexgate) = self.hexgate()
-                && let Some(resolved) =
-                    hexgate_server::redirect302::resolve_direct_url_for_probe(
-                        hexgate.state(),
-                        url,
-                        forwarded_ua.unwrap_or(""),
-                    )
-                    .await
+                && let Some(resolved) = hexgate_server::redirect302::resolve_direct_url_for_probe(
+                    hexgate.state(),
+                    url,
+                    forwarded_ua.unwrap_or(""),
+                )
+                .await
             {
                 match resolved {
                     Ok(target) => {
@@ -1004,4 +1018,20 @@ fn is_exited_reused_process_error(error: &PluginRuntimeError) -> bool {
         PluginRuntimeError::Protocol(message) => message == "plugin process exited",
         _ => false,
     }
+}
+
+fn sanitize_strm_user_agent(user_agent: Option<&str>) -> Option<String> {
+    let trimmed = user_agent?.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mut end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > crate::application::plugin_protocol::MAX_PLUGIN_STRM_USER_AGENT_BYTES {
+            break;
+        }
+        end = next;
+    }
+    (end > 0).then(|| trimmed[..end].to_owned())
 }

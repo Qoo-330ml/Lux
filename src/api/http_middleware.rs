@@ -94,6 +94,13 @@ pub(super) async fn normalize_empty_api_service_unavailable(
     }
     let request_id = request.headers().get("x-request-id").cloned();
     let response = next.run(request).await;
+    if response
+        .extensions()
+        .get::<admin::PluginUiProxyResponse>()
+        .is_some()
+    {
+        return response;
+    }
     let status = response.status();
     if !(status.is_client_error() || status.is_server_error()) {
         return response;
@@ -531,14 +538,20 @@ pub(super) async fn reject_unmatched_api_path(request: Request<Body>, next: Next
         .extensions()
         .get::<hexgate_mount::EmbeddedHexgateResponse>()
         .is_some();
+    let is_plugin_ui_proxy = response
+        .extensions()
+        .get::<admin::PluginUiProxyResponse>()
+        .is_some();
     let is_html_fallback = !is_embedded_hexgate
+        && !is_plugin_ui_proxy
         && response.status().is_success()
         && response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/html"));
-    let is_non_json_not_found = response.status() == StatusCode::NOT_FOUND
+    let is_non_json_not_found = !is_plugin_ui_proxy
+        && response.status() == StatusCode::NOT_FOUND
         && !response
             .headers()
             .get(CONTENT_TYPE)

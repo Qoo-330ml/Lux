@@ -96,9 +96,14 @@ impl fmt::Display for ContainerProbeError {
         match self {
             Self::InvalidUrl(reason) => write!(formatter, "invalid media URL: {reason}"),
             Self::UnsupportedProtocol(protocol) => {
-                write!(formatter, "unsupported media protocol for range probe: {protocol}")
+                write!(
+                    formatter,
+                    "unsupported media protocol for range probe: {protocol}"
+                )
             }
-            Self::RateLimited => formatter.write_str("upstream media host rate-limited probe (429)"),
+            Self::RateLimited => {
+                formatter.write_str("upstream media host rate-limited probe (429)")
+            }
             Self::UpstreamUnauthorized => {
                 formatter.write_str("upstream media host rejected probe (401)")
             }
@@ -109,13 +114,18 @@ impl fmt::Display for ContainerProbeError {
                 formatter.write_str("upstream media resource was not found (404)")
             }
             Self::UpstreamServerError(status) => {
-                write!(formatter, "upstream media host returned server error ({status})")
+                write!(
+                    formatter,
+                    "upstream media host returned server error ({status})"
+                )
             }
             Self::HttpStatus(status) => {
                 write!(formatter, "upstream media host returned HTTP {status}")
             }
             Self::Timeout => formatter.write_str("media container probe timed out"),
-            Self::Network(detail) => write!(formatter, "media container probe network error: {detail}"),
+            Self::Network(detail) => {
+                write!(formatter, "media container probe network error: {detail}")
+            }
             Self::Io(detail) => write!(formatter, "local media file read failed: {detail}"),
             Self::UnsupportedContainer(kind) => {
                 write!(formatter, "unsupported media container format: {kind}")
@@ -156,9 +166,7 @@ fn shared_default_probe_client() -> Result<Client, ContainerProbeError> {
             .build()
             .map_err(|error| error.to_string())
     });
-    result
-        .clone()
-        .map_err(ContainerProbeError::Network)
+    result.clone().map_err(ContainerProbeError::Network)
 }
 
 struct HttpRangeSource {
@@ -242,16 +250,13 @@ impl RangeSource for HttpRangeSource {
                 req = req.header(header_name, header_value);
             }
         }
-        let mut response = req
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    ContainerProbeError::Timeout
-                } else {
-                    ContainerProbeError::Network(error.without_url().to_string())
-                }
-            })?;
+        let mut response = req.send().await.map_err(|error| {
+            if error.is_timeout() {
+                ContainerProbeError::Timeout
+            } else {
+                ContainerProbeError::Network(error.without_url().to_string())
+            }
+        })?;
 
         let status = response.status();
         match status {
@@ -495,9 +500,8 @@ pub async fn probe_media_target_with_headers(
         StrmTargetKind::Empty => Err(ContainerProbeError::InvalidUrl("empty media target")),
         StrmTargetKind::Smb => Err(ContainerProbeError::UnsupportedProtocol("smb")),
         StrmTargetKind::Ftp => Err(ContainerProbeError::UnsupportedProtocol("ftp")),
-        StrmTargetKind::Unsupported => {
-            Err(ContainerProbeError::UnsupportedProtocol("unsupported"))
-        }
+        StrmTargetKind::Plugin => Err(ContainerProbeError::UnsupportedProtocol("lux-plugin")),
+        StrmTargetKind::Unsupported => Err(ContainerProbeError::UnsupportedProtocol("unsupported")),
     }
 }
 
@@ -523,10 +527,9 @@ async fn probe_from_source(
             "media stream is too short to contain a container header".to_owned(),
         ));
     }
-    let kind = detect_container(&head.data, source.hint_extension())
-        .ok_or(ContainerProbeError::UnsupportedContainer(
-            "expected MKV/WebM, MP4/MOV, or MPEG-TS/M2TS",
-        ))?;
+    let kind = detect_container(&head.data, source.hint_extension()).ok_or(
+        ContainerProbeError::UnsupportedContainer("expected MKV/WebM, MP4/MOV, or MPEG-TS/M2TS"),
+    )?;
 
     let mut result = match kind {
         ContainerKind::Mkv => mkv::parse_mkv(source, &head).await?,

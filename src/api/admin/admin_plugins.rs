@@ -1,3 +1,9 @@
+use axum::{
+    body::Bytes,
+    http::{HeaderName, HeaderValue, Method, Uri},
+    routing::any,
+};
+
 use super::*;
 
 pub(super) fn api_routes() -> Router<ReadyAppState> {
@@ -52,6 +58,24 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
         .route(
             "/api/v1/admin/plugins/{plugin_id}/health",
             get(admin_plugin_health),
+        )
+        .route(
+            "/api/v1/admin/plugins/{plugin_id}/ui",
+            any(admin_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/admin/plugins/{plugin_id}/ui/",
+            any(admin_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/admin/plugins/{plugin_id}/ui/{*path}",
+            any(admin_plugin_ui_proxy_path).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
         )
         .route(
             "/api/v1/admin/plugin-store",
@@ -683,6 +707,287 @@ pub(crate) async fn admin_plugin_health(
     Ok((StatusCode::OK, Json(report)).into_response())
 }
 
+/// Marker extension attached to responses proxied from a plugin's supervised UI server
+/// so API-namespace middleware does not rewrite HTML or non-JSON upstream responses into
+/// Lux's generic JSON 404 fallback.
+#[derive(Clone, Copy)]
+pub(in crate::api) struct PluginUiProxyResponse;
+
+const PLUGIN_UI_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn is_allowed_plugin_ui_request_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept"
+            | "accept-language"
+            | "content-type"
+            | "if-none-match"
+            | "if-modified-since"
+            | "range"
+            | "user-agent"
+            | "x-requested-with"
+    )
+}
+
+fn is_allowed_plugin_ui_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type"
+            | "cache-control"
+            | "etag"
+            | "last-modified"
+            | "vary"
+            | "content-disposition"
+            | "accept-ranges"
+            | "content-range"
+    )
+}
+
+fn is_safe_plugin_ui_redirect_location(location: &str, ui_base: &str) -> bool {
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    if trimmed.starts_with("//") {
+        return false;
+    }
+    trimmed == ui_base
+        || trimmed.starts_with(&format!("{ui_base}/"))
+        || trimmed.starts_with("./")
+        || (!trimmed.contains("://") && !trimmed.starts_with('/'))
+}
+
+pub(crate) async fn admin_plugin_ui_proxy_root(
+    Path(plugin_id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    admin_plugin_ui_proxy(plugin_id, "/".to_owned(), method, uri, headers, state, body).await
+}
+
+pub(crate) async fn admin_plugin_ui_proxy_path(
+    Path((plugin_id, raw_path)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let sub_path = format!("/{}", raw_path.trim_start_matches('/'));
+    admin_plugin_ui_proxy(plugin_id, sub_path, method, uri, headers, state, body).await
+}
+
+async fn admin_plugin_ui_proxy(
+    plugin_id: String,
+    sub_path: String,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    state: ReadyAppState,
+    body: Bytes,
+) -> Response {
+    if !matches!(
+        method,
+        Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return api_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件工作台不支持该 HTTP 方法",
+        )
+        .into_response();
+    }
+
+    let require_csrf = !matches!(method, Method::GET | Method::HEAD);
+    let actor = match require_admin(&headers, &state, require_csrf).await {
+        Ok(actor) => actor,
+        Err(response) => return *response,
+    };
+
+    if sub_path.contains('\\')
+        || sub_path.contains('?')
+        || sub_path.contains('#')
+        || sub_path.chars().any(char::is_control)
+        || sub_path.split('/').any(|segment| segment == "..")
+    {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件工作台路径无效",
+        )
+        .into_response();
+    }
+
+    let Ok(reqwest_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+        return api_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件工作台不支持该 HTTP 方法",
+        )
+        .into_response();
+    };
+
+    let safe_plugin_id = plugin_id.trim();
+    if safe_plugin_id.is_empty()
+        || safe_plugin_id.len() > 128
+        || safe_plugin_id.chars().any(char::is_control)
+        || safe_plugin_id.contains('/')
+        || safe_plugin_id.contains('\\')
+    {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件标识无效",
+        )
+        .into_response();
+    }
+
+    let ui_base = format!("/api/v1/admin/plugins/{safe_plugin_id}/ui");
+    let actor_label = actor
+        .username_normalized
+        .as_deref()
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+        .unwrap_or(if actor.is_shared_admin_api_key {
+            "admin-api-key"
+        } else {
+            "admin"
+        });
+
+    let mut forwarded_headers = Vec::with_capacity(10);
+    for (name, value) in &headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if !is_allowed_plugin_ui_request_header(&lower) {
+            continue;
+        }
+        if let Ok(text) = value.to_str()
+            && !text.chars().any(char::is_control)
+        {
+            forwarded_headers.push((lower, text.to_owned()));
+        }
+    }
+    forwarded_headers.push(("x-lux-plugin-ui-base".to_owned(), ui_base.clone()));
+    forwarded_headers.push(("x-lux-admin-actor".to_owned(), actor_label.to_owned()));
+
+    let upstream = match state
+        .plugins()
+        .proxy_ui_http(
+            safe_plugin_id,
+            reqwest_method,
+            &sub_path,
+            uri.query(),
+            &forwarded_headers,
+            body.to_vec(),
+            crate::application::plugin_protocol::MAX_PLUGIN_UI_RESPONSE_BYTES,
+            PLUGIN_UI_PROXY_TIMEOUT,
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(PluginServiceError::UnknownPlugin(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "未找到指定插件",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Unsupported(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "该插件未声明工作台界面能力",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Unavailable(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::PluginUnavailable,
+                "插件未启用或暂时不可用",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Runtime(
+            crate::application::plugin_runtime::PluginRuntimeError::Timeout,
+        )) => {
+            return api_error(
+                &headers,
+                StatusCode::GATEWAY_TIMEOUT,
+                lux::ApiErrorCode::PluginUnavailable,
+                "插件工作台响应超时",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Runtime(_)) => {
+            return api_error(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::PluginUnavailable,
+                "插件工作台进程响应异常",
+            )
+            .into_response();
+        }
+        Err(error) => return plugin_error(&headers, error),
+    };
+
+    let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut response_headers = HeaderMap::new();
+    let mut has_cache_control = false;
+    for (name, value) in upstream.headers {
+        let lower = name.to_ascii_lowercase();
+        let allowed = is_allowed_plugin_ui_response_header(&lower)
+            || (lower == "location" && is_safe_plugin_ui_redirect_location(&value, &ui_base));
+        if !allowed {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            if lower == "cache-control" {
+                has_cache_control = true;
+            }
+            response_headers.append(header_name, header_value);
+        }
+    }
+    if !has_cache_control {
+        response_headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    response_headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    response_headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("frame-ancestors 'self'"),
+    );
+    response_headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response_headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+
+    let mut response = (status, response_headers, upstream.body).into_response();
+    response.extensions_mut().insert(PluginUiProxyResponse);
+    response
+}
+
 pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> Value {
     let secret_field = plugin.secret_field.as_ref().map(|field| {
         json!({
@@ -760,6 +1065,11 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "updateAvailable": plugin.update_available,
         "builtin": plugin.builtin,
         "uninstallable": plugin.uninstallable,
+        "hasUiPanel": plugin.has_ui_panel,
+        "uiPanel": plugin.ui_panel.as_ref().map(|panel| json!({
+            "title": panel.title,
+            "entryPath": panel.entry_path,
+        })),
     })
 }
 

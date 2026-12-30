@@ -29,15 +29,16 @@ use super::plugin_protocol::{
     ALL_HOST_API_PERMISSIONS, EVENTS_SUBSCRIBE_CAPABILITY, HEXGATE_PLUGIN_MAGIC_ENV,
     HEXGATE_PLUGIN_MAGIC_VALUE, HOST_RPC_BUSY_CODE, HOST_RPC_NOT_ENABLED_CODE,
     LUX_HOST_CALLBACK_TOKEN_ENV, LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE,
-    PLUGIN_API_VERSION_V2, PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD,
-    PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_NOTIFICATION,
-    PluginConfigChangedRpcRequest, PluginHealthRpcResult, PluginHelloRpcRequest,
-    PluginHelloRpcResult, PluginManifest, PluginManifestError, PluginRequest, PluginResponse,
-    PluginRpcError, PluginWireMessage,
+    LUX_PLUGIN_STATE_DIR_ENV, PLUGIN_API_VERSION_V2, PLUGIN_CONFIG_CHANGED_METHOD,
+    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PLUGIN_TYPE_DATA_MIGRATION,
+    PLUGIN_TYPE_NOTIFICATION, PluginConfigChangedRpcRequest, PluginHealthRpcResult,
+    PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginManifestError,
+    PluginRequest, PluginResponse, PluginRpcError, PluginWireMessage,
 };
 use lux_plugin_supervisor::{
     DEFAULT_HEALTH_READY_DEADLINE, HostCallbackDispatcher, HostCallbackFuture, HostCallbackServer,
-    HostCallbackTokenGuard, UdsRpcClient, UdsRpcError, allocate_socket_path, wait_until_healthy,
+    HostCallbackTokenGuard, UdsHttpResponse, UdsRpcClient, UdsRpcError, allocate_socket_path,
+    wait_until_healthy,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -532,6 +533,64 @@ impl PluginSupervisor {
     ) -> Result<serde_json::Value, PluginRuntimeError> {
         self.call_with_config_access(plugin_id, method, params, false, None)
             .await
+    }
+
+    /// Forwards an admin UI HTTP request to a supervised `lux-uds.v1` plugin's `/ui/*` endpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_ui_http(
+        &self,
+        plugin_id: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> Result<UdsHttpResponse, PluginRuntimeError> {
+        let plugin = self
+            .catalog
+            .read()
+            .await
+            .get_shared(plugin_id)
+            .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
+        if !plugin
+            .manifest
+            .runtime
+            .is_uds_http(plugin.manifest.api_version)
+        {
+            return Err(PluginRuntimeError::Protocol(
+                "plugin UI proxy requires uds-http transport".to_owned(),
+            ));
+        }
+        let process = self.get_or_spawn_process(&plugin, true).await?;
+        if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2 {
+            let _ = process.ensure_v2_handshake().await;
+        }
+        let result = process
+            .proxy_ui_http(
+                method,
+                sub_path,
+                query,
+                headers,
+                body,
+                max_response_bytes,
+                timeout,
+            )
+            .await;
+        if let Err(error) = &result {
+            let should_recycle = match error {
+                PluginRuntimeError::Timeout => process.is_terminated(),
+                other => is_process_failure(other),
+            };
+            if should_recycle {
+                self.recycle_process(plugin_id, &process).await;
+            }
+            self.record_error(plugin_id, error).await;
+        } else {
+            self.last_errors.lock().await.remove(plugin_id);
+        }
+        result
     }
 
     async fn process_slot(&self, plugin_id: &str) -> PluginProcessSlot {
@@ -1181,14 +1240,7 @@ impl PluginProcess {
                         Err(PluginRuntimeError::Plugin { code, message })
                     }
                     Err(UdsRpcError::Transport(msg)) => {
-                        let exited = self
-                            .child
-                            .lock()
-                            .await
-                            .try_wait()
-                            .ok()
-                            .flatten()
-                            .is_some();
+                        let exited = self.child.lock().await.try_wait().ok().flatten().is_some();
                         if exited {
                             self.terminated.store(true, Ordering::Release);
                             Err(PluginRuntimeError::Exited)
@@ -1276,6 +1328,69 @@ impl PluginProcess {
                 };
                 drop(permit);
                 result
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_ui_http(
+        &self,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        call_timeout: Duration,
+    ) -> Result<UdsHttpResponse, PluginRuntimeError> {
+        let PluginProcessTransport::Uds { client, .. } = &self.transport else {
+            return Err(PluginRuntimeError::Protocol(
+                "plugin does not use uds-http transport".to_owned(),
+            ));
+        };
+        if self.is_terminated() {
+            return Err(PluginRuntimeError::Exited);
+        }
+        let deadline = Instant::now() + call_timeout;
+        let permit = timeout_at(deadline, self.inflight.acquire())
+            .await
+            .map_err(|_| PluginRuntimeError::Timeout)?
+            .map_err(|_| PluginRuntimeError::Exited)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(permit);
+            return Err(PluginRuntimeError::Timeout);
+        }
+        let res = client
+            .proxy_ui_request(
+                method,
+                sub_path,
+                query,
+                headers,
+                body,
+                max_response_bytes,
+                remaining,
+            )
+            .await;
+        drop(permit);
+        match res {
+            Ok(response) => Ok(response),
+            Err(UdsRpcError::Timeout) => Err(PluginRuntimeError::Timeout),
+            Err(UdsRpcError::ResponseTooLarge) => Err(PluginRuntimeError::Protocol(
+                PLUGIN_RESPONSE_TOO_LARGE.to_owned(),
+            )),
+            Err(UdsRpcError::Protocol(msg)) => Err(PluginRuntimeError::Protocol(msg)),
+            Err(UdsRpcError::Plugin { code, message, .. }) => {
+                Err(PluginRuntimeError::Plugin { code, message })
+            }
+            Err(UdsRpcError::Transport(msg)) => {
+                let exited = self.child.lock().await.try_wait().ok().flatten().is_some();
+                if exited {
+                    self.terminated.store(true, Ordering::Release);
+                    Err(PluginRuntimeError::Exited)
+                } else {
+                    Err(PluginRuntimeError::Protocol(msg))
+                }
             }
         }
     }
@@ -1733,6 +1848,13 @@ async fn spawn_process(
     }
     configure_plugin_proxy_env(&mut command, network_proxy_url, bypass_proxy);
 
+    if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2 {
+        tokio::fs::create_dir_all(&plugin_state_dir)
+            .await
+            .map_err(PluginRuntimeError::Io)?;
+        command.env(LUX_PLUGIN_STATE_DIR_ENV, &plugin_state_dir);
+    }
+
     if plugin
         .manifest
         .runtime
@@ -1740,8 +1862,10 @@ async fn spawn_process(
     {
         let socket_path = allocate_socket_path(&uds_run_dir, &plugin.manifest.id)
             .map_err(PluginRuntimeError::Io)?;
-        let _ = fs::remove_file(&socket_path);
-        fs::create_dir_all(&plugin_state_dir).map_err(PluginRuntimeError::Io)?;
+        let _ = tokio::fs::remove_file(&socket_path).await;
+        tokio::fs::create_dir_all(&plugin_state_dir)
+            .await
+            .map_err(PluginRuntimeError::Io)?;
 
         command
             .arg("--socket")
@@ -2918,7 +3042,11 @@ srv.serve_forever()
         assert_eq!(echo["magic"], "lux.uds.v1");
 
         let host_kv = supervisor
-            .call("org.example.uds-demo", "demo.host_kv", json!({"key": "my_key"}))
+            .call(
+                "org.example.uds-demo",
+                "demo.host_kv",
+                json!({"key": "my_key"}),
+            )
             .await
             .expect("reverse host callback");
         assert_eq!(host_kv["pluginId"], "org.example.uds-demo");

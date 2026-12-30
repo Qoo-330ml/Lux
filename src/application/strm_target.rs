@@ -5,6 +5,7 @@ pub enum StrmTargetKind {
     Path,
     Smb,
     Ftp,
+    Plugin,
     Unsupported,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +86,18 @@ pub fn classify_strm_target(contents: &str) -> StrmTarget {
     if has_scheme(&value, "ftp") {
         return StrmTarget {
             kind: StrmTargetKind::Ftp,
+            value: Some(value),
+        };
+    }
+    if has_scheme(&value, "lux-plugin") {
+        let kind =
+            if crate::application::plugin_protocol::parse_plugin_strm_target(&value).is_some() {
+                StrmTargetKind::Plugin
+            } else {
+                StrmTargetKind::Unsupported
+            };
+        return StrmTarget {
+            kind,
             value: Some(value),
         };
     }
@@ -218,6 +231,20 @@ mod tests {
             super::StrmTarget {
                 kind: StrmTargetKind::Ftp,
                 value: Some("ftp://example.com/movie.mkv".to_owned()),
+            }
+        );
+        assert_eq!(
+            classify_strm_target("lux-plugin://org.example.provider/item/42"),
+            super::StrmTarget {
+                kind: StrmTargetKind::Plugin,
+                value: Some("lux-plugin://org.example.provider/item/42".to_owned()),
+            }
+        );
+        assert_eq!(
+            classify_strm_target("lux-plugin://org.example.provider/"),
+            super::StrmTarget {
+                kind: StrmTargetKind::Unsupported,
+                value: Some("lux-plugin://org.example.provider/".to_owned()),
             }
         );
     }

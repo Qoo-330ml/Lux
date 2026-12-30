@@ -897,8 +897,12 @@ async fn strm_download_redirect(
             }
             Some(redirect_emby_strm_playback(external_url))
         }
-        StrmTargetKind::Smb | StrmTargetKind::Ftp => Some(
-            match state.plugins().resolve_strm_target(external_url).await {
+        StrmTargetKind::Smb | StrmTargetKind::Ftp | StrmTargetKind::Plugin => Some(
+            match state
+                .plugins()
+                .resolve_strm_target(external_url, super::playback::client_user_agent(headers))
+                .await
+            {
                 Ok(Some(location)) => redirect_emby_strm_playback(&location),
                 Ok(None) => StatusCode::NOT_IMPLEMENTED.into_response(),
                 Err(PluginServiceError::InvalidResponse) => StatusCode::BAD_GATEWAY.into_response(),
@@ -1036,7 +1040,8 @@ async fn serve_media_file_internal(
         let Some(external_url) = source.external_url else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        match classify_strm_target(&external_url).kind {
+        let target_kind = classify_strm_target(&external_url).kind;
+        match target_kind {
             StrmTargetKind::Url => {
                 if let Some(hexgate) = state.hexgate() {
                     let effective_ip = request_access_ip(headers, state.core())
@@ -1154,13 +1159,16 @@ async fn serve_media_file_internal(
                 }
                 return response;
             }
-            StrmTargetKind::Smb | StrmTargetKind::Ftp => {}
+            StrmTargetKind::Smb | StrmTargetKind::Ftp | StrmTargetKind::Plugin => {}
             StrmTargetKind::Empty | StrmTargetKind::Unsupported => {
                 return StatusCode::NOT_IMPLEMENTED.into_response();
             }
         }
         let plugins = state.plugins();
-        let location = match plugins.resolve_strm_target(&external_url).await {
+        let location = match plugins
+            .resolve_strm_target(&external_url, super::playback::client_user_agent(headers))
+            .await
+        {
             Ok(Some(url)) => url,
             Ok(None) => return StatusCode::NOT_IMPLEMENTED.into_response(),
             Err(PluginServiceError::InvalidResponse) => {
@@ -1169,6 +1177,11 @@ async fn serve_media_file_internal(
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
         let response = redirect_strm_playback(&location);
+        let playback_probe_source = if target_kind == StrmTargetKind::Plugin {
+            None
+        } else {
+            playback_probe_source
+        };
         return admit_emby_media_response(
             headers,
             state,

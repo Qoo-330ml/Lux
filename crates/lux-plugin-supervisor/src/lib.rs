@@ -113,6 +113,14 @@ impl std::fmt::Display for UdsRpcError {
 
 impl std::error::Error for UdsRpcError {}
 
+/// Raw HTTP response proxied from a `lux-uds.v1` plugin's `/ui/*` handler.
+#[derive(Clone, Debug)]
+pub struct UdsHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// HTTP/1.1 client speaking `lux-uds.v1` over a Unix Domain Socket.
 #[derive(Clone, Debug)]
 pub struct UdsRpcClient {
@@ -126,6 +134,7 @@ impl UdsRpcClient {
         let http = reqwest::Client::builder()
             .unix_socket(socket_path.clone())
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(16)
             .build()
             .map_err(|err| UdsRpcError::Transport(err.to_string()))?;
@@ -258,13 +267,12 @@ impl UdsRpcClient {
         if let Some(error_val) = parsed.get("error")
             && !error_val.is_null()
         {
-            let err = serde_json::from_value::<UdsErrorBody>(error_val.clone()).unwrap_or(
-                UdsErrorBody {
+            let err =
+                serde_json::from_value::<UdsErrorBody>(error_val.clone()).unwrap_or(UdsErrorBody {
                     code: "PLUGIN_ERROR".to_owned(),
                     message: error_val.to_string(),
                     retryable: false,
-                },
-            );
+                });
             return Err(UdsRpcError::Plugin {
                 status: status.as_u16(),
                 code: err.code,
@@ -276,6 +284,93 @@ impl UdsRpcClient {
         }
         Ok(parsed)
     }
+
+    /// Forwards an admin UI HTTP request over the plugin's UDS to `/ui{sub_path}`.
+    ///
+    /// `sub_path` must be empty or begin with `/` and must not contain path traversal (`..`),
+    /// query/fragment delimiters, or control characters. Hop-by-hop and `set-cookie` response
+    /// headers are stripped automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_ui_request(
+        &self,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        call_timeout: Duration,
+    ) -> Result<UdsHttpResponse, UdsRpcError> {
+        if !sub_path.is_empty() && !sub_path.starts_with('/') {
+            return Err(UdsRpcError::Protocol(
+                "UI sub-path must be empty or start with '/'".to_owned(),
+            ));
+        }
+        if sub_path.contains('\\')
+            || sub_path.contains('?')
+            || sub_path.contains('#')
+            || sub_path.chars().any(|ch| ch.is_control())
+            || sub_path.split('/').any(|segment| segment == "..")
+        {
+            return Err(UdsRpcError::Protocol(
+                "UI sub-path contains disallowed characters or traversal".to_owned(),
+            ));
+        }
+        let mut url = format!("http://localhost/ui{sub_path}");
+        if let Some(query) = query.filter(|q| !q.is_empty()) {
+            if query.contains('#') || query.chars().any(|ch| ch.is_control()) {
+                return Err(UdsRpcError::Protocol(
+                    "UI query string contains disallowed characters".to_owned(),
+                ));
+            }
+            url.push('?');
+            url.push_str(query);
+        }
+
+        let mut req = self.http.request(method, &url).timeout(call_timeout);
+        for (name, value) in headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        if !body.is_empty() {
+            req = req.body(body);
+        }
+
+        let resp = req.send().await.map_err(map_reqwest_error)?;
+        let response_headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let lower = name.as_str().to_ascii_lowercase();
+                if is_stripped_ui_response_header(&lower) {
+                    return None;
+                }
+                let value_str = value.to_str().ok()?.to_owned();
+                Some((lower, value_str))
+            })
+            .collect::<Vec<_>>();
+        let (status, body) = read_bounded_response(resp, max_response_bytes).await?;
+        Ok(UdsHttpResponse {
+            status: status.as_u16(),
+            headers: response_headers,
+            body,
+        })
+    }
+}
+
+fn is_stripped_ui_response_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "set-cookie"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+    )
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> UdsRpcError {
@@ -755,7 +850,11 @@ mod tests {
         assert_eq!(health.protocol, "lux-uds.v1");
 
         let ok = client
-            .call_rpc("metadata.search", json!({"q": "matrix"}), Duration::from_secs(2))
+            .call_rpc(
+                "metadata.search",
+                json!({"q": "matrix"}),
+                Duration::from_secs(2),
+            )
             .await
             .expect("rpc ok");
         assert_eq!(ok["method"], "metadata.search");
@@ -766,7 +865,11 @@ mod tests {
             .await
             .expect_err("rpc error");
         match err {
-            UdsRpcError::Plugin { status, code, message } => {
+            UdsRpcError::Plugin {
+                status,
+                code,
+                message,
+            } => {
                 assert_eq!(status, 400);
                 assert_eq!(code, "BAD_INPUT");
                 assert_eq!(message, "nope");
@@ -835,5 +938,127 @@ mod tests {
             .await
             .expect("send after drop");
         assert_eq!(after_drop.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn uds_rpc_client_proxies_ui_requests_and_enforces_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = allocate_socket_path(dir.path(), "org.lux.ui-demo").expect("alloc sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let router = Router::new()
+            .route(
+                "/ui",
+                get(|headers: HeaderMap| async move {
+                    let base = headers
+                        .get("x-lux-plugin-ui-base")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    (
+                        StatusCode::OK,
+                        [
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("set-cookie", "evil=1; Path=/"),
+                        ],
+                        format!("<html>{base}</html>"),
+                    )
+                }),
+            )
+            .route(
+                "/ui/api/echo",
+                post(
+                    |axum::extract::RawQuery(query): axum::extract::RawQuery, body: String| async move {
+                        (
+                            StatusCode::CREATED,
+                            [("content-type", "application/json")],
+                            json!({ "query": query, "body": body }).to_string(),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/ui/huge",
+                get(|| async { vec![b'x'; 2048] }),
+            );
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = UdsRpcClient::new(&sock).expect("client");
+
+        // GET /ui strips set-cookie and forwards injected headers
+        let res = client
+            .proxy_ui_request(
+                reqwest::Method::GET,
+                "",
+                None,
+                &[(
+                    "X-Lux-Plugin-Ui-Base".to_owned(),
+                    "/api/v1/admin/plugins/org.lux.ui-demo/ui".to_owned(),
+                )],
+                Vec::new(),
+                64 * 1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("ui get");
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&res.body),
+            "<html>/api/v1/admin/plugins/org.lux.ui-demo/ui</html>"
+        );
+        assert!(res.headers.iter().all(|(k, _)| k != "set-cookie"));
+
+        // POST /ui/api/echo preserves query and body
+        let post_res = client
+            .proxy_ui_request(
+                reqwest::Method::POST,
+                "/api/echo",
+                Some("mode=preview&n=2"),
+                &[("Content-Type".to_owned(), "text/plain".to_owned())],
+                b"hello".to_vec(),
+                64 * 1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("ui post");
+        assert_eq!(post_res.status, 201);
+        let parsed: Value = serde_json::from_slice(&post_res.body).expect("json");
+        assert_eq!(parsed["query"], "mode=preview&n=2");
+        assert_eq!(parsed["body"], "hello");
+
+        // Oversized response is rejected
+        let too_large = client
+            .proxy_ui_request(
+                reqwest::Method::GET,
+                "/huge",
+                None,
+                &[],
+                Vec::new(),
+                1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("oversized ui response must fail");
+        assert!(matches!(too_large, UdsRpcError::ResponseTooLarge));
+
+        // Path traversal is rejected before hitting the socket
+        let traversal = client
+            .proxy_ui_request(
+                reqwest::Method::GET,
+                "/../v1/health",
+                None,
+                &[],
+                Vec::new(),
+                64 * 1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("traversal must fail");
+        assert!(matches!(traversal, UdsRpcError::Protocol(_)));
+
+        server.abort();
     }
 }

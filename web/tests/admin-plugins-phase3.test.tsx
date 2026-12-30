@@ -5,6 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PluginCard } from "../src/features/admin/plugins/PluginCard";
+import { hostApiPermissionInfo } from "../src/features/admin/plugins/configHelpers";
 import { api } from "../src/lib/api/client";
 import type { AdminPlugin } from "../src/lib/api/types";
 
@@ -355,5 +356,80 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(buttonLabels.some((label) => label.includes("日志"))).toBe(true);
     expect(buttonLabels.some((label) => label.includes("配置"))).toBe(true);
     expect(container.querySelector('button[role="switch"]')).not.toBeNull();
+  });
+
+  it("describes strm.write and metadata.read Host API permissions with accurate tiers", () => {
+    const strmWrite = hostApiPermissionInfo("strm.write");
+    expect(strmWrite.tier).toBe("write");
+    expect(strmWrite.label).toContain(".strm");
+
+    const metadataRead = hostApiPermissionInfo("metadata.read");
+    expect(metadataRead.tier).toBe("read");
+    expect(metadataRead.label).toContain("元数据");
+  });
+
+  it("shows generic workbench button only for installed and enabled ui.panel plugins and opens iframe modal", () => {
+    const uiPlugin = makeV2Plugin({
+      id: "org.example.workbench",
+      name: "Media Organizer",
+      apiVersion: 3,
+      installed: true,
+      enabled: true,
+      capabilities: ["strm.resolve", "ui.panel"],
+      hasUiPanel: true,
+      uiPanel: {
+        title: "整理工作台",
+        entryPath: "/app",
+      },
+      requiresPermissionApproval: false,
+      grantedHostApi: ["strm.write", "metadata.read"],
+    });
+
+    const { container } = mountCard(uiPlugin);
+    const workbenchButton = container.querySelector<HTMLButtonElement>(
+      '[aria-label="打开 Media Organizer 工作台"]',
+    );
+    expect(workbenchButton).not.toBeNull();
+
+    document.body.style.overflow = "";
+    act(() => {
+      workbenchButton?.click();
+    });
+    expect(document.body.style.overflow).toBe("hidden");
+
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("整理工作台");
+    const iframe = dialog?.querySelector<HTMLIFrameElement>("iframe");
+    expect(iframe).not.toBeNull();
+    expect(iframe?.getAttribute("src")).toBe(
+      "/api/v1/admin/plugins/org.example.workbench/ui/app",
+    );
+
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.style.overflow).toBe("");
+  });
+
+  it("hides workbench button when a ui.panel plugin is disabled", () => {
+    const disabledUiPlugin = makeV2Plugin({
+      id: "org.example.workbench",
+      name: "Media Organizer",
+      apiVersion: 3,
+      installed: true,
+      enabled: false,
+      capabilities: ["ui.panel"],
+      hasUiPanel: true,
+      uiPanel: { title: "整理工作台", entryPath: "/" },
+    });
+
+    const { container } = mountCard(disabledUiPlugin);
+    expect(
+      container.querySelector('[aria-label="打开 Media Organizer 工作台"]'),
+    ).toBeNull();
   });
 });
