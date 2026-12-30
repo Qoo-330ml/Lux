@@ -164,27 +164,26 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   }, [workbenchOpen, canOpenWorkbench]);
 
   const portalTarget = typeof document !== "undefined" ? document.body : null;
+  const showUpdateAction = plugin.installed && plugin.updateAvailable;
+  const showSecondaryActions = installedManagement && plugin.installed;
+  const showPrimaryActions = showUpdateAction || canConfigure;
+  const showFooter = showSecondaryActions || showPrimaryActions;
 
   return (
     <article className="lux-admin-plugin-card">
-      <div className="lux-admin-plugin-icon" aria-hidden="true"><PackageOpen size={22} /></div>
-      <div className="lux-admin-plugin-content">
-        <div className="lux-admin-plugin-heading-line">
-          <h2>{plugin.name}</h2>
-          <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
-            <span className="lux-admin-plugin-version">{plugin.version ? `v${plugin.version}` : "版本未知"}{plugin.latestVersion && plugin.latestVersion !== plugin.version ? ` · 最新 v${plugin.latestVersion}` : ""}</span>
-            <span className="lux-admin-plugin-category">{pluginCategoryLabel(plugin.category)}</span>
-            <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>{editionBadge.label}</span>
-            {plugin.apiVersion && plugin.apiVersion >= 2 ? <span className="lux-admin-plugin-api-badge">v{plugin.apiVersion}</span> : null}
-            {needsApproval ? <span className="lux-admin-plugin-approval-badge"><ShieldAlert size={11} aria-hidden="true" /> 待确认权限</span> : null}
+      <header className="lux-admin-plugin-header">
+        <div className="lux-admin-plugin-identity">
+          <div className="lux-admin-plugin-icon" aria-hidden="true"><PackageOpen size={22} /></div>
+          <div className="lux-admin-plugin-heading-line">
+            <h2 title={plugin.name}>{plugin.name}</h2>
+            <span className="lux-admin-plugin-version">
+              {plugin.version ? `v${plugin.version}` : "版本未知"}
+              {plugin.latestVersion && plugin.latestVersion !== plugin.version ? ` · 最新 v${plugin.latestVersion}` : ""}
+            </span>
           </div>
         </div>
-        <p title={plugin.description}>{plugin.description}</p>
-      </div>
-      <div className="lux-admin-plugin-actions">
-        {installedManagement && plugin.installed ? (
-          <>
-            {plugin.updateAvailable ? <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating || uninstalling} onClick={onUpdate}><RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}</LuxButton> : null}
+        <div className="lux-admin-plugin-header-control">
+          {installedManagement && plugin.installed ? (
             <button
               ref={enableSwitchRef}
               className={`lux-admin-plugin-enable-switch${plugin.enabled ? " is-enabled" : ""}`}
@@ -205,37 +204,73 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
               <span className="lux-admin-plugin-enable-switch-track" aria-hidden="true"><span /></span>
               <span>{plugin.enabled ? "已启用" : "已禁用"}</span>
             </button>
-            {canOpenWorkbench ? (
-              <button
-                ref={workbenchTriggerRef}
-                className="lux-admin-plugin-config-button"
-                type="button"
-                aria-label={`打开 ${plugin.name} 工作台`}
-                onClick={() => setWorkbenchOpen(true)}
-              >
-                <LayoutPanelTop size={14} /> 工作台
-              </button>
-            ) : null}
-            <button ref={diagnosticsTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
-            <button ref={uninstallTriggerRef} className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button>
-          </>
-        ) : plugin.installed ? (
-          <>{plugin.updateAvailable ? <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating} onClick={onUpdate}><RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}</LuxButton> : <span className="lux-admin-plugin-install-status is-installed" role="status" aria-label="插件状态：已安装"><CheckCircle2 size={15} /> 已安装</span>}</>
-        ) : isIncompatible ? (
-          <button
-            className="lux-admin-plugin-install-status is-incompatible"
-            type="button"
-            aria-label={`${plugin.name} 与当前版本不兼容`}
-            title={editionBadge.title}
-            disabled
-          >
-            当前版本不适用
-          </button>
-        ) : (
-          <button className="lux-admin-plugin-install-status is-install" type="button" aria-label={`安装 ${plugin.name}`} disabled={installing} onClick={onInstall}><Download size={15} /> {installing ? "安装中…" : "安装"}</button>
-        )}
-        {canConfigure ? <button ref={configTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`配置 ${plugin.name}`} onClick={() => setOpen(true)}><Settings2 size={15} /> 配置</button> : null}
+          ) : plugin.installed ? (
+            <span className="lux-admin-plugin-install-status is-installed" role="status" aria-label="插件状态：已安装">
+              <CheckCircle2 size={14} /> 已安装
+            </span>
+          ) : isIncompatible ? (
+            <button
+              className="lux-admin-plugin-install-status is-incompatible"
+              type="button"
+              aria-label={`${plugin.name} 与当前版本不兼容`}
+              title={editionBadge.title}
+              disabled
+            >
+              当前版本不适用
+            </button>
+          ) : (
+            <button className="lux-admin-plugin-install-status is-install" type="button" aria-label={`安装 ${plugin.name}`} disabled={installing} onClick={onInstall}>
+              <Download size={14} /> {installing ? "安装中…" : "安装"}
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="lux-admin-plugin-content">
+        <p title={plugin.description}>{plugin.description}</p>
+        <div className="lux-admin-plugin-meta" aria-label="插件版本和分类">
+          <span className="lux-admin-plugin-category">{pluginCategoryLabel(plugin.category)}</span>
+          <span className={`lux-admin-plugin-edition-badge is-${editionBadge.tone}`} title={editionBadge.title}>{editionBadge.label}</span>
+          {plugin.apiVersion && plugin.apiVersion >= 2 ? <span className="lux-admin-plugin-api-badge">v{plugin.apiVersion}</span> : null}
+          {needsApproval ? <span className="lux-admin-plugin-approval-badge"><ShieldAlert size={11} aria-hidden="true" /> 待确认权限</span> : null}
+        </div>
       </div>
+
+      {showFooter ? (
+        <footer className="lux-admin-plugin-actions">
+          {showSecondaryActions ? (
+            <div className="lux-admin-plugin-actions-secondary">
+              <button ref={uninstallTriggerRef} className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button>
+              <button ref={diagnosticsTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
+              {canOpenWorkbench ? (
+                <button
+                  ref={workbenchTriggerRef}
+                  className="lux-admin-plugin-config-button"
+                  type="button"
+                  aria-label={`打开 ${plugin.name} 工作台`}
+                  onClick={() => setWorkbenchOpen(true)}
+                >
+                  <LayoutPanelTop size={14} /> 工作台
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {showPrimaryActions ? (
+            <div className="lux-admin-plugin-actions-primary">
+              {showUpdateAction ? (
+                <LuxButton tone="secondary" className="lux-admin-plugin-update-button" type="button" aria-label={`更新插件 ${plugin.name}`} disabled={updating || uninstalling} onClick={onUpdate}>
+                  <RefreshCw size={14} /> {updating ? "更新中…" : "更新插件"}
+                </LuxButton>
+              ) : null}
+              {canConfigure ? (
+                <button ref={configTriggerRef} className="lux-admin-plugin-config-button is-primary" type="button" aria-label={`配置 ${plugin.name}`} onClick={() => setOpen(true)}>
+                  <Settings2 size={14} /> 配置
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </footer>
+      ) : null}
       {configDialogOpen && portalTarget ? createPortal(
         <div className="lux-admin-plugin-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
           <section className={`lux-admin-plugin-dialog${isEmbyMigration ? " lux-admin-plugin-migration-dialog" : ""}`} role="dialog" aria-modal="true" aria-labelledby={`plugin-config-title-${plugin.id}`}>
