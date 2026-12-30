@@ -609,53 +609,6 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn list_recent_library_added_titles(
-        &self,
-        library_id: &str,
-        since_unix: i64,
-        limit: i64,
-    ) -> Result<Vec<String>, StorageError> {
-        let rows = self
-            .query(
-                "SELECT mi.item_type, mi.title, mi.production_year,
-                        series.title AS series_title, mi.season_number, mi.episode_number
-                 FROM media_items mi
-                 LEFT JOIN media_items series ON series.id = mi.series_id
-                 WHERE mi.library_id = ?
-                   AND mi.removed_at IS NULL
-                   AND mi.merged_into_item_id IS NULL
-                   AND mi.item_type IN ('MOVIE', 'EPISODE')
-                   AND mi.added_at >= ?
-                 ORDER BY mi.added_at DESC, mi.id DESC
-                 LIMIT ?",
-            )
-            .bind(library_id)
-            .bind(since_unix)
-            .bind(limit.clamp(1, 10))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| {
-                let item_type: String = row.get("item_type");
-                let title: String = row.get("title");
-                let production_year: Option<i64> = row.get("production_year");
-                let series_title: Option<String> = row.get("series_title");
-                let season_number: Option<i64> = row.get("season_number");
-                let episode_number: Option<i64> = row.get("episode_number");
-                format_notification_media_label(
-                    &item_type,
-                    &title,
-                    production_year,
-                    series_title.as_deref(),
-                    season_number,
-                    episode_number,
-                )
-            })
-            .collect())
-    }
-
     pub(crate) async fn list_recent_library_added_items(
         &self,
         library_id: &str,

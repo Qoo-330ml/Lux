@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -20,35 +20,35 @@ use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use futures_util::future::join_all;
 use futures_util::stream::Stream;
 use hexgate_core::config::{
-    AdminConfig, GoNotificationConfig, WeChatWorkAppNotificationConfig,
-    DEFAULT_TRANSFER_INBOX_DIR, MASKED_SECRET_SENTINEL,
+    AdminConfig, DEFAULT_TRANSFER_INBOX_DIR, GoNotificationConfig, MASKED_SECRET_SENTINEL,
+    WeChatWorkAppNotificationConfig,
 };
-use hexgate_core::hexlog::{format_narrative_export, HexLogEvent, HexLogExportEntry, HexLogFact};
+use hexgate_core::hexlog::{HexLogEvent, HexLogExportEntry, HexLogFact, format_narrative_export};
 use hexgate_core::trusted_proxy::is_ip_trusted;
-use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver};
+use hexgate_core::{HexError, HexgateConfig, StorageDriver, normalize_cloud_path};
 use hexgate_db::{
     MediaItemRow, MediaPipelineJobRow, MediaSeasonRow, ShareTransferSnapshotRow, SystemLogQuery,
 };
-use hexgate_organizer::{DoubanClient, TmdbClient, MEDIA_ERROR_SNAPSHOT_MISSING};
+use hexgate_organizer::{DoubanClient, MEDIA_ERROR_SNAPSHOT_MISSING, TmdbClient};
 use hexgate_p115::{
     clear_debug_115_events, is_debug_115_enabled, list_debug_115_events, set_debug_115_enabled,
 };
 use hexgate_services::{
-    decrypt_wechat_work_callback_with_corp_id, extract_wechat_work_xml_encrypt,
     NotificationChannel, NotificationMessage, RichNotificationMessage, TestNotificationRequest,
+    decrypt_wechat_work_callback_with_corp_id, extract_wechat_work_xml_encrypt,
 };
-use hexgate_sources::{extract_magnet_info_hash, AddTorrentOptions, SearchQuery};
+use hexgate_sources::{AddTorrentOptions, SearchQuery, extract_magnet_info_hash};
 use hexgate_subscription::{
-    extract_115_share_code, inspect_resource_links, CandidateInput, QualityPreference,
+    CandidateInput, QualityPreference, extract_115_share_code, inspect_resource_links,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::auth::{
-    constant_time_eq, extract_bearer_header, extract_client_ip, hash_password, issue_admin_token,
-    verify_password, AdminAuth,
+    AdminAuth, constant_time_eq, extract_bearer_header, extract_client_ip, hash_password,
+    issue_admin_token, verify_password,
 };
 use crate::routes::{api_err, api_ok, ensure_avatars_dir, verify_webhook_or_admin};
 use crate::state::{AppState, DownloaderMediaHintEntry, ManualOfflineTrackEntry};
@@ -311,10 +311,7 @@ fn is_valid_email(email: &str) -> bool {
 }
 
 fn decode_base64_flex(input: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Err("empty base64 payload".into());
     }
@@ -969,10 +966,7 @@ async fn put_user_preferences_bulk(
     Query(q): Query<PrefScopeQuery>,
     Json(raw): Json<Value>,
 ) -> Response {
-    let body_scope = raw
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or(&q.scope);
+    let body_scope = raw.get("scope").and_then(Value::as_str).unwrap_or(&q.scope);
     let scope = match resolve_pref_scope(&claims.sub, body_scope) {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -1060,10 +1054,7 @@ async fn put_user_preferences_bulk(
         }
         saved_keys.push(k);
     }
-    state.emit_topic_event(
-        "preferences",
-        json!({ "keys": saved_keys, "scope": scope }),
-    );
+    state.emit_topic_event("preferences", json!({ "keys": saved_keys, "scope": scope }));
     api_ok(json!({
         "saved": true,
         "scope": scope,
@@ -1291,7 +1282,11 @@ struct CachedEmbyStats {
 
 static EMBY_STATS_CACHE: OnceLock<Mutex<CachedEmbyStats>> = OnceLock::new();
 
-async fn fetch_emby_stats_cached(state: &AppState, emby_url: &str, api_key: &str) -> (bool, i64, i64, i64) {
+async fn fetch_emby_stats_cached(
+    state: &AppState,
+    emby_url: &str,
+    api_key: &str,
+) -> (bool, i64, i64, i64) {
     let base = emby_url.trim().trim_end_matches('/');
     let key = api_key.trim();
     if base.is_empty() || key.is_empty() {
@@ -1488,7 +1483,12 @@ fn sample_memory_bytes() -> (u64, u64, u64, f64) {
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
             .unwrap_or(0);
         if total > 0 {
             let mut avail = 0u64;
@@ -1810,8 +1810,7 @@ async fn collect_dashboard_warnings(
     // Emby configuration / connectivity status (skipped in Lux embedded mode where in-process
     // bridges replace external Emby HTTP calls)
     if !embedded {
-        let has_emby_url =
-            !cfg.emby.url.trim().is_empty() && !cfg.emby.url.contains("请填写");
+        let has_emby_url = !cfg.emby.url.trim().is_empty() && !cfg.emby.url.contains("请填写");
         let has_emby_key =
             !cfg.emby.api_key.trim().is_empty() && !cfg.emby.api_key.contains("请填写");
         if !emby_configured {
@@ -1826,12 +1825,11 @@ async fn collect_dashboard_warnings(
     }
 
     // High pending deletions alert
-    let pending_deletions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pending_deletions WHERE status = 'pending'",
-    )
-    .fetch_one(state.store.pool())
-    .await
-    .unwrap_or(0);
+    let pending_deletions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_deletions WHERE status = 'pending'")
+            .fetch_one(state.store.pool())
+            .await
+            .unwrap_or(0);
     if pending_deletions >= 20 {
         warnings.push(format!(
             "延迟回收站待清理文件较多（当前 {pending_deletions} 项），请及时核查"
@@ -1840,9 +1838,7 @@ async fn collect_dashboard_warnings(
 
     // Memory / Disk utilization alerts
     if mem_used_percent >= 90.0 {
-        warnings.push(format!(
-            "系统内存占用过高（当前 {mem_used_percent:.1}%）"
-        ));
+        warnings.push(format!("系统内存占用过高（当前 {mem_used_percent:.1}%）"));
     }
     if disk_used_percent >= 90.0 {
         warnings.push(format!(
@@ -1997,15 +1993,13 @@ fn build_scheduled_tasks_summary(cfg: &HexgateConfig, embedded_in_lux: bool) -> 
     };
 
     let emby_configured = !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty();
-    let sub_enabled =
-        cfg.subscription.enabled && cfg.subscription.effective_scheduler_enabled();
+    let sub_enabled = cfg.subscription.enabled && cfg.subscription.effective_scheduler_enabled();
     let has_pt = cfg
         .plugins
         .instances
         .iter()
         .any(|i| i.enabled && i.plugin_type.trim().eq_ignore_ascii_case("pt"));
-    let delayed_enabled =
-        cfg.emby.delayed_delete_enabled || cfg.emby.delete_remote_115_enabled;
+    let delayed_enabled = cfg.emby.delayed_delete_enabled || cfg.emby.delete_remote_115_enabled;
     let hexpool_enabled = cfg.hexpool.enabled
         && !cfg.hexpool.pool_url.trim().is_empty()
         && !cfg.hexpool.node_token.trim().is_empty();
@@ -2032,7 +2026,11 @@ fn build_scheduled_tasks_summary(cfg: &HexgateConfig, embedded_in_lux: bool) -> 
             "115",
             next_for_cron("0 4 * * *"),
             cfg.cookies.guest_cleanup_enabled
-                || cfg.cookies.guest_cookies.iter().any(|c| c.enabled && c.guest_cleanup_enabled),
+                || cfg
+                    .cookies
+                    .guest_cookies
+                    .iter()
+                    .any(|c| c.enabled && c.guest_cleanup_enabled),
         ),
     ];
     if !embedded_in_lux {
@@ -2049,8 +2047,9 @@ fn build_scheduled_tasks_summary(cfg: &HexgateConfig, embedded_in_lux: bool) -> 
             "subscription_sweep",
             "追剧订阅巡检",
             "subscription",
-            (now_utc + ChronoDuration::minutes(cfg.subscription.check_interval_minutes.max(1) as i64))
-                .to_rfc3339(),
+            (now_utc
+                + ChronoDuration::minutes(cfg.subscription.check_interval_minutes.max(1) as i64))
+            .to_rfc3339(),
             sub_enabled,
         ),
         (
@@ -2283,7 +2282,10 @@ async fn dashboard_overview(
     let mut monitor_sessions: Vec<Value> = Vec::with_capacity(monitor_snapshots.len());
     for s in &monitor_snapshots {
         let poster_url = if !s.item_id.is_empty() {
-            format!("/api/emby/monitor/poster/{}", urlencoding::encode(&s.item_id))
+            format!(
+                "/api/emby/monitor/poster/{}",
+                urlencoding::encode(&s.item_id)
+            )
         } else {
             String::new()
         };
@@ -2390,7 +2392,11 @@ async fn dashboard_overview(
         None
     };
     let (mem_pct, disk_pct, mount_point) = if let Some(ref b) = sys_stats_bundle {
-        (b.mem_used_percent, b.disk_used_percent, b.disk_mount_point.as_str())
+        (
+            b.mem_used_percent,
+            b.disk_used_percent,
+            b.disk_mount_point.as_str(),
+        )
     } else {
         let tele = state.telemetry.sample();
         let m_pct = if tele.memory_total_mb > 0 {
@@ -2598,7 +2604,8 @@ async fn update_config(
         next.plugins.uninstalled_plugins = existing.plugins.uninstalled_plugins.clone();
 
         // Actively adding/enabling a 115 account or plugin instance automatically activates its plugin.
-        if next.count_plugin_configurations("115").1 > existing.count_plugin_configurations("115").1 {
+        if next.count_plugin_configurations("115").1 > existing.count_plugin_configurations("115").1
+        {
             next.plugins.mark_plugin_activated("115");
         }
         let prev_enabled_by_id: std::collections::HashMap<&str, bool> = existing
@@ -2868,12 +2875,12 @@ async fn test_notification(
     Json(req): Json<NotifyTestReq>,
 ) -> Response {
     let effective_title = if req.title.trim().is_empty() {
-        "测试通知".to_owned()
+        "🔔 Lux 通知测试成功".to_owned()
     } else {
         req.title.trim().to_owned()
     };
     let effective_content = if req.content.trim().is_empty() {
-        "这是一条来自 Lux 的测试通知".to_owned()
+        "当前通知通道配置正常，可正常接收 Lux 入库与系统提醒。".to_owned()
     } else {
         req.content.trim().to_owned()
     };
@@ -2992,12 +2999,16 @@ async fn test_notification(
 
     let mut image = req.image.trim().to_owned();
     let mut icon = req.icon.trim().to_owned();
+    let mut link = req.link.trim().to_owned();
     if let Some(base) = notification_public_base_url(&cfg) {
         if image.is_empty() {
             image = format!("{base}/notification-default.png");
         }
         if icon.is_empty() {
             icon = format!("{base}/icons.png");
+        }
+        if link.is_empty() {
+            link = base;
         }
     }
 
@@ -3006,7 +3017,7 @@ async fn test_notification(
         content: effective_content,
         image,
         icon,
-        link: req.link.trim().to_owned(),
+        link,
     };
 
     let mut delivered = 0usize;
@@ -3157,7 +3168,12 @@ fn candidate_request_proto(headers: &HeaderMap, trust_forwarded: bool) -> String
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
     {
-        let first = xfp.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
+        let first = xfp
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         if matches!(first.as_str(), "http" | "https") {
             return first;
         }
@@ -3685,9 +3701,7 @@ fn strip_sensitive_query_params_auth(raw: &str) -> String {
 fn is_pt_source_or_url_auth(plugin_type: &str, source_kind: &str, url: &str) -> bool {
     let pt = plugin_type.trim().to_ascii_lowercase();
     let sk = source_kind.trim().to_ascii_lowercase();
-    matches!(pt.as_str(), "pt" | "torznab")
-        || sk == "pt"
-        || url_has_sensitive_credentials_auth(url)
+    matches!(pt.as_str(), "pt" | "torznab") || sk == "pt" || url_has_sensitive_credentials_auth(url)
 }
 
 fn format_human_bytes(bytes: i64) -> String {
@@ -4199,7 +4213,11 @@ async fn execute_unified_transfer(
             .store
             .create_media_pipeline_job(&MediaPipelineJobRow {
                 id: 0,
-                correlation_id: format!("{origin}_share_{}_{}", share_code, Uuid::now_v7().simple()),
+                correlation_id: format!(
+                    "{origin}_share_{}_{}",
+                    share_code,
+                    Uuid::now_v7().simple()
+                ),
                 identity_mode: if input.tmdb_id > 0 { "locked" } else { "infer" }.into(),
                 origin: origin.clone(),
                 subscription_id: 0,
@@ -4300,153 +4318,153 @@ async fn execute_unified_transfer(
         let kind = found.kind.clone();
         let prefer_downloader = !input.downloader_id.trim().is_empty();
 
-        let (delivery, delivery_target, info_hash) = if !prefer_downloader
-            && let Some(driver) = resolve_cloud_driver()
-        {
-            let dir_id = ensure_cloud_dir_id_auth(driver.as_ref(), &save_path)
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("解析/创建离线目录 {save_path} 失败: {e}"),
-                    )
-                })?;
-            match driver.add_offline_download(&dl_url, &dir_id).await {
-                Ok(returned_hash) => {
-                    let eff_hash = if !returned_hash.trim().is_empty() {
-                        returned_hash.trim().to_owned()
-                    } else {
-                        found.info_hash.clone()
-                    };
-                    let track_key = if !eff_hash.is_empty() {
-                        eff_hash.clone()
-                    } else {
-                        dl_url.clone()
-                    };
-                    state.manual_offline_tracker.insert(
-                        track_key.clone(),
-                        ManualOfflineTrackEntry {
-                            info_hash: track_key,
-                            account_name: driver.account_name().to_owned(),
-                            save_dir_id: dir_id,
-                            save_path: save_path.clone(),
-                            hint_json: json!({
-                                "origin": origin,
-                                "tmdb_id": input.tmdb_id,
-                                "media_type": media_type,
-                                "canonical_title": input.canonical_title.trim(),
-                                "original_title": input.canonical_title.trim(),
-                                "year": input.year,
-                                "season_number": input.season_number.unwrap_or(0),
-                                "organizer_task_index": org_task_index,
-                                "strm_task_indexes": strm_indexes,
-                            })
-                            .to_string(),
-                            added_at: Utc::now().timestamp(),
-                            auto_organize,
-                            strm_task_index: strm_indexes.first().copied().unwrap_or(-1),
-                        },
-                    );
-                    ("115_offline".to_owned(), storage_name.clone(), eff_hash)
-                }
-                Err(offline_err) => {
-                    // Fallback to configured torrent downloader for magnet links if available
-                    if kind == "magnet"
-                        && let Some((dl_id, dl)) =
-                            pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
-                    {
-                        let opts = AddTorrentOptions {
-                            save_path: (!input.target_dir.trim().is_empty())
-                                .then(|| input.target_dir.trim().to_owned()),
-                            tags: vec!["Lux".into(), origin.clone()],
-                            ..Default::default()
-                        };
-                        let sub_res = dl.add_url_with_options(&dl_url, &opts).await.map_err(|e| {
-                            (
-                                StatusCode::BAD_GATEWAY,
-                                format!("115 离线失败({offline_err})且下载器提交失败: {e}"),
-                            )
-                        })?;
-                        let eff_hash = if !sub_res.info_hash.trim().is_empty() {
-                            sub_res.info_hash.trim().to_ascii_lowercase()
-                        } else if !found.info_hash.trim().is_empty() {
-                            found.info_hash.trim().to_ascii_lowercase()
-                        } else {
-                            extract_magnet_info_hash(&dl_url).unwrap_or_default()
-                        };
-                        if !eff_hash.is_empty()
-                            && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
-                        {
-                            state.register_downloader_media_hint(
-                                &dl_id,
-                                &eff_hash,
-                                DownloaderMediaHintEntry {
-                                    tmdb_id: input.tmdb_id,
-                                    media_type: media_type.clone(),
-                                    canonical_title: input.canonical_title.trim().to_owned(),
-                                    original_title: input.canonical_title.trim().to_owned(),
-                                    media_year: input.year,
-                                    season_number: input.season_number.filter(|&s| s > 0),
-                                    origin: origin.clone(),
-                                    recorded_at: Utc::now().timestamp(),
-                                },
-                            );
-                        }
-                        ("downloader".to_owned(), dl_id, eff_hash)
-                    } else {
-                        return Err((
+        let (delivery, delivery_target, info_hash) =
+            if !prefer_downloader && let Some(driver) = resolve_cloud_driver() {
+                let dir_id = ensure_cloud_dir_id_auth(driver.as_ref(), &save_path)
+                    .await
+                    .map_err(|e| {
+                        (
                             StatusCode::BAD_GATEWAY,
-                            format!("115 离线下载提交失败: {offline_err}"),
-                        ));
+                            format!("解析/创建离线目录 {save_path} 失败: {e}"),
+                        )
+                    })?;
+                match driver.add_offline_download(&dl_url, &dir_id).await {
+                    Ok(returned_hash) => {
+                        let eff_hash = if !returned_hash.trim().is_empty() {
+                            returned_hash.trim().to_owned()
+                        } else {
+                            found.info_hash.clone()
+                        };
+                        let track_key = if !eff_hash.is_empty() {
+                            eff_hash.clone()
+                        } else {
+                            dl_url.clone()
+                        };
+                        state.manual_offline_tracker.insert(
+                            track_key.clone(),
+                            ManualOfflineTrackEntry {
+                                info_hash: track_key,
+                                account_name: driver.account_name().to_owned(),
+                                save_dir_id: dir_id,
+                                save_path: save_path.clone(),
+                                hint_json: json!({
+                                    "origin": origin,
+                                    "tmdb_id": input.tmdb_id,
+                                    "media_type": media_type,
+                                    "canonical_title": input.canonical_title.trim(),
+                                    "original_title": input.canonical_title.trim(),
+                                    "year": input.year,
+                                    "season_number": input.season_number.unwrap_or(0),
+                                    "organizer_task_index": org_task_index,
+                                    "strm_task_indexes": strm_indexes,
+                                })
+                                .to_string(),
+                                added_at: Utc::now().timestamp(),
+                                auto_organize,
+                                strm_task_index: strm_indexes.first().copied().unwrap_or(-1),
+                            },
+                        );
+                        ("115_offline".to_owned(), storage_name.clone(), eff_hash)
+                    }
+                    Err(offline_err) => {
+                        // Fallback to configured torrent downloader for magnet links if available
+                        if kind == "magnet"
+                            && let Some((dl_id, dl)) =
+                                pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
+                        {
+                            let opts = AddTorrentOptions {
+                                save_path: (!input.target_dir.trim().is_empty())
+                                    .then(|| input.target_dir.trim().to_owned()),
+                                tags: vec!["Lux".into(), origin.clone()],
+                                ..Default::default()
+                            };
+                            let sub_res =
+                                dl.add_url_with_options(&dl_url, &opts).await.map_err(|e| {
+                                    (
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("115 离线失败({offline_err})且下载器提交失败: {e}"),
+                                    )
+                                })?;
+                            let eff_hash = if !sub_res.info_hash.trim().is_empty() {
+                                sub_res.info_hash.trim().to_ascii_lowercase()
+                            } else if !found.info_hash.trim().is_empty() {
+                                found.info_hash.trim().to_ascii_lowercase()
+                            } else {
+                                extract_magnet_info_hash(&dl_url).unwrap_or_default()
+                            };
+                            if !eff_hash.is_empty()
+                                && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
+                            {
+                                state.register_downloader_media_hint(
+                                    &dl_id,
+                                    &eff_hash,
+                                    DownloaderMediaHintEntry {
+                                        tmdb_id: input.tmdb_id,
+                                        media_type: media_type.clone(),
+                                        canonical_title: input.canonical_title.trim().to_owned(),
+                                        original_title: input.canonical_title.trim().to_owned(),
+                                        media_year: input.year,
+                                        season_number: input.season_number.filter(|&s| s > 0),
+                                        origin: origin.clone(),
+                                        recorded_at: Utc::now().timestamp(),
+                                    },
+                                );
+                            }
+                            ("downloader".to_owned(), dl_id, eff_hash)
+                        } else {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                format!("115 离线下载提交失败: {offline_err}"),
+                            ));
+                        }
                     }
                 }
-            }
-        } else if kind == "magnet"
-            && let Some((dl_id, dl)) =
-                pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
-        {
-            let opts = AddTorrentOptions {
-                save_path: (!input.target_dir.trim().is_empty())
-                    .then(|| input.target_dir.trim().to_owned()),
-                tags: vec!["Lux".into(), origin.clone()],
-                ..Default::default()
-            };
-            let sub_res = dl
-                .add_url_with_options(&dl_url, &opts)
-                .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
-            let eff_hash = if !sub_res.info_hash.trim().is_empty() {
-                sub_res.info_hash.trim().to_ascii_lowercase()
-            } else if !found.info_hash.trim().is_empty() {
-                found.info_hash.trim().to_ascii_lowercase()
-            } else {
-                extract_magnet_info_hash(&dl_url).unwrap_or_default()
-            };
-            if !eff_hash.is_empty()
-                && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
+            } else if kind == "magnet"
+                && let Some((dl_id, dl)) =
+                    pick_downloader_for_transfer(state, &cfg, &input.downloader_id)
             {
-                state.register_downloader_media_hint(
-                    &dl_id,
-                    &eff_hash,
-                    DownloaderMediaHintEntry {
-                        tmdb_id: input.tmdb_id,
-                        media_type: media_type.clone(),
-                        canonical_title: input.canonical_title.trim().to_owned(),
-                        original_title: input.canonical_title.trim().to_owned(),
-                        media_year: input.year,
-                        season_number: input.season_number.filter(|&s| s > 0),
-                        origin: origin.clone(),
-                        recorded_at: Utc::now().timestamp(),
-                    },
-                );
-            }
-            ("downloader".to_owned(), dl_id, eff_hash)
-        } else {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "未配置可用的 115 存储或下载器，无法提交离线任务".to_owned(),
-            ));
-        };
+                let opts = AddTorrentOptions {
+                    save_path: (!input.target_dir.trim().is_empty())
+                        .then(|| input.target_dir.trim().to_owned()),
+                    tags: vec!["Lux".into(), origin.clone()],
+                    ..Default::default()
+                };
+                let sub_res = dl
+                    .add_url_with_options(&dl_url, &opts)
+                    .await
+                    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
+                let eff_hash = if !sub_res.info_hash.trim().is_empty() {
+                    sub_res.info_hash.trim().to_ascii_lowercase()
+                } else if !found.info_hash.trim().is_empty() {
+                    found.info_hash.trim().to_ascii_lowercase()
+                } else {
+                    extract_magnet_info_hash(&dl_url).unwrap_or_default()
+                };
+                if !eff_hash.is_empty()
+                    && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
+                {
+                    state.register_downloader_media_hint(
+                        &dl_id,
+                        &eff_hash,
+                        DownloaderMediaHintEntry {
+                            tmdb_id: input.tmdb_id,
+                            media_type: media_type.clone(),
+                            canonical_title: input.canonical_title.trim().to_owned(),
+                            original_title: input.canonical_title.trim().to_owned(),
+                            media_year: input.year,
+                            season_number: input.season_number.filter(|&s| s > 0),
+                            origin: origin.clone(),
+                            recorded_at: Utc::now().timestamp(),
+                        },
+                    );
+                }
+                ("downloader".to_owned(), dl_id, eff_hash)
+            } else {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "未配置可用的 115 存储或下载器，无法提交离线任务".to_owned(),
+                ));
+            };
 
         // Match Go handoff (P0-5 / P1-25): NEVER pre-enqueue a `snapshot_id=0` pipeline job
         // before offline/BT download completes. The offline completion poller
@@ -4515,9 +4533,7 @@ async fn execute_unified_transfer(
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("提交下载器失败: {e}")))?;
         let eff_hash = sub_res.info_hash.trim().to_ascii_lowercase();
-        if !eff_hash.is_empty()
-            && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty())
-        {
+        if !eff_hash.is_empty() && (input.tmdb_id > 0 || !input.canonical_title.trim().is_empty()) {
             state.register_downloader_media_hint(
                 &dl_id,
                 &eff_hash,
@@ -5100,10 +5116,7 @@ async fn wecom_115_accounts_summary(state: &AppState, cfg: &HexgateConfig) -> St
 
     if let Some(accounts) = debug_snap.get("accounts").and_then(Value::as_array) {
         for acct in accounts {
-            let name = acct
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("未命名");
+            let name = acct.get("name").and_then(Value::as_str).unwrap_or("未命名");
             let is_guest = acct
                 .get("is_guest")
                 .and_then(Value::as_bool)
@@ -5140,7 +5153,10 @@ async fn wecom_115_accounts_summary(state: &AppState, cfg: &HexgateConfig) -> St
                 b.account_name, b.used, b.daily_budget, b.background_limit, st
             ));
         } else {
-            lines.push(format!("配额 {}：已用 {}（不限）| {}", b.account_name, b.used, st));
+            lines.push(format!(
+                "配额 {}：已用 {}（不限）| {}",
+                b.account_name, b.used, st
+            ));
         }
     }
 
@@ -5208,7 +5224,10 @@ async fn wecom_tasks_summary(state: &AppState, cfg: &HexgateConfig) -> String {
         .iter()
         .take(8)
         .map(|j| {
-            let name = j.get("name").and_then(Value::as_str).unwrap_or("未命名任务");
+            let name = j
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("未命名任务");
             let enabled = j.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let next_at = j.get("next_at").and_then(Value::as_str).unwrap_or("-");
             format!(
@@ -5241,7 +5260,13 @@ async fn wecom_errors_summary(state: &AppState) -> String {
     }
     entries
         .iter()
-        .map(|e| format!("{} {}", truncate_chars(&e.time, 16), truncate_chars(&e.message, 80)))
+        .map(|e| {
+            format!(
+                "{} {}",
+                truncate_chars(&e.time, 16),
+                truncate_chars(&e.message, 80)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -5284,7 +5309,11 @@ async fn wecom_trigger_scheduler_job(
 
 async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig) -> String {
     let subs = state.store.list_subscriptions().await.unwrap_or_default();
-    let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
+    let claims = state
+        .store
+        .list_episode_claims(100)
+        .await
+        .unwrap_or_default();
     let source_count = state.sources.len();
     let has_storage = !state.drivers.list().is_empty() || state.pool115.primary_driver().is_some();
     let has_tmdb = state.has_effective_tmdb_api_key();
@@ -5344,7 +5373,11 @@ async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig
         push_check("warn", "Emby 影子库对账", "未配置 Emby 连接".into());
     }
     if source_count > 0 {
-        push_check("ok", "资源获取通道", format!("已启用 {source_count} 个外部源"));
+        push_check(
+            "ok",
+            "资源获取通道",
+            format!("已启用 {source_count} 个外部源"),
+        );
     } else {
         push_check("warn", "资源获取通道", "尚未启用外部资源源插件".into());
     }
@@ -5367,17 +5400,56 @@ async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig
     lines.join("\n")
 }
 
-async fn wecom_quick_subscribe(
-    state: &AppState,
-    cfg: &HexgateConfig,
-    arg: &str,
-) -> (String, String) {
+#[derive(Debug, Default, Clone)]
+struct WeComReply {
+    title: String,
+    content: String,
+    link: String,
+    image: String,
+}
+
+impl WeComReply {
+    fn text(title: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            content: content.into(),
+            link: String::new(),
+            image: String::new(),
+        }
+    }
+
+    fn with_link(mut self, link: impl Into<String>) -> Self {
+        self.link = link.into();
+        self
+    }
+
+    fn with_image(mut self, image: impl Into<String>) -> Self {
+        self.image = image.into();
+        self
+    }
+}
+
+fn tmdb_wecom_cover_url(backdrop_path: &str, poster_path: &str) -> String {
+    let normalize = |raw: &str, size: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed.to_owned());
+        }
+        let clean = trimmed.trim_start_matches('/');
+        (!clean.is_empty()).then(|| format!("https://image.tmdb.org/t/p/{size}/{clean}"))
+    };
+    normalize(backdrop_path, "w780")
+        .or_else(|| normalize(poster_path, "w500"))
+        .unwrap_or_default()
+}
+
+async fn wecom_quick_subscribe(state: &AppState, cfg: &HexgateConfig, arg: &str) -> WeComReply {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
-        return (
-            "订阅失败".into(),
-            "请发送「订阅 片名」或「订阅 tv TMDB_ID」。".into(),
-        );
+        return WeComReply::text("⚠️ 订阅失败", "请发送「订阅 片名」或「订阅 tv TMDB_ID」。");
     }
 
     let mut kind = String::new();
@@ -5387,6 +5459,7 @@ async fn wecom_quick_subscribe(
     let mut matched_year: i64 = 0;
     let mut matched_release_date = String::new();
     let mut matched_poster_path = String::new();
+    let mut matched_backdrop_path = String::new();
 
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
     if fields.len() == 2 {
@@ -5408,10 +5481,9 @@ async fn wecom_quick_subscribe(
     let tmdb_cli = state.shared_tmdb_client();
     if tmdb_id == 0 {
         let Some(ref tmdb) = tmdb_cli else {
-            return (
-                "订阅失败".into(),
-                "尚未配置 TMDB API Key，无法按片名检索；请发送「订阅 tv TMDB_ID」或先配置 TMDB。"
-                    .into(),
+            return WeComReply::text(
+                "⚠️ 订阅失败",
+                "尚未配置 TMDB API Key，无法按片名检索；请发送「订阅 tv TMDB_ID」或先配置 TMDB。",
             );
         };
         let mut hits = tmdb
@@ -5425,9 +5497,11 @@ async fn wecom_quick_subscribe(
                 .unwrap_or_default();
         }
         let Some(first) = hits.into_iter().next() else {
-            return (
-                "订阅失败".into(),
-                format!("未找到「{trimmed}」的 TMDB 条目，请尝试精确片名或发送「订阅 tv TMDB_ID」。"),
+            return WeComReply::text(
+                "⚠️ 订阅失败",
+                format!(
+                    "未找到「{trimmed}」的 TMDB 条目，请尝试精确片名或发送「订阅 tv TMDB_ID」。"
+                ),
             );
         };
         kind = if first.media_type.eq_ignore_ascii_case("tv") {
@@ -5441,6 +5515,7 @@ async fn wecom_quick_subscribe(
         matched_year = first.year.unwrap_or(0) as i64;
         matched_release_date = first.release_date;
         matched_poster_path = first.poster_path;
+        matched_backdrop_path = first.backdrop_path;
     }
 
     // Reuse existing subscription for `(kind, tmdb_id)` matching Go `CreateSubscription`
@@ -5455,9 +5530,19 @@ async fn wecom_quick_subscribe(
     .fetch_optional(state.store.pool())
     .await
     {
-        let sub = state.store.get_subscription(existing_id).await.ok().flatten();
+        let sub = state
+            .store
+            .get_subscription(existing_id)
+            .await
+            .ok()
+            .flatten();
         let media = match sub.as_ref() {
-            Some(s) => state.store.get_media_item(s.media_item_id).await.ok().flatten(),
+            Some(s) => state
+                .store
+                .get_media_item(s.media_item_id)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         let wanted = state
@@ -5479,12 +5564,18 @@ async fn wecom_quick_subscribe(
             .map(|s| s.target_storage_id.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "默认云盘".into());
-        return (
-            "已复用订阅".into(),
+        let cover = media
+            .as_ref()
+            .map(|m| tmdb_wecom_cover_url(&m.backdrop_path, &m.poster_path))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tmdb_wecom_cover_url(&matched_backdrop_path, &matched_poster_path));
+        return WeComReply::text(
+            format!("♻️ 已复用订阅 · {title}"),
             format!(
                 "#{existing_id}《{title}》({year})\n进度：{fulfilled}/{total} 已入库（缺口 {missing}）\n目标云盘：{storage_label}\n回复「追更 {existing_id}」可立即触发搜源。"
             ),
-        );
+        )
+        .with_image(cover);
     }
 
     let mut seasons_episodes: Vec<(i64, i64)> = Vec::new();
@@ -5553,7 +5644,7 @@ async fn wecom_quick_subscribe(
             status: String::new(),
             release_date: matched_release_date,
             poster_path: matched_poster_path,
-            backdrop_path: String::new(),
+            backdrop_path: matched_backdrop_path,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -5571,7 +5662,7 @@ async fn wecom_quick_subscribe(
         .await
     {
         Ok(id) => id,
-        Err(e) => return ("订阅失败".into(), e.to_string()),
+        Err(e) => return WeComReply::text("⚠️ 订阅失败", e.to_string()),
     };
 
     if let Ok(Some(sub)) = state.store.get_subscription(sub_id).await {
@@ -5613,13 +5704,15 @@ async fn wecom_quick_subscribe(
         "subscriptions",
         json!({ "action": "created", "subscription_id": sub_id, "origin": "wechatwork" }),
     );
-    (
-        "已创建订阅".into(),
+    let cover = tmdb_wecom_cover_url(&media.backdrop_path, &media.poster_path);
+    WeComReply::text(
+        format!("✅ 已创建订阅 · {}", media.title),
         format!(
             "#{sub_id}《{}》({})\n进度：{fulfilled}/{total} 已入库（缺口 {missing}）\n目标云盘：{storage_label}\n回复「追更 {sub_id}」可立即触发搜源。",
             media.title, media.year
         ),
     )
+    .with_image(cover)
 }
 
 async fn wecom_search_subscription_by_id(state: &AppState, arg: &str) -> (String, String) {
@@ -5671,11 +5764,8 @@ async fn wecom_search_subscription_by_id(state: &AppState, arg: &str) -> (String
         ..Default::default()
     };
 
-    let sources: Vec<Arc<dyn hexgate_sources::ResourceSource>> = state
-        .sources
-        .iter()
-        .map(|e| e.value().clone())
-        .collect();
+    let sources: Vec<Arc<dyn hexgate_sources::ResourceSource>> =
+        state.sources.iter().map(|e| e.value().clone()).collect();
     let queried_sources = sources.len();
     let search_futs = sources.into_iter().map(|src| {
         let q = query.clone();
@@ -5744,10 +5834,10 @@ async fn wecom_search_subscription_by_id(state: &AppState, arg: &str) -> (String
     }
 }
 
-async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String) {
+async fn wecom_quick_search(state: &AppState, keyword: &str) -> WeComReply {
     let kw = keyword.trim();
     if kw.is_empty() {
-        return ("使用帮助".into(), wecom_help_text());
+        return WeComReply::text("🧭 使用帮助", wecom_help_text());
     }
     let query = SearchQuery {
         keyword: kw.to_owned(),
@@ -5777,31 +5867,46 @@ async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String)
             ));
         }
         lines.push("提示：直接发送 115 分享链接或磁力/ed2k 可一键转存入库。".to_owned());
-        return (format!("搜索结果：{kw}"), lines.join("\n"));
+        return WeComReply::text(format!("🔍 搜索结果 · {kw}"), lines.join("\n"));
     }
 
     // TMDB fallback matching Go `handleWeChatWorkSearchOrHelp`
     if let Some(tmdb) = state.shared_tmdb_client() {
-        let mut tmdb_hits = tmdb.search_options("movie", kw, None).await.unwrap_or_default();
+        let mut tmdb_hits = tmdb
+            .search_options("movie", kw, None)
+            .await
+            .unwrap_or_default();
         if tmdb_hits.is_empty() {
-            tmdb_hits = tmdb.search_options("tv", kw, None).await.unwrap_or_default();
+            tmdb_hits = tmdb
+                .search_options("tv", kw, None)
+                .await
+                .unwrap_or_default();
         }
         if !tmdb_hits.is_empty() {
+            let top_cover = tmdb_hits
+                .first()
+                .map(|m| tmdb_wecom_cover_url(&m.backdrop_path, &m.poster_path))
+                .unwrap_or_default();
             let lines: Vec<String> = tmdb_hits
                 .iter()
                 .take(5)
                 .map(|m| {
-                    let kind = if m.media_type == "tv" { "剧集" } else { "电影" };
+                    let kind = if m.media_type == "tv" {
+                        "剧集"
+                    } else {
+                        "电影"
+                    };
                     let year_str = m.year.map(|y| format!(" ({y})")).unwrap_or_default();
-                    format!("[{kind}] {}{} | TMDB:{}", m.title, year_str, m.tmdb_id)
+                    format!("· [{kind}] {}{} · TMDB:{}", m.title, year_str, m.tmdb_id)
                 })
                 .collect();
-            return (format!("TMDB 搜索：{kw}"), lines.join("\n"));
+            return WeComReply::text(format!("🎬 TMDB 搜索 · {kw}"), lines.join("\n"))
+                .with_image(top_cover);
         }
     }
 
-    (
-        "搜索无结果".into(),
+    WeComReply::text(
+        "🔍 搜索无结果",
         format!("未找到「{kw}」的可用资源。\n发送 115 分享链接或磁力/ed2k 可直接转存入库。"),
     )
 }
@@ -5810,7 +5915,7 @@ async fn dispatch_wecom_message(
     state: &AppState,
     cfg: &HexgateConfig,
     msg: &WeComInboundMessage,
-) -> Option<(String, String, String)> {
+) -> Option<WeComReply> {
     let msg_type = msg.msg_type.trim().to_ascii_lowercase();
 
     if msg_type == "event" {
@@ -5820,70 +5925,55 @@ async fn dispatch_wecom_message(
             return None;
         }
         let public_base = notification_public_base_url(cfg).unwrap_or_default();
-        let make_link = |title: &str, path: &str| -> (String, String, String) {
+        let make_link = |title: &str, path: &str| -> WeComReply {
             if public_base.is_empty() {
-                (
-                    title.to_owned(),
-                    "请先配置 system.public_host 或 system.host。".to_owned(),
-                    String::new(),
-                )
+                WeComReply::text(title, "请先配置 system.public_host 或 system.host。")
             } else {
                 let full = format!("{public_base}{path}");
-                (title.to_owned(), full.clone(), full)
+                WeComReply::text(title, format!("点击下方卡片打开：{full}")).with_link(full)
             }
         };
         let reply = match key.to_ascii_lowercase().as_str() {
-            "hexgate_search" | "search" => (
-                "搜索资源".into(),
-                "请直接发送电影/剧集名称，或发送「搜 关键词」。".into(),
-                String::new(),
+            "hexgate_search" | "search" => WeComReply::text(
+                "🔍 搜索资源",
+                "请直接发送电影/剧集名称，或发送「搜 关键词」。",
             ),
-            "hexgate_transfer" | "transfer" => (
-                "转存115".into(),
-                "请直接发送 115 分享链接、磁力链接或 ed2k 链接。".into(),
-                String::new(),
+            "hexgate_transfer" | "transfer" => WeComReply::text(
+                "📥 转存 115",
+                "请直接发送 115 分享链接、磁力链接或 ed2k 链接。",
             ),
-            "hexgate_subscriptions" | "sub" | "subscriptions" => (
-                "我的订阅".into(),
-                wecom_subscriptions_summary(state).await,
-                String::new(),
-            ),
-            "hexgate_status" | "status" => (
-                "系统状态".into(),
-                wecom_status_summary(state, cfg).await,
-                String::new(),
-            ),
-            "hexgate_tasks" | "tasks" => (
-                "任务状态".into(),
-                wecom_tasks_summary(state, cfg).await,
-                String::new(),
-            ),
-            "hexgate_errors" | "errors" => (
-                "最近错误".into(),
-                wecom_errors_summary(state).await,
-                String::new(),
-            ),
-            "hexgate_panel" => make_link("Lux 面板", "/"),
-            "hexgate_users" => make_link("用户管理", "/monitor?section=management&tab=users"),
-            "hexgate_invites" => make_link("邀请码", "/monitor?section=management&tab=invites"),
+            "hexgate_subscriptions" | "sub" | "subscriptions" => {
+                WeComReply::text("📌 我的订阅", wecom_subscriptions_summary(state).await)
+            }
+            "hexgate_status" | "status" => {
+                WeComReply::text("📊 系统状态", wecom_status_summary(state, cfg).await)
+            }
+            "hexgate_tasks" | "tasks" => {
+                WeComReply::text("⚙️ 任务状态", wecom_tasks_summary(state, cfg).await)
+            }
+            "hexgate_errors" | "errors" => {
+                WeComReply::text("🚨 最近错误", wecom_errors_summary(state).await)
+            }
+            "hexgate_panel" => make_link("🏠 Lux 面板", "/"),
+            "hexgate_users" => make_link("👥 用户管理", "/monitor?section=management&tab=users"),
+            "hexgate_invites" => make_link("🎟️ 邀请码", "/monitor?section=management&tab=invites"),
             "hexgate_strm" | "strm" => {
                 let (t, c) = wecom_trigger_scheduler_job(state, "strm:0", "STRM 同步").await;
-                (t, c, String::new())
+                WeComReply::text(t, c)
             }
             "hexgate_organize" | "organize" => {
                 let (t, c) = wecom_trigger_scheduler_job(state, "organizer:0", "媒体整理").await;
-                (t, c, String::new())
+                WeComReply::text(t, c)
             }
-            _ => ("使用帮助".into(), wecom_help_text(), String::new()),
+            _ => WeComReply::text("🧭 使用帮助", wecom_help_text()),
         };
         return Some(reply);
     }
 
     if msg_type != "text" {
-        return Some((
-            "暂不支持".into(),
-            "请发送 115 分享链接、磁力/ed2k 或命令关键词（发送「帮助」查看命令）。".into(),
-            String::new(),
+        return Some(WeComReply::text(
+            "ℹ️ 暂不支持",
+            "请发送 115 分享链接、磁力/ed2k 或命令关键词（发送「帮助」查看命令）。",
         ));
     }
 
@@ -5915,133 +6005,118 @@ async fn dispatch_wecom_message(
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let kind = res.get("kind").and_then(Value::as_str).unwrap_or("link");
-                Some((
-                    "转存/离线已受理".into(),
+                Some(WeComReply::text(
+                    "📥 转存/离线已受理",
                     format!("类型：{kind}\n保存目录：{save_path}\n媒体流水线：#{job_id}"),
-                    String::new(),
                 ))
             }
-            Err((_, err)) => Some(("转存失败".into(), err, String::new())),
+            Err((_, err)) => Some(WeComReply::text("❌ 转存失败", err)),
         };
     }
 
     let lower = content.to_ascii_lowercase();
     match lower.as_str() {
-        "帮助" | "help" => return Some(("使用帮助".into(), wecom_help_text(), String::new())),
+        "帮助" | "help" => return Some(WeComReply::text("🧭 使用帮助", wecom_help_text())),
         "状态" | "status" => {
-            return Some((
-                "系统状态".into(),
+            return Some(WeComReply::text(
+                "📊 系统状态",
                 wecom_status_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "任务" | "tasks" => {
-            return Some((
-                "任务状态".into(),
+            return Some(WeComReply::text(
+                "⚙️ 任务状态",
                 wecom_tasks_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "错误" | "errors" => {
-            return Some((
-                "最近错误".into(),
+            return Some(WeComReply::text(
+                "🚨 最近错误",
                 wecom_errors_summary(state).await,
-                String::new(),
             ));
         }
         "115" | "账号" | "预算" | "budget" => {
-            return Some((
-                "115 账号与配额".into(),
+            return Some(WeComReply::text(
+                "☁️ 115 账号与配额",
                 wecom_115_accounts_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "回收" | "待删除" | "deletions" => {
-            return Some((
-                "延迟回收站".into(),
+            return Some(WeComReply::text(
+                "🗑️ 延迟回收站",
                 wecom_pending_deletions_summary(state).await,
-                String::new(),
             ));
         }
         "订阅" | "sub" | "subs" | "subscriptions" => {
-            return Some((
-                "我的订阅".into(),
+            return Some(WeComReply::text(
+                "📌 我的订阅",
                 wecom_subscriptions_summary(state).await,
-                String::new(),
             ));
         }
         "体检" | "health" => {
-            return Some((
-                "订阅全链路体检".into(),
+            return Some(WeComReply::text(
+                "🩺 订阅全链路体检",
                 wecom_subscription_health_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "追更" | "sub run" | "订阅 触发" | "触发订阅" => {
-            let (t, c) =
-                wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
-            return Some((t, c, String::new()));
+            let (t, c) = wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
+            return Some(WeComReply::text(t, c));
         }
         "strm" => {
             let (t, c) = wecom_trigger_scheduler_job(state, "strm:0", "STRM 同步").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
         "整理" | "organize" => {
             let (t, c) = wecom_trigger_scheduler_job(state, "organizer:0", "媒体整理").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
         _ => {}
     }
 
     if let Some(arg) = trim_wecom_prefix(content, &["strm "]) {
         let idx = arg.parse::<usize>().unwrap_or(0);
-        let (t, c) =
-            wecom_trigger_scheduler_job(state, &format!("strm:{idx}"), "STRM 同步").await;
-        return Some((t, c, String::new()));
+        let (t, c) = wecom_trigger_scheduler_job(state, &format!("strm:{idx}"), "STRM 同步").await;
+        return Some(WeComReply::text(t, c));
     }
 
     if let Some(arg) = trim_wecom_prefix(content, &["整理 ", "organize "]) {
         let idx = arg.parse::<usize>().unwrap_or(0);
         let (t, c) =
             wecom_trigger_scheduler_job(state, &format!("organizer:{idx}"), "媒体整理").await;
-        return Some((t, c, String::new()));
+        return Some(WeComReply::text(t, c));
     }
 
     // P1-36: `订阅 <片名 | tv/movie TMDB_ID>` creates/reuses a subscription directly.
     if let Some(arg) = trim_wecom_prefix(content, &["订阅 ", "sub "]) {
         let low_arg = arg.to_ascii_lowercase();
         if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检") {
-            let (t, c) =
-                wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
-            return Some((t, c, String::new()));
+            let (t, c) = wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
+            return Some(WeComReply::text(t, c));
         }
-        let (t, c) = wecom_quick_subscribe(state, cfg, arg).await;
-        return Some((t, c, String::new()));
+        return Some(wecom_quick_subscribe(state, cfg, arg).await);
     }
 
     // P1-36: `追更 <id>` runs targeted search & dispatch for that specific subscription.
     if let Some(arg) = trim_wecom_prefix(content, &["追更 ", "搜源 ", "searchsub "]) {
         let low_arg = arg.to_ascii_lowercase();
         if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检") {
-            let (t, c) =
-                wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
-            return Some((t, c, String::new()));
+            let (t, c) = wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
+            return Some(WeComReply::text(t, c));
         }
         let (t, c) = wecom_search_subscription_by_id(state, arg).await;
-        return Some((t, c, String::new()));
+        return Some(WeComReply::text(t, c));
     }
 
     if let Some(kw) = trim_wecom_prefix(content, &["搜 ", "搜索 ", "search "]) {
-        let (t, c) = wecom_quick_search(state, kw).await;
-        return Some((t, c, String::new()));
+        return Some(wecom_quick_search(state, kw).await);
     }
 
     // Default: search across active sources / TMDB, falling back to help when unconfigured
     if !state.sources.is_empty() || state.shared_tmdb_client().is_some() {
-        let (t, c) = wecom_quick_search(state, content).await;
-        Some((t, c, String::new()))
+        Some(wecom_quick_search(state, content).await)
     } else {
-        Some(("使用帮助".into(), wecom_help_text(), String::new()))
+        Some(WeComReply::text("🧭 使用帮助", wecom_help_text()))
     }
 }
 
@@ -6096,16 +6171,22 @@ async fn handle_wecom_interaction(
     }
 
     let cfg = state.config_snapshot();
-    let Some((title, content, link)) = dispatch_wecom_message(&state, &cfg, &msg).await else {
+    let Some(mut dispatched) = dispatch_wecom_message(&state, &cfg, &msg).await else {
         return;
     };
+    if dispatched.link.trim().is_empty()
+        && let Some(base) = notification_public_base_url(&cfg)
+    {
+        dispatched.link = base;
+    }
 
+    let title = dispatched.title.clone();
     let reply = RichNotificationMessage {
-        title: title.clone(),
-        content,
-        image: String::new(),
+        title: dispatched.title,
+        content: dispatched.content,
+        image: dispatched.image,
         icon: String::new(),
-        link,
+        link: dispatched.link,
     };
     if let Err(err) = state
         .services
@@ -6379,9 +6460,7 @@ async fn shortcut_search_with_clients(
     }
 
     let mut douban_hint: Option<Value> = None;
-    if should_try_douban
-        && let Ok(Some(subj)) = douban.search_subject(keyword, media_type).await
-    {
+    if should_try_douban && let Ok(Some(subj)) = douban.search_subject(keyword, media_type).await {
         douban_hint = Some(serialize_shortcut_douban_hint(&subj));
     }
 
@@ -6607,7 +6686,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
-    use axum::http::{header, Request, StatusCode};
+    use axum::http::{Request, StatusCode, header};
     use hexgate_core::config::{BarkNotificationConfig, CookieAccount};
     use hexgate_core::hexlog::{HexLogEvent, HexLogFact};
     use hexgate_db::Database;
@@ -6781,12 +6860,14 @@ mod tests {
         let issued = rot["token"].as_str().unwrap().to_owned();
         assert!(!issued.is_empty());
         assert_eq!(state.config_snapshot().system.shortcut_token, issued);
-        assert!(state
-            .store
-            .get_user_preference("system", "shortcut_token")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            state
+                .store
+                .get_user_preference("system", "shortcut_token")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Valid token works
         let (st, _, _) = send_req(
@@ -6812,25 +6893,20 @@ mod tests {
             .unwrap();
 
         // Revoke token
-        let (st, _, bytes) = send_req(
-            &app,
-            "DELETE",
-            "/api/shortcut/token",
-            Some(&tok),
-            &[],
-            None,
-        )
-        .await;
+        let (st, _, bytes) =
+            send_req(&app, "DELETE", "/api/shortcut/token", Some(&tok), &[], None).await;
         assert_eq!(st, StatusCode::OK);
         let rev_json: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(rev_json["revoked"], true);
         assert!(state.config_snapshot().system.shortcut_token.is_empty());
-        assert!(state
-            .store
-            .get_user_preference("system", "shortcut_token")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            state
+                .store
+                .get_user_preference("system", "shortcut_token")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Verify disk config.yaml also cleared shortcut_token
         let on_disk = HexgateConfig::load_or_default(&state.config_path).unwrap();
@@ -6884,7 +6960,12 @@ mod tests {
             .unwrap();
 
         // Reserved scopes return 403 across list / get / put / delete
-        for scope in ["system", "__scheduler_meta__", "pt_extension", "pt_manual_login"] {
+        for scope in [
+            "system",
+            "__scheduler_meta__",
+            "pt_extension",
+            "pt_manual_login",
+        ] {
             let (st, _, _) = send_req(
                 &app,
                 "GET",
@@ -6973,12 +7054,14 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        assert!(state
-            .store
-            .get_user_preference("admin", "safe_key")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            state
+                .store
+                .get_user_preference("admin", "safe_key")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // List filters out sensitive keys and returns normal preferences
         let (st, _, bytes) =
@@ -7081,12 +7164,14 @@ mod tests {
         let (st, headers, bytes) =
             send_req(&app, "GET", "/api/logs/export", Some(&tok), &[], None).await;
         assert_eq!(st, StatusCode::OK);
-        assert!(headers
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/plain"));
+        assert!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("text/plain")
+        );
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("◈ Lux · "));
         assert!(text.contains("整理 [SUCCESS]"));
@@ -7111,7 +7196,8 @@ mod tests {
             fn trigger_job<'a>(
                 &'a self,
                 _id: &'a str,
-            ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<Value>> + Send + 'a>> {
+            ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<Value>> + Send + 'a>>
+            {
                 Box::pin(async { Ok(json!({ "ok": true })) })
             }
         }
@@ -7252,9 +7338,22 @@ mod tests {
         assert_eq!(overview["status"]["caddy"], "running");
         assert_eq!(overview["status"]["native_proxy"], "native");
         assert!(overview["system_stats"]["cpu"]["cores"].as_u64().unwrap() >= 1);
-        assert!(overview["system_stats"]["telemetry"]["goroutines_or_tasks"].as_u64().unwrap() >= 1);
-        assert!(overview["system_stats"]["network"].get("rx_bytes_per_sec").is_some());
-        assert!(overview["system_stats"]["network"].get("tx_bytes_per_sec").is_some());
+        assert!(
+            overview["system_stats"]["telemetry"]["goroutines_or_tasks"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        assert!(
+            overview["system_stats"]["network"]
+                .get("rx_bytes_per_sec")
+                .is_some()
+        );
+        assert!(
+            overview["system_stats"]["network"]
+                .get("tx_bytes_per_sec")
+                .is_some()
+        );
 
         let warnings: Vec<String> = overview["status"]["warnings"]
             .as_array()
@@ -7268,7 +7367,9 @@ mod tests {
             "expected disabled 115 account warning in {warnings:?}"
         );
         assert!(
-            warnings.iter().any(|w| w.contains("延迟回收站") && w.contains("20")),
+            warnings
+                .iter()
+                .any(|w| w.contains("延迟回收站") && w.contains("20")),
             "expected high pending deletions warning in {warnings:?}"
         );
         assert!(
@@ -7420,7 +7521,12 @@ mod tests {
         assert_eq!(sdk_log["category"], "115");
         assert_eq!(sdk_log["level"], "info");
         assert!(!sdk_log["message"].as_str().unwrap().contains("SUPERSECRET"));
-        assert!(!sdk_log["metadata"].as_str().unwrap().contains("SUPERSECRET"));
+        assert!(
+            !sdk_log["metadata"]
+                .as_str()
+                .unwrap()
+                .contains("SUPERSECRET")
+        );
         assert!(!sdk_log["metadata"].as_str().unwrap().contains("999_A1_1"));
         let sdk_meta: Value = serde_json::from_str(sdk_log["metadata"].as_str().unwrap()).unwrap();
         assert_eq!(sdk_meta["schema"], "hexgate.log.v1");
@@ -7437,9 +7543,24 @@ mod tests {
             .expect("bridged OpenAPI log entry");
         assert_eq!(open_log["category"], "115");
         assert_eq!(open_log["level"], "warn");
-        assert!(!open_log["message"].as_str().unwrap().contains("OPEN_SECRET"));
-        assert!(!open_log["message"].as_str().unwrap().contains("OPEN_BEARER_SECRET"));
-        assert!(!open_log["metadata"].as_str().unwrap().contains("OPEN_BEARER_SECRET"));
+        assert!(
+            !open_log["message"]
+                .as_str()
+                .unwrap()
+                .contains("OPEN_SECRET")
+        );
+        assert!(
+            !open_log["message"]
+                .as_str()
+                .unwrap()
+                .contains("OPEN_BEARER_SECRET")
+        );
+        assert!(
+            !open_log["metadata"]
+                .as_str()
+                .unwrap()
+                .contains("OPEN_BEARER_SECRET")
+        );
         let open_meta: Value =
             serde_json::from_str(open_log["metadata"].as_str().unwrap()).unwrap();
         assert_eq!(open_meta["action"], "115.debug.open_api");
@@ -7472,18 +7593,16 @@ mod tests {
         assert_eq!(open_req["driver_type"], "115open");
         assert_eq!(open_req["status_code"], 429);
         assert_eq!(open_req["is_success"], false);
-        assert!(!open_req["error_msg"].as_str().unwrap().contains("OPEN_BEARER_SECRET"));
+        assert!(
+            !open_req["error_msg"]
+                .as_str()
+                .unwrap()
+                .contains("OPEN_BEARER_SECRET")
+        );
 
         // Clear via POST /api/debug/115/clear
-        let (st, _, bytes) = send_req(
-            &app,
-            "POST",
-            "/api/debug/115/clear",
-            Some(&tok),
-            &[],
-            None,
-        )
-        .await;
+        let (st, _, bytes) =
+            send_req(&app, "POST", "/api/debug/115/clear", Some(&tok), &[], None).await;
         assert_eq!(st, StatusCode::OK);
         let cleared: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(cleared["cleared"], true);
@@ -7536,7 +7655,10 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let after_logs: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(after_logs["entries"].as_array().unwrap().len(), count_before);
+        assert_eq!(
+            after_logs["entries"].as_array().unwrap().len(),
+            count_before
+        );
     }
 
     #[tokio::test]
@@ -7614,7 +7736,9 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 9], 51234))));
         let resp2 = app.clone().oneshot(ext_req).await.unwrap();
         assert_eq!(resp2.status(), StatusCode::OK);
-        let body2 = axum::body::to_bytes(resp2.into_body(), 65536).await.unwrap();
+        let body2 = axum::body::to_bytes(resp2.into_body(), 65536)
+            .await
+            .unwrap();
         let ext_json: Value = serde_json::from_slice(&body2).unwrap();
         assert_eq!(ext_json["trusted_proxy"], false);
         assert_eq!(ext_json["request_host"], "");
@@ -7636,7 +7760,11 @@ mod tests {
             account_name: "main1".into(),
             duration_ms: 42,
             is_success: status < 400,
-            error_msg: if status >= 400 { "upstream err".into() } else { String::new() },
+            error_msg: if status >= 400 {
+                "upstream err".into()
+            } else {
+                String::new()
+            },
             request_size: 128,
             response_size: 256,
             client_ip: "127.0.0.1".into(),
@@ -7802,7 +7930,10 @@ mod tests {
         assert!(wecom_sender_allowed(&app_cfg, "alice"));
         assert!(wecom_sender_allowed(&app_cfg, "ALICE"));
         assert!(!wecom_sender_allowed(&app_cfg, "mallory"));
-        assert!(!wecom_sender_allowed(&WeChatWorkAppNotificationConfig::default(), "alice"));
+        assert!(!wecom_sender_allowed(
+            &WeChatWorkAppNotificationConfig::default(),
+            "alice"
+        ));
 
         // 2. Manual POST /api/notification/wecom/sync-menu -> delete before create with 3 columns
         let (st, _, bytes) = send_req(
@@ -8006,8 +8137,8 @@ mod tests {
                             title: "Dune.Part.Two.2024.2160p.REMUX".into(),
                             detail_url: "https://pt.example/details.php?id=99&passkey=LEAKME999"
                                 .into(),
-                            download_url:
-                                "https://pt.example/download.php?id=99&passkey=LEAKME999".into(),
+                            download_url: "https://pt.example/download.php?id=99&passkey=LEAKME999"
+                                .into(),
                             size_bytes: 12 * 1024 * 1024 * 1024,
                             seeders: Some(88),
                             ..Default::default()
@@ -8182,10 +8313,20 @@ mod tests {
         let submitted_dl = Arc::new(Mutex::new(Vec::new()));
 
         // 1. GET /api/shortcut/token status before and after rotate
-        let (st, _, b0) =
-            send_req(&app, "GET", "/api/shortcut/token", Some(&admin_tok), &[], None).await;
+        let (st, _, b0) = send_req(
+            &app,
+            "GET",
+            "/api/shortcut/token",
+            Some(&admin_tok),
+            &[],
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(serde_json::from_slice::<Value>(&b0).unwrap()["configured"], false);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&b0).unwrap()["configured"],
+            false
+        );
 
         let (st, _, brot) = send_req(
             &app,
@@ -8202,8 +8343,15 @@ mod tests {
             .unwrap()
             .to_owned();
 
-        let (st, _, b1) =
-            send_req(&app, "GET", "/api/shortcut/token", Some(&admin_tok), &[], None).await;
+        let (st, _, b1) = send_req(
+            &app,
+            "GET",
+            "/api/shortcut/token",
+            Some(&admin_tok),
+            &[],
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         let st_json: Value = serde_json::from_slice(&b1).unwrap();
         assert_eq!(st_json["configured"], true);
@@ -8351,9 +8499,11 @@ mod tests {
         assert_eq!(t3_json["delivery"], "115_offline");
         assert_eq!(t3_json["pipeline_job_id"], 0);
         assert_eq!(offline_urls.lock().unwrap().len(), 1);
-        assert!(state
-            .manual_offline_tracker
-            .contains_key("0123456789abcdef0123456789abcdef01234567"));
+        assert!(
+            state
+                .manual_offline_tracker
+                .contains_key("0123456789abcdef0123456789abcdef01234567")
+        );
 
         // 6. Transfer magnet to explicit downloader -> registers downloader_media_hints & no pre-enqueued pipeline job
         let magnet2 = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=Dune2";
@@ -8376,10 +8526,7 @@ mod tests {
         let t4_json: Value = serde_json::from_slice(&t4).unwrap();
         assert_eq!(t4_json["delivery"], "downloader");
         assert_eq!(t4_json["pipeline_job_id"], 0);
-        assert!(state.has_downloader_media_hint(
-            "qb1",
-            "fedcba9876543210fedcba9876543210fedcba98"
-        ));
+        assert!(state.has_downloader_media_hint("qb1", "fedcba9876543210fedcba9876543210fedcba98"));
 
         // 7. Expired/unknown payload_token -> 400 Bad Request
         let (st, _, _) = send_req(
@@ -8412,7 +8559,10 @@ mod tests {
                 ax_get(|Query(params): Query<HashMap<String, String>>| async move {
                     let q = params.get("query").map(String::as_str).unwrap_or("");
                     if q.contains("fail") {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "boom" })));
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "boom" })),
+                        );
                     }
                     if q.contains("empty") {
                         return (StatusCode::OK, Json(json!({ "results": [] })));
@@ -8470,7 +8620,8 @@ mod tests {
             TmdbClient::with_options("test-key", "zh-CN", "CN", None)
                 .with_base_urls(vec![format!("http://{addr}/3")]),
         );
-        let douban = Arc::new(DoubanClient::new().with_base_url(format!("http://{addr}/rexxar/api/v2")));
+        let douban =
+            Arc::new(DoubanClient::new().with_base_url(format!("http://{addr}/rexxar/api/v2")));
 
         // 1. TMDB hit -> exact Go schema (`id` instead of `tmdb_id`, plus `type`, `year`, `score`, `genre_ids`, `seasons`, ...)
         let resp_ok = shortcut_search_with_clients(
@@ -8542,16 +8693,8 @@ mod tests {
         assert_eq!(j_fail["douban_hint"]["id"], "35699105");
 
         // 4. TMDB unconfigured (`None`) -> automatic Douban fallback returns 200 OK with `douban_hint`
-        let resp_unconf = shortcut_search_with_clients(
-            &state,
-            None,
-            douban,
-            "沙丘2",
-            "movie",
-            None,
-            10,
-        )
-        .await;
+        let resp_unconf =
+            shortcut_search_with_clients(&state, None, douban, "沙丘2", "movie", None, 10).await;
         assert_eq!(resp_unconf.status(), StatusCode::OK);
         let body_unconf = axum::body::to_bytes(resp_unconf.into_body(), 1024 * 1024)
             .await
@@ -8652,7 +8795,10 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
         let json_resp: Value = serde_json::from_slice(&body).unwrap();
         let filename = json_resp["filename"].as_str().unwrap();
-        assert_eq!(json_resp["avatar_url"], format!("/uploads/avatars/{filename}"));
+        assert_eq!(
+            json_resp["avatar_url"],
+            format!("/uploads/avatars/{filename}")
+        );
 
         let canonical_dir = ensure_avatars_dir(&state.data_dir());
         assert!(
@@ -8663,7 +8809,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p1_35_dashboard_overview_uses_emby_date_created_watch_calendar_and_token_header_fallback() {
+    async fn p1_35_dashboard_overview_uses_emby_date_created_watch_calendar_and_token_header_fallback()
+     {
         use axum::extract::RawQuery;
         use axum::routing::get as ax_get;
 
@@ -8695,9 +8842,7 @@ mod tests {
                         if rq.as_deref().unwrap_or("").contains("api_key") {
                             qk.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
-                        if headers
-                            .get("x-emby-token")
-                            .and_then(|v| v.to_str().ok())
+                        if headers.get("x-emby-token").and_then(|v| v.to_str().ok())
                             != Some("emby-hdr-token")
                         {
                             return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
@@ -8714,14 +8859,13 @@ mod tests {
                         if rq.as_deref().unwrap_or("").contains("api_key") {
                             qk.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
-                        if headers
-                            .get("x-emby-token")
-                            .and_then(|v| v.to_str().ok())
+                        if headers.get("x-emby-token").and_then(|v| v.to_str().ok())
                             != Some("emby-hdr-token")
                         {
                             return (StatusCode::UNAUTHORIZED, Json(json!({}))).into_response();
                         }
-                        Json(json!([{ "Id": "u1" }, { "Id": "u2" }, { "Id": "u3" }])).into_response()
+                        Json(json!([{ "Id": "u1" }, { "Id": "u2" }, { "Id": "u3" }]))
+                            .into_response()
                     }
                 }),
             );
@@ -8797,13 +8941,16 @@ mod tests {
             ov["emby_stats"]["seven_days_added"], 1,
             "seven_days_added must use emby_date_created, not local sync created_at"
         );
-        let events = ov["watch_calendar"]["calendar"]["events"].as_array().unwrap();
+        let events = ov["watch_calendar"]["calendar"]["events"]
+            .as_array()
+            .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["title"], "Dune: Part Two");
     }
 
     #[tokio::test]
-    async fn p1_36_wecom_callback_enforces_enabled_corp_id_and_subscribe_targeted_search_health_commands() {
+    async fn p1_36_wecom_callback_enforces_enabled_corp_id_and_subscribe_targeted_search_health_commands()
+     {
         use async_trait::async_trait;
         use hexgate_sources::ResourceSource;
 
@@ -8843,7 +8990,13 @@ mod tests {
         );
         let resp = app
             .clone()
-            .oneshot(Request::builder().method("GET").uri(&get_uri_ok).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&get_uri_ok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -8857,7 +9010,9 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri(&post_uri)
-                    .body(Body::from(format!("<xml><Encrypt><![CDATA[{enc_ok}]]></Encrypt></xml>")))
+                    .body(Body::from(format!(
+                        "<xml><Encrypt><![CDATA[{enc_ok}]]></Encrypt></xml>"
+                    )))
                     .unwrap(),
             )
             .await
@@ -8886,7 +9041,13 @@ mod tests {
         );
         let resp = app
             .clone()
-            .oneshot(Request::builder().method("GET").uri(&bad_get_uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&bad_get_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -8911,7 +9072,13 @@ mod tests {
 
         let resp = app
             .clone()
-            .oneshot(Request::builder().method("GET").uri(&get_uri_ok).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&get_uri_ok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -8955,48 +9122,63 @@ mod tests {
         };
 
         // 3a. `体检`
-        let (title_h, body_h, _) = dispatch_wecom_message(&state, &cfg, &make_msg("体检"))
+        let reply_h = dispatch_wecom_message(&state, &cfg, &make_msg("体检"))
             .await
             .unwrap();
-        assert_eq!(title_h, "订阅全链路体检");
-        assert!(body_h.contains("总体状态："));
-        assert!(body_h.contains("TMDB 元数据"));
+        assert_eq!(reply_h.title, "🩺 订阅全链路体检");
+        assert!(reply_h.content.contains("总体状态："));
+        assert!(reply_h.content.contains("TMDB 元数据"));
 
         // 3b. `订阅 tv 95396` creates a real subscription, and second call reuses it
-        let (title_sub1, body_sub1, _) =
-            dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
-                .await
-                .unwrap();
-        assert_eq!(title_sub1, "已创建订阅");
-        assert!(body_sub1.contains("追更 1"), "got: {body_sub1}");
+        let reply_sub1 = dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
+            .await
+            .unwrap();
+        assert!(
+            reply_sub1.title.starts_with("✅ 已创建订阅"),
+            "got: {}",
+            reply_sub1.title
+        );
+        assert!(
+            reply_sub1.content.contains("追更 1"),
+            "got: {}",
+            reply_sub1.content
+        );
         let subs = state.store.list_subscriptions().await.unwrap();
         assert_eq!(subs.len(), 1);
         let created_sub_id = subs[0].id;
 
-        let (title_sub2, _, _) =
-            dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
-                .await
-                .unwrap();
-        assert_eq!(title_sub2, "已复用订阅");
+        let reply_sub2 = dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
+            .await
+            .unwrap();
+        assert!(
+            reply_sub2.title.starts_with("♻️ 已复用订阅"),
+            "got: {}",
+            reply_sub2.title
+        );
         assert_eq!(state.store.list_subscriptions().await.unwrap().len(), 1);
 
         // 3c. `追更 <id>` runs targeted search for that exact subscription (passing tmdb_id=95396)
-        let (title_chase, body_chase, _) = dispatch_wecom_message(
-            &state,
-            &cfg,
-            &make_msg(&format!("追更 {created_sub_id}")),
-        )
-        .await
-        .unwrap();
-        assert!(title_chase.starts_with("搜源完成："), "got: {title_chase}");
-        assert!(body_chase.contains("查询源：1"), "got: {body_chase}");
+        let reply_chase =
+            dispatch_wecom_message(&state, &cfg, &make_msg(&format!("追更 {created_sub_id}")))
+                .await
+                .unwrap();
+        assert!(
+            reply_chase.title.starts_with("搜源完成："),
+            "got: {}",
+            reply_chase.title
+        );
+        assert!(
+            reply_chase.content.contains("查询源：1"),
+            "got: {}",
+            reply_chase.content
+        );
         assert_eq!(*queried_tmdb.lock().unwrap(), vec![Some(95396)]);
 
         // 3d. Invalid `追更 abc` returns parameter error
-        let (title_bad, _, _) = dispatch_wecom_message(&state, &cfg, &make_msg("追更 abc"))
+        let reply_bad = dispatch_wecom_message(&state, &cfg, &make_msg("追更 abc"))
             .await
             .unwrap();
-        assert_eq!(title_bad, "参数错误");
+        assert_eq!(reply_bad.title, "参数错误");
     }
 
     #[tokio::test]

@@ -29,18 +29,18 @@ use hexgate_core::{
 use hexgate_db::{Database, HexPoolPublishedFileRow, MediaSegmentRow};
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::Pool115;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsFrame;
 
 use crate::cookiesync::{
-    builtin_pt_site_catalog, sync_cookies_to_pt_instances, CookieCloudItem, CookieCloudPayload,
+    CookieCloudItem, CookieCloudPayload, builtin_pt_site_catalog, sync_cookies_to_pt_instances,
 };
 use crate::economy::{
-    CreateUserRedPacketRequest, EconomyService, EconomySettings, GraceWorker,
-    BAN_REASON_EXPIRED_GRACE, ITEM_TYPE_GROUP_TRIAL, ITEM_TYPE_IP_BOOST_TEMP, REDEEM_STATUS_ACTIVE,
+    BAN_REASON_EXPIRED_GRACE, CreateUserRedPacketRequest, EconomyService, EconomySettings,
+    GraceWorker, ITEM_TYPE_GROUP_TRIAL, ITEM_TYPE_IP_BOOST_TEMP, REDEEM_STATUS_ACTIVE,
     REDEEM_STATUS_REVERTED,
 };
 use crate::embymonitor::{ActivePlaybackSession, EmbyMonitorService};
@@ -48,29 +48,30 @@ use crate::filemanager::{
     FileManagerService, LocalFileManager, TransferCancelToken, TransferEndpoint, TransferProgress,
 };
 use crate::hexpool::{
-    compute_webhook_signature, validate_sha1, validate_sign_check, verify_webhook_signature_at,
-    ApplyNodeRequest, BrowseQuery, ChallengeRequest, ChallengeResponse, HexPoolGatewayClient,
-    HexPoolService, HexPoolTunnelClient, ResourceMetadata, WsMessage, ERR_CODE_INVALID_RANGE,
-    ERR_CODE_NOT_SHARED, WS_TYPE_CHALLENGE_REQ, WS_TYPE_CHALLENGE_RESP, WS_TYPE_PING, WS_TYPE_PONG,
+    ApplyNodeRequest, BrowseQuery, ChallengeRequest, ChallengeResponse, ERR_CODE_INVALID_RANGE,
+    ERR_CODE_NOT_SHARED, HexPoolGatewayClient, HexPoolService, HexPoolTunnelClient,
+    ResourceMetadata, WS_TYPE_CHALLENGE_REQ, WS_TYPE_CHALLENGE_RESP, WS_TYPE_PING, WS_TYPE_PONG,
+    WsMessage, compute_webhook_signature, validate_sha1, validate_sign_check,
+    verify_webhook_signature_at,
 };
 use crate::iplocation::IpLocationService;
 use crate::mediasegments::{
-    inject_emby_chapters, inject_emby_items_list_chapters, MediaSegmentBackfillWorker,
-    MediaSegmentsService, ResolvedSegment, SegmentItemMeta, CIRCUIT_CATEGORY_AUTH,
-    CIRCUIT_CATEGORY_RATE_LIMIT, SOURCE_INTRODB, SOURCE_TODB, STATUS_MISSING,
-    SYNTHETIC_CREDITS_DURATION_MS, TICKS_PER_MILLISECOND,
+    CIRCUIT_CATEGORY_AUTH, CIRCUIT_CATEGORY_RATE_LIMIT, MediaSegmentBackfillWorker,
+    MediaSegmentsService, ResolvedSegment, SOURCE_INTRODB, SOURCE_TODB, STATUS_MISSING,
+    SYNTHETIC_CREDITS_DURATION_MS, SegmentItemMeta, TICKS_PER_MILLISECOND, inject_emby_chapters,
+    inject_emby_items_list_chapters,
 };
 use crate::notification::{
-    build_coalesced_arrival_messages, decrypt_wechat_work_callback, encrypt_wechat_work_callback,
-    extract_wechat_work_xml_encrypt, is_notification_event_enabled, serverchan3_endpoint,
     ArrivalCoalescer, ArrivalItem, NotificationChannel, NotificationMessage, NotificationService,
-    RichNotificationMessage,
+    RichNotificationMessage, build_coalesced_arrival_messages, decrypt_wechat_work_callback,
+    encrypt_wechat_work_callback, extract_wechat_work_xml_encrypt, is_notification_event_enabled,
+    serverchan3_endpoint,
 };
 use crate::payment::{
+    CreateOrderFullRequest, CreateOrderRequest, CreatePayRequest, PaymentProductRow,
+    PaymentReconciler, PaymentService, ProvisioningPayload, RefundOrderRequest, XorPayClient,
     alipay_deeplink, csv_safe_cell, decrypt_provisioning_payload, derive_provisioning_key,
-    encrypt_provisioning_payload, sign_epay_params, sign_xorpay_callback, CreateOrderFullRequest,
-    CreateOrderRequest, CreatePayRequest, PaymentProductRow, PaymentReconciler, PaymentService,
-    ProvisioningPayload, RefundOrderRequest, XorPayClient,
+    encrypt_provisioning_payload, sign_epay_params, sign_xorpay_callback,
 };
 
 // =============================================================================
@@ -265,9 +266,9 @@ async fn p0_01_delete_user_local_never_calls_remote_emby_delete_and_group_syncs_
     // Group disable MUST synchronously call Emby POST /Users/{id}/Policy for remaining member
     monitor.set_group_disabled(&grp.id, true).await.unwrap();
     let recorded = calls.lock().unwrap().clone();
-    assert!(recorded
-        .iter()
-        .any(|r| r.method == "POST" && r.path.contains("/Users/u-keep-2/Policy") && r.body.contains("\"IsDisabled\":true")));
+    assert!(recorded.iter().any(|r| r.method == "POST"
+        && r.path.contains("/Users/u-keep-2/Policy")
+        && r.body.contains("\"IsDisabled\":true")));
     assert!(
         !recorded.iter().any(|r| r.method == "DELETE"),
         "set_group_disabled must never call DELETE"
@@ -384,7 +385,11 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
             .unwrap();
     }
     let rows = monitor.list_playback_sessions(20).await.unwrap();
-    assert_eq!(rows.len(), 1, "repeated polls must NOT duplicate INSERT rows");
+    assert_eq!(
+        rows.len(),
+        1,
+        "repeated polls must NOT duplicate INSERT rows"
+    );
     assert!(rows[0].ended_at.is_none());
 
     // 2. Second IPv6 in the SAME `/64` prefix counts as 1 network -> NO alert with threshold=2
@@ -405,7 +410,10 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
         )
         .await
         .unwrap();
-    assert!(same_prefix.is_none(), "same IPv6 /64 prefix must coalesce into 1 network");
+    assert!(
+        same_prefix.is_none(),
+        "same IPv6 /64 prefix must coalesce into 1 network"
+    );
 
     // 3. Different IPv6 `/64` prefix triggers multi-IP alert at threshold=2 (2 >= 2)
     let diff_prefix = monitor
@@ -431,7 +439,10 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
     // 4. Stop session backfills `ended_at`
     assert!(monitor.stop_session_and_persist("sess-1").await.unwrap());
     let after_stop = monitor.list_playback_sessions(20).await.unwrap();
-    let s1 = after_stop.iter().find(|r| r.session_id == "sess-1").unwrap();
+    let s1 = after_stop
+        .iter()
+        .find(|r| r.session_id == "sess-1")
+        .unwrap();
     assert!(s1.ended_at.is_some());
 
     // 5. Whitelist, concurrent_stream & client_control policies
@@ -537,11 +548,13 @@ async fn p0_11_idempotent_polling_ipv6_64_risk_policies_4step_stop_and_shadow_sy
     assert_eq!(shadow.episodes_upserted, 2);
     assert!(store.has_emby_shadow_episode(95396, 1, 1).await.unwrap());
     assert!(store.has_emby_shadow_episode(95396, 1, 2).await.unwrap());
-    assert!(store
-        .get_emby_shadow_sync_state("emby_shadow_episodes")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        store
+            .get_emby_shadow_sync_state("emby_shadow_episodes")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(!calls.lock().unwrap().is_empty());
 }
 
@@ -648,7 +661,11 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
             );
         }
         if req.path.contains("/api/refund/") {
-            return (200, json!({ "status": "ok", "info": "refunded" }).to_string(), vec![]);
+            return (
+                200,
+                json!({ "status": "ok", "info": "refunded" }).to_string(),
+                vec![],
+            );
         }
         // Emby endpoints
         if req.method == "GET" && (req.path == "/Users" || req.path == "/emby/Users") {
@@ -717,7 +734,10 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     assert_eq!(created.provider_order_id, "aoid_9001");
     assert!(created.pay_url.starts_with("alipays://"));
     assert!(alipay_deeplink("https://qr.alipay.com/abc").starts_with("alipays://"));
-    assert_eq!(xclient.query_order("aoid_9001").await.unwrap().status, "paid");
+    assert_eq!(
+        xclient.query_order("aoid_9001").await.unwrap().status,
+        "paid"
+    );
     assert!(xclient.refund("aoid_9001", 1500).await.unwrap().success);
 
     // 3. PaymentService full integration with EconomyService + EmbyConfig + PaymentConfig
@@ -727,7 +747,9 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     eco.save_economy_settings(&EconomySettings::default())
         .await
         .unwrap();
-    eco.ensure_user_account("u-inviter", "inviter").await.unwrap();
+    eco.ensure_user_account("u-inviter", "inviter")
+        .await
+        .unwrap();
     eco.ensure_user_account("u-renew", "renewer").await.unwrap();
 
     let pcfg = PaymentConfig {
@@ -848,7 +870,10 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     );
     let notify_res = pay.handle_xorpay_notify(&good_xor, "sec456").await.unwrap();
     assert!(notify_res.transitioned);
-    assert!(notify_res.granted, "paid plan_new order must auto-grant Emby account");
+    assert!(
+        notify_res.granted,
+        "paid plan_new order must auto-grant Emby account"
+    );
 
     // Verify Emby user provisioned, provisioning_payload_enc wiped, events recorded
     let final_ord = pay.get_order(&new_order_id).await.unwrap().unwrap();
@@ -860,7 +885,10 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
             .await
             .unwrap();
     assert!(wiped_enc.0.is_empty());
-    let events = store.list_payment_events_by_order(&new_order_id).await.unwrap();
+    let events = store
+        .list_payment_events_by_order(&new_order_id)
+        .await
+        .unwrap();
     assert!(events.iter().any(|e| e.event_type == "grant_succeeded"));
 
     // 5b. Late-payment CAS on a closed `plan_renew` order transitions closed -> paid + auto-grants
@@ -884,7 +912,11 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
         .unwrap();
     assert_eq!(pay.expire_unpaid_orders(10).await.unwrap(), 1);
     assert_eq!(
-        pay.get_order(&late_ord.order_id).await.unwrap().unwrap().pay_status,
+        pay.get_order(&late_ord.order_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pay_status,
         "expired"
     );
     let mut late_xor = BTreeMap::new();
@@ -904,7 +936,10 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     );
     let late_res = pay.handle_xorpay_notify(&late_xor, "sec456").await.unwrap();
     assert!(late_res.transitioned);
-    assert!(late_res.late_payment, "late payment on closed order must be flagged");
+    assert!(
+        late_res.late_payment,
+        "late payment on closed order must be flagged"
+    );
     assert!(late_res.granted, "late paid renew order must auto-grant");
     let late_events = store
         .list_payment_events_by_order(&late_ord.order_id)
@@ -1004,7 +1039,11 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     let rec_sum = reconciler.run_once().await.unwrap();
     assert!(rec_sum.paid_recovered >= 1);
     assert_eq!(
-        pay.get_order(&rec_ord.order_id).await.unwrap().unwrap().pay_status,
+        pay.get_order(&rec_ord.order_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pay_status,
         "paid"
     );
 
@@ -1020,7 +1059,11 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     let csv = pay.export_reconcile_csv().await.unwrap();
     assert!(csv.starts_with('\u{feff}'), "CSV must begin with UTF-8 BOM");
     let header_line = csv.trim_start_matches('\u{feff}').lines().next().unwrap();
-    assert_eq!(header_line.split(',').count(), 17, "CSV must have 17 columns");
+    assert_eq!(
+        header_line.split(',').count(),
+        17,
+        "CSV must have 17 columns"
+    );
     assert_eq!(csv_safe_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
     assert_eq!(csv_safe_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
 }
@@ -1065,12 +1108,18 @@ async fn p0_12_economy_v2_non_destructive_seed_pbkdf2_portal_grace_worker_and_re
     let _ = eco.seed_default_shop_items().await.unwrap();
     let items = eco.list_shop_items(true).await.unwrap();
     let renew_item = items.iter().find(|i| i.id == "shop_renew_7d").unwrap();
-    assert_eq!(renew_item.cost_granules, 777, "seed_default_shop_items must NOT overwrite admin price");
+    assert_eq!(
+        renew_item.cost_granules, 777,
+        "seed_default_shop_items must NOT overwrite admin price"
+    );
 
     // 3. Check-in calendar + 5% fee user red packet + case-insensitive claim
     eco.ensure_user_account("u-alice", "alice").await.unwrap();
     eco.ensure_user_account("u-bob", "bob").await.unwrap();
-    let ci = eco.daily_checkin_detailed("u-alice", "alice").await.unwrap();
+    let ci = eco
+        .daily_checkin_detailed("u-alice", "alice")
+        .await
+        .unwrap();
     assert!(!ci.already_checked_in);
     let cal = eco.get_checkin_calendar("u-alice", 7).await.unwrap();
     assert_eq!(cal.days.len(), 7);
@@ -1078,7 +1127,11 @@ async fn p0_12_economy_v2_non_destructive_seed_pbkdf2_portal_grace_worker_and_re
     eco.admin_airdrop(&["u-alice".into()], 1000, "seed", "admin")
         .await
         .unwrap();
-    let bal_before_rp = eco.ensure_user_account("u-alice", "alice").await.unwrap().granules;
+    let bal_before_rp = eco
+        .ensure_user_account("u-alice", "alice")
+        .await
+        .unwrap()
+        .granules;
     let (rp, bal_after_rp) = eco
         .create_user_red_packet(
             "u-alice",
@@ -1157,35 +1210,61 @@ async fn p0_12_economy_v2_non_destructive_seed_pbkdf2_portal_grace_worker_and_re
     .await
     .unwrap();
 
-    let (ord_ip, _) = eco.redeem_shop_item_by_id("u-alice", "shop_temp_ip").await.unwrap();
-    let (ord_grp, _) = eco.redeem_shop_item_by_id("u-alice", "shop_trial_grp").await.unwrap();
+    let (ord_ip, _) = eco
+        .redeem_shop_item_by_id("u-alice", "shop_temp_ip")
+        .await
+        .unwrap();
+    let (ord_grp, _) = eco
+        .redeem_shop_item_by_id("u-alice", "shop_trial_grp")
+        .await
+        .unwrap();
     assert_eq!(ord_ip.status, REDEEM_STATUS_ACTIVE);
     assert_eq!(ord_grp.status, REDEEM_STATUS_ACTIVE);
-    assert_eq!(eco.ensure_user_account("u-alice", "alice").await.unwrap().ip_threshold, 2);
+    assert_eq!(
+        eco.ensure_user_account("u-alice", "alice")
+            .await
+            .unwrap()
+            .ip_threshold,
+        2
+    );
 
     // Backdate perk expiries -> run GraceWorker -> both perks auto-reverted!
-    sqlx::query("UPDATE points_redeem_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE id IN (?, ?)")
-        .bind(&ord_ip.id)
-        .bind(&ord_grp.id)
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE points_redeem_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE id IN (?, ?)",
+    )
+    .bind(&ord_ip.id)
+    .bind(&ord_grp.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
 
     // 5. GraceWorker: expired user with 0 granules -> immediately disabled on Emby + ban state written
-    eco.ensure_user_account("u-grace", "graceuser").await.unwrap();
-    eco.set_portal_password("u-grace", "MyPortalPass!9").await.unwrap();
-    let expired_ts = (Utc::now() - ChronoDuration::days(2)).to_rfc3339();
-    sqlx::query("UPDATE emby_user_accounts SET expires_at = ?, granules = 0 WHERE emby_user_id = 'u-grace'")
-        .bind(&expired_ts)
-        .execute(store.pool())
+    eco.ensure_user_account("u-grace", "graceuser")
         .await
         .unwrap();
+    eco.set_portal_password("u-grace", "MyPortalPass!9")
+        .await
+        .unwrap();
+    let expired_ts = (Utc::now() - ChronoDuration::days(2)).to_rfc3339();
+    sqlx::query(
+        "UPDATE emby_user_accounts SET expires_at = ?, granules = 0 WHERE emby_user_id = 'u-grace'",
+    )
+    .bind(&expired_ts)
+    .execute(store.pool())
+    .await
+    .unwrap();
 
     let worker = GraceWorker::new(eco.clone(), Duration::from_secs(3600));
     let summary = worker.run_now().await.unwrap();
     assert!(summary.temp_perks_reverted >= 2);
     assert!(summary.auto_banned >= 1);
-    assert_eq!(eco.ensure_user_account("u-alice", "alice").await.unwrap().ip_threshold, 0);
+    assert_eq!(
+        eco.ensure_user_account("u-alice", "alice")
+            .await
+            .unwrap()
+            .ip_threshold,
+        0
+    );
     let (rev_st,): (String,) =
         sqlx::query_as("SELECT status FROM points_redeem_orders WHERE id = ?")
             .bind(ord_ip.id)
@@ -1200,11 +1279,9 @@ async fn p0_12_economy_v2_non_destructive_seed_pbkdf2_portal_grace_worker_and_re
             .await
             .unwrap();
     assert_eq!(ban_reason, BAN_REASON_EXPIRED_GRACE);
-    assert!(calls
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.path.contains("/Users/u-grace/Policy") && r.body.contains("\"IsDisabled\":true")));
+    assert!(calls.lock().unwrap().iter().any(
+        |r| r.path.contains("/Users/u-grace/Policy") && r.body.contains("\"IsDisabled\":true")
+    ));
 
     // 6. PBKDF2 `/my` portal fallback login succeeds even when Emby returns 401 (user disabled)!
     let auth = eco
@@ -1213,18 +1290,27 @@ async fn p0_12_economy_v2_non_destructive_seed_pbkdf2_portal_grace_worker_and_re
         .unwrap();
     assert_eq!(auth.emby_user_id, "u-grace");
     assert!(auth.via_fallback);
-    assert!(eco
-        .authenticate_portal_user("graceuser", "WrongPass")
-        .await
-        .is_err());
+    assert!(
+        eco.authenticate_portal_user("graceuser", "WrongPass")
+            .await
+            .is_err()
+    );
 
     // 7. Self-unban applies `unban_buffer_days` (3 days) and re-enables user on Emby
     eco.admin_airdrop(&["u-grace".into()], 500, "topup", "admin")
         .await
         .unwrap();
-    let unban = eco.self_unban_detailed("u-grace", "graceuser").await.unwrap();
+    let unban = eco
+        .self_unban_detailed("u-grace", "graceuser")
+        .await
+        .unwrap();
     assert_eq!(unban.buffer_days, 3);
-    assert!(eco.ensure_user_account("u-grace", "graceuser").await.unwrap().enabled);
+    assert!(
+        eco.ensure_user_account("u-grace", "graceuser")
+            .await
+            .unwrap()
+            .enabled
+    );
 
     let infl = eco.inflation_stats().await.unwrap();
     assert!(infl.total_supply > 0);
@@ -1328,8 +1414,8 @@ async fn p0_09_segments_ticks_injection_complementary_backfill_and_persistent_ci
     let worker = MediaSegmentBackfillWorker::new(svc.clone());
 
     // Manual segment with end_ms = -1 MUST be rejected (never store -1)
-    assert!(svc
-        .save_manual_segment(&MediaSegmentRow {
+    assert!(
+        svc.save_manual_segment(&MediaSegmentRow {
             id: 0,
             item_id: "ep-bad".into(),
             segment_type: "credits".into(),
@@ -1352,7 +1438,8 @@ async fn p0_09_segments_ticks_injection_complementary_backfill_and_persistent_ci
             updated_at: String::new(),
         })
         .await
-        .is_err());
+        .is_err()
+    );
 
     // 1. Multi-source complementary backfill: IntroDB provides Intro + TODB provides open-ended Credits
     let meta = SegmentItemMeta {
@@ -1384,13 +1471,24 @@ async fn p0_09_segments_ticks_injection_complementary_backfill_and_persistent_ci
             "EndTicks": 80_000_000_i64
         }]
     });
-    let (resp, resolved) = svc.inject_emby_media_segments(&meta, &upstream).await.unwrap();
+    let (resp, resolved) = svc
+        .inject_emby_media_segments(&meta, &upstream)
+        .await
+        .unwrap();
     assert_eq!(resp.total_record_count, 3);
     assert_eq!(resolved.source_tag, "merged");
-    let intro = resp.items.iter().find(|i| i.segment_type == "Intro").unwrap();
+    let intro = resp
+        .items
+        .iter()
+        .find(|i| i.segment_type == "Intro")
+        .unwrap();
     assert_eq!(intro.start_ticks, 10_000 * TICKS_PER_MILLISECOND);
     assert_eq!(intro.end_ticks, 95_000 * TICKS_PER_MILLISECOND);
-    let credits = resp.items.iter().find(|i| i.segment_type == "Outro").unwrap();
+    let credits = resp
+        .items
+        .iter()
+        .find(|i| i.segment_type == "Outro")
+        .unwrap();
     assert_eq!(
         credits.end_ticks,
         (2_400_000 + SYNTHETIC_CREDITS_DURATION_MS) * TICKS_PER_MILLISECOND
@@ -1418,12 +1516,18 @@ async fn p0_09_segments_ticks_injection_complementary_backfill_and_persistent_ci
         ..meta.clone()
     };
     let miss_res = svc.fetch_episode_segments(&miss_meta).await;
-    let (saved, wrote_missing) = svc.persist_fetch_result(&miss_meta, &miss_res).await.unwrap();
+    let (saved, wrote_missing) = svc
+        .persist_fetch_result(&miss_meta, &miss_res)
+        .await
+        .unwrap();
     assert!(!saved && wrote_missing);
     let rows = store.get_media_segments("ep-miss").await.unwrap();
     assert_eq!(rows[0].status, STATUS_MISSING);
     let res_after = svc.resolve_for_item(&miss_meta, &[]).await.unwrap();
-    assert!(!res_after.needs_backfill, "fresh missing negative cache must suppress re-enqueue");
+    assert!(
+        !res_after.needs_backfill,
+        "fresh missing negative cache must suppress re-enqueue"
+    );
 
     // 3. Persistent tiered circuit breaker: 401 -> 30m auth window; transient does NOT shorten it
     let now = Utc::now();
@@ -1479,9 +1583,18 @@ async fn p0_07_hexpool_security_gateway_client_and_ws_reverse_tunnel_roundtrip()
         error_msg: String::new(),
     })
     .unwrap();
-    assert!(!resp_json.contains("pick_code"), "P0-07: ChallengeResponse must NEVER serialize pick_code");
-    assert!(validate_sign_check("0-262144", 1_000_000).is_err(), "range > 256 KiB rejected");
-    assert!(validate_sign_check("0-100", 100).is_err(), "end >= file_size rejected");
+    assert!(
+        !resp_json.contains("pick_code"),
+        "P0-07: ChallengeResponse must NEVER serialize pick_code"
+    );
+    assert!(
+        validate_sign_check("0-262144", 1_000_000).is_err(),
+        "range > 256 KiB rejected"
+    );
+    assert!(
+        validate_sign_check("0-100", 100).is_err(),
+        "end >= file_size rejected"
+    );
     assert!(validate_sha1("ZZZZ").is_err());
 
     // Callback secret MUST NOT accept webhook_api_key
@@ -1490,9 +1603,13 @@ async fn p0_07_hexpool_security_gateway_client_and_ws_reverse_tunnel_roundtrip()
         ..Default::default()
     };
     let wrong_sig = compute_webhook_signature("webhook-api-key-not-allowed", 1_700_000_000, b"{}");
-    assert!(verify_webhook_signature_at(&cfg, "1700000000", &wrong_sig, b"{}", 1_700_000_000).is_err());
+    assert!(
+        verify_webhook_signature_at(&cfg, "1700000000", &wrong_sig, b"{}", 1_700_000_000).is_err()
+    );
     let right_sig = compute_webhook_signature("real-callback-secret", 1_700_000_000, b"{}");
-    assert!(verify_webhook_signature_at(&cfg, "1700000000", &right_sig, b"{}", 1_700_000_000).is_ok());
+    assert!(
+        verify_webhook_signature_at(&cfg, "1700000000", &right_sig, b"{}", 1_700_000_000).is_ok()
+    );
 
     // 2. Mock Federation Gateway HTTP endpoints
     let (gw_url, gw_calls) = spawn_http_mock(Arc::new(|req| {
@@ -1562,7 +1679,10 @@ async fn p0_07_hexpool_security_gateway_client_and_ws_reverse_tunnel_roundtrip()
         user_disabled: false,
         updated_at: String::new(),
     };
-    let up = gw.publish_batch(&[ResourceMetadata::from(&row)]).await.unwrap();
+    let up = gw
+        .publish_batch(&[ResourceMetadata::from(&row)])
+        .await
+        .unwrap();
     assert_eq!(up.upserted, 1);
     let browsed = gw
         .browse_remote(&BrowseQuery {
@@ -1654,7 +1774,10 @@ async fn p0_07_hexpool_security_gateway_client_and_ws_reverse_tunnel_roundtrip()
             ..Default::default()
         })
         .await;
-    assert_eq!(err_resp.error_code, crate::hexpool::ERR_CODE_DEADLINE_EXCEEDED);
+    assert_eq!(
+        err_resp.error_code,
+        crate::hexpool::ERR_CODE_DEADLINE_EXCEEDED
+    );
 }
 
 // =============================================================================
@@ -1769,7 +1892,10 @@ async fn p0_17_filemanager_symlink_escape_guard_bridge_copy_and_cross_driver_sea
     .unwrap();
 
     // Path traversal & symlink escape MUST be strictly blocked
-    assert!(lfm.resolve_item_path("media", "../outside_secret/secret.txt").is_err());
+    assert!(
+        lfm.resolve_item_path("media", "../outside_secret/secret.txt")
+            .is_err()
+    );
     #[cfg(unix)]
     {
         assert!(lfm.resolve_item_path("media", "escape_link").is_err());
@@ -1836,7 +1962,10 @@ async fn p0_17_filemanager_symlink_escape_guard_bridge_copy_and_cross_driver_sea
         .unwrap();
     assert_eq!(res.bytes_copied, 15);
     assert!(!progress_events.is_empty());
-    assert_eq!(std::fs::read(root_a.join("copied.bin")).unwrap(), b"hello-bridge-15");
+    assert_eq!(
+        std::fs::read(root_a.join("copied.bin")).unwrap(),
+        b"hello-bridge-15"
+    );
 
     // Cancelled bridge copy aborts cleanly
     let cancel = TransferCancelToken::new();
@@ -2008,7 +2137,11 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     )
     .await
     .unwrap();
-    assert_eq!(token_calls.load(Ordering::SeqCst), 1, "WeCom access_token must be cached");
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        1,
+        "WeCom access_token must be cached"
+    );
 
     // Legacy `NotificationChannel::Bark` also uses POST JSON + redaction
     svc.send(
@@ -2028,22 +2161,38 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     let recorded = calls.lock().unwrap().clone();
     // Verify ZERO sensitive share links/magnets/passwords leaked across ANY channel body!
     for r in &recorded {
-        assert!(!r.body.contains("sw123abc"), "115 share link leaked to {}", r.path);
-        assert!(!r.body.contains("0123456789abcdef"), "magnet leaked to {}", r.path);
-        assert!(!r.body.contains("abcd"), "extraction code leaked to {}", r.path);
+        assert!(
+            !r.body.contains("sw123abc"),
+            "115 share link leaked to {}",
+            r.path
+        );
+        assert!(
+            !r.body.contains("0123456789abcdef"),
+            "magnet leaked to {}",
+            r.path
+        );
+        assert!(
+            !r.body.contains("abcd"),
+            "extraction code leaked to {}",
+            r.path
+        );
     }
-    assert!(recorded
-        .iter()
-        .any(|r| r.method == "POST" && r.path == "/bark-push" && r.body.contains("\"group\":\"Lux\"")));
-    assert!(recorded
-        .iter()
-        .any(|r| r.method == "POST" && r.path == "/legacy-bark" && r.body.contains("\"title\":\"Legacy\"")));
-    assert!(recorded
-        .iter()
-        .any(|r| r.method == "POST" && r.path == "/hook" && r.body.contains("\"src\":\"lux\"")));
-    assert!(recorded
-        .iter()
-        .any(|r| r.method == "POST" && r.path == "/88888/send/sctp88888tkey.send"));
+    assert!(recorded.iter().any(|r| r.method == "POST"
+        && r.path == "/bark-push"
+        && r.body.contains("\"group\":\"Lux\"")));
+    assert!(recorded.iter().any(|r| r.method == "POST"
+        && r.path == "/legacy-bark"
+        && r.body.contains("\"title\":\"Legacy\"")));
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/hook" && r.body.contains("\"src\":\"lux\""))
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/88888/send/sctp88888tkey.send")
+    );
     assert!(recorded.iter().any(|r| {
         r.method == "POST"
             && r.path.starts_with("/cgi-bin/message/send")
@@ -2064,9 +2213,13 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     .unwrap();
     let xml = format!("<xml><Encrypt><![CDATA[{enc}]]></Encrypt></xml>");
     let payload_enc = extract_wechat_work_xml_encrypt(&xml).unwrap();
-    let plain = decrypt_wechat_work_callback("cb_tok", &aes_key, &sig, "1700000123", "n42", &payload_enc)
-        .unwrap();
-    assert_eq!(plain, "<xml><MsgType>text</MsgType><Content>ping</Content></xml>");
+    let plain =
+        decrypt_wechat_work_callback("cb_tok", &aes_key, &sig, "1700000123", "n42", &payload_enc)
+            .unwrap();
+    assert_eq!(
+        plain,
+        "<xml><MsgType>text</MsgType><Content>ping</Content></xml>"
+    );
 
     // 3. ArrivalCoalescer: groups same-series episodes & degrades to batch summary over 20 titles
     let emitted = Arc::new(Mutex::new(Vec::<RichNotificationMessage>::new()));
@@ -2094,7 +2247,8 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     {
         let msgs = emitted.lock().unwrap();
         assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].content.contains("S02E01、S02E02"));
+        assert_eq!(msgs[0].title, "📺 新剧入库 · 人生切割术（+2 集）");
+        assert!(msgs[0].content.contains("S02E01–E02"));
     }
     // > 20 distinct titles -> single summary message
     let many: Vec<ArrivalItem> = (1..=25)
@@ -2172,8 +2326,12 @@ async fn wave11_economy_pbkdf2_redline_invites_checkin_conflict_shop_and_grace_s
     // - Active user (no ban, e.g. password changed on Emby) MUST be rejected
     // - Manually banned user MUST be rejected
     // - ONLY `expired_grace_exhausted` active ban is permitted
-    eco.ensure_user_account("u-active", "activeuser").await.unwrap();
-    eco.set_portal_password("u-active", "CachedPass!1").await.unwrap();
+    eco.ensure_user_account("u-active", "activeuser")
+        .await
+        .unwrap();
+    eco.set_portal_password("u-active", "CachedPass!1")
+        .await
+        .unwrap();
     assert!(
         eco.verify_portal_fallback_login("activeuser", "CachedPass!1")
             .await
@@ -2182,8 +2340,12 @@ async fn wave11_economy_pbkdf2_redline_invites_checkin_conflict_shop_and_grace_s
         "active user with changed Emby password MUST NOT authenticate via cached PBKDF2 fallback"
     );
 
-    eco.ensure_user_account("u-manban", "banneduser").await.unwrap();
-    eco.set_portal_password("u-manban", "CachedPass!2").await.unwrap();
+    eco.ensure_user_account("u-manban", "banneduser")
+        .await
+        .unwrap();
+    eco.set_portal_password("u-manban", "CachedPass!2")
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at) VALUES ('u-manban', 'banneduser', 'admin_manual', 1, 'manual ban', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
@@ -2198,8 +2360,12 @@ async fn wave11_economy_pbkdf2_redline_invites_checkin_conflict_shop_and_grace_s
         "manually banned user MUST NOT authenticate via cached PBKDF2 fallback"
     );
 
-    eco.ensure_user_account("u-graceban", "graceonly").await.unwrap();
-    eco.set_portal_password("u-graceban", "CachedPass!3").await.unwrap();
+    eco.ensure_user_account("u-graceban", "graceonly")
+        .await
+        .unwrap();
+    eco.set_portal_password("u-graceban", "CachedPass!3")
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at) VALUES ('u-graceban', 'graceonly', ?, 1, 'grace exhausted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
@@ -2319,7 +2485,10 @@ async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_
             ..Default::default()
         })
         .await;
-    assert!(disabled_err.is_err(), "payment.enabled=false MUST reject order creation");
+    assert!(
+        disabled_err.is_err(),
+        "payment.enabled=false MUST reject order creation"
+    );
 
     // 2. Enable payment (with refund_enabled=false) + Emby client for duplicate username check
     let mut pcfg = PaymentConfig {
@@ -2363,7 +2532,10 @@ async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_
                 ..Default::default()
             })
             .await;
-        assert!(res.is_err(), "reserved username '{reserved}' MUST be rejected on plan_new");
+        assert!(
+            res.is_err(),
+            "reserved username '{reserved}' MUST be rejected on plan_new"
+        );
     }
 
     // 4. `plan_new` checks Emby for duplicate existing username BEFORE creating order
@@ -2379,7 +2551,10 @@ async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_
             ..Default::default()
         })
         .await;
-    assert!(dup_emby.is_err(), "existing Emby username MUST be rejected before creating order");
+    assert!(
+        dup_emby.is_err(),
+        "existing Emby username MUST be rejected before creating order"
+    );
 
     // 5. Explicit close wipes `provisioning_payload_enc` immediately & sets status "closed" (NOT "expired")
     let valid_new = pay
@@ -2403,10 +2578,11 @@ async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_
             .unwrap();
     assert!(!enc_before.is_empty());
 
-    assert!(pay
-        .close_order_with_reason(&valid_new.summary.order_id, "admin", "manual close")
-        .await
-        .unwrap());
+    assert!(
+        pay.close_order_with_reason(&valid_new.summary.order_id, "admin", "manual close")
+            .await
+            .unwrap()
+    );
     let closed_ord = pay
         .get_order(&valid_new.summary.order_id)
         .await
@@ -2450,8 +2626,13 @@ async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_
     );
 
     pcfg.refund_enabled = true;
-    pay.configure(pcfg, Some(emby_cfg), "https://shop.example.com", b"secret-key-w11")
-        .unwrap();
+    pay.configure(
+        pcfg,
+        Some(emby_cfg),
+        "https://shop.example.com",
+        b"secret-key-w11",
+    )
+    .unwrap();
 
     // Skipping gateway (`call_gateway=false`) MUST be rejected
     assert!(
@@ -2470,7 +2651,11 @@ async fn wave11_payment_guards_reserved_names_close_wipe_revoke_status_seed_and_
             .is_err()
     );
     assert_eq!(
-        pay.get_order(&renew_ord.order_id).await.unwrap().unwrap().pay_status,
+        pay.get_order(&renew_ord.order_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pay_status,
         "paid"
     );
 
@@ -2598,7 +2783,9 @@ async fn wave11_embymonitor_threshold_progress_preservation_title_and_oldest_kic
     active2.last_seen_at = active2.started_at.clone();
     let all_alerts = monitor.record_playback_all(active2, 2).await.unwrap();
     assert!(
-        all_alerts.iter().any(|a| a.risk_type == "concurrent_stream"),
+        all_alerts
+            .iter()
+            .any(|a| a.risk_type == "concurrent_stream"),
         "concurrent_stream must fire"
     );
     assert!(
@@ -2610,15 +2797,22 @@ async fn wave11_embymonitor_threshold_progress_preservation_title_and_oldest_kic
     // (`new-sess`) must be kicked (Go `monitor.go:509-515` parity), AND the ended DB row for
     // `new-sess` MUST preserve `last_progress_percent == 25.0` (NOT 0.0)!
     assert!(
-        monitor.active_session_ids().contains(&"old-sess".to_owned()),
+        monitor
+            .active_session_ids()
+            .contains(&"old-sess".to_owned()),
         "earliest legitimate session must be preserved"
     );
     assert!(
-        !monitor.active_session_ids().contains(&"new-sess".to_owned()),
+        !monitor
+            .active_session_ids()
+            .contains(&"new-sess".to_owned()),
         "newly crowded-in excess session must be kicked"
     );
     let persisted = monitor.list_playback_sessions(10).await.unwrap();
-    let ended_new = persisted.iter().find(|r| r.session_id == "new-sess").unwrap();
+    let ended_new = persisted
+        .iter()
+        .find(|r| r.session_id == "new-sess")
+        .unwrap();
     assert!(ended_new.ended_at.is_some());
     assert!(
         (ended_new.last_progress_percent - 25.0).abs() < 0.01,
@@ -2719,9 +2913,18 @@ async fn wave11_filemanager_prefix_stripping_and_insecure_tls() {
     );
     let fm = FileManagerService::new(registry, db.store());
 
-    assert_eq!(crate::filemanager::normalize_storage_id("storage:openlist_1"), "openlist_1");
-    assert_eq!(crate::filemanager::normalize_storage_id("plugin:openlist_1"), "openlist_1");
-    assert_eq!(crate::filemanager::normalize_storage_id("STORAGE:PLUGIN:openlist_1"), "openlist_1");
+    assert_eq!(
+        crate::filemanager::normalize_storage_id("storage:openlist_1"),
+        "openlist_1"
+    );
+    assert_eq!(
+        crate::filemanager::normalize_storage_id("plugin:openlist_1"),
+        "openlist_1"
+    );
+    assert_eq!(
+        crate::filemanager::normalize_storage_id("STORAGE:PLUGIN:openlist_1"),
+        "openlist_1"
+    );
 
     // Listing via `storage:` and `plugin:` prefixes resolves cleanly!
     let list_storage = fm.list("storage:openlist_1", "/").await.unwrap();
@@ -2832,7 +3035,10 @@ async fn wave11_mediasegments_emby_hot_reload_and_manual_recheck_preserves_rows_
     assert!(svc.manual_recheck(&meta).await.is_err());
     let preserved = store.get_media_segments("ep-keep-1").await.unwrap();
     assert_eq!(preserved.len(), 1);
-    assert_eq!((preserved[0].start_ms, preserved[0].end_ms), (5_000, 65_000));
+    assert_eq!(
+        (preserved[0].start_ms, preserved[0].end_ms),
+        (5_000, 65_000)
+    );
 
     // When upstream recovers (200), manual_recheck atomically replaces rows with fresh upstream data!
     upstream_fail.store(0, Ordering::SeqCst);
@@ -2859,7 +3065,10 @@ async fn wave11_hexpool_ws_connected_and_emby_client_jellyfin_primary_image_tag(
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         // Wait briefly for client to set ws_connected = true
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(hp_obs.ws_connected(), "ws_connected() must be true while tunnel is connected");
+        assert!(
+            hp_obs.ws_connected(),
+            "ws_connected() must be true while tunnel is connected"
+        );
         // Verify ping/pong responsiveness alongside a spawned challenge_req
         let chal = serde_json::to_string(&WsMessage {
             msg_type: WS_TYPE_CHALLENGE_REQ.into(),
@@ -2902,7 +3111,10 @@ async fn wave11_hexpool_ws_connected_and_emby_client_jellyfin_primary_image_tag(
     let (_tx, mut rx) = watch::channel(false);
     let _ = tunnel.run_once(&mut rx).await;
     server_task.await.unwrap();
-    assert!(!hp.ws_connected(), "ws_connected() must reset to false after disconnect");
+    assert!(
+        !hp.ws_connected(),
+        "ws_connected() must reset to false after disconnect"
+    );
 
     // 2. EmbyHttpClient Jellyfin-compatible path joining, X-Emby-Token header, PrimaryImageTag
     assert_eq!(

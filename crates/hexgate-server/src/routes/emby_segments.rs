@@ -72,10 +72,8 @@ static NEXT_PREHEAT_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new()
 static SELF_HEAL_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
 static WEBHOOK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
 static ARRIVAL_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-static RISK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 const ARRIVAL_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
-const RISK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
 const PLAYBACK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(7200);
 const NEXT_PREHEAT_DEDUPE_TTL: Duration = Duration::from_secs(600);
 const SELF_HEAL_DEDUPE_TTL: Duration = Duration::from_secs(30);
@@ -148,10 +146,6 @@ fn webhook_notify_dedupe() -> &'static Mutex<HashMap<String, (String, Instant)>>
 
 fn arrival_notify_dedupe() -> &'static Mutex<HashMap<String, Instant>> {
     ARRIVAL_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn risk_notify_dedupe() -> &'static Mutex<HashMap<String, Instant>> {
-    RISK_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -394,76 +388,101 @@ fn effective_risk_action_label(cfg: &HexgateConfig, risk_type: &str) -> &'static
     }
 }
 
-fn should_send_risk_notification(dedupe_key: &str) -> bool {
-    if dedupe_key.is_empty() {
-        return true;
+fn risk_type_zh_label(risk_type: &str) -> &str {
+    match risk_type.trim().to_ascii_lowercase().as_str() {
+        "concurrent_ip" | "multi_ip" | "ip_limit" => "多 IP 并发",
+        "concurrent_stream" | "concurrent_streams" | "stream_limit" => "并发流超限",
+        "client_control" | "client_blocked" => "客户端受限",
+        "multi_device" | "device_limit" => "多设备并发",
+        "speed_limit" => "带宽限速告警",
+        "ban" | "auto_ban" => "封禁触发",
+        other if !other.is_empty() => risk_type.trim(),
+        _ => "风险异常",
     }
-    let now = Instant::now();
-    let mut guard = risk_notify_dedupe().lock();
-    guard.retain(|_, exp| *exp > now);
-    if guard.get(dedupe_key).is_some_and(|exp| *exp > now) {
-        return false;
+}
+
+fn risk_action_zh_label(action: &str) -> &str {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "audit" | "log" => "仅审计记录",
+        "warn" | "notify" => "发送警告",
+        "stop" | "stop_session" | "kick" => "中止播放会话",
+        "disable" | "disable_user" | "ban" => "停用账号",
+        other if !other.is_empty() => action.trim(),
+        _ => "仅审计记录",
     }
-    if guard.len() >= MAX_NOTIFY_DEDUPE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(dedupe_key.to_owned(), now + RISK_NOTIFY_DEDUPE_TTL);
-    true
 }
 
 /// Dispatch a rich risk alert notification via `NotificationService::send_rich_notification`,
-/// honoring `is_notification_event_enabled` and avoiding duplicate risk action execution
-/// (`EmbyMonitorService::record_playback_all` already executes the configured Go action once).
-async fn notify_risk_alert(state: &AppState, session: &ActivePlaybackSession, alert: &RiskAlert) {
+/// sharing a single 300-second throttle key (`emby_risk:{user_id}:{risk_type}`) across both
+/// webhook and session-poller paths so the same risk event never fires twice.
+pub(crate) async fn notify_emby_risk_alert(
+    state: &AppState,
+    session: Option<&ActivePlaybackSession>,
+    alert: &RiskAlert,
+) {
     let cfg = state.config.read().clone();
     if !cfg.emby_monitor.enabled || !is_notification_event_enabled(&cfg.notification, "risk") {
         return;
     }
     let dedupe_key = format!("emby_risk:{}:{}", alert.user_id, alert.risk_type);
-    if !should_send_risk_notification(&dedupe_key) {
+    if state
+        .services
+        .notifications
+        .should_suppress(&dedupe_key, 300)
+    {
         return;
     }
 
-    let action = effective_risk_action_label(&cfg, &alert.risk_type);
+    let action = risk_action_zh_label(effective_risk_action_label(&cfg, &alert.risk_type));
+    let risk_label = risk_type_zh_label(&alert.risk_type);
     let user_label = if !alert.user_name.trim().is_empty() {
         alert.user_name.trim()
     } else {
         alert.user_id.trim()
     };
     let mut lines = vec![
-        format!("策略：{}", action),
+        format!("类型：{risk_label}"),
+        format!("策略：{action}"),
         format!("详情：{}", alert.detail),
     ];
-    if !session.item_name.trim().is_empty() {
-        lines.push(format!("媒体：{}", session.item_name.trim()));
-    }
-    let device_parts: Vec<&str> = [session.client_name.trim(), session.device_name.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !device_parts.is_empty() {
-        lines.push(format!("设备：{}", device_parts.join(" / ")));
-    }
-    if !session.client_ip.trim().is_empty() {
-        lines.push(format!("IP：{}", session.client_ip.trim()));
+    if let Some(session) = session {
+        if !session.item_name.trim().is_empty() {
+            lines.push(format!("媒体：{}", session.item_name.trim()));
+        }
+        let device_parts: Vec<&str> = [session.client_name.trim(), session.device_name.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !device_parts.is_empty() {
+            lines.push(format!("设备：{}", device_parts.join(" / ")));
+        }
+        if !session.client_ip.trim().is_empty() {
+            lines.push(format!("IP：{}", session.client_ip.trim()));
+        }
     }
 
-    let mut payload = RichNotificationPayload::new(
-        format!("Emby 风控告警：{user_label} ({})", alert.risk_type),
-        lines.join("\n"),
-    )
-    .with_event_type("risk");
+    let mut payload =
+        RichNotificationPayload::new(format!("🛡️ Emby 风控告警 · {user_label}"), lines.join("\n"))
+            .with_event_type("risk");
 
-    if !session.item_id.trim().is_empty()
+    if let Some(session) = session
+        && !session.item_id.trim().is_empty()
         && let Some(poster) = emby_poster_proxy_public_url(&cfg, &session.item_id)
     {
         payload = payload.with_image_url(poster);
+    }
+    if let Some(base) = hexgate_public_base_url(&cfg) {
+        payload = payload.with_detail_url(base);
     }
 
     let notifications = state.services.notifications.clone();
     tokio::spawn(async move {
         let _ = notifications.send_rich_notification(&payload).await;
     });
+}
+
+async fn notify_risk_alert(state: &AppState, session: &ActivePlaybackSession, alert: &RiskAlert) {
+    notify_emby_risk_alert(state, Some(session), alert).await;
 }
 
 /// Backward-compatible Emby `/Sessions` single-pass poller (delegates to Stage 2E `EmbyMonitorService`).
@@ -714,7 +733,7 @@ fn extract_management_port(listen_addr: &str) -> u16 {
     2084
 }
 
-fn hexgate_public_base_url(cfg: &HexgateConfig) -> Option<String> {
+pub(crate) fn hexgate_public_base_url(cfg: &HexgateConfig) -> Option<String> {
     let raw = if !cfg.system.public_host.trim().is_empty() {
         cfg.system.public_host.trim()
     } else {
@@ -2784,7 +2803,27 @@ async fn emby_webhook_event(
             };
             format!("playback|{user_key}|{item_key}|{session_id}|{device_name}")
         };
-        if should_send_webhook_notification(&notify_event_name, &dedupe_key) {
+        let cross_path_suppressed = if is_library_new_event(&notify_event_name) {
+            let cross_title = if !series_name.is_empty() {
+                series_name.as_str()
+            } else {
+                item_name.as_str()
+            };
+            let cross_ep = if season_number > 0 && episode_number > 0 {
+                format!("S{season_number:02}E{episode_number:02}")
+            } else if episode_number > 0 {
+                format!("E{episode_number:02}")
+            } else {
+                String::new()
+            };
+            hexgate_services::normalize_arrival_dedupe_key(cross_title, &cross_ep)
+                .is_some_and(|key| state.services.notifications.should_suppress(&key, 180))
+        } else {
+            false
+        };
+        if !cross_path_suppressed
+            && should_send_webhook_notification(&notify_event_name, &dedupe_key)
+        {
             let mut media_title = if !series_name.is_empty()
                 && (season_number > 0 || episode_number > 0 || !item_name.is_empty())
             {
@@ -2823,17 +2862,17 @@ async fn emby_webhook_event(
             let (title, content) = match notify_event_name.as_str() {
                 "playback.start" | "playback.pause" | "playback.resume" | "playback.unpause"
                 | "playback.stop" => {
-                    let action_zh = match notify_event_name.as_str() {
-                        "playback.start" => "开始播放",
-                        "playback.pause" => "暂停播放",
-                        "playback.resume" | "playback.unpause" => "恢复播放",
-                        "playback.stop" => "停止播放",
-                        _ => "播放",
+                    let (icon, action_zh) = match notify_event_name.as_str() {
+                        "playback.start" => ("▶️", "开始播放"),
+                        "playback.pause" => ("⏸️", "暂停播放"),
+                        "playback.resume" | "playback.unpause" => ("▶️", "恢复播放"),
+                        "playback.stop" => ("⏹️", "停止播放"),
+                        _ => ("▶️", "播放"),
                     };
                     let t = if !who.is_empty() {
-                        format!("{who} {action_zh} {media_title}")
+                        format!("{icon} {who} {action_zh} · {media_title}")
                     } else {
-                        format!("Emby {action_zh}：{media_title}")
+                        format!("{icon} Emby {action_zh} · {media_title}")
                     };
                     let mut lines = Vec::new();
                     if runtime_ticks > 0 || position_ticks > 0 {
@@ -2864,34 +2903,54 @@ async fn emby_webhook_event(
                         || (!series_name.is_empty() && episode_number > 0);
                     let is_movie = item_type.eq_ignore_ascii_case("movie");
                     let t = if is_ep {
-                        format!("新剧集入库：{media_title}")
+                        let show = if !series_name.trim().is_empty() {
+                            series_name.trim()
+                        } else {
+                            media_title.as_str()
+                        };
+                        format!("📺 新剧入库 · {show}")
                     } else if is_movie {
-                        format!("新电影入库：{media_title}")
+                        format!("🎬 新片入库 · {media_title}")
                     } else {
-                        format!("Emby 新媒体入库：{media_title}")
+                        format!("✨ 媒体入库 · {media_title}")
                     };
                     let mut lines = Vec::new();
                     if is_ep {
-                        lines.push(format!("剧集：{series_name}"));
                         if season_number > 0 || episode_number > 0 {
-                            let ep_label = if !item_name.is_empty() && item_name != series_name {
-                                format!("S{season_number:02}E{episode_number:02} · {item_name}")
+                            let ep_zh = if season_number == 0 {
+                                format!("特别篇 第{episode_number}集（S00E{episode_number:02}）")
                             } else {
-                                format!("S{season_number:02}E{episode_number:02}")
+                                format!(
+                                    "第{season_number}季 第{episode_number}集（S{season_number:02}E{episode_number:02}）"
+                                )
                             };
-                            lines.push(format!("分集：{ep_label}"));
+                            if !item_name.trim().is_empty()
+                                && item_name.trim() != series_name.trim()
+                            {
+                                lines.push(format!("{ep_zh} · {}", item_name.trim()));
+                            } else {
+                                lines.push(ep_zh);
+                            }
+                        } else if !item_name.trim().is_empty() {
+                            lines.push(item_name.trim().to_owned());
                         }
-                    } else if !item_type.is_empty() {
-                        lines.push(format!("类型：{item_type}"));
+                    }
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if is_ep {
+                        meta_parts.push("剧集".into());
+                    } else if is_movie {
+                        meta_parts.push("电影".into());
+                    } else if !item_type.trim().is_empty() {
+                        meta_parts.push(item_type.trim().to_owned());
                     }
                     if production_year > 0 {
-                        lines.push(format!("年份：{production_year}"));
+                        meta_parts.push(production_year.to_string());
+                    }
+                    if !meta_parts.is_empty() {
+                        lines.push(meta_parts.join(" · "));
                     }
                     if !overview.is_empty() {
                         lines.push(format!("简介：{}", truncate_overview(&overview, 160)));
-                    }
-                    if !hexgate_notify_path.is_empty() {
-                        lines.push(format!("路径：{hexgate_notify_path}"));
                     }
                     if lines.is_empty() {
                         lines.push(format!("新媒体已入库：{media_title}"));
@@ -2903,10 +2962,10 @@ async fn emby_webhook_event(
                     if !hexgate_notify_path.is_empty() {
                         lines.push(format!("路径：{hexgate_notify_path}"));
                     }
-                    (format!("Emby 媒体删除：{media_title}"), lines.join("\n"))
+                    (format!("🗑️ 媒体已移除 · {media_title}"), lines.join("\n"))
                 }
                 other => (
-                    format!("Emby 事件 ({other})：{media_title}"),
+                    format!("🔔 Emby 事件 ({other}) · {media_title}"),
                     format!("用户：{who}\n媒体：{media_title}"),
                 ),
             };
@@ -2924,6 +2983,9 @@ async fn emby_webhook_event(
                 RichNotificationPayload::new(title, content).with_event_type(notify_event_type);
             if let Some(img) = poster_url {
                 rich_payload = rich_payload.with_image_url(img);
+            }
+            if let Some(base) = hexgate_public_base_url(&cfg_snapshot) {
+                rich_payload = rich_payload.with_detail_url(base);
             }
 
             let notifications = state.services.notifications.clone();
@@ -8783,18 +8845,17 @@ mod tests {
         }
         assert_eq!(captured.lock().len(), 1);
         let msg1 = captured.lock()[0].clone();
-        assert!(
-            msg1["title"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Severance S01E01"),
+        assert_eq!(
+            msg1["title"].as_str().unwrap_or(""),
+            "📺 新剧入库 · Severance",
             "unexpected arrival title: {msg1}"
         );
         assert!(
-            msg1["content"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Good News About Hell"),
+            msg1["content"].as_str().unwrap_or("").contains("S01E01")
+                && msg1["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Good News About Hell"),
             "unexpected arrival content: {msg1}"
         );
         assert_eq!(

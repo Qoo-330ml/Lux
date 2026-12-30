@@ -1159,10 +1159,10 @@ async fn fill_missing_skips_complete_movie_without_scraper_request()
     assert_eq!(metadata_payload["libraryName"], "Movies");
     assert_eq!(
         metadata_payload["title"],
-        "Complete Movie（2024）元数据已更新"
+        "🏷️ 元数据已更新 · Complete Movie（2024）"
     );
     assert!(metadata_payload["content"].as_str().is_some_and(|content| {
-        content.contains("模式：补全缺失") && content.contains("媒体：电影 · 2024")
+        content.contains("补全缺失") && content.contains("电影 · 2024")
     }));
 
     tmdb_server.abort();

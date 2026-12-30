@@ -41,23 +41,23 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Local, Timelike, Utc};
 use dashmap::DashMap;
 use hexgate_core::{
-    normalize_cloud_path, CookiesConfig, CronSchedule, DownloaderPathMapping, HexError,
+    CookiesConfig, CronSchedule, DEFAULT_TRANSFER_INBOX_DIR, DownloaderPathMapping, HexError,
     HexgateConfig, OrganizerTaskConfig, PluginInstanceConfig, PtCookieSyncConfig, Result,
     StorageDriver, StrmConfig, StrmTaskConfig, SubscriptionConfig, UploadTaskConfig, VfsFile,
-    VfsKind, DEFAULT_TRANSFER_INBOX_DIR,
+    VfsKind, normalize_cloud_path,
 };
 use hexgate_db::{
-    binding_scope_for_strm_task, parse_compat_timestamp, MediaItemRow, MediaPipelineJobRow,
-    MediaSeasonRow, OrganizerRecordRow, PendingDeletionRow, RemoteFileCacheRow,
-    ResourceCandidateRow, ShareTransferSnapshotRow, SubscriptionActivityRow, SubscriptionRow,
-    SubscriptionWantedItemRow,
+    MediaItemRow, MediaPipelineJobRow, MediaSeasonRow, OrganizerRecordRow, PendingDeletionRow,
+    RemoteFileCacheRow, ResourceCandidateRow, ShareTransferSnapshotRow, SubscriptionActivityRow,
+    SubscriptionRow, SubscriptionWantedItemRow, binding_scope_for_strm_task,
+    parse_compat_timestamp,
 };
 use hexgate_organizer::{
-    normalized_media_type, plan_direct_targets, DirectTargetInput, LocalOrganizer,
-    LocalOrganizerOptions, LockedMediaContext, MediaHint, MediaIdentityMode, MediaOrigin,
-    OrganizeRunOptions, OrganizerEngine, TmdbClient, MEDIA_ERROR_CONTEXT_INVALID,
-    MEDIA_ERROR_EPISODE_PARSE, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING,
-    MEDIA_ERROR_TMDB_CONFLICT, MEDIA_ERROR_TYPE_CONFLICT,
+    DirectTargetInput, LocalOrganizer, LocalOrganizerOptions, LockedMediaContext,
+    MEDIA_ERROR_CONTEXT_INVALID, MEDIA_ERROR_EPISODE_PARSE, MEDIA_ERROR_IDENTITY,
+    MEDIA_ERROR_SNAPSHOT_MISSING, MEDIA_ERROR_TMDB_CONFLICT, MEDIA_ERROR_TYPE_CONFLICT, MediaHint,
+    MediaIdentityMode, MediaOrigin, OrganizeRunOptions, OrganizerEngine, TmdbClient,
+    normalized_media_type, plan_direct_targets,
 };
 use hexgate_p115::{
     Driver115, GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupReport,
@@ -65,44 +65,39 @@ use hexgate_p115::{
 };
 use hexgate_services::notification::build_coalesced_arrival_messages;
 use hexgate_services::{
-    cookiesync, normalize_storage_id, ArrivalCoalescer, ArrivalItem, BackfillRunOutcome,
-    BrowseQuery, HexPoolGatewayClient, HexPoolScanReport, HexPoolStmCandidate,
-    HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
-    MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage,
+    ArrivalCoalescer, ArrivalItem, BackfillRunOutcome, BrowseQuery, HexPoolGatewayClient,
+    HexPoolScanReport, HexPoolStmCandidate, HexPoolTunnelClient, HexPoolTunnelEventHook,
+    HexPoolTunnelStatusHook, MediaSegmentBackfillWorker, NotificationMessage,
+    RichNotificationMessage, cookiesync, normalize_storage_id,
 };
 use hexgate_sources::pt::PtRssFeedItem;
 use hexgate_sources::{
-    dian115_scheduled_actions, ptcatalog::DRIVER_CUSTOM_SCRIPT,
-    AddTorrentOptions, DownloaderClient, PtSource, PtSourceConfig, ResourceSource,
-    SearchQuery, SourceActionResponse, SourceItem,
+    AddTorrentOptions, DownloaderClient, PtSource, PtSourceConfig, ResourceSource, SearchQuery,
+    SourceActionResponse, SourceItem, dian115_scheduled_actions, ptcatalog::DRIVER_CUSTOM_SCRIPT,
 };
 use hexgate_strm::{
-    resolve_effective_task_for_driver, resolve_strm_output_path,
-    scoped_baseline_task_key_for_task, AccountSyncTarget, EmbyStrmWatcher, EmbyStrmWatcherConfig,
-    StrmRunOptions, StrmRunReport,
+    AccountSyncTarget, EmbyStrmWatcher, EmbyStrmWatcherConfig, StrmRunOptions, StrmRunReport,
+    resolve_effective_task_for_driver, resolve_strm_output_path, scoped_baseline_task_key_for_task,
 };
-use hexgate_subscription::orchestrator::{
-    TrialTorrentSubmitResult, DEFAULT_STUCK_DELIVERY_MINS,
-};
+use hexgate_subscription::orchestrator::{DEFAULT_STUCK_DELIVERY_MINS, TrialTorrentSubmitResult};
 use hexgate_subscription::{
-    effective_delivery_order, extract_115_share_code, format_part_list_label,
-    has_active_part_followup_window, has_part_num, is_locked_dian115_reference, load_rule_set_by_id,
-    load_wanted_selection_state, merge_unique_parts, normalize_title, parse_candidate,
-    resolution_rank, rule_upgrade_cutoff_reached, save_wanted_selection_state,
-    schedule_next_search_at, source_tier_rank, sync_schedule_obligations, target_met,
     CandidateIdentityInput, CandidateInput, LandingCheckResult, MediaIdentityMeta, OfflinePoller,
     OfflineTaskState, OfflineTaskStatus, PartFollowupOptions, PartFollowupPlan, PinnedShareWatcher,
     PipelineJobInspection, PostDeliveryOrchestrator, PtDeliveryBackend, PtStageUploadOutcome,
     PtStageUploadRequest, PtTorrentFile, PtTorrentStatus, QualityPreference, ShareCacheManager,
     ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
     ShareTransferOutcome, ShareTransferRequest, SmartPolicy, WashCleanupBackend,
-    WashDeletionRequest,
+    WashDeletionRequest, effective_delivery_order, extract_115_share_code, format_part_list_label,
+    has_active_part_followup_window, has_part_num, is_locked_dian115_reference,
+    load_rule_set_by_id, load_wanted_selection_state, merge_unique_parts, normalize_title,
+    parse_candidate, resolution_rank, rule_upgrade_cutoff_reached, save_wanted_selection_state,
+    schedule_next_search_at, source_tier_rank, sync_schedule_obligations, target_met,
 };
 use hexgate_upload::{
     TaskKind, UploadRunOptions, UploadWatcherConfig, UploadWatcherController, WatchTriggerBatch,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -324,9 +319,7 @@ impl ServerSchedulerBridge {
 /// Load persisted `PtRssAutofillConfig` from synchronous contexts such as `SchedulerBridge::list_jobs`
 /// without blocking Tokio core worker threads. Reads the hot in-memory `pt_rss_config_cache`
 /// populated during `AppState::initialize` / config saves, falling back to config defaults.
-fn load_pt_rss_config_sync(
-    state: &AppState,
-) -> crate::routes::hexpool_pt_mcp::PtRssAutofillConfig {
+fn load_pt_rss_config_sync(state: &AppState) -> crate::routes::hexpool_pt_mcp::PtRssAutofillConfig {
     if let Some(cached) = state.pt_rss_config_cache.read().clone() {
         return cached;
     }
@@ -354,7 +347,9 @@ impl SchedulerBridge for ServerSchedulerBridge {
         );
         let feed_poll_cron = format!(
             "@every {}m",
-            cfg.subscription.effective_feed_poll_interval_minutes().max(1)
+            cfg.subscription
+                .effective_feed_poll_interval_minutes()
+                .max(1)
         );
         let sub_enabled =
             cfg.subscription.enabled && cfg.subscription.effective_scheduler_enabled();
@@ -379,12 +374,8 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 .map(|c| c.effective_cookiecloud_interval_min())
                 .unwrap_or(60)
         );
-        let delayed_enabled =
-            cfg.emby.delayed_delete_enabled || cfg.emby.delete_remote_115_enabled;
-        let hexpool_cron = format!(
-            "@every {}m",
-            cfg.hexpool.effective_auto_sync_interval_min()
-        );
+        let delayed_enabled = cfg.emby.delayed_delete_enabled || cfg.emby.delete_remote_115_enabled;
+        let hexpool_cron = format!("@every {}m", cfg.hexpool.effective_auto_sync_interval_min());
         let hexpool_enabled = cfg.hexpool.enabled
             && (cfg.hexpool.auto_sync
                 || cfg.hexpool.publish_enabled
@@ -643,8 +634,7 @@ impl SchedulerBridge for ServerSchedulerBridge {
                 }
                 "115_signin" => {
                     let _guard = registry.begin("115_signin");
-                    let (attempted, succeeded, failed) =
-                        run_115_sign_in_inner(&state, true).await;
+                    let (attempted, succeeded, failed) = run_115_sign_in_inner(&state, true).await;
                     Ok(json!({
                         "ok": true,
                         "id": "115_signin",
@@ -747,9 +737,8 @@ impl SchedulerBridge for ServerSchedulerBridge {
                     let mut results = Vec::new();
                     for spec in specs {
                         let _guard = registry.begin(&spec.job_id);
-                        results.push(
-                            run_plugin_scheduled_job(&state, &spec, "manual", false).await,
-                        );
+                        results
+                            .push(run_plugin_scheduled_job(&state, &spec, "manual", false).await);
                     }
                     Ok(json!({
                         "ok": true,
@@ -801,8 +790,7 @@ impl SchedulerBridge for ServerSchedulerBridge {
                                 ))
                             })?;
                         let _guard = registry.begin(&spec.job_id);
-                        let result =
-                            run_plugin_scheduled_job(&state, &spec, "manual", false).await;
+                        let result = run_plugin_scheduled_job(&state, &spec, "manual", false).await;
                         return Ok(json!({
                             "ok": true,
                             "id": spec.job_id,
@@ -962,16 +950,8 @@ impl SchedulerHandle {
         self.cancel();
         self.arrival_coalescer.flush_now();
 
-        let upload_w = self
-            .upload_watcher
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        let emby_w = self
-            .emby_watcher
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let upload_w = self.upload_watcher.lock().ok().and_then(|mut g| g.take());
+        let emby_w = self.emby_watcher.lock().ok().and_then(|mut g| g.take());
         let handles: Vec<JoinHandle<()>> = self
             .tasks
             .lock()
@@ -1040,8 +1020,7 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
     // Mark live service loops active synchronously before spawning so status endpoints never race on boot;
     // Emby monitor reflects `emby_monitor.enabled && emby_configured` (P2-10), while each worker owns a
     // `RunningFlagGuard` that resets its flag to `false` on shutdown.
-    let initial_monitor_running =
-        emby_monitor_should_run_with_state(&state, &state.config.read());
+    let initial_monitor_running = emby_monitor_should_run_with_state(&state, &state.config.read());
     state.services.monitor.set_running(initial_monitor_running);
     state.grace_worker.set_running(true);
     state.payment_reconciler.set_running(true);
@@ -1099,7 +1078,9 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
         let rx = combined_cancel_rx.clone();
         let coalescer = arrival_coalescer.clone();
         let reg = job_registry.clone();
-        tasks.push(tokio::spawn(run_cron_scheduler_loop(st, rx, coalescer, reg)));
+        tasks.push(tokio::spawn(run_cron_scheduler_loop(
+            st, rx, coalescer, reg,
+        )));
     }
 
     // 3. Startup recovery + MediaPipelineJob P0-16 4-stage consumer loop.
@@ -1122,7 +1103,9 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
         let st = state.clone();
         let rx = combined_cancel_rx.clone();
         let reg = job_registry.clone();
-        tasks.push(tokio::spawn(run_subscription_and_delivery_loop(st, rx, reg)));
+        tasks.push(tokio::spawn(run_subscription_and_delivery_loop(
+            st, rx, reg,
+        )));
     }
 
     // 5b. Hourly TMDB metadata refresh worker for due subscriptions (26th worker, P1-19).
@@ -1130,7 +1113,9 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
         let st = state.clone();
         let rx = combined_cancel_rx.clone();
         let reg = job_registry.clone();
-        tasks.push(tokio::spawn(run_subscription_metadata_refresh_loop(st, rx, reg)));
+        tasks.push(tokio::spawn(run_subscription_metadata_refresh_loop(
+            st, rx, reg,
+        )));
     }
 
     // 6. Emby Monitor + MediaSegmentBackfillWorker + CoPlay/Sticky/Coupon/Delayed-Deletion Maintenance loop.
@@ -1175,8 +1160,8 @@ pub fn spawn_background_scheduler(state: AppState) -> SchedulerHandle {
 
 fn build_arrival_coalescer(state: AppState) -> ArrivalCoalescer {
     ArrivalCoalescer::new(
-        Duration::from_secs(5),
         Duration::from_secs(15),
+        Duration::from_secs(60),
         move |rich: RichNotificationMessage| {
             let st = state.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1188,35 +1173,53 @@ fn build_arrival_coalescer(state: AppState) -> ArrivalCoalescer {
     )
 }
 
+fn record_arrival_cross_path_dedupe(state: &AppState, items: &[ArrivalItem]) {
+    for item in items {
+        if let Some(key) =
+            hexgate_services::normalize_arrival_dedupe_key(&item.title, &item.episode)
+        {
+            let _ = state.services.notifications.should_suppress(&key, 180);
+        }
+    }
+}
+
 async fn deliver_rich_notification(
     state: &AppState,
     event_name: Option<&str>,
     rich: &RichNotificationMessage,
 ) {
-    let (go_cfg, rust_channels_enabled) = {
+    let (go_cfg, rust_channels_enabled, fallback_link) = {
         let cfg = state.config.read();
         (
             cfg.notification.clone(),
             cfg.notifications.enabled && cfg.notifications.channels.iter().any(|c| c.enabled),
+            default_arrival_link(&cfg),
         )
+    };
+    let effective_rich = if rich.link.trim().is_empty() && !fallback_link.is_empty() {
+        let mut cloned = rich.clone();
+        cloned.link = fallback_link;
+        std::borrow::Cow::Owned(cloned)
+    } else {
+        std::borrow::Cow::Borrowed(rich)
     };
     if go_cfg.enabled
         && let Err(e) = state
             .services
             .notifications
-            .send_go_config(&go_cfg, event_name, rich)
+            .send_go_config(&go_cfg, event_name, effective_rich.as_ref())
             .await
     {
         warn!(error = %e, "failed to send Go rich notification");
     }
     if rust_channels_enabled {
         let msg = NotificationMessage {
-            title: rich.title.clone(),
-            body: rich.content.clone(),
+            title: effective_rich.title.clone(),
+            body: effective_rich.content.clone(),
             throttle_key: None,
             throttle_secs: 0,
         };
-        let _ = state.notify_configured_channels(&msg).await;
+        let _ = state.notify_rust_channels_only(&msg).await;
     }
 }
 
@@ -1388,7 +1391,11 @@ impl CronFireTracker {
 
 fn is_generic_115_driver_alias(raw: &str) -> bool {
     let s = raw.trim().to_ascii_lowercase();
-    s.is_empty() || matches!(s.as_str(), "115" | "p115" | "dual115" | "115open" | "default")
+    s.is_empty()
+        || matches!(
+            s.as_str(),
+            "115" | "p115" | "dual115" | "115open" | "default"
+        )
 }
 
 fn resolve_plugin_storage_driver(
@@ -1458,10 +1465,12 @@ fn resolve_storage_driver(
             return None;
         }
     }
-    state
-        .drivers
-        .default_115()
-        .or_else(|| state.pool115.primary_driver().map(|d| d as Arc<dyn StorageDriver>))
+    state.drivers.default_115().or_else(|| {
+        state
+            .pool115
+            .primary_driver()
+            .map(|d| d as Arc<dyn StorageDriver>)
+    })
 }
 
 fn upload_task_cron_expr(task: &UploadTaskConfig) -> Option<&str> {
@@ -1809,18 +1818,21 @@ pub(crate) async fn execute_scheduled_strm_task(
             "STRM task #{idx} remote path is empty"
         )));
     }
-    let driver = resolve_storage_driver(state, &task.storage_name, &task.storage_type).ok_or_else(
-        || {
+    let driver =
+        resolve_storage_driver(state, &task.storage_name, &task.storage_type).ok_or_else(|| {
             HexError::NotFound(format!(
                 "storage driver unavailable ({}/{})",
                 task.storage_name, task.storage_type
             ))
-        },
-    )?;
+        })?;
     let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
 
     let scope = binding_scope_for_strm_task(idx);
-    let scoped_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
+    let scoped_gen = state
+        .store
+        .get_binding_generation(&scope)
+        .await
+        .unwrap_or(0);
     let effective_gen = state.strm.resolve_binding_generation(scoped_gen).await;
     let (eff_system_host, eff_playback_port) = {
         let cfg = state.config.read();
@@ -2068,16 +2080,17 @@ fn spawn_scheduled_organizer_task_inner(
     } else {
         task.name.clone()
     };
-    let handle = match state
-        .runtime_tasks
-        .start(&task_id, TaskKind::Organize, &display_name, Some(idx))
-    {
-        Ok(h) => h,
-        Err(_) => {
-            debug!(task_id = %task_id, "skipping scheduled organizer task: already running");
-            return false;
-        }
-    };
+    let handle =
+        match state
+            .runtime_tasks
+            .start(&task_id, TaskKind::Organize, &display_name, Some(idx))
+        {
+            Ok(h) => h,
+            Err(_) => {
+                debug!(task_id = %task_id, "skipping scheduled organizer task: already running");
+                return false;
+            }
+        };
 
     tokio::spawn(async move {
         let _reg_guard = registry.as_ref().map(|r| r.begin(&reg_id));
@@ -2141,36 +2154,49 @@ fn spawn_scheduled_organizer_task_inner(
                     );
                     handle.complete(&summary);
                     if rep.succeeded > 0 {
-                        let arrivals: Vec<ArrivalItem> = rep
-                            .items
-                            .iter()
-                            .filter(|i| i.status == "success" || i.status == "succeeded")
-                            .map(|i| {
-                                let name = i
-                                    .target_path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&display_name)
-                                    .to_owned();
-                                ArrivalItem {
-                                    key: format!("local:{display_name}:{name}"),
-                                    title: name,
-                                    media_type: i.media_type.clone(),
-                                    ..Default::default()
-                                }
-                            })
-                            .collect();
-                        arrival_coalescer.add(&arrivals);
-                        if !task.dry_run && !rep.strm_paths.is_empty() {
-                            let _ = crate::routes::organizer_sub::run_post_organize_hooks(
-                                &state,
-                                &cfg,
-                                &task,
-                                true,
-                                "local",
-                                &rep.strm_paths,
-                            )
-                            .await;
+                        let (post_reports, post_notified) =
+                            if !task.dry_run && !rep.strm_paths.is_empty() {
+                                crate::routes::organizer_sub::run_post_organize_hooks(
+                                    &state,
+                                    &cfg,
+                                    &task,
+                                    true,
+                                    "local",
+                                    &rep.strm_paths,
+                                )
+                                .await
+                            } else {
+                                (0, 0)
+                            };
+                        // In embedded mode, once Lux incremental scan is triggered, Lux core
+                        // publishes the canonical `MEDIA_ADDED` arrival notification; avoid
+                        // firing a duplicate Hexgate `media_arrival` for the same files.
+                        let lux_handles_arrival =
+                            state.is_embedded_in_lux() && (post_reports > 0 || post_notified > 0);
+                        if !lux_handles_arrival {
+                            let mut arrivals: Vec<ArrivalItem> = rep
+                                .items
+                                .iter()
+                                .filter(|i| i.status == "success" || i.status == "succeeded")
+                                .map(|i| {
+                                    let name = i
+                                        .target_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&display_name)
+                                        .to_owned();
+                                    ArrivalItem {
+                                        key: format!("local:{display_name}:{name}"),
+                                        title: name,
+                                        media_type: i.media_type.clone(),
+                                        source: display_name.clone(),
+                                        ..Default::default()
+                                    }
+                                })
+                                .collect();
+                            enrich_arrival_items(&state, &mut arrivals).await;
+                            record_arrival_cross_path_dedupe(&state, &arrivals);
+                            arrival_coalescer.add(&arrivals);
                         }
                         state.emit_topic_event(
                             "dashboard",
@@ -2256,8 +2282,7 @@ fn spawn_scheduled_organizer_task_inner(
                 handle.complete(&summary);
 
                 if !rep.dry_run && rep.succeeded > 0 {
-                    let arrivals = build_arrivals_from_organize_report(&rep);
-                    arrival_coalescer.add(&arrivals);
+                    let mut lux_notified_for_scan = false;
                     if task.auto_generate_strm && !rep.strm_paths.is_empty() {
                         let strm_indexes = [task.strm_task_index];
                         let (reports, local_strms) = run_targeted_strm_for_paths(
@@ -2267,7 +2292,17 @@ fn spawn_scheduled_organizer_task_inner(
                             &rep.strm_paths,
                         )
                         .await;
+                        lux_notified_for_scan = !local_strms.is_empty()
+                            || reports
+                                .iter()
+                                .any(|r| r.strm_written > 0 || !r.added_entries.is_empty());
                         notify_emby_and_lux_targeted(&state, &local_strms, &reports).await;
+                    }
+                    if !(state.is_embedded_in_lux() && lux_notified_for_scan) {
+                        let mut arrivals = build_arrivals_from_organize_report(&rep);
+                        enrich_arrival_items(&state, &mut arrivals).await;
+                        record_arrival_cross_path_dedupe(&state, &arrivals);
+                        arrival_coalescer.add(&arrivals);
                     }
                     state.emit_topic_event(
                         "dashboard",
@@ -2302,16 +2337,17 @@ fn spawn_scheduled_upload_task(
     } else {
         task.name.clone()
     };
-    let handle = match state
-        .runtime_tasks
-        .start(&task_id, TaskKind::Upload, &display_name, Some(idx))
-    {
-        Ok(h) => h,
-        Err(_) => {
-            debug!(task_id = %task_id, "skipping upload task trigger: already running");
-            return false;
-        }
-    };
+    let handle =
+        match state
+            .runtime_tasks
+            .start(&task_id, TaskKind::Upload, &display_name, Some(idx))
+        {
+            Ok(h) => h,
+            Err(_) => {
+                debug!(task_id = %task_id, "skipping upload task trigger: already running");
+                return false;
+            }
+        };
 
     tokio::spawn(async move {
         let _reg_guard = registry.as_ref().map(|r| r.begin(&task_id));
@@ -2494,17 +2530,18 @@ async fn run_115_sign_in_inner(state: &AppState, force: bool) -> (usize, usize, 
                 state.emit_system_log(
                     "error",
                     "115",
-                    msg.clone(),
+                    msg,
                     Some(json!({
                         "action": "p115.daily_sign_in",
+                        "skip_log_notify": true,
                         "account": label,
                         "quota_key": qk,
                         "error": e.to_string(),
                     })),
                 );
                 let alert = NotificationMessage {
-                    title: format!("115 自动签到异常：{label}"),
-                    body: msg,
+                    title: format!("🔑 115 自动签到异常 · {label}"),
+                    body: format!("账号：{label}\n原因：{e}"),
                     throttle_key: Some(format!("p115_signin_fail:{qk}")),
                     throttle_secs: 3600,
                 };
@@ -2571,11 +2608,7 @@ async fn run_emby_shadow_sync(state: &AppState, full: bool, trigger: &str) -> Va
                 "synced_at": synced_at,
             });
 
-            if episodes_upserted > 0
-                || movies_upserted > 0
-                || stale_deleted > 0
-                || effective_full
-            {
+            if episodes_upserted > 0 || movies_upserted > 0 || stale_deleted > 0 || effective_full {
                 state.emit_system_log(
                     "info",
                     "emby",
@@ -2683,12 +2716,7 @@ async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
     {
         Ok(p) => p,
         Err(e) => {
-            state.emit_system_log(
-                "warn",
-                "pt",
-                format!("CookieCloud 定时拉取失败: {e}"),
-                None,
-            );
+            state.emit_system_log("warn", "pt", format!("CookieCloud 定时拉取失败: {e}"), None);
             return false;
         }
     };
@@ -3121,7 +3149,10 @@ pub(crate) fn collect_plugin_scheduled_jobs_with_external(
     if has_dian115 {
         for sa in dian115_scheduled_actions() {
             let job_id = format!("plugin:dian115:{}", sa.id.trim().to_ascii_lowercase());
-            let dedup_key = ("dian115".to_owned(), sa.action_id.trim().to_ascii_lowercase());
+            let dedup_key = (
+                "dian115".to_owned(),
+                sa.action_id.trim().to_ascii_lowercase(),
+            );
             if seen_ids.insert(job_id.clone()) && seen_plugin_actions.insert(dedup_key) {
                 specs.push(PluginScheduledJobSpec {
                     job_id,
@@ -3366,10 +3397,7 @@ async fn load_plugin_scheduler_state(state: &AppState) -> PluginSchedulerPersist
     }
 }
 
-async fn save_plugin_scheduler_state(
-    state: &AppState,
-    persisted: &PluginSchedulerPersistedState,
-) {
+async fn save_plugin_scheduler_state(state: &AppState, persisted: &PluginSchedulerPersistedState) {
     if let Ok(raw) = serde_json::to_string(persisted)
         && let Err(e) = state
             .store
@@ -3452,8 +3480,10 @@ pub(crate) async fn run_plugin_scheduled_job(
         move |plugin_id, inst, action_id, params| {
             let st_inner = st.clone();
             async move {
-                execute_plugin_scheduled_action_live(&st_inner, &plugin_id, &inst, &action_id, &params)
-                    .await
+                execute_plugin_scheduled_action_live(
+                    &st_inner, &plugin_id, &inst, &action_id, &params,
+                )
+                .await
             }
         },
     )
@@ -3687,11 +3717,7 @@ async fn run_plugin_scheduled_startup_catchup(
             let st_inner = st.clone();
             async move {
                 execute_plugin_scheduled_action_live(
-                    &st_inner,
-                    &plugin_id,
-                    &inst,
-                    &action_id,
-                    &params,
+                    &st_inner, &plugin_id, &inst, &action_id, &params,
                 )
                 .await
             }
@@ -3993,7 +4019,10 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
     let mut manual_only = 0usize;
     let mut auto_checkin_enabled = 0usize;
 
-    for inst in instances.iter().filter(|i| is_pt_plugin_type(&i.plugin_type)) {
+    for inst in instances
+        .iter()
+        .filter(|i| is_pt_plugin_type(&i.plugin_type))
+    {
         total_cnt += 1;
 
         let interval_days = plugin_extra_i64(inst, "keepalive_interval_days", 2).clamp(1, 30);
@@ -4127,10 +4156,7 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
                         state.emit_system_log(
                             "info",
                             "pt",
-                            format!(
-                                "PT 站点「{}」保活完成：{}",
-                                ka_res.site_id, ka_res.message
-                            ),
+                            format!("PT 站点「{}」保活完成：{}", ka_res.site_id, ka_res.message),
                             Some(json!(ka_res)),
                         );
                         checkin_allowed = checkin_due
@@ -4184,7 +4210,9 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
                     rec.total_checkins = rec.total_checkins.saturating_add(1);
                     rec.consecutive_failures = 0;
                     rec.last_error.clear();
-                    if rec.status.is_empty() || matches!(rec.status.as_str(), "cookie_expired" | "challenge") {
+                    if rec.status.is_empty()
+                        || matches!(rec.status.as_str(), "cookie_expired" | "challenge")
+                    {
                         rec.status = "ok".to_owned();
                     }
                 } else {
@@ -4445,8 +4473,7 @@ pub(crate) fn parse_pt_rss_persisted_state(raw: &str) -> PtRssPersistedState {
     if trimmed.is_empty() {
         return PtRssPersistedState::default();
     }
-    let mut persisted =
-        serde_json::from_str::<PtRssPersistedState>(trimmed).unwrap_or_default();
+    let mut persisted = serde_json::from_str::<PtRssPersistedState>(trimmed).unwrap_or_default();
     let mut seen_set: HashSet<String> = persisted.seen_keys.iter().cloned().collect();
     for site in persisted.sites.values_mut() {
         if site.last_poll_at.is_empty() && !site.last_fetch_at.is_empty() {
@@ -4583,18 +4610,19 @@ async fn run_pt_rss_autofill_pass_inner(state: &AppState, manual: bool) -> Resul
             }
         };
 
-        let mut site_state = persisted
-            .sites
-            .get(&inst.id)
-            .cloned()
-            .unwrap_or_else(|| PtRssSiteStatus {
-                instance_id: inst.id.clone(),
-                instance_name: site_name.clone(),
-                site_id: site_id.clone(),
-                driver: driver.clone(),
-                enabled: inst.enabled,
-                ..Default::default()
-            });
+        let mut site_state =
+            persisted
+                .sites
+                .get(&inst.id)
+                .cloned()
+                .unwrap_or_else(|| PtRssSiteStatus {
+                    instance_id: inst.id.clone(),
+                    instance_name: site_name.clone(),
+                    site_id: site_id.clone(),
+                    driver: driver.clone(),
+                    enabled: inst.enabled,
+                    ..Default::default()
+                });
         site_state.instance_id = inst.id.clone();
         site_state.instance_name = site_name.clone();
         site_state.site_id = site_id.clone();
@@ -4702,7 +4730,11 @@ async fn run_pt_rss_autofill_pass_inner(state: &AppState, manual: bool) -> Resul
                         cached.detail_url = mask_pt_rss_url_credentials(&cached.detail_url);
                     }
                     newly_cached_items.push(cached);
-                    new_source_items.push((inst.id.clone(), "pt".to_owned(), it.into_source_item()));
+                    new_source_items.push((
+                        inst.id.clone(),
+                        "pt".to_owned(),
+                        it.into_source_item(),
+                    ));
                 }
                 if site_state.seen_keys.len() > 200 {
                     let drop_n = site_state.seen_keys.len() - 200;
@@ -4775,10 +4807,7 @@ async fn run_pt_rss_autofill_pass_inner(state: &AppState, manual: bool) -> Resul
             .filter_map(|(sid, sk, item)| source_item_to_candidate_row(sid, sk, item, now_utc))
             .collect();
         if !pt_rows.is_empty() {
-            let _ = state
-                .store
-                .upsert_resource_candidates_batch(&pt_rows)
-                .await;
+            let _ = state.store.upsert_resource_candidates_batch(&pt_rows).await;
         }
         if sub_enabled {
             let cfg_snap = state.config_snapshot();
@@ -4851,7 +4880,10 @@ async fn run_db_and_share_cache_cleanup(state: &AppState) -> Result<(u64, u64, u
     state.emit_system_log(
         "info",
         "system",
-        format!("每日数据库清理完成：共清理 {} 条历史记录", report.total_deleted),
+        format!(
+            "每日数据库清理完成：共清理 {} 条历史记录",
+            report.total_deleted
+        ),
         Some(json!(report)),
     );
 
@@ -4900,11 +4932,9 @@ pub(crate) fn build_guest_cleanup_config_for_account(
     account_name: &str,
     force: bool,
 ) -> GuestCleanupConfig {
-    let mut cfg = if let Some(acct) = cookies_cfg
-        .guest_cookies
-        .iter()
-        .find(|g| !account_name.trim().is_empty() && g.name.trim().eq_ignore_ascii_case(account_name.trim()))
-    {
+    let mut cfg = if let Some(acct) = cookies_cfg.guest_cookies.iter().find(|g| {
+        !account_name.trim().is_empty() && g.name.trim().eq_ignore_ascii_case(account_name.trim())
+    }) {
         GuestCleanupConfig::from_cookie_account(cookies_cfg, acct)
     } else {
         let mut cleanup_dirs = Vec::new();
@@ -4960,7 +4990,8 @@ async fn run_guest_cleanup_for_operator<O: hexgate_p115::GuestCleanupOperator + 
 ) -> Result<GuestCleanupAccountReport> {
     let cfg = build_guest_cleanup_config_for_account(cookies_cfg, op.account_name(), force);
     let svc = GuestCleanupService::new();
-    svc.cleanup_account_with_ledger(op, &cfg, ledger, true).await
+    svc.cleanup_account_with_ledger(op, &cfg, ledger, true)
+        .await
 }
 
 /// 5-minute cadence guest space cleanup backed by `state.pool115.guest_ledger()` and honoring
@@ -5403,10 +5434,7 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
         }
     }
 
-    let enabled_count = state
-        .store
-        .count_hexpool_published_files("", true)
-        .await? as usize;
+    let enabled_count = state.store.count_hexpool_published_files("", true).await? as usize;
     let fallback_skipped = 0usize;
     if gateway_configured {
         let gateway = HexPoolGatewayClient::from_config(&hp_cfg);
@@ -5491,7 +5519,9 @@ pub(crate) async fn recover_media_pipelines_on_startup(state: &AppState) -> (u64
                 state.emit_system_log(
                     "warn",
                     "organizer",
-                    format!("启动恢复：发现 {n} 个重启前中断的转存任务，已置为 needs_review 待人工确认"),
+                    format!(
+                        "启动恢复：发现 {n} 个重启前中断的转存任务，已置为 needs_review 待人工确认"
+                    ),
                     None,
                 );
             }
@@ -5693,10 +5723,151 @@ async fn cleanup_offline_history_for_snapshot(
     }
 }
 
+fn format_tmdb_image_url(path: &str, size: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_owned());
+    }
+    let normalized = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    Some(format!("https://image.tmdb.org/t/p/{size}{normalized}"))
+}
+
+fn tmdb_arrival_image_url(backdrop_path: &str, poster_path: &str) -> String {
+    format_tmdb_image_url(backdrop_path, "w780")
+        .or_else(|| format_tmdb_image_url(poster_path, "w500"))
+        .unwrap_or_default()
+}
+
+fn default_arrival_link(cfg: &HexgateConfig) -> String {
+    if let Some(base) = crate::routes::emby_segments::hexgate_public_base_url(cfg) {
+        return base;
+    }
+    let emby_url = cfg.emby.url.trim().trim_end_matches('/');
+    if (emby_url.starts_with("http://") || emby_url.starts_with("https://"))
+        && !emby_url.contains("请填写")
+    {
+        return emby_url.to_owned();
+    }
+    String::new()
+}
+
+fn format_parsed_quality(resolution: &str, hdr: &str, video_codec: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in [resolution, hdr, video_codec] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let label = trimmed.to_ascii_uppercase();
+            if !parts.contains(&label) {
+                parts.push(label);
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+fn parse_tmdb_arrival_key(key: &str) -> Option<(&'static str, i64)> {
+    let (raw_mt, raw_id) = key.split_once(':')?;
+    let mt = if raw_mt.eq_ignore_ascii_case("tv") {
+        "tv"
+    } else if raw_mt.eq_ignore_ascii_case("movie") {
+        "movie"
+    } else {
+        return None;
+    };
+    let id = raw_id.trim().parse::<i64>().ok()?;
+    (id > 0).then_some((mt, id))
+}
+
+async fn enrich_arrival_items(state: &AppState, items: &mut [ArrivalItem]) {
+    if items.is_empty() {
+        return;
+    }
+    let default_link = {
+        let cfg = state.config.read();
+        default_arrival_link(&cfg)
+    };
+    if !default_link.is_empty() {
+        for item in items.iter_mut() {
+            if item.link.trim().is_empty() {
+                item.link = default_link.clone();
+            }
+        }
+    }
+
+    let Some(tmdb) = state.shared_tmdb_client() else {
+        return;
+    };
+    let mut lookup_keys: Vec<(&'static str, i64)> = Vec::new();
+    for item in items.iter() {
+        let needs_tmdb = item.image.trim().is_empty()
+            || item.overview.trim().is_empty()
+            || item.year.is_none()
+            || item.rating.is_none();
+        if !needs_tmdb {
+            continue;
+        }
+        if let Some(pair) = parse_tmdb_arrival_key(&item.key)
+            && !lookup_keys.contains(&pair)
+        {
+            lookup_keys.push(pair);
+            if lookup_keys.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if lookup_keys.is_empty() {
+        return;
+    }
+
+    let mut fetched: HashMap<(&'static str, i64), hexgate_organizer::TmdbMatch> = HashMap::new();
+    for (mt, tmdb_id) in lookup_keys {
+        if let Ok(Ok(Some(m))) =
+            tokio::time::timeout(Duration::from_secs(3), tmdb.get_by_id(mt, tmdb_id)).await
+        {
+            fetched.insert((mt, tmdb_id), m);
+        }
+    }
+    if fetched.is_empty() {
+        return;
+    }
+
+    for item in items.iter_mut() {
+        let Some(pair) = parse_tmdb_arrival_key(&item.key) else {
+            continue;
+        };
+        let Some(m) = fetched.get(&pair) else {
+            continue;
+        };
+        if item.image.trim().is_empty() {
+            item.image = tmdb_arrival_image_url(&m.backdrop_path, &m.poster_path);
+        }
+        if item.year.is_none() {
+            item.year = m.year;
+        }
+        if item.rating.is_none() && m.vote_average > 0.0 {
+            item.rating = Some(m.vote_average);
+        }
+        if item.overview.trim().is_empty() && !m.overview.trim().is_empty() {
+            item.overview = m.overview.trim().to_owned();
+        }
+        if item.title.trim().is_empty() && !m.title.trim().is_empty() {
+            item.title = m.title.trim().to_owned();
+        }
+    }
+}
+
 fn build_arrivals_from_organize_report(
     rep: &hexgate_organizer::OrganizeRunReport,
 ) -> Vec<ArrivalItem> {
     let mut items = Vec::new();
+    let source = rep.task_name.trim().to_owned();
     for it in &rep.items {
         if it.needs_review {
             continue;
@@ -5717,7 +5888,12 @@ fn build_arrivals_from_organize_report(
             (Some(s), Some(e)) => format!("S{s:02}E{e:02}"),
             _ => String::new(),
         };
-        let media_type = if it.parsed.episode.is_some() {
+        let media_type = if it.parsed.episode.is_some()
+            || it
+                .tmdb
+                .as_ref()
+                .is_some_and(|m| m.media_type.eq_ignore_ascii_case("tv"))
+        {
             "tv".to_owned()
         } else {
             "movie".to_owned()
@@ -5725,15 +5901,42 @@ fn build_arrivals_from_organize_report(
         let key = it
             .tmdb
             .as_ref()
+            .filter(|m| m.tmdb_id > 0)
             .map(|m| format!("{}:{}", media_type, m.tmdb_id))
             .unwrap_or_else(|| format!("{media_type}:{title}"));
+        let image = it
+            .tmdb
+            .as_ref()
+            .map(|m| tmdb_arrival_image_url(&m.backdrop_path, &m.poster_path))
+            .unwrap_or_default();
+        let year = it.tmdb.as_ref().and_then(|m| m.year).or(it.parsed.year);
+        let rating = it
+            .tmdb
+            .as_ref()
+            .map(|m| m.vote_average)
+            .filter(|v| *v > 0.0);
+        let overview = it
+            .tmdb
+            .as_ref()
+            .map(|m| m.overview.trim().to_owned())
+            .unwrap_or_default();
+        let quality = format_parsed_quality(
+            &it.parsed.resolution,
+            &it.parsed.hdr,
+            &it.parsed.video_codec,
+        );
         items.push(ArrivalItem {
             key,
             title,
             media_type,
             episode,
-            image: String::new(),
+            image,
             link: String::new(),
+            year,
+            rating,
+            overview,
+            quality,
+            source: source.clone(),
         });
     }
     items
@@ -5775,7 +5978,12 @@ pub(crate) fn resolve_matching_strm_task_indexes(
     let mut target_indexes: Vec<usize> = requested_indexes
         .iter()
         .filter_map(|&i| usize::try_from(i).ok())
-        .filter(|&i| strm_cfg.tasks.get(i).is_some_and(|t| t.enabled && !t.path.trim().is_empty()))
+        .filter(|&i| {
+            strm_cfg
+                .tasks
+                .get(i)
+                .is_some_and(|t| t.enabled && !t.path.trim().is_empty())
+        })
         .collect();
 
     let wants_auto = requested_indexes.is_empty() || requested_indexes.iter().any(|&i| i < 0);
@@ -5807,7 +6015,10 @@ pub(crate) fn resolve_matching_strm_task_indexes(
                 if !t.enabled || t.path.trim().is_empty() {
                     continue;
                 }
-                if remote_paths.iter().any(|p| path_under_cloud_root(p, &t.path)) {
+                if remote_paths
+                    .iter()
+                    .any(|p| path_under_cloud_root(p, &t.path))
+                {
                     target_indexes.push(idx);
                 }
             }
@@ -5861,7 +6072,11 @@ async fn run_targeted_strm_for_paths(
         };
         let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
         let scope = binding_scope_for_strm_task(idx);
-        let scoped_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
+        let scoped_gen = state
+            .store
+            .get_binding_generation(&scope)
+            .await
+            .unwrap_or(0);
         let binding_gen = state.strm.resolve_binding_generation(scoped_gen).await;
         let acct_key = {
             let full_cfg = state.config.read();
@@ -6006,9 +6221,7 @@ async fn execute_single_media_pipeline_job(
     let is_usable_cloud_task = |idx: i64| -> bool {
         idx >= 0
             && cfg.organizer.tasks.get(idx as usize).is_some_and(|t| {
-                t.enabled
-                    && !t.dry_run
-                    && !t.task_type.trim().eq_ignore_ascii_case("local")
+                t.enabled && !t.dry_run && !t.task_type.trim().eq_ignore_ascii_case("local")
             })
     };
     let resolved_task_idx: i64 = if !is_local_snapshot
@@ -6045,8 +6258,9 @@ async fn execute_single_media_pipeline_job(
     let is_pt_direct_snapshot = snapshot
         .as_ref()
         .is_some_and(|s| s.share_code.trim().starts_with("pt_direct:"));
-    let need_organize =
-        job.auto_organize && !job.stage.trim().eq_ignore_ascii_case("strm") && !is_pt_direct_snapshot;
+    let need_organize = job.auto_organize
+        && !job.stage.trim().eq_ignore_ascii_case("strm")
+        && !is_pt_direct_snapshot;
     if is_pt_direct_snapshot {
         if let Err(e) = state
             .store
@@ -6083,16 +6297,14 @@ async fn execute_single_media_pipeline_job(
                     continue;
                 }
                 if !rec.remote_file_id.trim().is_empty() {
-                    let parent_path = normalize_cloud_path(
-                        if !rec.remote_dir.trim().is_empty() {
-                            &rec.remote_dir
-                        } else {
-                            Path::new(&target_norm)
-                                .parent()
-                                .and_then(|p| p.to_str())
-                                .unwrap_or("/")
-                        },
-                    );
+                    let parent_path = normalize_cloud_path(if !rec.remote_dir.trim().is_empty() {
+                        &rec.remote_dir
+                    } else {
+                        Path::new(&target_norm)
+                            .parent()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or("/")
+                    });
                     remote_cache_rows.push(RemoteFileCacheRow {
                         id: 0,
                         driver_name: cache_driver_name.clone(),
@@ -6171,11 +6383,17 @@ async fn execute_single_media_pipeline_job(
                     title,
                     media_type: rec.media_type,
                     episode: ep_label,
+                    year: (rec.tmdb_year > 0).then_some(rec.tmdb_year as i32),
+                    quality: format_parsed_quality(&rec.quality, "", &rec.video_codec),
+                    source: task_name.clone(),
                     ..Default::default()
                 });
             }
             if !remote_cache_rows.is_empty()
-                && let Err(e) = state.store.upsert_remote_files_batch(&remote_cache_rows).await
+                && let Err(e) = state
+                    .store
+                    .upsert_remote_files_batch(&remote_cache_rows)
+                    .await
             {
                 warn!(
                     job_id = job.id,
@@ -6247,7 +6465,8 @@ async fn execute_single_media_pipeline_job(
             .unwrap_or_else(|| Arc::new(state.tmdb_client()));
         let douban_client = state.shared_douban_client();
 
-        let is_local_task = task_opt.is_some_and(|t| t.task_type.trim().eq_ignore_ascii_case("local"));
+        let is_local_task =
+            task_opt.is_some_and(|t| t.task_type.trim().eq_ignore_ascii_case("local"));
         if is_local_task {
             let task = task_opt.expect("checked is_some");
             let local_org = LocalOrganizer::new(
@@ -6330,11 +6549,7 @@ async fn execute_single_media_pipeline_job(
                         let _ = state
                             .store
                             .update_media_pipeline_job_state(
-                                job.id,
-                                "organize",
-                                "failed",
-                                &err,
-                                false,
+                                job.id, "organize", "failed", &err, false,
                             )
                             .await;
                         state.emit_system_log(
@@ -6364,6 +6579,8 @@ async fn execute_single_media_pipeline_job(
                             key: format!("{}:{}", job.media_type, job.tmdb_id),
                             title,
                             media_type: it.media_type.clone(),
+                            year: (job.media_year > 0).then_some(job.media_year as i32),
+                            source: task_opt.map(|t| t.name.clone()).unwrap_or_default(),
                             ..Default::default()
                         });
                     }
@@ -6388,7 +6605,10 @@ async fn execute_single_media_pipeline_job(
                     state.emit_system_log(
                         "error",
                         "organizer",
-                        format!("媒体流水线 #{} 本地整理异常 ({next_status}): {err_msg}", job.id),
+                        format!(
+                            "媒体流水线 #{} 本地整理异常 ({next_status}): {err_msg}",
+                            job.id
+                        ),
                         None,
                     );
                     return;
@@ -6504,7 +6724,10 @@ async fn execute_single_media_pipeline_job(
                     }
                     if rep.failed > 0 {
                         let err = if rep.errors.is_empty() {
-                            format!("整理阶段失败 {} 项（成功 {} 项）", rep.failed, rep.succeeded)
+                            format!(
+                                "整理阶段失败 {} 项（成功 {} 项）",
+                                rep.failed, rep.succeeded
+                            )
                         } else {
                             rep.errors.join("; ")
                         };
@@ -6524,11 +6747,7 @@ async fn execute_single_media_pipeline_job(
                         let _ = state
                             .store
                             .update_media_pipeline_job_state(
-                                job.id,
-                                "organize",
-                                "failed",
-                                &err,
-                                false,
+                                job.id, "organize", "failed", &err, false,
                             )
                             .await;
                         state.emit_system_log(
@@ -6667,26 +6886,36 @@ async fn execute_single_media_pipeline_job(
     // Stage 4: Coalesced Arrival Notification + SSE + System Logs + Succeeded
     // -------------------------------------------------------------------------
     let total_strm_written: usize = strm_reports.iter().map(|r| r.strm_written).sum();
-    if arrival_items.is_empty() && (!merged_paths.is_empty() || total_strm_written > 0) {
-        let title = if !job.canonical_title.trim().is_empty() {
-            job.canonical_title.clone()
-        } else {
-            format!("流水线 #{}", job.id)
-        };
-        arrival_items.push(ArrivalItem {
-            key: format!("{}:{}", job.media_type, job.tmdb_id),
-            title,
-            media_type: job.media_type.clone(),
-            ..Default::default()
-        });
-    }
+    let lux_handles_arrival = state.is_embedded_in_lux()
+        && (!created_local_strms.is_empty()
+            || total_strm_written > 0
+            || strm_reports.iter().any(|r| !r.added_entries.is_empty()));
+    if !lux_handles_arrival {
+        if arrival_items.is_empty() && (!merged_paths.is_empty() || total_strm_written > 0) {
+            let title = if !job.canonical_title.trim().is_empty() {
+                job.canonical_title.clone()
+            } else {
+                format!("流水线 #{}", job.id)
+            };
+            arrival_items.push(ArrivalItem {
+                key: format!("{}:{}", job.media_type, job.tmdb_id),
+                title,
+                media_type: job.media_type.clone(),
+                year: (job.media_year > 0).then_some(job.media_year as i32),
+                source: task_opt.map(|t| t.name.clone()).unwrap_or_default(),
+                ..Default::default()
+            });
+        }
 
-    if !arrival_items.is_empty() {
-        if let Some(c) = coalescer {
-            c.add(&arrival_items);
-        } else {
-            for rich in build_coalesced_arrival_messages(&arrival_items) {
-                deliver_rich_notification(state, Some("media_arrival"), &rich).await;
+        if !arrival_items.is_empty() {
+            enrich_arrival_items(state, &mut arrival_items).await;
+            record_arrival_cross_path_dedupe(state, &arrival_items);
+            if let Some(c) = coalescer {
+                c.add(&arrival_items);
+            } else {
+                for rich in build_coalesced_arrival_messages(&arrival_items) {
+                    deliver_rich_notification(state, Some("media_arrival"), &rich).await;
+                }
             }
         }
     }
@@ -6762,10 +6991,7 @@ async fn execute_single_media_pipeline_job(
 /// D2-P1-2 helper: Collect all enabled 115 `main_cookies` slot names sharing the same
 /// `quota_key() == account_key`, together with their terminal-suffix-normalized logical names
 /// (`hexgate_strm::incremental::normalize_115_account_ref`), deduplicated and non-empty.
-pub(crate) fn collect_same_uid_115_aliases(
-    cfg: &HexgateConfig,
-    account_key: &str,
-) -> Vec<String> {
+pub(crate) fn collect_same_uid_115_aliases(cfg: &HexgateConfig, account_key: &str) -> Vec<String> {
     let target_key = account_key.trim();
     if target_key.is_empty() {
         return Vec::new();
@@ -6872,10 +7098,7 @@ fn collect_multi_account_sync_targets(state: &AppState) -> Vec<AccountSyncTarget
     targets
 }
 
-async fn run_incremental_life_events_loop(
-    state: AppState,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
+async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch::Receiver<bool>) {
     let mut last_poll = Instant::now();
     let mut backoff_by_account: HashMap<String, Instant> = HashMap::new();
 
@@ -7080,6 +7303,7 @@ async fn handle_watched_upload_batch_inner(
                             key: format!("upload:{}:{name}", task.name),
                             title: name,
                             media_type: "upload".into(),
+                            source: task.name.clone(),
                             ..Default::default()
                         })
                     })
@@ -7129,10 +7353,7 @@ pub(crate) async fn handle_watched_upload_batch(
     )
 }
 
-fn resolve_current_upload_task_index(
-    state: &AppState,
-    batch: &WatchTriggerBatch,
-) -> Option<usize> {
+fn resolve_current_upload_task_index(state: &AppState, batch: &WatchTriggerBatch) -> Option<usize> {
     let cfg = state.config.read();
     if let Some(t) = cfg.upload.tasks.get(batch.task_index)
         && (batch.task_name.is_empty() || t.name == batch.task_name)
@@ -7173,47 +7394,54 @@ fn start_upload_watcher(
                 let mut retry_tick = tokio::time::interval(Duration::from_millis(150));
                 retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-                let dispatch_batch = |mut batch: WatchTriggerBatch,
-                                      deferred: &mut BTreeMap<usize, WatchTriggerBatch>,
-                                      in_flight: &mut HashSet<usize>| {
-                    let Some(task_index) = resolve_current_upload_task_index(&st, &batch) else {
-                        info!(
-                            stale_task_index = batch.task_index,
-                            task = %batch.task_name,
-                            "upload task no longer exists after config reload; dropping watched batch"
-                        );
-                        return;
-                    };
-                    batch.task_index = task_index;
-                    if in_flight.contains(&task_index) || st.upload.is_task_running(task_index) {
-                        info!(
-                            task_index,
-                            task = %batch.task_name,
-                            paths = batch.paths.len(),
-                            "upload task is busy; requeuing watched batch until running task completes"
-                        );
-                        merge_deferred_upload_batch(deferred, batch);
-                        return;
-                    }
-                    in_flight.insert(task_index);
-                    let st_c = st.clone();
-                    let coalescer_c = coalescer.clone();
-                    let done_tx_c = done_tx.clone();
-                    let requeue_tx_c = requeue_tx.clone();
-                    tokio::spawn(async move {
-                        match handle_watched_upload_batch_inner(&st_c, &batch, Some(&coalescer_c))
-                            .await
+                let dispatch_batch =
+                    |mut batch: WatchTriggerBatch,
+                     deferred: &mut BTreeMap<usize, WatchTriggerBatch>,
+                     in_flight: &mut HashSet<usize>| {
+                        let Some(task_index) = resolve_current_upload_task_index(&st, &batch)
+                        else {
+                            info!(
+                                stale_task_index = batch.task_index,
+                                task = %batch.task_name,
+                                "upload task no longer exists after config reload; dropping watched batch"
+                            );
+                            return;
+                        };
+                        batch.task_index = task_index;
+                        if in_flight.contains(&task_index) || st.upload.is_task_running(task_index)
                         {
-                            WatchedUploadOutcome::Busy => {
-                                let _ = requeue_tx_c.send(batch);
-                            }
-                            WatchedUploadOutcome::Uploaded
-                            | WatchedUploadOutcome::SkippedOrFailed => {
-                                let _ = done_tx_c.send(task_index);
-                            }
+                            info!(
+                                task_index,
+                                task = %batch.task_name,
+                                paths = batch.paths.len(),
+                                "upload task is busy; requeuing watched batch until running task completes"
+                            );
+                            merge_deferred_upload_batch(deferred, batch);
+                            return;
                         }
-                    });
-                };
+                        in_flight.insert(task_index);
+                        let st_c = st.clone();
+                        let coalescer_c = coalescer.clone();
+                        let done_tx_c = done_tx.clone();
+                        let requeue_tx_c = requeue_tx.clone();
+                        tokio::spawn(async move {
+                            match handle_watched_upload_batch_inner(
+                                &st_c,
+                                &batch,
+                                Some(&coalescer_c),
+                            )
+                            .await
+                            {
+                                WatchedUploadOutcome::Busy => {
+                                    let _ = requeue_tx_c.send(batch);
+                                }
+                                WatchedUploadOutcome::Uploaded
+                                | WatchedUploadOutcome::SkippedOrFailed => {
+                                    let _ = done_tx_c.send(task_index);
+                                }
+                            }
+                        });
+                    };
 
                 loop {
                     tokio::select! {
@@ -7296,10 +7524,7 @@ fn collect_strm_watch_dirs(cfg: &HexgateConfig) -> Vec<PathBuf> {
     dirs.into_iter().collect()
 }
 
-fn start_emby_strm_watcher(
-    state: &AppState,
-    slot: &Arc<Mutex<Option<EmbyStrmWatcher>>>,
-) {
+fn start_emby_strm_watcher(state: &AppState, slot: &Arc<Mutex<Option<EmbyStrmWatcher>>>) {
     if state.is_embedded_in_lux() {
         return;
     }
@@ -7478,7 +7703,9 @@ fn clean_mapping_path(raw: &str) -> String {
 /// Merge global `subscription.downloader_path_mappings` with every enabled downloader plugin
 /// instance's `extra.default_save_path -> extra.local_save_path` (matching Go
 /// `effectiveDownloaderPathMappings`).
-pub(crate) fn effective_downloader_path_mappings(cfg: &HexgateConfig) -> Vec<DownloaderPathMapping> {
+pub(crate) fn effective_downloader_path_mappings(
+    cfg: &HexgateConfig,
+) -> Vec<DownloaderPathMapping> {
     let mut mappings = cfg.subscription.downloader_path_mappings.clone();
     for inst in &cfg.plugins.instances {
         if !inst.enabled {
@@ -7618,7 +7845,12 @@ pub(crate) fn resolve_downloader(
     if !id.is_empty() {
         return lookup_strict(id);
     }
-    let def_id = state.config.read().subscription.default_downloader_id.clone();
+    let def_id = state
+        .config
+        .read()
+        .subscription
+        .default_downloader_id
+        .clone();
     if let Some(dl) = lookup_strict(&def_id) {
         return Some(dl);
     }
@@ -7689,8 +7921,7 @@ pub(crate) fn offline_task_matches(
     }
     let tid = task_id.trim();
     if !tid.is_empty()
-        && ((!task_info_hash.trim().is_empty()
-            && task_info_hash.trim().eq_ignore_ascii_case(tid))
+        && ((!task_info_hash.trim().is_empty() && task_info_hash.trim().eq_ignore_ascii_case(tid))
             || (!task_url.trim().is_empty() && task_url.trim().eq_ignore_ascii_case(tid)))
     {
         return true;
@@ -7757,16 +7988,17 @@ impl OfflinePoller for ServerOfflinePoller {
                 // Poll up to 5 pages of 115 offline tasks (matching Go `check115CloudOfflineWithCache`).
                 for page in 1..=5u64 {
                     let list = drv.offline_list(page).await?;
-                    if let Some(found) = list
-                        .tasks
-                        .iter()
-                        .find(|t| offline_task_matches(&task_id, &raw_url_hint, &t.info_hash, &t.url))
-                    {
+                    if let Some(found) = list.tasks.iter().find(|t| {
+                        offline_task_matches(&task_id, &raw_url_hint, &t.info_hash, &t.url)
+                    }) {
                         if found.status < 0 {
                             return Ok(OfflineTaskStatus {
                                 state: OfflineTaskState::Failed,
                                 item_name: found.name.clone(),
-                                message: format!("115 offline task failed (status={})", found.status),
+                                message: format!(
+                                    "115 offline task failed (status={})",
+                                    found.status
+                                ),
                             });
                         }
                         if !(found.status == 2 || found.percent_done >= 100.0) {
@@ -7856,8 +8088,9 @@ impl OfflinePoller for ServerOfflinePoller {
                             // and `file_id` were empty, or `target_inbox_cid` was unresolved).
                             // Only reject if `add_time` proves this record predates the active attempt.
                             let unverified_stale = found.add_time > 0
-                                && attempt_created_unix
-                                    .is_some_and(|sub_ts| found.add_time < sub_ts.saturating_sub(30));
+                                && attempt_created_unix.is_some_and(|sub_ts| {
+                                    found.add_time < sub_ts.saturating_sub(30)
+                                });
                             if !unverified_stale {
                                 return Ok(OfflineTaskStatus {
                                     state: OfflineTaskState::Completed,
@@ -7944,8 +8177,9 @@ impl OfflinePoller for ServerOfflinePoller {
                                 ),
                                 None,
                             );
-                            if let Err(e) =
-                                drv.offline_delete(std::slice::from_ref(&del_hash), false).await
+                            if let Err(e) = drv
+                                .offline_delete(std::slice::from_ref(&del_hash), false)
+                                .await
                             {
                                 return Ok(OfflineTaskStatus {
                                     state: OfflineTaskState::Failed,
@@ -8032,8 +8266,8 @@ impl OfflinePoller for ServerOfflinePoller {
             };
             let org_idx = resolve_cloud_organizer_task_index(&cfg, None, &save_path, &storage_id)
                 .ok_or_else(|| {
-                    HexError::Config("未找到可用的云端整理任务，无法创建离线快照".into())
-                })?;
+                HexError::Config("未找到可用的云端整理任务，无法创建离线快照".into())
+            })?;
             let top_level_json =
                 serde_json::to_string(&[item_name]).unwrap_or_else(|_| "[]".to_owned());
             let snap = ShareTransferSnapshotRow {
@@ -8125,9 +8359,8 @@ fn resolve_cloud_organizer_task_index(
     save_path: &str,
     storage_id: &str,
 ) -> Option<usize> {
-    let is_cloud = |t: &OrganizerTaskConfig| {
-        t.enabled && !t.task_type.trim().eq_ignore_ascii_case("local")
-    };
+    let is_cloud =
+        |t: &OrganizerTaskConfig| t.enabled && !t.task_type.trim().eq_ignore_ascii_case("local");
     if let Some(idx) = preferred_idx.and_then(|i| usize::try_from(i).ok())
         && let Some(t) = cfg.organizer.tasks.get(idx)
         && is_cloud(t)
@@ -8266,7 +8499,11 @@ async fn try_plan_pt_scheme_b(
     req: &PtStageUploadRequest,
     inbox_dir: &str,
     local_sources: &[PathBuf],
-) -> Option<(usize, OrganizerTaskConfig, hexgate_organizer::DirectTargetPlan)> {
+) -> Option<(
+    usize,
+    OrganizerTaskConfig,
+    hexgate_organizer::DirectTargetPlan,
+)> {
     if !cfg.organizer.share_transfer.auto_organize || local_sources.is_empty() {
         return None;
     }
@@ -8635,50 +8872,48 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 .collect();
             let submitted_at = Utc::now().timestamp();
 
-            let (sub_res, payload_hash) = if download_url
-                .to_ascii_lowercase()
-                .starts_with("magnet:?")
-            {
-                let mag_hash =
-                    hexgate_sources::extract_magnet_info_hash(&download_url).unwrap_or_default();
-                let res = dl.add_url_with_options(&download_url, &opts).await?;
-                (res, mag_hash)
-            } else if download_url.is_empty() && !fallback_hash.is_empty() {
-                let synthetic_magnet = format!("magnet:?xt=urn:btih:{fallback_hash}");
-                let mag_hash = hexgate_sources::extract_magnet_info_hash(&synthetic_magnet)
-                    .unwrap_or_else(|| fallback_hash.clone());
-                let res = dl.add_url_with_options(&synthetic_magnet, &opts).await?;
-                (res, mag_hash)
-            } else {
-                match crate::routes::organizer_sub::fetch_torrent_payload_bytes(
-                    &state,
-                    &source_instance_id,
-                    &external_id,
-                    &download_url,
-                )
-                .await?
-                {
-                    crate::routes::organizer_sub::FetchedTorrentPayload::Torrent {
-                        bytes,
-                        meta,
-                    } => {
-                        let res = dl.add_torrent_bytes(&bytes, &opts).await?;
-                        (res, meta.info_hash)
+            let (sub_res, payload_hash) =
+                if download_url.to_ascii_lowercase().starts_with("magnet:?") {
+                    let mag_hash = hexgate_sources::extract_magnet_info_hash(&download_url)
+                        .unwrap_or_default();
+                    let res = dl.add_url_with_options(&download_url, &opts).await?;
+                    (res, mag_hash)
+                } else if download_url.is_empty() && !fallback_hash.is_empty() {
+                    let synthetic_magnet = format!("magnet:?xt=urn:btih:{fallback_hash}");
+                    let mag_hash = hexgate_sources::extract_magnet_info_hash(&synthetic_magnet)
+                        .unwrap_or_else(|| fallback_hash.clone());
+                    let res = dl.add_url_with_options(&synthetic_magnet, &opts).await?;
+                    (res, mag_hash)
+                } else {
+                    match crate::routes::organizer_sub::fetch_torrent_payload_bytes(
+                        &state,
+                        &source_instance_id,
+                        &external_id,
+                        &download_url,
+                    )
+                    .await?
+                    {
+                        crate::routes::organizer_sub::FetchedTorrentPayload::Torrent {
+                            bytes,
+                            meta,
+                        } => {
+                            let res = dl.add_torrent_bytes(&bytes, &opts).await?;
+                            (res, meta.info_hash)
+                        }
+                        crate::routes::organizer_sub::FetchedTorrentPayload::Magnet {
+                            url: mag,
+                            info_hash,
+                        } => {
+                            let mag_hash = if !info_hash.trim().is_empty() {
+                                info_hash
+                            } else {
+                                hexgate_sources::extract_magnet_info_hash(&mag).unwrap_or_default()
+                            };
+                            let res = dl.add_url_with_options(&mag, &opts).await?;
+                            (res, mag_hash)
+                        }
                     }
-                    crate::routes::organizer_sub::FetchedTorrentPayload::Magnet {
-                        url: mag,
-                        info_hash,
-                    } => {
-                        let mag_hash = if !info_hash.trim().is_empty() {
-                            info_hash
-                        } else {
-                            hexgate_sources::extract_magnet_info_hash(&mag).unwrap_or_default()
-                        };
-                        let res = dl.add_url_with_options(&mag, &opts).await?;
-                        (res, mag_hash)
-                    }
-                }
-            };
+                };
 
             let already_exists = sub_res.already_exists;
             let mut hash = if !sub_res.info_hash.trim().is_empty() {
@@ -9207,9 +9442,10 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 )));
             }
 
-            let driver = resolve_storage_driver(&state, &req.storage_id, "115").ok_or_else(
-                || HexError::NotFound(format!("storage not found: {}", req.storage_id)),
-            )?;
+            let driver =
+                resolve_storage_driver(&state, &req.storage_id, "115").ok_or_else(|| {
+                    HexError::NotFound(format!("storage not found: {}", req.storage_id))
+                })?;
 
             // P1-26 Scheme B: pre-organize locally via `plan_direct_targets` + hardlink rename,
             // upload straight to the final cloud media directory, and skip redundant cloud organize!
@@ -9288,13 +9524,14 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         source: pf.source,
                         video_codec: pf.video_codec,
                     };
-                    let entry = grouped_uploads
-                        .entry(remote_dir)
-                        .or_insert_with(|| PtDirectGroup {
-                            local_root: group_local_root.clone(),
-                            paths: Vec::new(),
-                            records: Vec::new(),
-                        });
+                    let entry =
+                        grouped_uploads
+                            .entry(remote_dir)
+                            .or_insert_with(|| PtDirectGroup {
+                                local_root: group_local_root.clone(),
+                                paths: Vec::new(),
+                                records: Vec::new(),
+                            });
                     entry.paths.push(dst);
                     entry.records.push(rec);
                     total_staged += 1;
@@ -9319,7 +9556,12 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                         };
                         match state
                             .upload
-                            .run_ephemeral_task_for_paths(driver.clone(), &upload_task, &group.paths, 0)
+                            .run_ephemeral_task_for_paths(
+                                driver.clone(),
+                                &upload_task,
+                                &group.paths,
+                                0,
+                            )
                             .await
                         {
                             Ok(summary) => {
@@ -9343,13 +9585,16 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                     .filter(|u| !u.sha1.trim().is_empty())
                                     .map(|u| {
                                         (
-                                            normalize_cloud_path(&u.remote_path).to_ascii_lowercase(),
+                                            normalize_cloud_path(&u.remote_path)
+                                                .to_ascii_lowercase(),
                                             u.sha1.trim().to_owned(),
                                         )
                                     })
                                     .collect();
-                                let mut remote_meta_by_name: HashMap<String, (String, String, String)> =
-                                    HashMap::new();
+                                let mut remote_meta_by_name: HashMap<
+                                    String,
+                                    (String, String, String),
+                                > = HashMap::new();
                                 let mut parent_dir_id = String::new();
                                 if let Ok(dir_vfs) = driver.get_dir_by_path(&remote_dir).await {
                                     parent_dir_id = dir_vfs.id.clone();
@@ -9402,17 +9647,20 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                             )));
                                             break;
                                         }
-                                        let local_sha1 =
-                                            match compute_local_file_sha1_hex(local_path).await {
-                                                Ok(s) => s,
-                                                Err(e) => {
-                                                    upload_err = Some(HexError::Other(format!(
-                                                        "PT Scheme B failed to compute local SHA-1 for skipped file {}: {e}",
-                                                        rec.remote_target_path
-                                                    )));
-                                                    break;
-                                                }
-                                            };
+                                        let local_sha1 = match compute_local_file_sha1_hex(
+                                            local_path,
+                                        )
+                                        .await
+                                        {
+                                            Ok(s) => s,
+                                            Err(e) => {
+                                                upload_err = Some(HexError::Other(format!(
+                                                    "PT Scheme B failed to compute local SHA-1 for skipped file {}: {e}",
+                                                    rec.remote_target_path
+                                                )));
+                                                break;
+                                            }
+                                        };
                                         if !remote_sha1.eq_ignore_ascii_case(&local_sha1) {
                                             upload_err = Some(HexError::Other(format!(
                                                 "PT Scheme B skipped existing file SHA-1 mismatch ({}): local={local_sha1}, remote={remote_sha1}",
@@ -9446,7 +9694,8 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                 let mut cache_rows: Vec<RemoteFileCacheRow> = Vec::new();
                                 for rec in &mut group.records {
                                     let name_key = rec.remote_file_name.trim().to_ascii_lowercase();
-                                    if let Some((fid, pc, sha)) = remote_meta_by_name.get(&name_key) {
+                                    if let Some((fid, pc, sha)) = remote_meta_by_name.get(&name_key)
+                                    {
                                         if !fid.trim().is_empty() {
                                             rec.remote_file_id = fid.trim().to_owned();
                                         }
@@ -9815,11 +10064,7 @@ async fn resolve_remote_file_by_path(
         if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open)
             && let Some(decoded_fid) = hexgate_core::pick_code_to_id_string(pc)
         {
-            let name = real_path
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_owned();
+            let name = real_path.rsplit('/').next().unwrap_or("").to_owned();
             return Ok(VfsFile {
                 id: decoded_fid,
                 name,
@@ -9988,13 +10233,14 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                         "解析洗版回收存储驱动失败: {storage}"
                     )));
                 };
-                let entry = resolve_remote_file_by_path(&state, &storage, driver.as_ref(), &norm_path)
-                    .await
-                    .map_err(|e| {
-                        HexError::NotFound(format!(
-                            "定位待回收旧云端文件 {norm_path} 失败: {e}"
-                        ))
-                    })?;
+                let entry =
+                    resolve_remote_file_by_path(&state, &storage, driver.as_ref(), &norm_path)
+                        .await
+                        .map_err(|e| {
+                            HexError::NotFound(format!(
+                                "定位待回收旧云端文件 {norm_path} 失败: {e}"
+                            ))
+                        })?;
                 remote_file_id = entry.id.trim().to_owned();
                 if entry.size > 0 {
                     size_bytes = entry.size;
@@ -10037,9 +10283,13 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
 
                 let mut new_file_id: Option<String> = None;
                 if let Some(driver) = driver_opt.as_ref()
-                    && let Ok(new_entry) =
-                        resolve_remote_file_by_path(&state, &storage, driver.as_ref(), &new_norm_path)
-                            .await
+                    && let Ok(new_entry) = resolve_remote_file_by_path(
+                        &state,
+                        &storage,
+                        driver.as_ref(),
+                        &new_norm_path,
+                    )
+                    .await
                 {
                     let nid = new_entry.id.trim().to_owned();
                     if !nid.is_empty() {
@@ -10162,9 +10412,12 @@ impl ShareListFetcher for ServerShareListFetcher {
                 Err(HexError::RiskBlocked(_)) => Ok(ShareListFetchStatus::Banned),
                 Err(e) => {
                     let lower = e.to_string().to_ascii_lowercase();
-                    if lower.contains("expired") || lower.contains("失效") || lower.contains("取消") {
+                    if lower.contains("expired") || lower.contains("失效") || lower.contains("取消")
+                    {
                         Ok(ShareListFetchStatus::Expired)
-                    } else if lower.contains("violat") || lower.contains("违规") || lower.contains("封禁")
+                    } else if lower.contains("violat")
+                        || lower.contains("违规")
+                        || lower.contains("封禁")
                     {
                         Ok(ShareListFetchStatus::Banned)
                     } else {
@@ -10760,11 +11013,17 @@ fn infer_provider_from_download_url(raw_url: &str, fallback_provider: &str) -> S
         return prov;
     }
     let lower = raw_url.trim().to_ascii_lowercase();
-    if lower.contains("115.com/s/") || lower.contains("115cdn.com/s/") || lower.contains("anxia.com/s/") {
+    if lower.contains("115.com/s/")
+        || lower.contains("115cdn.com/s/")
+        || lower.contains("anxia.com/s/")
+    {
         "115".into()
     } else if lower.contains("pan.quark.cn/s/") {
         "quark".into()
-    } else if lower.contains("123pan.com/s/") || lower.contains("123684.com/s/") || lower.contains("123865.com/s/") {
+    } else if lower.contains("123pan.com/s/")
+        || lower.contains("123684.com/s/")
+        || lower.contains("123865.com/s/")
+    {
         "123".into()
     } else if lower.contains("alipan.com/s/") || lower.contains("aliyundrive.com/s/") {
         "aliyun".into()
@@ -11053,8 +11312,8 @@ async fn advance_wanted_search_backoff(
         } else {
             effective_wait
         };
-        let needs_wait_clamp = smart_target
-            .is_some_and(|target| existing_next.is_none_or(|cur| cur > target));
+        let needs_wait_clamp =
+            smart_target.is_some_and(|target| existing_next.is_none_or(|cur| cur > target));
         if !did_active_search && !unit_due && !needs_wait_clamp {
             continue;
         }
@@ -11474,7 +11733,8 @@ pub(crate) async fn dispatch_part_followup_plans_for_subscription(
         }
 
         let mut staged_sel = prev_sel.clone().unwrap_or_default();
-        let existing_parts = merge_unique_parts(&staged_sel.fulfilled_parts, &group.fulfilled_parts);
+        let existing_parts =
+            merge_unique_parts(&staged_sel.fulfilled_parts, &group.fulfilled_parts);
         staged_sel.phase = "part_followup".into();
         staged_sel.reason = format!(
             "同集分片追更：补抓 Part{}（已有 {}）",
@@ -11802,7 +12062,11 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         let pending_wanted: Vec<SubscriptionWantedItemRow> = wanted
             .iter()
             .filter(|w| {
-                w.in_scope && matches!(w.status.as_str(), "wanted" | "waiting" | "awaiting_subtitles")
+                w.in_scope
+                    && matches!(
+                        w.status.as_str(),
+                        "wanted" | "waiting" | "awaiting_subtitles"
+                    )
             })
             .cloned()
             .collect();
@@ -11820,7 +12084,10 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                 .filter_map(|g| (g.season_number > 0).then_some(g.season_number as i32))
                 .collect();
             if set.is_empty() && (has_upgrade_demand || has_part_followup) {
-                for w in wanted.iter().filter(|w| w.status == "fulfilled" && w.season_number > 0) {
+                for w in wanted
+                    .iter()
+                    .filter(|w| w.status == "fulfilled" && w.season_number > 0)
+                {
                     set.insert(w.season_number as i32);
                 }
             }
@@ -11841,9 +12108,9 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         let hp_pos = hexpool_source_order_position(&cfg, &sub);
         let mut hexpool_searched = false;
         let push_hexpool = |hp_items: Vec<(String, CandidateInput, ResourceCandidateRow)>,
-                                candidates: &mut Vec<CandidateInput>,
-                                seen_fps: &mut HashSet<String>,
-                                to_persist: &mut Vec<ResourceCandidateRow>| {
+                            candidates: &mut Vec<CandidateInput>,
+                            seen_fps: &mut HashSet<String>,
+                            to_persist: &mut Vec<ResourceCandidateRow>| {
             for (_, cand, row) in hp_items {
                 if seen_fps.insert(cand.fingerprint.clone()) {
                     candidates.push(cand);
@@ -12000,8 +12267,7 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
                 .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now)
                 .await
         {
-            let plans =
-                filter_part_followup_plans_for_subscription(&cfg, &sub, &name_by_id, plans);
+            let plans = filter_part_followup_plans_for_subscription(&cfg, &sub, &name_by_id, plans);
             if !plans.is_empty() {
                 debug!(
                     subscription_id = sub.id,
@@ -12032,7 +12298,10 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             .into_iter()
             .filter(|w| {
                 w.in_scope
-                    && matches!(w.status.as_str(), "wanted" | "waiting" | "awaiting_subtitles")
+                    && matches!(
+                        w.status.as_str(),
+                        "wanted" | "waiting" | "awaiting_subtitles"
+                    )
             })
             .collect();
         if !still_pending.is_empty() {
@@ -12135,15 +12404,14 @@ pub(crate) async fn run_refresh_due_metadata_with_client(
         }
 
         if !force_all && !refreshed_media_ids.contains(&media.id) {
-            let next_refresh: Option<String> = sqlx::query_scalar(
-                "SELECT next_refresh_at FROM media_items WHERE id = ? LIMIT 1",
-            )
-            .bind(media.id)
-            .fetch_optional(state.store.pool())
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+            let next_refresh: Option<String> =
+                sqlx::query_scalar("SELECT next_refresh_at FROM media_items WHERE id = ? LIMIT 1")
+                    .bind(media.id)
+                    .fetch_optional(state.store.pool())
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten();
             if let Some(ref nr_str) = next_refresh
                 && !nr_str.trim().is_empty()
                 && let Some(nr_dt) = parse_compat_timestamp(nr_str)
@@ -12243,8 +12511,7 @@ pub(crate) async fn run_refresh_due_metadata_with_client(
                 name: s.name.clone(),
                 air_date: s.air_date.clone(),
                 episode_count: s.episode_count.max(s.episodes.len() as i32) as i64,
-                episodes_json: serde_json::to_string(&s.episodes)
-                    .unwrap_or_else(|_| "[]".into()),
+                episodes_json: serde_json::to_string(&s.episodes).unwrap_or_else(|_| "[]".into()),
                 created_at: now_iso.clone(),
                 updated_at: now_iso.clone(),
             })
@@ -12410,7 +12677,10 @@ pub(crate) async fn run_non_pt_post_delivery_cycle(state: &AppState) {
     // Even when the user pauses the subscription sweep scheduler, keep `poll_organizing_wanted`
     // running so already-downloaded items waiting to finish organizing NEVER stall forever!
     if !scheduler_active {
-        match orchestrator.poll_organizing_wanted(&wash_backend, now).await {
+        match orchestrator
+            .poll_organizing_wanted(&wash_backend, now)
+            .await
+        {
             Ok(rep) => {
                 if rep.fulfilled > 0 || rep.wash_deletions_enqueued > 0 || rep.wash_reverted > 0 {
                     state.emit_system_log(
@@ -12463,7 +12733,10 @@ pub(crate) async fn run_non_pt_post_delivery_cycle(state: &AppState) {
         Err(e) => warn!(error = %e, "PostDeliveryOrchestrator::poll_cloud_offline_attempts failed"),
     }
 
-    match orchestrator.poll_organizing_wanted(&wash_backend, now).await {
+    match orchestrator
+        .poll_organizing_wanted(&wash_backend, now)
+        .await
+    {
         Ok(rep) => {
             if rep.fulfilled > 0 || rep.wash_deletions_enqueued > 0 || rep.wash_reverted > 0 {
                 any_activity = true;
@@ -12779,7 +13052,11 @@ fn resolve_standalone_download_top_level(
     }
 
     let save_rel_prefix = (!mapped_save.trim().is_empty())
-        .then(|| Path::new(mapped_save.trim()).strip_prefix(src_root_path).ok())
+        .then(|| {
+            Path::new(mapped_save.trim())
+                .strip_prefix(src_root_path)
+                .ok()
+        })
         .flatten()
         .and_then(|rel| normalize_rel(&rel.to_string_lossy()));
 
@@ -12855,13 +13132,12 @@ pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
     let mut handed_off = 0usize;
     let mut all_live_keys: HashSet<String> = HashSet::new();
 
-    let fetched_lists = futures_util::future::join_all(downloaders.into_iter().map(
-        |(dl_id, dl)| async move {
+    let fetched_lists =
+        futures_util::future::join_all(downloaders.into_iter().map(|(dl_id, dl)| async move {
             let res = tokio::time::timeout(Duration::from_secs(30), dl.list_tasks()).await;
             (dl_id, dl, res)
-        },
-    ))
-    .await;
+        }))
+        .await;
 
     for (dl_id, dl, list_res) in fetched_lists {
         let Ok(Ok(tasks)) = list_res else {
@@ -12901,12 +13177,11 @@ pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
             }
 
             let st_lower = task.state.trim().to_ascii_lowercase();
-            let completed = !matches!(
-                st_lower.as_str(),
-                "checking" | "error" | "downloading" | "queued" | "stalled"
-            ) && (task.progress >= 0.999
-                || st_lower == "seeding"
-                || st_lower == "completed");
+            let completed =
+                !matches!(
+                    st_lower.as_str(),
+                    "checking" | "error" | "downloading" | "queued" | "stalled"
+                ) && (task.progress >= 0.999 || st_lower == "seeding" || st_lower == "completed");
             let completed_recently = (task.completed_at > 0
                 && now_unix.saturating_sub(task.completed_at)
                     <= DOWNLOAD_COMPLETE_RECENT_WINDOW_SECS)
@@ -13187,7 +13462,8 @@ pub(crate) async fn poll_standalone_completed_downloads_with_tracker(
     }
 
     // Prune expired media hints while preserving slow torrents still present in `all_live_keys`.
-    state.prune_downloader_media_hints(&all_live_keys, DOWNLOAD_COMPLETE_STATE_TTL.as_secs() as i64);
+    state
+        .prune_downloader_media_hints(&all_live_keys, DOWNLOAD_COMPLETE_STATE_TTL.as_secs() as i64);
     handed_off
 }
 
@@ -13362,17 +13638,10 @@ async fn match_and_dispatch_feed_items_to_subscriptions(
             .scan_part_followup_for_subscription(sub.id, &[], &part_opts, now_pf)
             .await
         {
-            let plans =
-                filter_part_followup_plans_for_subscription(cfg, &sub, &name_by_id, plans);
+            let plans = filter_part_followup_plans_for_subscription(cfg, &sub, &name_by_id, plans);
             if !plans.is_empty() {
                 total_dispatched += dispatch_part_followup_plans_for_subscription(
-                    state,
-                    sub.id,
-                    &media,
-                    &plans,
-                    &matched,
-                    &pref,
-                    now_pf,
+                    state, sub.id, &media, &plans, &matched, &pref, now_pf,
                 )
                 .await;
             }
@@ -13503,8 +13772,7 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
                 let src_id = src.id().to_owned();
                 let src_kind = src.kind().to_owned();
                 for item in resp.items {
-                    if let Some(row) =
-                        source_item_to_candidate_row(&src_id, &src_kind, &item, now)
+                    if let Some(row) = source_item_to_candidate_row(&src_id, &src_kind, &item, now)
                     {
                         candidate_rows.push(row);
                     }
@@ -13515,9 +13783,11 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
                 summary.skipped_sources += 1;
             }
             Ok(Err(e)) => {
-                summary
-                    .warnings
-                    .push(format!("源 {} ({}) Feed 拉取失败: {e}", src.id(), src.kind()));
+                summary.warnings.push(format!(
+                    "源 {} ({}) Feed 拉取失败: {e}",
+                    src.id(),
+                    src.kind()
+                ));
             }
             Err(_) => {
                 let msg = format!(
@@ -13539,9 +13809,7 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
             .upsert_resource_candidates_batch(&candidate_rows)
             .await
     {
-        summary
-            .warnings
-            .push(format!("Feed 候选池入库失败: {e}"));
+        summary.warnings.push(format!("Feed 候选池入库失败: {e}"));
     }
 
     if !collected_items.is_empty() {
@@ -13631,7 +13899,9 @@ where
     let mut enqueued = 0usize;
 
     for (key, entry) in snapshot {
-        if entry.added_at > 0 && now_unix.saturating_sub(entry.added_at) > MANUAL_OFFLINE_TIMEOUT_SECS {
+        if entry.added_at > 0
+            && now_unix.saturating_sub(entry.added_at) > MANUAL_OFFLINE_TIMEOUT_SECS
+        {
             state.manual_offline_tracker.remove(&key);
             continue;
         }
@@ -13651,8 +13921,8 @@ where
 
         match status.state {
             OfflineTaskState::Completed => {
-                let hint_val: Value = serde_json::from_str(entry.hint_json.trim())
-                    .unwrap_or_else(|_| json!({}));
+                let hint_val: Value =
+                    serde_json::from_str(entry.hint_json.trim()).unwrap_or_else(|_| json!({}));
                 let hint_str = |keys: &[&str]| -> String {
                     for k in keys {
                         if let Some(s) = hint_val.get(*k).and_then(Value::as_str) {
@@ -13673,7 +13943,8 @@ where
                     0
                 };
 
-                let media_type = normalized_media_type(&hint_str(&["media_type", "type"])).to_owned();
+                let media_type =
+                    normalized_media_type(&hint_str(&["media_type", "type"])).to_owned();
                 let tmdb_id = hint_i64(&["tmdb_id"]);
                 let is_locked = tmdb_id > 0 && (media_type == "movie" || media_type == "tv");
                 let canonical_title = {
@@ -13707,7 +13978,11 @@ where
                     .unwrap_or(false);
                 let origin = {
                     let o = hint_str(&["origin"]);
-                    if !o.is_empty() { o } else { "external_api".to_owned() }
+                    if !o.is_empty() {
+                        o
+                    } else {
+                        "external_api".to_owned()
+                    }
                 };
 
                 let save_path = if !entry.save_path.trim().is_empty() {
@@ -13733,7 +14008,8 @@ where
 
                 let strm_task_indexes_json = if entry.strm_task_index >= 0 {
                     format!("[{}]", entry.strm_task_index)
-                } else if let Some(arr) = hint_val.get("strm_task_indexes").and_then(Value::as_array)
+                } else if let Some(arr) =
+                    hint_val.get("strm_task_indexes").and_then(Value::as_array)
                 {
                     serde_json::to_string(arr).unwrap_or_else(|_| "[-1]".into())
                 } else {
@@ -13762,30 +14038,29 @@ where
                 };
 
                 let auto_organize = entry.auto_organize;
-                let (job_stage, job_status, job_error_code, job_error_message) = if auto_organize
-                    && snapshot_id == 0
-                {
-                    (
-                        "organize",
-                        "needs_review",
-                        MEDIA_ERROR_SNAPSHOT_MISSING,
-                        "手动离线完成但未能记录资源快照，已阻止自动整理",
-                    )
-                } else if auto_organize && organizer_task_index < 0 {
-                    (
-                        "organize",
-                        "needs_review",
-                        "",
-                        "未找到可用的云端整理任务，无法自动整理手动离线结果",
-                    )
-                } else {
-                    (
-                        if auto_organize { "organize" } else { "strm" },
-                        "pending",
-                        "",
-                        "",
-                    )
-                };
+                let (job_stage, job_status, job_error_code, job_error_message) =
+                    if auto_organize && snapshot_id == 0 {
+                        (
+                            "organize",
+                            "needs_review",
+                            MEDIA_ERROR_SNAPSHOT_MISSING,
+                            "手动离线完成但未能记录资源快照，已阻止自动整理",
+                        )
+                    } else if auto_organize && organizer_task_index < 0 {
+                        (
+                            "organize",
+                            "needs_review",
+                            "",
+                            "未找到可用的云端整理任务，无法自动整理手动离线结果",
+                        )
+                    } else {
+                        (
+                            if auto_organize { "organize" } else { "strm" },
+                            "pending",
+                            "",
+                            "",
+                        )
+                    };
                 let job = MediaPipelineJobRow {
                     id: 0,
                     correlation_id: format!(
@@ -14066,7 +14341,10 @@ fn resolve_local_strm_paths_for_deletion(
             for task in &strm_cfg.tasks {
                 if !driver_name.trim().is_empty()
                     && !task.storage_name.trim().is_empty()
-                    && !task.storage_name.trim().eq_ignore_ascii_case(driver_name.trim())
+                    && !task
+                        .storage_name
+                        .trim()
+                        .eq_ignore_ascii_case(driver_name.trim())
                 {
                     continue;
                 }
@@ -14111,7 +14389,9 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
     cached_pick_codes: &[String],
 ) -> (Vec<String>, Vec<String>) {
     let parsed_pickcode = parse_pickcode_remote_ref(&item.remote_path);
-    let inline_pick_code = parsed_pickcode.as_ref().and_then(|r| r.as_ref().ok().copied());
+    let inline_pick_code = parsed_pickcode
+        .as_ref()
+        .and_then(|r| r.as_ref().ok().copied());
     let norm_path = if parsed_pickcode.is_some() {
         String::new()
     } else {
@@ -14337,7 +14617,10 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
     let mut skipped_by_switch = 0usize;
     for row in fetched {
         if !cfg.emby.delayed_delete_enabled
-            && !row.source.trim().eq_ignore_ascii_case("subscription_upgrade")
+            && !row
+                .source
+                .trim()
+                .eq_ignore_ascii_case("subscription_upgrade")
         {
             skipped_by_switch += 1;
             continue;
@@ -14367,10 +14650,22 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
             "延迟删片安全熔断：本批 {} 个待删文件超过单批上限 {} 个，已中止自动清理",
             effective_files, limit_files
         );
-        state.emit_system_log("error", "filemanager", msg.clone(), None);
+        state.emit_system_log(
+            "error",
+            "filemanager",
+            msg.clone(),
+            Some(json!({
+                "action": "filemanager.pending_deletion_guard",
+                "skip_log_notify": true,
+                "effective_files": effective_files,
+                "limit_files": limit_files,
+            })),
+        );
         let alert = NotificationMessage {
-            title: "Lux 延迟删片触发安全熔断".into(),
-            body: msg.clone(),
+            title: "🛑 延迟删片安全熔断".into(),
+            body: format!(
+                "触发原因：单批待删数量超限\n待删文件：{effective_files} 个（上限 {limit_files} 个）\n状态：已自动中止清理，请人工确认"
+            ),
             throttle_key: Some("pending_deletion_guard_files".into()),
             throttle_secs: 3600,
         };
@@ -14379,16 +14674,28 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
     }
 
     if max_bytes > 0 && effective_bytes > max_bytes {
+        let effective_gb = effective_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let msg = format!(
             "延迟删片安全熔断：本批 {} 个待删文件总计 {:.2} GB，超过上限 {} GB，已中止自动清理",
-            effective_files,
-            effective_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            limit_gb
+            effective_files, effective_gb, limit_gb
         );
-        state.emit_system_log("error", "filemanager", msg.clone(), None);
+        state.emit_system_log(
+            "error",
+            "filemanager",
+            msg.clone(),
+            Some(json!({
+                "action": "filemanager.pending_deletion_guard",
+                "skip_log_notify": true,
+                "effective_files": effective_files,
+                "effective_bytes": effective_bytes,
+                "limit_gb": limit_gb,
+            })),
+        );
         let alert = NotificationMessage {
-            title: "Lux 延迟删片触发安全熔断".into(),
-            body: msg.clone(),
+            title: "🛑 延迟删片安全熔断".into(),
+            body: format!(
+                "触发原因：单批待删体积超限\n待删体积：{effective_gb:.2} GB / {effective_files} 个文件（上限 {limit_gb} GB）\n状态：已自动中止清理，请人工确认"
+            ),
             throttle_key: Some("pending_deletion_guard".into()),
             throttle_secs: 3600,
         };
@@ -14492,8 +14799,13 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                     .await;
                 continue;
             }
-            match resolve_remote_file_by_path(state, &driver_name, driver.as_ref(), &item.remote_path)
-                .await
+            match resolve_remote_file_by_path(
+                state,
+                &driver_name,
+                driver.as_ref(),
+                &item.remote_path,
+            )
+            .await
             {
                 Ok(vfs_file) => {
                     item.remote_file_id = vfs_file.id.trim().to_owned();
@@ -14607,7 +14919,9 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                         continue;
                     }
                     // Item-level fallback for non-fatal partial failures (e.g. one invalid file_id).
-                    for (idx, ((item, _), pcs)) in chunk.iter().zip(chunk_pickcodes.iter()).enumerate() {
+                    for (idx, ((item, _), pcs)) in
+                        chunk.iter().zip(chunk_pickcodes.iter()).enumerate()
+                    {
                         let fid = item.remote_file_id.trim().to_owned();
                         match driver.delete_files(std::slice::from_ref(&fid)).await {
                             Ok(()) => {
@@ -14634,9 +14948,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                                     for (rem, _) in &chunk[idx + 1..] {
                                         let _ = state
                                             .store
-                                            .update_pending_deletion_status(
-                                                rem.id, "failed", &imsg,
-                                            )
+                                            .update_pending_deletion_status(rem.id, "failed", &imsg)
                                             .await;
                                     }
                                     aborted_driver = true;
@@ -14787,7 +15099,10 @@ async fn run_emby_and_maintenance_loop(
     state
         .services
         .monitor
-        .set_running(emby_monitor_should_run_with_state(&state, &state.config.read()));
+        .set_running(emby_monitor_should_run_with_state(
+            &state,
+            &state.config.read(),
+        ));
     let monitor_for_drop = state.services.monitor.clone();
     let _monitor_running_guard = RunningFlagGuard::new(move || {
         monitor_for_drop.set_running(false);
@@ -14797,7 +15112,10 @@ async fn run_emby_and_maintenance_loop(
     if let Ok(recovered) = segment_worker.recover_stale(600).await
         && recovered > 0
     {
-        info!(recovered, "recovered stale segment backfill jobs on startup");
+        info!(
+            recovered,
+            "recovered stale segment backfill jobs on startup"
+        );
     }
 
     let mut tick_fast = tokio::time::interval(Duration::from_secs(10));
@@ -14862,19 +15180,10 @@ async fn run_emby_and_maintenance_loop(
                     match state.services.monitor.poll_sessions_once().await {
                         Ok(summary) => {
                             for alert in &summary.alerts {
-                                let msg = NotificationMessage {
-                                    title: format!(
-                                        "Emby 风控告警：{} ({})",
-                                        alert.user_name, alert.risk_type
-                                    ),
-                                    body: alert.detail.clone(),
-                                    throttle_key: Some(format!(
-                                        "emby_risk:{}:{}",
-                                        alert.user_id, alert.risk_type
-                                    )),
-                                    throttle_secs: 300,
-                                };
-                                let _ = state.notify_configured_channels(&msg).await;
+                                crate::routes::emby_segments::notify_emby_risk_alert(
+                                    &state, None, alert,
+                                )
+                                .await;
                                 state.emit_system_log(
                                     "warn",
                                     "emby",
@@ -15017,10 +15326,7 @@ pub(crate) async fn run_stale_pending_redeem_recovery_once(state: &AppState) -> 
     {
         Ok(recovered) => {
             if recovered > 0 {
-                warn!(
-                    recovered,
-                    "recovered stale pending points redeem orders"
-                );
+                warn!(recovered, "recovered stale pending points redeem orders");
                 state.emit_system_log(
                     "warn",
                     "economy",
@@ -15037,10 +15343,7 @@ pub(crate) async fn run_stale_pending_redeem_recovery_once(state: &AppState) -> 
     }
 }
 
-async fn run_economy_and_payment_loop(
-    state: AppState,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
+async fn run_economy_and_payment_loop(state: AppState, mut cancel_rx: watch::Receiver<bool>) {
     // Wire live shared `state.grace_worker` and `state.payment_reconciler` (NOT disconnected local copies!)
     let grace_worker = state.grace_worker.clone();
     let payment_reconciler = state.payment_reconciler.clone();
@@ -15147,10 +15450,7 @@ async fn run_economy_and_payment_loop(
     }
 }
 
-async fn run_hexpool_tunnel_supervisor(
-    state: AppState,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
+async fn run_hexpool_tunnel_supervisor(state: AppState, mut cancel_rx: watch::Receiver<bool>) {
     let mut cfg_events = state.events.subscribe();
 
     loop {
@@ -15158,10 +15458,14 @@ async fn run_hexpool_tunnel_supervisor(
             break;
         }
         let hp = state.config.read().hexpool.clone();
-        let active_target = (hp.enabled
-            && !hp.pool_url.trim().is_empty()
-            && !hp.node_token.trim().is_empty())
-        .then(|| (hp.pool_url.trim().to_owned(), hp.node_token.trim().to_owned()));
+        let active_target =
+            (hp.enabled && !hp.pool_url.trim().is_empty() && !hp.node_token.trim().is_empty())
+                .then(|| {
+                    (
+                        hp.pool_url.trim().to_owned(),
+                        hp.node_token.trim().to_owned(),
+                    )
+                });
 
         let Some((pool_url, node_token)) = active_target else {
             state.record_hexpool_ws_status(false, None);
@@ -15275,9 +15579,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use chrono::TimeZone;
-    use hexgate_core::{
-        BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsFile, VfsKind,
-    };
+    use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsFile, VfsKind};
     use hexgate_db::{Database, DownloadEpisodePlanRow};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15320,19 +15622,18 @@ mod tests {
         assert!(handle.task_count() >= 8);
         assert!(!handle.is_finished());
 
-        let converged = handle
-            .shutdown_with_timeout(Duration::from_secs(5))
-            .await;
+        let converged = handle.shutdown_with_timeout(Duration::from_secs(5)).await;
         assert!(converged, "all scheduler tasks must converge cooperatively");
 
         // Also test shutdown via state.shutdown_tx + handle.abort() compatibility path
         let handle2 = spawn_background_scheduler(state.clone());
         let _ = state.shutdown_tx.send(true);
         handle2.abort();
-        let converged2 = handle2
-            .shutdown_with_timeout(Duration::from_secs(5))
-            .await;
-        assert!(converged2, "shutdown_tx + abort() compatibility path must converge");
+        let converged2 = handle2.shutdown_with_timeout(Duration::from_secs(5)).await;
+        assert!(
+            converged2,
+            "shutdown_tx + abort() compatibility path must converge"
+        );
     }
 
     #[tokio::test]
@@ -15559,7 +15860,11 @@ mod tests {
                 .collect())
         }
 
-        async fn resolve_download(&self, _pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {
+        async fn resolve_download(
+            &self,
+            _pick_code: &str,
+            _user_agent: &str,
+        ) -> Result<DownloadInfo> {
             Err(HexError::Unsupported("not needed".into()))
         }
 
@@ -15633,7 +15938,9 @@ mod tests {
             let file_size = std::fs::metadata(local_path)
                 .map(|m| m.len() as i64)
                 .unwrap_or(0);
-            let file_sha1 = compute_local_file_sha1_hex(local_path).await.unwrap_or_default();
+            let file_sha1 = compute_local_file_sha1_hex(local_path)
+                .await
+                .unwrap_or_default();
             let dir_path = self.dir_path_for_id(remote_dir_id);
             let full_path = if dir_path == "/" {
                 format!("/{remote_name}")
@@ -15720,7 +16027,8 @@ mod tests {
                     if first_line.starts_with("GET ")
                         && first_line.contains("/Library/VirtualFolders")
                     {
-                        let body = r#"[{"Path":"/container/strm","Locations":["/container/strm"]}]"#;
+                        let body =
+                            r#"[{"Path":"/container/strm","Locations":["/container/strm"]}]"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -15731,8 +16039,7 @@ mod tests {
                     if first_line.starts_with("GET ")
                         && first_line.contains("/Library/MediaFolders")
                     {
-                        let body =
-                            r#"{"Items":[{"Path":"/container/strm","Locations":["/container/strm"]}]}"#;
+                        let body = r#"{"Items":[{"Path":"/container/strm","Locations":["/container/strm"]}]}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -15958,7 +16265,8 @@ mod tests {
         let del_id = wash
             .enqueue_wash_deletion(&WashDeletionRequest {
                 storage_id: "115".into(),
-                old_remote_path: "/TV/Severance (2022)/Season 02/Severance - S02E05 - 1080p.mkv".into(),
+                old_remote_path: "/TV/Severance (2022)/Season 02/Severance - S02E05 - 1080p.mkv"
+                    .into(),
                 old_remote_file_id: "fid_old_1080p".into(),
                 new_remote_path: records[0].current_path.clone(),
                 reason: "washed to 2160p".into(),
@@ -15966,7 +16274,12 @@ mod tests {
             .await
             .unwrap();
         assert!(del_id > 0);
-        let del_row = state.store.get_pending_deletion(del_id).await.unwrap().unwrap();
+        let del_row = state
+            .store
+            .get_pending_deletion(del_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(del_row.remote_file_id, "fid_old_1080p");
     }
 
@@ -16107,7 +16420,10 @@ mod tests {
             "organizer:0",
             "upload:0",
         ] {
-            assert!(ids.contains(expected), "missing scheduler job id: {expected}");
+            assert!(
+                ids.contains(expected),
+                "missing scheduler job id: {expected}"
+            );
         }
         for job in &jobs {
             for field in [
@@ -16129,10 +16445,7 @@ mod tests {
         let res = bridge.trigger_job("db_cleanup").await.unwrap();
         assert_eq!(res["ok"], true);
         let jobs_after = bridge.list_jobs();
-        let db_job = jobs_after
-            .iter()
-            .find(|j| j["id"] == "db_cleanup")
-            .unwrap();
+        let db_job = jobs_after.iter().find(|j| j["id"] == "db_cleanup").unwrap();
         assert!(db_job["last_run"].is_string());
 
         // Unknown job ID must return HexError::NotFound
@@ -16215,9 +16528,9 @@ mod tests {
                 .unwrap();
             ids.push(id);
         }
-        let err = run_delayed_pending_deletions_once(&state)
-            .await
-            .expect_err("4 due files must trip limit_files=3 circuit breaker (not hidden by SQL LIMIT)");
+        let err = run_delayed_pending_deletions_once(&state).await.expect_err(
+            "4 due files must trip limit_files=3 circuit breaker (not hidden by SQL LIMIT)",
+        );
         assert!(err.to_string().contains("安全熔断"));
         assert!(mock_driver.deleted_ids.lock().unwrap().is_empty());
 
@@ -16413,7 +16726,10 @@ mod tests {
             execute_scheduled_strm_task(&state, 0, &task, &strm_cfg, "192.168.1.99", false, rx)
                 .await
                 .unwrap();
-        assert!(used_inc2, "second scheduled run with valid baseline must run incrementally");
+        assert!(
+            used_inc2,
+            "second scheduled run with valid baseline must run incrementally"
+        );
         assert_eq!(
             mock_driver.full_tree_scans.load(Ordering::SeqCst),
             1,
@@ -16589,14 +16905,20 @@ mod tests {
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("");
                     let (body, extra) = if path.contains("/browser-challenge") {
-                        (json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 }).to_string(), "")
+                        (
+                            json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 }).to_string(),
+                            "",
+                        )
                     } else if path.contains("/browser-session") {
                         (
                             json!({ "code": "ok", "server_time_ms": Utc::now().timestamp_millis(), "ttl": 600 })
                                 .to_string(),
                             "Set-Cookie: __Host-portal_browser=bs-1; Path=/\r\n",
                         )
-                    } else if path.contains("/signin") || path.contains("/check-in") || path.contains("/checkin") {
+                    } else if path.contains("/signin")
+                        || path.contains("/check-in")
+                        || path.contains("/checkin")
+                    {
                         sc.fetch_add(1, Ordering::SeqCst);
                         (
                             json!({
@@ -16639,10 +16961,9 @@ mod tests {
                 enabled: true,
                 ..Default::default()
             };
-            dian_inst.extra.insert(
-                "auto_signin".into(),
-                serde_yaml_ng::Value::Bool(true),
-            );
+            dian_inst
+                .extra
+                .insert("auto_signin".into(), serde_yaml_ng::Value::Bool(true));
             dian_inst.extra.insert(
                 "signin_mode".into(),
                 serde_yaml_ng::Value::String("lucky".into()),
@@ -16667,9 +16988,18 @@ mod tests {
         assert!(!cron_tracker.should_fire(&daily.job_id, &sched, &t_0805));
 
         // 2. Startup catch-up window logic: 07:59 / 08:04 -> false; 09:30 -> true
-        let t_0759_utc = sh.with_ymd_and_hms(2026, 6, 15, 7, 59, 0).unwrap().with_timezone(&Utc);
-        let t_0804_utc = sh.with_ymd_and_hms(2026, 6, 15, 8, 4, 0).unwrap().with_timezone(&Utc);
-        let t_0930_utc = sh.with_ymd_and_hms(2026, 6, 15, 9, 30, 0).unwrap().with_timezone(&Utc);
+        let t_0759_utc = sh
+            .with_ymd_and_hms(2026, 6, 15, 7, 59, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_0804_utc = sh
+            .with_ymd_and_hms(2026, 6, 15, 8, 4, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let t_0930_utc = sh
+            .with_ymd_and_hms(2026, 6, 15, 9, 30, 0)
+            .unwrap()
+            .with_timezone(&Utc);
         assert!(!should_run_plugin_startup_catchup(daily, None, t_0759_utc));
         assert!(!should_run_plugin_startup_catchup(daily, None, t_0804_utc));
         assert!(should_run_plugin_startup_catchup(daily, None, t_0930_utc));
@@ -16737,7 +17067,11 @@ mod tests {
         let handle = spawn_scheduler(state.clone());
         let bridge = state.scheduler_bridge().unwrap();
         let listed = bridge.list_jobs();
-        assert!(listed.iter().any(|j| j["id"] == "plugin:dian115:daily_signin"));
+        assert!(
+            listed
+                .iter()
+                .any(|j| j["id"] == "plugin:dian115:daily_signin")
+        );
         let trig = bridge
             .trigger_job("plugin:dian115:daily_signin")
             .await
@@ -16834,10 +17168,9 @@ mod tests {
                 "driver".into(),
                 serde_yaml_ng::Value::String("nexusphp".into()),
             );
-            pt_live.extra.insert(
-                "auto_checkin".into(),
-                serde_yaml_ng::Value::Bool(false),
-            );
+            pt_live
+                .extra
+                .insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(false));
             pt_live.extra.insert(
                 "rss_url".into(),
                 serde_yaml_ng::Value::String(format!(
@@ -16862,10 +17195,9 @@ mod tests {
                 "driver".into(),
                 serde_yaml_ng::Value::String("mteam_api".into()),
             );
-            pt_mteam.extra.insert(
-                "auto_checkin".into(),
-                serde_yaml_ng::Value::Bool(true),
-            );
+            pt_mteam
+                .extra
+                .insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
 
             cfg.plugins.instances.push(pt_live);
             cfg.plugins.instances.push(pt_mteam);
@@ -16912,7 +17244,10 @@ mod tests {
 
         let rss2 = run_pt_rss_autofill_pass(&state).await.unwrap();
         assert_eq!(rss2["fetched_items"], 1);
-        assert_eq!(rss2["new_items"], 0, "second pass must deduplicate seen GUIDs");
+        assert_eq!(
+            rss2["new_items"], 0,
+            "second pass must deduplicate seen GUIDs"
+        );
     }
 
     #[tokio::test]
@@ -17036,7 +17371,10 @@ mod tests {
                 Ok(Vec::new())
             }
             async fn delete_files(&self, file_ids: &[String]) -> Result<()> {
-                self.deleted_ids.lock().unwrap().extend(file_ids.iter().cloned());
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(file_ids.iter().cloned());
                 Ok(())
             }
             async fn clean_recycle_bin(&self, _password: &str) -> Result<()> {
@@ -17346,7 +17684,8 @@ mod tests {
                             })
                             .to_string(),
                         )
-                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt11280740") {
+                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt11280740")
+                    {
                         idf.fetch_add(1, Ordering::SeqCst);
                         (
                             "200 OK",
@@ -17932,7 +18271,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut org_wanted = state.store.get_wanted_item(wanted_id).await.unwrap().unwrap();
+        let mut org_wanted = state
+            .store
+            .get_wanted_item(wanted_id)
+            .await
+            .unwrap()
+            .unwrap();
         org_wanted.status = "organizing".into();
         state.store.upsert_wanted_item(&org_wanted).await.unwrap();
         hexgate_subscription::save_wanted_selection_state(
@@ -17950,7 +18294,12 @@ mod tests {
         state.config.write().subscription.scheduler_enabled = Some(false);
         run_post_delivery_cycle(&state).await;
 
-        let finalized = state.store.get_wanted_item(wanted_id).await.unwrap().unwrap();
+        let finalized = state
+            .store
+            .get_wanted_item(wanted_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             finalized.status, "fulfilled",
             "paused subscription scheduler must still finalize organizing wanted items"
@@ -17958,7 +18307,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p1_20_source_feed_persists_resource_candidates_and_enforces_per_source_demand_gating() {
+    async fn p1_20_source_feed_persists_resource_candidates_and_enforces_per_source_demand_gating()
+    {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
@@ -18088,8 +18438,14 @@ mod tests {
             .unwrap();
 
         let sum = run_poll_all_source_feeds(&state).await;
-        assert_eq!(sum.polled_sources, 1, "only demanded source tg-a must be polled");
-        assert_eq!(sum.skipped_sources, 1, "unreferenced source tg-b must be skipped");
+        assert_eq!(
+            sum.polled_sources, 1,
+            "only demanded source tg-a must be polled"
+        );
+        assert_eq!(
+            sum.skipped_sources, 1,
+            "unreferenced source tg-b must be skipped"
+        );
         assert_eq!(sum.received_items, 1);
         assert_eq!(src_a.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -18110,7 +18466,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn p1_25_missing_offline_task_never_falsely_completes_and_downloader_consumes_media_hint() {
+    async fn p1_25_missing_offline_task_never_falsely_completes_and_downloader_consumes_media_hint()
+    {
         let dir = tempfile::tempdir().unwrap();
         let dl_dir = dir.path().join("dl_hint_test");
         std::fs::create_dir_all(&dl_dir).unwrap();
@@ -18495,8 +18852,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fallback_outcome.remote_path,
-            "/HexGate收件箱/pt_attempt_78",
+            fallback_outcome.remote_path, "/HexGate收件箱/pt_attempt_78",
             "unparsed PT pack must cleanly fall back to Scheme A inbox upload"
         );
     }
@@ -18625,7 +18981,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave17_p0_3_and_p0_4_standalone_download_creates_bound_snapshot_and_quarantines_unresolvable() {
+    async fn wave17_p0_3_and_p0_4_standalone_download_creates_bound_snapshot_and_quarantines_unresolvable()
+     {
         struct StandaloneMockDl {
             tasks: Mutex<Vec<hexgate_sources::DownloaderTask>>,
         }
@@ -18743,14 +19100,20 @@ mod tests {
         assert_eq!(pending_jobs.len(), 1);
         let ok_job = &pending_jobs[0];
         assert_eq!(ok_job.identity_mode, "locked");
-        assert!(ok_job.snapshot_id > 0, "standalone locked job must carry real snapshot_id");
+        assert!(
+            ok_job.snapshot_id > 0,
+            "standalone locked job must carry real snapshot_id"
+        );
         let snap = state
             .store
             .get_share_transfer_snapshot(ok_job.snapshot_id)
             .await
             .unwrap()
             .expect("snapshot must exist");
-        assert_eq!(snap.pipeline_job_id, ok_job.id, "P0-4: snapshot must be bound to pipeline_job_id");
+        assert_eq!(
+            snap.pipeline_job_id, ok_job.id,
+            "P0-4: snapshot must be bound to pipeline_job_id"
+        );
         assert!(snap.top_level_json.contains("Dune.Part.Two.2024.2160p.mkv"));
         let protected = state
             .store
@@ -18770,7 +19133,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave17_p1_14_and_p1_15_pt_scheme_b_partial_failure_fails_and_success_backfills_remote_ids_and_raii_cleans_stage() {
+    async fn wave17_p1_14_and_p1_15_pt_scheme_b_partial_failure_fails_and_success_backfills_remote_ids_and_raii_cleans_stage()
+     {
         struct PartialFailCloudDriver {
             inner: InMemoryCloudDriver,
             fail_needle: Mutex<Option<String>>,
@@ -18795,7 +19159,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
                 self.inner.resolve_download(pick_code, ua).await
@@ -18821,13 +19187,19 @@ mod tests {
                 if let Some(ref needle) = *self.fail_needle.lock().unwrap()
                     && remote_name.contains(needle.as_str())
                 {
-                    return Err(HexError::Other(format!("simulated upload failure for {remote_name}")));
+                    return Err(HexError::Other(format!(
+                        "simulated upload failure for {remote_name}"
+                    )));
                 }
                 self.inner
                     .upload_file(local_path, remote_dir_id, remote_name)
                     .await
             }
-            async fn list_changes(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                offset: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 self.inner.list_changes(offset, limit).await
             }
             async fn space_info(&self) -> Result<SpaceInfo> {
@@ -18840,8 +19212,16 @@ mod tests {
         let show_dir = dl_dir.join("Severance.S02.1080p");
         let stage_dir = dir.path().join("pt_stage");
         std::fs::create_dir_all(&show_dir).unwrap();
-        std::fs::write(show_dir.join("Severance.S02E01.1080p.WEB-DL.H264.mkv"), b"ep1").unwrap();
-        std::fs::write(show_dir.join("Severance.S02E02.1080p.WEB-DL.H264.mkv"), b"ep2").unwrap();
+        std::fs::write(
+            show_dir.join("Severance.S02E01.1080p.WEB-DL.H264.mkv"),
+            b"ep1",
+        )
+        .unwrap();
+        std::fs::write(
+            show_dir.join("Severance.S02E02.1080p.WEB-DL.H264.mkv"),
+            b"ep2",
+        )
+        .unwrap();
         std::fs::write(show_dir.join("bonus_ambiguous_clip.mkv"), b"bonus").unwrap();
 
         let db = Database::open_in_memory().await.unwrap();
@@ -18908,7 +19288,10 @@ mod tests {
                 overwrite_existing: false,
             })
             .await;
-        assert!(partial_err.is_err(), "partial Scheme B failure MUST fail instead of marking fulfilled");
+        assert!(
+            partial_err.is_err(),
+            "partial Scheme B failure MUST fail instead of marking fulfilled"
+        );
         assert!(
             !stage_dir.join("pt_direct_901").exists(),
             "Scheme B stage_root must be cleaned up on partial failure"
@@ -18982,8 +19365,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recs.len(), 1);
-        assert!(!recs[0].remote_file_id.is_empty(), "Scheme B must backfill remote_file_id");
-        assert!(!recs[0].pick_code.is_empty(), "Scheme B must backfill pick_code");
+        assert!(
+            !recs[0].remote_file_id.is_empty(),
+            "Scheme B must backfill remote_file_id"
+        );
+        assert!(
+            !recs[0].pick_code.is_empty(),
+            "Scheme B must backfill pick_code"
+        );
 
         // (c) P2: Scheme A failure automatically removes `stage_root` via RAII TempDirCleanupGuard!
         *drv.fail_needle.lock().unwrap() = Some("bonus_ambiguous_clip".into());
@@ -19015,7 +19404,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave17_p1_21_p1_22_p1_23_p1_24_sweep_no_tmdb_stamp_dynamic_cloud_index_and_empty_snapshot_needs_review() {
+    async fn wave17_p1_21_p1_22_p1_23_p1_24_sweep_no_tmdb_stamp_dynamic_cloud_index_and_empty_snapshot_needs_review()
+     {
         // 1. P1-21: Unverified search result must NOT be stamped with subscription tmdb_id/imdb_id/douban_id!
         let media = MediaItemRow {
             id: 1,
@@ -19047,7 +19437,8 @@ mod tests {
             download_factor: Some(0.0),
             ..Default::default()
         };
-        let persisted = candidate_input_to_persisted_row("pt-mteam", "pt", &media, &cand, Utc::now());
+        let persisted =
+            candidate_input_to_persisted_row("pt-mteam", "pt", &media, &cand, Utc::now());
         assert_eq!(persisted.tmdb_id, 0);
         assert!(persisted.imdb_id.is_empty());
         assert!(persisted.douban_id.is_empty());
@@ -19063,7 +19454,10 @@ mod tests {
             source_path: "/local/dl".into(),
             ..Default::default()
         }];
-        assert_eq!(resolve_cloud_organizer_task_index(&cfg, None, "/HexGate收件箱", "115"), None);
+        assert_eq!(
+            resolve_cloud_organizer_task_index(&cfg, None, "/HexGate收件箱", "115"),
+            None
+        );
         cfg.organizer.tasks.push(OrganizerTaskConfig {
             name: "Cloud 115".into(),
             enabled: true,
@@ -19107,7 +19501,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
                 self.inner.resolve_download(pick_code, ua).await
@@ -19156,7 +19552,11 @@ mod tests {
                 }
                 Ok(())
             }
-            async fn list_changes(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                offset: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 self.inner.list_changes(offset, limit).await
             }
             async fn space_info(&self) -> Result<SpaceInfo> {
@@ -19200,9 +19600,17 @@ mod tests {
             .await
             .unwrap();
         let jid_ok = out_ok.pipeline_job_id.unwrap();
-        let job_ok = state.store.get_media_pipeline_job(jid_ok).await.unwrap().unwrap();
+        let job_ok = state
+            .store
+            .get_media_pipeline_job(jid_ok)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(job_ok.status, "pending");
-        assert_eq!(job_ok.organizer_task_index, 1, "must skip local task 0 and use cloud task 1");
+        assert_eq!(
+            job_ok.organizer_task_index, 1,
+            "must skip local task 0 and use cloud task 1"
+        );
         let snap_ok = state
             .store
             .get_share_transfer_snapshot(job_ok.snapshot_id)
@@ -19300,7 +19708,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave17_p1_38_p1_39_and_p2_hexpool_sync_paused_strm_empty_scope_revoke_and_ws_telemetry() {
+    async fn wave17_p1_38_p1_39_and_p2_hexpool_sync_paused_strm_empty_scope_revoke_and_ws_telemetry()
+     {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
@@ -19413,7 +19822,10 @@ mod tests {
             }];
         }
         let cookies_cfg = state.config.read().cookies.clone();
-        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        state
+            .pool115
+            .sync_cookies_config(&cookies_cfg, None)
+            .unwrap();
 
         // storage:/plugin: prefix stripping & plugin inst.name -> inst.id alias resolution
         let d_by_id = resolve_storage_driver(&state, "plugin:openlist-1", "openlist");
@@ -19553,11 +19965,18 @@ mod tests {
             }];
         }
         let cookies_cfg = state.config.read().cookies.clone();
-        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        state
+            .pool115
+            .sync_cookies_config(&cookies_cfg, None)
+            .unwrap();
 
         // Multi-account sync must include BOTH unnamed main accounts with distinct drivers
         let sync_targets = collect_multi_account_sync_targets(&state);
-        assert_eq!(sync_targets.len(), 2, "unnamed 2nd main account must not be skipped");
+        assert_eq!(
+            sync_targets.len(),
+            2,
+            "unnamed 2nd main account must not be skipped"
+        );
         assert_eq!(sync_targets[0].account_key, "uid:11111");
         assert_eq!(sync_targets[1].account_key, "uid:22222");
         assert_eq!(sync_targets[0].driver.account_name(), "主账号 #1");
@@ -19574,12 +19993,17 @@ mod tests {
         assert_eq!(signin_targets[2].2.quota_key(), "uid:33333");
 
         // Distinct-UID account NOT present in pool115 must NOT silently fall back to primary_driver!
-        state.config.write().cookies.main_cookies.push(CookieAccount {
-            name: String::new(),
-            enabled: true,
-            cookie: "UID=99999_A1_1; CID=c9; SEID=s9".into(),
-            ..Default::default()
-        });
+        state
+            .config
+            .write()
+            .cookies
+            .main_cookies
+            .push(CookieAccount {
+                name: String::new(),
+                enabled: true,
+                cookie: "UID=99999_A1_1; CID=c9; SEID=s9".into(),
+                ..Default::default()
+            });
         let signin_after = collect_115_sign_in_targets(&state);
         assert_eq!(
             signin_after.len(),
@@ -19677,7 +20101,10 @@ mod tests {
             }];
         }
         let cookies_cfg = state.config.read().cookies.clone();
-        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+        state
+            .pool115
+            .sync_cookies_config(&cookies_cfg, None)
+            .unwrap();
 
         state
             .pool115
@@ -19716,7 +20143,10 @@ mod tests {
         assert_eq!(failed, 1);
 
         let persisted = state.persist_disabled_115_accounts().await;
-        assert_eq!(persisted, 1, "only the genuinely expired account must be auto-disabled");
+        assert_eq!(
+            persisted, 1,
+            "only the genuinely expired account must be auto-disabled"
+        );
 
         let cfg_after = state.config.read().cookies.clone();
         assert!(
@@ -19871,14 +20301,19 @@ mod tests {
         );
 
         // 3. D3-P2-3: PT Scheme B pipeline upserts remote_file_cache alongside organizer_records
-        state.config.write().organizer.tasks.push(OrganizerTaskConfig {
-            name: "Cloud 115".into(),
-            enabled: true,
-            task_type: "cloud".into(),
-            driver_name: "115".into(),
-            source_path: "/HexGate收件箱".into(),
-            ..Default::default()
-        });
+        state
+            .config
+            .write()
+            .organizer
+            .tasks
+            .push(OrganizerTaskConfig {
+                name: "Cloud 115".into(),
+                enabled: true,
+                task_type: "cloud".into(),
+                driver_name: "115".into(),
+                source_path: "/HexGate收件箱".into(),
+                ..Default::default()
+            });
         let scheme_b_rec = PtDirectUploadedRecord {
             source_path: "/downloads/Severance.S01E01.mkv".into(),
             remote_dir: "/TV/Severance (2022)/Season 01".into(),
@@ -20122,7 +20557,8 @@ mod tests {
                             })
                             .to_string(),
                         )
-                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt11280740") {
+                    } else if path.starts_with("/segments?") && path.contains("imdb_id=tt11280740")
+                    {
                         is_h.fetch_add(1, Ordering::SeqCst);
                         (
                             "200 OK",
@@ -20309,17 +20745,10 @@ mod tests {
         // 3. Editing root_path (keeping same task name & output_dir!) MUST NOT reuse /Movies baseline.
         task.path = "/TV".into();
         strm_cfg.tasks = vec![task.clone()];
-        let (rep3, used_inc3) = execute_scheduled_strm_task(
-            &state,
-            0,
-            &task,
-            &strm_cfg,
-            "127.0.0.1",
-            false,
-            rx,
-        )
-        .await
-        .unwrap();
+        let (rep3, used_inc3) =
+            execute_scheduled_strm_task(&state, 0, &task, &strm_cfg, "127.0.0.1", false, rx)
+                .await
+                .unwrap();
         assert!(
             !used_inc3,
             "edited root_path must invalidate previous baseline and trigger full scan"
@@ -20923,12 +21352,7 @@ mod tests {
 
         let watcher = PinnedShareWatcher::new(state.store.clone());
         let plans = watcher
-            .scan_part_followup_for_subscription(
-                sub_id,
-                &[],
-                &PartFollowupOptions::default(),
-                now,
-            )
+            .scan_part_followup_for_subscription(sub_id, &[], &PartFollowupOptions::default(), now)
             .await
             .unwrap();
         assert_eq!(plans.len(), 1);
@@ -21192,9 +21616,11 @@ mod tests {
             cfg.hexpool.enabled = false;
             cfg.hexpool.auto_sync = true;
         }
-        assert!(sync_hexpool_from_strm_reports(&state, std::slice::from_ref(&rep))
-            .await
-            .is_none());
+        assert!(
+            sync_hexpool_from_strm_reports(&state, std::slice::from_ref(&rep))
+                .await
+                .is_none()
+        );
 
         // Enabled HexPool ingests even if auto_sync is false (matching Go manager.go / strm_ingest.go)
         {
@@ -21380,17 +21806,10 @@ mod tests {
         );
 
         // 4. Sibling task 1 (TV) still receives its event 7002 cleanly via incremental sync!
-        let (rep_t2, used_inc_t2) = execute_scheduled_strm_task(
-            &state,
-            1,
-            &task_tv,
-            &strm_cfg,
-            "127.0.0.1",
-            false,
-            rx,
-        )
-        .await
-        .unwrap();
+        let (rep_t2, used_inc_t2) =
+            execute_scheduled_strm_task(&state, 1, &task_tv, &strm_cfg, "127.0.0.1", false, rx)
+                .await
+                .unwrap();
         assert!(used_inc_t2);
         assert_eq!(rep_t2.strm_written, 1);
         assert!(
@@ -21405,7 +21824,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave20_d2_p1_2_pt_scheme_a_and_b_uploads_run_ephemeral_without_conflicting_slot_zero() {
+    async fn wave20_d2_p1_2_pt_scheme_a_and_b_uploads_run_ephemeral_without_conflicting_slot_zero()
+    {
         struct GateableUploadDriver {
             inner: InMemoryCloudDriver,
             gate_prefix: String,
@@ -21432,7 +21852,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
                 self.inner.resolve_download(pick_code, ua).await
@@ -21466,7 +21888,11 @@ mod tests {
             async fn space_info(&self) -> Result<SpaceInfo> {
                 self.inner.space_info().await
             }
-            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                since_ts: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 self.inner.list_changes(since_ts, limit).await
             }
         }
@@ -21656,7 +22082,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
                 self.inner.resolve_download(pick_code, ua).await
@@ -21688,7 +22116,11 @@ mod tests {
             async fn space_info(&self) -> Result<SpaceInfo> {
                 self.inner.space_info().await
             }
-            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                since_ts: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 self.inner.list_changes(since_ts, limit).await
             }
         }
@@ -21747,9 +22179,8 @@ mod tests {
             paths: vec![local_file],
         };
         let state_bg = state.clone();
-        let upload_fut = tokio::spawn(async move {
-            handle_watched_upload_batch(&state_bg, &batch, None).await
-        });
+        let upload_fut =
+            tokio::spawn(async move { handle_watched_upload_batch(&state_bg, &batch, None).await });
 
         tokio::time::timeout(Duration::from_secs(3), started.notified())
             .await
@@ -21814,7 +22245,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
                 self.inner.resolve_download(pick_code, ua).await
@@ -21867,7 +22300,11 @@ mod tests {
             async fn space_info(&self) -> Result<SpaceInfo> {
                 self.inner.space_info().await
             }
-            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                since_ts: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 self.inner.list_changes(since_ts, limit).await
             }
         }
@@ -22015,13 +22452,8 @@ mod tests {
             &cand_quark,
             now + ChronoDuration::seconds(5),
         );
-        let row2 = candidate_input_to_persisted_row(
-            "tg-demo",
-            "cloud_share",
-            &media,
-            &cand_115,
-            now,
-        );
+        let row2 =
+            candidate_input_to_persisted_row("tg-demo", "cloud_share", &media, &cand_115, now);
         state
             .store
             .upsert_resource_candidates_batch(&[row1, row2])
@@ -22030,12 +22462,7 @@ mod tests {
 
         let watcher = PinnedShareWatcher::new(state.store.clone());
         let plans = watcher
-            .scan_part_followup_for_subscription(
-                sub_id,
-                &[],
-                &PartFollowupOptions::default(),
-                now,
-            )
+            .scan_part_followup_for_subscription(sub_id, &[], &PartFollowupOptions::default(), now)
             .await
             .unwrap();
         assert_eq!(plans.len(), 1);
@@ -22069,7 +22496,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave20_d4_p1_1_and_p1_3_plugin_scheduled_default_off_external_dedup_and_dian115_cache_reuse() {
+    async fn wave20_d4_p1_1_and_p1_3_plugin_scheduled_default_off_external_dedup_and_dian115_cache_reuse()
+     {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
@@ -22095,10 +22523,9 @@ mod tests {
             token: "tok-2".into(),
             ..Default::default()
         };
-        dian_enabled.extra.insert(
-            "auto_signin".into(),
-            serde_yaml_ng::Value::Bool(true),
-        );
+        dian_enabled
+            .extra
+            .insert("auto_signin".into(), serde_yaml_ng::Value::Bool(true));
         {
             let mut cfg = state.config.write();
             cfg.plugins.instances = vec![dian_default.clone(), dian_enabled.clone()];
@@ -22278,12 +22705,7 @@ mod tests {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let uw = Arc::new(Mutex::new(None));
         let ew = Arc::new(Mutex::new(None));
-        let loop_handle = tokio::spawn(run_config_reload_loop(
-            state.clone(),
-            cancel_rx,
-            uw,
-            ew,
-        ));
+        let loop_handle = tokio::spawn(run_config_reload_loop(state.clone(), cancel_rx, uw, ew));
 
         // Let the reload loop subscribe to `state.events`.
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -22322,7 +22744,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave21_b4_delayed_pending_deletions_empty_id_with_remote_path_switch_lookup_and_fail_safe() {
+    async fn wave21_b4_delayed_pending_deletions_empty_id_with_remote_path_switch_lookup_and_fail_safe()
+     {
         let dir = tempfile::tempdir().unwrap();
         let strm_dir = dir.path().join("strm");
         tokio::fs::create_dir_all(&strm_dir).await.unwrap();
@@ -22447,22 +22870,54 @@ mod tests {
         assert_eq!(purged_1, 1);
         assert!(mock_driver.deleted_ids.lock().unwrap().is_empty());
 
-        let row_emby_1 = state.store.get_pending_deletion(id_emby).await.unwrap().unwrap();
+        let row_emby_1 = state
+            .store
+            .get_pending_deletion(id_emby)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_emby_1.status, "pending");
-        assert!(strm_exists.exists(), "emby row protected by switch must keep .strm");
+        assert!(
+            strm_exists.exists(),
+            "emby row protected by switch must keep .strm"
+        );
 
-        let row_missing_1 = state.store.get_pending_deletion(id_missing).await.unwrap().unwrap();
+        let row_missing_1 = state
+            .store
+            .get_pending_deletion(id_missing)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_missing_1.status, "failed");
         assert!(!row_missing_1.error_message.is_empty());
-        assert!(strm_missing.exists(), "unresolved remote_path must preserve .strm");
+        assert!(
+            strm_missing.exists(),
+            "unresolved remote_path must preserve .strm"
+        );
 
-        let row_nodrv_1 = state.store.get_pending_deletion(id_nodrv).await.unwrap().unwrap();
+        let row_nodrv_1 = state
+            .store
+            .get_pending_deletion(id_nodrv)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_nodrv_1.status, "failed");
-        assert!(strm_nodrv.exists(), "unavailable driver must preserve .strm");
+        assert!(
+            strm_nodrv.exists(),
+            "unavailable driver must preserve .strm"
+        );
 
-        let row_local_1 = state.store.get_pending_deletion(id_local).await.unwrap().unwrap();
+        let row_local_1 = state
+            .store
+            .get_pending_deletion(id_local)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_local_1.status, "purged");
-        assert!(!strm_local.exists(), "true local_only row must remove local .strm");
+        assert!(
+            !strm_local.exists(),
+            "true local_only row must remove local .strm"
+        );
 
         // Phase 2: Enabling `delete_remote_115_enabled` resolves `id_emby`'s real `file_id` via
         // `get_dir_by_path` + `search_file_in_dir`, deletes it remotely, removes `.strm`, and marks purged.
@@ -22473,9 +22928,17 @@ mod tests {
             *mock_driver.deleted_ids.lock().unwrap(),
             vec!["fid_resolved_exists".to_owned()]
         );
-        let row_emby_2 = state.store.get_pending_deletion(id_emby).await.unwrap().unwrap();
+        let row_emby_2 = state
+            .store
+            .get_pending_deletion(id_emby)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_emby_2.status, "purged");
-        assert!(!strm_exists.exists(), "purged remote row must clean local .strm");
+        assert!(
+            !strm_exists.exists(),
+            "purged remote row must clean local .strm"
+        );
     }
 
     #[tokio::test]
@@ -22547,7 +23010,11 @@ mod tests {
             async fn space_info(&self) -> Result<SpaceInfo> {
                 Ok(SpaceInfo::default())
             }
-            async fn list_changes(&self, _since_ts: usize, _limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                _since_ts: usize,
+                _limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 Ok(Vec::new())
             }
         }
@@ -22611,7 +23078,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let row = state.store.get_pending_deletion(del_id).await.unwrap().unwrap();
+        let row = state
+            .store
+            .get_pending_deletion(del_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row.remote_file_id, "fid_old_drv");
         assert_eq!(row.size_bytes, 4096);
 
@@ -22678,7 +23150,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(&self, pick_code: &str, ua: &str) -> Result<DownloadInfo> {
                 self.inner.resolve_download(pick_code, ua).await
@@ -22731,7 +23205,11 @@ mod tests {
             async fn space_info(&self) -> Result<SpaceInfo> {
                 self.inner.space_info().await
             }
-            async fn list_changes(&self, since_ts: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+            async fn list_changes(
+                &self,
+                since_ts: usize,
+                limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
                 self.inner.list_changes(since_ts, limit).await
             }
         }
@@ -23177,10 +23655,7 @@ mod tests {
                 Ok(())
             }
             async fn delete_files(&self, ids: &[String]) -> Result<()> {
-                self.deleted_ids
-                    .lock()
-                    .unwrap()
-                    .extend(ids.iter().cloned());
+                self.deleted_ids.lock().unwrap().extend(ids.iter().cloned());
                 Ok(())
             }
             async fn upload_file(
@@ -23496,7 +23971,11 @@ mod tests {
         assert!(strm_task_matches_driver(&state, &task, "主账号"));
         assert!(strm_task_matches_driver(&state, &task, "cookie:uid:778899"));
         assert!(!strm_task_matches_driver(&state, &task, "副账号"));
-        assert!(!strm_task_matches_driver(&state, &task, "cookie:uid:990011"));
+        assert!(!strm_task_matches_driver(
+            &state,
+            &task,
+            "cookie:uid:990011"
+        ));
 
         // Seed an active incremental baseline under the exact scoped key used by scheduled STRM.
         let acct_key = {
@@ -23582,7 +24061,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave23_b5_delayed_deletions_guardrail_blocks_unsafe_local_paths_and_marks_local_only_failed()
-    {
+     {
         let dir = tempfile::tempdir().unwrap();
         let allowed_dir = dir.path().join("strm");
         let outside_dir = dir.path().join("outside");
@@ -23688,7 +24167,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row_valid.status, "purged");
-        assert!(!valid_file.exists(), "valid file inside allowed root must be removed");
+        assert!(
+            !valid_file.exists(),
+            "valid file inside allowed root must be removed"
+        );
 
         for (label, id) in [
             ("outside", id_outside),
@@ -23734,7 +24216,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave23_b5_pickcode_empty_rejected_offline_decode_p115open_and_post_delete_cache_cleanup()
-    {
+     {
         struct Open115PickcodeTestDriver {
             deleted_ids: Arc<std::sync::Mutex<Vec<String>>>,
             dir_lookups: Arc<std::sync::Mutex<Vec<String>>>,
@@ -23804,10 +24286,7 @@ mod tests {
                 Ok(())
             }
             async fn delete_files(&self, ids: &[String]) -> Result<()> {
-                self.deleted_ids
-                    .lock()
-                    .unwrap()
-                    .extend(ids.iter().cloned());
+                self.deleted_ids.lock().unwrap().extend(ids.iter().cloned());
                 Ok(())
             }
             async fn upload_file(
@@ -23870,9 +24349,10 @@ mod tests {
         state.drivers.register("main115", driver.clone());
 
         // 2. Empty "pickcode:" must return InvalidInput and NEVER touch driver.get_dir_by_path("/")
-        let empty_err = resolve_remote_file_by_path(&state, "115open", driver.as_ref(), "pickcode:")
-            .await
-            .unwrap_err();
+        let empty_err =
+            resolve_remote_file_by_path(&state, "115open", driver.as_ref(), "pickcode:")
+                .await
+                .unwrap_err();
         assert!(
             matches!(empty_err, HexError::InvalidInput(_)),
             "empty pickcode must fail with InvalidInput, got: {empty_err:?}"
@@ -24132,10 +24612,9 @@ mod tests {
                 "api_key".into(),
                 serde_yaml_ng::Value::String("api-only-key".into()),
             );
-            site_apikey_only.extra.insert(
-                "keepalive_enabled".into(),
-                serde_yaml_ng::Value::Bool(true),
-            );
+            site_apikey_only
+                .extra
+                .insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
 
             cfg.plugins.instances.push(site_with_rss);
             cfg.plugins.instances.push(site_no_rss);
@@ -24206,7 +24685,10 @@ mod tests {
         let res = run_pt_rss_autofill_pass(&state).await.unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["discovered_count"], 0);
-        assert_eq!(res["fetched_items"], 2, "feed items must be truncated to max_items_per_site=2");
+        assert_eq!(
+            res["fetched_items"], 2,
+            "feed items must be truncated to max_items_per_site=2"
+        );
         assert_eq!(res["new_items"], 2);
         assert_eq!(
             discover_hits.load(Ordering::SeqCst),
@@ -24224,9 +24706,17 @@ mod tests {
         assert_eq!(rss_job_enabled["enabled"], true);
 
         // 3. web_visit keepalive with only extra.api_key (no token / cookie) must report no_cookie
-        state.config.write().plugins.instances.retain(|i| i.id == "pt-web-apikey-only");
+        state
+            .config
+            .write()
+            .plugins
+            .instances
+            .retain(|i| i.id == "pt-web-apikey-only");
         let (ka_runs, ck_runs) = run_pt_keepalive_sweep(&state).await;
-        assert_eq!(ka_runs, 0, "web_visit site with api_key only must not run keepalive");
+        assert_eq!(
+            ka_runs, 0,
+            "web_visit site with api_key only must not run keepalive"
+        );
         assert_eq!(ck_runs, 0);
         let raw_ka = state
             .store
@@ -24421,9 +24911,16 @@ mod tests {
         assert_eq!(bytes_calls[0].1.category.as_deref(), Some("lux"));
         assert_eq!(
             bytes_calls[0].1.tags,
-            vec!["Lux".to_owned(), "subscription".to_owned(), "trial".to_owned()]
+            vec![
+                "Lux".to_owned(),
+                "subscription".to_owned(),
+                "trial".to_owned()
+            ]
         );
-        assert!(bytes_calls[0].1.paused, "selective trial torrent must be added paused");
+        assert!(
+            bytes_calls[0].1.paused,
+            "selective trial torrent must be added paused"
+        );
 
         let sel_calls = selected_calls.lock().unwrap().clone();
         assert_eq!(
@@ -24461,13 +24958,18 @@ mod tests {
         assert_eq!(url_calls[0].1.category.as_deref(), Some("lux"));
         assert_eq!(
             url_calls[0].1.tags,
-            vec!["Lux".to_owned(), "subscription".to_owned(), "trial".to_owned()]
+            vec![
+                "Lux".to_owned(),
+                "subscription".to_owned(),
+                "trial".to_owned()
+            ]
         );
         assert!(!url_calls[0].1.paused);
     }
 
     #[tokio::test]
-    async fn wave24_b6_add_trial_torrent_selection_failure_never_resumes_and_cleans_owned_and_preserves_already_exists() {
+    async fn wave24_b6_add_trial_torrent_selection_failure_never_resumes_and_cleans_owned_and_preserves_already_exists()
+     {
         type DeleteCallLog = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
         type SelectionCallLog = Arc<Mutex<Vec<Vec<usize>>>>;
         type DetailFileList = Arc<Mutex<Vec<hexgate_sources::DownloaderFile>>>;
@@ -24637,7 +25139,10 @@ mod tests {
         assert_eq!(urls[0].0, format!("magnet:?xt=urn:btih:{btih}"));
         assert!(urls[0].1.paused);
         assert_eq!(selection_attempts.load(Ordering::SeqCst), 5);
-        assert!(resumed.lock().unwrap().is_empty(), "must never call resume on selection failure");
+        assert!(
+            resumed.lock().unwrap().is_empty(),
+            "must never call resume on selection failure"
+        );
         assert_eq!(
             *deleted.lock().unwrap(),
             vec![(vec![btih.to_owned()], true)],
@@ -24783,51 +25288,50 @@ mod tests {
             .unwrap();
 
         let now_clone = now_iso.clone();
-        let items_handler = move |axum::extract::Query(params): axum::extract::Query<
-            HashMap<String, String>,
-        >| {
-            let ts = now_clone.clone();
-            async move {
-                let types = params.get("IncludeItemTypes").cloned().unwrap_or_default();
-                if types.eq_ignore_ascii_case("Series") {
-                    axum::Json(json!({
-                        "TotalRecordCount": 1,
-                        "Items": [{
-                            "Id": "ser-single-1",
-                            "Name": "Single Season Drama",
-                            "ProviderIds": { "Tmdb": "55501" }
-                        }]
-                    }))
-                } else if types.eq_ignore_ascii_case("Episode") {
-                    axum::Json(json!({
-                        "TotalRecordCount": 1,
-                        "Items": [{
-                            "Id": "ep-no-parent-season",
-                            "SeriesId": "ser-single-1",
-                            "SeriesName": "Single Season Drama",
-                            "IndexNumber": 3,
-                            "Path": "/mnt/local/SingleSeason.E03.mkv",
-                            "DateCreated": ts,
-                            "DateLastSaved": ts
-                        }]
-                    }))
-                } else if types.eq_ignore_ascii_case("Movie") {
-                    axum::Json(json!({
-                        "TotalRecordCount": 1,
-                        "Items": [{
-                            "Id": "mov-pre-1",
-                            "Name": "Dune: Part Two",
-                            "ProviderIds": { "Tmdb": "693134", "Imdb": "tt15239678" },
-                            "Path": "/mnt/local/Dune2.mkv",
-                            "DateCreated": ts,
-                            "DateLastSaved": ts
-                        }]
-                    }))
-                } else {
-                    axum::Json(json!({ "TotalRecordCount": 0, "Items": [] }))
+        let items_handler =
+            move |axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>| {
+                let ts = now_clone.clone();
+                async move {
+                    let types = params.get("IncludeItemTypes").cloned().unwrap_or_default();
+                    if types.eq_ignore_ascii_case("Series") {
+                        axum::Json(json!({
+                            "TotalRecordCount": 1,
+                            "Items": [{
+                                "Id": "ser-single-1",
+                                "Name": "Single Season Drama",
+                                "ProviderIds": { "Tmdb": "55501" }
+                            }]
+                        }))
+                    } else if types.eq_ignore_ascii_case("Episode") {
+                        axum::Json(json!({
+                            "TotalRecordCount": 1,
+                            "Items": [{
+                                "Id": "ep-no-parent-season",
+                                "SeriesId": "ser-single-1",
+                                "SeriesName": "Single Season Drama",
+                                "IndexNumber": 3,
+                                "Path": "/mnt/local/SingleSeason.E03.mkv",
+                                "DateCreated": ts,
+                                "DateLastSaved": ts
+                            }]
+                        }))
+                    } else if types.eq_ignore_ascii_case("Movie") {
+                        axum::Json(json!({
+                            "TotalRecordCount": 1,
+                            "Items": [{
+                                "Id": "mov-pre-1",
+                                "Name": "Dune: Part Two",
+                                "ProviderIds": { "Tmdb": "693134", "Imdb": "tt15239678" },
+                                "Path": "/mnt/local/Dune2.mkv",
+                                "DateCreated": ts,
+                                "DateLastSaved": ts
+                            }]
+                        }))
+                    } else {
+                        axum::Json(json!({ "TotalRecordCount": 0, "Items": [] }))
+                    }
                 }
-            }
-        };
+            };
 
         let mock_emby = axum::Router::new()
             .route("/Items", axum::routing::get(items_handler.clone()))
@@ -24877,8 +25381,8 @@ mod tests {
     #[tokio::test]
     async fn wave25_d3_trial_hash_excludes_preexisting_and_apply_selection_rejects_false() {
         use hexgate_sources::{
-            downloaders::SubmitTorrentResult, AddTorrentOptions, DownloaderClient, DownloaderFile,
-            DownloaderTask,
+            AddTorrentOptions, DownloaderClient, DownloaderFile, DownloaderTask,
+            downloaders::SubmitTorrentResult,
         };
         use hexgate_subscription::orchestrator::PtDeliveryBackend;
 
@@ -25089,7 +25593,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave26_d1_d3_delayed_purge_evicts_non115_cache_and_trial_already_exists_preserves_selection()
-    {
+     {
         type SelectionCalls = Arc<Mutex<Vec<Vec<usize>>>>;
         type DetailFiles = Arc<Mutex<Vec<hexgate_sources::DownloaderFile>>>;
 
@@ -25868,8 +26372,14 @@ mod tests {
         let (ka_runs, ck_runs) = run_pt_keepalive_sweep(&state).await;
         server_task.abort();
 
-        assert_eq!(ka_runs, 0, "API-key and torznab instances must not run keepalive");
-        assert_eq!(ck_runs, 0, "API-key and torznab instances must not run auto checkin");
+        assert_eq!(
+            ka_runs, 0,
+            "API-key and torznab instances must not run keepalive"
+        );
+        assert_eq!(
+            ck_runs, 0,
+            "API-key and torznab instances must not run auto checkin"
+        );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
@@ -25948,13 +26458,19 @@ mod tests {
         assert!(torrent_has_hexgate_tag(&[], "lux"));
         assert!(torrent_has_hexgate_tag(&[], "Lux"));
         assert!(torrent_has_hexgate_tag(&["Lux".into()], ""));
-        assert!(torrent_has_hexgate_tag(&["subscription".into(), "lux".into()], "other"));
+        assert!(torrent_has_hexgate_tag(
+            &["subscription".into(), "lux".into()],
+            "other"
+        ));
 
         // Legacy Hexgate category / tags remain supported for pre-existing torrents
         assert!(torrent_has_hexgate_tag(&[], "hexgate"));
         assert!(torrent_has_hexgate_tag(&[], "Hexgate"));
         assert!(torrent_has_hexgate_tag(&["Hexgate".into()], ""));
-        assert!(torrent_has_hexgate_tag(&["hexgate".into(), "trial".into()], "movies"));
+        assert!(torrent_has_hexgate_tag(
+            &["hexgate".into(), "trial".into()],
+            "movies"
+        ));
 
         // Unrelated category / tags are ignored
         assert!(!torrent_has_hexgate_tag(&[], ""));
@@ -26245,5 +26761,117 @@ mod tests {
         assert!(del_bodies.lock().unwrap()[3].contains(hash));
 
         srv.abort();
+    }
+
+    #[test]
+    fn arrival_report_enriches_tmdb_backdrop_metadata_and_quality() {
+        assert_eq!(
+            tmdb_arrival_image_url("/back.jpg", "/post.jpg"),
+            "https://image.tmdb.org/t/p/w780/back.jpg"
+        );
+        assert_eq!(
+            tmdb_arrival_image_url("", "post.jpg"),
+            "https://image.tmdb.org/t/p/w500/post.jpg"
+        );
+        assert_eq!(
+            tmdb_arrival_image_url("https://cdn.example/a.jpg", "/post.jpg"),
+            "https://cdn.example/a.jpg"
+        );
+
+        let report = hexgate_organizer::OrganizeRunReport {
+            task_name: "每日更新".into(),
+            items: vec![hexgate_organizer::OrganizePlanItem {
+                file: hexgate_core::VfsFile {
+                    id: "f1".into(),
+                    parent_id: "p1".into(),
+                    name: "GuYue.S01E11.2160p.DV.HEVC.mkv".into(),
+                    path: "/inbox/GuYue.S01E11.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    pick_code: String::new(),
+                    sha1: String::new(),
+                    thumb_url: String::new(),
+                    modified_at: None,
+                },
+                parsed: hexgate_organizer::ParsedMedia {
+                    title: "古乐风华录".into(),
+                    season: Some(1),
+                    episode: Some(11),
+                    resolution: "2160p".into(),
+                    hdr: "DV".into(),
+                    video_codec: "HEVC".into(),
+                    ..Default::default()
+                },
+                tmdb: Some(hexgate_organizer::TmdbMatch {
+                    tmdb_id: 245678,
+                    title: "古乐风华录".into(),
+                    year: Some(2026),
+                    media_type: "tv".into(),
+                    backdrop_path: "/gy_bg.jpg".into(),
+                    poster_path: "/gy_poster.jpg".into(),
+                    vote_average: 8.5,
+                    overview: "古风奇幻音乐之旅。".into(),
+                    ..Default::default()
+                }),
+                target_path: "/tv/古乐风华录/Season 01/S01E11.mkv".into(),
+                target_dir: "/tv/古乐风华录/Season 01".into(),
+                target_name: "S01E11.mkv".into(),
+                record_id: 0,
+                episode_plan_id: 0,
+                confidence: "high".into(),
+                needs_review: false,
+                review_reason: String::new(),
+                ambiguous_count: 0,
+                archive_to_extras: false,
+                move_root: false,
+                move_root_source_dir: String::new(),
+                move_root_dest_category: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let arrivals = build_arrivals_from_organize_report(&report);
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(arrivals[0].key, "tv:245678");
+        assert_eq!(arrivals[0].title, "古乐风华录");
+        assert_eq!(arrivals[0].episode, "S01E11");
+        assert_eq!(
+            arrivals[0].image,
+            "https://image.tmdb.org/t/p/w780/gy_bg.jpg"
+        );
+        assert_eq!(arrivals[0].year, Some(2026));
+        assert_eq!(arrivals[0].rating, Some(8.5));
+        assert_eq!(arrivals[0].overview, "古风奇幻音乐之旅。");
+        assert_eq!(arrivals[0].quality, "2160P · DV · HEVC");
+        assert_eq!(arrivals[0].source, "每日更新");
+    }
+
+    #[tokio::test]
+    async fn record_arrival_cross_path_dedupe_suppresses_matching_emby_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let arrivals = vec![ArrivalItem {
+            key: "tv:245678".into(),
+            title: "古乐风华录".into(),
+            episode: "S01E11".into(),
+            ..Default::default()
+        }];
+        record_arrival_cross_path_dedupe(&state, &arrivals);
+
+        let emby_key =
+            hexgate_services::normalize_arrival_dedupe_key("古乐风华录 (2026)", "s01e11").unwrap();
+        assert!(state.services.notifications.should_suppress(&emby_key, 180));
+
+        let next_ep_key =
+            hexgate_services::normalize_arrival_dedupe_key("古乐风华录", "S01E12").unwrap();
+        assert!(
+            !state
+                .services
+                .notifications
+                .should_suppress(&next_ep_key, 180)
+        );
     }
 }

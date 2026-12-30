@@ -5603,7 +5603,7 @@ async fn completed_scan_enqueues_new_media_once_for_webhook_destinations()
     assert_eq!(media_added_payload["addedCount"], 1);
     assert_eq!(
         media_added_payload["title"],
-        "Movies新增媒体：Alpha Movie（2020）"
+        "🎬 新片入库 · Alpha Movie（2020）"
     );
     assert_eq!(
         media_added_payload["sampleTitles"],
@@ -5612,7 +5612,12 @@ async fn completed_scan_enqueues_new_media_once_for_webhook_destinations()
     assert!(
         media_added_payload["content"]
             .as_str()
-            .is_some_and(|content| content.contains("总耗时：") && content.contains("新增清单："))
+            .is_some_and(|content| {
+                content.contains("电影 · 2020")
+                    && content.contains("媒体库：Movies")
+                    && !content.contains("总耗时：")
+                    && !content.contains("新增清单：")
+            })
     );
     let scan_completed_payload: String = sqlx::query_scalar(
         "SELECT payload_json FROM notification_events WHERE event_type = 'SCAN_COMPLETED'",
@@ -6280,14 +6285,16 @@ async fn completed_scan_enqueues_media_removed_for_missing_files()
     assert_eq!(removed_payload["removedSource"], "SCAN");
     assert_eq!(
         removed_payload["title"],
-        "Movies移除媒体：Alpha Movie（2020）"
+        "🗑️ 媒体已移除 · Alpha Movie（2020）"
     );
     assert_eq!(
         removed_payload["sampleTitles"],
         serde_json::json!(["Alpha Movie（2020）"])
     );
     assert!(removed_payload["content"].as_str().is_some_and(|content| {
-        content.contains("媒体已移除（扫描清理）") && content.contains("移除媒体：1 个")
+        content.contains("扫描清理")
+            && content.contains("移除 1 项")
+            && content.contains("媒体库：Movies")
     }));
     Ok(())
 }
@@ -10154,10 +10161,7 @@ async fn full_scan_manifest_updates_changed_strm_url_and_preserves_probe_and_cha
         )
         .fetch_one(database.pool())
         .await?;
-    assert_eq!(
-        empty_url.as_deref(),
-        Some("lux://115/populated-from-empty")
-    );
+    assert_eq!(empty_url.as_deref(), Some("lux://115/populated-from-empty"));
     assert_eq!(empty_kind.as_deref(), Some("URL"));
     assert_eq!(empty_probe, "NOT_CONFIGURED");
     Ok(())

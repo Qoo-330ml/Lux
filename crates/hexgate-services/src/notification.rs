@@ -532,10 +532,8 @@ impl NotificationService {
                     html_escape(&safe_content)
                 );
                 if let Some(link) = detail_url {
-                    html_body.push_str(&format!(
-                        "\n<a href=\"{}\">查看详情</a>",
-                        html_escape(link)
-                    ));
+                    html_body
+                        .push_str(&format!("\n<a href=\"{}\">查看详情</a>", html_escape(link)));
                 }
                 if let Some(img) = image_url {
                     let url = format!("{tg_base}/bot{bot_token}/sendPhoto");
@@ -651,11 +649,7 @@ impl NotificationService {
     /// Dispatch a [`RichNotificationPayload`] across all channels and/or `GoNotificationConfig`
     /// attached to this `NotificationService`.
     pub async fn send_rich_notification(&self, payload: &RichNotificationPayload) -> Result<usize> {
-        let channels = self
-            .channels
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let channels = self.channels.read().map(|g| g.clone()).unwrap_or_default();
         let go_cfg = self.go_config.read().ok().and_then(|g| g.clone());
 
         let mut sent = 0usize;
@@ -779,7 +773,9 @@ impl NotificationService {
         }
 
         if sent == 0 && errs.is_empty() {
-            return Err(HexError::Config("no enabled notification channels configured".into()));
+            return Err(HexError::Config(
+                "no enabled notification channels configured".into(),
+            ));
         }
         if !errs.is_empty() {
             return Err(HexError::Upstream {
@@ -802,12 +798,12 @@ impl NotificationService {
             return Err(HexError::InvalidInput("通知未启用".into()));
         }
         let title = if req.title.trim().is_empty() {
-            "测试通知".to_owned()
+            "🔔 Lux 通知测试成功".to_owned()
         } else {
             req.title.trim().to_owned()
         };
         let content = if req.content.trim().is_empty() {
-            "这是一条来自 Lux 的测试通知".to_owned()
+            "当前通知通道配置正常，可正常接收 Lux 入库与系统提醒。".to_owned()
         } else {
             req.content.trim().to_owned()
         };
@@ -952,8 +948,8 @@ impl NotificationService {
                 "agentid": agent_id,
                 "news": {
                     "articles": [{
-                        "title": safe.title,
-                        "description": safe.content,
+                        "title": truncate_utf8_bytes(&safe.title, 128),
+                        "description": truncate_utf8_bytes(&safe.content, 512),
                         "url": url,
                         "picurl": safe.image,
                     }]
@@ -965,7 +961,7 @@ impl NotificationService {
                 "msgtype": "textcard",
                 "agentid": agent_id,
                 "textcard": {
-                    "title": safe.title,
+                    "title": truncate_utf8_bytes(&safe.title, 128),
                     "description": safe_wechat_work_card_description(&safe.content),
                     "url": safe.link,
                     "btntxt": "查看详情",
@@ -1087,7 +1083,10 @@ impl NotificationService {
                 message: format!("删除企业微信应用菜单 HTTP {del_status}"),
             });
         }
-        let del_code = del_body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+        let del_code = del_body
+            .get("errcode")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         // errcode 46003 = menu data not exist (safe to continue to create)
         if del_code != 0 && del_code != 46003 {
             let errmsg = del_body
@@ -1294,7 +1293,10 @@ impl NotificationService {
         {
             return format!("{base}/send/{}.send", urlencoding::encode(trimmed));
         }
-        format!("https://sctapi.ftqq.com/{}.send", urlencoding::encode(trimmed))
+        format!(
+            "https://sctapi.ftqq.com/{}.send",
+            urlencoding::encode(trimmed)
+        )
     }
 
     async fn post_json(&self, url: &str, payload: &serde_json::Value) -> Result<()> {
@@ -1339,6 +1341,16 @@ pub struct ArrivalItem {
     pub image: String,
     #[serde(default)]
     pub link: String,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 type ArrivalEmitter = Arc<dyn Fn(RichNotificationMessage) + Send + Sync>;
@@ -1481,17 +1493,24 @@ impl ArrivalCoalescer {
     }
 }
 
-/// Pure function grouping `ArrivalItem`s into coalesced notifications (Go `deliver()` parity).
+/// Pure function grouping `ArrivalItem`s into coalesced notifications with sorted/compacted
+/// episode ranges, rich metadata lines, and cover/link preservation.
 pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotificationMessage> {
     if items.is_empty() {
         return Vec::new();
     }
     struct Group {
         title: String,
+        media_type: String,
         episodes: Vec<String>,
         count: usize,
         image: String,
         link: String,
+        year: Option<i32>,
+        rating: Option<f64>,
+        overview: String,
+        quality: String,
+        source: String,
     }
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Group> = HashMap::new();
@@ -1507,15 +1526,24 @@ pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotifi
             order.push(key.clone());
             Group {
                 title: it.title.clone(),
+                media_type: it.media_type.trim().to_ascii_lowercase(),
                 episodes: Vec::new(),
                 count: 0,
-                image: it.image.clone(),
-                link: it.link.clone(),
+                image: it.image.trim().to_owned(),
+                link: it.link.trim().to_owned(),
+                year: it.year.filter(|y| *y > 0),
+                rating: it.rating.filter(|r| r.is_finite() && *r > 0.0),
+                overview: it.overview.trim().to_owned(),
+                quality: it.quality.trim().to_owned(),
+                source: it.source.trim().to_owned(),
             }
         });
         g.count += 1;
         if !it.episode.trim().is_empty() {
             g.episodes.push(it.episode.trim().to_owned());
+        }
+        if g.media_type.is_empty() && !it.media_type.trim().is_empty() {
+            g.media_type = it.media_type.trim().to_ascii_lowercase();
         }
         if g.image.is_empty() && !it.image.trim().is_empty() {
             g.image = it.image.trim().to_owned();
@@ -1523,55 +1551,279 @@ pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotifi
         if g.link.is_empty() && !it.link.trim().is_empty() {
             g.link = it.link.trim().to_owned();
         }
+        if g.year.is_none() {
+            g.year = it.year.filter(|y| *y > 0);
+        }
+        if g.rating.is_none() {
+            g.rating = it.rating.filter(|r| r.is_finite() && *r > 0.0);
+        }
+        if g.overview.is_empty() && !it.overview.trim().is_empty() {
+            g.overview = it.overview.trim().to_owned();
+        }
+        if g.quality.is_empty() && !it.quality.trim().is_empty() {
+            g.quality = it.quality.trim().to_owned();
+        }
+        if g.source.is_empty() && !it.source.trim().is_empty() {
+            g.source = it.source.trim().to_owned();
+        }
     }
 
     if items.len() > COALESCE_MAX_BATCH_FILES || order.len() > COALESCE_MAX_BATCH_TITLES {
+        let mut lines: Vec<String> = order
+            .iter()
+            .take(5)
+            .map(|k| {
+                let g = &groups[k];
+                let name = if g.title.trim().is_empty() {
+                    k.as_str()
+                } else {
+                    g.title.trim()
+                };
+                if g.count > 1 {
+                    format!("· {name}（{} 个文件）", g.count)
+                } else {
+                    format!("· {name}")
+                }
+            })
+            .collect();
+        if order.len() > 5 {
+            lines.push(format!(
+                "· … 等共 {} 部作品（{} 个文件）",
+                order.len(),
+                items.len()
+            ));
+        }
+        let first_image = order
+            .iter()
+            .find_map(|k| {
+                let img = groups[k].image.trim();
+                (!img.is_empty()).then(|| img.to_owned())
+            })
+            .unwrap_or_default();
+        let first_link = order
+            .iter()
+            .find_map(|k| {
+                let link = groups[k].link.trim();
+                (!link.is_empty()).then(|| link.to_owned())
+            })
+            .unwrap_or_default();
         return vec![RichNotificationMessage {
             title: format!(
-                "媒体入库汇总（{} 部作品 · {} 个文件）",
+                "✨ 媒体入库汇总（{} 部作品 · {} 个文件）",
                 order.len(),
                 items.len()
             ),
-            content: format!(
-                "本轮共完成 {} 个媒体文件入库，涉及 {} 部影视作品（为防刷屏已自动合并为摘要通知）。",
-                items.len(),
-                order.len()
-            ),
-            ..Default::default()
+            content: lines.join("\n"),
+            image: first_image,
+            icon: String::new(),
+            link: first_link,
         }];
     }
 
     let mut out = Vec::with_capacity(order.len());
     for k in order {
         let g = &groups[&k];
-        let title = if g.title.trim().is_empty() {
+        let raw_title = if g.title.trim().is_empty() {
             k.as_str()
         } else {
             g.title.trim()
         };
-        let content = if g.episodes.len() > 1 {
-            let preview: Vec<&str> = g.episodes.iter().take(5).map(String::as_str).collect();
-            let suffix = if g.episodes.len() > 5 {
-                format!(" 等共 {} 集", g.episodes.len())
+        let is_tv = g.media_type == "tv" || !g.episodes.is_empty();
+        let is_movie = !is_tv && g.media_type == "movie";
+        let is_upload = !is_tv && g.media_type == "upload";
+
+        let unique_ep_count = count_unique_episodes(&g.episodes);
+        let title = if is_tv {
+            if unique_ep_count > 1 {
+                format!("📺 新剧入库 · {raw_title}（+{unique_ep_count} 集）")
             } else {
-                String::new()
+                format!("📺 新剧入库 · {raw_title}")
+            }
+        } else if is_movie {
+            let with_year = match g.year {
+                Some(y)
+                    if !raw_title.ends_with(&format!("({y})"))
+                        && !raw_title.ends_with(&format!("（{y}）")) =>
+                {
+                    format!("{raw_title}（{y}）")
+                }
+                _ => raw_title.to_owned(),
             };
-            format!("新增 {} 集：{}{}", g.count, preview.join("、"), suffix)
-        } else if g.episodes.len() == 1 {
-            format!("新增剧集：{}", g.episodes[0])
-        } else if g.count > 1 {
-            format!("新增 {} 个文件", g.count)
+            format!("🎬 新片入库 · {with_year}")
+        } else if is_upload {
+            format!("📦 文件入库 · {raw_title}")
         } else {
-            "新媒体已整理入库".to_owned()
+            format!("✨ 新媒体入库 · {raw_title}")
         };
+
+        let mut lines = Vec::new();
+        if is_tv {
+            if unique_ep_count > 1 {
+                let compact = compact_arrival_episodes(&g.episodes);
+                lines.push(format!("已更新：{compact}（共 {unique_ep_count} 集）"));
+            } else if let Some(ep) = g.episodes.first() {
+                lines.push(format_single_arrival_episode(ep));
+            } else if g.count > 1 {
+                lines.push(format!("新增 {} 个文件", g.count));
+            }
+        } else if g.count > 1 {
+            lines.push(format!("新增 {} 个文件", g.count));
+        }
+
+        let mut meta_parts = Vec::new();
+        if is_tv {
+            meta_parts.push("剧集".to_owned());
+        } else if is_movie {
+            meta_parts.push("电影".to_owned());
+        }
+        if let Some(y) = g.year {
+            meta_parts.push(y.to_string());
+        }
+        if let Some(r) = g.rating {
+            meta_parts.push(format!("★ {r:.1}"));
+        }
+        if !g.quality.is_empty() {
+            meta_parts.push(g.quality.clone());
+        }
+        if !meta_parts.is_empty() {
+            lines.push(meta_parts.join(" · "));
+        }
+        if !g.source.is_empty() {
+            lines.push(format!("来源：{}", g.source));
+        }
+        if !g.overview.is_empty() {
+            lines.push(format!("简介：{}", truncate_chars_compact(&g.overview, 90)));
+        }
+        if lines.is_empty() {
+            lines.push("新媒体已整理入库".to_owned());
+        }
+
         out.push(RichNotificationMessage {
-            title: format!("媒体入库｜{title}"),
-            content,
+            title,
+            content: lines.join("\n"),
             image: g.image.clone(),
             icon: String::new(),
             link: g.link.clone(),
         });
     }
+    out
+}
+
+fn parse_arrival_se_code(raw: &str) -> Option<(u32, u32)> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let rest = upper.strip_prefix('S')?;
+    let (s_str, e_str) = rest.split_once('E')?;
+    if s_str.is_empty()
+        || e_str.is_empty()
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+        || !e_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((s_str.parse::<u32>().ok()?, e_str.parse::<u32>().ok()?))
+}
+
+fn count_unique_episodes(raw: &[String]) -> usize {
+    let mut parsed: Vec<(u32, u32)> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pair) = parse_arrival_se_code(trimmed) {
+            parsed.push(pair);
+        } else if !other.iter().any(|existing| existing == trimmed) {
+            other.push(trimmed.to_owned());
+        }
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
+    parsed.len() + other.len()
+}
+
+fn format_single_arrival_episode(raw: &str) -> String {
+    if let Some((season, episode)) = parse_arrival_se_code(raw) {
+        if season == 0 {
+            format!("特别篇 第{episode}集（S00E{episode:02}）")
+        } else {
+            format!("第{season}季 第{episode}集（S{season:02}E{episode:02}）")
+        }
+    } else {
+        format!("新增剧集：{}", raw.trim())
+    }
+}
+
+fn compact_arrival_episodes(raw: &[String]) -> String {
+    let mut parsed: Vec<(u32, u32)> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pair) = parse_arrival_se_code(trimmed) {
+            parsed.push(pair);
+        } else if !other.iter().any(|existing| existing == trimmed) {
+            other.push(trimmed.to_owned());
+        }
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < parsed.len() {
+        let (season, start_ep) = parsed[idx];
+        let mut end_ep = start_ep;
+        while idx + 1 < parsed.len()
+            && parsed[idx + 1].0 == season
+            && parsed[idx + 1].1 == end_ep.saturating_add(1)
+        {
+            idx += 1;
+            end_ep = parsed[idx].1;
+        }
+        if end_ep > start_ep {
+            segments.push(format!("S{season:02}E{start_ep:02}–E{end_ep:02}"));
+        } else {
+            segments.push(format!("S{season:02}E{start_ep:02}"));
+        }
+        idx += 1;
+    }
+    segments.extend(other);
+    if segments.len() > 6 {
+        format!("{} 等", segments[..6].join("、"))
+    } else {
+        segments.join("、")
+    }
+}
+
+fn truncate_chars_compact(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > budget {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ELLIPSIS);
     out
 }
 
@@ -1617,13 +1869,8 @@ pub fn canonical_notification_event(raw: &str) -> String {
     }
     match lower.as_str() {
         // Organizer & media arrival
-        "organizer"
-        | "media_arrival"
-        | "media_arrived"
-        | "arrival"
-        | "share_transfer"
-        | "share"
-        | "pipeline" => "organizer".to_owned(),
+        "organizer" | "media_arrival" | "media_arrived" | "arrival" | "share_transfer"
+        | "share" | "pipeline" => "organizer".to_owned(),
         // STRM & life events
         "strm" | "life_event" | "life_events" => "strm".to_owned(),
         // Upload
@@ -1638,34 +1885,18 @@ pub fn canonical_notification_event(raw: &str) -> String {
         | "media_request"
         | "request" => "resource_subscriber".to_owned(),
         // Account / 115 / cookies
-        "account"
-        | "115"
-        | "115open"
-        | "p115"
-        | "user"
-        | "profile"
-        | "cookie"
-        | "cookiesync"
-        | "cookiecloud"
-        | "auth" => "account".to_owned(),
-        // Emby / library / segments
-        "emby" | "mediasegments" | "segments" | "library.new" => "emby".to_owned(),
+        "account" | "115" | "115open" | "p115" | "user" | "profile" | "cookie" | "cookiesync"
+        | "cookiecloud" | "auth" => "account".to_owned(),
+        // Emby / library / segments / Lux core media library events
+        "emby" | "mediasegments" | "segments" | "library.new" | "media_added" | "media_removed"
+        | "scan_completed" | "scan_failed" | "metadata_updated" => "emby".to_owned(),
         // Playback / monitor / risk / ban
         "playback" | "ban" | "risk" | "monitor" | "emby_monitor" | "emby_risk" => {
             "playback".to_owned()
         }
-        // System / payment / economy / hexpool / infra
-        "system"
-        | "payment"
-        | "payment_anomaly"
-        | "economy"
-        | "hexpool"
-        | "backup"
-        | "config"
-        | "license"
-        | "server"
-        | "storage"
-        | "filemanager" => "system".to_owned(),
+        // System / payment / economy / hexpool / infra / Lux background jobs
+        "system" | "payment" | "payment_anomaly" | "economy" | "hexpool" | "backup" | "config"
+        | "license" | "server" | "storage" | "filemanager" | "job_failed" => "system".to_owned(),
         _ => {
             if lower.starts_with("playback.")
                 || lower.starts_with("playback_")
@@ -1718,6 +1949,39 @@ pub fn canonical_notification_event(raw: &str) -> String {
     }
 }
 
+/// Normalize a media title + optional episode tag (e.g. `S01E11`) into a shared cross-path
+/// arrival deduplication key used between Hexgate `ArrivalCoalescer` and Emby `library.new`
+/// webhook notifications so standalone setups do not alert twice for the same episode/movie.
+pub fn normalize_arrival_dedupe_key(title: &str, episode: &str) -> Option<String> {
+    let mut cleaned = title.trim().to_owned();
+    // Strip trailing year in ASCII or full-width parentheses, e.g. `Title (2025)` / `标题（2025）`.
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some(pos) = cleaned.rfind(open)
+            && cleaned.ends_with(close)
+        {
+            let inner = cleaned[pos + open.len_utf8()..cleaned.len() - close.len_utf8()].trim();
+            if inner.len() == 4 && inner.chars().all(|c| c.is_ascii_digit()) {
+                cleaned.truncate(pos);
+                cleaned = cleaned.trim().to_owned();
+            }
+        }
+    }
+    let norm_title: String = cleaned
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if norm_title.is_empty() {
+        return None;
+    }
+    let ep_upper = episode.trim().to_ascii_uppercase();
+    let norm_ep: String = ep_upper
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    Some(format!("arrival_cross:{norm_title}:{norm_ep}"))
+}
+
 /// Check `Notification.Events` whitelist using canonical Go event mapping
 /// (explicit empty list mutes all non-empty events, matching Go `notificationEventAllowed`;
 /// `"*"` / `"all"` matches all; empty `event` is always allowed).
@@ -1765,35 +2029,70 @@ pub fn render_webhook_body(
         rendered = rendered.replace(pat, &val);
     }
     let _: serde_json::Value = serde_json::from_str(&rendered).map_err(|e| {
-        HexError::InvalidInput(format!(
-            "webhook body template rendered invalid JSON: {e}"
-        ))
+        HexError::InvalidInput(format!("webhook body template rendered invalid JSON: {e}"))
     })?;
     Ok(rendered.into_bytes())
 }
 
-/// Convert multi-line text into WeChat Work `textcard` HTML `<div class="normal">...</div>`
+fn wechat_work_card_div_class(line_index: usize, line: &str) -> &'static str {
+    let is_secondary = [
+        "媒体库：",
+        "来源：",
+        "设备：",
+        "IP：",
+        "路径：",
+        "大小：",
+        "码率：",
+        "字幕：",
+        "匹配：",
+        "处理 ",
+        "处理：",
+        "总耗时：",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix));
+    if is_secondary {
+        return "gray";
+    }
+    let is_highlight = line.starts_with("错误：")
+        || line.starts_with("失败")
+        || line.starts_with("异常")
+        || (line_index == 0
+            && (line.starts_with("已更新：")
+                || line.starts_with("第")
+                || line.starts_with("特别篇")
+                || line.starts_with('●')
+                || line.starts_with('○')
+                || line.starts_with('█')
+                || line.starts_with('░')
+                || line.contains("★ ")));
+    if is_highlight { "highlight" } else { "normal" }
+}
+
+/// Convert multi-line text into WeChat Work `textcard` HTML (`highlight` / `normal` / `gray`)
 /// strictly capped at 512 bytes without breaking UTF-8 codepoints or HTML entities.
 pub fn safe_wechat_work_card_description(text: &str) -> String {
     const LIMIT: usize = 512;
-    const OPEN: &str = r#"<div class="normal">"#;
     const CLOSE: &str = "</div>";
     let mut parts: Vec<String> = Vec::new();
     let mut used_len = 0usize;
 
-    for raw_line in text.split('\n') {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let overhead = OPEN.len() + CLOSE.len();
+    for (line_index, raw_line) in text
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let css_class = wechat_work_card_div_class(line_index, raw_line);
+        let open = format!(r#"<div class="{css_class}">"#);
+        let overhead = open.len() + CLOSE.len();
         if used_len + overhead + 3 >= LIMIT {
             break;
         }
         let avail = LIMIT - used_len - overhead;
-        let mut escaped = html_escape(line);
+        let mut escaped = html_escape(raw_line);
         if escaped.len() > avail {
-            let mut chars: Vec<char> = line.chars().collect();
+            let mut chars: Vec<char> = raw_line.chars().collect();
             while !chars.is_empty() {
                 let cand: String = chars.iter().collect();
                 let esc = html_escape(&cand);
@@ -1807,7 +2106,7 @@ pub fn safe_wechat_work_card_description(text: &str) -> String {
                 escaped = "…".to_owned();
             }
         }
-        let block = format!("{OPEN}{escaped}{CLOSE}");
+        let block = format!("{open}{escaped}{CLOSE}");
         used_len += block.len();
         parts.push(block);
     }
@@ -1909,7 +2208,9 @@ pub fn decrypt_wechat_work_callback_with_corp_id(
         .decode(enc)
         .map_err(|e| HexError::Parse(format!("decode encrypted message failed: {e}")))?;
     if raw.is_empty() || !raw.len().is_multiple_of(16) {
-        return Err(HexError::Parse("invalid encrypted message block size".into()));
+        return Err(HexError::Parse(
+            "invalid encrypted message block size".into(),
+        ));
     }
     let mut iv = [0u8; 16];
     iv.copy_from_slice(&key[..16]);
@@ -1919,10 +2220,12 @@ pub fn decrypt_wechat_work_callback_with_corp_id(
 
     let unpadded = pkcs7_unpad_block(&raw, WECOM_PKCS7_BLOCK_SIZE)?;
     if unpadded.len() < 20 {
-        return Err(HexError::Parse("decrypted WeChat Work payload too short".into()));
+        return Err(HexError::Parse(
+            "decrypted WeChat Work payload too short".into(),
+        ));
     }
-    let msg_len = u32::from_be_bytes([unpadded[16], unpadded[17], unpadded[18], unpadded[19]])
-        as usize;
+    let msg_len =
+        u32::from_be_bytes([unpadded[16], unpadded[17], unpadded[18], unpadded[19]]) as usize;
     if 20 + msg_len > unpadded.len() {
         return Err(HexError::Parse(
             "invalid decrypted WeChat Work message length".into(),
@@ -1970,7 +2273,12 @@ pub fn encrypt_wechat_work_callback(
         .map_err(|_| HexError::Other("WeChat Work AES-256-CBC encrypt failed".into()))?;
     let encrypted = base64::engine::general_purpose::STANDARD.encode(&buf);
 
-    let mut parts = [token.trim(), timestamp.trim(), nonce.trim(), encrypted.as_str()];
+    let mut parts = [
+        token.trim(),
+        timestamp.trim(),
+        nonce.trim(),
+        encrypted.as_str(),
+    ];
     parts.sort_unstable();
     let sig = hex::encode(Sha1::digest(parts.concat().as_bytes()));
     Ok((encrypted, sig))
@@ -2159,9 +2467,15 @@ mod tests {
     fn d5_p1_8_and_p2_2_canonical_event_mapping_and_should_suppress() {
         assert_eq!(canonical_notification_event("emby_risk"), "playback");
         assert_eq!(canonical_notification_event("risk_multi_ip"), "playback");
-        assert_eq!(canonical_notification_event("risk_concurrent_stream"), "playback");
+        assert_eq!(
+            canonical_notification_event("risk_concurrent_stream"),
+            "playback"
+        );
         assert_eq!(canonical_notification_event("payment_anomaly"), "system");
-        assert_eq!(canonical_notification_event("payment_grant_failed"), "system");
+        assert_eq!(
+            canonical_notification_event("payment_grant_failed"),
+            "system"
+        );
 
         let cfg = GoNotificationConfig {
             events: vec!["playback".into(), "system".into()],
@@ -2176,8 +2490,14 @@ mod tests {
         assert!(!svc.should_suppress("", 60));
         assert!(!svc.should_suppress("k1", 0));
         assert!(!svc.should_suppress("k1", 60));
-        assert!(svc.should_suppress("k1", 60), "immediate repeat within throttle window must be suppressed");
-        assert!(!svc.should_suppress("k2", 60), "distinct key must not be suppressed");
+        assert!(
+            svc.should_suppress("k1", 60),
+            "immediate repeat within throttle window must be suppressed"
+        );
+        assert!(
+            !svc.should_suppress("k2", 60),
+            "distinct key must not be suppressed"
+        );
     }
 
     #[tokio::test]
@@ -2230,8 +2550,12 @@ mod tests {
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.len(), 3);
         assert!(recorded[0].contains("/cgi-bin/gettoken"));
-        assert!(recorded[1].contains("/cgi-bin/menu/delete?access_token=tok_menu_1&agentid=1000002"));
-        assert!(recorded[2].contains("/cgi-bin/menu/create?access_token=tok_menu_1&agentid=1000002"));
+        assert!(
+            recorded[1].contains("/cgi-bin/menu/delete?access_token=tok_menu_1&agentid=1000002")
+        );
+        assert!(
+            recorded[2].contains("/cgi-bin/menu/create?access_token=tok_menu_1&agentid=1000002")
+        );
     }
 
     #[test]
@@ -2348,13 +2672,21 @@ mod tests {
         };
 
         // 42001 -> invalidate tok_1 -> fetch tok_2 -> retry succeeds
-        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        svc.send_wechat_work_app_to(&app, "@all", &msg)
+            .await
+            .unwrap();
         // Next send reuses cached tok_2 without calling gettoken
-        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        svc.send_wechat_work_app_to(&app, "@all", &msg)
+            .await
+            .unwrap();
         // 40001 -> invalidate tok_2 -> fetch tok_3 -> retry succeeds
-        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        svc.send_wechat_work_app_to(&app, "@all", &msg)
+            .await
+            .unwrap();
         // 40014 -> invalidate tok_3 -> fetch tok_4 -> retry succeeds
-        svc.send_wechat_work_app_to(&app, "@all", &msg).await.unwrap();
+        svc.send_wechat_work_app_to(&app, "@all", &msg)
+            .await
+            .unwrap();
         // 40003 -> non-token error must fail without retrying or fetching tok_5
         let err = svc
             .send_wechat_work_app_to(&app, "@all", &msg)
@@ -2370,5 +2702,179 @@ mod tests {
         assert!(recorded[1].contains("access_token=tok_1"));
         assert!(recorded[3].contains("access_token=tok_2"));
         assert!(recorded[4].contains("access_token=tok_2"));
+    }
+
+    #[test]
+    fn coalesced_arrival_messages_beautify_single_and_multi_episodes_movies_and_overflow() {
+        let single_ep = build_coalesced_arrival_messages(&[ArrivalItem {
+            key: "tv:999".into(),
+            title: "古乐风华录".into(),
+            media_type: "tv".into(),
+            episode: "S01E11".into(),
+            image: "https://image.tmdb.org/t/p/w780/backdrop.jpg".into(),
+            link: "https://lux.example.com".into(),
+            year: Some(2026),
+            rating: Some(8.4),
+            overview: "一部古风音乐奇幻剧集。".into(),
+            quality: "2160P · DV · HEVC".into(),
+            source: "每日更新".into(),
+        }]);
+        assert_eq!(single_ep.len(), 1);
+        assert_eq!(single_ep[0].title, "📺 新剧入库 · 古乐风华录");
+        assert_eq!(
+            single_ep[0].image,
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg"
+        );
+        assert_eq!(single_ep[0].link, "https://lux.example.com");
+        assert_eq!(
+            single_ep[0].content,
+            "第1季 第11集（S01E11）\n剧集 · 2026 · ★ 8.4 · 2160P · DV · HEVC\n来源：每日更新\n简介：一部古风音乐奇幻剧集。"
+        );
+
+        let multi_ep = build_coalesced_arrival_messages(&[
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E17".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E15".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E16".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E11".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E15".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(multi_ep.len(), 1);
+        assert_eq!(multi_ep[0].title, "📺 新剧入库 · 古乐风华录（+4 集）");
+        assert!(
+            multi_ep[0]
+                .content
+                .starts_with("已更新：S01E11、S01E15–E17（共 4 集）")
+        );
+
+        let movie = build_coalesced_arrival_messages(&[ArrivalItem {
+            key: "movie:27205".into(),
+            title: "盗梦空间".into(),
+            media_type: "movie".into(),
+            year: Some(2010),
+            rating: Some(8.8),
+            overview: "盗梦团队深入潜意识。".into(),
+            image: "https://image.tmdb.org/t/p/w780/inception.jpg".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(movie.len(), 1);
+        assert_eq!(movie[0].title, "🎬 新片入库 · 盗梦空间（2010）");
+        assert_eq!(
+            movie[0].content,
+            "电影 · 2010 · ★ 8.8\n简介：盗梦团队深入潜意识。"
+        );
+
+        let overflow: Vec<ArrivalItem> = (1..=22)
+            .map(|i| ArrivalItem {
+                key: format!("movie:{i}"),
+                title: format!("作品 {i}"),
+                image: if i == 2 {
+                    "https://img.example/cover.jpg".into()
+                } else {
+                    String::new()
+                },
+                link: if i == 3 {
+                    "https://lux.example".into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let summary = build_coalesced_arrival_messages(&overflow);
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].title, "✨ 媒体入库汇总（22 部作品 · 22 个文件）");
+        assert_eq!(summary[0].image, "https://img.example/cover.jpg");
+        assert_eq!(summary[0].link, "https://lux.example");
+        assert!(summary[0].content.contains("· 作品 1"));
+        assert!(summary[0].content.contains("· … 等共 22 部作品"));
+    }
+
+    #[test]
+    fn wechat_work_card_description_styles_hierarchy_and_respects_byte_limit() {
+        let html = safe_wechat_work_card_description(
+            "第1季 第11集（S01E11）\n剧集 · 2026 · ★ 8.4\n来源：每日更新\n简介：测试 <script>&\"引号\"",
+        );
+        assert!(html.contains(r#"<div class="highlight">第1季 第11集（S01E11）</div>"#));
+        assert!(html.contains(r#"<div class="normal">剧集 · 2026 · ★ 8.4</div>"#));
+        assert!(html.contains(r#"<div class="gray">来源：每日更新</div>"#));
+        assert!(html.contains("&lt;script&gt;&amp;&quot;引号&quot;"));
+        assert!(html.len() <= 512);
+
+        let long_text = format!("第1季 第1集\n简介：{}", "中".repeat(400));
+        let truncated = safe_wechat_work_card_description(&long_text);
+        assert!(truncated.len() <= 512);
+        assert!(truncated.is_char_boundary(truncated.len()));
+
+        let cut = truncate_utf8_bytes("📺 新剧入库 · 古乐风华录", 16);
+        assert!(cut.len() <= 16);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn lux_events_map_to_canonical_hexgate_event_categories() {
+        assert_eq!(canonical_notification_event("MEDIA_ADDED"), "emby");
+        assert_eq!(canonical_notification_event("MEDIA_REMOVED"), "emby");
+        assert_eq!(canonical_notification_event("SCAN_COMPLETED"), "emby");
+        assert_eq!(canonical_notification_event("SCAN_FAILED"), "emby");
+        assert_eq!(canonical_notification_event("METADATA_UPDATED"), "emby");
+        assert_eq!(canonical_notification_event("JOB_FAILED"), "system");
+        assert_eq!(canonical_notification_event("PLAYBACK_STARTED"), "playback");
+
+        let cfg = GoNotificationConfig {
+            enabled: true,
+            events: vec!["emby".into(), "playback".into(), "system".into()],
+            ..Default::default()
+        };
+        assert!(is_notification_event_enabled(&cfg, "MEDIA_ADDED"));
+        assert!(is_notification_event_enabled(&cfg, "METADATA_UPDATED"));
+        assert!(is_notification_event_enabled(&cfg, "JOB_FAILED"));
+        assert!(is_notification_event_enabled(&cfg, "PLAYBACK_STOPPED"));
+    }
+
+    #[test]
+    fn normalize_arrival_dedupe_key_matches_hexgate_and_emby_forms() {
+        assert_eq!(
+            normalize_arrival_dedupe_key("古乐风华录 (2026)", "S01E11"),
+            normalize_arrival_dedupe_key("古乐风华录", "s01e11")
+        );
+        assert_eq!(
+            normalize_arrival_dedupe_key("盗梦空间（2010）", ""),
+            normalize_arrival_dedupe_key("盗梦空间", "")
+        );
+        assert_ne!(
+            normalize_arrival_dedupe_key("古乐风华录", "S01E11"),
+            normalize_arrival_dedupe_key("古乐风华录", "S01E12")
+        );
+        assert!(normalize_arrival_dedupe_key("   ", "").is_none());
     }
 }

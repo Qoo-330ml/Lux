@@ -4,29 +4,27 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, DashSet};
 use hexgate_core::budget::AccountBudgetRegistry;
 use hexgate_core::config::{
-    compute_config_revision_bytes, NotificationChannelConfig, OpenPlatformAccount,
-    PluginInstanceConfig,
+    NotificationChannelConfig, OpenPlatformAccount, PluginInstanceConfig,
+    compute_config_revision_bytes,
 };
-use hexgate_core::hexlog::{
-    parse_hexlog_payload, HexLogEvent, HexLogFact, HEXLOG_SCHEMA_VERSION,
-};
+use hexgate_core::hexlog::{HEXLOG_SCHEMA_VERSION, HexLogEvent, HexLogFact, parse_hexlog_payload};
 use hexgate_core::{
-    normalize_cloud_path, EventBus, HexError, HexgateConfig, HostCatalogLookup,
-    HostMetadataCacheBridge, HostRuntimeConfigBridge, HostSegmentsSyncCallback,
-    HostTelemetryBridge, HostUserProvisioningBridge, Result, StorageDriver, StreamResolution,
-    StrmIngestHint, UploadOutcome, VfsKind,
+    EventBus, HexError, HexgateConfig, HostCatalogLookup, HostMetadataCacheBridge,
+    HostRuntimeConfigBridge, HostSegmentsSyncCallback, HostTelemetryBridge,
+    HostUserProvisioningBridge, Result, StorageDriver, StreamResolution, StrmIngestHint,
+    UploadOutcome, VfsKind, normalize_cloud_path,
 };
 use hexgate_db::{
-    binding_scope_for_account, binding_scope_for_strm_task, build_log_anomaly_fingerprint,
-    ApiRequestLogEntry, Database, LogBatcher, Store, SystemLogEntry, SystemLogHook,
-    BINDING_GENERATION_GLOBAL_SCOPE,
+    ApiRequestLogEntry, BINDING_GENERATION_GLOBAL_SCOPE, Database, LogBatcher, Store,
+    SystemLogEntry, SystemLogHook, binding_scope_for_account, binding_scope_for_strm_task,
+    build_log_anomaly_fingerprint,
 };
 use hexgate_drivers::{
     AlipanConfig, AlipanDriver, Cloud189Config, Cloud189Driver, DriverRegistry,
@@ -34,21 +32,20 @@ use hexgate_drivers::{
     OpenListConfig, OpenListDriver, Pan123Config, Pan123Driver, WebDavConfig, WebDavDriver,
 };
 use hexgate_organizer::{
-    new_shared_inbox_cache, DoubanClient, InboxScanCache, OrganizeRunOptions, OrganizerEngine,
-    TmdbClient,
+    DoubanClient, InboxScanCache, OrganizeRunOptions, OrganizerEngine, TmdbClient,
+    new_shared_inbox_cache,
 };
 use hexgate_p115::{
-    account_binding_fingerprint, cookie_binding_fingerprint, open115_binding_fingerprint,
-    set_debug_115_enabled, set_debug_115_event_hook, Debug115Event, GuestFileLedger, Open115Client,
-    Open115TokenRefreshHook, Open115TokenSnapshot, Pan115Client, Pool115, QRCodeSession,
+    Debug115Event, GuestFileLedger, Open115Client, Open115TokenRefreshHook, Open115TokenSnapshot,
+    Pan115Client, Pool115, QRCodeSession, account_binding_fingerprint, cookie_binding_fingerprint,
+    open115_binding_fingerprint, set_debug_115_enabled, set_debug_115_event_hook,
 };
 use hexgate_services::{
-    canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
     GraceRunReport, GraceWorker, NotificationChannel, NotificationMessage, NotificationService,
     PaymentReconciler, ReconcileReport, RichNotificationMessage, RichNotificationPayload,
-    ServicesHub,
+    ServicesHub, canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
 };
-use hexgate_sources::ptadapter::{parse_package_json, AdapterPackage};
+use hexgate_sources::ptadapter::{AdapterPackage, parse_package_json};
 use hexgate_sources::ptcatalog::DRIVER_CUSTOM_SCRIPT;
 use hexgate_sources::{
     AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Source, DownloaderClient, PanSouConfig,
@@ -57,28 +54,27 @@ use hexgate_sources::{
     TgQrAuthManager, TransmissionClient,
 };
 use hexgate_strm::{
+    IncrementalSyncer, MediaServerNotifier, StrmGenerator, StrmRunOptions,
     normalize_baseline_output_dir, resolve_account_key, resolve_strm_output_path,
-    scoped_baseline_task_key_for_task, IncrementalSyncer, MediaServerNotifier, StrmGenerator,
-    StrmRunOptions,
+    scoped_baseline_task_key_for_task,
 };
 use hexgate_subscription::SubscriptionEngine;
 use hexgate_upload::{
     PostUploadEvent, PostUploadHook, RapidUploadProber, TaskRuntimeRegistry, UploadQueue,
 };
 use parking_lot::{Mutex, RwLock};
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::auth::{EmbyTokenCacheEntry, PublicRateLimiter};
 use crate::pluginhost::{
-    PluginHostManager, PluginInstaller, RemoteDownloaderClient, RemoteSourceClient,
-    RemoteVfsDriver,
+    PluginHostManager, PluginInstaller, RemoteDownloaderClient, RemoteSourceClient, RemoteVfsDriver,
 };
 use crate::redirect302::{CdnOutboundGuard, DeviceReadSlotGuard};
 
@@ -356,8 +352,11 @@ impl SystemTelemetrySampler {
             })
             .unwrap_or((0.0, 0.0));
 
-        let goroutines_or_tasks = Self::read_linux_threads()
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+        let goroutines_or_tasks = Self::read_linux_threads().unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
 
         SystemTelemetrySnapshot {
             cpu_percent: (cpu_percent * 100.0).round() / 100.0,
@@ -401,7 +400,10 @@ impl SystemTelemetrySampler {
             let Some(key) = parts.next() else {
                 continue;
             };
-            let val = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let val = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             match key {
                 "MemTotal:" => total_kb = val,
                 "MemAvailable:" => avail_kb = val,
@@ -818,6 +820,24 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
         return false;
     }
 
+    if !entry.metadata.trim().is_empty()
+        && let Ok(meta_val) = serde_json::from_str::<Value>(&entry.metadata)
+    {
+        if meta_val.get("skip_log_notify").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        if let Some(raw_action) = meta_val.get("action").and_then(Value::as_str)
+            && matches!(
+                raw_action,
+                "p115.daily_sign_in"
+                    | "filemanager.pending_deletion_guard"
+                    | "payment.reconcile_anomaly"
+            )
+        {
+            return false;
+        }
+    }
+
     if let Some(payload) = parse_hexlog_payload(&entry.metadata) {
         if payload.action.starts_with("115.debug.") {
             return false;
@@ -826,7 +846,10 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
             "config.saved"
             | "server.started"
             | "organizer.download_triggered"
-            | "license.verified" => return false,
+            | "license.verified"
+            | "p115.daily_sign_in"
+            | "filemanager.pending_deletion_guard"
+            | "payment.reconcile_anomaly" => return false,
             "emby.shadow_sync"
                 if payload.data_i64("saved") == 0 && payload.data_i64("stale") == 0 =>
             {
@@ -1038,6 +1061,26 @@ fn bind_debug_115_log_hook_for(logs: LogBatcher, events: EventBus) {
     })));
 }
 
+fn system_log_category_label(category: &str) -> &str {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "115" | "p115" | "115open" => "115 网盘",
+        "organizer" => "媒体整理",
+        "strm" => "STRM 同步",
+        "subscription" | "subscriptions" | "resource_subscriber" => "自动追更",
+        "emby" => "媒体服务器",
+        "upload" => "云盘上传",
+        "filemanager" => "文件管理",
+        "payment" => "支付系统",
+        "economy" => "积分系统",
+        "hexpool" => "HexPool",
+        "pt" | "downloader" => "下载与做种",
+        "backup" => "数据备份",
+        "account" | "cookie" | "cookiesync" | "cookiecloud" => "账号与凭证",
+        "system" | "server" | "config" | "" => "系统服务",
+        _ => category.trim(),
+    }
+}
+
 fn build_anomaly_notification_hook(
     config: Arc<RwLock<HexgateConfig>>,
     notifications: NotificationService,
@@ -1051,20 +1094,20 @@ fn build_anomaly_notification_hook(
             }
             let level = entry.level.trim().to_ascii_lowercase();
             let event_name = notification_event_for_system_log(&entry);
-            let (enabled, go_cfg, rust_channels) = {
+            let (enabled, go_cfg, rust_channels, fallback_link) = {
                 let cfg = config.read();
                 (
                     cfg.notifications_enabled(),
                     cfg.notification.clone(),
                     cfg.notifications.channels.clone(),
+                    crate::routes::emby_segments::hexgate_public_base_url(&cfg).unwrap_or_default(),
                 )
             };
             if !enabled {
                 return;
             }
 
-            let go_allowed =
-                go_cfg.enabled && is_notification_event_enabled(&go_cfg, &event_name);
+            let go_allowed = go_cfg.enabled && is_notification_event_enabled(&go_cfg, &event_name);
             let has_rust_channels = rust_channels.iter().any(|c| c.enabled);
             if !go_allowed && !has_rust_channels {
                 return;
@@ -1076,8 +1119,12 @@ fn build_anomaly_notification_hook(
             let fingerprint =
                 build_log_anomaly_fingerprint(&entry.category, &action, &entry.message);
 
-            let prefix = if level == "success" { "✅" } else { "❌" };
-            let title = format!("{prefix} [Lux · {}]", entry.category);
+            let cat_label = system_log_category_label(&entry.category);
+            let title = if level == "success" {
+                format!("✅ {cat_label}完成")
+            } else {
+                format!("❌ {cat_label}异常")
+            };
             let mut body = entry.message.clone();
 
             // Apply 10-minute anomaly throttling strictly to `error` events so `success`
@@ -1105,6 +1152,7 @@ fn build_anomaly_notification_hook(
                 let rich = RichNotificationMessage {
                     title: title.clone(),
                     content: body.clone(),
+                    link: fallback_link,
                     ..Default::default()
                 };
                 let _ = notifications
@@ -1544,8 +1592,7 @@ fn canonical_non115_storage_ref(cfg: &HexgateConfig, clean_ref: &str) -> String 
     let matches_inst = |inst: &PluginInstanceConfig| {
         inst.normalized_category() == "storage"
             && ((!inst.id.trim().is_empty() && inst.id.trim().eq_ignore_ascii_case(trimmed))
-                || (!inst.name.trim().is_empty()
-                    && inst.name.trim().eq_ignore_ascii_case(trimmed)))
+                || (!inst.name.trim().is_empty() && inst.name.trim().eq_ignore_ascii_case(trimmed)))
     };
     if let Some(inst) = cfg
         .plugins
@@ -1984,9 +2031,11 @@ pub(crate) fn resolve_strm_account_key(
 
 impl ServerPostUploadHook {
     fn default_115_driver(&self) -> Option<Arc<dyn StorageDriver>> {
-        self.drivers
-            .default_115()
-            .or_else(|| self.pool115.primary_driver().map(|d| d as Arc<dyn StorageDriver>))
+        self.drivers.default_115().or_else(|| {
+            self.pool115
+                .primary_driver()
+                .map(|d| d as Arc<dyn StorageDriver>)
+        })
     }
 
     fn resolve_driver_ref(&self, raw: &str) -> Option<Arc<dyn StorageDriver>> {
@@ -2077,7 +2126,11 @@ impl ServerPostUploadHook {
         None
     }
 
-    fn resolve_driver(&self, preferred: &str, storage_type: &str) -> Option<Arc<dyn StorageDriver>> {
+    fn resolve_driver(
+        &self,
+        preferred: &str,
+        storage_type: &str,
+    ) -> Option<Arc<dyn StorageDriver>> {
         let pref = preferred.trim();
         if !pref.is_empty() {
             return self.resolve_driver_ref(pref);
@@ -2106,7 +2159,11 @@ impl ServerPostUploadHook {
             .pool115
             .primary_driver()
             .map(|d| d.account_name().to_owned())
-            .or_else(|| self.drivers.default_115().map(|d| d.account_name().to_owned()));
+            .or_else(|| {
+                self.drivers
+                    .default_115()
+                    .map(|d| d.account_name().to_owned())
+            });
         let cfg = self.config.read();
         same_115_account_ref_with_pool(&self.pool115, Some(&cfg), primary_name.as_deref(), a, b)
     }
@@ -2169,105 +2226,108 @@ impl PostUploadHook for ServerPostUploadHook {
                         "post-upload organizer trigger skipped: upload task index/name mismatch"
                     );
                 } else {
-                let auto_org = upload_task
-                    .extra
-                    .get("auto_organize")
-                    .or_else(|| upload_task.extra.get("organize_after_upload"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let org_idx = upload_task
-                    .extra
-                    .get("organizer_task_index")
-                    .and_then(|v| v.as_i64())
-                    .and_then(|i| usize::try_from(i).ok());
+                    let auto_org = upload_task
+                        .extra
+                        .get("auto_organize")
+                        .or_else(|| upload_task.extra.get("organize_after_upload"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let org_idx = upload_task
+                        .extra
+                        .get("organizer_task_index")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|i| usize::try_from(i).ok());
 
-                if (auto_org || org_idx.is_some())
-                    && let Some(driver) = self.resolve_driver(&event.driver_name, "115")
-                {
-                    let selected_org = org_idx
-                        .and_then(|i| cfg.organizer.tasks.get(i).cloned())
-                        .filter(|t| !t.task_type.trim().eq_ignore_ascii_case("local"))
-                        .or_else(|| {
-                            cfg.organizer
-                                .tasks
-                                .iter()
-                                .find(|t| {
-                                    t.enabled
-                                        && !t.task_type.trim().eq_ignore_ascii_case("local")
-                                        && !t.source_path.trim().is_empty()
-                                        && Self::path_under_root(&event.remote_dir, &t.source_path)
-                                })
-                                .cloned()
-                        });
-                    if let Some(org_task) = selected_org {
-                        let tmdb = self.tmdb_client.read().clone().unwrap_or_else(|| {
-                            let proxy = (!cfg.system.proxy.trim().is_empty())
-                                .then_some(cfg.system.proxy.as_str());
-                            Arc::new(TmdbClient::with_options(
-                                &cfg.organizer.tmdb_api_key,
-                                &cfg.organizer.tmdb_language,
-                                &cfg.organizer.region,
-                                proxy,
-                            ))
-                        });
-                        let douban = self
-                            .douban_client
-                            .read()
-                            .clone()
-                            .unwrap_or_else(|| Arc::new(DoubanClient::with_proxy(None)));
-                        let engine = OrganizerEngine::new(
-                            self.store.clone(),
-                            self.events.clone(),
-                            cfg.organizer.clone(),
-                        )
-                        .with_policies(cfg.movie.clone(), cfg.tv.clone())
-                        .with_tmdb_client(tmdb)
-                        .with_douban_client(douban)
-                        .with_shared_inbox_cache(self.organizer_inbox_cache.clone());
-                        let only_paths: HashSet<String> = cloud_paths.iter().cloned().collect();
-                        let run_opts = OrganizeRunOptions {
-                            task_index: org_idx.map(|i| i as i64).unwrap_or(-1),
-                            task_config: Some(org_task.clone()),
-                            movie_policy: Some(cfg.movie.clone()),
-                            tv_policy: Some(cfg.tv.clone()),
-                            min_video_size_mb: org_task.min_video_size_mb,
-                            only_source_paths: Some(only_paths),
-                            ..Default::default()
-                        };
-                        let source_dir = if !event.remote_dir.trim().is_empty() {
-                            normalize_cloud_path(&event.remote_dir)
-                        } else {
-                            normalize_cloud_path(&org_task.source_path)
-                        };
-                        match engine
-                            .organize_with_options(
-                                driver,
-                                &org_task.name,
-                                &source_dir,
-                                org_task.dry_run,
-                                run_opts,
+                    if (auto_org || org_idx.is_some())
+                        && let Some(driver) = self.resolve_driver(&event.driver_name, "115")
+                    {
+                        let selected_org = org_idx
+                            .and_then(|i| cfg.organizer.tasks.get(i).cloned())
+                            .filter(|t| !t.task_type.trim().eq_ignore_ascii_case("local"))
+                            .or_else(|| {
+                                cfg.organizer
+                                    .tasks
+                                    .iter()
+                                    .find(|t| {
+                                        t.enabled
+                                            && !t.task_type.trim().eq_ignore_ascii_case("local")
+                                            && !t.source_path.trim().is_empty()
+                                            && Self::path_under_root(
+                                                &event.remote_dir,
+                                                &t.source_path,
+                                            )
+                                    })
+                                    .cloned()
+                            });
+                        if let Some(org_task) = selected_org {
+                            let tmdb = self.tmdb_client.read().clone().unwrap_or_else(|| {
+                                let proxy = (!cfg.system.proxy.trim().is_empty())
+                                    .then_some(cfg.system.proxy.as_str());
+                                Arc::new(TmdbClient::with_options(
+                                    &cfg.organizer.tmdb_api_key,
+                                    &cfg.organizer.tmdb_language,
+                                    &cfg.organizer.region,
+                                    proxy,
+                                ))
+                            });
+                            let douban = self
+                                .douban_client
+                                .read()
+                                .clone()
+                                .unwrap_or_else(|| Arc::new(DoubanClient::with_proxy(None)));
+                            let engine = OrganizerEngine::new(
+                                self.store.clone(),
+                                self.events.clone(),
+                                cfg.organizer.clone(),
                             )
-                            .await
-                        {
-                            Ok(rep) => {
-                                if !rep.strm_paths.is_empty() {
-                                    cloud_paths = rep
-                                        .strm_paths
-                                        .into_iter()
-                                        .map(|p| normalize_cloud_path(&p))
-                                        .collect();
+                            .with_policies(cfg.movie.clone(), cfg.tv.clone())
+                            .with_tmdb_client(tmdb)
+                            .with_douban_client(douban)
+                            .with_shared_inbox_cache(self.organizer_inbox_cache.clone());
+                            let only_paths: HashSet<String> = cloud_paths.iter().cloned().collect();
+                            let run_opts = OrganizeRunOptions {
+                                task_index: org_idx.map(|i| i as i64).unwrap_or(-1),
+                                task_config: Some(org_task.clone()),
+                                movie_policy: Some(cfg.movie.clone()),
+                                tv_policy: Some(cfg.tv.clone()),
+                                min_video_size_mb: org_task.min_video_size_mb,
+                                only_source_paths: Some(only_paths),
+                                ..Default::default()
+                            };
+                            let source_dir = if !event.remote_dir.trim().is_empty() {
+                                normalize_cloud_path(&event.remote_dir)
+                            } else {
+                                normalize_cloud_path(&org_task.source_path)
+                            };
+                            match engine
+                                .organize_with_options(
+                                    driver,
+                                    &org_task.name,
+                                    &source_dir,
+                                    org_task.dry_run,
+                                    run_opts,
+                                )
+                                .await
+                            {
+                                Ok(rep) => {
+                                    if !rep.strm_paths.is_empty() {
+                                        cloud_paths = rep
+                                            .strm_paths
+                                            .into_iter()
+                                            .map(|p| normalize_cloud_path(&p))
+                                            .collect();
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    task = %event.task_name,
-                                    error = %e,
-                                    "post-upload organizer trigger failed"
-                                );
+                                Err(e) => {
+                                    warn!(
+                                        task = %event.task_name,
+                                        error = %e,
+                                        "post-upload organizer trigger failed"
+                                    );
+                                }
                             }
                         }
                     }
-                }
                 }
             }
 
@@ -2276,59 +2336,59 @@ impl PostUploadHook for ServerPostUploadHook {
                 return;
             }
 
-            let target_tasks: Vec<(usize, hexgate_core::StrmTaskConfig)> =
-                if let Some(idx) = event.explicit_strm_task_index() {
-                    cfg.strm
-                        .tasks
-                        .get(idx)
-                        .filter(|t| !t.path.trim().is_empty())
-                        .cloned()
-                        .map(|t| vec![(idx, t)])
-                        .unwrap_or_default()
-                } else {
-                    let event_is_115 = self.is_115_driver_name(&event.driver_name);
-                    let remote_root = normalize_cloud_path(&event.remote_dir);
-                    cfg.strm
-                        .tasks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| {
-                            if !t.enabled || t.path.trim().is_empty() {
-                                return false;
-                            }
-                            let task_drv = if !t.storage_name.trim().is_empty() {
-                                t.storage_name.trim()
-                            } else {
-                                t.storage_type.trim()
-                            };
-                            let task_is_115 = self.is_115_driver_name(task_drv);
-                            let driver_matches = if event_is_115 && task_is_115 {
-                                self.same_115_account_ref(&event.driver_name, task_drv)
-                            } else if event_is_115 != task_is_115 {
-                                false
-                            } else {
-                                let canon_task = canonical_non115_storage_ref(
-                                    &cfg,
-                                    normalize_storage_id(task_drv).trim(),
-                                );
-                                let canon_event = canonical_non115_storage_ref(
-                                    &cfg,
-                                    normalize_storage_id(&event.driver_name).trim(),
-                                );
-                                !canon_task.is_empty()
-                                    && canon_task.eq_ignore_ascii_case(&canon_event)
-                            };
-                            if !driver_matches {
-                                return false;
-                            }
-                            Self::path_under_root(&remote_root, &t.path)
-                                || cloud_paths
-                                    .iter()
-                                    .any(|p| Self::path_under_root(p, &t.path))
-                        })
-                        .map(|(i, t)| (i, t.clone()))
-                        .collect()
-                };
+            let target_tasks: Vec<(usize, hexgate_core::StrmTaskConfig)> = if let Some(idx) =
+                event.explicit_strm_task_index()
+            {
+                cfg.strm
+                    .tasks
+                    .get(idx)
+                    .filter(|t| !t.path.trim().is_empty())
+                    .cloned()
+                    .map(|t| vec![(idx, t)])
+                    .unwrap_or_default()
+            } else {
+                let event_is_115 = self.is_115_driver_name(&event.driver_name);
+                let remote_root = normalize_cloud_path(&event.remote_dir);
+                cfg.strm
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        if !t.enabled || t.path.trim().is_empty() {
+                            return false;
+                        }
+                        let task_drv = if !t.storage_name.trim().is_empty() {
+                            t.storage_name.trim()
+                        } else {
+                            t.storage_type.trim()
+                        };
+                        let task_is_115 = self.is_115_driver_name(task_drv);
+                        let driver_matches = if event_is_115 && task_is_115 {
+                            self.same_115_account_ref(&event.driver_name, task_drv)
+                        } else if event_is_115 != task_is_115 {
+                            false
+                        } else {
+                            let canon_task = canonical_non115_storage_ref(
+                                &cfg,
+                                normalize_storage_id(task_drv).trim(),
+                            );
+                            let canon_event = canonical_non115_storage_ref(
+                                &cfg,
+                                normalize_storage_id(&event.driver_name).trim(),
+                            );
+                            !canon_task.is_empty() && canon_task.eq_ignore_ascii_case(&canon_event)
+                        };
+                        if !driver_matches {
+                            return false;
+                        }
+                        Self::path_under_root(&remote_root, &t.path)
+                            || cloud_paths
+                                .iter()
+                                .any(|p| Self::path_under_root(p, &t.path))
+                    })
+                    .map(|(i, t)| (i, t.clone()))
+                    .collect()
+            };
 
             if target_tasks.is_empty() {
                 return;
@@ -2368,11 +2428,7 @@ impl PostUploadHook for ServerPostUploadHook {
                     }
                 }
                 let scope = binding_scope_for_strm_task(idx);
-                let scoped_gen = self
-                    .store
-                    .get_binding_generation(&scope)
-                    .await
-                    .unwrap_or(0);
+                let scoped_gen = self.store.get_binding_generation(&scope).await.unwrap_or(0);
                 let binding_gen = self.strm.resolve_binding_generation(scoped_gen).await;
                 let account_key = resolve_strm_account_key_for_parts(
                     &cfg,
@@ -3003,7 +3059,10 @@ pub(crate) fn build_remote_plugin_instance_json(
         }
     };
     if is_direct_proxy_override(&raw_proxy) {
-        extra_map.insert("_proxy_source".to_owned(), Value::String("direct".to_owned()));
+        extra_map.insert(
+            "_proxy_source".to_owned(),
+            Value::String("direct".to_owned()),
+        );
     } else if !raw_proxy.is_empty() {
         extra_map.insert(
             "_proxy_source".to_owned(),
@@ -3013,7 +3072,10 @@ pub(crate) fn build_remote_plugin_instance_json(
         let sp = global_proxy.trim();
         if !sp.is_empty() {
             extra_map.insert("proxy_url".to_owned(), Value::String(sp.to_owned()));
-            extra_map.insert("_proxy_source".to_owned(), Value::String("system".to_owned()));
+            extra_map.insert(
+                "_proxy_source".to_owned(),
+                Value::String("system".to_owned()),
+            );
         }
     }
     json!({
@@ -3221,6 +3283,7 @@ impl AppState {
 
         // Wave 13: Wire GraceWorker Day-25 warning & Day-30 auto-ban admin notification hook
         {
+            let hook_config = config_arc.clone();
             let hook_notify = services.notifications.clone();
             let hook_logs = logs.clone();
             let hook_events = events.clone();
@@ -3248,7 +3311,7 @@ impl AppState {
                         })
                         .collect();
                     lines.push(format!(
-                        "宽限期临期预警 ({}人): {}",
+                        "宽限期临期预警 ({}人)：{}",
                         report.day25_warnings.len(),
                         names.join("、")
                     ));
@@ -3266,13 +3329,13 @@ impl AppState {
                         })
                         .collect();
                     lines.push(format!(
-                        "宽限期满已自动封禁 ({}人): {}",
+                        "宽限期满已自动封禁 ({}人)：{}",
                         report.day30_banned.len(),
                         names.join("、")
                     ));
                 }
                 let content = lines.join("\n");
-                let title = "⚠️ [Lux · 宽限期巡检告警]".to_owned();
+                let title = "⚠️ 宽限期巡检告警".to_owned();
                 hook_logs.push_system_log(SystemLogEntry {
                     level: "warn".into(),
                     category: "emby".into(),
@@ -3292,8 +3355,13 @@ impl AppState {
                         "day30_banned": report.day30_banned.len(),
                     }),
                 );
-                let payload = RichNotificationPayload::new(title, content)
-                    .with_event_type("emby_risk");
+                let mut payload =
+                    RichNotificationPayload::new(title, content).with_event_type("emby_risk");
+                if let Some(base) =
+                    crate::routes::emby_segments::hexgate_public_base_url(&hook_config.read())
+                {
+                    payload = payload.with_detail_url(base);
+                }
                 let notify_clone = hook_notify.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
@@ -3305,6 +3373,7 @@ impl AppState {
 
         // Wave 13: Wire PaymentReconciler anomaly alert hook -> admin notification
         {
+            let hook_config = config_arc.clone();
             let hook_notify = services.notifications.clone();
             let hook_logs = logs.clone();
             let hook_events = events.clone();
@@ -3316,24 +3385,25 @@ impl AppState {
                     .detected_anomalies
                     .iter()
                     .take(10)
-                    .map(|a| format!("[{}] {}: {}", a.kind, a.order_id, a.detail))
+                    .map(|a| format!("· [{}] {}：{}", a.kind, a.order_id, a.detail))
                     .collect();
                 let count = report.anomalies_count.max(report.detected_anomalies.len());
                 let content = if details.is_empty() {
                     format!(
-                        "支付对账发现 {} 条异常（金额错误 {} / 发放耗尽 {}）",
+                        "异常数：{} 条\n明细：金额错误 {} · 发放耗尽 {}",
                         count, report.fee_errors, report.grants_exhausted
                     )
                 } else {
-                    format!("支付对账发现 {} 条异常：\n{}", count, details.join("\n"))
+                    format!("异常数：{} 条\n{}", count, details.join("\n"))
                 };
-                let title = "🚨 [Lux · 支付对账异常告警]".to_owned();
+                let title = "🚨 支付对账异常告警".to_owned();
                 hook_logs.push_system_log(SystemLogEntry {
                     level: "error".into(),
                     category: "payment".into(),
                     message: content.clone(),
                     metadata: json!({
                         "action": "payment.reconcile_anomaly",
+                        "skip_log_notify": true,
                         "anomalies_count": count,
                         "fee_errors": report.fee_errors,
                         "grants_exhausted": report.grants_exhausted,
@@ -3347,8 +3417,13 @@ impl AppState {
                         "anomalies_count": count,
                     }),
                 );
-                let payload = RichNotificationPayload::new(title, content)
-                    .with_event_type("payment_anomaly");
+                let mut payload =
+                    RichNotificationPayload::new(title, content).with_event_type("payment_anomaly");
+                if let Some(base) =
+                    crate::routes::emby_segments::hexgate_public_base_url(&hook_config.read())
+                {
+                    payload = payload.with_detail_url(base);
+                }
                 let notify_clone = hook_notify.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
@@ -3513,7 +3588,11 @@ impl AppState {
         state.sync_runtime_from_config()?;
         let _ = crate::routes::hexpool_pt_mcp::load_pt_rss_config(&state).await;
         // Synchronously finish async HexPool config sync during async initialization
-        state.services.hexpool.update_config(cfg.hexpool.clone()).await;
+        state
+            .services
+            .hexpool
+            .update_config(cfg.hexpool.clone())
+            .await;
 
         // Reconcile all 115 account & STRM task binding generations on startup
         let _ = state
@@ -3555,7 +3634,10 @@ impl AppState {
     /// Set `LUX_HEXGATE_FORCE_NFO_SCRAPE=1` to explicitly re-enable Hexgate NFO/poster writes.
     pub fn should_skip_duplicate_metadata_scrape(&self) -> bool {
         self.is_embedded_in_lux()
-            && std::env::var("LUX_HEXGATE_FORCE_NFO_SCRAPE").ok().as_deref() != Some("1")
+            && std::env::var("LUX_HEXGATE_FORCE_NFO_SCRAPE")
+                .ok()
+                .as_deref()
+                != Some("1")
     }
 
     /// Subscribe to the server graceful-shutdown watch channel (for background workers and listeners).
@@ -3626,10 +3708,7 @@ impl AppState {
             .language
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let next_region = tmdb
-            .region
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
+        let next_region = tmdb.region.map(|s| s.trim().to_owned()).unwrap_or_default();
 
         let mut changed = false;
         {
@@ -3661,9 +3740,7 @@ impl AppState {
 
     pub fn set_host_segments_callback(&self, bridge: Option<Arc<dyn HostSegmentsSyncCallback>>) {
         *self.host_segments_callback.write() = bridge.clone();
-        self.services
-            .segments
-            .set_host_segments_callback(bridge);
+        self.services.segments.set_host_segments_callback(bridge);
     }
 
     pub fn host_segments_callback(&self) -> Option<Arc<dyn HostSegmentsSyncCallback>> {
@@ -3791,9 +3868,10 @@ impl AppState {
         };
         let has_in_process = self.notifier.has_in_process_trigger();
         let has_emby = (!emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty())
-            || emby_cfg.additional_servers.iter().any(|s| {
-                s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty()
-            });
+            || emby_cfg
+                .additional_servers
+                .iter()
+                .any(|s| s.enabled && !s.url.trim().is_empty() && !s.api_key.trim().is_empty());
 
         if !hints.is_empty() || !removed_paths.is_empty() {
             if (has_in_process || has_emby)
@@ -3811,9 +3889,7 @@ impl AppState {
                 warn!(error = %e, "failed to notify external Lux server");
             }
         } else if !has_in_process {
-            if has_emby
-                && let Err(e) = self.notifier.notify_emby(&emby_cfg).await
-            {
+            if has_emby && let Err(e) = self.notifier.notify_emby(&emby_cfg).await {
                 warn!(error = %e, "failed to notify Emby server");
             }
             if lux_cfg.enabled
@@ -3883,7 +3959,8 @@ impl AppState {
                 for (id, (pkg, settings)) in &fresh_map {
                     if let Ok(canonical_json) = pkg.marshal_export_json() {
                         let pkg_path = dir.join(format!("{id}.json"));
-                        if let Err(e) = write_file_atomic(&pkg_path, canonical_json.as_bytes(), false)
+                        if let Err(e) =
+                            write_file_atomic(&pkg_path, canonical_json.as_bytes(), false)
                         {
                             warn!(
                                 path = %pkg_path.display(),
@@ -4045,7 +4122,9 @@ impl AppState {
 
         if !inline_json.is_empty() {
             let pkg = parse_package_json(inline_json.as_bytes()).map_err(|e| {
-                HexError::InvalidInput(format!("解析自定义脚本适配包 custom_adapter_json 失败: {e}"))
+                HexError::InvalidInput(format!(
+                    "解析自定义脚本适配包 custom_adapter_json 失败: {e}"
+                ))
             })?;
             let settings = cached.map(|(_, s)| s).unwrap_or_default();
             let resolved_id = if !lookup_id.is_empty() {
@@ -4070,7 +4149,8 @@ impl AppState {
         global_proxy: Option<&str>,
     ) -> String {
         let extra_val = serde_json::to_value(&inst.extra).unwrap_or(Value::Null);
-        let effective_proxy = resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
+        let effective_proxy =
+            resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
         let payload = json!({
             "id": inst.id.trim(),
             "enabled": inst.enabled,
@@ -4129,11 +4209,7 @@ impl AppState {
             let m = yaml_extra_str(inst, "fetch_mode");
             if m.is_empty() { "auto".to_owned() } else { m }
         };
-        let api_id = inst
-            .extra
-            .get("api_id")
-            .and_then(yaml_as_i32)
-            .unwrap_or(0);
+        let api_id = inst.extra.get("api_id").and_then(yaml_as_i32).unwrap_or(0);
         let api_hash = yaml_extra_str(inst, "api_hash");
         let token = if !inst.token.trim().is_empty() {
             inst.token.trim().to_owned()
@@ -4151,8 +4227,7 @@ impl AppState {
                 s
             }
         };
-        let history_backfill_pages =
-            yaml_extra_u64(inst, "history_backfill_pages", 20) as usize;
+        let history_backfill_pages = yaml_extra_u64(inst, "history_backfill_pages", 20) as usize;
         // Preserve explicit `0` to disable periodic sync; default to `180` when absent/empty.
         let history_sync_interval_sec = match inst.extra.get("history_sync_interval_sec") {
             Some(v) if !v.is_null() => yaml_as_u64_allow_zero(v).unwrap_or(180),
@@ -4173,9 +4248,7 @@ impl AppState {
         };
 
         let mut src = TgChannelSource::from_config_with_options(cfg, opts)?;
-        if enable_history_index
-            && let Some(ref hist) = self.tg_history
-        {
+        if enable_history_index && let Some(ref hist) = self.tg_history {
             src = src.with_history(hist.clone());
         }
         Ok(src)
@@ -4187,7 +4260,9 @@ impl AppState {
         if key.is_empty() {
             return None;
         }
-        self.tg_sources.get(key).map(|entry| entry.value().1.clone())
+        self.tg_sources
+            .get(key)
+            .map(|entry| entry.value().1.clone())
     }
 
     /// Return the live `TgChannelSource` matching `inst`'s current config fingerprint, or build
@@ -4238,7 +4313,8 @@ impl AppState {
         global_proxy: Option<&str>,
     ) -> String {
         let extra_val = serde_json::to_value(&inst.extra).unwrap_or(Value::Null);
-        let effective_proxy = resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
+        let effective_proxy =
+            resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
         let payload = json!({
             "id": inst.id.trim(),
             "enabled": inst.enabled,
@@ -4786,7 +4862,10 @@ impl AppState {
                         *jwt_secret.write() = next_cfg.server.jwt_secret.trim().to_owned();
                     }
                     *config_arc.write() = next_cfg;
-                    events.publish("config", json!({ "open115_token_refreshed": true, "revision": rev }));
+                    events.publish(
+                        "config",
+                        json!({ "open115_token_refreshed": true, "revision": rev }),
+                    );
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to persist refreshed Open115 tokens to config.yaml");
@@ -5585,15 +5664,14 @@ impl AppState {
     /// Normalize Emby user bindings across 115 cookies and plugin host policies against local
     /// `emby_user_accounts` (canonicalizing case/dashes and filling missing UIDs by username).
     async fn normalize_emby_user_bindings_from_db(&self) -> bool {
-        let rows: Vec<(String, String)> = match sqlx::query_as(
-            "SELECT emby_user_id, emby_user_name FROM emby_user_accounts",
-        )
-        .fetch_all(self.store.pool())
-        .await
-        {
-            Ok(r) if !r.is_empty() => r,
-            _ => return false,
-        };
+        let rows: Vec<(String, String)> =
+            match sqlx::query_as("SELECT emby_user_id, emby_user_name FROM emby_user_accounts")
+                .fetch_all(self.store.pool())
+                .await
+            {
+                Ok(r) if !r.is_empty() => r,
+                _ => return false,
+            };
 
         let mut by_id_ci: HashMap<String, (String, String)> = HashMap::new();
         let mut by_id_nodash: HashMap<String, (String, String)> = HashMap::new();
@@ -5732,7 +5810,9 @@ impl AppState {
             if new_cfg.emby.url.trim().is_empty() {
                 self.services.segments.clear_emby_config();
             } else {
-                self.services.segments.update_emby_config(new_cfg.emby.clone());
+                self.services
+                    .segments
+                    .update_emby_config(new_cfg.emby.clone());
             }
 
             // Wave 13: Clear stale non-115 URL cache entries on config changes
@@ -5829,7 +5909,9 @@ impl AppState {
     /// Merge legacy `cfg.cookies` with enabled `cfg.plugins.instances` of type `"115"`/`"p115"`
     /// (Go `redir302_config.go` parity: active 115 plugin instances participate in the 302 pool
     /// with their configured role, daily_budget, and Emby user/group bindings).
-    fn effective_cookies_config_with_115_plugins(cfg: &HexgateConfig) -> hexgate_core::config::CookiesConfig {
+    fn effective_cookies_config_with_115_plugins(
+        cfg: &HexgateConfig,
+    ) -> hexgate_core::config::CookiesConfig {
         let mut merged = cfg.cookies.clone();
         let mut seen_names: HashSet<String> = merged
             .main_cookies
@@ -5940,7 +6022,8 @@ impl AppState {
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 
-        let embedded_115_disabled = self.is_embedded_in_lux() && cfg.plugins.is_plugin_disabled("115");
+        let embedded_115_disabled =
+            self.is_embedded_in_lux() && cfg.plugins.is_plugin_disabled("115");
 
         // 1. Sync 115 Cookie pool with full Stage 2A Go V2 4-tier routing policy, daily_budget,
         //    and merged active `plugins.instances` of type `115`/`p115`.
@@ -5993,7 +6076,8 @@ impl AppState {
             .set_redirect_port(cfg.effective_playback_port_with_env());
         self.strm.set_system_proxy(None);
         self.plugin_installer.set_default_proxy_url(proxy.clone());
-        self.read_slot_guard.set_max_slots(cfg.cookies.max_read_slots);
+        self.read_slot_guard
+            .set_max_slots(cfg.cookies.max_read_slots);
         self.services.playbackstate.configure_detail_preheat(
             cfg.emby.detail_preheat_enabled,
             effective_emby_detail_preheat_debounce_ms(&cfg),
@@ -6025,8 +6109,7 @@ impl AppState {
                 .iter()
                 .filter(|a| {
                     a.enabled
-                        && (!a.access_token.trim().is_empty()
-                            || !a.refresh_token.trim().is_empty())
+                        && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
                 })
                 .filter_map(|acc| {
                     let key = Self::open115_client_cache_key(acc, &cfg);
@@ -6204,11 +6287,7 @@ impl AppState {
         }
         if let Some(ref admin) = cfg.admin {
             let u = admin.user.trim();
-            if !u.is_empty()
-                && !reserved_usernames
-                    .iter()
-                    .any(|x| x.eq_ignore_ascii_case(u))
-            {
+            if !u.is_empty() && !reserved_usernames.iter().any(|x| x.eq_ignore_ascii_case(u)) {
                 reserved_usernames.push(u.to_owned());
             }
         }
@@ -6409,8 +6488,7 @@ impl AppState {
         match kind.as_str() {
             "webdav" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(WebDavDriver::new_with_config(
-                    WebDavConfig::from_plugin_instance(inst)
-                        .with_proxy_fallback(plugin_proxy_opt),
+                    WebDavConfig::from_plugin_instance(inst).with_proxy_fallback(plugin_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -6570,9 +6648,8 @@ impl AppState {
                     match self.build_tg_channel_source(inst, global_proxy) {
                         Ok(src) => {
                             let arc_src = Arc::new(src);
-                            let replaced = self
-                                .tg_sources
-                                .insert(id.to_owned(), (fp, arc_src.clone()));
+                            let replaced =
+                                self.tg_sources.insert(id.to_owned(), (fp, arc_src.clone()));
                             active_tg_ids.insert(id.to_owned());
                             if let Some((_, old_src)) = replaced
                                 && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -6732,11 +6809,8 @@ impl AppState {
                                         error = %e,
                                         "PtSource::from_config failed; falling back to legacy PtTorznabSource"
                                     );
-                                    let torznab_api_key = if !api_key.is_empty() {
-                                        api_key
-                                    } else {
-                                        token
-                                    };
+                                    let torznab_api_key =
+                                        if !api_key.is_empty() { api_key } else { token };
                                     Some(Arc::new(PtTorznabSource::new(
                                         id,
                                         &inst.base_url,
@@ -6862,7 +6936,7 @@ impl AppState {
         &self,
         msg: &NotificationMessage,
     ) -> (usize, Vec<String>) {
-        let (go_cfg, channels) = {
+        let (go_cfg, channels, fallback_link) = {
             let cfg = self.config.read();
             let list: Vec<(String, NotificationChannel)> = cfg
                 .notifications
@@ -6881,7 +6955,9 @@ impl AppState {
                     Some((label, ch))
                 })
                 .collect();
-            (cfg.notification.clone(), list)
+            let fallback_link =
+                crate::routes::emby_segments::hexgate_public_base_url(&cfg).unwrap_or_default();
+            (cfg.notification.clone(), list, fallback_link)
         };
 
         if channels.is_empty() && !go_cfg.enabled {
@@ -6914,7 +6990,10 @@ impl AppState {
             }
         }
         if go_cfg.enabled {
-            let rich = RichNotificationMessage::from(msg);
+            let mut rich = RichNotificationMessage::from(msg);
+            if rich.link.trim().is_empty() && !fallback_link.is_empty() {
+                rich.link = fallback_link;
+            }
             match self
                 .services
                 .notifications
@@ -6923,6 +7002,68 @@ impl AppState {
             {
                 Ok(n) => delivered += n,
                 Err(e) => errors.push(format!("go_notification: {e}")),
+            }
+        }
+        (delivered, errors)
+    }
+
+    /// Dispatch a notification strictly to enabled Rust channels (`cfg.notifications.channels`),
+    /// without re-sending `cfg.notification` (Go config). Used by callers that already dispatched
+    /// `send_go_config` directly (such as `deliver_rich_notification`) so Go channels never fire twice.
+    pub async fn notify_rust_channels_only(
+        &self,
+        msg: &NotificationMessage,
+    ) -> (usize, Vec<String>) {
+        let channels = {
+            let cfg = self.config.read();
+            if !cfg.notifications.enabled {
+                return (0, Vec::new());
+            }
+            cfg.notifications
+                .channels
+                .iter()
+                .filter(|c| c.enabled)
+                .filter_map(|c| {
+                    let ch = Self::build_notification_channel(c)?;
+                    let label = if !c.name.is_empty() {
+                        c.name.clone()
+                    } else if !c.id.is_empty() {
+                        c.id.clone()
+                    } else {
+                        c.kind.clone()
+                    };
+                    Some((label, ch))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if channels.is_empty() {
+            return (0, Vec::new());
+        }
+
+        if let Some(key) = msg
+            .throttle_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            && self
+                .services
+                .notifications
+                .should_suppress(key, msg.throttle_secs.max(60))
+        {
+            return (0, Vec::new());
+        }
+
+        let mut dispatch_msg = msg.clone();
+        dispatch_msg.throttle_key = None;
+
+        let mut delivered = 0usize;
+        let mut errors = Vec::new();
+        for (label, ch) in channels {
+            match self.services.notifications.send(&ch, &dispatch_msg).await {
+                Ok(true) => delivered += 1,
+                Ok(false) => {}
+                Err(e) => errors.push(format!("{label}: {e}")),
             }
         }
         (delivered, errors)
@@ -6943,7 +7084,10 @@ impl AppState {
     /// `"dual115"`, `"115open"`) resolve to the primary driver, while explicit account references
     /// (`cookie:uid:<uid>`, `uid:<uid>`, exact or suffix-stripped logical name) resolve ONLY
     /// through `Pool115::driver_by_name` and NEVER silently fall back to the primary account.
-    pub fn resolve_115_driver_strict(&self, account_ref: &str) -> Option<Arc<hexgate_p115::Driver115>> {
+    pub fn resolve_115_driver_strict(
+        &self,
+        account_ref: &str,
+    ) -> Option<Arc<hexgate_p115::Driver115>> {
         let trimmed = account_ref.trim();
         if is_generic_115_driver_ref(trimmed) {
             self.pool115.primary_driver()
@@ -7000,11 +7144,7 @@ impl AppState {
         };
         let proxy = {
             let p = extra_str("proxy_url");
-            if !p.is_empty() {
-                p
-            } else {
-                extra_str("proxy")
-            }
+            if !p.is_empty() { p } else { extra_str("proxy") }
         };
         let effective_qps = ["api_qps", "qps"]
             .into_iter()
@@ -7054,8 +7194,7 @@ impl AppState {
             }
         }
         let built = Arc::new(self.build_open115_client(acc, cfg)?);
-        self.open115_clients
-            .insert(key, (fp, built.clone()));
+        self.open115_clients.insert(key, (fp, built.clone()));
         Ok(built)
     }
 
@@ -7119,7 +7258,11 @@ impl AppState {
                 })
             })
             .find(|&q| q > 0.0)
-            .unwrap_or(if cfg.cookies.qps > 0.0 { cfg.cookies.qps } else { 1.0 });
+            .unwrap_or(if cfg.cookies.qps > 0.0 {
+                cfg.cookies.qps
+            } else {
+                1.0
+            });
 
         let hook = self.make_open115_token_refresh_hook(
             (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
@@ -7640,7 +7783,11 @@ impl AppState {
 
     /// Atomically claim a HexPool remote pool-count refresh slot if not already running and
     /// either `force` is true or `min_interval` has elapsed since the previous attempt.
-    pub fn try_begin_hexpool_pool_counts_refresh(&self, min_interval: Duration, force: bool) -> bool {
+    pub fn try_begin_hexpool_pool_counts_refresh(
+        &self,
+        min_interval: Duration,
+        force: bool,
+    ) -> bool {
         let mut t = self.hexpool_sync_telemetry.write();
         if t.pool_counts_refreshing {
             return false;
@@ -7706,11 +7853,33 @@ mod tests {
             message: msg.into(),
             metadata: meta.into(),
         };
-        assert!(should_notify_system_log(&mk("error", "115", "cookie failed", "")));
-        assert!(should_notify_system_log(&mk("success", "organizer", "整理完成", "")));
-        assert!(!should_notify_system_log(&mk("warn", "strm", "minor warn", "")));
-        assert!(!should_notify_system_log(&mk("info", "strm", "info log", "")));
-        assert!(!should_notify_system_log(&mk("success", "config", "配置已保存", "")));
+        assert!(should_notify_system_log(&mk(
+            "error",
+            "115",
+            "cookie failed",
+            ""
+        )));
+        assert!(should_notify_system_log(&mk(
+            "success",
+            "organizer",
+            "整理完成",
+            ""
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "warn",
+            "strm",
+            "minor warn",
+            ""
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "info", "strm", "info log", ""
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "success",
+            "config",
+            "配置已保存",
+            ""
+        )));
 
         let shadow_zero = HexLogEvent::new("success", "emby", "emby.shadow_sync")
             .narrative("shadow sync")
@@ -7735,6 +7904,36 @@ mod tests {
             "shadow sync",
             &shadow_changed
         )));
+
+        // Dedicated alert call sites opt out of duplicate SystemLogHook firing
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "115",
+            "每日自动签到失败",
+            r#"{"action":"p115.daily_sign_in","skip_log_notify":true}"#
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "filemanager",
+            "延迟删片安全熔断",
+            r#"{"action":"filemanager.pending_deletion_guard","skip_log_notify":true}"#
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "payment",
+            "支付对账异常",
+            r#"{"action":"payment.reconcile_anomaly","skip_log_notify":true}"#
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "custom",
+            "custom error",
+            r#"{"skip_log_notify":true}"#
+        )));
+
+        assert_eq!(system_log_category_label("115"), "115 网盘");
+        assert_eq!(system_log_category_label("organizer"), "媒体整理");
+        assert_eq!(system_log_category_label("payment"), "支付系统");
     }
 
     #[tokio::test]
@@ -7746,7 +7945,8 @@ mod tests {
             .unwrap();
 
         // PT payload tokens
-        let tok = state.issue_payload_token("https://pt.example.com/download.php?passkey=secret".into());
+        let tok =
+            state.issue_payload_token("https://pt.example.com/download.php?passkey=secret".into());
         assert!(tok.starts_with(PT_PAYLOAD_TOKEN_PREFIX));
         assert_eq!(
             state.resolve_payload_token(&tok).as_deref(),
@@ -7901,7 +8101,10 @@ mod tests {
         {
             let cfg = state.config.read();
             assert_eq!(cfg.open_platform.accounts[0].access_token, "rotated-access");
-            assert_eq!(cfg.open_platform.accounts[0].refresh_token, "rotated-refresh");
+            assert_eq!(
+                cfg.open_platform.accounts[0].refresh_token,
+                "rotated-refresh"
+            );
         }
         let reloaded = HexgateConfig::load_or_default(&cfg_path).unwrap();
         assert_eq!(
@@ -8174,12 +8377,18 @@ mod tests {
             cached_settings.get("site_flag").map(String::as_str),
             Some("enabled")
         );
-        assert_eq!(cached_settings.get("max_pages").map(String::as_str), Some("3"));
+        assert_eq!(
+            cached_settings.get("max_pages").map(String::as_str),
+            Some("3")
+        );
 
         let mirror_dir = state.custom_adapters_dir();
         let pkg_file = mirror_dir.join("demo_custom_pt.json");
         let settings_file = mirror_dir.join("demo_custom_pt.settings.json");
-        assert!(pkg_file.exists(), "canonical adapter JSON should be mirrored");
+        assert!(
+            pkg_file.exists(),
+            "canonical adapter JSON should be mirrored"
+        );
         assert!(settings_file.exists(), "settings JSON should be mirrored");
         assert!(
             state.sources.contains_key("pt_custom_1"),
@@ -8223,7 +8432,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        async fn spawn_mock_uds(sock_path: PathBuf, plugin_id: &'static str, category: &'static str) {
+        async fn spawn_mock_uds(
+            sock_path: PathBuf,
+            plugin_id: &'static str,
+            category: &'static str,
+        ) {
             let listener = UnixListener::bind(&sock_path).unwrap();
             tokio::spawn(async move {
                 while let Ok((mut stream, _)) = listener.accept().await {
@@ -8455,12 +8668,14 @@ mod tests {
             token_obtained_at: obtained_at,
             ..Default::default()
         };
-        open_acc
-            .extra
-            .insert("user_id".into(), serde_yaml_ng::Value::String("12345".into()));
-        open_acc
-            .extra
-            .insert("daily_budget".into(), serde_yaml_ng::Value::Number(1.into()));
+        open_acc.extra.insert(
+            "user_id".into(),
+            serde_yaml_ng::Value::String("12345".into()),
+        );
+        open_acc.extra.insert(
+            "daily_budget".into(),
+            serde_yaml_ng::Value::Number(1.into()),
+        );
 
         {
             let mut cfg = state.config.write();
@@ -8515,7 +8730,11 @@ mod tests {
             "proxy".into(),
             serde_yaml_ng::Value::String("://not-a-valid-proxy".into()),
         );
-        assert!(state.build_open115_client(&bad_proxy_acc, &cfg_snap).is_err());
+        assert!(
+            state
+                .build_open115_client(&bad_proxy_acc, &cfg_snap)
+                .is_err()
+        );
 
         // 3. Verify sync_runtime_from_config registers 115 driver cleanly for both mismatched
         //    (CookieOnly fail-closed) and matched Open115 accounts, and syncs installer live proxy
@@ -8530,16 +8749,20 @@ mod tests {
         {
             let mut cfg = state.config.write();
             cfg.system.proxy.clear();
-            cfg.open_platform.accounts[0]
-                .extra
-                .insert("user_id".into(), serde_yaml_ng::Value::String("99999".into()));
+            cfg.open_platform.accounts[0].extra.insert(
+                "user_id".into(),
+                serde_yaml_ng::Value::String("99999".into()),
+            );
         }
         state.sync_runtime_from_config().unwrap();
         assert!(state.drivers.get("115").is_some());
         assert!(state.plugin_installer.default_proxy_url().is_none());
         let primary = state.pool115.primary_driver().unwrap();
         let mismatched = state
-            .build_open115_client(&state.config.read().open_platform.accounts[0], &state.config_snapshot())
+            .build_open115_client(
+                &state.config.read().open_platform.accounts[0],
+                &state.config_snapshot(),
+            )
             .unwrap();
         assert!(!mismatched.matches_cookie_driver(&primary));
     }
@@ -8843,7 +9066,11 @@ mod tests {
             "主账号 115 Android"
         );
         // Explicit unknown account ref MUST NOT fall back to primary
-        assert!(state.resolve_115_driver_strict("cookie:uid:99999").is_none());
+        assert!(
+            state
+                .resolve_115_driver_strict("cookie:uid:99999")
+                .is_none()
+        );
         assert!(state.resolve_115_driver_strict("不存在的账号").is_none());
 
         // 2. ServerPostUploadHook strict resolution & account-ref matching
@@ -8867,9 +9094,7 @@ mod tests {
             "副账号 115 Web"
         );
         assert_eq!(
-            hook.resolve_driver("副账号", "115")
-                .unwrap()
-                .account_name(),
+            hook.resolve_driver("副账号", "115").unwrap().account_name(),
             "副账号 115 Web"
         );
         // Unknown explicit preferred account MUST return None instead of silently picking primary!
@@ -9178,7 +9403,11 @@ mod tests {
         ];
         state.persist_config(None, cfg).unwrap();
 
-        assert!(state.pool115.auto_disable_account("客号 #1", "expired", None));
+        assert!(
+            state
+                .pool115
+                .auto_disable_account("客号 #1", "expired", None)
+        );
         let persisted = state.persist_disabled_115_accounts().await;
         assert_eq!(persisted, 1);
 
@@ -9339,7 +9568,9 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        async fn spawn_mock_http_proxy(hits: Arc<AtomicUsize>) -> (String, tokio::task::JoinHandle<()>) {
+        async fn spawn_mock_http_proxy(
+            hits: Arc<AtomicUsize>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let handle = tokio::spawn(async move {
@@ -9647,7 +9878,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave20_d6_p2_2_hot_reload_updates_upload_concurrency_and_clears_stale_iplocation_proxy()
-    {
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -9805,7 +10036,9 @@ mod tests {
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(
                 &self,
@@ -9934,7 +10167,10 @@ mod tests {
             ed2k: String::new(),
         }];
         let uploaded_mkv = vec![UploadJobResult {
-            local_path: inbox_dir.join("Movie.2024.mkv").to_string_lossy().into_owned(),
+            local_path: inbox_dir
+                .join("Movie.2024.mkv")
+                .to_string_lossy()
+                .into_owned(),
             remote_path: "/Inbox/Movie.2024.mkv".into(),
             file_size: 8,
             rapid: false,
@@ -10421,7 +10657,8 @@ UnixServer(sock, Handler).serve_forever()
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
                 } else {
-                    let body = r#"{"code":200,"message":"success","data":{"content":[],"total":0}}"#;
+                    let body =
+                        r#"{"code":200,"message":"success","data":{"content":[],"total":0}}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -10477,7 +10714,10 @@ UnixServer(sock, Handler).serve_forever()
         state.sync_runtime_from_config().unwrap();
 
         // Local WebDAV & OpenList connect directly to local_listener and NEVER hit proxy_listener
-        let dav = state.drivers.get("local-dav").expect("local-dav registered");
+        let dav = state
+            .drivers
+            .get("local-dav")
+            .expect("local-dav registered");
         let _ = dav.list_dir("/").await;
         let ol = state.drivers.get("local-ol").expect("local-ol registered");
         let _ = ol.list_dir("/").await;
@@ -10575,7 +10815,11 @@ UnixServer(sock, Handler).serve_forever()
 
         // 2. Same UID with terminal suffix alias ("主号 115 Web" vs "主号", "storage:115:主号", "cookie:uid:11111")
         let task_primary = make_task("115", "主号 115 Web");
-        assert!(strm_task_matches_organizer_driver(&state, &task_primary, "主号"));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_primary,
+            "主号"
+        ));
         assert!(strm_task_matches_organizer_driver(
             &state,
             &task_primary,
@@ -10657,9 +10901,7 @@ UnixServer(sock, Handler).serve_forever()
             "plugin:NAS-DAV"
         ));
         assert!(!strm_task_matches_organizer_driver(
-            &state,
-            &task_dav,
-            "115"
+            &state, &task_dav, "115"
         ));
         assert!(!strm_task_matches_organizer_driver(
             &state,
@@ -10723,11 +10965,17 @@ UnixServer(sock, Handler).serve_forever()
         assert_eq!(resolve_safe_local_deletion_path(&traversal, &roots), None);
 
         // 5. Directories and the root itself are rejected
-        assert_eq!(resolve_safe_local_deletion_path(&allowed_root, &roots), None);
+        assert_eq!(
+            resolve_safe_local_deletion_path(&allowed_root, &roots),
+            None
+        );
         assert_eq!(resolve_safe_local_deletion_path(&sub_dir, &roots), None);
 
         // 6. Regular file outside allowed root is rejected
-        assert_eq!(resolve_safe_local_deletion_path(&outside_file, &roots), None);
+        assert_eq!(
+            resolve_safe_local_deletion_path(&outside_file, &roots),
+            None
+        );
 
         // 7. Symlinks inside allowed root (pointing either inside or outside root) MUST be rejected
         #[cfg(unix)]
@@ -10780,7 +11028,9 @@ UnixServer(sock, Handler).serve_forever()
                 root_path: &str,
                 file_type: Option<u8>,
             ) -> Result<Vec<VfsFile>> {
-                self.inner.list_flat_tree(dir_id, root_path, file_type).await
+                self.inner
+                    .list_flat_tree(dir_id, root_path, file_type)
+                    .await
             }
             async fn resolve_download(
                 &self,
@@ -11072,8 +11322,7 @@ UnixServer(sock, Handler).serve_forever()
             Some("direct")
         );
         assert_eq!(
-            resolve_local_aware_storage_proxy(&priv_inst, Some("http://127.0.0.1:7890"))
-                .as_deref(),
+            resolve_local_aware_storage_proxy(&priv_inst, Some("http://127.0.0.1:7890")).as_deref(),
             Some("direct")
         );
 
@@ -11217,7 +11466,12 @@ UnixServer(sock, Handler).serve_forever()
         {
             let mut cfg = state.config.write();
             cfg.plugins.instances.retain(|i| i.id != "dav-drop");
-            if let Some(keep) = cfg.plugins.instances.iter_mut().find(|i| i.id == "dav-keep") {
+            if let Some(keep) = cfg
+                .plugins
+                .instances
+                .iter_mut()
+                .find(|i| i.id == "dav-keep")
+            {
                 keep.stream_mode.clear();
             }
         }
@@ -11292,7 +11546,10 @@ UnixServer(sock, Handler).serve_forever()
         ));
 
         // Empty allowed_roots, empty root `""`, filesystem root `/`, and `..` traversal are rejected
-        assert!(!is_nonexistent_path_within_allowed_roots(&missing_valid, &[]));
+        assert!(!is_nonexistent_path_within_allowed_roots(
+            &missing_valid,
+            &[]
+        ));
         assert!(!is_nonexistent_path_within_allowed_roots(
             &missing_valid,
             &[PathBuf::from("")]
@@ -11402,7 +11659,8 @@ UnixServer(sock, Handler).serve_forever()
     }
 
     #[tokio::test]
-    async fn wave25_d6_sync_runtime_resets_daily_budget_to_zero_and_d4_resolves_stopped_external_source_proxy() {
+    async fn wave25_d6_sync_runtime_resets_daily_budget_to_zero_and_d4_resolves_stopped_external_source_proxy()
+     {
         let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
         std::fs::create_dir_all(&base_tmp).unwrap();
         let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
@@ -11618,7 +11876,9 @@ UnixServer(sock, Handler).serve_forever()
     fn wave27_d2_is_private_or_local_base_url_covers_docker_cgnat_and_ipv6_zone() {
         // Single-label Docker / Compose internal service names
         assert!(is_private_or_local_base_url("http://prowlarr:9696"));
-        assert!(is_private_or_local_base_url("http://pansou:8888/api/search"));
+        assert!(is_private_or_local_base_url(
+            "http://pansou:8888/api/search"
+        ));
         assert!(is_private_or_local_base_url("http://openlist:5244"));
 
         // CGNAT 100.64.0.0/10 (Tailscale / carrier-grade NAT)
@@ -11894,7 +12154,9 @@ UnixServer(sock, Handler).serve_forever()
             serde_yaml_ng::Value::String("://invalid-explicit-proxy".into()),
         );
         assert!(
-            state.build_open115_client(&explicit_bad, &cfg_snap).is_err(),
+            state
+                .build_open115_client(&explicit_bad, &cfg_snap)
+                .is_err(),
             "explicit per-account proxy_url on Open115 must still be honored"
         );
 
@@ -11926,11 +12188,10 @@ UnixServer(sock, Handler).serve_forever()
         let mut eps = driver.client().api_endpoints();
         eps.user_info = format!("http://{mock_115_addr}/user");
         driver.client().set_api_endpoints(eps);
-        let user = driver
-            .client()
-            .get_user()
-            .await
-            .expect("115 pooled driver must reach endpoint directly bypassing dead system.proxy");
+        let user =
+            driver.client().get_user().await.expect(
+                "115 pooled driver must reach endpoint directly bypassing dead system.proxy",
+            );
         assert_eq!(user.user_name, "DirectUser");
         srv.abort();
     }
@@ -11991,22 +12252,16 @@ UnixServer(sock, Handler).serve_forever()
             hexgate_sources::QBittorrentClient::new("qb-test", "https://qb.example.com", "u", "p")
                 .with_proxy(Some("http://127.0.0.1:7890"));
         assert_eq!(qb.id(), "qb-test");
-        let tr = hexgate_sources::TransmissionClient::new(
-            "tr-test",
-            "https://tr.example.com",
-            "u",
-            "p",
-        )
-        .with_proxy(Some("http://127.0.0.1:7890"));
+        let tr =
+            hexgate_sources::TransmissionClient::new("tr-test", "https://tr.example.com", "u", "p")
+                .with_proxy(Some("http://127.0.0.1:7890"));
         assert_eq!(tr.id(), "tr-test");
     }
 
     #[test]
     fn resolve_tg_history_dir_prefers_legacy_go_db_and_larger_db() {
-        let base = std::env::temp_dir().join(format!(
-            "hexgate_tg_hist_dir_test_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("hexgate_tg_hist_dir_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let legacy_dir = base.join("plugins").join("state").join("tg");
         let rust_dir = base.join("tg_history");
@@ -12081,7 +12336,10 @@ UnixServer(sock, Handler).serve_forever()
         }
 
         let active = state.sync_runtime_from_config().unwrap();
-        assert_eq!(active, 2, "both 115 plugin instances must be merged into pool115");
+        assert_eq!(
+            active, 2,
+            "both 115 plugin instances must be merged into pool115"
+        );
         assert!(state.pool115.primary_driver().is_some());
         assert_eq!(state.storage_stream_mode("115").as_deref(), Some("proxy"));
         assert_eq!(
@@ -12162,11 +12420,13 @@ UnixServer(sock, Handler).serve_forever()
         }
 
         // TMDB key + language + region sync and clearing
-        let md_bridge = Arc::new(MockMetadataBridge(parking_lot::RwLock::new(HostTmdbConfig {
-            api_key: Some("host-tmdb-key-1".into()),
-            language: Some("en-US".into()),
-            region: Some("US".into()),
-        })));
+        let md_bridge = Arc::new(MockMetadataBridge(parking_lot::RwLock::new(
+            HostTmdbConfig {
+                api_key: Some("host-tmdb-key-1".into()),
+                language: Some("en-US".into()),
+                region: Some("US".into()),
+            },
+        )));
         state.set_host_metadata_cache(Some(md_bridge.clone()));
         state.sync_host_tmdb_api_key().await;
         let client1 = state

@@ -1439,7 +1439,22 @@ impl PaymentService {
         if notifier.should_suppress(&throttle_key, 300) {
             return;
         }
-        let payload = RichNotificationPayload::new(title, detail).with_event_type("payment");
+        let formatted_title = if title
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c as u32 > 0x2000)
+        {
+            title.trim().to_owned()
+        } else {
+            format!("💳 {}", title.trim())
+        };
+        let formatted_body = if order_id.trim().is_empty() {
+            detail.trim().to_owned()
+        } else {
+            format!("订单号：{}\n详情：{}", order_id.trim(), detail.trim())
+        };
+        let payload = RichNotificationPayload::new(formatted_title, formatted_body)
+            .with_event_type("payment");
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Err(e) = notifier.send_rich_notification(&payload).await {

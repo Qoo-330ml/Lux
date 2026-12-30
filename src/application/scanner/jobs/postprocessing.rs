@@ -410,43 +410,138 @@ impl ScanJobService {
         }
         let since = job.started_at.unwrap_or(job.created_at).saturating_sub(1);
         let has_emby = webhooks.has_emby_subscribers(event_name).await;
-        if !has_emby {
-            let sample_titles = self
-                .database
-                .list_recent_library_added_titles(&job.library_id, since, 10)
-                .await
-                .unwrap_or_default();
-            let mut extra = json!({ "addedCount": added_count });
-            if !sample_titles.is_empty()
-                && let Some(object) = extra.as_object_mut()
-            {
-                object.insert("sampleTitles".to_owned(), json!(sample_titles));
-            }
-            self.publish_webhook_event_with_data(job, WebhookEventType::MediaAdded, None, extra)
-                .await;
-            return;
-        }
-
-        let query_limit =
-            i64::try_from(MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS.saturating_add(1)).unwrap_or(51);
+        let query_limit = if has_emby {
+            i64::try_from(MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS.saturating_add(1)).unwrap_or(51)
+        } else {
+            10
+        };
         let mut added_items = self
             .database
             .list_recent_library_added_items(&job.library_id, since, query_limit)
             .await
             .unwrap_or_default();
+        let public_base_url =
+            crate::application::settings::read_public_base_url(&self.database, None).await;
         let sample_titles = added_items
             .iter()
             .filter_map(|item| item.display_label.clone())
             .take(10)
             .collect::<Vec<_>>();
         let mut summary_extra = json!({ "addedCount": added_count });
-        if !sample_titles.is_empty()
-            && let Some(object) = summary_extra.as_object_mut()
-        {
-            object.insert("sampleTitles".to_owned(), json!(sample_titles));
+        if let Some(object) = summary_extra.as_object_mut() {
+            if !sample_titles.is_empty() {
+                object.insert("sampleTitles".to_owned(), json!(sample_titles));
+            }
+            if added_count == 1
+                && let Some(item) = added_items.first()
+            {
+                object.insert("itemId".to_owned(), json!(item.item_id));
+                object.insert("itemType".to_owned(), json!(item.item_type));
+                object.insert("itemName".to_owned(), json!(item.title));
+                object.insert("itemTitle".to_owned(), json!(item.title));
+                if let Some(year) = item.production_year.filter(|value| *value > 0) {
+                    object.insert("productionYear".to_owned(), json!(year));
+                }
+                if let Some(overview) = non_empty_bounded_text(item.overview.as_deref()) {
+                    object.insert("overview".to_owned(), json!(overview));
+                }
+                if let Some(rating) = item
+                    .rating
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                {
+                    object.insert("rating".to_owned(), json!(rating));
+                }
+                if let Some(series_title) = non_empty_bounded_text(item.series_title.as_deref()) {
+                    object.insert("seriesTitle".to_owned(), json!(series_title));
+                }
+                if let Some(season_number) = item.season_number.filter(|value| *value >= 0) {
+                    object.insert("seasonNumber".to_owned(), json!(season_number));
+                }
+                if let Some(episode_number) = item.episode_number.filter(|value| *value > 0) {
+                    object.insert("episodeNumber".to_owned(), json!(episode_number));
+                }
+                if let Some(container) = non_empty_bounded_text(item.container.as_deref()) {
+                    object.insert("container".to_owned(), json!(container));
+                }
+                if let Some(size) = item.size.filter(|value| *value >= 0) {
+                    object.insert("size".to_owned(), json!(size));
+                }
+                if let Some(bitrate) = item.bitrate.filter(|value| *value >= 0) {
+                    object.insert("bitrate".to_owned(), json!(bitrate));
+                }
+                let (image_url, detail_url) =
+                    crate::application::webhooks::resolve_notification_media_urls(
+                        &self.database,
+                        public_base_url.as_deref(),
+                        &item.item_id,
+                        item.series_id.as_deref(),
+                        &item.item_id,
+                    )
+                    .await;
+                if let Some(image_url) = image_url {
+                    object.insert("imageUrl".to_owned(), json!(image_url));
+                }
+                if let Some(detail_url) = detail_url {
+                    object.insert("detailUrl".to_owned(), json!(detail_url));
+                }
+            } else if added_count > 1
+                && added_items.len() == added_count
+                && let Some(first) = added_items.first()
+                && let Some(first_series_id) = first.series_id.as_deref()
+                && added_items
+                    .iter()
+                    .all(|item| item.series_id.as_deref() == Some(first_series_id))
+            {
+                object.insert("itemType".to_owned(), json!("EPISODE"));
+                if let Some(series_title) = non_empty_bounded_text(first.series_title.as_deref()) {
+                    object.insert("seriesTitle".to_owned(), json!(series_title));
+                }
+                if let Some(year) = first.production_year.filter(|value| *value > 0) {
+                    object.insert("productionYear".to_owned(), json!(year));
+                }
+                if let Some(rating) = first
+                    .rating
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                {
+                    object.insert("rating".to_owned(), json!(rating));
+                }
+                if let Some(overview) = non_empty_bounded_text(first.overview.as_deref()) {
+                    object.insert("overview".to_owned(), json!(overview));
+                }
+                let episode_labels: Vec<String> = added_items
+                    .iter()
+                    .filter_map(|item| match (item.season_number, item.episode_number) {
+                        (Some(season), Some(episode)) if season >= 0 && episode > 0 => {
+                            Some(format!("S{season:02}E{episode:02}"))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !episode_labels.is_empty() {
+                    object.insert("episodeLabels".to_owned(), json!(episode_labels));
+                }
+                let (image_url, detail_url) =
+                    crate::application::webhooks::resolve_notification_media_urls(
+                        &self.database,
+                        public_base_url.as_deref(),
+                        first_series_id,
+                        Some(first_series_id),
+                        first_series_id,
+                    )
+                    .await;
+                if let Some(image_url) = image_url {
+                    object.insert("imageUrl".to_owned(), json!(image_url));
+                }
+                if let Some(detail_url) = detail_url {
+                    object.insert("detailUrl".to_owned(), json!(detail_url));
+                }
+            }
         }
 
-        if added_items.is_empty() || added_items.len() > MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS {
+        if !has_emby
+            || added_items.is_empty()
+            || added_items.len() > MAX_PER_ITEM_MEDIA_ADDED_NOTIFICATIONS
+        {
             self.publish_webhook_event_with_data(
                 job,
                 WebhookEventType::MediaAdded,
@@ -502,6 +597,15 @@ impl ScanJobService {
                 _ => (None, None),
             };
             let provider_ids = media_added_item_provider_ids(&item);
+            let (image_url, detail_url) =
+                crate::application::webhooks::resolve_notification_media_urls(
+                    &self.database,
+                    public_base_url.as_deref(),
+                    &item.item_id,
+                    item.series_id.as_deref(),
+                    &item.item_id,
+                )
+                .await;
             let mut data = json!({
                 "jobId": job.id,
                 "libraryId": job.library_id,
@@ -572,6 +676,12 @@ impl ScanJobService {
                 }
                 if let Some(bitrate) = item.bitrate.filter(|value| *value >= 0) {
                     object.insert("bitrate".to_owned(), json!(bitrate));
+                }
+                if let Some(image_url) = image_url {
+                    object.insert("imageUrl".to_owned(), json!(image_url));
+                }
+                if let Some(detail_url) = detail_url {
+                    object.insert("detailUrl".to_owned(), json!(detail_url));
                 }
             }
             let dedupe_key = format!("scan:{}:{}:item:{}", job.id, event_name, item.item_id);

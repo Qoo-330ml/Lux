@@ -32,89 +32,127 @@ pub(crate) fn render(
     data: &Map<String, Value>,
 ) -> Map<String, Value> {
     let content = readable_content(event_type, data);
-    Map::from_iter([
+    let mut out = Map::from_iter([
         ("source".to_owned(), json!("lux")),
         ("title".to_owned(), json!(readable_title(event_type, data))),
         ("content".to_owned(), json!(content.clone())),
         ("body".to_owned(), json!(content)),
         ("timestamp".to_owned(), json!(format_timestamp(occurred_at))),
-    ])
+    ]);
+    let image_url = string_value(data, "imageUrl");
+    if !image_url.is_empty() {
+        out.insert("image".to_owned(), json!(image_url));
+    }
+    let detail_url = string_value(data, "detailUrl");
+    if !detail_url.is_empty() {
+        out.insert("link".to_owned(), json!(detail_url));
+    }
+    out
 }
 
 fn readable_title(event_type: &str, data: &Map<String, Value>) -> String {
     if event_type.starts_with("PLAYBACK_") {
         let user = string_value(data, "userName");
         let item = item_display_title(data);
-        let action = match event_type {
+        let (icon, action) = match event_type {
             "PLAYBACK_STARTED" if data.get("resumed").and_then(Value::as_bool) == Some(true) => {
-                "恢复播放"
+                ("▶️", "恢复播放")
             }
-            "PLAYBACK_STARTED" => "开始播放",
-            "PLAYBACK_PAUSED" => "暂停播放",
-            "PLAYBACK_PROGRESS" => "播放进度",
-            "PLAYBACK_STOPPED" => "停止播放",
-            _ => "播放状态",
+            "PLAYBACK_STARTED" => ("▶️", "开始播放"),
+            "PLAYBACK_PAUSED" => ("⏸️", "暂停播放"),
+            "PLAYBACK_PROGRESS" => ("▶️", "播放进度"),
+            "PLAYBACK_STOPPED" => ("⏹️", "停止播放"),
+            _ => ("▶️", "播放状态"),
         };
-        let suffix = if item.is_empty() {
-            String::new()
+        let actor = if user.is_empty() {
+            action.to_owned()
         } else {
-            format!(" {item}")
+            format!("{user} {action}")
         };
-        return format!("{user}{action}{suffix}");
+        return if item.is_empty() {
+            format!("{icon} {actor}")
+        } else {
+            format!("{icon} {actor} · {item}")
+        };
     }
     match event_type {
         "MEDIA_ADDED" => media_added_title(data),
         "MEDIA_REMOVED" => media_removed_title(data),
         "SCAN_COMPLETED" => {
             if string_value(data, "status") == "COMPLETED_WITH_ISSUES" {
-                scan_title("扫描完成（存在异常）", data)
+                format!("⚠️ {}", scan_title("扫描完成（有异常）", data))
             } else {
-                scan_title("扫描完成", data)
+                format!("✅ {}", scan_title("扫描完成", data))
             }
         }
-        "SCAN_FAILED" => scan_title("扫描失败", data),
+        "SCAN_FAILED" => format!("❌ {}", scan_title("扫描失败", data)),
         "METADATA_UPDATED" => {
             let item = item_display_title(data);
             if item.is_empty() {
-                contextual_title("元数据更新", data)
+                format!("🏷️ {}", contextual_title("元数据已更新", data))
             } else {
-                format!("{item}元数据已更新")
+                format!("🏷️ 元数据已更新 · {item}")
             }
         }
-        "JOB_FAILED" if is_test_notification(data) => "通知测试成功".to_owned(),
-        "JOB_FAILED" => job_failed_title(data),
-        _ => "Lux 通知".to_owned(),
+        "JOB_FAILED" if is_test_notification(data) => "🔔 Lux 通知测试成功".to_owned(),
+        "JOB_FAILED" => format!("❌ {}", job_failed_title(data)),
+        _ => "🔔 Lux 通知".to_owned(),
     }
 }
 
 fn media_added_title(data: &Map<String, Value>) -> String {
     let library = string_value(data, "libraryName");
     let added = number_value_optional(data, "addedCount").unwrap_or(0);
-    let samples = string_list(data, "sampleTitles", MAX_SAMPLE_ITEMS);
-    if added == 1
-        && let Some(first) = samples.first()
-    {
-        return if library.is_empty() {
-            format!("新增媒体：{first}")
-        } else {
-            format!("{library}新增媒体：{first}")
-        };
+    let series = string_value(data, "seriesTitle");
+    let episodes = string_list(data, "episodeLabels", MAX_SAMPLE_ITEMS * 5);
+
+    if !series.is_empty() {
+        let ep_count = added.max(i64::try_from(episodes.len()).unwrap_or(0));
+        if ep_count > 1 {
+            return format!("📺 新剧入库 · {series}（+{} 集）", format_count(ep_count));
+        }
+        return format!("📺 新剧入库 · {series}");
     }
+
+    let samples = string_list(data, "sampleTitles", MAX_SAMPLE_ITEMS);
+    if added == 1 {
+        let display = item_display_title(data);
+        let name = if !display.is_empty() {
+            display
+        } else if let Some(first) = samples.first() {
+            first.clone()
+        } else {
+            String::new()
+        };
+        if !name.is_empty() {
+            return match string_value(data, "itemType").to_ascii_uppercase().as_str() {
+                "MOVIE" => format!("🎬 新片入库 · {name}"),
+                "EPISODE" | "SERIES" | "SEASON" => format!("📺 新剧入库 · {name}"),
+                "AUDIO" | "MUSIC_ALBUM" => format!("🎵 新音频入库 · {name}"),
+                _ if name.contains('第') && name.contains('集') => {
+                    format!("📺 新剧入库 · {name}")
+                }
+                _ => format!("🎬 新片入库 · {name}"),
+            };
+        }
+    }
+
     if added > 0 {
         let count = format_count(added);
         return if library.is_empty() {
-            format!("新增 {count} 个媒体")
+            format!("✨ 新入库 {count} 项")
         } else {
-            format!("{library}新增 {count} 个媒体")
+            format!("✨ {library}新入库 {count} 项")
         };
     }
-    contextual_title("新增媒体", data)
+
+    format!("✨ {}", contextual_title("新媒体入库", data))
 }
 
 fn media_removed_title(data: &Map<String, Value>) -> String {
     let item = item_display_title(data);
     if !item.is_empty() {
-        return format!("{item}已移除");
+        return format!("🗑️ 媒体已移除 · {item}");
     }
     let library = string_value(data, "libraryName");
     let removed = number_value_optional(data, "removedCount").unwrap_or(0);
@@ -122,21 +160,17 @@ fn media_removed_title(data: &Map<String, Value>) -> String {
     if removed == 1
         && let Some(first) = samples.first()
     {
-        return if library.is_empty() {
-            format!("移除媒体：{first}")
-        } else {
-            format!("{library}移除媒体：{first}")
-        };
+        return format!("🗑️ 媒体已移除 · {first}");
     }
     if removed > 0 {
         let count = format_count(removed);
         return if library.is_empty() {
-            format!("移除 {count} 个媒体")
+            format!("🗑️ 移除 {count} 项媒体")
         } else {
-            format!("{library}移除 {count} 个媒体")
+            format!("🗑️ {library}移除 {count} 项媒体")
         };
     }
-    contextual_title("移除媒体", data)
+    format!("🗑️ {}", contextual_title("媒体移除", data))
 }
 
 fn item_display_title(data: &Map<String, Value>) -> String {
@@ -226,111 +260,340 @@ fn readable_content(event_type: &str, data: &Map<String, Value>) -> String {
         return playback_content(event_type, data);
     }
     if event_type == "JOB_FAILED" && is_test_notification(data) {
-        return "通知测试成功\n这是 Lux 核心模板测试通知".to_owned();
+        return "当前通知通道配置正常，可正常接收 Lux 入库与系统提醒。".to_owned();
     }
-    let mut lines = Vec::new();
     match event_type {
-        "MEDIA_ADDED" => {
-            let added = number_value(data, "addedCount");
-            lines.push(format!("新增媒体：{} 个", format_count(added)));
-            append_sample_list(&mut lines, "新增清单", data, "sampleTitles", Some(added));
-        }
-        "MEDIA_REMOVED" => {
-            let header = match string_value(data, "removedSource").as_str() {
-                "MANUAL" => "媒体已移除（手动删除）",
-                "SCAN" => "媒体已移除（扫描清理）",
-                _ => "媒体已移除",
-            };
-            lines.push(header.to_owned());
-            let removed = number_value_optional(data, "removedCount");
-            append_sample_list(&mut lines, "移除清单", data, "sampleTitles", removed);
-        }
-        "SCAN_COMPLETED" => {
-            if string_value(data, "status") == "COMPLETED_WITH_ISSUES" {
-                lines.push("扫描完成但存在异常".to_owned());
+        "MEDIA_ADDED" => media_added_content(data),
+        "MEDIA_REMOVED" => media_removed_content(data),
+        "METADATA_UPDATED" => metadata_updated_content(data),
+        "SCAN_COMPLETED" | "SCAN_FAILED" | "JOB_FAILED" => scan_or_job_content(event_type, data),
+        _ => "收到新的 Lux 事件".to_owned(),
+    }
+}
+
+fn media_added_content(data: &Map<String, Value>) -> String {
+    let mut lines = Vec::new();
+    let added = number_value(data, "addedCount");
+    let series = string_value(data, "seriesTitle");
+    let episodes = string_list(data, "episodeLabels", MAX_SAMPLE_ITEMS * 5);
+
+    if !series.is_empty() {
+        let ep_count = added.max(i64::try_from(episodes.len()).unwrap_or(0));
+        if ep_count > 1 || episodes.len() > 1 {
+            if !episodes.is_empty() {
+                let compact = compact_episode_codes(&episodes);
+                lines.push(format!(
+                    "已更新：{compact}（共 {} 集）",
+                    format_count(ep_count)
+                ));
             } else {
-                lines.push("扫描已完成".to_owned());
+                lines.push(format!("已更新 {} 集", format_count(ep_count)));
             }
+        } else if let Some(ep_line) = format_single_episode_detail(data, &series) {
+            lines.push(ep_line);
         }
-        "SCAN_FAILED" => lines.push("扫描未完成".to_owned()),
-        "METADATA_UPDATED" => lines.push("元数据已更新".to_owned()),
-        "JOB_FAILED" => lines.push("任务执行失败".to_owned()),
-        _ => lines.push("收到新的 Lux 事件".to_owned()),
-    }
-    append_library_value(&mut lines, data);
-    if event_type == "MEDIA_REMOVED" {
-        append_mapped_value(&mut lines, "类型", data, "itemType", item_type_label);
-    }
-    if event_type == "METADATA_UPDATED" {
-        append_metadata_summary(&mut lines, data);
-    }
-    append_mapped_value(&mut lines, "任务", data, "jobType", job_type_label);
-    append_mapped_value(&mut lines, "模式", data, "mode", mode_label);
-    if matches!(
-        event_type,
-        "MEDIA_ADDED" | "MEDIA_REMOVED" | "SCAN_COMPLETED" | "SCAN_FAILED" | "JOB_FAILED"
-    ) {
-        append_scan_progress(&mut lines, data);
-    }
-    if event_type == "SCAN_COMPLETED" {
-        append_scan_changes(&mut lines, data);
-    }
-    if matches!(event_type, "SCAN_COMPLETED" | "SCAN_FAILED" | "JOB_FAILED") {
-        append_failure_summary(&mut lines, data);
-    }
-    append_mapped_value(&mut lines, "状态", data, "status", status_label);
-    if event_type == "MEDIA_REMOVED" {
-        append_optional_labeled_count(&mut lines, "移除媒体", data, "removedCount");
-        append_optional_labeled_count(&mut lines, "删除文件", data, "deletedFileCount");
-    }
-    if matches!(
-        event_type,
-        "MEDIA_ADDED" | "MEDIA_REMOVED" | "SCAN_COMPLETED" | "SCAN_FAILED" | "JOB_FAILED"
-    ) {
-        append_optional_duration(&mut lines, data);
-    }
-    append_mapped_value(&mut lines, "错误", data, "errorCode", error_label);
-    if matches!(event_type, "SCAN_COMPLETED" | "SCAN_FAILED" | "JOB_FAILED") {
-        let detail = string_value(data, "errorMessage");
-        if !detail.is_empty() {
-            lines.push(format!(
-                "详情：{}",
-                truncate_chars(&detail, MAX_PREVIEW_TEXT_CHARS)
-            ));
+        append_media_meta_line(&mut lines, data, Some("剧集"));
+        append_library_value(&mut lines, data);
+        append_overview_line(&mut lines, data);
+    } else if added <= 1 {
+        append_media_meta_line(&mut lines, data, None);
+        append_library_value(&mut lines, data);
+        append_overview_line(&mut lines, data);
+    } else {
+        let samples = string_list(data, "sampleTitles", MAX_SAMPLE_ITEMS);
+        if !samples.is_empty() {
+            for sample in &samples {
+                lines.push(format!("· {sample}"));
+            }
+            let shown = i64::try_from(samples.len()).unwrap_or(i64::MAX);
+            if added > shown {
+                lines.push(format!("· … 等共 {} 项", format_count(added)));
+            }
+        } else {
+            lines.push(format!("新增 {} 项媒体", format_count(added)));
         }
+        append_library_value(&mut lines, data);
     }
-    append_optional_labeled_count(&mut lines, "候选", data, "candidateCount");
-    if event_type == "METADATA_UPDATED" {
-        let overview = string_value(data, "overview");
-        if !overview.is_empty() {
-            lines.push(format!(
-                "简介：{}",
-                truncate_chars(&overview, MAX_PREVIEW_TEXT_CHARS)
-            ));
-        }
+
+    if lines.is_empty() {
+        lines.push("新媒体已入库".to_owned());
     }
     lines.join("\n")
 }
 
-fn append_sample_list(
+fn format_single_episode_detail(data: &Map<String, Value>, series: &str) -> Option<String> {
+    let season_num = data
+        .get("seasonNumber")
+        .and_then(Value::as_i64)
+        .filter(|number| *number >= 0);
+    let episode_num = data
+        .get("episodeNumber")
+        .and_then(Value::as_i64)
+        .filter(|number| *number > 0);
+    let ep_title = string_value(data, "itemTitle");
+
+    let human_pos = match (season_num, episode_num) {
+        (Some(0), Some(ep)) => Some(format!("特别篇 第{ep}集（S00E{ep:02}）")),
+        (Some(0), None) => Some("特别篇".to_owned()),
+        (Some(season), Some(ep)) => Some(format!("第{season}季 第{ep}集（S{season:02}E{ep:02}）")),
+        (Some(season), None) => Some(format!("第{season}季")),
+        (None, Some(ep)) => Some(format!("第{ep}集")),
+        (None, None) => None,
+    };
+    let simple_ep_label = episode_num.map(|ep| format!("第{ep}集"));
+    let distinct_title = (!ep_title.is_empty()
+        && simple_ep_label.as_deref() != Some(ep_title.as_str())
+        && !ep_title.eq_ignore_ascii_case(series))
+    .then_some(ep_title);
+
+    match (human_pos, distinct_title) {
+        (Some(pos), Some(title)) => Some(format!("{pos} · {title}")),
+        (Some(pos), None) => Some(pos),
+        (None, Some(title)) => Some(title),
+        (None, None) => None,
+    }
+}
+
+fn append_media_meta_line(
     lines: &mut Vec<String>,
-    heading: &str,
     data: &Map<String, Value>,
-    key: &str,
-    total_count: Option<i64>,
+    default_type_label: Option<&str>,
 ) {
-    let samples = string_list(data, key, MAX_SAMPLE_ITEMS);
-    if samples.is_empty() {
-        return;
+    let mut parts = Vec::new();
+    let item_type = string_value(data, "itemType");
+    if !item_type.is_empty() {
+        let label = if item_type.eq_ignore_ascii_case("EPISODE") {
+            "剧集".to_owned()
+        } else {
+            item_type_label(&item_type)
+        };
+        parts.push(label);
+    } else if let Some(fallback) = default_type_label {
+        parts.push(fallback.to_owned());
     }
-    lines.push(format!("{heading}："));
-    for sample in &samples {
-        lines.push(format!("· {sample}"));
+    if let Some(year) = data
+        .get("productionYear")
+        .and_then(Value::as_i64)
+        .filter(|year| *year > 0)
+    {
+        parts.push(year.to_string());
     }
-    let shown = i64::try_from(samples.len()).unwrap_or(i64::MAX);
-    if let Some(total) = total_count.filter(|total| *total > shown) {
-        lines.push(format!("· … 等共 {} 项", format_count(total)));
+    if let Some(rating) = data
+        .get("rating")
+        .and_then(Value::as_f64)
+        .filter(|rating| rating.is_finite() && *rating > 0.0)
+    {
+        parts.push(format!("★ {rating:.1}"));
     }
+    let container = string_value(data, "container").to_ascii_uppercase();
+    if !container.is_empty() {
+        parts.push(container);
+    }
+    if let Some(size) = format_bytes(data.get("size").and_then(Value::as_i64)) {
+        parts.push(size);
+    } else if let Some(bitrate) = format_bitrate(data.get("bitrate").and_then(Value::as_i64)) {
+        parts.push(bitrate);
+    }
+    if !parts.is_empty() {
+        lines.push(parts.join(" · "));
+    }
+}
+
+fn append_overview_line(lines: &mut Vec<String>, data: &Map<String, Value>) {
+    let overview = string_value(data, "overview");
+    if !overview.is_empty() {
+        lines.push(format!(
+            "简介：{}",
+            truncate_chars(&overview, MAX_PREVIEW_TEXT_CHARS)
+        ));
+    }
+}
+
+fn media_removed_content(data: &Map<String, Value>) -> String {
+    let mut lines = Vec::new();
+    let source = match string_value(data, "removedSource").as_str() {
+        "MANUAL" => "手动删除",
+        "SCAN" => "扫描清理",
+        _ => "媒体已移除",
+    };
+    let mut summary_parts = vec![source.to_owned()];
+    let item_type = string_value(data, "itemType");
+    if !item_type.is_empty() {
+        summary_parts.push(item_type_label(&item_type));
+    }
+    let removed = number_value_optional(data, "removedCount");
+    if let Some(count) = removed.filter(|value| *value > 0) {
+        summary_parts.push(format!("移除 {} 项", format_count(count)));
+    }
+    if let Some(files) = number_value_optional(data, "deletedFileCount").filter(|value| *value > 0)
+    {
+        summary_parts.push(format!("删除 {} 个文件", format_count(files)));
+    }
+    lines.push(summary_parts.join(" · "));
+
+    let samples = string_list(data, "sampleTitles", MAX_SAMPLE_ITEMS);
+    let title_already_shows_single =
+        item_display_title(data).is_empty() && removed == Some(1) && samples.len() == 1;
+    if !samples.is_empty() && !title_already_shows_single {
+        for sample in &samples {
+            lines.push(format!("· {sample}"));
+        }
+        let shown = i64::try_from(samples.len()).unwrap_or(i64::MAX);
+        if let Some(total) = removed.filter(|total| *total > shown) {
+            lines.push(format!("· … 等共 {} 项", format_count(total)));
+        }
+    }
+
+    append_library_value(&mut lines, data);
+    lines.join("\n")
+}
+
+fn metadata_updated_content(data: &Map<String, Value>) -> String {
+    let mut lines = Vec::new();
+    append_metadata_summary(&mut lines, data);
+    let library = library_display_value(data);
+    let mode = string_value(data, "mode");
+    let mut context_parts = Vec::new();
+    if !library.is_empty() {
+        context_parts.push(format!("媒体库：{library}"));
+    }
+    if !mode.is_empty() {
+        context_parts.push(mode_label(&mode));
+    }
+    if let Some(candidates) =
+        number_value_optional(data, "candidateCount").filter(|value| *value > 1)
+    {
+        context_parts.push(format!("{} 个候选", format_count(candidates)));
+    }
+    if !context_parts.is_empty() {
+        lines.push(context_parts.join(" · "));
+    }
+    append_overview_line(&mut lines, data);
+    if lines.is_empty() {
+        lines.push("元数据已更新".to_owned());
+    }
+    lines.join("\n")
+}
+
+fn scan_or_job_content(event_type: &str, data: &Map<String, Value>) -> String {
+    let mut lines = Vec::new();
+    let library = library_display_value(data);
+    let job_type = string_value(data, "jobType");
+    let mode = string_value(data, "mode");
+
+    let mut scope_parts = Vec::new();
+    if !library.is_empty() {
+        scope_parts.push(format!("媒体库：{library}"));
+    }
+    if !job_type.is_empty() {
+        let label = job_type_label(&job_type);
+        if !mode.is_empty() {
+            scope_parts.push(format!("{label}（{}）", mode_label(&mode)));
+        } else {
+            scope_parts.push(label);
+        }
+    } else if !mode.is_empty() {
+        scope_parts.push(mode_label(&mode));
+    }
+    if !scope_parts.is_empty() {
+        lines.push(scope_parts.join(" · "));
+    }
+
+    if event_type == "SCAN_COMPLETED" {
+        append_scan_changes(&mut lines, data);
+    }
+
+    let mut stat_parts = Vec::new();
+    if let Some(progress) = format_scan_progress(data) {
+        stat_parts.push(progress);
+    }
+    if let Some(seconds) = number_value_optional(data, "durationSeconds") {
+        stat_parts.push(format!("耗时 {}", format_duration(seconds)));
+    }
+    if !stat_parts.is_empty() {
+        lines.push(stat_parts.join(" · "));
+    }
+
+    append_failure_summary(&mut lines, data);
+    append_mapped_value(&mut lines, "错误", data, "errorCode", error_label);
+    let detail = string_value(data, "errorMessage");
+    if !detail.is_empty() {
+        lines.push(format!(
+            "详情：{}",
+            truncate_chars(&detail, MAX_PREVIEW_TEXT_CHARS)
+        ));
+    }
+
+    if lines.is_empty() {
+        let fallback = match event_type {
+            "SCAN_COMPLETED" => "扫描已完成",
+            "SCAN_FAILED" => "扫描未完成",
+            _ => "任务执行失败",
+        };
+        lines.push(fallback.to_owned());
+    }
+    lines.join("\n")
+}
+
+fn compact_episode_codes(raw_episodes: &[String]) -> String {
+    let mut parsed: Vec<(u32, u32)> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for raw in raw_episodes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pair) = parse_season_episode_code(trimmed) {
+            parsed.push(pair);
+        } else if !other.iter().any(|existing| existing == trimmed) {
+            other.push(trimmed.to_owned());
+        }
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < parsed.len() {
+        let (season, start_ep) = parsed[idx];
+        let mut end_ep = start_ep;
+        while idx + 1 < parsed.len()
+            && parsed[idx + 1].0 == season
+            && parsed[idx + 1].1 == end_ep.saturating_add(1)
+        {
+            idx += 1;
+            end_ep = parsed[idx].1;
+        }
+        if end_ep > start_ep {
+            segments.push(format!("S{season:02}E{start_ep:02}–E{end_ep:02}"));
+        } else {
+            segments.push(format!("S{season:02}E{start_ep:02}"));
+        }
+        idx += 1;
+    }
+    segments.extend(other);
+    if segments.len() > 6 {
+        let head = segments[..6].join("、");
+        format!("{head} 等")
+    } else {
+        segments.join("、")
+    }
+}
+
+fn parse_season_episode_code(raw: &str) -> Option<(u32, u32)> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let rest = upper.strip_prefix('S')?;
+    let (season_str, ep_str) = rest.split_once('E')?;
+    if season_str.is_empty()
+        || ep_str.is_empty()
+        || !season_str.bytes().all(|b| b.is_ascii_digit())
+        || !ep_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let season = season_str.parse::<u32>().ok()?;
+    let episode = ep_str.parse::<u32>().ok()?;
+    Some((season, episode))
 }
 
 fn append_metadata_summary(lines: &mut Vec<String>, data: &Map<String, Value>) {
@@ -351,10 +614,10 @@ fn append_metadata_summary(lines: &mut Vec<String>, data: &Map<String, Value>) {
         .and_then(Value::as_f64)
         .filter(|rating| rating.is_finite() && *rating > 0.0)
     {
-        media_parts.push(format!("评分 {rating:.1}"));
+        media_parts.push(format!("★ {rating:.1}"));
     }
     if !media_parts.is_empty() {
-        lines.push(format!("媒体：{}", media_parts.join(" · ")));
+        lines.push(media_parts.join(" · "));
     }
 
     let mut match_parts = Vec::new();
@@ -396,11 +659,15 @@ fn append_scan_changes(lines: &mut Vec<String>, data: &Map<String, Value>) {
 }
 
 fn append_failure_summary(lines: &mut Vec<String>, data: &Map<String, Value>) {
+    let mut count_parts = Vec::new();
     if let Some(failed) = number_value_optional(data, "failedCount").filter(|count| *count > 0) {
-        lines.push(format!("失败：{} 项", format_count(failed)));
+        count_parts.push(format!("失败 {} 项", format_count(failed)));
     }
     if let Some(issues) = number_value_optional(data, "issueCount").filter(|count| *count > 0) {
-        lines.push(format!("异常：{} 项", format_count(issues)));
+        count_parts.push(format!("异常 {} 项", format_count(issues)));
+    }
+    if !count_parts.is_empty() {
+        lines.push(count_parts.join(" · "));
     }
     let samples = string_list(data, "failedSamples", MAX_FAILED_SAMPLES);
     if !samples.is_empty() {
@@ -411,26 +678,17 @@ fn append_failure_summary(lines: &mut Vec<String>, data: &Map<String, Value>) {
     }
 }
 
-fn append_scan_progress(lines: &mut Vec<String>, data: &Map<String, Value>) {
-    let Some(processed) = number_value_optional(data, "processedCount") else {
-        return;
-    };
+fn format_scan_progress(data: &Map<String, Value>) -> Option<String> {
+    let processed = number_value_optional(data, "processedCount")?;
     let total = number_value_optional(data, "totalCount");
-    let text = match total.filter(|value| *value > 0) {
+    Some(match total.filter(|value| *value > 0) {
         Some(total) => format!(
-            "处理：{} / {} 项",
+            "处理 {} / {} 项",
             format_count(processed),
             format_count(total)
         ),
-        None => format!("处理：{} 项", format_count(processed)),
-    };
-    lines.push(text);
-}
-
-fn append_optional_duration(lines: &mut Vec<String>, data: &Map<String, Value>) {
-    if let Some(seconds) = number_value_optional(data, "durationSeconds") {
-        lines.push(format!("总耗时：{}", format_duration(seconds)));
-    }
+        None => format!("处理 {} 项", format_count(processed)),
+    })
 }
 
 fn item_type_label(value: &str) -> String {
@@ -472,20 +730,6 @@ fn mode_label(value: &str) -> String {
         "REIDENTIFY" => "重新识别".to_owned(),
         "FILL_MISSING" => "补全缺失".to_owned(),
         "FULL_REFRESH" => "刷新全部".to_owned(),
-        _ => value.to_owned(),
-    }
-}
-
-fn status_label(value: &str) -> String {
-    match value {
-        "PENDING" => "等待中".to_owned(),
-        "QUEUED" => "排队中".to_owned(),
-        "RUNNING" => "进行中".to_owned(),
-        "COMPLETED" => "已完成".to_owned(),
-        "COMPLETED_WITH_ISSUES" => "完成但有问题".to_owned(),
-        "FAILED" => "失败".to_owned(),
-        "CANCELLED" => "已取消".to_owned(),
-        "DEFERRED" => "已延后".to_owned(),
         _ => value.to_owned(),
     }
 }
@@ -700,24 +944,17 @@ fn number_value_optional(data: &Map<String, Value>, key: &str) -> Option<i64> {
         .map(|value| value.max(0))
 }
 
-fn append_optional_labeled_count(
-    lines: &mut Vec<String>,
-    label: &str,
-    data: &Map<String, Value>,
-    key: &str,
-) {
-    if let Some(value) = number_value_optional(data, key) {
-        lines.push(format!("{label}：{} 个", format_count(value)));
+fn library_display_value(data: &Map<String, Value>) -> String {
+    let library_name = string_value(data, "libraryName");
+    if library_name.is_empty() {
+        string_value(data, "libraryId")
+    } else {
+        library_name
     }
 }
 
 fn append_library_value(lines: &mut Vec<String>, data: &Map<String, Value>) {
-    let library_name = string_value(data, "libraryName");
-    let value = if library_name.is_empty() {
-        string_value(data, "libraryId")
-    } else {
-        library_name
-    };
+    let value = library_display_value(data);
     if !value.is_empty() {
         lines.push(format!("媒体库：{value}"));
     }
@@ -750,6 +987,9 @@ fn format_count(value: i64) -> String {
 
 fn format_duration(seconds: i64) -> String {
     let seconds = seconds.max(0);
+    if seconds == 0 {
+        return "<1秒".to_owned();
+    }
     let days = seconds / 86_400;
     let hours = (seconds % 86_400) / 3_600;
     let minutes = (seconds % 3_600) / 60;
@@ -806,7 +1046,7 @@ fn format_timestamp(timestamp: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_display_text, render};
+    use super::{bounded_display_text, compact_episode_codes, render};
     use serde_json::{Value, json};
 
     fn playback_title(data: Value) -> String {
@@ -828,7 +1068,7 @@ mod tests {
                 "episodeNumber": 5,
                 "seriesSeasonCount": 2,
             })),
-            "alice开始播放 九门 · 第2季 第5集 · 第二夜"
+            "▶️ alice 开始播放 · 九门 · 第2季 第5集 · 第二夜"
         );
     }
 
@@ -843,7 +1083,7 @@ mod tests {
                 "episodeNumber": 3,
                 "seriesSeasonCount": 1,
             })),
-            "alice开始播放 四月是你的谎言 · 第3集 · 下雨的街头又冷又难走"
+            "▶️ alice 开始播放 · 四月是你的谎言 · 第3集 · 下雨的街头又冷又难走"
         );
     }
 
@@ -858,7 +1098,7 @@ mod tests {
                 "episodeNumber": 5,
                 "seriesSeasonCount": 1,
             })),
-            "alice开始播放 示例剧集 · 第5集"
+            "▶️ alice 开始播放 · 示例剧集 · 第5集"
         );
         assert_eq!(
             playback_title(json!({
@@ -869,7 +1109,7 @@ mod tests {
                 "episodeNumber": 9,
                 "seriesSeasonCount": 1,
             })),
-            "alice开始播放 古乐风华录 · 第9集"
+            "▶️ alice 开始播放 · 古乐风华录 · 第9集"
         );
     }
 
@@ -884,7 +1124,7 @@ mod tests {
                 "episodeNumber": 1,
                 "seriesSeasonCount": 2,
             })),
-            "alice开始播放 九门 · 特别篇 第1集 · 特别篇标题"
+            "▶️ alice 开始播放 · 九门 · 特别篇 第1集 · 特别篇标题"
         );
     }
 
@@ -896,14 +1136,87 @@ mod tests {
                 "itemTitle": "起源",
                 "productionYear": 2010,
             })),
-            "alice开始播放 起源（2010）"
+            "▶️ alice 开始播放 · 起源（2010）"
         );
         assert_eq!(
             playback_title(json!({
                 "userName": "alice",
                 "itemTitle": "起源",
             })),
-            "alice开始播放 起源"
+            "▶️ alice 开始播放 · 起源"
+        );
+    }
+
+    #[test]
+    fn media_added_single_episode_is_clean_without_scan_noise() {
+        let fields = json!({
+            "addedCount": 1,
+            "itemType": "EPISODE",
+            "seriesTitle": "古乐风华录",
+            "itemTitle": "古乐风华录",
+            "seasonNumber": 1,
+            "episodeNumber": 11,
+            "productionYear": 2025,
+            "rating": 8.4,
+            "container": "mkv",
+            "size": 1_850_000_000_i64,
+            "libraryName": "每日更新",
+            "jobType": "INCREMENTAL_SCAN",
+            "status": "COMPLETED",
+            "processedCount": 2,
+            "totalCount": 2,
+            "durationSeconds": 0,
+            "overview": "一段关于古乐与少年成长的故事。",
+            "imageUrl": "https://lux.example/emby/Items/s1/Images/Backdrop?maxWidth=960",
+            "detailUrl": "https://lux.example/item/e11",
+        });
+        let rendered = render(
+            "MEDIA_ADDED",
+            1_700_000_000,
+            fields.as_object().expect("object"),
+        );
+        assert_eq!(rendered["title"], "📺 新剧入库 · 古乐风华录");
+        assert_eq!(
+            rendered["content"],
+            "第1季 第11集（S01E11）\n剧集 · 2025 · ★ 8.4 · MKV · 1.85GB\n媒体库：每日更新\n简介：一段关于古乐与少年成长的故事。"
+        );
+        assert_eq!(
+            rendered["image"],
+            "https://lux.example/emby/Items/s1/Images/Backdrop?maxWidth=960"
+        );
+        assert_eq!(rendered["link"], "https://lux.example/item/e11");
+    }
+
+    #[test]
+    fn media_added_multi_episode_same_series_collapses_ranges() {
+        assert_eq!(
+            compact_episode_codes(&[
+                "S01E17".to_owned(),
+                "S01E15".to_owned(),
+                "S01E16".to_owned(),
+                "S01E11".to_owned(),
+                "S01E16".to_owned(),
+            ]),
+            "S01E11、S01E15–E17"
+        );
+        let fields = json!({
+            "addedCount": 3,
+            "itemType": "EPISODE",
+            "seriesTitle": "古乐风华录",
+            "episodeLabels": ["S01E17", "S01E15", "S01E16"],
+            "productionYear": 2025,
+            "rating": 8.4,
+            "libraryName": "每日更新",
+        });
+        let rendered = render(
+            "MEDIA_ADDED",
+            1_700_000_000,
+            fields.as_object().expect("object"),
+        );
+        assert_eq!(rendered["title"], "📺 新剧入库 · 古乐风华录（+3 集）");
+        assert_eq!(
+            rendered["content"],
+            "已更新：S01E15–E17（共 3 集）\n剧集 · 2025 · ★ 8.4\n媒体库：每日更新"
         );
     }
 

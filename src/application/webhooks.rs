@@ -343,8 +343,44 @@ impl WebhookService {
         Ok(snapshot)
     }
 
-    /// Returns `true` if at least one enabled notification destination or enabled v2 plugin
-    /// subscribes to `event_type`.
+    /// Resolves cover image URL (preferring series/item Backdrop, then Primary) and item detail URL
+    /// for notification payloads.
+    pub(crate) async fn resolve_item_media_urls(
+        &self,
+        item_id: &str,
+        series_id: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let public_base_url =
+            crate::application::settings::read_public_base_url(&self.database, None).await;
+        resolve_notification_media_urls(
+            &self.database,
+            public_base_url.as_deref(),
+            item_id,
+            series_id,
+            item_id,
+        )
+        .await
+    }
+
+    fn has_hexgate_subscribers(&self, event_type: &str) -> bool {
+        let Some(hexgate) = self.hexgate.read().ok().and_then(|guard| guard.clone()) else {
+            return false;
+        };
+        let state = hexgate.state();
+        let cfg = state.config.read();
+        if cfg.notification.enabled
+            && hexgate_server::hexgate_services::is_notification_event_enabled(
+                &cfg.notification,
+                event_type,
+            )
+        {
+            return true;
+        }
+        cfg.notifications.enabled && cfg.notifications.channels.iter().any(|c| c.enabled)
+    }
+
+    /// Returns `true` if at least one enabled notification destination, enabled v2 plugin, or
+    /// embedded Hexgate notification channel subscribes to `event_type`.
     ///
     /// Callers on hot paths (playback, metadata refresh, scanner) check this before hydrating
     /// database metadata and allocating JSON payloads.
@@ -359,7 +395,7 @@ impl WebhookService {
         {
             return true;
         }
-        false
+        self.has_hexgate_subscribers(event_type)
     }
 
     /// Returns `true` if at least one enabled Emby-formatted destination (either `builtin.webhook`
@@ -374,8 +410,9 @@ impl WebhookService {
         }
     }
 
-    /// Returns `true` if at least one enabled non-Emby notification destination or enabled v2
-    /// event-subscribing plugin subscribes to `event_type`.
+    /// Returns `true` if at least one enabled non-Emby notification destination, enabled v2
+    /// event-subscribing plugin, or embedded Hexgate notification channel subscribes to
+    /// `event_type`.
     pub(crate) async fn has_non_emby_subscribers(&self, event_type: &str) -> bool {
         match self.enabled_destinations_snapshot().await {
             Ok(snapshot)
@@ -391,7 +428,7 @@ impl WebhookService {
         {
             return true;
         }
-        false
+        self.has_hexgate_subscribers(event_type)
     }
 
     pub fn with_plugins(mut self, plugins: PluginService) -> Self {
@@ -938,12 +975,40 @@ impl WebhookService {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(event_name)
                     .to_owned();
+                let image_url = rendered
+                    .get("image")
+                    .and_then(Value::as_str)
+                    .or_else(|| rendered.get("imageUrl").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut detail_url = rendered
+                    .get("link")
+                    .and_then(Value::as_str)
+                    .or_else(|| rendered.get("detailUrl").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if detail_url.is_none() {
+                    detail_url =
+                        crate::application::settings::read_public_base_url(&self.database, None)
+                            .await
+                            .map(|url| url.trim().trim_end_matches('/').to_owned())
+                            .filter(|url| !url.is_empty());
+                }
                 let event_type_owned = event_name.to_owned();
                 tokio::spawn(async move {
-                    let payload = hexgate_server::hexgate_services::RichNotificationPayload::new(
-                        title, content,
-                    )
-                    .with_event_type(event_type_owned);
+                    let mut payload =
+                        hexgate_server::hexgate_services::RichNotificationPayload::new(
+                            title, content,
+                        )
+                        .with_event_type(event_type_owned);
+                    if let Some(url) = image_url {
+                        payload = payload.with_image_url(url);
+                    }
+                    if let Some(url) = detail_url {
+                        payload = payload.with_detail_url(url);
+                    }
                     if let Err(err) = hexgate
                         .state()
                         .services
@@ -1255,6 +1320,63 @@ impl WebhookEventType {
             .into_iter()
             .find(|event_type| event_type.as_str() == value)
     }
+}
+
+/// Resolves the best cover image URL (preferring series/item Backdrop, then Primary) and
+/// clickable item detail URL for Lux notification payloads.
+pub(crate) async fn resolve_notification_media_urls(
+    database: &Database,
+    public_base_url: Option<&str>,
+    item_id: &str,
+    series_id: Option<&str>,
+    detail_item_id: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(base) = public_base_url
+        .map(str::trim)
+        .map(|value| value.trim_end_matches('/'))
+        .filter(|value| !value.is_empty())
+    else {
+        return (None, None);
+    };
+    let detail_url = Some(format!("{base}/item/{detail_item_id}"));
+    let mut lookup_ids = Vec::with_capacity(2);
+    if let Some(series_id) = series_id.filter(|id| !id.trim().is_empty()) {
+        lookup_ids.push(series_id.to_owned());
+    }
+    if !item_id.trim().is_empty() && !lookup_ids.iter().any(|existing| existing == item_id) {
+        lookup_ids.push(item_id.to_owned());
+    }
+    let images_by_item = if lookup_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        database
+            .list_item_images_by_ids(&lookup_ids)
+            .await
+            .unwrap_or_default()
+    };
+    let has_image = |id: &str, kind: &str| {
+        images_by_item.get(id).is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.image_type.eq_ignore_ascii_case(kind))
+        })
+    };
+    let image_url = series_id
+        .filter(|id| has_image(id, "BACKDROP"))
+        .map(|id| format!("{base}/emby/Items/{id}/Images/Backdrop?maxWidth=960"))
+        .or_else(|| {
+            has_image(item_id, "BACKDROP")
+                .then(|| format!("{base}/emby/Items/{item_id}/Images/Backdrop?maxWidth=960"))
+        })
+        .or_else(|| {
+            series_id
+                .filter(|id| has_image(id, "PRIMARY"))
+                .map(|id| format!("{base}/emby/Items/{id}/Images/Primary?maxWidth=720"))
+        })
+        .or_else(|| {
+            has_image(item_id, "PRIMARY")
+                .then(|| format!("{base}/emby/Items/{item_id}/Images/Primary?maxWidth=720"))
+        });
+    (image_url, detail_url)
 }
 
 #[cfg(test)]
