@@ -639,9 +639,77 @@ async fn access_ip_reads_the_trusted_proxy_settings_once_for_repeated_requests()
 }
 
 #[tokio::test]
+async fn access_ip_trusts_private_proxies_by_default_and_respects_toggle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp, database) = access_ip_test_database().await?;
+    let state = AppState::default().with_database(database.clone());
+
+    // Private LAN reverse proxy (e.g. Lucky on 192.168.10.6) is trusted by default.
+    let mut lan_headers = HeaderMap::new();
+    lan_headers.insert("x-lux-peer-ip", HeaderValue::from_static("192.168.10.6"));
+    lan_headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+    assert_eq!(
+        request_access_ip(&lan_headers, &state).await,
+        Ok(Some("198.51.100.7".parse()?))
+    );
+
+    // Multi-hop private chain (Docker bridge -> LAN proxy -> client) resolves the real client IP.
+    let mut multi_hop_headers = HeaderMap::new();
+    multi_hop_headers.insert("x-lux-peer-ip", HeaderValue::from_static("172.17.0.1"));
+    multi_hop_headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("198.51.100.7, 192.168.10.6"),
+    );
+    assert_eq!(
+        request_access_ip(&multi_hop_headers, &state).await,
+        Ok(Some("198.51.100.7".parse()?))
+    );
+
+    // Loopback proxy is also trusted by default.
+    let mut loopback_headers = HeaderMap::new();
+    loopback_headers.insert("x-lux-peer-ip", HeaderValue::from_static("127.0.0.1"));
+    loopback_headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.55"));
+    assert_eq!(
+        request_access_ip(&loopback_headers, &state).await,
+        Ok(Some("203.0.113.55".parse()?))
+    );
+
+    // Public peers are never trusted by the private-proxy toggle.
+    let mut public_headers = HeaderMap::new();
+    public_headers.insert("x-lux-peer-ip", HeaderValue::from_static("203.0.113.9"));
+    public_headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+    assert_eq!(
+        request_access_ip(&public_headers, &state).await,
+        Ok(Some("203.0.113.9".parse()?))
+    );
+
+    // Turning off private-proxy trust invalidates the cache immediately and stops trusting LAN peers.
+    database.set_trust_private_proxies(false).await?;
+    database.reset_query_count();
+    assert_eq!(
+        request_access_ip(&lan_headers, &state).await,
+        Ok(Some("192.168.10.6".parse()?))
+    );
+    assert_eq!(database.query_count(), 1);
+    assert_eq!(
+        request_access_ip(&loopback_headers, &state).await,
+        Ok(Some("127.0.0.1".parse()?))
+    );
+
+    // Re-enabling restores private-proxy resolution on the next request.
+    database.set_trust_private_proxies(true).await?;
+    assert_eq!(
+        request_access_ip(&lan_headers, &state).await,
+        Ok(Some("198.51.100.7".parse()?))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn access_ip_sees_a_trusted_proxy_change_on_the_next_request()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, database) = access_ip_test_database().await?;
+    database.set_trust_private_proxies(false).await?;
     database
         .set_trusted_proxy_cidrs_json("[\"10.0.0.0/8\"]")
         .await?;
@@ -689,6 +757,8 @@ async fn trusted_proxy_settings_cache_is_scoped_to_one_state_and_database()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_a, database_a) = access_ip_test_database().await?;
     let (_temp_b, database_b) = access_ip_test_database().await?;
+    database_a.set_trust_private_proxies(false).await?;
+    database_b.set_trust_private_proxies(false).await?;
     database_a
         .set_trusted_proxy_cidrs_json("[\"10.0.0.0/8\"]")
         .await?;

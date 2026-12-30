@@ -112,6 +112,7 @@ export type AdminSettings = {
   forceAdminLibraryOrder?: boolean;
   userDeletionGraceDays?: number;
   userActivityRetentionDays?: number;
+  trustPrivateProxies?: boolean;
   trustedProxyCidrs?: string[];
   newUserPermissions?: NewUserPermissions;
   loginBackgroundSource: LoginBackgroundSource;

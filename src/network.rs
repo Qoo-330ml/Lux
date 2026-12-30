@@ -127,7 +127,10 @@ impl IpCidr {
     }
 
     pub(crate) fn contains(self, address: IpAddr) -> bool {
-        network_address(address, self.prefix) == self.network
+        matches!(
+            (self.network, address),
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+        ) && network_address(address, self.prefix) == self.network
     }
 }
 
@@ -573,6 +576,12 @@ mod tests {
         assert_eq!(ipv6.to_string(), "2001:db8::/64");
         assert!(ipv6.contains("2001:db8::1".parse().expect("ip")));
         assert!(!ipv6.contains("2001:db9::1".parse().expect("ip")));
+        // Cross-family matching must return false instead of overflowing the IPv4 shift mask.
+        assert!(!ipv6.contains("203.0.113.77".parse().expect("ip")));
+        assert!(!ipv4.contains("2001:db8::1".parse().expect("ip")));
+        let ipv6_loopback = super::IpCidr::parse("::1/128").expect("ipv6 loopback cidr");
+        assert!(!ipv6_loopback.contains("127.0.0.1".parse().expect("ip")));
+        assert!(ipv6_loopback.contains("::1".parse().expect("ip")));
 
         assert_eq!(
             super::IpCidr::parse("10.0.0.1/33"),

@@ -680,7 +680,7 @@ pub(super) async fn cached_trusted_proxy_cidrs(
     if let Some(values) = state.trusted_proxy_cidrs.get(database.server_id(), epoch) {
         return Ok(values);
     }
-    let values = crate::application::settings::read_trusted_proxy_cidrs(database).await?;
+    let values = crate::application::settings::read_effective_trusted_proxy_cidrs(database).await?;
     let parsed: Arc<[crate::network::IpCidr]> = values
         .iter()
         .map(|value| crate::network::IpCidr::parse(value).map_err(|_| ()))

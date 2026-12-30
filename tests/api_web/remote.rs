@@ -208,6 +208,7 @@ async fn forwarded_headers_are_only_honoured_for_trusted_proxies()
         config_dir: temp_dir.path().join("config"),
     };
     let database = Database::connect(&config).await?;
+    database.set_trust_private_proxies(false).await?;
     let setup = SetupService::new(database.clone())?;
     let admin = setup.complete("Admin", "Admin", "correct password").await?;
     // The second half of this test reaches the server through a trusted proxy with a public
@@ -1071,8 +1072,10 @@ async fn forwarded_headers_cannot_bypass_remote_access_policy()
         );
     }
 
-    // A local peer cannot turn itself remote either: without a trusted-proxy configuration its
-    // forwarded header is noise, so the request stays local and is allowed.
+    // A local peer cannot turn itself remote either: once private-proxy trust is disabled and
+    // no custom proxy allowlist is configured, its forwarded header is noise, so the request
+    // stays local and is allowed.
+    fixture.database.set_trust_private_proxies(false).await?;
     let forged_public = send(
         &fixture.app,
         json_request(
