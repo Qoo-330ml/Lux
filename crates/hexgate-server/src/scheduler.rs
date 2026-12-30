@@ -5647,6 +5647,52 @@ fn is_locked_review_error(err_msg: &str) -> bool {
         || err_msg.contains(MEDIA_ERROR_IDENTITY)
 }
 
+/// Best-effort cleanup of completed 115 offline history (`flag=0`, strictly deleting the task
+/// record only, NEVER cloud files) once a cloud organize pipeline reaches a terminal outcome
+/// (`completed`, `failed`, or `needs_review`). Prevents a later re-submission of the same
+/// `info_hash` into `/Lux收件箱` from colliding with a stale `status=2` history record.
+async fn cleanup_offline_history_for_snapshot(
+    state: &AppState,
+    job_id: i64,
+    snapshot_id: i64,
+    driver_name: &str,
+) {
+    if snapshot_id <= 0 {
+        return;
+    }
+    let Ok(Some(snap)) = state.store.get_share_transfer_snapshot(snapshot_id).await else {
+        return;
+    };
+    let Some(offline_hash) = snap
+        .share_code
+        .strip_prefix("offline:")
+        .or_else(|| snap.share_code.strip_prefix("manual_offline:"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    else {
+        return;
+    };
+    let Some(d115) = state
+        .resolve_115_driver_strict(driver_name)
+        .or_else(|| state.pool115.driver_by_name(driver_name))
+    else {
+        return;
+    };
+    let hash_owned = offline_hash.to_owned();
+    if let Err(e) = d115
+        .offline_delete(std::slice::from_ref(&hash_owned), false)
+        .await
+    {
+        debug!(
+            job_id,
+            snapshot_id,
+            info_hash = %offline_hash,
+            error = %e,
+            "post-organize 115 offline history cleanup (flag=0) skipped"
+        );
+    }
+}
+
 fn build_arrivals_from_organize_report(
     rep: &hexgate_organizer::OrganizeRunReport,
 ) -> Vec<ArrivalItem> {
@@ -6421,6 +6467,13 @@ async fn execute_single_media_pipeline_job(
                         return;
                     }
                     if rep.needs_review > 0 {
+                        cleanup_offline_history_for_snapshot(
+                            state,
+                            job.id,
+                            job.snapshot_id,
+                            driver_name,
+                        )
+                        .await;
                         let msg = if rep.failed > 0 {
                             format!(
                                 "整理阶段完成 {} 项，另有 {} 项待人工复核、{} 项失败，流水线 #{} 暂停等待确认",
@@ -6460,6 +6513,13 @@ async fn execute_single_media_pipeline_job(
                                 .store
                                 .fail_share_transfer_snapshot(job.snapshot_id)
                                 .await;
+                            cleanup_offline_history_for_snapshot(
+                                state,
+                                job.id,
+                                job.snapshot_id,
+                                driver_name,
+                            )
+                            .await;
                         }
                         let _ = state
                             .store
@@ -6489,6 +6549,13 @@ async fn execute_single_media_pipeline_job(
                                 0,
                             )
                             .await;
+                        cleanup_offline_history_for_snapshot(
+                            state,
+                            job.id,
+                            job.snapshot_id,
+                            driver_name,
+                        )
+                        .await;
                     }
                     organized_paths.extend(rep.strm_paths.clone());
                     arrival_items.extend(build_arrivals_from_organize_report(&rep));
@@ -6500,11 +6567,20 @@ async fn execute_single_media_pipeline_job(
                     } else {
                         "failed"
                     };
-                    if job.snapshot_id > 0 && next_status == "failed" {
-                        let _ = state
-                            .store
-                            .fail_share_transfer_snapshot(job.snapshot_id)
-                            .await;
+                    if job.snapshot_id > 0 {
+                        if next_status == "failed" {
+                            let _ = state
+                                .store
+                                .fail_share_transfer_snapshot(job.snapshot_id)
+                                .await;
+                        }
+                        cleanup_offline_history_for_snapshot(
+                            state,
+                            job.id,
+                            job.snapshot_id,
+                            driver_name,
+                        )
+                        .await;
                     }
                     let _ = state
                         .store
@@ -7623,6 +7699,15 @@ pub(crate) fn offline_task_matches(
     !needle.is_empty() && task_url.trim().eq_ignore_ascii_case(needle)
 }
 
+fn is_resubmittable_offline_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("magnet:")
+        || lower.starts_with("ed2k://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+}
+
 /// Real `OfflinePoller` bridging `Pool115` / `Store`.
 struct ServerOfflinePoller {
     state: AppState,
@@ -7651,6 +7736,24 @@ impl OfflinePoller for ServerOfflinePoller {
             let driver115 = state.resolve_115_driver_strict(&storage_id);
 
             if let Some(drv) = driver115 {
+                let target_save_path = if raw_url_hint.starts_with('/') {
+                    normalize_cloud_path(&raw_url_hint)
+                } else {
+                    let cfg = state.config_snapshot();
+                    let sp = cfg.organizer.share_transfer.save_path.trim();
+                    if sp.is_empty() {
+                        DEFAULT_TRANSFER_INBOX_DIR.to_owned()
+                    } else {
+                        normalize_cloud_path(sp)
+                    }
+                };
+                let target_inbox_cid = drv
+                    .get_dir_by_path(&target_save_path)
+                    .await
+                    .ok()
+                    .map(|d| d.id)
+                    .unwrap_or_default();
+
                 // Poll up to 5 pages of 115 offline tasks (matching Go `check115CloudOfflineWithCache`).
                 for page in 1..=5u64 {
                     let list = drv.offline_list(page).await?;
@@ -7659,21 +7762,221 @@ impl OfflinePoller for ServerOfflinePoller {
                         .iter()
                         .find(|t| offline_task_matches(&task_id, &raw_url_hint, &t.info_hash, &t.url))
                     {
-                        let st = if found.status == 2 || found.percent_done >= 100.0 {
-                            OfflineTaskState::Completed
-                        } else if found.status < 0 {
-                            OfflineTaskState::Failed
+                        if found.status < 0 {
+                            return Ok(OfflineTaskStatus {
+                                state: OfflineTaskState::Failed,
+                                item_name: found.name.clone(),
+                                message: format!("115 offline task failed (status={})", found.status),
+                            });
+                        }
+                        if !(found.status == 2 || found.percent_done >= 100.0) {
+                            return Ok(OfflineTaskStatus {
+                                state: OfflineTaskState::Running,
+                                item_name: found.name.clone(),
+                                message: String::new(),
+                            });
+                        }
+
+                        // Completed task (`status == 2`): verify BOTH `wp_path_id` AND actual
+                        // presence inside the current inbox before creating a pipeline snapshot.
+                        let task_cid = found.dir_id.trim();
+                        let wp_mismatch = !target_inbox_cid.is_empty()
+                            && !task_cid.is_empty()
+                            && task_cid != target_inbox_cid.trim();
+
+                        let mut inbox_confirmed_missing = false;
+                        let mut inbox_verified_present = false;
+                        let has_identity_hint =
+                            !found.name.trim().is_empty() || !found.file_id.trim().is_empty();
+                        if !wp_mismatch && !target_inbox_cid.is_empty() && has_identity_hint {
+                            match drv.list_dir(&target_inbox_cid).await {
+                                Ok(entries) => {
+                                    let exists = entries.iter().any(|e| {
+                                        (!found.file_id.trim().is_empty()
+                                            && e.id.trim() == found.file_id.trim())
+                                            || (!found.name.trim().is_empty()
+                                                && e.name.trim() == found.name.trim())
+                                    });
+                                    if exists {
+                                        inbox_verified_present = true;
+                                    } else {
+                                        inbox_confirmed_missing = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    // Transient directory-list error: do NOT falsely mark Completed
+                                    // or delete the task; wait for the next poll tick.
+                                    warn!(
+                                        storage_id = %storage_id,
+                                        task_id = %task_id,
+                                        target_save_path = %target_save_path,
+                                        error = %e,
+                                        "failed to verify completed 115 offline item in inbox; retrying on next poll"
+                                    );
+                                    return Ok(OfflineTaskStatus {
+                                        state: OfflineTaskState::Running,
+                                        item_name: found.name.clone(),
+                                        message: String::new(),
+                                    });
+                                }
+                            }
+                        }
+
+                        if !wp_mismatch && inbox_verified_present {
+                            return Ok(OfflineTaskStatus {
+                                state: OfflineTaskState::Completed,
+                                item_name: found.name.clone(),
+                                message: String::new(),
+                            });
+                        }
+
+                        // Determine whether this record predates the active attempt or is a freshly
+                        // completed task still settling in 115's directory listing.
+                        let now_unix = Utc::now().timestamp();
+                        let attempt_created_unix = state
+                            .store
+                            .list_active_attempts_by_method(Some("cloud_offline"))
+                            .await
+                            .ok()
+                            .and_then(|atts| {
+                                atts.into_iter().find(|a| {
+                                    offline_task_matches(
+                                        &a.offline_task_id,
+                                        &a.remote_path,
+                                        &found.info_hash,
+                                        &found.url,
+                                    )
+                                })
+                            })
+                            .and_then(|a| hexgate_db::parse_compat_timestamp(&a.created_at))
+                            .map(|dt| dt.timestamp());
+
+                        if !wp_mismatch && !inbox_confirmed_missing {
+                            // Presence in inbox could not be checked directly (e.g. both `name`
+                            // and `file_id` were empty, or `target_inbox_cid` was unresolved).
+                            // Only reject if `add_time` proves this record predates the active attempt.
+                            let unverified_stale = found.add_time > 0
+                                && attempt_created_unix
+                                    .is_some_and(|sub_ts| found.add_time < sub_ts.saturating_sub(30));
+                            if !unverified_stale {
+                                return Ok(OfflineTaskStatus {
+                                    state: OfflineTaskState::Completed,
+                                    item_name: found.name.clone(),
+                                    message: String::new(),
+                                });
+                            }
+                        }
+
+                        if !wp_mismatch
+                            && inbox_confirmed_missing
+                            && found.add_time > 0
+                            && now_unix.saturating_sub(found.add_time) < 60
+                        {
+                            // Freshly completed in the right directory (<60s ago); give 115 a poll
+                            // tick to materialize the directory entry before treating it as stale.
+                            return Ok(OfflineTaskStatus {
+                                state: OfflineTaskState::Running,
+                                item_name: found.name.clone(),
+                                message: String::new(),
+                            });
+                        }
+
+                        let task_is_stale_for_attempt = wp_mismatch
+                            || found.add_time <= 0
+                            || attempt_created_unix
+                                .is_none_or(|sub_ts| found.add_time < sub_ts.saturating_sub(30));
+
+                        if !task_is_stale_for_attempt {
+                            // Task was freshly submitted for this attempt into the right directory,
+                            // waited past the settle window, yet the file is still absent in inbox.
+                            let msg = format!(
+                                "115 离线任务已完成但收件箱({})中未找到文件 {}",
+                                target_save_path, found.name
+                            );
+                            warn!(
+                                storage_id = %storage_id,
+                                info_hash = %found.info_hash,
+                                target_save_path = %target_save_path,
+                                item_name = %found.name,
+                                "{msg}"
+                            );
+                            return Ok(OfflineTaskStatus {
+                                state: OfflineTaskState::Failed,
+                                item_name: found.name.clone(),
+                                message: msg,
+                            });
+                        }
+
+                        // Stale historical `status=2` record (wrong `wp_path_id` or already moved out
+                        // of inbox): delete ONLY the task history (`flag=0`, NEVER cloud files) and
+                        // resubmit cleanly to `target_inbox_cid`.
+                        let del_hash = if !found.info_hash.trim().is_empty() {
+                            found.info_hash.trim().to_owned()
                         } else {
-                            OfflineTaskState::Running
+                            task_id.clone()
                         };
+                        let resubmit_url = if is_resubmittable_offline_url(&raw_url_hint) {
+                            Some(raw_url_hint.as_str())
+                        } else if is_resubmittable_offline_url(&found.url) {
+                            Some(found.url.as_str())
+                        } else {
+                            None
+                        };
+
+                        if let Some(url_to_submit) = resubmit_url
+                            && !target_inbox_cid.is_empty()
+                        {
+                            warn!(
+                                storage_id = %storage_id,
+                                info_hash = %del_hash,
+                                old_wp_path_id = %task_cid,
+                                target_inbox_cid = %target_inbox_cid,
+                                wp_mismatch,
+                                inbox_confirmed_missing,
+                                "115 offline poll detected stale completed record; deleting record (flag=0) and resubmitting to current inbox"
+                            );
+                            state.emit_system_log(
+                                "warn",
+                                "subscription",
+                                format!(
+                                    "115 离线轮询命中陈旧已完成记录（hash={}，原目录={}，当前收件箱={}），仅删除任务记录（flag=0）并重新提交至 {}",
+                                    del_hash, task_cid, target_inbox_cid, target_save_path
+                                ),
+                                None,
+                            );
+                            if let Err(e) =
+                                drv.offline_delete(std::slice::from_ref(&del_hash), false).await
+                            {
+                                return Ok(OfflineTaskStatus {
+                                    state: OfflineTaskState::Failed,
+                                    item_name: found.name.clone(),
+                                    message: format!("清理陈旧 115 离线记录失败: {e}"),
+                                });
+                            }
+                            if let Err(e) = drv
+                                .add_offline_download(url_to_submit, &target_inbox_cid)
+                                .await
+                            {
+                                return Ok(OfflineTaskStatus {
+                                    state: OfflineTaskState::Failed,
+                                    item_name: found.name.clone(),
+                                    message: format!("重提 115 离线任务到当前收件箱失败: {e}"),
+                                });
+                            }
+                            return Ok(OfflineTaskStatus {
+                                state: OfflineTaskState::Running,
+                                item_name: String::new(),
+                                message: String::new(),
+                            });
+                        }
+
                         return Ok(OfflineTaskStatus {
-                            state: st,
+                            state: OfflineTaskState::Failed,
                             item_name: found.name.clone(),
-                            message: if found.status < 0 {
-                                format!("115 offline task failed (status={})", found.status)
-                            } else {
-                                String::new()
-                            },
+                            message: format!(
+                                "115 离线记录指向旧目录(wp_path_id={})或收件箱({})无此文件，且缺少可重提链接",
+                                task_cid, target_save_path
+                            ),
                         });
                     }
                     if page as i64 >= list.page_count.max(1) || list.tasks.len() < 20 {
@@ -9609,6 +9912,7 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                     status: "failed".into(),
                     used_organizer: false,
                     organized_files: Vec::new(),
+                    error_code: String::new(),
                     error_message: format!("pipeline job #{pipeline_job_id} not found"),
                 });
             };
@@ -9626,6 +9930,7 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                 status: job.status,
                 used_organizer: job.auto_organize,
                 organized_files,
+                error_code: job.error_code,
                 error_message: job.error_message,
             })
         })
@@ -9919,13 +10224,36 @@ impl ShareTransferBackend for ServerShareTransferBackend {
 
             // P1-24: Ensure inbox directory chain exists before transferring share!
             let target_dir_id = ensure_cloud_dir_chain(driver.as_ref(), &save_path).await?;
-            let before_names: HashSet<String> = driver
-                .list_dir(&target_dir_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.name)
-                .collect();
+            let (before_ids, before_names, before_err): (
+                HashSet<String>,
+                HashSet<String>,
+                Option<String>,
+            ) = match driver.list_dir(&target_dir_id).await {
+                Ok(items) => {
+                    let mut ids = HashSet::with_capacity(items.len());
+                    let mut names = HashSet::with_capacity(items.len());
+                    for f in items {
+                        if !f.id.trim().is_empty() {
+                            ids.insert(f.id);
+                        }
+                        if !f.name.trim().is_empty() {
+                            names.insert(f.name);
+                        }
+                    }
+                    (ids, names, None)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    warn!(
+                        share_code = %share_code,
+                        dir_id = %target_dir_id,
+                        save_path = %save_path,
+                        error = %msg,
+                        "pinned share transfer: before list_dir failed"
+                    );
+                    (HashSet::new(), HashSet::new(), Some(msg))
+                }
+            };
             let file_ids_opt = (!req.file_ids.is_empty()).then_some(req.file_ids.as_slice());
             driver
                 .receive_share_selective(
@@ -9935,22 +10263,73 @@ impl ShareTransferBackend for ServerShareTransferBackend {
                     file_ids_opt,
                 )
                 .await?;
-            let after_names: Vec<String> = driver
-                .list_dir(&target_dir_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.name)
-                .filter(|n| !before_names.contains(n))
-                .collect();
+            let (after_names, after_err): (Vec<String>, Option<String>) = if before_err.is_some() {
+                (Vec::new(), before_err.clone())
+            } else {
+                let retry_delays_ms: &[u64] = if cfg!(test) {
+                    &[0, 5, 5]
+                } else {
+                    &[0, 600, 1200]
+                };
+                let mut found = Vec::new();
+                let mut last_err = None;
+                for &delay_ms in retry_delays_ms {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    match driver.list_dir(&target_dir_id).await {
+                        Ok(items) => {
+                            last_err = None;
+                            let mut seen = HashSet::new();
+                            for f in items {
+                                let is_new = (!f.id.trim().is_empty()
+                                    && !before_ids.contains(&f.id))
+                                    || !before_names.contains(&f.name);
+                                if is_new
+                                    && !f.name.trim().is_empty()
+                                    && seen.insert(f.name.clone())
+                                {
+                                    found.push(f.name);
+                                }
+                            }
+                            if !found.is_empty() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                }
+                (found, last_err)
+            };
             let top_level: Vec<String> = if !after_names.is_empty() {
                 after_names
             } else {
-                req.file_names
+                let fb: Vec<String> = req
+                    .file_names
                     .iter()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .collect()
+                    .collect();
+                if !fb.is_empty() {
+                    warn!(
+                        share_code = %share_code,
+                        save_path = %save_path,
+                        fallback_count = fb.len(),
+                        list_err = ?after_err,
+                        "pinned share transfer: list_dir diff empty, falling back to req.file_names"
+                    );
+                } else {
+                    warn!(
+                        share_code = %share_code,
+                        dir_id = %target_dir_id,
+                        save_path = %save_path,
+                        list_err = ?after_err,
+                        "pinned share transfer: list_dir diff empty and req.file_names empty, snapshot_id will be 0"
+                    );
+                }
+                fb
             };
 
             let snapshot_id = if top_level.is_empty() {
@@ -25580,5 +25959,291 @@ mod tests {
         // Unrelated category / tags are ignored
         assert!(!torrent_has_hexgate_tag(&[], ""));
         assert!(!torrent_has_hexgate_tag(&["movies".into()], "tv"));
+    }
+
+    #[tokio::test]
+    async fn offline_poller_rejects_stale_mismatched_inbox_and_resubmits_without_deleting_files() {
+        use axum::{
+            extract::Query,
+            routing::{get, post},
+        };
+        use hexgate_p115::ApiEndpoints;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mode = Arc::new(AtomicUsize::new(0));
+        let del_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let add_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mode_list = mode.clone();
+        let mode_files = mode.clone();
+        let del_ref = del_bodies.clone();
+        let add_ref = add_bodies.clone();
+
+        let router = axum::Router::new()
+            .route(
+                "/dir/getid",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let path = q.get("path").cloned().unwrap_or_default();
+                    if path.contains("Lux") {
+                        r#"{"state":true,"id":"8888"}"#.to_owned()
+                    } else {
+                        r#"{"state":true,"id":"9999"}"#.to_owned()
+                    }
+                }),
+            )
+            .route(
+                "/files",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let mode_files = mode_files.clone();
+                    async move {
+                        let cid = q.get("cid").cloned().unwrap_or_default();
+                        let cur = mode_files.load(Ordering::SeqCst);
+                        if cid == "8888" && cur == 1 {
+                            r#"{"state":true,"count":1,"data":[{"fid":"fid_valid","cid":"8888","n":"Valid.Ep.mkv","s":2048,"pc":"pc1"}]}"#.to_owned()
+                        } else {
+                            r#"{"state":true,"count":0,"data":[]}"#.to_owned()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/offline/space",
+                get(|| async { r#"{"state":true,"sign":"sig2","time":1767060000}"# }),
+            )
+            .route(
+                "/offline/list",
+                post(move || {
+                    let mode_list = mode_list.clone();
+                    async move {
+                        match mode_list.load(Ordering::SeqCst) {
+                            // Mode 0: Stale completed task in legacy `/HexGate收件箱` (`wp_path_id = 9999`)
+                            0 => r#"{"state":true,"page":1,"page_count":1,"page_row":30,"count":1,"tasks":[{"info_hash":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","name":"Stale.Legacy.mkv","size":1024,"url":"magnet:?xt=urn:btih:aaaa1111bbbb2222cccc3333dddd4444eeee5555","status":2,"percentDone":100.0,"file_id":"fid_legacy","wp_path_id":"9999","add_time":1700000000}]}"#,
+                            // Mode 1: Valid completed task in `/Lux收件箱` (`wp_path_id = 8888`) AND present in inbox
+                            1 => r#"{"state":true,"page":1,"page_count":1,"page_row":30,"count":1,"tasks":[{"info_hash":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","name":"Valid.Ep.mkv","size":2048,"url":"magnet:?xt=urn:btih:aaaa1111bbbb2222cccc3333dddd4444eeee5555","status":2,"percentDone":100.0,"file_id":"fid_valid","wp_path_id":"8888","add_time":1767060000}]}"#,
+                            // Mode 2: Matching `wp_path_id = 8888` but stale `add_time` AND file already organized away (absent from `/Lux收件箱`)
+                            2 => r#"{"state":true,"page":1,"page_count":1,"page_row":30,"count":1,"tasks":[{"info_hash":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","name":"AlreadyOrganized.mkv","size":2048,"url":"magnet:?xt=urn:btih:aaaa1111bbbb2222cccc3333dddd4444eeee5555","status":2,"percentDone":100.0,"file_id":"fid_gone","wp_path_id":"8888","add_time":1700000000}]}"#,
+                            // Mode 3: Matching `wp_path_id = 8888` with empty `name`/`file_id` and stale `add_time` predating active attempt
+                            _ => r#"{"state":true,"page":1,"page_count":1,"page_row":30,"count":1,"tasks":[{"info_hash":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","name":"","size":2048,"url":"magnet:?xt=urn:btih:aaaa1111bbbb2222cccc3333dddd4444eeee5555","status":2,"percentDone":100.0,"file_id":"","wp_path_id":"8888","add_time":1700000000}]}"#,
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/offline/del",
+                post(move |body: String| {
+                    let del_ref = del_ref.clone();
+                    async move {
+                        del_ref.lock().unwrap().push(body);
+                        r#"{"state":true}"#
+                    }
+                }),
+            )
+            .route(
+                "/offline/add_single",
+                post(move |body: String| {
+                    let add_ref = add_ref.clone();
+                    async move {
+                        add_ref.lock().unwrap().push(body);
+                        r#"{"state":true,"info_hash":"aaaa1111bbbb2222cccc3333dddd4444eeee5555"}"#
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "115-main".into(),
+                enabled: true,
+                cookie: "UID=123456_A1_1; CID=cid1; SEID=seid1".into(),
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let drv = state.pool115.driver_by_name("115-main").unwrap();
+        drv.client().set_api_endpoints(ApiEndpoints {
+            dir_name_2_cid: format!("{base}/dir/getid"),
+            file_list: format!("{base}/files"),
+            offline_space: format!("{base}/offline/space"),
+            offline_list: format!("{base}/offline/list"),
+            offline_del: format!("{base}/offline/del"),
+            offline_add_single: format!("{base}/offline/add_single"),
+            offline_add_batch: format!("{base}/offline/add_single"),
+            ..ApiEndpoints::default()
+        });
+
+        let poller = ServerOfflinePoller {
+            state: state.clone(),
+        };
+        let hash = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+
+        // Case 0: Mismatched wp_path_id (9999 vs 8888) -> NOT Completed, deletes with flag=0, resubmits to 8888
+        let st0 = poller
+            .check_cloud_offline("115-main", hash, "/Lux收件箱")
+            .await
+            .unwrap();
+        assert_eq!(
+            st0.state,
+            OfflineTaskState::Running,
+            "mismatched wp_path_id must trigger resubmit instead of false Completed"
+        );
+        assert_eq!(del_bodies.lock().unwrap().len(), 1);
+        assert!(del_bodies.lock().unwrap()[0].contains("flag=0"));
+        assert!(!del_bodies.lock().unwrap()[0].contains("flag=1"));
+        assert_eq!(add_bodies.lock().unwrap().len(), 1);
+        assert!(add_bodies.lock().unwrap()[0].contains("wp_path_id=8888"));
+
+        // Case 1: Matching wp_path_id (8888) + file verified present in `/Lux收件箱` -> Completed
+        mode.store(1, Ordering::SeqCst);
+        let st1 = poller
+            .check_cloud_offline("115-main", hash, "/Lux收件箱")
+            .await
+            .unwrap();
+        assert_eq!(st1.state, OfflineTaskState::Completed);
+        assert_eq!(st1.item_name, "Valid.Ep.mkv");
+        assert_eq!(del_bodies.lock().unwrap().len(), 1);
+
+        // Case 2: Matching wp_path_id (8888) + stale add_time + file absent from `/Lux收件箱` -> deletes flag=0 + resubmits
+        mode.store(2, Ordering::SeqCst);
+        let st2 = poller
+            .check_cloud_offline("115-main", hash, "/Lux收件箱")
+            .await
+            .unwrap();
+        assert_eq!(
+            st2.state,
+            OfflineTaskState::Running,
+            "stale completed record whose file is absent from inbox must be cleared & resubmitted"
+        );
+        assert_eq!(del_bodies.lock().unwrap().len(), 2);
+        assert!(del_bodies.lock().unwrap()[1].contains("flag=0"));
+        assert_eq!(add_bodies.lock().unwrap().len(), 2);
+        assert!(add_bodies.lock().unwrap()[1].contains("wp_path_id=8888"));
+
+        // Case 3: Matching wp_path_id (8888) + empty name/file_id + stale add_time predating active attempt -> deletes flag=0 + resubmits
+        let media_id = state
+            .store
+            .upsert_media_item(&hexgate_db::MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 987654,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "StaleOfflineTest".into(),
+                original_title: String::new(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: String::new(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = state
+            .store
+            .create_subscription(&hexgate_db::SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .create_subscription_attempt(&hexgate_db::SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-stale-case3".into(),
+                units_json: "[1]".into(),
+                delivery_method: "cloud_offline".into(),
+                info_hash: hash.to_owned(),
+                offline_task_id: hash.to_owned(),
+                remote_path: format!("magnet:?xt=urn:btih:{hash}"),
+                status: "active".into(),
+                created_at: Utc::now().to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        mode.store(3, Ordering::SeqCst);
+        let st3 = poller
+            .check_cloud_offline("115-main", hash, "/Lux收件箱")
+            .await
+            .unwrap();
+        assert_eq!(
+            st3.state,
+            OfflineTaskState::Running,
+            "stale completed record with empty name/file_id predating active attempt must be cleared & resubmitted"
+        );
+        assert_eq!(del_bodies.lock().unwrap().len(), 3);
+        assert!(del_bodies.lock().unwrap()[2].contains("flag=0"));
+        assert!(!del_bodies.lock().unwrap()[2].contains("flag=1"));
+        assert_eq!(add_bodies.lock().unwrap().len(), 3);
+        assert!(add_bodies.lock().unwrap()[2].contains("wp_path_id=8888"));
+
+        // Case 4: cleanup_offline_history_for_snapshot removes 115 offline history with flag=0
+        // (even after organize rejection/failure) and skips non-offline share snapshots.
+        let offline_snap_id = state
+            .store
+            .create_share_transfer_snapshot(&hexgate_db::ShareTransferSnapshotRow {
+                share_code: format!("offline:{hash}"),
+                save_path: "/Lux收件箱".into(),
+                top_level_json: r#"["Rejected.Ep08.mkv"]"#.into(),
+                files_json: "[]".into(),
+                status: "failed".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let share_snap_id = state
+            .store
+            .create_share_transfer_snapshot(&hexgate_db::ShareTransferSnapshotRow {
+                share_code: "swshare123".into(),
+                save_path: "/Lux收件箱".into(),
+                top_level_json: r#"["Share.Ep19.mkv"]"#.into(),
+                files_json: "[]".into(),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        cleanup_offline_history_for_snapshot(&state, 42, offline_snap_id, "115-main").await;
+        cleanup_offline_history_for_snapshot(&state, 43, share_snap_id, "115-main").await;
+        assert_eq!(
+            del_bodies.lock().unwrap().len(),
+            4,
+            "cleanup_offline_history_for_snapshot must delete offline history once and ignore regular share snapshots"
+        );
+        assert!(del_bodies.lock().unwrap()[3].contains("flag=0"));
+        assert!(!del_bodies.lock().unwrap()[3].contains("flag=1"));
+        assert!(del_bodies.lock().unwrap()[3].contains(hash));
+
+        srv.abort();
     }
 }

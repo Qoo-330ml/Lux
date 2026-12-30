@@ -422,8 +422,15 @@ static RE_TRAILING_GROUP: LazyLock<Regex> =
 static RE_LEADING_FANSUB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([^\[\]]{2,24})\]").unwrap());
 
+static RE_BRACKET_EP_RANGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\[【]\s*(\d{1,4})\s*[-~～–—]\s*(\d{1,4})\s*[\]】]").unwrap()
+});
+
+static RE_BRACKET_PURE_NUM_RANGE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,4}\s*[-~～–—]\s*\d{1,4}$").unwrap());
+
 static RE_BRACKET_EP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[(\d{1,3})(?:v\d)?\]").unwrap());
+    LazyLock::new(|| Regex::new(r"[\[【](\d{1,4})(?:v\d)?[\]】]").unwrap());
 
 static RE_PLATFORMS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     vec![
@@ -899,6 +906,9 @@ fn extract_title_segments(
         }
         // Also capture bracketed segments in fansub titles like [无职转生 第三季][Mushoku Tensei]
         for piece in split_bracket_segments(title) {
+            if RE_BRACKET_PURE_NUM_RANGE.is_match(piece.trim()) {
+                continue;
+            }
             let h = heuristic_segment(&piece);
             if !h.is_empty() {
                 raw.push(h);
@@ -1098,6 +1108,36 @@ fn extract_episodes_from_parsed(
         let b: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
         add_range(a, b);
     }
+    if !is_single_ep_part {
+        let mut found_bracket_range: Option<(i32, i32)> = None;
+        for text in [title, subtitle] {
+            if text.trim().is_empty() {
+                continue;
+            }
+            for cap in RE_BRACKET_EP_RANGE.captures_iter(text) {
+                let a: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                let b: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                if a > 0 && b > a && b - a <= 200 && a < 1900 && b < 1900 {
+                    found_bracket_range = Some((a, b));
+                    break;
+                }
+            }
+            if found_bracket_range.is_some() {
+                break;
+            }
+        }
+        if let Some((a, b)) = found_bracket_range {
+            drop(add_range);
+            if ep_set.is_empty() {
+                for e in a..=b {
+                    ep_set.insert(e);
+                }
+                if b > max_ep_hint {
+                    max_ep_hint = b;
+                }
+            }
+        }
+    }
     if let Some(cap) = RE_CJK_TOTAL_EP.captures(&combined) {
         let n: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
         if n > max_ep_hint {
@@ -1127,7 +1167,10 @@ fn extract_episodes_from_parsed(
         if ep == 0 {
             for cap in RE_BRACKET_EP.captures_iter(title) {
                 let n: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-                if n > 0 && n < 1900 && n != 264 && n != 265 && n != 480 && n != 720 {
+                if n > 0
+                    && n < 1900
+                    && !matches!(n, 264 | 265 | 480 | 720 | 1080 | 2160)
+                {
                     ep = n;
                     break;
                 }
@@ -2200,7 +2243,16 @@ pub fn match_candidate_to_pending_units(
             }
         }
 
-        if parsed.is_season_pack || cand_season == ws || cand_season == 0 {
+        // Guard against matching an unnumbered non-pack torrent/magnet (no explicit episodes,
+        // no season, no pack/complete keyword) to arbitrary high-numbered ongoing episodes.
+        if !is_multi_file_pack && !parsed.is_season_pack && cand_season == 0 {
+            continue;
+        }
+        if !is_multi_file_pack && parsed.max_episode_hint > 0 && we > parsed.max_episode_hint {
+            continue;
+        }
+
+        if parsed.is_season_pack || is_multi_file_pack || (cand_season > 0 && cand_season == ws) {
             out.push(w.clone());
         }
     }
@@ -2676,5 +2728,204 @@ mod tests {
             &parse_candidate(&main_with_bonus_note),
         );
         assert!(m_main.matched, "expected main episode with bonus note to pass: {:?}", m_main);
+    }
+
+    #[test]
+    fn parses_bracket_episode_ranges_and_blocks_unnumbered_anime_magnet_fallback() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 30, 2, 30, 0).unwrap();
+        let mk_wanted = |ep: i64| SubscriptionWantedItemRow {
+            id: ep,
+            subscription_id: 1,
+            media_item_id: 1,
+            kind: "tv".into(),
+            season_number: 1,
+            episode_number: ep,
+            in_scope: true,
+            air_date: "2026-12-20".into(),
+            status: "wanted".into(),
+            search_attempts: 0,
+            current_file_path: String::new(),
+            current_storage_id: String::new(),
+            active_info_hash: String::new(),
+            emby_synced: false,
+            grabbed_at: None,
+            fulfilled_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let cases = [
+            (
+                "灵境行者",
+                "Spirit Realm Walker",
+                2026,
+                "[GM-Team][国漫][灵境行者][Spirit Realm Walker][2026][10-14][HEVC][GB][4K]",
+                vec![10, 11, 12, 13, 14],
+                "10-14",
+                19_i64,
+            ),
+            (
+                "仙逆",
+                "Renegade Immortal",
+                2023,
+                "[GM-Team][国漫][仙逆][Renegade Immortal][2023][142-144][AVC][GB][1080P]",
+                vec![142, 143, 144],
+                "142-144",
+                174_i64,
+            ),
+            (
+                "光阴之外",
+                "Beyond Time's Gaze",
+                2025,
+                "[GM-Team][国漫][光阴之外][Beyond Time's Gaze][2025][38-39][GB][4K HEVC 10Bit]",
+                vec![38, 39],
+                "38-39",
+                55_i64,
+            ),
+            (
+                "牧神记",
+                "Tales of Qin Mu",
+                2024,
+                "[GM-Team][国漫][牧神记][Tales of Qin Mu][2024][84-86][AVC][GB][1080P]",
+                vec![84, 85, 86],
+                "84-86",
+                116_i64,
+            ),
+        ];
+
+        for (title, orig, year, raw_title, expected_eps, raw_range, ongoing_ep) in cases {
+            let media = MediaIdentity {
+                kind: "tv".into(),
+                tmdb_id: 1000 + ongoing_ep,
+                title: title.into(),
+                original_title: orig.into(),
+                year,
+                genre_ids: vec![TMDB_GENRE_ANIMATION],
+                ..Default::default()
+            };
+            let cand = CandidateIdentityInput {
+                source_kind: "magnet".into(),
+                provider: "anime-dmhy".into(),
+                title: raw_title.into(),
+                ..Default::default()
+            };
+            let parsed = parse_candidate(&cand);
+            assert_eq!(parsed.episodes, expected_eps, "title={raw_title}");
+            assert!(parsed.is_season_pack, "title={raw_title}");
+            assert_eq!(
+                parsed.max_episode_hint,
+                *expected_eps.last().unwrap(),
+                "title={raw_title}"
+            );
+            assert!(
+                !parsed.title_segments.iter().any(|s| s == raw_range),
+                "range segment must not pollute title_segments for {raw_title}: {:?}",
+                parsed.title_segments
+            );
+
+            let id_match = match_candidate_identity(&media, &cand, &parsed);
+            assert!(id_match.matched, "identity should match for {raw_title}");
+
+            // Must NOT match ongoing high-numbered episode outside range
+            let ongoing_pending = vec![mk_wanted(ongoing_ep)];
+            let matched_ongoing = match_candidate_to_pending_units(
+                now,
+                "tv",
+                year,
+                &cand,
+                &parsed,
+                &id_match,
+                &[],
+                &ongoing_pending,
+            );
+            assert!(
+                matched_ongoing.is_empty(),
+                "old range {raw_range} must not match ongoing E{ongoing_ep}"
+            );
+
+            // Must match when wanted episode IS inside the range
+            let inside_ep = i64::from(expected_eps[0]);
+            let inside_pending = vec![mk_wanted(inside_ep)];
+            let matched_inside = match_candidate_to_pending_units(
+                now,
+                "tv",
+                year,
+                &cand,
+                &parsed,
+                &id_match,
+                &[],
+                &inside_pending,
+            );
+            assert_eq!(matched_inside.len(), 1);
+            assert_eq!(matched_inside[0].episode_number, inside_ep);
+        }
+
+        // Year range [2024-2026] must NOT be parsed as episode range
+        let year_range_cand = CandidateIdentityInput {
+            source_kind: "magnet".into(),
+            provider: "anime-dmhy".into(),
+            title: "[GM-Team][国漫][灵境行者][Spirit Realm Walker][2024-2026][HEVC][4K]".into(),
+            ..Default::default()
+        };
+        let parsed_yr = parse_candidate(&year_range_cand);
+        assert!(parsed_yr.episodes.is_empty());
+        assert!(!parsed_yr.is_season_pack);
+
+        // Unnumbered non-pack anime magnet must NOT match ongoing E19+
+        let media = MediaIdentity {
+            kind: "tv".into(),
+            tmdb_id: 1019,
+            title: "灵境行者".into(),
+            original_title: "Spirit Realm Walker".into(),
+            year: 2026,
+            genre_ids: vec![TMDB_GENRE_ANIMATION],
+            ..Default::default()
+        };
+        let unnumbered_magnet = CandidateIdentityInput {
+            source_kind: "magnet".into(),
+            provider: "anime-mikan".into(),
+            title: "[GM-Team][国漫][灵境行者][Spirit Realm Walker][2026][HEVC][GB][4K]".into(),
+            ..Default::default()
+        };
+        let p_un = parse_candidate(&unnumbered_magnet);
+        assert!(p_un.episodes.is_empty() && !p_un.is_season_pack);
+        let id_un = match_candidate_identity(&media, &unnumbered_magnet, &p_un);
+        assert!(id_un.matched);
+        let matched_un = match_candidate_to_pending_units(
+            now,
+            "tv",
+            2026,
+            &unnumbered_magnet,
+            &p_un,
+            &id_un,
+            &[],
+            &[mk_wanted(19)],
+        );
+        assert!(
+            matched_un.is_empty(),
+            "unnumbered non-pack magnet must not match high-episode ongoing wanted"
+        );
+
+        // Cloud share without explicit episode still matches (share contents are inspected later)
+        let unnumbered_share = CandidateIdentityInput {
+            source_kind: "cloud_share".into(),
+            provider: "tg".into(),
+            title: "灵境行者 (2026) 4K HEVC".into(),
+            ..Default::default()
+        };
+        let p_sh = parse_candidate(&unnumbered_share);
+        let id_sh = match_candidate_identity(&media, &unnumbered_share, &p_sh);
+        assert!(id_sh.matched);
+        let matched_sh = match_candidate_to_pending_units(
+            now,
+            "tv",
+            2026,
+            &unnumbered_share,
+            &p_sh,
+            &id_sh,
+            &[],
+            &[mk_wanted(19)],
+        );
+        assert_eq!(matched_sh.len(), 1);
     }
 }

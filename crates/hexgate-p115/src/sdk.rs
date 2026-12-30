@@ -523,6 +523,8 @@ pub struct OfflineTaskItem {
     pub percent_done: f64,
     pub file_id: String,
     pub dir_id: String,
+    #[serde(default)]
+    pub add_time: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2358,6 +2360,7 @@ impl Pan115Client {
                 percent_done: t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0),
                 file_id: json_str(t, &["file_id"]).unwrap_or_default(),
                 dir_id: json_str(t, &["wp_path_id"]).unwrap_or_default(),
+                add_time: json_i64(t, &["add_time"]).unwrap_or(0),
             })
             .collect();
 
@@ -3712,7 +3715,7 @@ mod tests {
             .route(
                 "/offline/list",
                 post(|| async {
-                    r#"{"state":true,"page":2,"page_count":5,"page_row":30,"count":132,"total":5000,"quota":4880,"tasks":[{"info_hash":"h1","name":"Ubuntu.iso","size":1024,"url":"magnet:?xt=1","status":2,"percentDone":100.0,"file_id":"f1","wp_path_id":"dir1"}]}"#
+                    r#"{"state":true,"page":2,"page_count":5,"page_row":30,"count":132,"total":5000,"quota":4880,"tasks":[{"info_hash":"h1","name":"Ubuntu.iso","size":1024,"url":"magnet:?xt=1","status":2,"percentDone":100.0,"file_id":"f1","wp_path_id":"dir1","add_time":1767060000}]}"#
                 }),
             )
             .route(
@@ -3820,6 +3823,8 @@ mod tests {
         assert_eq!(off.quota_remain, 4880);
         assert_eq!(off.tasks.len(), 1);
         assert_eq!(off.tasks[0].info_hash, "h1");
+        assert_eq!(off.tasks[0].dir_id, "dir1");
+        assert_eq!(off.tasks[0].add_time, 1767060000);
         client.offline_delete(&["h1".into()], true).await.unwrap();
         assert!(last_offline_del_body.lock().contains("flag=1"));
         client.offline_clear(4).await.unwrap();

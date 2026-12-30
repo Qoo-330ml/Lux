@@ -82,9 +82,10 @@ pub use offline::{
 
 // Strict Cloud-First router & post-delivery closed-loop orchestrator exports
 pub use orchestrator::{
-    candidate_input_to_resource_row, classify_resource_link, effective_delivery_order,
-    episode_claim_scope_key, extract_hexpool_sha1, is_115_storage_provider,
-    is_locked_dian115_reference, is_third_party_cloud_share, load_wanted_selection_state,
+    candidate_blacklist_content_keys, candidate_input_to_resource_row, classify_resource_link,
+    effective_delivery_order, episode_claim_scope_key, extract_hexpool_sha1,
+    is_115_storage_provider, is_candidate_blacklisted, is_locked_dian115_reference,
+    is_third_party_cloud_share, load_wanted_selection_state,
     load_wanted_selection_states_batch, normalize_storage_provider, rank_cloud_first_candidates, route_candidate_delivery,
     route_candidate_input, save_wanted_selection_state, select_pt_torrent_files_for_wanted, DeliveryCapabilities,
     DeliveryDispatchRecordInput, DeliveryDispatchRecordResult, DeliveryRoute, LandingCheckResult,

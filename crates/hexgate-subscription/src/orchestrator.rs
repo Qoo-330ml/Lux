@@ -575,6 +575,96 @@ fn extract_magnet_info_hash(url: &str) -> String {
         .to_owned()
 }
 
+/// Extract normalized cross-source content keys (`info_hash`, magnet `btih`, single-line ED2K
+/// hash, `"share:<code_lower>"`, or `"hexpool:<sha1_lower>"`) from a candidate so blacklisting a
+/// payload from one source automatically blocks identical payloads from other sources.
+///
+/// Multi-line offline bundles (containing `\n`) skip URL-level extraction here because individual
+/// lines are filtered per-line during offline batch planning so one bad line does not block
+/// sibling episodes.
+pub fn candidate_blacklist_content_keys(info_hash: &str, download_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |k: String| {
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+        }
+    };
+
+    let ih_raw = info_hash.trim();
+    if !ih_raw.is_empty() && !ih_raw.eq_ignore_ascii_case("queued") {
+        let low = ih_raw.to_ascii_lowercase();
+        if let Some(code) = low.strip_prefix("share:") {
+            let code = code.trim();
+            if !code.is_empty() && !code.chars().any(char::is_whitespace) {
+                push_unique(format!("share:{code}"));
+            }
+        } else if let Some(sha) = low.strip_prefix("hexpool:") {
+            let sha = sha.trim();
+            if !sha.is_empty() && !sha.chars().any(char::is_whitespace) {
+                push_unique(format!("hexpool:{sha}"));
+            }
+        } else if let Some(idx) = low.find("xt=urn:btih:") {
+            let btih = low[idx + "xt=urn:btih:".len()..]
+                .split(['&', '#', ' ', '\t', '\r', '\n'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !btih.is_empty() {
+                push_unique(btih.to_owned());
+            }
+        } else if !low.contains('/') && !low.chars().any(char::is_whitespace) && low.len() >= 16 {
+            push_unique(low);
+        }
+    }
+
+    let url = download_url.trim();
+    if !url.is_empty() && !url.contains('\n') && !url.contains('\r') {
+        let mag = extract_magnet_info_hash(url);
+        if !mag.is_empty() {
+            push_unique(mag);
+        }
+        if let Some(ed2k) = crate::offline::extract_ed2k_info_hash(url) {
+            push_unique(ed2k.to_ascii_lowercase());
+        }
+        if let Some(sc) = crate::shares::extract_115_share_code(url) {
+            let sc_low = sc.trim().to_ascii_lowercase();
+            if !sc_low.is_empty() {
+                push_unique(format!("share:{sc_low}"));
+            }
+        }
+        let url_low = url.to_ascii_lowercase();
+        if let Some(sha) = url_low.strip_prefix("hexpool:") {
+            let sha = sha.trim();
+            if !sha.is_empty() && !sha.chars().any(char::is_whitespace) {
+                push_unique(format!("hexpool:{sha}"));
+            }
+        }
+    }
+
+    out
+}
+
+/// Check whether a candidate is blacklisted either by its own `fingerprint` or by any normalized
+/// cross-source content key (`info_hash` / `share_code` / `hexpool` SHA-1).
+pub fn is_candidate_blacklisted(
+    fingerprint: &str,
+    info_hash: &str,
+    download_url: &str,
+    blacklisted_fps: &HashSet<String>,
+    blacklisted_keys: &HashSet<String>,
+) -> bool {
+    let fp = fingerprint.trim();
+    if !fp.is_empty() && blacklisted_fps.contains(fp) {
+        return true;
+    }
+    if blacklisted_keys.is_empty() {
+        return false;
+    }
+    candidate_blacklist_content_keys(info_hash, download_url)
+        .iter()
+        .any(|k| blacklisted_keys.contains(k))
+}
+
 /// Convert a [`CandidateInput`] (used by `SubscriptionEngine` and `execute_subscription_dispatch`)
 /// into a [`ResourceCandidateRow`] for strict routing via [`route_candidate_delivery`].
 pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandidateRow {
@@ -1339,6 +1429,8 @@ pub struct PipelineJobInspection {
     pub status: String,
     pub used_organizer: bool,
     pub organized_files: Vec<(i64, i64, String)>, // (season, episode, remote_path)
+    #[serde(default)]
+    pub error_code: String,
     pub error_message: String,
 }
 
@@ -3019,7 +3111,10 @@ impl PostDeliveryOrchestrator {
             return Ok(false);
         }
 
-        let blacklisted = self.store.list_blacklisted_fingerprints(sub.id).await?;
+        let (blacklisted_fps, blacklisted_keys) = self
+            .store
+            .list_blacklisted_keys_for_subscription(sub.id)
+            .await?;
         let candidates = self
             .store
             .list_candidates_for_media(
@@ -3116,7 +3211,13 @@ impl PostDeliveryOrchestrator {
             if cand.fingerprint == old_att.candidate_fingerprint
                 || (!old_att.info_hash.is_empty()
                     && cand.info_hash.eq_ignore_ascii_case(&old_att.info_hash))
-                || blacklisted.contains(&cand.fingerprint)
+                || is_candidate_blacklisted(
+                    &cand.fingerprint,
+                    &cand.info_hash,
+                    &cand.download_url,
+                    &blacklisted_fps,
+                    &blacklisted_keys,
+                )
             {
                 continue;
             }
@@ -4238,6 +4339,7 @@ impl PostDeliveryOrchestrator {
                                     "整理流水线 #{job_id} 未产出匹配文件，中止旧文件回收并无损回退"
                                 ),
                                 true,
+                                false,
                                 &mut report,
                             )
                             .await?;
@@ -4434,8 +4536,17 @@ impl PostDeliveryOrchestrator {
                     } else {
                         insp.error_message.trim()
                     };
-                    self.rollback_organizing_unit(&mut w, sel.as_ref(), msg, true, &mut report)
-                        .await?;
+                    let is_snapshot_missing = insp.status == "needs_review"
+                        && insp.error_code.eq_ignore_ascii_case("SNAPSHOT_MISSING");
+                    self.rollback_organizing_unit(
+                        &mut w,
+                        sel.as_ref(),
+                        msg,
+                        true,
+                        is_snapshot_missing,
+                        &mut report,
+                    )
+                    .await?;
                     touched_subs.insert(w.subscription_id);
                 }
                 "cancelled" => {
@@ -4443,6 +4554,7 @@ impl PostDeliveryOrchestrator {
                         &mut w,
                         sel.as_ref(),
                         "流水线已取消",
+                        false,
                         false,
                         &mut report,
                     )
@@ -4560,30 +4672,66 @@ impl PostDeliveryOrchestrator {
         sel: Option<&WantedSelectionState>,
         reason: &str,
         blacklist_attempt: bool,
+        snapshot_missing: bool,
         report: &mut OrganizingPollReport,
     ) -> Result<()> {
-        if blacklist_attempt
+        let mut preserved_on_snapshot_missing = false;
+        if (blacklist_attempt || snapshot_missing)
             && let Some(att_id) = sel.and_then(|s| s.active_attempt_id)
             && let Some(mut att) = self.store.get_subscription_attempt(att_id).await?
         {
-            if att.status != "cleanup_pending" {
-                att.status = "failed".into();
-            }
-            att.blacklisted = true;
-            att.failure_reason = reason.to_owned();
-            self.store.save_subscription_attempt(&att).await?;
-            let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
-            // D3-P1-4: Record per-unit skip for failed/blacklisted pinned shares so the
-            // 7-day skip table avoids redundant remote listings without blocking sibling episodes.
-            if att.delivery_method == "pinned_share"
-                && let Some(code) = extract_pinned_share_code(&att.candidate_fingerprint)
-            {
-                let keys = wanted_unit_keys(&w.kind, std::slice::from_ref(w));
-                if !keys.is_empty() {
-                    let share_cache = ShareCacheManager::new(self.store.clone());
-                    let _ = share_cache
-                        .record_share_no_match_skip(w.subscription_id, &code, &keys, Utc::now())
-                        .await;
+            // Bug 3 fix: `SNAPSHOT_MISSING` on non-pinned transfers is an internal snapshot capture
+            // fault rather than a corrupt candidate; do NOT permanently blacklist the candidate,
+            // keep `needs_review` status, and apply a short 6h share cooldown to avoid rapid loops.
+            if snapshot_missing && att.delivery_method != "pinned_share" {
+                preserved_on_snapshot_missing = true;
+                if att.status != "cleanup_pending" {
+                    att.status = "needs_review".into();
+                }
+                att.failure_reason = reason.to_owned();
+                self.store.save_subscription_attempt(&att).await?;
+                let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                if let Some(code) = att
+                    .info_hash
+                    .trim()
+                    .strip_prefix("share:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let keys = wanted_unit_keys(&w.kind, std::slice::from_ref(w));
+                    if !keys.is_empty() {
+                        let share_cache = ShareCacheManager::new(self.store.clone());
+                        let _ = share_cache
+                            .record_share_cooldown_skip(
+                                w.subscription_id,
+                                code,
+                                &keys,
+                                Utc::now(),
+                                ChronoDuration::hours(6),
+                            )
+                            .await;
+                    }
+                }
+            } else if blacklist_attempt {
+                if att.status != "cleanup_pending" {
+                    att.status = "failed".into();
+                }
+                att.blacklisted = true;
+                att.failure_reason = reason.to_owned();
+                self.store.save_subscription_attempt(&att).await?;
+                let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                // D3-P1-4: Record per-unit skip for failed/blacklisted pinned shares so the
+                // 7-day skip table avoids redundant remote listings without blocking sibling episodes.
+                if att.delivery_method == "pinned_share"
+                    && let Some(code) = extract_pinned_share_code(&att.candidate_fingerprint)
+                {
+                    let keys = wanted_unit_keys(&w.kind, std::slice::from_ref(w));
+                    if !keys.is_empty() {
+                        let share_cache = ShareCacheManager::new(self.store.clone());
+                        let _ = share_cache
+                            .record_share_no_match_skip(w.subscription_id, &code, &keys, Utc::now())
+                            .await;
+                    }
                 }
             }
         }
@@ -4605,13 +4753,20 @@ impl PostDeliveryOrchestrator {
             save_wanted_selection_state(&self.store, w.id, Some(&restored)).await?;
             let _ = self.release_unit_episode_claims(w).await?;
             report.wash_reverted += 1;
+            let summary = if preserved_on_snapshot_missing {
+                format!(
+                    "洗版快照缺失（{reason}），已无损回退保留原云端版本且未拉黑该候选（收件箱残留文件需人工核查）"
+                )
+            } else {
+                format!("洗版失败（{reason}），已无损回退保留原云端版本")
+            };
             let _ = self
                 .store
                 .record_subscription_activity(&SubscriptionActivityRow {
                     subscription_id: w.subscription_id,
                     wanted_item_id: Some(w.id),
                     event_type: "upgrade_failed_reverted".into(),
-                    summary: format!("洗版失败（{reason}），已无损回退保留原云端版本"),
+                    summary,
                     ..Default::default()
                 })
                 .await;
@@ -5511,6 +5666,7 @@ mod tests {
                 status: "succeeded".into(),
                 used_organizer: true,
                 organized_files: vec![(1, 1, "/tv/Severance/Season 1/S01E01.2160p.REMUX.mkv".into())],
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -5520,6 +5676,7 @@ mod tests {
                 status: "failed".into(),
                 used_organizer: true,
                 organized_files: vec![],
+                error_code: String::new(),
                 error_message: "STRM verify failed".into(),
             },
         );
@@ -6103,6 +6260,7 @@ mod tests {
                 status: "succeeded".into(),
                 used_organizer: true,
                 organized_files: vec![(0, 0, "/movies/Dune.2021.2160p.REMUX.mkv".into())],
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -6365,6 +6523,7 @@ mod tests {
                     1,
                     "/TV/Severance/Season 2/Severance - S02E01 - 2160p.mkv".into(),
                 )],
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -8084,6 +8243,7 @@ mod tests {
                 status: "succeeded".into(),
                 used_organizer: true,
                 organized_files: vec![(1, 1, new_path.clone())],
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -9252,6 +9412,7 @@ mod tests {
                     1,
                     "/tv/Severance/Season 1/Severance.S01E01.2160p.mkv".into(),
                 )],
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -9468,6 +9629,7 @@ mod tests {
                 status: "succeeded".into(),
                 used_organizer: true,
                 organized_files: vec![], // 0 matched files!
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -9477,6 +9639,7 @@ mod tests {
                 status: "succeeded".into(),
                 used_organizer: true,
                 organized_files: vec![], // 0 matched files!
+                error_code: String::new(),
                 error_message: String::new(),
             },
         );
@@ -12921,5 +13084,155 @@ mod tests {
 
         // 4. PT upload retry cap constant is 12 (aligned with Go).
         assert_eq!(DEFAULT_MAX_PT_UPLOAD_RETRIES, 12);
+    }
+
+    #[tokio::test]
+    async fn snapshot_missing_wash_rollback_preserves_candidate_without_blacklisting() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 99301,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "One Battle After Another".into(),
+                original_title: "One Battle After Another".into(),
+                year: 2025,
+                status: "Released".into(),
+                release_date: "2025-09-26".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2025-09-26".into(),
+                status: "organizing".into(),
+                search_attempts: 0,
+                current_storage_id: "115".into(),
+                current_file_path: "/Movies/OneBattle.1080p.mkv".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted_id = store.list_wanted_items(sub_id).await.unwrap()[0].id;
+        let att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-4k-wash-healthy".into(),
+                units_json: format!("[{wanted_id}]"),
+                delivery_method: "cloud_share".into(),
+                info_hash: "share:sw337c3435t".into(),
+                target_storage_id: "115".into(),
+                pipeline_job_id: Some(7701),
+                status: "needs_review".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        save_wanted_selection_state(
+            &store,
+            wanted_id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(att_id),
+                pipeline_job_id: Some(7701),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115".into(),
+                upgrade_from_file_path: "/Movies/OneBattle.1080p.mkv".into(),
+                upgrade_from_quality: Some(QualitySnapshot {
+                    resolution: "1080p".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut insps = HashMap::new();
+        insps.insert(
+            7701,
+            PipelineJobInspection {
+                status: "needs_review".into(),
+                used_organizer: true,
+                organized_files: Vec::new(),
+                error_code: "SNAPSHOT_MISSING".into(),
+                error_message: "转存完成但未能记录资源快照，已阻止自动整理".into(),
+            },
+        );
+        let wash_backend = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: false,
+            enqueued: Mutex::new(Vec::new()),
+        };
+
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        assert_eq!(rep.wash_reverted, 1);
+
+        let w_after = store.get_wanted_item(wanted_id).await.unwrap().unwrap();
+        assert_eq!(w_after.status, "fulfilled");
+        assert_eq!(w_after.current_file_path, "/Movies/OneBattle.1080p.mkv");
+
+        let att_after = store
+            .get_subscription_attempt(att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !att_after.blacklisted,
+            "SNAPSHOT_MISSING internal fault must NOT permanently blacklist a healthy 4K candidate"
+        );
+        assert_eq!(att_after.status, "needs_review");
+
+        let share_cache = ShareCacheManager::new(store.clone());
+        assert!(
+            share_cache
+                .is_share_skipped_for_units(sub_id, "sw337c3435t", &["movie".to_owned()])
+                .await
+                .unwrap(),
+            "temporary cooldown skip should be recorded to prevent immediate re-transfer loops"
+        );
     }
 }

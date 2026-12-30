@@ -334,10 +334,28 @@ impl ShareCacheManager {
         unit_keys: &[String],
         now: DateTime<Utc>,
     ) -> Result<()> {
+        self.record_share_cooldown_skip(
+            subscription_id,
+            share_code,
+            unit_keys,
+            now,
+            ChronoDuration::days(SHARE_SKIP_TTL_DAYS),
+        )
+        .await
+    }
+
+    pub async fn record_share_cooldown_skip(
+        &self,
+        subscription_id: i64,
+        share_code: &str,
+        unit_keys: &[String],
+        now: DateTime<Utc>,
+        ttl: ChronoDuration,
+    ) -> Result<()> {
         if subscription_id <= 0 || share_code.trim().is_empty() || unit_keys.is_empty() {
             return Ok(());
         }
-        let expires_at = (now + ChronoDuration::days(SHARE_SKIP_TTL_DAYS)).to_rfc3339();
+        let expires_at = (now + ttl).to_rfc3339();
         self.store
             .merge_share_skip_units(subscription_id, share_code, unit_keys, &expires_at)
             .await
@@ -1045,21 +1063,33 @@ impl PinnedShareWatcher {
             }
         }
 
-        let blacklisted = self
+        let (blacklisted_fps, blacklisted_keys) = self
             .store
-            .list_blacklisted_fingerprints(subscription_id)
+            .list_blacklisted_keys_for_subscription(subscription_id)
             .await?;
         let (delivered_fps, _delivered_hashes) = self
             .store
             .list_delivered_keys_for_subscription(subscription_id)
             .await?;
+        let filtered_cands: Vec<ResourceCandidateRow> = filtered_cands
+            .into_iter()
+            .filter(|c| {
+                !crate::orchestrator::is_candidate_blacklisted(
+                    &c.fingerprint,
+                    &c.info_hash,
+                    &c.download_url,
+                    &blacklisted_fps,
+                    &blacklisted_keys,
+                )
+            })
+            .collect();
 
         Ok(plan_part_followup_candidates(
             &ident,
             &seasons,
             &fulfilled_units,
             &filtered_cands,
-            &blacklisted,
+            &blacklisted_fps,
             &delivered_fps,
             opts,
             now,
@@ -2549,6 +2579,7 @@ mod tests {
                     status: "needs_review".into(),
                     used_organizer: true,
                     organized_files: Vec::new(),
+                    error_code: "SNAPSHOT_MISSING".into(),
                     error_message: "SNAPSHOT_MISSING: snapshot_id=0".into(),
                 })
             }

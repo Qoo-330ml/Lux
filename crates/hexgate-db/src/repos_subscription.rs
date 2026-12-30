@@ -1291,6 +1291,76 @@ impl Store {
         Ok(rows.into_iter().map(|(fp,)| fp).collect())
     }
 
+    /// Return `(blacklisted_fingerprints, blacklisted_content_keys)` for a subscription.
+    ///
+    /// Content keys normalize `info_hash` and `offline_task_id` across sources (lowercase BT/ED2K
+    /// hashes, `"share:<code_lower>"`, and `"hexpool:<sha1_lower>"`) so blacklisting a broken
+    /// torrent or dead share from one indexer (e.g. `anime-dmhy`) automatically blocks identical
+    /// payloads grabbed from another indexer (e.g. `anime-mikan`) or legacy fingerprint schemes.
+    ///
+    /// Per-unit `pinned_share` attempts intentionally do NOT emit `"share:..."` keys so a
+    /// blacklisted single episode inside a pinned share never blocks sibling episodes.
+    pub async fn list_blacklisted_keys_for_subscription(
+        &self,
+        subscription_id: i64,
+    ) -> Result<(HashSet<String>, HashSet<String>)> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            r#"SELECT candidate_fingerprint, info_hash, offline_task_id, delivery_method
+               FROM subscription_attempts
+               WHERE subscription_id = ? AND blacklisted = 1"#,
+        )
+        .bind(subscription_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)?;
+
+        let mut fps = HashSet::new();
+        let mut keys = HashSet::new();
+        for (fp, info_hash, offline_task_id, delivery_method) in rows {
+            let fp = fp.trim();
+            if !fp.is_empty() {
+                fps.insert(fp.to_string());
+            }
+            let is_pinned_share = delivery_method.trim().eq_ignore_ascii_case("pinned_share");
+            for raw in [info_hash.as_str(), offline_task_id.as_str()] {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("queued") {
+                    continue;
+                }
+                let low = trimmed.to_ascii_lowercase();
+                if let Some(code) = low.strip_prefix("share:") {
+                    if !is_pinned_share {
+                        let code = code.trim();
+                        if !code.is_empty() && !code.chars().any(char::is_whitespace) {
+                            keys.insert(format!("share:{code}"));
+                        }
+                    }
+                } else if let Some(sha) = low.strip_prefix("hexpool:") {
+                    let sha = sha.trim();
+                    if !sha.is_empty() && !sha.chars().any(char::is_whitespace) {
+                        keys.insert(format!("hexpool:{sha}"));
+                    }
+                } else if let Some(idx) = low.find("xt=urn:btih:") {
+                    let rest = &low[idx + "xt=urn:btih:".len()..];
+                    let btih = rest
+                        .split(['&', '#', ' ', '\t', '\r', '\n'])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !btih.is_empty() {
+                        keys.insert(btih.to_string());
+                    }
+                } else if !low.contains('/')
+                    && !low.chars().any(char::is_whitespace)
+                    && low.len() >= 16
+                {
+                    keys.insert(low);
+                }
+            }
+        }
+        Ok((fps, keys))
+    }
+
     pub async fn list_delivered_keys_for_subscription(
         &self,
         subscription_id: i64,

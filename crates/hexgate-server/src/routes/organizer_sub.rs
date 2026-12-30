@@ -1116,6 +1116,97 @@ struct RouteShareTransferBackend {
     state: AppState,
 }
 
+struct DirSnapshotBefore {
+    ids: HashSet<String>,
+    names: HashSet<String>,
+    list_err: Option<String>,
+}
+
+async fn capture_dir_snapshot_before(
+    driver: Option<&dyn StorageDriver>,
+    dir_id: &str,
+) -> DirSnapshotBefore {
+    let Some(drv) = driver else {
+        return DirSnapshotBefore {
+            ids: HashSet::new(),
+            names: HashSet::new(),
+            list_err: Some("no storage driver available for before list_dir".into()),
+        };
+    };
+    match drv.list_dir(dir_id).await {
+        Ok(items) => {
+            let mut ids = HashSet::with_capacity(items.len());
+            let mut names = HashSet::with_capacity(items.len());
+            for f in items {
+                if !f.id.trim().is_empty() {
+                    ids.insert(f.id);
+                }
+                if !f.name.trim().is_empty() {
+                    names.insert(f.name);
+                }
+            }
+            DirSnapshotBefore {
+                ids,
+                names,
+                list_err: None,
+            }
+        }
+        Err(e) => DirSnapshotBefore {
+            ids: HashSet::new(),
+            names: HashSet::new(),
+            list_err: Some(e.to_string()),
+        },
+    }
+}
+
+async fn capture_dir_diff_after_with_retry(
+    driver: Option<&dyn StorageDriver>,
+    dir_id: &str,
+    before: &DirSnapshotBefore,
+) -> (Vec<String>, Option<String>) {
+    if before.list_err.is_some() {
+        return (Vec::new(), before.list_err.clone());
+    }
+    let Some(drv) = driver else {
+        return (
+            Vec::new(),
+            Some("no storage driver available for after list_dir".into()),
+        );
+    };
+    let retry_delays_ms: &[u64] = if cfg!(test) {
+        &[0, 5, 5]
+    } else {
+        &[0, 600, 1200]
+    };
+    let mut last_err: Option<String> = None;
+    for &delay_ms in retry_delays_ms {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        match drv.list_dir(dir_id).await {
+            Ok(items) => {
+                last_err = None;
+                let mut seen = HashSet::new();
+                let mut diff = Vec::new();
+                for f in items {
+                    let is_new = (!f.id.trim().is_empty() && !before.ids.contains(&f.id))
+                        || !before.names.contains(&f.name);
+                    if is_new && !f.name.trim().is_empty() && seen.insert(f.name.clone()) {
+                        diff.push(f.name);
+                    }
+                }
+                if !diff.is_empty() {
+                    return (diff, None);
+                }
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+    (Vec::new(), last_err)
+}
+
 impl ShareTransferBackend for RouteShareTransferBackend {
     fn transfer_share<'life0, 'life1, 'async_trait>(
         &'life0 self,
@@ -1146,33 +1237,49 @@ impl ShareTransferBackend for RouteShareTransferBackend {
                 .or_else(|| state.drivers.default_115())
                 .ok_or_else(|| HexError::NotFound("no storage driver available".into()))?;
             let dir_id = ensure_cloud_dir_chain(driver.as_ref(), &save_path).await?;
-            let before_names: HashSet<String> = driver
-                .list_dir(&dir_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.name)
-                .collect();
+            let before = capture_dir_snapshot_before(Some(driver.as_ref()), &dir_id).await;
+            if let Some(ref err) = before.list_err {
+                tracing::warn!(
+                    share_code = %share_code,
+                    dir_id = %dir_id,
+                    save_path = %save_path,
+                    error = %err,
+                    "route share transfer: before list_dir failed"
+                );
+            }
             let file_ids_opt = (!req.file_ids.is_empty()).then_some(req.file_ids.as_slice());
             driver
                 .receive_share_selective(&share_code, &req.receive_code, &dir_id, file_ids_opt)
                 .await?;
-            let after_names: Vec<String> = driver
-                .list_dir(&dir_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| f.name)
-                .filter(|n| !before_names.contains(n))
-                .collect();
+            let (after_names, after_err) =
+                capture_dir_diff_after_with_retry(Some(driver.as_ref()), &dir_id, &before).await;
             let top_level: Vec<String> = if !after_names.is_empty() {
                 after_names
             } else {
-                req.file_names
+                let fb: Vec<String> = req
+                    .file_names
                     .iter()
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .collect()
+                    .collect();
+                if !fb.is_empty() {
+                    tracing::warn!(
+                        share_code = %share_code,
+                        save_path = %save_path,
+                        fallback_count = fb.len(),
+                        list_err = ?after_err,
+                        "route share transfer: list_dir diff empty, falling back to req.file_names"
+                    );
+                } else {
+                    tracing::warn!(
+                        share_code = %share_code,
+                        dir_id = %dir_id,
+                        save_path = %save_path,
+                        list_err = ?after_err,
+                        "route share transfer: list_dir diff empty and req.file_names empty, snapshot_id will be 0"
+                    );
+                }
+                fb
             };
 
             let (org_idx, org_task_opt) = find_matching_cloud_organizer_task(&cfg, &save_path);
@@ -7651,6 +7758,122 @@ fn effective_cloud_offline_plugin_type(state: &AppState, item: &SourceDispatchIt
     raw_pt
 }
 
+/// When 115 returns `10008` ("offline task already exists"), inspect the existing offline record
+/// before accepting idempotent success: if the completed record points to a different `wp_path_id`
+/// (e.g. legacy `/HexGate收件箱` after migrating to `/Lux收件箱`) or its top-level item no longer
+/// exists in `target_dir_id`, delete ONLY the stale task record (`flag=0`, NEVER cloud files) and
+/// resubmit cleanly to `target_dir_id`.
+async fn handle_existing_115_offline_task(
+    state: &AppState,
+    storage: &str,
+    raw_url: &str,
+    target_dir_id: &str,
+) -> hexgate_core::Result<String> {
+    let single = raw_url.trim();
+    let resolved = extract_magnet_info_hash(single)
+        .or_else(|| extract_ed2k_info_hash(single))
+        .ok_or_else(|| {
+            hexgate_core::HexError::Other(
+                "115 offline task already exists (10008), but info_hash could not be extracted"
+                    .into(),
+            )
+        })?;
+
+    let drv115 = state
+        .resolve_115_driver_strict(storage)
+        .or_else(|| state.pool115.driver_by_name(storage));
+    if let Some(drv) = drv115 {
+        let mut matched_task: Option<hexgate_p115::OfflineTaskItem> = None;
+        for page in 1..=5u64 {
+            let Ok(list) = drv.offline_list(page).await else {
+                break;
+            };
+            if let Some(found) = list.tasks.into_iter().find(|t| {
+                crate::scheduler::offline_task_matches(&resolved, single, &t.info_hash, &t.url)
+            }) {
+                matched_task = Some(found);
+                break;
+            }
+            if page as i64 >= list.page_count.max(1) {
+                break;
+            }
+        }
+
+        if let Some(task) = matched_task
+            && (task.status == 2 || task.percent_done >= 100.0)
+        {
+            let target_cid = target_dir_id.trim();
+            let task_cid = task.dir_id.trim();
+            let wp_mismatch =
+                !target_cid.is_empty() && !task_cid.is_empty() && task_cid != target_cid;
+            let has_identity_hint =
+                !task.name.trim().is_empty() || !task.file_id.trim().is_empty();
+            let missing_in_inbox = if wp_mismatch {
+                true
+            } else if !target_cid.is_empty() && has_identity_hint {
+                match drv.list_dir(target_cid).await {
+                    Ok(entries) => !entries.iter().any(|e| {
+                        (!task.file_id.trim().is_empty() && e.id.trim() == task.file_id.trim())
+                            || (!task.name.trim().is_empty() && e.name.trim() == task.name.trim())
+                    }),
+                    Err(_) => false,
+                }
+            } else if !has_identity_hint && task.add_time > 0 {
+                Utc::now().timestamp().saturating_sub(task.add_time) > 120
+            } else {
+                false
+            };
+
+            if wp_mismatch || missing_in_inbox {
+                let del_hash = if !task.info_hash.trim().is_empty() {
+                    task.info_hash.trim().to_owned()
+                } else {
+                    resolved.clone()
+                };
+                tracing::warn!(
+                    storage = %storage,
+                    info_hash = %del_hash,
+                    old_wp_path_id = %task_cid,
+                    target_wp_path_id = %target_cid,
+                    wp_mismatch,
+                    missing_in_inbox,
+                    "115 offline 10008 hit stale completed task; deleting record (flag=0) and resubmitting"
+                );
+                state.emit_system_log(
+                    "warn",
+                    "subscription",
+                    format!(
+                        "115 离线提交命中陈旧已完成记录（hash={}，原目录={}，当前收件箱={}），仅删除任务记录（flag=0）并重新提交",
+                        del_hash, task_cid, target_cid
+                    ),
+                    None,
+                );
+                // Strictly `delete_files = false` (flag=0): remove offline history only, never cloud files.
+                drv.offline_delete(&[del_hash], false).await?;
+                let resubmitted = state
+                    .services
+                    .filemanager
+                    .add_offline_batch(storage, &[single.to_owned()], target_dir_id)
+                    .await?;
+                let new_hash = resubmitted
+                    .into_iter()
+                    .next()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(resolved);
+                return Ok(new_hash);
+            }
+        }
+    }
+
+    tracing::info!(
+        storage = %storage,
+        resolved_hash = %resolved,
+        "115 offline task already exists; treating submission as idempotent success"
+    );
+    Ok(resolved)
+}
+
 async fn submit_cloud_offline_batch_idempotent(
     state: &AppState,
     storage: &str,
@@ -7668,16 +7891,13 @@ async fn submit_cloud_offline_batch_idempotent(
             let single = urls[0].trim();
             // Match Go `subscription_runtime.go:979-982`: only treat errcode=10008 as idempotent
             // success when a concrete info_hash can be extracted from the URL.
-            let Some(resolved) = extract_magnet_info_hash(single)
+            if extract_magnet_info_hash(single)
                 .or_else(|| extract_ed2k_info_hash(single))
-            else {
+                .is_none()
+            {
                 return Err(e);
-            };
-            tracing::info!(
-                storage = %storage,
-                resolved_hash = %resolved,
-                "115 offline task already exists; treating submission as idempotent success"
-            );
+            }
+            let resolved = handle_existing_115_offline_task(state, storage, single, dir_id).await?;
             Ok(vec![resolved])
         }
         Err(_batch_err) if urls.len() > 1 => {
@@ -7701,16 +7921,14 @@ async fn submit_cloud_offline_batch_idempotent(
                         out.push(resolved);
                     }
                     Err(se) if hexgate_p115::sdk::is_offline_task_existed_error(&se) => {
-                        let Some(resolved) = extract_magnet_info_hash(u)
+                        if extract_magnet_info_hash(u)
                             .or_else(|| extract_ed2k_info_hash(u))
-                        else {
+                            .is_none()
+                        {
                             return Err(se);
-                        };
-                        tracing::info!(
-                            storage = %storage,
-                            resolved_hash = %resolved,
-                            "115 offline task already exists in multi-URL fallback; treating as idempotent success"
-                        );
+                        }
+                        let resolved =
+                            handle_existing_115_offline_task(state, storage, u, dir_id).await?;
                         out.push(resolved);
                     }
                     Err(se) => return Err(se),
@@ -14772,9 +14990,9 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         HashMap::new();
     let mut hexpool_quota_exhausted = false;
     let mut failed_attempt_fps: HashSet<String> = HashSet::new();
-    let blacklisted_fps: HashSet<String> = state
+    let (mut blacklisted_fps, mut blacklisted_keys) = state
         .store
-        .list_blacklisted_fingerprints(sub_id)
+        .list_blacklisted_keys_for_subscription(sub_id)
         .await
         .unwrap_or_default();
 
@@ -14881,6 +15099,15 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         let mut unit_cloud_rate_limited = false;
 
         for scored in unit_candidates {
+            if hexgate_subscription::is_candidate_blacklisted(
+                &scored.input.fingerprint,
+                &scored.input.info_hash,
+                &scored.input.download_url,
+                &blacklisted_fps,
+                &blacklisted_keys,
+            ) {
+                continue;
+            }
             // Step 1: Redeem payload token if present
             let redeemed_url = match redeem_download_url_token(state, &scored.input.download_url, "")
             {
@@ -15056,6 +15283,19 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             force_blacklist: false,
                             attempt_fingerprint: None,
                         },
+                    )
+                } else if hexgate_subscription::is_candidate_blacklisted(
+                    &routed_input.fingerprint,
+                    &routed_input.info_hash,
+                    &routed_input.download_url,
+                    &blacklisted_fps,
+                    &blacklisted_keys,
+                ) {
+                    (
+                        "blacklisted".to_owned(),
+                        DispatchUnitResult::Skipped(
+                            "该资源内容（info_hash/分享码）已被其他源拉黑，已跳过".into(),
+                        ),
                     )
                 } else {
                 let source_plugin_type = if scored.input.source_kind.eq_ignore_ascii_case("pt")
@@ -15493,18 +15733,56 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         }
                                         match resolved_dir_res.as_ref() {
                                             Some(Ok(dir_id)) => {
-                                                // P0-5: Capture real before/after top-level diff on target driver!
-                                                let before_names: HashSet<String> =
-                                                    if let Some(ref drv) = resolved_storage_driver {
-                                                        drv.list_dir(dir_id)
-                                                            .await
-                                                            .unwrap_or_default()
-                                                            .into_iter()
-                                                            .map(|f| f.name)
-                                                            .collect()
-                                                    } else {
-                                                        HashSet::new()
-                                                    };
+                                                // P0-5 + Bug 3 fix: Resolve a consistent driver for before/after
+                                                // list_dir diff, diff by `(id, name)` with retry, fall back to
+                                                // `selected_file_names` / top-level `listed_entries` when diff is
+                                                // empty, and emit explicit warn/error diagnostics on any anomaly.
+                                                let list_driver: Option<Arc<dyn StorageDriver>> =
+                                                    resolved_storage_driver
+                                                        .clone()
+                                                        .or_else(|| {
+                                                            state
+                                                                .resolve_115_driver_strict(
+                                                                    target_storage,
+                                                                )
+                                                                .or_else(|| {
+                                                                    state
+                                                                        .pool115
+                                                                        .driver_by_name(
+                                                                            target_storage,
+                                                                        )
+                                                                })
+                                                                .or_else(|| {
+                                                                    is_115_target
+                                                                        .then(|| {
+                                                                            state
+                                                                                .pool115
+                                                                                .primary_driver()
+                                                                        })
+                                                                        .flatten()
+                                                                })
+                                                                .map(|d| {
+                                                                    d as Arc<dyn StorageDriver>
+                                                                })
+                                                        })
+                                                        .or_else(|| state.drivers.default_115());
+                                                let before_snap = capture_dir_snapshot_before(
+                                                    list_driver.as_deref(),
+                                                    dir_id,
+                                                )
+                                                .await;
+                                                if let Some(ref err) = before_snap.list_err {
+                                                    let msg = format!(
+                                                        "分享转存前枚举收件箱目录失败 (share={share_code}, dir_id={dir_id}, path={effective_inbox_path}): {err}"
+                                                    );
+                                                    tracing::warn!("{msg}");
+                                                    state.emit_system_log(
+                                                        "warn",
+                                                        "subscription",
+                                                        msg,
+                                                        None,
+                                                    );
+                                                }
                                                 let xfer_res = if let Some(ref drv) =
                                                     resolved_storage_driver
                                                 {
@@ -15545,26 +15823,87 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                 };
                                                 match xfer_res {
                                                     Ok(()) => {
-                                                        let after_names: Vec<String> =
-                                                            if let Some(ref drv) =
-                                                                resolved_storage_driver
-                                                            {
-                                                                drv.list_dir(dir_id)
-                                                                    .await
-                                                                    .unwrap_or_default()
-                                                                    .into_iter()
-                                                                    .map(|f| f.name)
-                                                                    .filter(|n| {
-                                                                        !before_names.contains(n)
-                                                                    })
-                                                                    .collect()
+                                                        let (after_names, after_err) =
+                                                            capture_dir_diff_after_with_retry(
+                                                                list_driver.as_deref(),
+                                                                dir_id,
+                                                                &before_snap,
+                                                            )
+                                                            .await;
+                                                        let mut used_fallback = false;
+                                                        let top_level: Vec<String> =
+                                                            if !after_names.is_empty() {
+                                                                after_names
                                                             } else {
-                                                                Vec::new()
+                                                                let mut fb: Vec<String> =
+                                                                    selected_file_names
+                                                                        .iter()
+                                                                        .map(|s| s.trim().to_owned())
+                                                                        .filter(|s| !s.is_empty())
+                                                                        .collect();
+                                                                if fb.is_empty()
+                                                                    && selected_file_ids.is_none()
+                                                                    && let Some(ref entries) =
+                                                                        listed_entries
+                                                                {
+                                                                    for e in entries {
+                                                                        let seg = e
+                                                                            .path
+                                                                            .trim_start_matches('/')
+                                                                            .split('/')
+                                                                            .next()
+                                                                            .map(str::trim)
+                                                                            .filter(|s| {
+                                                                                !s.is_empty()
+                                                                            })
+                                                                            .unwrap_or_else(|| {
+                                                                                e.name.trim()
+                                                                            });
+                                                                        if !seg.is_empty() {
+                                                                            fb.push(seg.to_owned());
+                                                                        }
+                                                                    }
+                                                                }
+                                                                let mut seen = HashSet::new();
+                                                                fb.retain(|n| {
+                                                                    seen.insert(n.clone())
+                                                                });
+                                                                if !fb.is_empty() {
+                                                                    used_fallback = true;
+                                                                }
+                                                                fb
                                                             };
-                                                        let snap_id = if after_names.is_empty() {
+                                                        if used_fallback {
+                                                            let msg = format!(
+                                                                "分享转存后收件箱目录 diff 为空，已回退使用已选文件名写入快照 (share={share_code}, path={effective_inbox_path}, count={}, before_count={}, list_err={after_err:?})",
+                                                                top_level.len(),
+                                                                before_snap.names.len(),
+                                                            );
+                                                            tracing::warn!("{msg}");
+                                                            state.emit_system_log(
+                                                                "warn",
+                                                                "subscription",
+                                                                msg,
+                                                                None,
+                                                            );
+                                                        }
+                                                        let snap_id = if top_level.is_empty() {
+                                                            let msg = format!(
+                                                                "分享转存成功但未能捕获任何快照条目，snapshot_id 将为 0 (share={share_code}, dir_id={dir_id}, path={effective_inbox_path}, has_driver={}, before_count={}, selected_count={}, list_err={after_err:?})",
+                                                                list_driver.is_some(),
+                                                                before_snap.names.len(),
+                                                                selected_file_names.len(),
+                                                            );
+                                                            tracing::warn!("{msg}");
+                                                            state.emit_system_log(
+                                                                "warn",
+                                                                "subscription",
+                                                                msg,
+                                                                None,
+                                                            );
                                                             0
                                                         } else {
-                                                            state
+                                                            match state
                                                                 .store
                                                                 .create_share_transfer_snapshot(
                                                                     &ShareTransferSnapshotRow {
@@ -15577,7 +15916,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                                         task_index: org_task_idx,
                                                                         top_level_json:
                                                                             serde_json::to_string(
-                                                                                &after_names,
+                                                                                &top_level,
                                                                             )
                                                                             .unwrap_or_else(|_| {
                                                                                 "[]".into()
@@ -15588,7 +15927,23 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                                     },
                                                                 )
                                                                 .await
-                                                                .unwrap_or(0)
+                                                            {
+                                                                Ok(id) => id,
+                                                                Err(e) => {
+                                                                    let msg = format!(
+                                                                        "写入分享转存快照失败 (share={share_code}, path={effective_inbox_path}, entries={}): {e}",
+                                                                        top_level.len(),
+                                                                    );
+                                                                    tracing::error!("{msg}");
+                                                                    state.emit_system_log(
+                                                                        "error",
+                                                                        "subscription",
+                                                                        msg,
+                                                                        None,
+                                                                    );
+                                                                    0
+                                                                }
+                                                            }
                                                         };
                                                         ShareExecResult::Delivered {
                                                             detail: format!("share:{share_code}"),
@@ -15723,13 +16078,28 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         updated_at: String::new(),
                                     });
                                 }
-                                let computed = build_cloud_offline_batches(
-                                    media_kind_str,
-                                    &scored.input.fingerprint,
-                                    &url,
-                                    &batch_wanted,
-                                    &blacklisted_fps,
-                                );
+                                let (mut batches, multi, mut skipped) =
+                                    build_cloud_offline_batches(
+                                        media_kind_str,
+                                        &scored.input.fingerprint,
+                                        &url,
+                                        &batch_wanted,
+                                        &blacklisted_fps,
+                                    );
+                                if !blacklisted_keys.is_empty() {
+                                    let before_len = batches.len();
+                                    batches.retain(|b| {
+                                        !hexgate_subscription::is_candidate_blacklisted(
+                                            &b.fingerprint,
+                                            "",
+                                            &b.url,
+                                            &blacklisted_fps,
+                                            &blacklisted_keys,
+                                        )
+                                    });
+                                    skipped += before_len.saturating_sub(batches.len());
+                                }
+                                let computed = (batches, multi, skipped);
                                 offline_plan_cache.insert(plan_key.clone(), computed.clone());
                                 computed
                             };
@@ -16676,6 +17046,19 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         } else {
                             "[]".to_owned()
                         };
+                        let failed_content_keys =
+                            hexgate_subscription::candidate_blacklist_content_keys(
+                                &routed_input.info_hash,
+                                &routed_input.download_url,
+                            );
+                        let failed_info_hash =
+                            failed_content_keys.first().cloned().unwrap_or_default();
+                        if should_blacklist {
+                            blacklisted_fps.insert(eff_failed_fp.clone());
+                            for k in &failed_content_keys {
+                                blacklisted_keys.insert(k.clone());
+                            }
+                        }
                         let _ = state
                             .store
                             .create_subscription_attempt(&SubscriptionAttemptRow {
@@ -16684,6 +17067,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 candidate_fingerprint: eff_failed_fp,
                                 units_json,
                                 delivery_method: attempt_channel.clone(),
+                                info_hash: failed_info_hash,
                                 owned_by_hexgate: true,
                                 target_storage_id: target_storage.to_owned(),
                                 status: "failed".into(),
@@ -26284,5 +26668,194 @@ mod tests {
         assert_eq!(st_det, StatusCode::OK, "det_res={det_res}");
         assert_eq!(det_res["subscription"]["wanted_items"].as_array().unwrap().len(), 2);
         assert_eq!(det_res["subscription"]["season_details"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cloud_share_selective_empty_list_dir_diff_falls_back_to_selected_file_names() {
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(MockShareDriver::with_options("115", false, true));
+        *drv.share_files.lock().unwrap() = Some(vec![VfsFile {
+            id: "fid_4k_movie".into(),
+            name: "OneBattleAfterAnother.2025.2160p.WEB-DL.H265.CHS.mkv".into(),
+            path: "/OneBattleAfterAnother.2025.2160p.WEB-DL.H265.CHS.mkv".into(),
+            size: 14_300_000_000,
+            is_dir: false,
+            ..Default::default()
+        }]);
+        state.drivers.register("115", drv);
+
+        let movie = test_media_row("movie", 99302, "OneBattleAfterAnother", 2025, "2025-09-26");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&movie, &[], "115")
+            .await
+            .unwrap();
+        state
+            .store
+            .put_user_preference(
+                "sub_delivery_order",
+                &sub_id.to_string(),
+                r#"["cloud_share"]"#,
+            )
+            .await
+            .unwrap();
+
+        let cand = CandidateInput {
+            fingerprint: "fp-4k-empty-diff-fallback".into(),
+            source_kind: "cloud_share".into(),
+            provider: "pansou".into(),
+            tmdb_id: 99302,
+            title: "OneBattleAfterAnother.2025.2160p.WEB-DL.H265.CHS.mkv".into(),
+            download_url: "https://115cdn.com/s/sw337c3435t?password=abcd".into(),
+            receive_code: "abcd".into(),
+            size_bytes: 14_300_000_000,
+            ..Default::default()
+        };
+
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            99302,
+            &[cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.delivered_count, 1, "out={out:?}");
+
+        let jobs = state.store.list_media_pipeline_jobs(10).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert!(
+            job.snapshot_id > 0,
+            "selective cloud_share transfer must fall back to selected_file_names instead of snapshot_id=0"
+        );
+        assert_eq!(job.status, "pending");
+        assert!(job.error_code.is_empty());
+
+        let snap = state
+            .store
+            .get_share_transfer_snapshot(job.snapshot_id)
+            .await
+            .unwrap()
+            .expect("snapshot row must exist");
+        let top_level: Vec<String> = serde_json::from_str(&snap.top_level_json).unwrap();
+        assert_eq!(
+            top_level,
+            vec!["OneBattleAfterAnother.2025.2160p.WEB-DL.H265.CHS.mkv"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_offline_10008_stale_wp_path_deletes_history_without_files_and_resubmits() {
+        use hexgate_p115::ApiEndpoints;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, state, _app, _tok) = setup().await;
+        let del_bodies: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let add_bodies: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let add_calls = Arc::new(AtomicUsize::new(0));
+
+        let del_ref = del_bodies.clone();
+        let add_ref = add_bodies.clone();
+        let add_cnt = add_calls.clone();
+
+        let router = axum::Router::new()
+            .route(
+                "/offline/space",
+                get(|| async { r#"{"state":true,"sign":"sig1","time":1767060000}"# }),
+            )
+            .route(
+                "/offline/list",
+                post(|| async {
+                    r#"{"state":true,"page":1,"page_count":1,"page_row":30,"count":1,"tasks":[{"info_hash":"329b03f5d44606b65e6b9228bf3a3e1345706150","name":"Show.S01E19.mkv","size":1024,"url":"magnet:?xt=urn:btih:329b03f5d44606b65e6b9228bf3a3e1345706150","status":2,"percentDone":100.0,"file_id":"fid_old","wp_path_id":"9999","add_time":1700000000}]}"#
+                }),
+            )
+            .route(
+                "/offline/del",
+                post(move |body: String| {
+                    let del_ref = del_ref.clone();
+                    async move {
+                        del_ref.lock().unwrap().push(body);
+                        r#"{"state":true}"#
+                    }
+                }),
+            )
+            .route(
+                "/offline/add_single",
+                post(move |body: String| {
+                    let add_ref = add_ref.clone();
+                    let add_cnt = add_cnt.clone();
+                    async move {
+                        add_ref.lock().unwrap().push(body);
+                        let n = add_cnt.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            r#"{"state":false,"errcode":10008,"error_msg":"任务已存在"}"#
+                        } else {
+                            r#"{"state":true,"info_hash":"329b03f5d44606b65e6b9228bf3a3e1345706150"}"#
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "115-main".into(),
+                enabled: true,
+                cookie: "UID=123456_A1_1; CID=cid1; SEID=seid1".into(),
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let drv = state.pool115.driver_by_name("115-main").unwrap();
+        drv.client().set_api_endpoints(ApiEndpoints {
+            offline_space: format!("{base}/offline/space"),
+            offline_list: format!("{base}/offline/list"),
+            offline_del: format!("{base}/offline/del"),
+            offline_add_single: format!("{base}/offline/add_single"),
+            offline_add_batch: format!("{base}/offline/add_single"),
+            ..ApiEndpoints::default()
+        });
+
+        let magnet = "magnet:?xt=urn:btih:329b03f5d44606b65e6b9228bf3a3e1345706150";
+        let hashes = submit_cloud_offline_batch_idempotent(
+            &state,
+            "115-main",
+            &[magnet.to_owned()],
+            "8888",
+        )
+        .await
+        .unwrap();
+        srv.abort();
+
+        assert_eq!(hashes, vec!["329b03f5d44606b65e6b9228bf3a3e1345706150"]);
+        let dels = del_bodies.lock().unwrap().clone();
+        assert_eq!(dels.len(), 1, "stale 10008 task must be deleted once: {dels:?}");
+        assert!(
+            dels[0].contains("flag=0"),
+            "offline_delete MUST strictly use flag=0 (never delete user cloud files): {}",
+            dels[0]
+        );
+        assert!(
+            !dels[0].contains("flag=1"),
+            "offline_delete must NEVER pass flag=1: {}",
+            dels[0]
+        );
+        let adds = add_bodies.lock().unwrap().clone();
+        assert_eq!(adds.len(), 2, "must resubmit after clearing stale 10008 history");
+        assert!(
+            adds[1].contains("wp_path_id=8888"),
+            "resubmitted task must target current inbox dir_id 8888: {}",
+            adds[1]
+        );
     }
 }

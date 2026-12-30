@@ -1981,9 +1981,9 @@ impl SubscriptionEngine {
             };
 
         let all_wanted = self.store.list_wanted_items(subscription_id).await?;
-        let blacklisted = self
+        let (blacklisted_fps, blacklisted_keys) = self
             .store
-            .list_blacklisted_fingerprints(subscription_id)
+            .list_blacklisted_keys_for_subscription(subscription_id)
             .await?;
         let import_lead = estimate_import_lead_time(&all_wanted);
 
@@ -2076,7 +2076,13 @@ impl SubscriptionEngine {
         let mut share_skip_cache: HashMap<String, HashSet<String>> = HashMap::new();
         let mut evaluated: Vec<EvalCand> = Vec::new();
         for c in candidates {
-            if blacklisted.contains(&c.fingerprint) {
+            if crate::orchestrator::is_candidate_blacklisted(
+                &c.fingerprint,
+                &c.info_hash,
+                &c.download_url,
+                &blacklisted_fps,
+                &blacklisted_keys,
+            ) {
                 continue;
             }
             let source_rank = if !allowed_source_ids.is_empty() {
@@ -4896,5 +4902,251 @@ mod tests {
         prioritize_subscriptions_by_watch_activity(&mut subs, &tmdb_map, &activity, now_unix);
         let ordered_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
         assert_eq!(ordered_ids, vec![3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn bug4_cross_source_blacklist_blocks_same_info_hash_and_share_code_across_fingerprints() {
+        use hexgate_db::SubscriptionAttemptRow;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 240411,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "葬送的芙莉莲".into(),
+                original_title: "Sousou no Frieren".into(),
+                year: 2023,
+                status: "Returning Series".into(),
+                release_date: "2023-09-29".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_media_seasons(
+                media_id,
+                &[MediaSeasonRow {
+                    media_item_id: media_id,
+                    season_number: 1,
+                    episode_count: 28,
+                    air_date: "2023-09-29".into(),
+                    name: "Season 1".into(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 19,
+                in_scope: true,
+                air_date: "2024-01-19".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // 1) anime-dmhy attempt blacklisted by info_hash
+        store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-dmhy-1".into(),
+                units_json: "[1]".into(),
+                delivery_method: "cloud_offline".into(),
+                info_hash: "3e6fec7c92717463176ad3274a01d525d1b9e567".into(),
+                status: "failed".into(),
+                blacklisted: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // 2) anime-dmhy attempt blacklisted with only offline_task_id populated
+        store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-dmhy-2".into(),
+                units_json: "[1]".into(),
+                delivery_method: "cloud_offline".into(),
+                info_hash: String::new(),
+                offline_task_id: "528e29d46a3779d5e7982492d42ccc06f0f68315".into(),
+                status: "failed".into(),
+                blacklisted: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // 3) Regular cloud_share attempt blacklisted with share code
+        store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-share-a".into(),
+                units_json: "[1]".into(),
+                delivery_method: "cloud_share".into(),
+                info_hash: "share:swdeadbeef".into(),
+                status: "failed".into(),
+                blacklisted: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // 4) Per-unit pinned_share blacklist must NOT block sibling episodes via share code
+        store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-pinned-unit-1".into(),
+                units_json: "[99]".into(),
+                delivery_method: "pinned_share".into(),
+                info_hash: "share:swpinned99".into(),
+                status: "failed".into(),
+                blacklisted: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let eval = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_id,
+                &[
+                    // Duplicate BT hash from anime-mikan (different fingerprint, uppercase info_hash)
+                    CandidateInput {
+                        fingerprint: "fp-mikan-1".into(),
+                        source_kind: "bt".into(),
+                        source_instance_id: "anime-mikan".into(),
+                        title: "[LoliHouse] 葬送的芙莉莲 Sousou no Frieren - 19 [WebRip 1080p HEVC-10bit AAC][CHS]".into(),
+                        download_url: "magnet:?xt=urn:btih:3e6fec7c92717463176ad3274a01d525d1b9e567".into(),
+                        info_hash: "3E6FEC7C92717463176AD3274A01D525D1B9E567".into(),
+                        size_bytes: 500_000_000,
+                        ..Default::default()
+                    },
+                    // Duplicate BT hash from anime-mikan matching offline_task_id via magnet URL only
+                    CandidateInput {
+                        fingerprint: "fp-mikan-2".into(),
+                        source_kind: "bt".into(),
+                        source_instance_id: "anime-mikan".into(),
+                        title: "[ANi] 葬送的芙莉莲 Sousou no Frieren - 19 [1080P][Baha][WEB-DL][CHS]".into(),
+                        download_url: "magnet:?xt=urn:btih:528e29d46a3779d5e7982492d42ccc06f0f68315".into(),
+                        info_hash: String::new(),
+                        size_bytes: 480_000_000,
+                        ..Default::default()
+                    },
+                    // Duplicate 115 share from another source
+                    CandidateInput {
+                        fingerprint: "fp-share-b".into(),
+                        source_kind: "cloud_share".into(),
+                        source_instance_id: "share-src-b".into(),
+                        title: "葬送的芙莉莲 Sousou no Frieren S01E19 1080p WEB-DL CHS.mkv".into(),
+                        download_url: "https://115cdn.com/s/swdeadbeef?password=1234".into(),
+                        receive_code: "1234".into(),
+                        size_bytes: 600_000_000,
+                        ..Default::default()
+                    },
+                    // Sibling unit on pinned_share must remain eligible
+                    CandidateInput {
+                        fingerprint: "fp-pinned-unit-2".into(),
+                        source_kind: "cloud_share".into(),
+                        source_instance_id: "share-pinned".into(),
+                        title: "葬送的芙莉莲 Sousou no Frieren S01E19 1080p WEB-DL CHS.mkv".into(),
+                        download_url: "https://115cdn.com/s/swpinned99?password=1111".into(),
+                        receive_code: "1111".into(),
+                        size_bytes: 620_000_000,
+                        ..Default::default()
+                    },
+                    // Fresh unrelated BT candidate must remain eligible
+                    CandidateInput {
+                        fingerprint: "fp-mikan-fresh".into(),
+                        source_kind: "bt".into(),
+                        source_instance_id: "anime-mikan".into(),
+                        title: "[SubGroup] 葬送的芙莉莲 Sousou no Frieren - 19 [1080p WEB-DL CHS]".into(),
+                        download_url: "magnet:?xt=urn:btih:9999888877776666555544443333222211110000".into(),
+                        info_hash: "9999888877776666555544443333222211110000".into(),
+                        size_bytes: 510_000_000,
+                        ..Default::default()
+                    },
+                ],
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(eval.dispatch_count, 1);
+        let d = &eval.decisions[0];
+        let mut chosen_fps = Vec::new();
+        if let Some(ref sel) = d.selected_candidate {
+            chosen_fps.push(sel.input.fingerprint.as_str());
+        }
+        for fb in &d.fallback_candidates {
+            chosen_fps.push(fb.input.fingerprint.as_str());
+        }
+        assert!(
+            !chosen_fps.contains(&"fp-mikan-1"),
+            "cross-source duplicate info_hash must be blocked: {chosen_fps:?}"
+        );
+        assert!(
+            !chosen_fps.contains(&"fp-mikan-2"),
+            "cross-source magnet matching offline_task_id must be blocked: {chosen_fps:?}"
+        );
+        assert!(
+            !chosen_fps.contains(&"fp-share-b"),
+            "cross-source duplicate 115 share_code must be blocked: {chosen_fps:?}"
+        );
+        assert!(
+            chosen_fps.contains(&"fp-pinned-unit-2"),
+            "pinned_share per-unit blacklist must NOT block sibling episodes: {chosen_fps:?}"
+        );
+        assert!(
+            chosen_fps.contains(&"fp-mikan-fresh"),
+            "fresh unrelated candidate must remain eligible: {chosen_fps:?}"
+        );
     }
 }
