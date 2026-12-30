@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
@@ -43,10 +43,10 @@ use hexgate_sources::{
     AnimeRssConfig, AnimeRssSource, AnimeSite, Dian115Config, Dian115Source, PanSouConfig,
     PanSouSource, PtSource, PtSourceConfig, QBittorrentClient, ResourceSource, TransmissionClient,
 };
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -189,31 +189,58 @@ pub fn routes() -> Router<AppState> {
             get(get_plugin_form_options).post(post_plugin_form_options),
         )
         // Ephemeral connectivity tests
-        .route("/api/plugins/instances/test", post(test_plugin_instance_generic))
-        .route("/api/plugins/{id}/instances/test", post(test_plugin_instance_typed))
+        .route(
+            "/api/plugins/instances/test",
+            post(test_plugin_instance_generic),
+        )
+        .route(
+            "/api/plugins/{id}/instances/test",
+            post(test_plugin_instance_typed),
+        )
         // Instance CRUD & secrets
         .route("/api/plugins/{id}/instances", post(create_plugin_instance))
         .route(
             "/api/plugins/{id}/instances/{instance_id}",
             put(update_plugin_instance).delete(delete_plugin_instance),
         )
-        .route("/api/plugins/{id}/secrets/{key}", get(get_plugin_secret_status))
+        .route(
+            "/api/plugins/{id}/secrets/{key}",
+            get(get_plugin_secret_status),
+        )
         // Universal auth flows (plugin-scoped + generic)
-        .route("/api/plugins/auth/{flow}/start", post(auth_flow_start_generic))
-        .route("/api/plugins/auth/{flow}/status", get(auth_flow_status_generic))
-        .route("/api/plugins/{id}/auth/{flow}/start", post(auth_flow_start_typed))
-        .route("/api/plugins/{id}/auth/{flow}/status", get(auth_flow_status_typed))
+        .route(
+            "/api/plugins/auth/{flow}/start",
+            post(auth_flow_start_generic),
+        )
+        .route(
+            "/api/plugins/auth/{flow}/status",
+            get(auth_flow_status_generic),
+        )
+        .route(
+            "/api/plugins/{id}/auth/{flow}/start",
+            post(auth_flow_start_typed),
+        )
+        .route(
+            "/api/plugins/{id}/auth/{flow}/status",
+            get(auth_flow_status_typed),
+        )
         // OAuth2 PKCE start & redirect callback token exchange
         .route("/api/plugins/oauth/start", post(oauth_start_generic))
         .route("/api/plugins/{id}/oauth/start", post(oauth_start_typed))
         .route("/api/plugins/oauth/callback", get(oauth_callback_generic))
-        .route("/api/plugins/{id}/oauth/callback", get(oauth_callback_typed))
+        .route(
+            "/api/plugins/{id}/oauth/callback",
+            get(oauth_callback_typed),
+        )
         .route(
             "/api/plugins/{id}/oauth/callback/{session_id}",
             get(oauth_callback_with_session),
         )
         // Plugin & instance action dispatch (115 coplay_*/QR, Dian115, PT, TG FTS5, cloud drivers)
-        .route("/api/plugins/{id}/actions/{action}", post(plugin_action_typed))
+        .route(
+            "/api/plugins/{id}/actions/{action}",
+            post(plugin_action_typed),
+        )
         .route(
             "/api/plugins/instances/{instance_id}/actions/{action}",
             post(instance_action_generic),
@@ -233,13 +260,19 @@ pub fn routes() -> Router<AppState> {
         )
         // Hot-installable UDS Plugin Packages & Sandbox UI assets / bridge endpoints
         .route("/api/plugins/packages", get(list_plugin_packages))
-        .route("/api/plugins/packages/inspect-url", post(inspect_package_url))
+        .route(
+            "/api/plugins/packages/inspect-url",
+            post(inspect_package_url),
+        )
         .route(
             "/api/plugins/packages/install/upload",
             post(install_package_upload)
                 .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
-        .route("/api/plugins/packages/install/url", post(install_package_url))
+        .route(
+            "/api/plugins/packages/install/url",
+            post(install_package_url),
+        )
         .route(
             "/api/plugins/packages/{id}/install",
             post(install_builtin_package),
@@ -252,10 +285,7 @@ pub fn routes() -> Router<AppState> {
             "/api/plugins/packages/{id}/check-update",
             post(check_package_update),
         )
-        .route(
-            "/api/plugins/packages/{id}/upgrade",
-            post(upgrade_package),
-        )
+        .route("/api/plugins/packages/{id}/upgrade", post(upgrade_package))
         .route("/api/plugins/packages/{id}", delete(uninstall_package))
         .route(
             "/api/plugins/ui-bridge",
@@ -263,7 +293,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/plugins/{id}/ui-ticket", post(issue_ui_ticket))
         .route("/api/plugins/{id}/ui-assets", get(serve_ui_asset_root))
-        .route("/api/plugins/{id}/ui-assets/{*filepath}", get(serve_ui_asset))
+        .route(
+            "/api/plugins/{id}/ui-assets/{*filepath}",
+            get(serve_ui_asset),
+        )
         .route(
             "/third-party-tools/plugin/{id}",
             get(serve_third_party_plugin_asset_root),
@@ -411,7 +444,10 @@ fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
         .get("auth_flows")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let actions = manifest.get("actions").cloned().unwrap_or_else(|| json!([]));
+    let actions = manifest
+        .get("actions")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let flat_fields = manifest
         .pointer("/config_schema/fields")
         .cloned()
@@ -484,7 +520,8 @@ fn wrap_external_plugin_descriptor(
     if let Some(obj) = manifest.as_object_mut() {
         obj.entry("id").or_insert_with(|| json!(id));
         obj.entry("name").or_insert_with(|| json!(display_name));
-        obj.entry("display_name").or_insert_with(|| json!(display_name));
+        obj.entry("display_name")
+            .or_insert_with(|| json!(display_name));
         obj.entry("category").or_insert_with(|| json!(category));
         obj.entry("kind").or_insert_with(|| json!(category));
         obj.entry("api_version").or_insert_with(|| json!("vfs.v1"));
@@ -500,7 +537,10 @@ fn wrap_external_plugin_descriptor(
         .get("auth_flows")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let actions = manifest.get("actions").cloned().unwrap_or_else(|| json!([]));
+    let actions = manifest
+        .get("actions")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let flat_fields = manifest
         .pointer("/config_schema/fields")
         .cloned()
@@ -1522,10 +1562,12 @@ async fn list_plugins(
                 let id = p.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                 let source = p.get("source").and_then(Value::as_str).unwrap_or("builtin");
                 let has_ext = source == "external" || source == "override";
-                let ext_running = has_ext.then(|| p.get("running").and_then(Value::as_bool).unwrap_or(false));
+                let ext_running =
+                    has_ext.then(|| p.get("running").and_then(Value::as_bool).unwrap_or(false));
                 apply_embedded_descriptor_state(&mut p, &raw_cfg, has_ext, ext_running);
                 let is_installed = p.get("installed").and_then(Value::as_bool).unwrap_or(false);
-                if !q.include_uninstalled && !is_installed && !existing_instance_types.contains(&id) {
+                if !q.include_uninstalled && !is_installed && !existing_instance_types.contains(&id)
+                {
                     return None;
                 }
             }
@@ -1684,8 +1726,10 @@ async fn auto_fill_pt_rss_for_instance(state: &AppState, instance_id: &str, forc
         }
         let cur_auto = extra_str(slot, "auto_rss_url");
         if !auto_rss.is_empty() && cur_auto != auto_rss {
-            slot.extra
-                .insert("auto_rss_url".into(), serde_yaml_ng::Value::String(auto_rss));
+            slot.extra.insert(
+                "auto_rss_url".into(),
+                serde_yaml_ng::Value::String(auto_rss),
+            );
             changed = true;
         }
     }
@@ -1824,11 +1868,16 @@ async fn update_plugin_instance(
         let new_auto = extra_str(&inst, "auto_rss_url");
         if new_auto.is_empty()
             && !old_auto.is_empty()
-            && slot.base_url.trim().eq_ignore_ascii_case(inst.base_url.trim())
+            && slot
+                .base_url
+                .trim()
+                .eq_ignore_ascii_case(inst.base_url.trim())
             && effective_pk == old_pk
         {
-            inst.extra
-                .insert("auto_rss_url".into(), serde_yaml_ng::Value::String(old_auto));
+            inst.extra.insert(
+                "auto_rss_url".into(),
+                serde_yaml_ng::Value::String(old_auto),
+            );
         }
     }
     let updated_type = inst.plugin_type.clone();
@@ -2037,13 +2086,10 @@ async fn get_plugin_secret_status(
     let cfg = state.config.read();
     let iid = q.instance_id.trim();
     let matched_inst: Option<&PluginInstanceConfig> = if !iid.is_empty() {
-        cfg.plugins
-            .instances
-            .iter()
-            .find(|i| {
-                (normalize_plugin_type(&i.plugin_type) == norm || i.id == iid)
-                    && (i.id.eq_ignore_ascii_case(iid) || i.name.eq_ignore_ascii_case(iid))
-            })
+        cfg.plugins.instances.iter().find(|i| {
+            (normalize_plugin_type(&i.plugin_type) == norm || i.id == iid)
+                && (i.id.eq_ignore_ascii_case(iid) || i.name.eq_ignore_ascii_case(iid))
+        })
     } else {
         let mut by_type: Vec<&PluginInstanceConfig> = cfg
             .plugins
@@ -2356,9 +2402,8 @@ fn extra_bool(inst: &PluginInstanceConfig, key: &str, default: bool) -> bool {
         .get(key)
         .and_then(|v| {
             v.as_bool().or_else(|| {
-                v.as_str().map(|s| {
-                    matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-                })
+                v.as_str()
+                    .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
             })
         })
         .unwrap_or(default)
@@ -2444,8 +2489,17 @@ fn json_nested_opt_bool(raw: &Value, key: &str) -> Option<bool> {
     unwrapped
         .get(key)
         .or_else(|| raw.get(key))
-        .or_else(|| unwrapped.get("extra").and_then(Value::as_object).and_then(|e| e.get(key)))
-        .or_else(|| raw.get("extra").and_then(Value::as_object).and_then(|e| e.get(key)))
+        .or_else(|| {
+            unwrapped
+                .get("extra")
+                .and_then(Value::as_object)
+                .and_then(|e| e.get(key))
+        })
+        .or_else(|| {
+            raw.get("extra")
+                .and_then(Value::as_object)
+                .and_then(|e| e.get(key))
+        })
         .and_then(json_value_as_opt_bool)
 }
 
@@ -2591,7 +2645,11 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
     let state_dir = state.data_dir().join("plugins").join("state");
     let raw_kind = inst.plugin_type.trim().to_ascii_lowercase();
     PtSourceConfig {
-        id: if inst.id.is_empty() { "pt".into() } else { inst.id.clone() },
+        id: if inst.id.is_empty() {
+            "pt".into()
+        } else {
+            inst.id.clone()
+        },
         site_id: {
             let s = extra_str(inst, "site_id");
             if !s.is_empty() { s } else { inst.id.clone() }
@@ -2624,7 +2682,10 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
     }
 }
 
-fn build_pt_source(state: &AppState, inst: &PluginInstanceConfig) -> hexgate_core::Result<PtSource> {
+fn build_pt_source(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+) -> hexgate_core::Result<PtSource> {
     let mut cfg = build_pt_cfg(state, inst);
     if let Some((resolved_id, custom_pkg, custom_settings)) =
         state.resolve_custom_pt_adapter_for_instance(inst)?
@@ -2699,9 +2760,7 @@ fn json_nested_i32(raw: &Value, key: &str) -> i32 {
                 .or_else(|| v.as_u64().and_then(|n| i32::try_from(n).ok()))
                 .or_else(|| {
                     v.as_f64()
-                        .filter(|f| {
-                            f.is_finite() && *f >= i32::MIN as f64 && *f <= i32::MAX as f64
-                        })
+                        .filter(|f| f.is_finite() && *f >= i32::MIN as f64 && *f <= i32::MAX as f64)
                         .map(|f| f as i32)
                 })
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
@@ -2730,7 +2789,8 @@ fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, Str
     if need_api_hash
         || need_token
         || (api_id <= 0 && !instance_id.is_empty())
-        || (proxy_url.is_empty() && (!instance_id.is_empty() || (use_proxy.is_none() && api_id > 0)))
+        || (proxy_url.is_empty()
+            && (!instance_id.is_empty() || (use_proxy.is_none() && api_id > 0)))
     {
         let tg_instances: Vec<&PluginInstanceConfig> = cfg
             .plugins
@@ -2828,7 +2888,10 @@ fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, Str
 
 /// Merge masked secrets (`"********"` / `"••••••••"`) from an existing saved instance so testing a
 /// saved instance from the frontend form works seamlessly.
-fn hydrate_masked_instance(state: &AppState, mut inst: PluginInstanceConfig) -> PluginInstanceConfig {
+fn hydrate_masked_instance(
+    state: &AppState,
+    mut inst: PluginInstanceConfig,
+) -> PluginInstanceConfig {
     if inst.id.trim().is_empty() {
         return inst;
     }
@@ -2865,7 +2928,12 @@ async fn test_plugin_instance_generic(
     let payload = raw.get("instance").cloned().unwrap_or(raw);
     let inst: PluginInstanceConfig = match serde_json::from_value(payload) {
         Ok(i) => i,
-        Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("invalid instance payload: {e}")),
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid instance payload: {e}"),
+            );
+        }
     };
     run_instance_connectivity_test(state, &plugin_hint, inst).await
 }
@@ -2879,7 +2947,12 @@ async fn test_plugin_instance_typed(
     let payload = raw.get("instance").cloned().unwrap_or(raw);
     let inst: PluginInstanceConfig = match serde_json::from_value(payload) {
         Ok(i) => i,
-        Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("invalid instance payload: {e}")),
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid instance payload: {e}"),
+            );
+        }
     };
     run_instance_connectivity_test(state, &plugin_id, inst).await
 }
@@ -2909,24 +2982,22 @@ async fn run_instance_connectivity_test(
             .get_running_plugin(&kind)
             .map(|s| s.manifest)
             .or_else(|| find_builtin_manifest(&kind));
-        let ext_res: Result<(String, Value, usize), String> = match client
-            .upsert_instance(&test_id, &cfg_json)
-            .await
-        {
-            Ok(()) => {
-                let test_out = match client.test_instance(&test_id).await {
-                    Ok(()) => Ok((
-                        format!("外置插件 {kind} 连通成功"),
-                        json!({ "external": true }),
-                        0usize,
-                    )),
-                    Err(e) => Err(e.to_string()),
-                };
-                let _ = client.delete_instance(&test_id).await;
-                test_out
-            }
-            Err(e) => Err(e.to_string()),
-        };
+        let ext_res: Result<(String, Value, usize), String> =
+            match client.upsert_instance(&test_id, &cfg_json).await {
+                Ok(()) => {
+                    let test_out = match client.test_instance(&test_id).await {
+                        Ok(()) => Ok((
+                            format!("外置插件 {kind} 连通成功"),
+                            json!({ "external": true }),
+                            0usize,
+                        )),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = client.delete_instance(&test_id).await;
+                    test_out
+                }
+                Err(e) => Err(e.to_string()),
+            };
         let latency_ms = started.elapsed().as_millis() as i64;
         return match ext_res {
             Ok((message, details, root_entries)) => api_ok(json!({
@@ -2975,7 +3046,10 @@ async fn run_instance_connectivity_test(
                     Ok(client) => match client.get_user().await {
                         Ok(u) => match client.list_page("0", 0, 100, true, None).await {
                             Ok((entries, total)) => Ok((
-                                format!("115 Cookie 验证成功: {}（根目录 {} 项）", u.user_name, total),
+                                format!(
+                                    "115 Cookie 验证成功: {}（根目录 {} 项）",
+                                    u.user_name, total
+                                ),
                                 json!({ "user": u, "root_entries": entries.len(), "total": total }),
                                 entries.len(),
                             )),
@@ -3285,13 +3359,20 @@ async fn run_instance_connectivity_test(
                     &inst.username,
                     &inst.password,
                 )
-                .with_defaults(extra_str(&inst, "default_save_path"), effective_insecure_tls)
+                .with_defaults(
+                    extra_str(&inst, "default_save_path"),
+                    effective_insecure_tls,
+                )
                 .with_proxy(proxy.as_deref());
                 dl.get_version_and_free_space()
                     .await
                     .and_then(|st| {
                         if st.ok {
-                            Ok((format!("Transmission {} 连通成功", st.version), json!(st), 0))
+                            Ok((
+                                format!("Transmission {} 连通成功", st.version),
+                                json!(st),
+                                0,
+                            ))
                         } else {
                             Err(hexgate_core::HexError::upstream(st.message))
                         }
@@ -3437,11 +3518,12 @@ fn parse_cookie_qr_start_opts(params: &Value) -> (bool, String) {
         .or_else(|| params.get("auto_complete"))
         .and_then(|v| {
             v.as_bool().or_else(|| {
-                v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" => Some(true),
-                    "false" | "0" | "no" => Some(false),
-                    _ => None,
-                })
+                v.as_str()
+                    .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => Some(true),
+                        "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    })
             })
         })
         .unwrap_or(true);
@@ -3772,10 +3854,7 @@ async fn start_auth_flow_impl(
             }
         }
         "cloud189" => {
-            if !flow_low.is_empty()
-                && flow_low != CLOUD189_AUTH_FLOW_ID
-                && flow_low != "pc_qr"
-            {
+            if !flow_low.is_empty() && flow_low != CLOUD189_AUTH_FLOW_ID && flow_low != "pc_qr" {
                 return api_err(
                     StatusCode::BAD_REQUEST,
                     format!("unsupported cloud189 auth flow: {flow}"),
@@ -3925,8 +4004,7 @@ async fn poll_auth_flow_impl(
                             manifest.as_ref(),
                         )
                         .await
-                        && let Some(res_obj) =
-                            val.get_mut("result").and_then(Value::as_object_mut)
+                        && let Some(res_obj) = val.get_mut("result").and_then(Value::as_object_mut)
                     {
                         res_obj.insert("persisted".into(), json!(true));
                     }
@@ -3955,7 +4033,11 @@ async fn poll_auth_flow_impl(
             .or_else(|| cb.get("error_description"))
             .or_else(|| cb.get("error"))
             .and_then(Value::as_str)
-            .unwrap_or(if ok { "OAuth 授权已完成" } else { "OAuth 授权失败" })
+            .unwrap_or(if ok {
+                "OAuth 授权已完成"
+            } else {
+                "OAuth 授权失败"
+            })
             .to_owned();
         return api_ok(json!({
             "session_id": sid,
@@ -3982,7 +4064,10 @@ async fn poll_auth_flow_impl(
             if flow_low.contains("open") || flow_low.contains("pkce") {
                 prune_expired_open115_auth_sessions();
                 let Some(entry) = OPEN115_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
-                    return api_err(StatusCode::NOT_FOUND, "open115 qr session not found or expired");
+                    return api_err(
+                        StatusCode::NOT_FOUND,
+                        "open115 qr session not found or expired",
+                    );
                 };
                 let client = state.open_anon_client().with_client_id(&entry.client_id);
                 // Match Go `drivers/115/actions.go` & `/api/115open/qrcode/status`: poll PKCE
@@ -4065,7 +4150,8 @@ async fn poll_auth_flow_impl(
                         }
                         if st.is_allowed() {
                             let meta = COOKIE_QR_META.get(sid).map(|e| e.value().clone());
-                            let auto_complete = meta.as_ref().map(|m| m.auto_complete).unwrap_or(true);
+                            let auto_complete =
+                                meta.as_ref().map(|m| m.auto_complete).unwrap_or(true);
                             if !auto_complete {
                                 return api_ok(json!({
                                     "session_id": sid,
@@ -4127,11 +4213,17 @@ async fn poll_auth_flow_impl(
         }
         "guangyapan" => {
             let Some(entry) = GUANGYA_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
-                return api_err(StatusCode::NOT_FOUND, "guangyapan auth session not found or expired");
+                return api_err(
+                    StatusCode::NOT_FOUND,
+                    "guangyapan auth session not found or expired",
+                );
             };
             if entry.created_at.elapsed() > PLUGIN_AUTH_SESSION_TTL {
                 GUANGYA_AUTH_SESSIONS.remove(sid);
-                return api_err(StatusCode::NOT_FOUND, "guangyapan auth session not found or expired");
+                return api_err(
+                    StatusCode::NOT_FOUND,
+                    "guangyapan auth session not found or expired",
+                );
             }
             let drv = GuangyaDriver::new_with_config(entry.cfg);
             match drv.poll_device_auth(&entry.code.device_code).await {
@@ -4150,11 +4242,17 @@ async fn poll_auth_flow_impl(
         }
         "cloud189" => {
             let Some(entry) = CLOUD189_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
-                return api_err(StatusCode::NOT_FOUND, "cloud189 qr session not found or expired");
+                return api_err(
+                    StatusCode::NOT_FOUND,
+                    "cloud189 qr session not found or expired",
+                );
             };
             if entry.created_at.elapsed() > PLUGIN_AUTH_SESSION_TTL {
                 CLOUD189_AUTH_SESSIONS.remove(sid);
-                return api_err(StatusCode::NOT_FOUND, "cloud189 qr session not found or expired");
+                return api_err(
+                    StatusCode::NOT_FOUND,
+                    "cloud189 qr session not found or expired",
+                );
             }
             let drv = Cloud189Driver::new_with_config(entry.cfg);
             match drv.poll_qr_login(&entry.session).await {
@@ -4174,11 +4272,17 @@ async fn poll_auth_flow_impl(
         }
         "alipan" => {
             let Some(entry) = ALIPAN_AUTH_SESSIONS.get(sid).map(|e| e.value().clone()) else {
-                return api_err(StatusCode::NOT_FOUND, "alipan qr session not found or expired");
+                return api_err(
+                    StatusCode::NOT_FOUND,
+                    "alipan qr session not found or expired",
+                );
             };
             if entry.created_at.elapsed() > PLUGIN_AUTH_SESSION_TTL {
                 ALIPAN_AUTH_SESSIONS.remove(sid);
-                return api_err(StatusCode::NOT_FOUND, "alipan qr session not found or expired");
+                return api_err(
+                    StatusCode::NOT_FOUND,
+                    "alipan qr session not found or expired",
+                );
             }
             let drv = AlipanDriver::new_with_config(entry.cfg);
             match drv.poll_qr_login(&entry.session).await {
@@ -4417,7 +4521,9 @@ fn build_provider_authorize_url(
                 "{base}/api/logbox/oauth2/authorize?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
             ))
         }
-        other => Err(format!("plugin {other} does not support OAuth2 authorization")),
+        other => Err(format!(
+            "plugin {other} does not support OAuth2 authorization"
+        )),
     }
 }
 
@@ -4464,7 +4570,9 @@ fn default_provider_token_url(plugin_id: &str, base_url_override: &str) -> Resul
             };
             Ok(format!("{base}/api/oauth2/accessToken.do"))
         }
-        other => Err(format!("no OAuth2 token endpoint defined for plugin {other}")),
+        other => Err(format!(
+            "no OAuth2 token endpoint defined for plugin {other}"
+        )),
     }
 }
 
@@ -4481,7 +4589,10 @@ async fn oauth_start_generic(
     ]);
     let plugin_id = normalize_plugin_type(&plugin_hint);
     if plugin_id.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "plugin_id is required for OAuth start");
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "plugin_id is required for OAuth start",
+        );
     }
     start_plugin_oauth_impl(state, plugin_id, raw).await
 }
@@ -4808,10 +4919,7 @@ async fn exchange_oauth_authorization_code(
         &inst_secret,
         &open_secret,
     ]);
-    let base_url = first_non_empty(&[
-        meta.map(|m| m.base_url.as_str()).unwrap_or(""),
-        &inst_base,
-    ]);
+    let base_url = first_non_empty(&[meta.map(|m| m.base_url.as_str()).unwrap_or(""), &inst_base]);
     let token_url = {
         let explicit = first_non_empty(&[
             meta.map(|m| m.token_url.as_str()).unwrap_or(""),
@@ -4824,8 +4932,7 @@ async fn exchange_oauth_authorization_code(
         }
     };
 
-    let oauth_http =
-        build_oauth_token_exchange_client(&token_url, inst, &cfg.system.proxy)?;
+    let oauth_http = build_oauth_token_exchange_client(&token_url, inst, &cfg.system.proxy)?;
     let use_json_body = matches!(pending.plugin_id.as_str(), "alipan" | "guangyapan");
     let req_builder = oauth_http.post(&token_url);
     let resp = if use_json_body {
@@ -4883,7 +4990,10 @@ async fn exchange_oauth_authorization_code(
             .or_else(|| parsed.get("error"))
             .and_then(Value::as_str)
             .unwrap_or("upstream OAuth token endpoint returned error");
-        return Err(format!("OAuth 换取令牌失败 (HTTP {}): {err_msg}", status.as_u16()));
+        return Err(format!(
+            "OAuth 换取令牌失败 (HTTP {}): {err_msg}",
+            status.as_u16()
+        ));
     }
 
     let data = parsed
@@ -4932,7 +5042,13 @@ async fn exchange_oauth_authorization_code(
                         .map(|dt| dt.timestamp())
                 })
         })
-        .unwrap_or_else(|| if expires_in > 0 { now_ts + expires_in } else { 0 });
+        .unwrap_or_else(|| {
+            if expires_in > 0 {
+                now_ts + expires_in
+            } else {
+                0
+            }
+        });
 
     let user_id = data
         .get("user_id")
@@ -5298,12 +5414,11 @@ async fn handle_external_uds_oauth_callback(
         ));
     }
 
-    let data = resp
-        .get("data")
-        .filter(|d| d.is_object())
-        .unwrap_or(&resp);
+    let data = resp.get("data").filter(|d| d.is_object()).unwrap_or(&resp);
     let inst_id = first_non_empty(&[
-        data.get("instance_id").and_then(Value::as_str).unwrap_or(""),
+        data.get("instance_id")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
         query_val(&raw_query, "instance_id"),
     ]);
     let auto_saved = if !inst_id.is_empty() {
@@ -6164,7 +6279,9 @@ fn parse_115_share_link_with_fallback(
             if !cand.is_empty() {
                 share_code = cand;
             }
-        } else if let Some(rest) = raw_trim.strip_prefix("s/").or_else(|| raw_trim.strip_prefix("S/"))
+        } else if let Some(rest) = raw_trim
+            .strip_prefix("s/")
+            .or_else(|| raw_trim.strip_prefix("S/"))
         {
             let cand = take_leading_alnum(rest);
             if !cand.is_empty() {
@@ -6231,7 +6348,10 @@ fn map_115_share_error_response(op: &str, err: HexError) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn resolve_p115_driver(state: &AppState, account_hint: Option<&str>) -> Option<std::sync::Arc<Driver115>> {
+fn resolve_p115_driver(
+    state: &AppState,
+    account_hint: Option<&str>,
+) -> Option<std::sync::Arc<Driver115>> {
     if let Some(hint) = account_hint.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(drv) = state.pool115.driver_by_name(hint) {
             return Some(drv);
@@ -6474,7 +6594,11 @@ async fn resolve_115_share_top_level(
     if !explicit_names.is_empty() {
         return explicit_names;
     }
-    let want: HashSet<&str> = requested_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let want: HashSet<&str> = requested_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut matched_ids: HashSet<&str> = HashSet::new();
     let mut root_matched: Vec<String> = Vec::new();
     for f in root_files {
@@ -6488,7 +6612,10 @@ async fn resolve_115_share_top_level(
     if matched_ids.len() == want.len() && !root_matched_clean.is_empty() {
         return root_matched_clean;
     }
-    if let Ok(all_entries) = drv.list_share_files_recursive(share_code, receive_code, 4).await {
+    if let Ok(all_entries) = drv
+        .list_share_files_recursive(share_code, receive_code, 4)
+        .await
+    {
         let found: Vec<String> = all_entries
             .into_iter()
             .filter(|e| want.contains(e.id.trim()))
@@ -6635,10 +6762,7 @@ async fn dispatch_p115_action(
             }
         }
         "share_list" => {
-            let link = params
-                .get("link")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let link = params.get("link").and_then(Value::as_str).unwrap_or("");
             let share_code_in = params
                 .get("share_code")
                 .and_then(Value::as_str)
@@ -6705,10 +6829,7 @@ async fn dispatch_p115_action(
             }
         }
         "share_transfer" => {
-            let link = params
-                .get("link")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let link = params.get("link").and_then(Value::as_str).unwrap_or("");
             let share_code_in = params
                 .get("share_code")
                 .and_then(Value::as_str)
@@ -6831,8 +6952,8 @@ async fn dispatch_p115_action(
                         .or_else(|| v.as_i64().map(|n| n.to_string()))
                 })
                 .unwrap_or_else(|| "0".to_owned());
-            let resolved_storage = resolve_p115_driver(state, account_hint)
-                .map(|d| d.account_name().to_owned());
+            let resolved_storage =
+                resolve_p115_driver(state, account_hint).map(|d| d.account_name().to_owned());
             let storage = resolved_storage
                 .as_deref()
                 .or(account_hint)
@@ -7029,9 +7150,7 @@ async fn plugin_action_typed(
         return match client.execute_plugin_action(&action, ext_params).await {
             Ok(mut val) => {
                 let is_ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                if is_ok
-                    && let Some(data_val) = val.get("data").cloned()
-                {
+                if is_ok && let Some(data_val) = val.get("data").cloned() {
                     let inst_id = data_val
                         .get("instance_id")
                         .and_then(Value::as_str)
@@ -7051,8 +7170,7 @@ async fn plugin_action_typed(
                             manifest.as_ref(),
                         )
                         .await
-                        && let Some(data_obj) =
-                            val.get_mut("data").and_then(Value::as_object_mut)
+                        && let Some(data_obj) = val.get_mut("data").and_then(Value::as_object_mut)
                     {
                         data_obj.insert("persisted".into(), json!(true));
                     }
@@ -7294,8 +7412,7 @@ async fn instance_action_typed(
                 .find(|i| i.id == instance_id)
                 .cloned();
             if let Some(inst) = found_inst {
-                let cfg_json =
-                    build_remote_instance_config_json(&state, &inst, &inst.id, &norm);
+                let cfg_json = build_remote_instance_config_json(&state, &inst, &inst.id, &norm);
                 if let Err(e) = client.upsert_instance(&inst.id, &cfg_json).await {
                     return map_hex_error_response(e);
                 }
@@ -7329,7 +7446,10 @@ async fn instance_action_typed(
 
 fn dian115_json_i64(v: Option<&Value>) -> i64 {
     match v {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
         Some(Value::String(s)) => s
             .trim()
             .parse::<i64>()
@@ -7360,7 +7480,10 @@ fn dian115_json_str(v: Option<&Value>) -> String {
     }
 }
 
-fn dian115_classify_share_kind(share_kind: &str, offline_type: &str) -> (&'static str, &'static str) {
+fn dian115_classify_share_kind(
+    share_kind: &str,
+    offline_type: &str,
+) -> (&'static str, &'static str) {
     let sk = share_kind.trim().to_ascii_lowercase();
     let ot = offline_type.trim().to_ascii_lowercase();
     if sk == "offline" || !ot.is_empty() {
@@ -7637,12 +7760,19 @@ fn dian115_normalize_big_package_detail_data(
     let mut shares = Vec::with_capacity(raw_shares.len());
     for sh in &raw_shares {
         let status = dian115_json_str(sh.get("status")).to_ascii_lowercase();
-        if matches!(status.as_str(), "deleted" | "disabled" | "banned" | "invalid") {
+        if matches!(
+            status.as_str(),
+            "deleted" | "disabled" | "banned" | "invalid"
+        ) {
             continue;
         }
         let share_id = {
             let s1 = dian115_json_i64(sh.get("share_id"));
-            if s1 > 0 { s1 } else { dian115_json_i64(sh.get("id")) }
+            if s1 > 0 {
+                s1
+            } else {
+                dian115_json_i64(sh.get("id"))
+            }
         };
         if share_id <= 0 {
             continue;
@@ -7838,15 +7968,17 @@ fn dian115_normalize_collection_detail_data(raw: &Value, base_url: &str) -> Valu
 
     for (idx, it) in raw_items.iter().enumerate() {
         let status = dian115_json_str(it.get("status")).to_ascii_lowercase();
-        if matches!(status.as_str(), "deleted" | "disabled" | "banned" | "invalid") {
+        if matches!(
+            status.as_str(),
+            "deleted" | "disabled" | "banned" | "invalid"
+        ) {
             continue;
         }
         let share_id = dian115_json_i64(it.get("share_id"));
         let res_id = dian115_json_i64(it.get("resource_id"));
         let tmdb_id = dian115_json_i64(it.get("tmdb_id"));
-        let media_type = hexgate_sources::dian115::normalize_media_type(&dian115_json_str(
-            it.get("media_type"),
-        ));
+        let media_type =
+            hexgate_sources::dian115::normalize_media_type(&dian115_json_str(it.get("media_type")));
         let share_kind = dian115_json_str(it.get("share_kind")).to_ascii_lowercase();
         let offline_type = dian115_json_str(it.get("offline_type")).to_ascii_lowercase();
         let (source_kind, provider) = dian115_classify_share_kind(&share_kind, &offline_type);
@@ -8135,7 +8267,10 @@ async fn dispatch_instance_action(
             if act == "list_site_catalog" {
                 return list_pt_site_catalog_response(&state).await;
             }
-            if matches!(act.as_str(), "sync_cookie" | "update_cookie" | "cookie_sync") {
+            if matches!(
+                act.as_str(),
+                "sync_cookie" | "update_cookie" | "cookie_sync"
+            ) {
                 let new_cookie = first_non_empty(&[
                     params.get("cookie").and_then(Value::as_str).unwrap_or(""),
                     params.get("token").and_then(Value::as_str).unwrap_or(""),
@@ -8145,12 +8280,7 @@ async fn dispatch_instance_action(
                 }
                 let old_cfg = state.config.read().clone();
                 let mut next = old_cfg.clone();
-                if let Some(slot) = next
-                    .plugins
-                    .instances
-                    .iter_mut()
-                    .find(|i| i.id == inst.id)
-                {
+                if let Some(slot) = next.plugins.instances.iter_mut().find(|i| i.id == inst.id) {
                     slot.token = new_cookie;
                 }
                 if let Err(e) = state.persist_config(None, next.clone()) {
@@ -8194,29 +8324,30 @@ async fn dispatch_instance_action(
             };
             match act.as_str() {
                 "keepalive" => {
-                    let res = if let Some((site_id, site_name, inactivity_days, checkin_supported)) =
-                        crate::routes::hexpool_pt_mcp::pt_instance_is_web_visit_without_cookie(
-                            &inst,
-                        )
-                    {
-                        hexgate_sources::PtKeepaliveResult {
-                            ok: false,
-                            status: "no_cookie".into(),
-                            mode: ptcatalog::KEEPALIVE_MODE_WEB_VISIT.into(),
-                            site_id,
-                            skipped: false,
-                            inactivity_days,
-                            checkin_supported,
-                            http_status: 0,
-                            announcement_confirmed: false,
-                            checked_at: Utc::now().to_rfc3339(),
-                            message: format!(
-                                "站点 {site_name} 未配置 Cookie，无法执行网页保活"
-                            ),
-                        }
-                    } else {
-                        state.pt_keepalive.run_keepalive(&src).await
-                    };
+                    let res =
+                        if let Some((site_id, site_name, inactivity_days, checkin_supported)) =
+                            crate::routes::hexpool_pt_mcp::pt_instance_is_web_visit_without_cookie(
+                                &inst,
+                            )
+                        {
+                            hexgate_sources::PtKeepaliveResult {
+                                ok: false,
+                                status: "no_cookie".into(),
+                                mode: ptcatalog::KEEPALIVE_MODE_WEB_VISIT.into(),
+                                site_id,
+                                skipped: false,
+                                inactivity_days,
+                                checkin_supported,
+                                http_status: 0,
+                                announcement_confirmed: false,
+                                checked_at: Utc::now().to_rfc3339(),
+                                message: format!(
+                                    "站点 {site_name} 未配置 Cookie，无法执行网页保活"
+                                ),
+                            }
+                        } else {
+                            state.pt_keepalive.run_keepalive(&src).await
+                        };
                     crate::routes::hexpool_pt_mcp::record_pt_keepalive_direct_result(
                         &state, &inst, &res,
                     )
@@ -8227,8 +8358,7 @@ async fn dispatch_instance_action(
                     let res = if let Some((site_id, site_name, _, _)) =
                         crate::routes::hexpool_pt_mcp::pt_instance_is_web_visit_without_cookie(
                             &inst,
-                        )
-                    {
+                        ) {
                         hexgate_sources::PtCheckinResult {
                             ok: false,
                             status: "no_cookie".into(),
@@ -8238,9 +8368,7 @@ async fn dispatch_instance_action(
                             consecutive_signin: 0,
                             http_status: 0,
                             checked_at: Utc::now().to_rfc3339(),
-                            message: format!(
-                                "站点 {site_name} 未配置 Cookie，无法执行签到"
-                            ),
+                            message: format!("站点 {site_name} 未配置 Cookie，无法执行签到"),
                         }
                     } else {
                         state.pt_keepalive.run_checkin(&src).await
@@ -8276,11 +8404,8 @@ async fn dispatch_instance_action(
                                 let old_cfg = state.config.read().clone();
                                 let mut next = old_cfg.clone();
                                 let mut mutated = false;
-                                if let Some(slot) = next
-                                    .plugins
-                                    .instances
-                                    .iter_mut()
-                                    .find(|i| i.id == inst.id)
+                                if let Some(slot) =
+                                    next.plugins.instances.iter_mut().find(|i| i.id == inst.id)
                                 {
                                     if !pk.is_empty()
                                         && (overwrite || extra_str(slot, "passkey").is_empty())
@@ -8446,15 +8571,13 @@ async fn dispatch_instance_action(
                     if url.is_empty() {
                         return api_err(StatusCode::BAD_REQUEST, "下载链接不能为空");
                     }
-                    let dir_id = params
-                        .get("dir_id")
-                        .and_then(|v| {
-                            v.as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| v.as_i64().map(|n| n.to_string()))
-                        });
+                    let dir_id = params.get("dir_id").and_then(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    });
                     let file_name = params
                         .get("file_name")
                         .and_then(Value::as_str)
@@ -8621,7 +8744,11 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
     }
 
     // 2. Live DownloaderClient diagnose
-    if let Some(dl) = state.downloaders.get(instance_id).map(|e| e.value().clone()) {
+    if let Some(dl) = state
+        .downloaders
+        .get(instance_id)
+        .map(|e| e.value().clone())
+    {
         let started = Instant::now();
         return match dl.get_version_and_free_space().await {
             Ok(st) => {
@@ -8852,36 +8979,44 @@ async fn list_plugin_packages(
 
         let (configured_count, active_count) = cfg.count_plugin_configurations(&id);
         let configured = configured_count > 0;
-        let (is_builtin, installed, enabled, running, removable, source_kind, install_method, status_str) =
-            if embedded {
-                let is_core = is_embedded_core_builtin(&id);
-                let is_installed = cfg.is_plugin_installed_in_embedded(&id, false);
-                let is_disabled = cfg.plugins.is_plugin_disabled(&id);
-                let is_enabled = is_installed && !is_disabled && active_count > 0;
-                let st = if !is_installed {
-                    "not_installed"
-                } else if is_disabled {
-                    "disabled"
-                } else if is_enabled {
-                    "ready"
-                } else if configured {
-                    "disabled"
-                } else {
-                    "unconfigured"
-                };
-                (
-                    is_core,
-                    is_installed,
-                    is_enabled,
-                    is_enabled,
-                    is_installed && !is_core,
-                    if is_core { "builtin" } else { "catalog" },
-                    if is_core { "builtin" } else { "catalog" },
-                    st,
-                )
+        let (
+            is_builtin,
+            installed,
+            enabled,
+            running,
+            removable,
+            source_kind,
+            install_method,
+            status_str,
+        ) = if embedded {
+            let is_core = is_embedded_core_builtin(&id);
+            let is_installed = cfg.is_plugin_installed_in_embedded(&id, false);
+            let is_disabled = cfg.plugins.is_plugin_disabled(&id);
+            let is_enabled = is_installed && !is_disabled && active_count > 0;
+            let st = if !is_installed {
+                "not_installed"
+            } else if is_disabled {
+                "disabled"
+            } else if is_enabled {
+                "ready"
+            } else if configured {
+                "disabled"
             } else {
-                (true, true, true, true, false, "builtin", "builtin", "ready")
+                "unconfigured"
             };
+            (
+                is_core,
+                is_installed,
+                is_enabled,
+                is_enabled,
+                is_installed && !is_core,
+                if is_core { "builtin" } else { "catalog" },
+                if is_core { "builtin" } else { "catalog" },
+                st,
+            )
+        } else {
+            (true, true, true, true, false, "builtin", "builtin", "ready")
+        };
 
         pkg_map.insert(
             id.clone(),
@@ -8995,7 +9130,10 @@ async fn list_plugin_packages(
         let version = snap
             .and_then(|s| s.manifest.get("version").and_then(Value::as_str))
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| rec.map(|r| r.version.as_str()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                rec.map(|r| r.version.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| {
                 existing_builtin
                     .as_ref()
@@ -9833,10 +9971,7 @@ async fn issue_ui_ticket(
     }
     let manifest_opt = manifest_opt.or_else(|| find_builtin_manifest(&plugin_id));
     let Some(manifest) = manifest_opt else {
-        return api_err(
-            StatusCode::NOT_FOUND,
-            format!("未找到插件: {plugin_id}"),
-        );
+        return api_err(StatusCode::NOT_FOUND, format!("未找到插件: {plugin_id}"));
     };
     let Some((ui_entry, raw_entry_path)) = manifest_has_ui_entry(&manifest) else {
         return api_err(
@@ -9865,7 +10000,8 @@ async fn issue_ui_ticket(
     OsRng.fill_bytes(&mut raw_bytes);
     let raw_ticket = hex::encode(raw_bytes);
     let now = Instant::now();
-    let expires_at_dt = Utc::now() + chrono::Duration::seconds(PLUGIN_UI_TICKET_TTL.as_secs() as i64);
+    let expires_at_dt =
+        Utc::now() + chrono::Duration::seconds(PLUGIN_UI_TICKET_TTL.as_secs() as i64);
 
     PLUGIN_UI_TICKETS.insert(
         hash_ui_ticket(&raw_ticket),
@@ -9914,8 +10050,8 @@ fn sanitize_ui_asset_path(raw: &str) -> Result<String, &'static str> {
     if raw_lower.contains("%00") || raw_lower.contains("%5c") || raw_lower.contains("..") {
         return Err("invalid asset path: path traversal is forbidden");
     }
-    let decoded = urlencoding::decode(raw)
-        .map_err(|_| "invalid asset path: malformed percent encoding")?;
+    let decoded =
+        urlencoding::decode(raw).map_err(|_| "invalid asset path: malformed percent encoding")?;
     if decoded.contains('\0') || decoded.contains('\\') || decoded.contains("..") {
         return Err("invalid asset path: path traversal is forbidden");
     }
@@ -10133,7 +10269,10 @@ const GENERIC_SANDBOX_JS: &str = r###"(() => {
 })();"###;
 
 fn render_generic_plugin_sandbox_html(manifest: &Value) -> String {
-    let id = manifest.get("id").and_then(Value::as_str).unwrap_or("plugin");
+    let id = manifest
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("plugin");
     let display = manifest
         .get("display_name")
         .and_then(Value::as_str)
@@ -10160,9 +10299,8 @@ fn render_generic_plugin_sandbox_html(manifest: &Value) -> String {
             }
         }
     }
-    let manifest_pretty = escape_html(
-        &serde_json::to_string_pretty(manifest).unwrap_or_else(|_| "{}".into()),
-    );
+    let manifest_pretty =
+        escape_html(&serde_json::to_string_pretty(manifest).unwrap_or_else(|_| "{}".into()));
     format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -10226,6 +10364,7 @@ fn build_sandbox_bytes_response(content_type: &str, body: Vec<u8>) -> Response {
         HeaderValue::from_static(PLUGIN_SANDBOX_CSP),
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
     headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
@@ -10271,9 +10410,7 @@ async fn serve_plugin_ui_asset_inner(
             .map(|entry| (entry.plugin_id.clone(), entry.expires_at));
         return match reason {
             None => ui_asset_unauthorized("UI 票据无效或已使用"),
-            Some((pid, _)) if pid != plugin_id => {
-                ui_asset_unauthorized("UI 票据与目标插件不匹配")
-            }
+            Some((pid, _)) if pid != plugin_id => ui_asset_unauthorized("UI 票据与目标插件不匹配"),
             Some(_) => {
                 PLUGIN_UI_TICKETS.remove(&hashed);
                 ui_asset_unauthorized("UI 票据已过期")
@@ -10617,10 +10754,7 @@ async fn get_instance_ui_config(
 
     let cfg = state.config.read().clone();
     let Some(idx) = find_plugin_instance_index(&cfg, &norm, iid) else {
-        return api_err(
-            StatusCode::NOT_FOUND,
-            format!("未找到插件实例: {iid}"),
-        );
+        return api_err(StatusCode::NOT_FOUND, format!("未找到插件实例: {iid}"));
     };
 
     let (masked, secret_fields_set) = mask_plugin_instance_for_ui(&state, &cfg, idx, &norm);
@@ -10673,10 +10807,7 @@ async fn patch_instance_ui_config(
 
     let old_cfg = state.config.read().clone();
     let Some(idx) = find_plugin_instance_index(&old_cfg, &norm, iid) else {
-        return api_err(
-            StatusCode::NOT_FOUND,
-            format!("未找到插件实例: {iid}"),
-        );
+        return api_err(StatusCode::NOT_FOUND, format!("未找到插件实例: {iid}"));
     };
 
     let mut next = old_cfg.clone();
@@ -10792,7 +10923,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{Request, header};
     use hexgate_db::Database;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -10940,7 +11071,11 @@ mod tests {
                     );
                 }
             }
-            (400, "application/json", json!({"error": "invalid_grant"}).to_string())
+            (
+                400,
+                "application/json",
+                json!({"error": "invalid_grant"}).to_string(),
+            )
         })
         .await;
 
@@ -10948,7 +11083,10 @@ mod tests {
         {
             let mut cfg = state.config.read().clone();
             let mut extra = BTreeMap::new();
-            extra.insert("client_id".into(), serde_yaml_ng::Value::String("cid-ali".into()));
+            extra.insert(
+                "client_id".into(),
+                serde_yaml_ng::Value::String("cid-ali".into()),
+            );
             extra.insert(
                 "client_secret".into(),
                 serde_yaml_ng::Value::String("sec-ali".into()),
@@ -11004,10 +11142,12 @@ mod tests {
         let start_val: Value = serde_json::from_str(&body_start).unwrap();
         let oauth_state = start_val["state"].as_str().unwrap().to_owned();
         assert!(!oauth_state.is_empty());
-        assert!(start_val["authorize_url"]
-            .as_str()
-            .unwrap()
-            .contains("/oauth/authorize?"));
+        assert!(
+            start_val["authorize_url"]
+                .as_str()
+                .unwrap()
+                .contains("/oauth/authorize?")
+        );
         assert!(state.plugin_oauth_states.contains_key(&oauth_state));
 
         // 3. Mismatched plugin path on callback -> rejected with 400 (state consumed safely)
@@ -11027,7 +11167,9 @@ mod tests {
         let (st_mis, _, _) = send_req(
             &app,
             "GET",
-            &format!("/api/plugins/123pan/oauth/callback?code=auth_code_xyz&state={state_for_mismatch}"),
+            &format!(
+                "/api/plugins/123pan/oauth/callback?code=auth_code_xyz&state={state_for_mismatch}"
+            ),
             None,
             None,
         )
@@ -11109,19 +11251,24 @@ mod tests {
         // 2. First load with ticket succeeds with HTML MIME & sandbox CSP headers
         let (st_html, hdr_html, html_body) = send_req(&app, "GET", &entry_url, None, None).await;
         assert_eq!(st_html, StatusCode::OK);
-        assert!(hdr_html
-            .get(CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("text/html"));
-        assert!(hdr_html
-            .get(CONTENT_SECURITY_POLICY)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("connect-src 'none'"));
+        assert!(
+            hdr_html
+                .get(CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert!(
+            hdr_html
+                .get(CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("connect-src 'none'")
+        );
         assert_eq!(hdr_html.get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+        assert_eq!(hdr_html.get(X_FRAME_OPTIONS).unwrap(), "SAMEORIGIN");
         assert!(html_body.contains("颠影"));
 
         // Reusing the same single-use ticket MUST be rejected with 401
@@ -11178,12 +11325,14 @@ mod tests {
         )
         .await;
         assert_eq!(st_js, StatusCode::OK);
-        assert!(hdr_js
-            .get(CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("application/javascript"));
+        assert!(
+            hdr_js
+                .get(CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/javascript")
+        );
         assert!(js_body.contains("hexgate-plugin-bridge"));
 
         let tk_css = mint_dian115_ticket().await;
@@ -11196,12 +11345,14 @@ mod tests {
         )
         .await;
         assert_eq!(st_css, StatusCode::OK);
-        assert!(hdr_css
-            .get(CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("text/css"));
+        assert!(
+            hdr_css
+                .get(CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/css")
+        );
 
         let tk_svg = mint_dian115_ticket().await;
         let (st_svg, hdr_svg, _) = send_req(
@@ -11223,8 +11374,14 @@ mod tests {
             "/api/plugins/dian115/ui-assets/index.html%00.png",
         ] {
             let tk_bad = mint_dian115_ticket().await;
-            let (st_bad, _, _) =
-                send_req(&app, "GET", &format!("{bad_uri}?ticket={tk_bad}"), None, None).await;
+            let (st_bad, _, _) = send_req(
+                &app,
+                "GET",
+                &format!("{bad_uri}?ticket={tk_bad}"),
+                None,
+                None,
+            )
+            .await;
             assert!(
                 st_bad == StatusCode::BAD_REQUEST || st_bad == StatusCode::FORBIDDEN,
                 "expected 400/403 for traversal URI {bad_uri}, got {st_bad}"
@@ -11238,7 +11395,8 @@ mod tests {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
         // 1. Plugin packages readiness: all built-in plugins ready & running with real host mode
-        let (st_pkg, _, body_pkg) = send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        let (st_pkg, _, body_pkg) =
+            send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
         assert_eq!(st_pkg, StatusCode::OK);
         let pkg_json: Value = serde_json::from_str(&body_pkg).unwrap();
         let expected_mode = if state.plugin_installer.host_info().install_enabled {
@@ -11248,7 +11406,11 @@ mod tests {
         };
         assert_eq!(pkg_json["host"]["mode"], expected_mode);
         let pkgs = pkg_json["packages"].as_array().unwrap();
-        assert!(pkgs.len() >= 14, "expected >= 14 builtin packages, got {}", pkgs.len());
+        assert!(
+            pkgs.len() >= 14,
+            "expected >= 14 builtin packages, got {}",
+            pkgs.len()
+        );
         for p in pkgs {
             assert_eq!(p["host"], expected_mode);
             assert_eq!(p["source"], "builtin");
@@ -11499,11 +11661,16 @@ mod tests {
         assert_eq!(st_rss, StatusCode::OK, "discover_rss body={body_rss}");
         let rss_val: Value = serde_json::from_str(&body_rss).unwrap();
         assert_eq!(rss_val["ok"], true);
-        assert_eq!(rss_val["data"]["passkey"], "0123456789abcdef0123456789abcdef");
-        assert!(rss_val["data"]["effective_rss_url"]
-            .as_str()
-            .unwrap()
-            .contains("0123456789abcdef0123456789abcdef"));
+        assert_eq!(
+            rss_val["data"]["passkey"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert!(
+            rss_val["data"]["effective_rss_url"]
+                .as_str()
+                .unwrap()
+                .contains("0123456789abcdef0123456789abcdef")
+        );
 
         let (st_pk, _, body_pk) = send_req(
             &app,
@@ -11587,12 +11754,16 @@ mod tests {
         }
 
         let channels_field = fields.iter().find(|f| f["key"] == "channels").unwrap();
-        let presets = channels_field["presets"].as_array().expect("channels presets");
+        let presets = channels_field["presets"]
+            .as_array()
+            .expect("channels presets");
         assert_eq!(presets.len(), 3);
-        assert!(channels_field["default"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Lsp115"));
+        assert!(
+            channels_field["default"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Lsp115")
+        );
 
         let api_hash_field = fields.iter().find(|f| f["key"] == "api_hash").unwrap();
         assert_eq!(api_hash_field["type"], "text");
@@ -11972,10 +12143,12 @@ mod tests {
         assert_eq!(insp_val["host_platform"], host_plat);
         assert_eq!(insp_val["manifest"]["id"], "demo-ext");
         assert_eq!(insp_val["manifest"]["version"], "1.4.2");
-        assert!(insp_val["matched_artifact"]["url"]
-            .as_str()
-            .unwrap()
-            .ends_with("/hexgate-source-demo-ext.tar.gz"));
+        assert!(
+            insp_val["matched_artifact"]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/hexgate-source-demo-ext.tar.gz")
+        );
 
         // 3. POST /api/plugins/packages/install/upload rejects non-executable file cleanly with 400 (never 413/501)
         let boundary = "----HexgateTestBoundary789";
@@ -12313,8 +12486,14 @@ mod tests {
             .expect("attach mock UDS socket");
 
         // 1. GET /api/plugins?category=source includes mockext with source="external"
-        let (st_list, _, body_list) =
-            send_req(&app, "GET", "/api/plugins?category=source", Some(&tok), None).await;
+        let (st_list, _, body_list) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?category=source",
+            Some(&tok),
+            None,
+        )
+        .await;
         assert_eq!(st_list, StatusCode::OK, "body={body_list}");
         let list_val: Value = serde_json::from_str(&body_list).unwrap();
         let ext_desc = list_val["plugins"]
@@ -12329,8 +12508,14 @@ mod tests {
         assert_eq!(ext_desc["ready"], true);
 
         // Category filter excludes mockext from storage list
-        let (st_st, _, body_st) =
-            send_req(&app, "GET", "/api/plugins?category=storage", Some(&tok), None).await;
+        let (st_st, _, body_st) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?category=storage",
+            Some(&tok),
+            None,
+        )
+        .await;
         assert_eq!(st_st, StatusCode::OK);
         let st_val: Value = serde_json::from_str(&body_st).unwrap();
         assert!(
@@ -12424,7 +12609,10 @@ mod tests {
         )
         .await;
         assert_eq!(st_tst, StatusCode::OK, "body={body_tst}");
-        assert_eq!(serde_json::from_str::<Value>(&body_tst).unwrap()["ok"], true);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_tst).unwrap()["ok"],
+            true
+        );
 
         // 6. UI ticket + UDS UI asset serves with strict sandbox CSP
         let (st_tk, _, body_tk) = send_req(
@@ -12443,12 +12631,14 @@ mod tests {
         let (st_ui, hdr_ui, body_ui) = send_req(&app, "GET", &entry_url, None, None).await;
         assert_eq!(st_ui, StatusCode::OK, "body={body_ui}");
         assert_eq!(body_ui, "<h1>MockExt UI</h1>");
-        assert!(hdr_ui
-            .get(CONTENT_SECURITY_POLICY)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("connect-src 'none'"));
+        assert!(
+            hdr_ui
+                .get(CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("connect-src 'none'")
+        );
 
         state.shutdown_runtime_plugins().await;
     }
@@ -12633,7 +12823,9 @@ mod tests {
         // auto_complete option parsing: default true, honors nested & top-level false + app
         assert_eq!(parse_cookie_qr_start_opts(&json!({})), (true, "web".into()));
         assert_eq!(
-            parse_cookie_qr_start_opts(&json!({ "params": { "auto_complete": false, "app": "qandroid" } })),
+            parse_cookie_qr_start_opts(
+                &json!({ "params": { "auto_complete": false, "app": "qandroid" } })
+            ),
             (false, "qandroid".into())
         );
         assert_eq!(
@@ -12761,12 +12953,14 @@ mod tests {
         // Seed 115 cookie account in config & re-point driver endpoints to mock server
         {
             let mut cfg = state.config.read().clone();
-            cfg.cookies.main_cookies.push(hexgate_core::config::CookieAccount {
-                name: "main-test".into(),
-                cookie: "UID=1001_A1_1700; CID=cid1; SEID=seid1".into(),
-                enabled: true,
-                ..Default::default()
-            });
+            cfg.cookies
+                .main_cookies
+                .push(hexgate_core::config::CookieAccount {
+                    name: "main-test".into(),
+                    cookie: "UID=1001_A1_1700; CID=cid1; SEID=seid1".into(),
+                    enabled: true,
+                    ..Default::default()
+                });
             state.persist_config(None, cfg).unwrap();
             state.sync_runtime_from_config().unwrap();
         }
@@ -12812,8 +13006,16 @@ mod tests {
         assert_eq!(list_val["data"]["receive_code"], "abcd");
         assert_eq!(list_val["data"]["share_title"], "Test Share");
         let files = list_val["data"]["files"].as_array().unwrap();
-        assert_eq!(files.len(), 3, "expected root dir + root file + nested file: {files:?}");
-        assert!(files.iter().any(|f| f["id"] == "f200" && f["path"] == "/Season 01/Ep01.mkv"));
+        assert_eq!(
+            files.len(),
+            3,
+            "expected root dir + root file + nested file: {files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|f| f["id"] == "f200" && f["path"] == "/Season 01/Ep01.mkv")
+        );
 
         // share_transfer transfers root items into /待整理 -> dst999
         let (st_tr1, _, body_tr1) = send_req(
@@ -12865,7 +13067,13 @@ mod tests {
         assert_eq!(tr2["ok"], true);
         assert_eq!(tr2["data"]["already_received"], true);
         assert_eq!(tr2["data"]["top_level"], json!(["Movie.mkv"]));
-        assert!(recorded.lock().unwrap().iter().any(|(_, p, _)| p.starts_with("/share/receive")));
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p, _)| p.starts_with("/share/receive"))
+        );
     }
 
     #[cfg(unix)]
@@ -12879,7 +13087,10 @@ mod tests {
         {
             let mut cfg = state.config.read().clone();
             let mut ali_extra = BTreeMap::new();
-            ali_extra.insert("client_id".into(), serde_yaml_ng::Value::String("cid-1".into()));
+            ali_extra.insert(
+                "client_id".into(),
+                serde_yaml_ng::Value::String("cid-1".into()),
+            );
             cfg.plugins.instances.push(PluginInstanceConfig {
                 id: "ali-p28".into(),
                 name: "Ali P28".into(),
@@ -12955,7 +13166,12 @@ mod tests {
         assert_eq!(fail_json["status"], "failed");
         assert_eq!(fail_json["result"]["ok"], false);
         assert_eq!(fail_json["result"]["error"], "access_denied");
-        assert!(fail_json["message"].as_str().unwrap().contains("User cancelled"));
+        assert!(
+            fail_json["message"]
+                .as_str()
+                .unwrap()
+                .contains("User cancelled")
+        );
 
         // (c)+(d) External UDS plugin OAuth callback forwarding + automatic persist_extra persistence
         let sock_path = dir.path().join("mock_oauth.sock");
@@ -13122,8 +13338,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (_dir, state, app, tok) = test_app_and_token().await;
-        let public_manifest_url =
-            "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json";
+        let public_manifest_url = "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/hexgate/dian115/manifest.json";
         let local_manifest_url = "http://127.0.0.1:18080/manifest.json";
 
         // 1. Verify resolve_package_proxy_opts:
@@ -13131,7 +13346,10 @@ mod tests {
         //    - When system.proxy is configured, omitted/None inherits it for public URLs
         //      and keeps private/local URLs direct.
         //    - Explicit Some(true) / Some(false) always override auto selection.
-        assert_eq!(resolve_package_proxy_opts(&state, None, None), (false, None));
+        assert_eq!(
+            resolve_package_proxy_opts(&state, None, None),
+            (false, None)
+        );
         assert_eq!(
             resolve_package_proxy_opts(&state, None, Some(public_manifest_url)),
             (false, None)
@@ -13141,7 +13359,10 @@ mod tests {
             cfg.system.proxy = "http://127.0.0.1:19999".into();
             state.persist_config(None, cfg).unwrap();
         }
-        assert_eq!(resolve_package_proxy_opts(&state, None, None), (false, None));
+        assert_eq!(
+            resolve_package_proxy_opts(&state, None, None),
+            (false, None)
+        );
         assert_eq!(
             resolve_package_proxy_opts(&state, None, Some(local_manifest_url)),
             (false, None)
@@ -13201,7 +13422,8 @@ mod tests {
         })
         .await;
 
-        let install_root = std::path::PathBuf::from(state.plugin_installer.host_info().install_root);
+        let install_root =
+            std::path::PathBuf::from(state.plugin_installer.host_info().install_root);
         std::fs::create_dir_all(&install_root).unwrap();
         let installed_meta = json!({
             "version": 1,
@@ -13502,11 +13724,14 @@ mod tests {
                         .unwrap()
                         .push((method.clone(), path.clone(), body));
 
-                    let (status, extra_hdr, resp_body) = if path == "/api/portal/auth/browser-challenge" {
+                    let (status, extra_hdr, resp_body) = if path
+                        == "/api/portal/auth/browser-challenge"
+                    {
                         (
                             200,
                             "",
-                            json!({ "code": "ok", "proof": "mock-browser-proof", "ttl": 300 }).to_string(),
+                            json!({ "code": "ok", "proof": "mock-browser-proof", "ttl": 300 })
+                                .to_string(),
                         )
                     } else if path == "/api/portal/auth/browser-session" {
                         (
@@ -13774,7 +13999,10 @@ mod tests {
         assert_eq!(ev["data"]["total_big_package_remaining"], 1);
         assert_eq!(ev["data"]["total_big_package_limit"], 2);
         assert_eq!(ev["data"]["accounts"][0]["in_risk_cooldown"], false);
-        assert_eq!(ev["data"]["accounts"][0]["entitlements"]["level_name"], "影迷");
+        assert_eq!(
+            ev["data"]["accounts"][0]["entitlements"]["level_name"],
+            "影迷"
+        );
         assert_eq!(
             ev["data"]["accounts"][0]["entitlements"]["unlock_daily_remaining"],
             15
@@ -13815,13 +14043,20 @@ mod tests {
         let bpv: Value = serde_json::from_str(&body_bp).unwrap();
         assert_eq!(bpv["data"]["total"], 1);
         assert_eq!(bpv["data"]["items"][0]["resource_id"], 88);
-        assert_eq!(bpv["data"]["items"][0]["title"], "Studio Ghibli Complete 4K");
+        assert_eq!(
+            bpv["data"]["items"][0]["title"],
+            "Studio Ghibli Complete 4K"
+        );
         assert_eq!(bpv["data"]["items"][0]["min_unlock_cost"], 120);
-        assert!(recorded
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, p, _)| p.contains("min_cost=100") && p.contains("max_cost=199") && p.contains("min_size_gb=500")));
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p, _)| p.contains("min_cost=100")
+                    && p.contains("max_cost=199")
+                    && p.contains("min_size_gb=500"))
+        );
 
         // big_package_detail (resource.resource_id + shares[*].share_id & title)
         let (st_bpd, _, body_bpd) = send_req(
@@ -13836,7 +14071,10 @@ mod tests {
         let bpdv: Value = serde_json::from_str(&body_bpd).unwrap();
         assert_eq!(bpdv["data"]["resource"]["resource_id"], 88);
         assert_eq!(bpdv["data"]["shares"][0]["share_id"], 501);
-        assert_eq!(bpdv["data"]["shares"][0]["title"], "Ghibli 4K Pack [简繁中字]");
+        assert_eq!(
+            bpdv["data"]["shares"][0]["title"],
+            "Ghibli 4K Pack [简繁中字]"
+        );
         assert_eq!(bpdv["data"]["shares"][0]["is_big_package"], true);
 
         // list_collections (items_range translation)
@@ -13866,7 +14104,10 @@ mod tests {
         let cdv: Value = serde_json::from_str(&body_cd).unwrap();
         assert_eq!(cdv["data"]["collection"]["title"], "Top Sci-Fi 4K");
         assert_eq!(cdv["data"]["items"].as_array().unwrap().len(), 2);
-        assert_eq!(cdv["data"]["items"][0]["display_title"], "Dune.2021.2160p.mkv");
+        assert_eq!(
+            cdv["data"]["items"][0]["display_title"],
+            "Dune.2021.2160p.mkv"
+        );
         let summary = cdv["data"]["media_summary"].as_array().unwrap();
         assert_eq!(summary.len(), 2);
         assert_eq!(summary[0]["tmdb_id"], 438631);
@@ -13881,7 +14122,9 @@ mod tests {
             "POST",
             "/api/plugins/dian115/instances/dian115-ui-test/actions/unlock_share",
             Some(&tok),
-            Some(json!({ "params": { "share_id": 501, "resource_id": 88, "is_big_package": true } })),
+            Some(
+                json!({ "params": { "share_id": 501, "resource_id": 88, "is_big_package": true } }),
+            ),
         )
         .await;
         assert_eq!(st_u, StatusCode::OK, "unlock_share={body_u}");
@@ -13939,8 +14182,9 @@ mod tests {
             extra_str(created, "passkey"),
             "abcdef0123456789abcdef0123456789"
         );
-        assert!(extra_str(created, "auto_rss_url")
-            .contains("passkey=abcdef0123456789abcdef0123456789"));
+        assert!(
+            extra_str(created, "auto_rss_url").contains("passkey=abcdef0123456789abcdef0123456789")
+        );
 
         // 2. Updating a PT instance (adding Cookie when passkey/auto_rss_url blank) triggers RSS discovery
         let (st_seed, _, _) = send_req(
@@ -13963,18 +14207,20 @@ mod tests {
         )
         .await;
         assert_eq!(st_seed, StatusCode::OK);
-        assert!(extra_str(
-            state
-                .config
-                .read()
-                .plugins
-                .instances
-                .iter()
-                .find(|i| i.id == "pt-auto-update")
-                .unwrap(),
-            "auto_rss_url"
-        )
-        .is_empty());
+        assert!(
+            extra_str(
+                state
+                    .config
+                    .read()
+                    .plugins
+                    .instances
+                    .iter()
+                    .find(|i| i.id == "pt-auto-update")
+                    .unwrap(),
+                "auto_rss_url"
+            )
+            .is_empty()
+        );
 
         let (st_upd, _, body_upd) = send_req(
             &app,
@@ -14009,8 +14255,10 @@ mod tests {
             extra_str(&updated, "passkey"),
             "abcdef0123456789abcdef0123456789"
         );
-        assert!(extra_str(&updated, "auto_rss_url")
-            .contains("passkey=abcdef0123456789abcdef0123456789"));
+        assert!(
+            extra_str(&updated, "auto_rss_url")
+                .contains("passkey=abcdef0123456789abcdef0123456789")
+        );
 
         // 3. PT sync_cookie plugin action saves cookie and triggers RSS discovery
         let (st_seed3, _, _) = send_req(
@@ -14046,14 +14294,17 @@ mod tests {
         let sync_val: Value = serde_json::from_str(&body_sync).unwrap();
         assert_eq!(sync_val["data"]["synced"], true);
         assert_eq!(sync_val["data"]["rss_discovered"], true);
-        assert!(sync_val["data"]["auto_rss_url"]
-            .as_str()
-            .unwrap()
-            .contains("passkey=abcdef0123456789abcdef0123456789"));
+        assert!(
+            sync_val["data"]["auto_rss_url"]
+                .as_str()
+                .unwrap()
+                .contains("passkey=abcdef0123456789abcdef0123456789")
+        );
     }
 
     #[tokio::test]
-    async fn w17_p0_5_update_plugin_instance_preserves_secrets_on_empty_or_mask_and_clears_only_on_sentinel() {
+    async fn w17_p0_5_update_plugin_instance_preserves_secrets_on_empty_or_mask_and_clears_only_on_sentinel()
+     {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
         // Seed a source plugin instance with password, token, and secret extra fields
@@ -14200,7 +14451,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn w17_p1_11_cookie_qr_account_name_uses_isolated_client_without_mutating_shared_client() {
+    async fn w17_p1_11_cookie_qr_account_name_uses_isolated_client_without_mutating_shared_client()
+    {
         let (_dir, state, _app, _tok) = test_app_and_token().await;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -14439,7 +14691,10 @@ mod tests {
         let manifest = find_builtin_manifest("alipan").expect("alipan manifest must exist");
         let html = render_generic_plugin_sandbox_html(&manifest);
         assert!(html.contains("<style>"), "expected inline <style> block");
-        assert!(html.contains("--bg:"), "expected SANDBOX_COMMON_CSS inlined");
+        assert!(
+            html.contains("--bg:"),
+            "expected SANDBOX_COMMON_CSS inlined"
+        );
         assert!(html.contains("<script>"), "expected inline <script> block");
         assert!(
             html.contains("hexgate-plugin-bridge"),
@@ -14477,7 +14732,10 @@ mod tests {
 
         // 1. `custom_adapter_id` takes priority over `site_id`
         let mut extra_ok = BTreeMap::new();
-        extra_ok.insert("site_id".into(), serde_yaml_ng::Value::String("other_site".into()));
+        extra_ok.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("other_site".into()),
+        );
         extra_ok.insert(
             "custom_adapter_id".into(),
             serde_yaml_ng::Value::String("custom_alpha".into()),
@@ -14499,7 +14757,10 @@ mod tests {
 
         // 2. Missing `custom_adapter_id` MUST fail fast (no silent fallback)
         let mut extra_missing = BTreeMap::new();
-        extra_missing.insert("site_id".into(), serde_yaml_ng::Value::String("hdsky".into()));
+        extra_missing.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("hdsky".into()),
+        );
         extra_missing.insert(
             "custom_adapter_id".into(),
             serde_yaml_ng::Value::String("nonexistent_adapter".into()),
@@ -14521,7 +14782,10 @@ mod tests {
 
         // 3. Explicit `driver = custom_script` without matching adapter MUST fail fast
         let mut extra_drv = BTreeMap::new();
-        extra_drv.insert("site_id".into(), serde_yaml_ng::Value::String("uninstalled_site".into()));
+        extra_drv.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("uninstalled_site".into()),
+        );
         extra_drv.insert(
             "driver".into(),
             serde_yaml_ng::Value::String(ptcatalog::DRIVER_CUSTOM_SCRIPT.into()),
@@ -14654,8 +14918,15 @@ mod tests {
         let sites = cat_val["data"]["sites"]
             .as_array()
             .expect("data.sites must be an array");
-        assert!(sites.len() >= 20, "expected >= 20 sites, got {}", sites.len());
-        assert_eq!(cat_val["data"]["total"].as_u64().unwrap() as usize, sites.len());
+        assert!(
+            sites.len() >= 20,
+            "expected >= 20 sites, got {}",
+            sites.len()
+        );
+        assert_eq!(
+            cat_val["data"]["total"].as_u64().unwrap() as usize,
+            sites.len()
+        );
 
         state.shutdown_runtime_plugins().await;
     }
@@ -14691,7 +14962,9 @@ mod tests {
             },
         );
         record_oauth_callback_result(fresh_cb_key.clone(), json!({ "ok": true }));
-        if let Some(old_ts) = Instant::now().checked_sub(OPEN115_AUTH_SESSION_TTL + Duration::from_secs(5)) {
+        if let Some(old_ts) =
+            Instant::now().checked_sub(OPEN115_AUTH_SESSION_TTL + Duration::from_secs(5))
+        {
             OPEN115_AUTH_SESSIONS.insert(
                 expired_open_key.clone(),
                 Open115AuthEntry {
@@ -14770,12 +15043,14 @@ mod tests {
         .await;
         {
             let mut cfg = state.config.read().clone();
-            cfg.cookies.main_cookies.push(hexgate_core::config::CookieAccount {
-                name: "retry-main".into(),
-                cookie: "UID=2002_A1_1700; CID=c2; SEID=s2".into(),
-                enabled: true,
-                ..Default::default()
-            });
+            cfg.cookies
+                .main_cookies
+                .push(hexgate_core::config::CookieAccount {
+                    name: "retry-main".into(),
+                    cookie: "UID=2002_A1_1700; CID=c2; SEID=s2".into(),
+                    enabled: true,
+                    ..Default::default()
+                });
             state.persist_config(None, cfg).unwrap();
             state.sync_runtime_from_config().unwrap();
         }
@@ -14783,15 +15058,10 @@ mod tests {
         let mut eps = drv.client().api_endpoints();
         eps.share_snap = format!("{mock_base}/share/snap");
         drv.client().set_api_endpoints(eps);
-        let (root_files, ids) = fetch_root_share_snap_with_retry(
-            &drv,
-            "swretry",
-            "abcd",
-            3,
-            Duration::from_millis(10),
-        )
-        .await
-        .expect("retry should recover after transient empty snap");
+        let (root_files, ids) =
+            fetch_root_share_snap_with_retry(&drv, "swretry", "abcd", 3, Duration::from_millis(10))
+                .await
+                .expect("retry should recover after transient empty snap");
         assert_eq!(ids, vec!["f777".to_owned()]);
         assert_eq!(root_files.len(), 1);
         assert!(snap_calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
@@ -14885,7 +15155,8 @@ mod tests {
     }
 
     #[test]
-    fn w18_d4_p1_1_dian115_big_package_and_collection_detail_emit_canonical_parseable_external_id() {
+    fn w18_d4_p1_1_dian115_big_package_and_collection_detail_emit_canonical_parseable_external_id()
+    {
         // 1. big_package_detail: explicit resource_id + fallback to outer resource_id
         let bp_raw = json!({
             "resource": {
@@ -14904,11 +15175,8 @@ mod tests {
                 }
             ]
         });
-        let bp_norm = dian115_normalize_big_package_detail_data(
-            &bp_raw,
-            500,
-            "https://dian115.example",
-        );
+        let bp_norm =
+            dian115_normalize_big_package_detail_data(&bp_raw, 500, "https://dian115.example");
         let bp_shares = bp_norm["shares"].as_array().unwrap();
         assert_eq!(bp_shares.len(), 2);
         let ext_a = bp_shares[0]["external_id"].as_str().unwrap();
@@ -14929,11 +15197,8 @@ mod tests {
             "resource": { "title": "No Res Pack" },
             "shares": [{ "share_id": 33333, "title": "Bare" }]
         });
-        let bp_no_res = dian115_normalize_big_package_detail_data(
-            &bp_no_res_raw,
-            0,
-            "https://dian115.example",
-        );
+        let bp_no_res =
+            dian115_normalize_big_package_detail_data(&bp_no_res_raw, 0, "https://dian115.example");
         let ext_c = bp_no_res["shares"][0]["external_id"].as_str().unwrap();
         assert_eq!(ext_c, "dian115:33333");
         assert_eq!(
@@ -14988,7 +15253,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn w18_d4_p1_3_update_plugin_instance_removes_omitted_non_secret_extra_while_preserving_secrets() {
+    async fn w18_d4_p1_3_update_plugin_instance_removes_omitted_non_secret_extra_while_preserving_secrets()
+     {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
         let (st_create, _, body_create) = send_req(
@@ -15204,18 +15470,24 @@ mod tests {
                     json!({ "state": true }).to_string(),
                 );
             }
-            (404, "application/json", json!({ "state": false }).to_string())
+            (
+                404,
+                "application/json",
+                json!({ "state": false }).to_string(),
+            )
         })
         .await;
 
         {
             let mut cfg = state.config.read().clone();
-            cfg.cookies.main_cookies.push(hexgate_core::config::CookieAccount {
-                name: "offline-main".into(),
-                cookie: "UID=3003_A1_1700; CID=c3; SEID=s3".into(),
-                enabled: true,
-                ..Default::default()
-            });
+            cfg.cookies
+                .main_cookies
+                .push(hexgate_core::config::CookieAccount {
+                    name: "offline-main".into(),
+                    cookie: "UID=3003_A1_1700; CID=c3; SEID=s3".into(),
+                    enabled: true,
+                    ..Default::default()
+                });
             state.persist_config(None, cfg).unwrap();
             state.sync_runtime_from_config().unwrap();
         }
@@ -15244,7 +15516,10 @@ mod tests {
         assert_eq!(st_add, StatusCode::OK, "offline_add={body_add}");
         let add_val: Value = serde_json::from_str(&body_add).unwrap();
         assert_eq!(add_val["ok"], true);
-        assert_eq!(add_val["data"]["hashes"], json!(["hash_arr_1", "hash_arr_2"]));
+        assert_eq!(
+            add_val["data"]["hashes"],
+            json!(["hash_arr_1", "hash_arr_2"])
+        );
 
         // offline_add with empty array -> 400
         let (st_empty, _, _) = send_req(
@@ -15320,9 +15595,10 @@ mod tests {
                 && b.contains("hash%5B1%5D=hash_arr_2")
                 && b.contains("flag=1")
         }));
-        assert!(reqs
-            .iter()
-            .any(|(_, p, b)| p.starts_with("/offline/clear") && b.contains("flag=4")));
+        assert!(
+            reqs.iter()
+                .any(|(_, p, b)| p.starts_with("/offline/clear") && b.contains("flag=4"))
+        );
     }
 
     #[tokio::test]
@@ -15385,7 +15661,8 @@ mod tests {
                         (
                             "404 Not Found",
                             "application/json",
-                            json!({ "error": format!("unexpected asset: {first_line}") }).to_string(),
+                            json!({ "error": format!("unexpected asset: {first_line}") })
+                                .to_string(),
                         )
                     };
                     let raw = format!(
@@ -15415,10 +15692,12 @@ mod tests {
         assert_eq!(st_t1, StatusCode::OK, "t1={body_t1}");
         let v_t1: Value = serde_json::from_str(&body_t1).unwrap();
         assert_eq!(v_t1["entry_path"], "app/panel.html");
-        assert!(v_t1["entry_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("/api/plugins/customui/ui-assets/app/panel.html?ticket="));
+        assert!(
+            v_t1["entry_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("/api/plugins/customui/ui-assets/app/panel.html?ticket=")
+        );
         let tk1 = v_t1["ticket"].as_str().unwrap();
 
         let (st_root, hdr_root, body_root) = send_req(
@@ -15430,12 +15709,14 @@ mod tests {
         )
         .await;
         assert_eq!(st_root, StatusCode::OK, "root={body_root}");
-        assert!(hdr_root
-            .get(CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("text/html"));
+        assert!(
+            hdr_root
+                .get(CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
         assert!(body_root.contains("<h1>Custom Panel Entry</h1>"));
 
         // Mint ticket #2 and hit `/third-party-tools/plugin/customui?ticket=...` root URL
@@ -15704,8 +15985,7 @@ mod tests {
             base_url: "https://dav.example.org".into(),
             ..Default::default()
         };
-        let out_stor =
-            build_remote_instance_config_json(&state, &storage_inst, "stor-1", "webdav");
+        let out_stor = build_remote_instance_config_json(&state, &storage_inst, "stor-1", "webdav");
         assert!(out_stor["extra"].get("proxy_url").is_none());
         assert!(out_stor["extra"].get("_proxy_source").is_none());
 
@@ -15713,13 +15993,12 @@ mod tests {
             use_proxy: true,
             ..storage_inst
         };
-        let out_stor_proxied = build_remote_instance_config_json(
-            &state,
-            &storage_inst_proxied,
-            "stor-1",
-            "webdav",
+        let out_stor_proxied =
+            build_remote_instance_config_json(&state, &storage_inst_proxied, "stor-1", "webdav");
+        assert_eq!(
+            out_stor_proxied["extra"]["proxy_url"],
+            "http://127.0.0.1:7890"
         );
-        assert_eq!(out_stor_proxied["extra"]["proxy_url"], "http://127.0.0.1:7890");
         assert_eq!(out_stor_proxied["extra"]["_proxy_source"], "system");
     }
 
@@ -15829,7 +16108,10 @@ mod tests {
         {
             let mut next = state.config.read().clone();
             let mut extra = BTreeMap::new();
-            extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+            extra.insert(
+                "site_id".into(),
+                serde_yaml_ng::Value::String("ourbits".into()),
+            );
             extra.insert(
                 "driver".into(),
                 serde_yaml_ng::Value::String("nexusphp".into()),
@@ -16390,8 +16672,16 @@ srv.serve_forever()
         state.plugin_host.start_plugin("webdav").await.unwrap();
 
         assert!(state.plugin_host.get_running_plugin("vaultext").is_some());
-        assert!(is_ui_config_secret_key(&state, "custom_vault_pin", "vaultext"));
-        assert!(!is_ui_config_secret_key(&state, "endpoint_note", "vaultext"));
+        assert!(is_ui_config_secret_key(
+            &state,
+            "custom_vault_pin",
+            "vaultext"
+        ));
+        assert!(!is_ui_config_secret_key(
+            &state,
+            "endpoint_note",
+            "vaultext"
+        ));
 
         // Kill both external plugin children to simulate transient process crashes.
         assert!(state.plugin_host.kill_child_for_test("vaultext"));
@@ -16400,8 +16690,16 @@ srv.serve_forever()
         assert!(state.plugin_host.list_running_plugins().is_empty());
 
         // 1. Secret masking must still recognize manifest-declared secret keys via known_snapshots.
-        assert!(is_ui_config_secret_key(&state, "custom_vault_pin", "vaultext"));
-        assert!(!is_ui_config_secret_key(&state, "endpoint_note", "vaultext"));
+        assert!(is_ui_config_secret_key(
+            &state,
+            "custom_vault_pin",
+            "vaultext"
+        ));
+        assert!(!is_ui_config_secret_key(
+            &state,
+            "endpoint_note",
+            "vaultext"
+        ));
 
         let mut extra = BTreeMap::new();
         extra.insert(
@@ -16423,7 +16721,10 @@ srv.serve_forever()
         };
         let masked = mask_plugin_instance_with_bullets(&state, &raw_inst, raw_inst.clone());
         assert_eq!(
-            masked.extra.get("custom_vault_pin").and_then(|v| v.as_str()),
+            masked
+                .extra
+                .get("custom_vault_pin")
+                .and_then(|v| v.as_str()),
             Some(BULLET_SECRET_SENTINEL),
             "crashed external plugin must still mask manifest-declared secret keys"
         );
@@ -16489,7 +16790,10 @@ srv.serve_forever()
         });
 
         let mut extra = BTreeMap::new();
-        extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+        extra.insert(
+            "site_id".into(),
+            serde_yaml_ng::Value::String("ourbits".into()),
+        );
         extra.insert(
             "driver".into(),
             serde_yaml_ng::Value::String("nexusphp".into()),
@@ -16651,7 +16955,10 @@ srv.serve_forever()
         .await;
         assert_eq!(st_src, StatusCode::OK, "raw_src={raw_src}");
         let body_src: Value = serde_json::from_str(&raw_src).unwrap();
-        assert_eq!(body_src["instance"]["category"], "source", "body_src={body_src}");
+        assert_eq!(
+            body_src["instance"]["category"], "source",
+            "body_src={body_src}"
+        );
         {
             let cfg = state.config.read();
             let saved = cfg
@@ -16679,7 +16986,10 @@ srv.serve_forever()
         .await;
         assert_eq!(st_upd, StatusCode::OK, "raw_upd={raw_upd}");
         let body_upd: Value = serde_json::from_str(&raw_upd).unwrap();
-        assert_eq!(body_upd["instance"]["category"], "source", "body_upd={body_upd}");
+        assert_eq!(
+            body_upd["instance"]["category"], "source",
+            "body_upd={body_upd}"
+        );
 
         // 2. POST with plugin_type "extdl" and category "other" persists category == "downloader".
         let (st_dl, _, raw_dl) = send_req(
@@ -16698,7 +17008,10 @@ srv.serve_forever()
         .await;
         assert_eq!(st_dl, StatusCode::OK, "raw_dl={raw_dl}");
         let body_dl: Value = serde_json::from_str(&raw_dl).unwrap();
-        assert_eq!(body_dl["instance"]["category"], "downloader", "body_dl={body_dl}");
+        assert_eq!(
+            body_dl["instance"]["category"], "downloader",
+            "body_dl={body_dl}"
+        );
         {
             let cfg = state.config.read();
             let saved = cfg
@@ -16723,7 +17036,9 @@ srv.serve_forever()
         let body_list_src: Value = serde_json::from_str(&raw_list_src).unwrap();
         let src_instances = body_list_src["instances"].as_array().unwrap();
         assert!(
-            src_instances.iter().any(|i| i["id"] == "extsrc-1" && i["category"] == "source"),
+            src_instances
+                .iter()
+                .any(|i| i["id"] == "extsrc-1" && i["category"] == "source"),
             "extsrc-1 must appear in ?category=source: {body_list_src}"
         );
         assert!(
@@ -16743,7 +17058,9 @@ srv.serve_forever()
         let body_list_dl: Value = serde_json::from_str(&raw_list_dl).unwrap();
         let dl_instances = body_list_dl["instances"].as_array().unwrap();
         assert!(
-            dl_instances.iter().any(|i| i["id"] == "extdl-1" && i["category"] == "downloader"),
+            dl_instances
+                .iter()
+                .any(|i| i["id"] == "extdl-1" && i["category"] == "downloader"),
             "extdl-1 must appear in ?category=downloader: {body_list_dl}"
         );
         assert!(
@@ -16752,14 +17069,8 @@ srv.serve_forever()
         );
 
         // 4. GET /api/plugins/form-options includes "extsrc" in sources and "extdl" in downloaders.
-        let (st_opts, _, raw_opts) = send_req(
-            &app,
-            "GET",
-            "/api/plugins/form-options",
-            Some(&tok),
-            None,
-        )
-        .await;
+        let (st_opts, _, raw_opts) =
+            send_req(&app, "GET", "/api/plugins/form-options", Some(&tok), None).await;
         assert_eq!(st_opts, StatusCode::OK, "raw_opts={raw_opts}");
         let body_opts: Value = serde_json::from_str(&raw_opts).unwrap();
         let sources_opts = body_opts["data"]["sources"].as_array().unwrap();
@@ -17125,10 +17436,19 @@ srv.serve_forever()
             let p = by_id[core_id];
             assert_eq!(p["builtin"], true, "{core_id} should be builtin: {p}");
             assert_eq!(p["installed"], true, "{core_id} should be installed: {p}");
-            assert_eq!(p["removable"], false, "{core_id} should not be removable: {p}");
+            assert_eq!(
+                p["removable"], false,
+                "{core_id} should not be removable: {p}"
+            );
             assert_eq!(p["enabled"], false, "{core_id} should start disabled: {p}");
-            assert_eq!(p["running"], false, "{core_id} should not start running: {p}");
-            assert_eq!(p["configured"], false, "{core_id} should start unconfigured: {p}");
+            assert_eq!(
+                p["running"], false,
+                "{core_id} should not start running: {p}"
+            );
+            assert_eq!(
+                p["configured"], false,
+                "{core_id} should start unconfigured: {p}"
+            );
             assert_eq!(p["status"], "unconfigured", "{core_id} status: {p}");
         }
         for opt_id in [
@@ -17147,14 +17467,23 @@ srv.serve_forever()
         ] {
             let p = by_id[opt_id];
             assert_eq!(p["builtin"], false, "{opt_id} should not be builtin: {p}");
-            assert_eq!(p["installed"], false, "{opt_id} should start uninstalled: {p}");
+            assert_eq!(
+                p["installed"], false,
+                "{opt_id} should start uninstalled: {p}"
+            );
             assert_eq!(p["enabled"], false, "{opt_id} should start disabled: {p}");
             assert_eq!(p["status"], "not_installed", "{opt_id} status: {p}");
         }
 
         // 2. `/api/plugins?category=source` only exposes installed plugins (just `tg` initially).
-        let (st_src, _, raw_src) =
-            send_req(&app, "GET", "/api/plugins?category=source", Some(&tok), None).await;
+        let (st_src, _, raw_src) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?category=source",
+            Some(&tok),
+            None,
+        )
+        .await;
         assert_eq!(st_src, StatusCode::OK, "raw_src={raw_src}");
         let src_body: Value = serde_json::from_str(&raw_src).unwrap();
         let src_ids: Vec<&str> = src_body["plugins"]
@@ -17177,9 +17506,19 @@ srv.serve_forever()
         assert_eq!(st_bad, StatusCode::BAD_REQUEST, "raw_bad={raw_bad}");
 
         // 4. Cannot uninstall a core built-in plugin.
-        let (st_core_del, _, raw_core_del) =
-            send_req(&app, "DELETE", "/api/plugins/packages/115", Some(&tok), None).await;
-        assert_eq!(st_core_del, StatusCode::BAD_REQUEST, "raw_core_del={raw_core_del}");
+        let (st_core_del, _, raw_core_del) = send_req(
+            &app,
+            "DELETE",
+            "/api/plugins/packages/115",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_core_del,
+            StatusCode::BAD_REQUEST,
+            "raw_core_del={raw_core_del}"
+        );
 
         // 5. Installing an optional plugin (`pansou`) puts it in installed list, still unconfigured/disabled.
         let (st_inst, _, raw_inst) = send_req(

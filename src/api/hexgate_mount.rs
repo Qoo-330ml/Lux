@@ -6,6 +6,14 @@ use axum::response::Redirect;
 use hexgate_server::auth::{EmbeddedAuthPrincipal, JwtClaims};
 use tower::ServiceExt;
 
+/// Marker extension attached to responses produced by the embedded Hexgate `/api/hex/*` router.
+///
+/// Lets Lux's outer `reject_unmatched_api_path` middleware distinguish intentional HTML responses
+/// returned by Hexgate handlers (e.g. sandboxed plugin UI assets `/api/hex/plugins/{id}/ui-assets/*`
+/// and OAuth callback pages) from Lux's top-level SPA `index.html` fallback.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EmbeddedHexgateResponse;
+
 /// Builds the `/api/hex/*` router mounted on Lux's ready tree.
 ///
 /// Each request:
@@ -31,7 +39,10 @@ pub(super) fn embedded_api_router(state: &ReadyAppState) -> Router {
             }
             rewrite_nested_hex_api_uri(request.uri_mut());
             match inner.oneshot(request).await {
-                Ok(response) => Ok(response),
+                Ok(mut response) => {
+                    response.extensions_mut().insert(EmbeddedHexgateResponse);
+                    Ok(response)
+                }
                 Err(never) => match never {},
             }
         }
@@ -267,7 +278,16 @@ pub(super) async fn emby_media_segments(
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_nested_hex_api_path;
+    use super::{EmbeddedHexgateResponse, reject_unmatched_api_path, rewrite_nested_hex_api_path};
+    use axum::{
+        Router,
+        body::Body,
+        http::{HeaderValue, Request, StatusCode, header::CONTENT_TYPE},
+        middleware,
+        response::IntoResponse,
+        routing::get,
+    };
+    use tower::ServiceExt;
 
     #[test]
     fn rewrites_nested_hex_api_paths_cleanly() {
@@ -287,5 +307,59 @@ mod tests {
             rewrite_nested_hex_api_path("/hexgate/expired-notice.mp4"),
             "/hexgate/expired-notice.mp4"
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_hexgate_html_responses_bypass_spa_fallback_rejection() {
+        let app = Router::new()
+            .route(
+                "/api/hex/plugins/hdhaven/ui-assets/index.html",
+                get(|| async {
+                    let mut resp =
+                        (StatusCode::OK, "<!DOCTYPE html><h1>HDHaven</h1>").into_response();
+                    resp.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    );
+                    resp.extensions_mut().insert(EmbeddedHexgateResponse);
+                    resp
+                }),
+            )
+            .fallback(get(|| async {
+                let mut resp = (StatusCode::OK, "<!DOCTYPE html><div>SPA</div>").into_response();
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                resp
+            }))
+            .layer(middleware::from_fn(reject_unmatched_api_path));
+
+        let ui_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hex/plugins/hdhaven/ui-assets/index.html?ticket=test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+        let ui_body = axum::body::to_bytes(ui_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&ui_body).unwrap().contains("HDHaven"));
+
+        let unmatched_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unmatched_resp.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -172,6 +172,9 @@ export function resolveSourceIconAsset(opts: {
   if (type === "dian115" || type === "nullbr") {
     return { src: "/source-icons/dian115.svg", frame: "full" }
   }
+  if (type === "hdhaven") {
+    return { src: "/source-icons/hdhaven.png", frame: "padded" }
+  }
   if (type === "anime") {
     const rawSite = (opts.animeSite || "").trim().toLowerCase()
     const site =

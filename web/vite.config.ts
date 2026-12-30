@@ -1,12 +1,78 @@
+import fs from "node:fs";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
 const webNodeModules = (pkg: string) => path.resolve(__dirname, "node_modules", pkg);
+const hexWebPublicDir = path.resolve(__dirname, "../hex-web/public");
+
+const STATIC_MIME_BY_EXT: Record<string, string> = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+};
+
+function copyMissingAssets(srcDir: string, dstDir: string) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyMissingAssets(srcPath, dstPath);
+    } else if (!fs.existsSync(dstPath)) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function hexWebPublicAssetsPlugin(): Plugin {
+  let outDir = path.resolve(__dirname, "dist");
+  const webPublicDir = path.resolve(__dirname, "public");
+  return {
+    name: "lux-hex-web-public-assets",
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (!req.url || (req.method !== "GET" && req.method !== "HEAD")) {
+          next();
+          return;
+        }
+        const rawPath = req.url.split("?")[0] || "";
+        const rel = decodeURIComponent(rawPath).replace(/^\/+/, "");
+        if (!rel || rel.includes("..")) {
+          next();
+          return;
+        }
+        const primary = path.resolve(webPublicDir, rel);
+        if (primary.startsWith(webPublicDir) && fs.existsSync(primary) && fs.statSync(primary).isFile()) {
+          next();
+          return;
+        }
+        const fallback = path.resolve(hexWebPublicDir, rel);
+        if (fallback.startsWith(hexWebPublicDir) && fs.existsSync(fallback) && fs.statSync(fallback).isFile()) {
+          const ext = path.extname(fallback).toLowerCase();
+          res.setHeader("Content-Type", STATIC_MIME_BY_EXT[ext] || "application/octet-stream");
+          fs.createReadStream(fallback).pipe(res);
+          return;
+        }
+        next();
+      });
+    },
+    closeBundle() {
+      copyMissingAssets(hexWebPublicDir, outDir);
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), hexWebPublicAssetsPlugin()],
   resolve: {
     dedupe: [
       "react",

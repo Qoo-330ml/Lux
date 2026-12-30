@@ -19,6 +19,7 @@ test("all mapped static source icon files exist in frontend/public", () => {
     "/source-icons/tg.svg",
     "/source-icons/pansou.png",
     "/source-icons/dian115.svg",
+    "/source-icons/hdhaven.png",
     ...Object.values(ANIME_SITE_ICON_MAP).map(a => a.src),
     ...Object.values(PT_SITE_ICON_MAP),
   ])
@@ -50,6 +51,10 @@ test("resolveSourceIconAsset resolves built-in sources, anime sites, PT sites, d
   assert.deepEqual(resolveSourceIconAsset({ type: "dian115" }), {
     src: "/source-icons/dian115.svg",
     frame: "full",
+  })
+  assert.deepEqual(resolveSourceIconAsset({ type: "hdhaven" }), {
+    src: "/source-icons/hdhaven.png",
+    frame: "padded",
   })
 
   // Anime sites: explicit site key & URL inference

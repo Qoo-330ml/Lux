@@ -14,13 +14,19 @@ COPY web/public ./public
 COPY web/scripts ./scripts
 COPY web/src ./src
 COPY hex-web/src /src/hex-web/src
+COPY hex-web/public /src/hex-web/public
 RUN pnpm build
 
 # Split built SPA into rarely-changing static brand assets vs hashed app bundles
 # so routine UI updates only transfer the small hashed app layer.
 RUN mkdir -p /out-static /out-app \
     && cp -a dist/. /out-app/ \
-    && for f in lux-poster-wall.jpg favicon.svg favicon-white.svg logo.svg logo-black.svg logo-white.svg media-capability-probe.html media-capability-probe.js; do \
+    && for d in source-icons avatars; do \
+         if [ -d "/out-app/${d}" ]; then \
+           mv "/out-app/${d}" "/out-static/${d}"; \
+         fi; \
+       done \
+    && for f in lux-poster-wall.jpg favicon.svg favicon-white.svg logo.svg logo-black.svg logo-white.svg media-capability-probe.html media-capability-probe.js icons.png avater.jpg logo.png notification-default.png; do \
          for ext in "" ".gz"; do \
            if [ -f "/out-app/${f}${ext}" ]; then \
              mv "/out-app/${f}${ext}" "/out-static/${f}${ext}"; \

@@ -527,7 +527,12 @@ pub(super) async fn reject_unmatched_api_path(request: Request<Body>, next: Next
         None
     };
     let response = next.run(request).await;
-    let is_html_fallback = response.status().is_success()
+    let is_embedded_hexgate = response
+        .extensions()
+        .get::<hexgate_mount::EmbeddedHexgateResponse>()
+        .is_some();
+    let is_html_fallback = !is_embedded_hexgate
+        && response.status().is_success()
         && response
             .headers()
             .get(CONTENT_TYPE)
