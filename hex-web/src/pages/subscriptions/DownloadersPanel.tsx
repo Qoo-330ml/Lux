@@ -30,6 +30,22 @@ type Props = {
   onOpenConsole?: (id: string) => void
 }
 
+type DownloadersPanelCache = {
+  loaded: boolean
+  plugins: PluginDescriptor[]
+  instances: PluginInstance[]
+  statuses: Record<string, DownloaderStatus | null>
+  landingChecks: LandingCheckResult[]
+}
+
+const downloadersPanelCache: DownloadersPanelCache = {
+  loaded: false,
+  plugins: [],
+  instances: [],
+  statuses: {},
+  landingChecks: [],
+}
+
 export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onOpenConsole }: Props) {
   const navigate = useNavigate()
   const { toast } = useToast()
@@ -39,11 +55,11 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onO
     },
     [toast],
   )
-  const [plugins, setPlugins] = useState<PluginDescriptor[]>([])
-  const [instances, setInstances] = useState<PluginInstance[]>([])
-  const [statuses, setStatuses] = useState<Record<string, DownloaderStatus | null>>({})
-  const [landingChecks, setLandingChecks] = useState<LandingCheckResult[]>([])
-  const [loading, setLoading] = useState(true)
+  const [plugins, setPlugins] = useState<PluginDescriptor[]>(() => downloadersPanelCache.plugins)
+  const [instances, setInstances] = useState<PluginInstance[]>(() => downloadersPanelCache.instances)
+  const [statuses, setStatuses] = useState<Record<string, DownloaderStatus | null>>(() => downloadersPanelCache.statuses)
+  const [landingChecks, setLandingChecks] = useState<LandingCheckResult[]>(() => downloadersPanelCache.landingChecks)
+  const [loading, setLoading] = useState(() => !downloadersPanelCache.loaded)
   const [polling, setPolling] = useState(false)
   const [addPickerOpen, setAddPickerOpen] = useState(false)
 
@@ -66,8 +82,9 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onO
     title: string
   } | null>(null)
 
-  const loadAll = useCallback(async () => {
-    setLoading(true)
+  const loadAll = useCallback(async (silent = downloadersPanelCache.loaded) => {
+    const showSpinner = !silent && !downloadersPanelCache.loaded
+    if (showSpinner) setLoading(true)
     try {
       const [plugRes, landRes] = await Promise.all([
         apiFetch("/api/plugins?category=downloader"),
@@ -76,13 +93,19 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onO
       let loadedInstances: PluginInstance[] = []
       if (plugRes.ok) {
         const d = await plugRes.json()
-        setPlugins(Array.isArray(d.plugins) ? d.plugins : [])
+        const nextPlugins = Array.isArray(d.plugins) ? d.plugins : []
         loadedInstances = Array.isArray(d.instances) ? d.instances : []
+        downloadersPanelCache.plugins = nextPlugins
+        downloadersPanelCache.instances = loadedInstances
+        downloadersPanelCache.loaded = true
+        setPlugins(nextPlugins)
         setInstances(loadedInstances)
       }
       if (landRes.ok) {
         const d = await landRes.json()
-        setLandingChecks(Array.isArray(d.checks) ? d.checks : [])
+        const nextChecks = Array.isArray(d.checks) ? d.checks : []
+        downloadersPanelCache.landingChecks = nextChecks
+        setLandingChecks(nextChecks)
       }
       const nextStatuses: Record<string, DownloaderStatus | null> = {}
       await Promise.all(
@@ -99,16 +122,17 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onO
             }
           }),
       )
+      downloadersPanelCache.statuses = nextStatuses
       setStatuses(nextStatuses)
     } catch (err: unknown) {
       notify("error", getErrorMessage(err))
     } finally {
-      setLoading(false)
+      if (showSpinner) setLoading(false)
     }
   }, [notify])
 
   useEffect(() => {
-    void loadAll()
+    void loadAll(downloadersPanelCache.loaded)
   }, [loadAll])
 
   const openCreate = (desc: PluginDescriptor) => {

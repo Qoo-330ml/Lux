@@ -4,6 +4,11 @@ import { apiQuery } from "@/lib/query"
 import { useToast } from "@/lib/toast"
 import { getErrorMessage, type PluginManifest, type PluginUIEntry } from "@/lib/config"
 import {
+  getAllCachedPluginActions,
+  isCacheableReadAction,
+  setCachedPluginAction,
+} from "@/lib/pluginActionCache"
+import {
   collectHexgateThemeTokens,
   PLUGIN_BRIDGE_CHANNEL,
   PLUGIN_SANDBOX_ATTR,
@@ -79,6 +84,7 @@ export default function PluginSandboxFrame({
 
   const pushInitPayload = useCallback(() => {
     const theme = collectHexgateThemeTokens()
+    const cachedActions = getAllCachedPluginActions(pluginId, instanceId || "")
     postToFrame("init", {
       plugin_id: pluginId,
       instance_id: instanceId || "",
@@ -86,6 +92,7 @@ export default function PluginSandboxFrame({
       version: manifest?.version || "",
       ui_entry: ticketInfo?.ui_entry || manifest?.ui_entry || null,
       theme,
+      cached_actions: cachedActions,
     })
   }, [instanceId, manifest, pluginId, postToFrame, ticketInfo])
 
@@ -257,6 +264,22 @@ export default function PluginSandboxFrame({
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ params: p.params || {} }),
             })
+            if (
+              isCacheableReadAction(actionId) &&
+              data &&
+              data.ok !== false &&
+              data.data &&
+              typeof data.data === "object" &&
+              !Array.isArray(data.data)
+            ) {
+              setCachedPluginAction(
+                pluginId,
+                instanceId || "",
+                actionId,
+                data.data as Record<string, unknown>,
+                typeof data.message === "string" ? data.message : "",
+              )
+            }
             reply(true, data)
           } catch (err) {
             reply(false, undefined, getErrorMessage(err, `执行动作 ${actionId} 失败`))

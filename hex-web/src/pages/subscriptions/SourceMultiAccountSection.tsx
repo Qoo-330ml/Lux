@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   AlertCircle,
   CheckCircle2,
@@ -13,6 +13,10 @@ import {
 } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
+import {
+  getCachedPluginAction,
+  setCachedPluginAction,
+} from "@/lib/pluginActionCache"
 import { useToast } from "@/lib/toast"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -64,15 +68,31 @@ export default function SourceMultiAccountSection({
   const listActionId = pluginId === "dian115" && hasEntitlementsAction ? "entitlements" : "account_info"
   const isOAuthPrimary = Boolean(oauthFlow)
 
-  const [loading, setLoading] = useState(false)
-  const [loadError, setLoadError] = useState("")
-  const [snapshot, setSnapshot] = useState<AccountsSnapshot>({
+  const emptySnapshot: AccountsSnapshot = {
     accounts: [],
     totalCount: 0,
     availableCount: 0,
     totalPoints: null,
     message: "",
-  })
+  }
+
+  const readCachedSnapshot = useCallback(
+    (targetInstanceId: string): AccountsSnapshot | null => {
+      if (!targetInstanceId) return null
+      const cached = getCachedPluginAction(pluginId, targetInstanceId, listActionId)
+      if (!cached) return null
+      return normalizeAccountList(pluginId, cached.data, cached.message)
+    },
+    [listActionId, pluginId],
+  )
+
+  const initialCached = readCachedSnapshot(instanceId)
+  const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [fromCache, setFromCache] = useState(Boolean(initialCached))
+  const [loadError, setLoadError] = useState("")
+  const [snapshot, setSnapshot] = useState<AccountsSnapshot>(() => initialCached ?? emptySnapshot)
+  const requestSeqRef = useRef(0)
 
   // Add / re-login popup state
   const [addDialogOpen, setAddDialogOpen] = useState(false)
@@ -98,7 +118,8 @@ export default function SourceMultiAccountSection({
   }, [addDialogOpen, removeTarget, onSubDialogOpenChange])
 
   const loadAccounts = useCallback(
-    async (targetInstanceId: string) => {
+    async (targetInstanceId: string, options?: { hydrateCache?: boolean }) => {
+      const seq = ++requestSeqRef.current
       if (!targetInstanceId) {
         setSnapshot({
           accounts: [],
@@ -107,10 +128,41 @@ export default function SourceMultiAccountSection({
           totalPoints: null,
           message: "",
         })
+        setFromCache(false)
+        setLoading(false)
+        setRefreshing(false)
         setLoadError("")
         return
       }
-      setLoading(true)
+
+      let hasVisibleData = false
+      if (options?.hydrateCache) {
+        const cached = readCachedSnapshot(targetInstanceId)
+        if (cached) {
+          setSnapshot(cached)
+          setFromCache(true)
+          hasVisibleData = true
+        } else {
+          setSnapshot({
+            accounts: [],
+            totalCount: 0,
+            availableCount: 0,
+            totalPoints: null,
+            message: "",
+          })
+          setFromCache(false)
+        }
+      } else {
+        hasVisibleData = Boolean(readCachedSnapshot(targetInstanceId))
+      }
+
+      if (hasVisibleData) {
+        setRefreshing(true)
+        setLoading(false)
+      } else {
+        setLoading(true)
+        setRefreshing(false)
+      }
       setLoadError("")
       try {
         const res = await apiFetch(
@@ -121,19 +173,27 @@ export default function SourceMultiAccountSection({
         if (!res.ok) {
           throw new Error(json.error || json.message || `读取账号列表失败 (HTTP ${res.status})`)
         }
+        if (seq !== requestSeqRef.current) return
         const data = (json.data && typeof json.data === "object" ? json.data : {}) as Record<string, unknown>
-        setSnapshot(normalizeAccountList(pluginId, data, asStr(json.message)))
+        const message = asStr(json.message)
+        setCachedPluginAction(pluginId, targetInstanceId, listActionId, data, message)
+        setSnapshot(normalizeAccountList(pluginId, data, message))
+        setFromCache(false)
       } catch (err) {
+        if (seq !== requestSeqRef.current) return
         setLoadError(getErrorMessage(err, "读取已登录账号失败"))
       } finally {
-        setLoading(false)
+        if (seq === requestSeqRef.current) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     },
-    [listActionId, pluginId],
+    [listActionId, pluginId, readCachedSnapshot],
   )
 
   useEffect(() => {
-    void loadAccounts(instanceId)
+    void loadAccounts(instanceId, { hydrateCache: true })
   }, [instanceId, refreshNonce, loadAccounts])
 
   const persistConfigPatch = async (targetInstanceId: string, patch: Record<string, unknown>) => {
@@ -306,6 +366,11 @@ export default function SourceMultiAccountSection({
             {totalCount > 0 && totalPoints !== null && (
               <Badge variant="outline">总积分 {totalPoints}</Badge>
             )}
+            {refreshing && (
+              <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                {fromCache ? "缓存已显示 · 后台刷新中..." : "刷新中..."}
+              </Badge>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {instanceId && (
@@ -314,11 +379,11 @@ export default function SourceMultiAccountSection({
                 size="sm"
                 variant="ghost"
                 className="h-7 px-2 text-xs"
-                disabled={loading}
+                disabled={loading || refreshing}
                 aria-label="刷新账号状态"
                 onClick={() => void loadAccounts(instanceId)}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading || refreshing ? "animate-spin" : ""}`} />
               </Button>
             )}
             {isOAuthPrimary && (
@@ -360,7 +425,7 @@ export default function SourceMultiAccountSection({
           <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-600 dark:text-rose-400">
             <span className="flex items-center gap-1.5">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              {loadError}
+              {fromCache ? `后台刷新失败（当前显示缓存）：${loadError}` : loadError}
             </span>
             {instanceId && (
               <Button
@@ -459,6 +524,7 @@ export default function SourceMultiAccountSection({
                       )}
                       {acc.checkedInToday !== null && (
                         <span
+                          title={acc.lastCheckinResult || undefined}
                           className={`rounded-md px-1.5 py-0.5 ${
                             acc.checkedInToday
                               ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"

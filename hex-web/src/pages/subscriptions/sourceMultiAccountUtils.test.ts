@@ -89,6 +89,7 @@ test("normalizeAccountList maps dian115 entitlements cards with unlock & big pac
           big_package_remaining: 2,
           big_package_limit: 3,
           checked_in_today: true,
+          last_checkin_result: "盲盒签到命中 +8 积分",
           ok: true,
         },
         {
@@ -116,6 +117,7 @@ test("normalizeAccountList maps dian115 entitlements cards with unlock & big pac
   assert.equal(snap.accounts[0].quotaText, "普通余 8/10")
   assert.equal(snap.accounts[0].extraQuotaText, "大包余 2/3")
   assert.equal(snap.accounts[0].checkedInToday, true)
+  assert.equal(snap.accounts[0].lastCheckinResult, "盲盒签到命中 +8 积分")
   assert.equal(snap.accounts[0].isPrimary, true)
 
   assert.equal(snap.accounts[1].title, "b@example.com")

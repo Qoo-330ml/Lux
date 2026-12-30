@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import { Check, Copy, ExternalLink, ListFilter, QrCode, Rss, Trash2 } from "lucide-react"
 import { apiFetch, isUnifiedLuxSpa } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
+import { invalidatePluginInstanceCache } from "@/lib/pluginActionCache"
 import { useToast } from "@/lib/toast"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { Button } from "@/components/ui/button"
@@ -282,6 +283,7 @@ export default function SourceInstanceEditorDrawer({
         { method: "DELETE" },
       )
       if (!res.ok) throw new Error("删除失败")
+      invalidatePluginInstanceCache(selectedPlugin.id, targetId)
       toast({ variant: "success", text: `已删除源实例 ${label}` })
       onClose()
       await onDeleted()

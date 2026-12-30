@@ -1,4 +1,5 @@
-import { Copy } from "lucide-react"
+import { Copy, Loader2 } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { copyText } from "@/lib/utils"
@@ -21,11 +22,24 @@ export default function StorageActionResultDialog({
         {result && (
           <>
             <DialogHeader>
-              <DialogTitle>{result.title}</DialogTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <DialogTitle>{result.title}</DialogTitle>
+                {result.refreshing && (
+                  <Badge variant="outline" className="gap-1 text-[10px] font-normal text-muted-foreground">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    {result.fromCache ? "缓存已显示 · 后台刷新中..." : "刷新中..."}
+                  </Badge>
+                )}
+              </div>
               <DialogDescription>
                 {result.instanceName} · {result.message}
               </DialogDescription>
             </DialogHeader>
+            {result.refreshError && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+                后台刷新失败（当前显示缓存）：{result.refreshError}
+              </div>
+            )}
             <div className="space-y-2 py-2">
               {Object.entries(result.data).map(([key, val]) => {
                 const formatted = formatActionValue(key, val)

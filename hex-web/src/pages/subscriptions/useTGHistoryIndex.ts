@@ -1,6 +1,10 @@
 import { useCallback, useState } from "react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
+import {
+  getCachedPluginAction,
+  setCachedPluginAction,
+} from "@/lib/pluginActionCache"
 import { useToast } from "@/lib/toast"
 import { usePolling } from "@/lib/usePolling"
 import type { HistoryStatusPayload } from "./SourceAuxDialogs"
@@ -30,6 +34,13 @@ export function useTGHistoryIndex() {
         }
         if (signal?.aborted) return
         const payload = (json.data || {}) as HistoryStatusPayload
+        setCachedPluginAction(
+          inst.type,
+          inst.id,
+          "history_status",
+          payload as unknown as Record<string, unknown>,
+          typeof json.message === "string" ? json.message : "",
+        )
         setData(payload)
         if (!silent && payload.default_backfill_pages && payload.default_backfill_pages > 0) {
           setBackfillPages(String(payload.default_backfill_pages))
@@ -49,7 +60,12 @@ export function useTGHistoryIndex() {
   const openDialog = useCallback(
     (inst: PluginInstance) => {
       setTarget(inst)
-      setData(null)
+      const cached = getCachedPluginAction(inst.type, inst.id, "history_status")
+      const cachedPayload = (cached?.data as unknown as HistoryStatusPayload) || null
+      setData(cachedPayload)
+      if (cachedPayload?.default_backfill_pages && cachedPayload.default_backfill_pages > 0) {
+        setBackfillPages(String(cachedPayload.default_backfill_pages))
+      }
       setBackfillReset(false)
       void fetchStatus(inst, false)
     },

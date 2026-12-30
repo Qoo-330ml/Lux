@@ -13,6 +13,7 @@ export type ManagedAccountCard = {
   quotaText: string
   extraQuotaText: string
   checkedInToday: boolean | null
+  lastCheckinResult: string
   email: string
 }
 
@@ -93,6 +94,7 @@ export function normalizeAccountList(
         quotaText,
         extraQuotaText: "",
         checkedInToday,
+        lastCheckinResult: asStr(item.last_checkin_result),
         email: "",
       }
     }
@@ -150,6 +152,7 @@ export function normalizeAccountList(
       quotaText,
       extraQuotaText,
       checkedInToday,
+      lastCheckinResult: asStr(item.last_checkin_result),
       email: email || (accountKey.includes("@") ? accountKey : ""),
     }
   })

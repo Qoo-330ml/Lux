@@ -15,6 +15,12 @@ import {
   type PluginManifest,
 } from "@/lib/config"
 import { apiFetch } from "@/lib/utils"
+import {
+  buildPluginActionCacheKey,
+  getCachedPluginAction,
+  isCacheableReadAction,
+  setCachedPluginAction,
+} from "@/lib/pluginActionCache"
 import StorageActionResultDialog from "./StorageActionResultDialog"
 import StorageInstanceCard from "./StorageInstanceCard"
 import StorageInstanceDrawer from "./StorageInstanceDrawer"
@@ -49,6 +55,9 @@ interface StoragePoolSectionProps {
   ref?: Ref<StoragePoolSectionHandle>
 }
 
+let cachedStorageDescriptors: PluginDescriptor[] = []
+let storageDescriptorsLoaded = false
+
 export default function StoragePoolSection({
   instances,
   embyUsers,
@@ -58,8 +67,8 @@ export default function StoragePoolSection({
   onOpenInstanceFiles,
   ref,
 }: StoragePoolSectionProps) {
-  const [descriptors, setDescriptors] = useState<PluginDescriptor[]>([])
-  const [loadingPlugins, setLoadingPlugins] = useState(true)
+  const [descriptors, setDescriptors] = useState<PluginDescriptor[]>(() => cachedStorageDescriptors)
+  const [loadingPlugins, setLoadingPlugins] = useState(() => !storageDescriptorsLoaded)
   const [testingIndex, setTestingIndex] = useState<number | null>(null)
   const [testingAll, setTestingAll] = useState(false)
   const [runningActionKey, setRunningActionKey] = useState<string | null>(null)
@@ -83,6 +92,8 @@ export default function StoragePoolSection({
           throw new Error(data.error || `加载存储插件列表失败 (HTTP ${res.status})`)
         }
         if (active && Array.isArray(data.plugins)) {
+          cachedStorageDescriptors = data.plugins
+          storageDescriptorsLoaded = true
           setDescriptors(data.plugins)
         }
       } catch (err: unknown) {
@@ -357,11 +368,32 @@ export default function StoragePoolSection({
 
   const executeActionRequest = async (inst: PluginInstance, action: PluginActionSpec, params: Record<string, unknown>) => {
     const pType = normalizePluginType(inst.type)
+    const instId = inst.id || inst.name
     const key = `${inst.id}:${action.id}`
+    const cacheable = isCacheableReadAction(action.id) && Object.keys(params).length === 0
+    const cacheKey = buildPluginActionCacheKey(pType, instId, action.id)
+    let showedCached = false
+
+    if (cacheable) {
+      const cached = getCachedPluginAction(pType, instId, action.id)
+      if (cached && Object.keys(cached.data).length > 0) {
+        showedCached = true
+        setActionResultModal({
+          title: action.title,
+          instanceName: inst.name || pType,
+          message: cached.message || "已显示缓存结果",
+          data: cached.data,
+          cacheKey,
+          fromCache: true,
+          refreshing: true,
+        })
+      }
+    }
+
     setRunningActionKey(key)
     try {
       const res = await apiFetch(
-        `/api/plugins/${encodeURIComponent(pType)}/instances/${encodeURIComponent(inst.id || inst.name)}/actions/${encodeURIComponent(action.id)}`,
+        `/api/plugins/${encodeURIComponent(pType)}/instances/${encodeURIComponent(instId)}/actions/${encodeURIComponent(action.id)}`,
         { method: "POST", body: JSON.stringify({ params }) },
       )
       const data = await res.json()
@@ -369,18 +401,47 @@ export default function StoragePoolSection({
         throw new Error(data.error || `${action.title} 执行失败`)
       }
       const msg = data.message || `${action.title} 执行完成`
-      onNotify("success", msg)
+      if (!showedCached) {
+        onNotify("success", msg)
+      }
       setPendingAction(null)
       if (data.data && typeof data.data === "object" && !Array.isArray(data.data) && Object.keys(data.data as Record<string, unknown>).length > 0) {
-        setActionResultModal({
+        const payload = data.data as Record<string, unknown>
+        if (cacheable) {
+          setCachedPluginAction(pType, instId, action.id, payload, msg)
+        }
+        const nextModal: StorageActionResultModalState = {
           title: action.title,
           instanceName: inst.name || pType,
           message: msg,
-          data: data.data as Record<string, unknown>,
-        })
+          data: payload,
+          cacheKey,
+          fromCache: false,
+          refreshing: false,
+        }
+        if (showedCached) {
+          setActionResultModal(prev => (prev && prev.cacheKey === cacheKey ? nextModal : prev))
+        } else {
+          setActionResultModal(nextModal)
+        }
+      } else if (showedCached) {
+        setActionResultModal(prev =>
+          prev && prev.cacheKey === cacheKey
+            ? { ...prev, message: msg, fromCache: false, refreshing: false, refreshError: undefined }
+            : prev,
+        )
       }
     } catch (err: unknown) {
-      onNotify("error", getErrorMessage(err, `${action.title} 执行失败`))
+      const errMsg = getErrorMessage(err, `${action.title} 执行失败`)
+      if (showedCached) {
+        setActionResultModal(prev =>
+          prev && prev.cacheKey === cacheKey
+            ? { ...prev, refreshing: false, refreshError: errMsg }
+            : prev,
+        )
+      } else {
+        onNotify("error", errMsg)
+      }
     } finally {
       setRunningActionKey(null)
     }

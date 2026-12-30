@@ -46,6 +46,10 @@ export interface StorageActionResultModalState {
   instanceName: string
   message: string
   data: Record<string, unknown>
+  cacheKey?: string
+  fromCache?: boolean
+  refreshing?: boolean
+  refreshError?: string
 }
 
 export interface StorageSandboxTarget {

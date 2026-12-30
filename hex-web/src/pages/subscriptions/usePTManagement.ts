@@ -24,40 +24,70 @@ export type PTManagementState = {
   setLastReport: (rep: PTCookieSyncReport | null) => void
 }
 
+type PTManagementCache = {
+  catalogLoaded: boolean
+  sites: PTSiteCatalogItem[]
+  siteConfigDir: string
+  syncLoaded: boolean
+  syncConfig: PTCookieSyncConfigView | null
+  lastReport: PTCookieSyncReport | null
+  keepaliveLoaded: boolean
+  keepaliveStatus: PTKeepaliveStatusPayload | null
+}
+
+const ptManagementCache: PTManagementCache = {
+  catalogLoaded: false,
+  sites: [],
+  siteConfigDir: "data/site-configs",
+  syncLoaded: false,
+  syncConfig: null,
+  lastReport: null,
+  keepaliveLoaded: false,
+  keepaliveStatus: null,
+}
+
 export function usePTManagement(refreshKey = 0): PTManagementState {
   const { toast } = useToast()
-  const [catalogLoading, setCatalogLoading] = useState(true)
-  const [sites, setSites] = useState<PTSiteCatalogItem[]>([])
-  const [siteConfigDir, setSiteConfigDir] = useState("data/site-configs")
+  const [catalogLoading, setCatalogLoading] = useState(() => !ptManagementCache.catalogLoaded)
+  const [sites, setSites] = useState<PTSiteCatalogItem[]>(() => ptManagementCache.sites)
+  const [siteConfigDir, setSiteConfigDir] = useState(() => ptManagementCache.siteConfigDir)
 
-  const [syncLoading, setSyncLoading] = useState(true)
-  const [syncConfig, setSyncConfig] = useState<PTCookieSyncConfigView | null>(null)
-  const [lastReport, setLastReport] = useState<PTCookieSyncReport | null>(null)
+  const [syncLoading, setSyncLoading] = useState(() => !ptManagementCache.syncLoaded)
+  const [syncConfig, setSyncConfig] = useState<PTCookieSyncConfigView | null>(() => ptManagementCache.syncConfig)
+  const [lastReport, setLastReport] = useState<PTCookieSyncReport | null>(() => ptManagementCache.lastReport)
 
-  const [keepaliveLoading, setKeepaliveLoading] = useState(true)
-  const [keepaliveStatus, setKeepaliveStatus] = useState<PTKeepaliveStatusPayload | null>(null)
+  const [keepaliveLoading, setKeepaliveLoading] = useState(() => !ptManagementCache.keepaliveLoaded)
+  const [keepaliveStatus, setKeepaliveStatus] = useState<PTKeepaliveStatusPayload | null>(
+    () => ptManagementCache.keepaliveStatus,
+  )
 
   const loadCatalog = useCallback(async () => {
-    setCatalogLoading(true)
+    const showSpinner = !ptManagementCache.catalogLoaded
+    if (showSpinner) setCatalogLoading(true)
     try {
       const res = await apiFetch("/api/pt/sites/catalog")
       const json = await res.json().catch(() => ({}))
       if (!res.ok) {
         throw new Error(json.error || `加载 PT 站点目录失败 (HTTP ${res.status})`)
       }
-      setSites(json.sites || [])
+      const nextSites = (json.sites || []) as PTSiteCatalogItem[]
+      ptManagementCache.sites = nextSites
+      ptManagementCache.catalogLoaded = true
+      setSites(nextSites)
       if (json.site_config_dir) {
+        ptManagementCache.siteConfigDir = json.site_config_dir
         setSiteConfigDir(json.site_config_dir)
       }
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "加载 PT 站点目录失败") })
     } finally {
-      setCatalogLoading(false)
+      if (showSpinner) setCatalogLoading(false)
     }
   }, [toast])
 
   const loadSyncConfig = useCallback(async () => {
-    setSyncLoading(true)
+    const showSpinner = !ptManagementCache.syncLoaded
+    if (showSpinner) setSyncLoading(true)
     try {
       const res = await apiFetch("/api/pt/cookie-sync/config")
       const json = await res.json().catch(() => ({}))
@@ -65,30 +95,37 @@ export function usePTManagement(refreshKey = 0): PTManagementState {
         throw new Error(json.error || `加载 PT 策略配置失败 (HTTP ${res.status})`)
       }
       const data = json.data as PTCookieSyncConfigView
+      ptManagementCache.syncConfig = data
+      ptManagementCache.syncLoaded = true
       setSyncConfig(data)
       if (data?.last_sync) {
+        ptManagementCache.lastReport = data.last_sync
         setLastReport(data.last_sync)
       }
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "加载 PT 策略配置失败") })
     } finally {
-      setSyncLoading(false)
+      if (showSpinner) setSyncLoading(false)
     }
   }, [toast])
 
   const loadKeepaliveStatus = useCallback(async () => {
-    setKeepaliveLoading(true)
+    const showSpinner = !ptManagementCache.keepaliveLoaded
+    if (showSpinner) setKeepaliveLoading(true)
     try {
       const res = await apiFetch("/api/pt/keepalive/status")
       const json = await res.json().catch(() => ({}))
       if (!res.ok) {
         throw new Error(json.error || `加载 PT 保活状态失败 (HTTP ${res.status})`)
       }
-      setKeepaliveStatus((json.data as PTKeepaliveStatusPayload) || null)
+      const nextStatus = (json.data as PTKeepaliveStatusPayload) || null
+      ptManagementCache.keepaliveStatus = nextStatus
+      ptManagementCache.keepaliveLoaded = true
+      setKeepaliveStatus(nextStatus)
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "加载 PT 保活状态失败") })
     } finally {
-      setKeepaliveLoading(false)
+      if (showSpinner) setKeepaliveLoading(false)
     }
   }, [toast])
 
