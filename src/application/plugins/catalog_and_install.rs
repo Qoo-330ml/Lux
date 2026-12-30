@@ -1369,8 +1369,7 @@ async fn find_bundled_plugin_archives(
             continue;
         };
         let matches_plugin = file_name == exact_name
-            || (file_name.starts_with(&prefix)
-                && path.extension().is_some_and(|ext| ext == "zip"));
+            || (file_name.starts_with(&prefix) && path.extension().is_some_and(|ext| ext == "zip"));
         if matches_plugin {
             candidates.push(path);
         }

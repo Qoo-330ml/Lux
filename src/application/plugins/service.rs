@@ -115,7 +115,6 @@ impl PluginService {
         let catalog = self.catalog_snapshot().await;
         let canonical_id = self.canonical_plugin_id(requested_id, &catalog);
         if let Some(plugin) = catalog.get(&canonical_id)
-            && !plugin.is_builtin()
             && let Some(icon_path) = plugin.icon_path.clone()
         {
             let root_path = plugin.root_path.clone();

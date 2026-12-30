@@ -2085,18 +2085,16 @@ pub(super) fn read_manifest_strm_target_with_policy_sync(
         let source = std::io::Error::last_os_error();
         let link_path = root_path.join(relative_path);
         if source.raw_os_error() == Some(libc::ELOOP) && expected_observation.is_symlink {
-            let canonical_root = std::fs::canonicalize(root_path).map_err(|err| {
-                ScannerError::Io {
+            let canonical_root =
+                std::fs::canonicalize(root_path).map_err(|err| ScannerError::Io {
                     path: root_path.to_owned(),
                     source: err,
-                }
-            })?;
-            let canonical_target = std::fs::canonicalize(&link_path).map_err(|err| {
-                ScannerError::Io {
+                })?;
+            let canonical_target =
+                std::fs::canonicalize(&link_path).map_err(|err| ScannerError::Io {
                     path: link_path.clone(),
                     source: err,
-                }
-            })?;
+                })?;
             if !policy.allows_target(&canonical_root, &canonical_target) {
                 tracing::warn!(
                     path = %link_path.display(),

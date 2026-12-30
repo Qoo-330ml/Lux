@@ -2981,15 +2981,15 @@ async fn manifest_strm_read_rejects_same_inode_replaced_by_symlink()
     target_os = "ios"
 ))]
 #[tokio::test]
-async fn manifest_strm_read_allows_in_root_symlink_target()
--> Result<(), Box<dyn std::error::Error>> {
+async fn manifest_strm_read_allows_in_root_symlink_target() -> Result<(), Box<dyn std::error::Error>>
+{
     let temp_dir = tempfile::tempdir()?;
     let library_path = temp_dir.path().join("Library");
     let targets_dir = library_path.join("Targets");
     std::fs::create_dir_all(&targets_dir)?;
     let root = std::fs::canonicalize(library_path)?;
     let target_path = root.join("Targets").join("Real.Movie.2025.strm");
-    std::fs::write(&target_path, "lux://115/pickcode-in-root\n")?;
+    std::fs::write(&target_path, "https://example.invalid/in-root.mkv\n")?;
     let link_path = root.join("Linked.Movie.2025.strm");
     std::os::unix::fs::symlink(&target_path, &link_path)?;
 
@@ -3011,8 +3011,14 @@ async fn manifest_strm_read_allows_in_root_symlink_target()
         observation,
     )
     .await?;
-    assert_eq!(target.kind, crate::application::strm_target::StrmTargetKind::Url);
-    assert_eq!(target.value.as_deref(), Some("lux://115/pickcode-in-root"));
+    assert_eq!(
+        target.kind,
+        crate::application::strm_target::StrmTargetKind::Url
+    );
+    assert_eq!(
+        target.value.as_deref(),
+        Some("https://example.invalid/in-root.mkv")
+    );
     Ok(())
 }
 

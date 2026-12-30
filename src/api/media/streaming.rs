@@ -235,7 +235,7 @@ pub(in super::super) async fn lux_download(
     if !user.can_download {
         return Err(StatusCode::FORBIDDEN.into());
     }
-    if let Some(response) = strm_download_redirect(&state, &source).await {
+    if let Some(response) = strm_download_redirect(&state, &headers, &source).await {
         return Ok(response);
     }
     let downloads = state.downloads().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -727,7 +727,7 @@ pub(in super::super) async fn emby_download(
     if !auth_principal.can_download() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(response) = strm_download_redirect(&state, &source).await {
+    if let Some(response) = strm_download_redirect(&state, &headers, &source).await {
         return response;
     }
     let downloads = require_service!(state.downloads);
@@ -745,6 +745,7 @@ pub(in super::super) async fn emby_download(
 /// local files return `None` and are served by Lux.
 async fn strm_download_redirect(
     state: &ReadyAppState,
+    headers: &HeaderMap,
     source: &crate::storage::StoredPlaybackSource,
 ) -> Option<Response> {
     if source.source_kind != "STRM_URL" {

@@ -666,12 +666,10 @@ impl Database {
         }
 
         for chunk in applied_updates.chunks(batch_size) {
-            let values = std::iter::repeat_n(
-                "(?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT))",
-                chunk.len(),
-            )
-            .collect::<Vec<_>>()
-            .join(", ");
+            let values =
+                std::iter::repeat_n("(?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT))", chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
             let query = format!(
                 "WITH incoming(
                      filesystem_entry_id, source_kind, size, container, edition_name,

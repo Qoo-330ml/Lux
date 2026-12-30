@@ -2070,7 +2070,7 @@ mod strm_and_metadata_host_api_tests {
     #[derive(Default)]
     struct RecordedScanCall {
         library_id: Option<LibraryId>,
-        root_id: String,
+        _root_id: String,
         upsert_paths: Vec<String>,
         deleted_paths: Vec<String>,
     }
@@ -2094,7 +2094,7 @@ mod strm_and_metadata_host_api_tests {
                     .unwrap_or_else(|e| e.into_inner())
                     .push(RecordedScanCall {
                         library_id: Some(library_id),
-                        root_id,
+                        _root_id: root_id,
                         upsert_paths,
                         deleted_paths,
                     });

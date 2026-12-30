@@ -69,6 +69,7 @@ describe("global user access blacklist settings", () => {
     document.body.append(container);
     root = createRoot(container);
     vi.spyOn(api, "adminGlobalAccessBlacklistRules").mockResolvedValue(page());
+    vi.spyOn(api, "adminSettings").mockResolvedValue({ trustedProxyCidrs: [] } as never);
     vi.spyOn(api, "adminUserDevices").mockResolvedValue(devicePage([recordedDevice]));
     vi.spyOn(api, "adminUser").mockResolvedValue({ user: { id: "user-42", usernameNormalized: "alex", isAdmin: false, isDisabled: false } as never });
     vi.spyOn(api, "adminUserWebSessions").mockResolvedValue({ sessions: [], page: 1, pageSize: 20, totalCount: 0 });
@@ -492,8 +493,10 @@ describe("global user access blacklist settings", () => {
     await waitForText("192.0.2.0/24");
 
     await act(async () => button("启用规则 rule-ip-1").click());
-    expect(container.querySelector<HTMLInputElement>('[aria-label="匹配值"]')?.disabled).toBe(true);
-    expect(button("添加全站规则").disabled).toBe(true);
+    await vi.waitFor(() => {
+      expect(container.querySelector<HTMLInputElement>('[aria-label="匹配值"]')?.disabled).toBe(true);
+      expect(button("添加全站规则").disabled).toBe(true);
+    });
 
     await act(async () => toggleRequest.resolve({ id: ipRule.id, isEnabled: true }));
     await waitForText("规则已启用");

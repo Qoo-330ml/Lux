@@ -334,6 +334,17 @@ async fn concurrent_setup_requests_only_allow_one_admin() -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn cookie_header_from_response(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|raw| raw.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 #[tokio::test]
 async fn setup_installs_bundled_tmdb_plugin_and_binds_first_scraper_library()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -352,7 +363,6 @@ async fn setup_installs_bundled_tmdb_plugin_and_binds_first_scraper_library()
         test_server_with_bundled_plugins(config, Some(bundled_dir.clone())).await?;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .cookie_store(true)
         .build()
         .expect("test client");
 
@@ -387,9 +397,11 @@ async fn setup_installs_bundled_tmdb_plugin_and_binds_first_scraper_library()
         .send()
         .await?;
     assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie = cookie_header_from_response(&login);
 
     let installed = client
         .get(format!("{base_url}/api/v1/admin/plugins/installed"))
+        .header(reqwest::header::COOKIE, cookie)
         .send()
         .await?;
     assert_eq!(installed.status(), reqwest::StatusCode::OK);
@@ -426,7 +438,6 @@ async fn setup_installs_bundled_tmdb_without_binding_home_videos_library()
     let (base_url, server) = test_server_with_bundled_plugins(config, Some(bundled_dir)).await?;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .cookie_store(true)
         .build()
         .expect("test client");
 
@@ -458,9 +469,11 @@ async fn setup_installs_bundled_tmdb_without_binding_home_videos_library()
         .send()
         .await?;
     assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie = cookie_header_from_response(&login);
 
     let installed = client
         .get(format!("{base_url}/api/v1/admin/plugins/installed"))
+        .header(reqwest::header::COOKIE, cookie)
         .send()
         .await?;
     assert_eq!(installed.status(), reqwest::StatusCode::OK);

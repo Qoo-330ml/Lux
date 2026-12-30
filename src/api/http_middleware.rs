@@ -536,7 +536,8 @@ pub(super) async fn reject_unmatched_api_path(request: Request<Body>, next: Next
         .extensions()
         .get::<admin::PluginUiProxyResponse>()
         .is_some();
-    let is_html_fallback = !is_plugin_ui_proxy && response.status().is_success()
+    let is_html_fallback = !is_plugin_ui_proxy
+        && response.status().is_success()
         && response
             .headers()
             .get(CONTENT_TYPE)

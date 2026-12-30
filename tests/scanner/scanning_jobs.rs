@@ -1345,7 +1345,9 @@ async fn manifest_apply_uses_requested_bounded_transaction_batch()
     .fetch_one(database.pool())
     .await?;
     assert_eq!(target_counts.0, 450);
-    assert!((449..=450).contains(&target_counts.1));
+    // Numbers 264, 265, and 266 in 000..450 are stripped as H.264/H.265/H.266 codec tokens and
+    // collapse into one movie item ("Batch Movie", 2024), leaving 448 distinct items.
+    assert!((448..=450).contains(&target_counts.1));
     Ok(())
 }
 
@@ -10119,8 +10121,16 @@ async fn full_scan_manifest_updates_changed_strm_url_and_preserves_probe_and_cha
     .await?;
 
     // Rewrite both files with different lengths so the manifest scan enters the CHANGE path.
-    tokio::fs::write(&active_strm, "lux://115/pickcode-updated-9876543210\n").await?;
-    tokio::fs::write(&empty_strm, "lux://115/populated-from-empty\n").await?;
+    tokio::fs::write(
+        &active_strm,
+        "https://new.example.invalid/stream/updated-v2-9876543210.mkv\n",
+    )
+    .await?;
+    tokio::fs::write(
+        &empty_strm,
+        "https://new.example.invalid/stream/populated-from-empty.mkv\n",
+    )
+    .await?;
 
     let rescan = jobs.create_movie_scan_job(library.id).await?;
     jobs.run_to_completion(&rescan.id, 100, None).await?;
@@ -10135,7 +10145,7 @@ async fn full_scan_manifest_updates_changed_strm_url_and_preserves_probe_and_cha
         .await?;
     assert_eq!(
         active_url.as_deref(),
-        Some("lux://115/pickcode-updated-9876543210")
+        Some("https://new.example.invalid/stream/updated-v2-9876543210.mkv")
     );
     assert_eq!(active_kind.as_deref(), Some("URL"));
     assert_eq!(
@@ -10161,7 +10171,10 @@ async fn full_scan_manifest_updates_changed_strm_url_and_preserves_probe_and_cha
         )
         .fetch_one(database.pool())
         .await?;
-    assert_eq!(empty_url.as_deref(), Some("lux://115/populated-from-empty"));
+    assert_eq!(
+        empty_url.as_deref(),
+        Some("https://new.example.invalid/stream/populated-from-empty.mkv")
+    );
     assert_eq!(empty_kind.as_deref(), Some("URL"));
     assert_eq!(empty_probe, "NOT_CONFIGURED");
     Ok(())
@@ -10183,7 +10196,11 @@ async fn full_scan_manifest_reconciles_strm_url_when_stat_matches_baseline()
     let root = temp_dir.path().join("Movies");
     tokio::fs::create_dir_all(&root).await?;
     let strm_path = root.join("Stable.Stat.2025.strm");
-    tokio::fs::write(&strm_path, "lux://115/current-disk-pickcode\n").await?;
+    tokio::fs::write(
+        &strm_path,
+        "https://example.invalid/movies/current-disk.mkv\n",
+    )
+    .await?;
     libraries
         .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
         .await?;
@@ -10233,7 +10250,7 @@ async fn full_scan_manifest_reconciles_strm_url_when_stat_matches_baseline()
         .await?;
     assert_eq!(
         reconciled_url.as_deref(),
-        Some("lux://115/current-disk-pickcode"),
+        Some("https://example.invalid/movies/current-disk.mkv"),
         "full manifest scan must reconcile stale STRM external_url even when stat matches baseline"
     );
     assert_eq!(reconciled_kind.as_deref(), Some("URL"));
@@ -10310,7 +10327,11 @@ async fn full_scan_manifest_indexes_and_updates_symlinked_strm_file()
         )]
     );
 
-    tokio::fs::write(&real_strm, "lux://115/symlink-updated-pickcode-v2\n").await?;
+    tokio::fs::write(
+        &real_strm,
+        "https://new.example.invalid/linked/updated-v2.mkv\n",
+    )
+    .await?;
     let rescan = jobs.create_movie_scan_job(library.id).await?;
     jobs.run_to_completion(&rescan.id, 100, None).await?;
 
@@ -10324,7 +10345,7 @@ async fn full_scan_manifest_indexes_and_updates_symlinked_strm_file()
     .await?;
     assert_eq!(
         updated_url.as_deref(),
-        Some("lux://115/symlink-updated-pickcode-v2")
+        Some("https://new.example.invalid/linked/updated-v2.mkv")
     );
     Ok(())
 }

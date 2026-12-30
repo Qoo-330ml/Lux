@@ -124,6 +124,7 @@ impl Database {
             == Some("1"))
     }
 
+    #[cfg(test)]
     pub(crate) async fn trusted_proxy_cidrs_json(&self) -> Result<Option<String>, StorageError> {
         self.query_scalar(
             "SELECT value FROM server_settings
@@ -163,16 +164,6 @@ impl Database {
         self.server_settings_cache
             .invalidate_key("trusted_proxy_cidrs");
         Ok(())
-    }
-
-    pub(crate) async fn trust_private_proxies_raw(&self) -> Result<Option<String>, StorageError> {
-        self.query_scalar(
-            "SELECT value FROM server_settings
-             WHERE key = 'trust_private_proxies'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
     }
 
     /// Stores whether private/loopback reverse proxies (`127.0.0.0/8`, `10.0.0.0/8`,

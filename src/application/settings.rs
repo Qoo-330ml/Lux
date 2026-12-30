@@ -751,20 +751,6 @@ fn parse_trust_private_proxies(raw: Option<&str>) -> Result<bool, ()> {
     }
 }
 
-pub(crate) async fn read_trust_private_proxies(database: &Database) -> Result<bool, ()> {
-    let stored = database.trust_private_proxies_raw().await.map_err(|_| ())?;
-    parse_trust_private_proxies(stored.as_deref())
-}
-
-pub(crate) async fn read_trusted_proxy_cidrs(database: &Database) -> Result<Vec<String>, ()> {
-    let stored = database.trusted_proxy_cidrs_json().await.map_err(|_| ())?;
-    let Some(stored) = stored else {
-        return Ok(Vec::new());
-    };
-    let values = serde_json::from_str::<Vec<String>>(&stored).map_err(|_| ())?;
-    normalize_trusted_proxy_cidrs(values).map_err(|_| ())
-}
-
 pub(crate) async fn read_effective_trusted_proxy_cidrs(
     database: &Database,
 ) -> Result<Vec<String>, ()> {
