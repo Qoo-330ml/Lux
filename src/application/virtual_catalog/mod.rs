@@ -652,7 +652,7 @@ impl VirtualCatalogService {
 
         let img_type_lower = image_type.trim().to_ascii_lowercase();
         let (size, raw_path) = match img_type_lower.as_str() {
-            "backdrop" | "thumb" | "art" | "banner" => {
+            "backdrop" | "fanart" | "thumb" | "art" | "banner" => {
                 let path = if !meta.backdrop_path.trim().is_empty() {
                     meta.backdrop_path.as_str()
                 } else {
@@ -715,6 +715,84 @@ impl VirtualCatalogService {
         vid: VirtualItemId,
         favorite: bool,
     ) -> Result<Value, VirtualFavoriteError> {
+        let is_fav = self
+            .handle_virtual_favorite(
+                principal,
+                username,
+                "emby_favorite",
+                source_client,
+                vid,
+                favorite,
+            )
+            .await?;
+        Ok(emby_virtual_user_data_json(is_fav))
+    }
+
+    /// Handles native Lux `PUT /api/v1/items/{virtual_id}/favorite` with the same request /
+    /// auto-subscribe workflow as Emby.
+    pub async fn handle_lux_favorite(
+        &self,
+        principal: AccessPrincipal,
+        username: &str,
+        source_client: &str,
+        vid: VirtualItemId,
+        favorite: bool,
+    ) -> Result<bool, VirtualFavoriteError> {
+        self.handle_virtual_favorite(
+            principal,
+            username,
+            "lux_favorite",
+            source_client,
+            vid,
+            favorite,
+        )
+        .await
+    }
+
+    /// Returns whether `principal` currently has an active media request vote for `vid`.
+    /// Returns `None` when virtual catalog is disabled for this user or `vid` is unsupported.
+    pub async fn is_virtual_item_favorite(
+        &self,
+        principal: AccessPrincipal,
+        vid: VirtualItemId,
+    ) -> Option<bool> {
+        let (handle, _settings, _policy_mode) = self.enabled_settings_for_user(principal).await?;
+        let tmdb_id = vid.tmdb_id()?;
+        let kind = vid.kind.hexgate_kind();
+        let user_id = principal.user_id_string();
+        let latest_req = handle
+            .state()
+            .store
+            .find_latest_media_request(kind, tmdb_id)
+            .await
+            .ok()
+            .flatten();
+        let is_fav = if let Some(ref req) = latest_req
+            && matches!(req.status.as_str(), "pending" | "approved" | "subscribed")
+        {
+            handle
+                .state()
+                .store
+                .find_user_vote_for_request(req.id, &user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+        Some(is_fav)
+    }
+
+    async fn handle_virtual_favorite(
+        &self,
+        principal: AccessPrincipal,
+        username: &str,
+        source_channel: &str,
+        source_client: &str,
+        vid: VirtualItemId,
+        favorite: bool,
+    ) -> Result<bool, VirtualFavoriteError> {
         let Some((handle, _settings, _policy_mode)) =
             self.enabled_settings_for_user(principal).await
         else {
@@ -728,7 +806,7 @@ impl VirtualCatalogService {
             withdraw_media_request(handle.state(), kind, tmdb_id, &user_id)
                 .await
                 .map_err(|_| VirtualFavoriteError::Unavailable)?;
-            return Ok(emby_virtual_user_data_json(false));
+            return Ok(false);
         }
 
         // Resolve TMDB metadata so the request row carries rich title, year, poster & backdrop.
@@ -780,27 +858,27 @@ impl VirtualCatalogService {
                 lux_user_id: user_id,
                 lux_username: username.trim().to_owned(),
                 is_admin: principal.is_admin,
-                source_channel: "emby_favorite".to_owned(),
+                source_channel: source_channel.to_owned(),
                 source_client: source_client.trim().to_owned(),
             },
         )
         .await
         {
-            Ok(_res) => Ok(emby_virtual_user_data_json(true)),
+            Ok(_res) => Ok(true),
             Err(MediaRequestActionError::Disabled) => Err(VirtualFavoriteError::NotFound),
             Err(MediaRequestActionError::ViewOnly) => Err(VirtualFavoriteError::Forbidden(
-                "user group is view-only".to_owned(),
+                "当前账号组仅支持浏览，未开放求片/订阅权限".to_owned(),
             )),
             Err(MediaRequestActionError::CooldownActive { days_remaining }) => {
                 Err(VirtualFavoriteError::TooManyRequests(format!(
-                    "rejected cooldown active ({days_remaining}d)"
+                    "该作品近期未通过审核，请 {days_remaining} 天后再试"
                 )))
             }
             Err(MediaRequestActionError::QuotaExceeded(msg)) => {
                 Err(VirtualFavoriteError::TooManyRequests(msg))
             }
             Err(MediaRequestActionError::InsufficientGranules { required }) => Err(
-                VirtualFavoriteError::Forbidden(format!("insufficient granules ({required})")),
+                VirtualFavoriteError::Forbidden(format!("积分不足（需 {required} 积分）")),
             ),
             Err(MediaRequestActionError::NotFound(_)) => Err(VirtualFavoriteError::NotFound),
             Err(MediaRequestActionError::InvalidInput(msg)) => {
@@ -808,6 +886,406 @@ impl VirtualCatalogService {
             }
             Err(MediaRequestActionError::Internal(_)) => Err(VirtualFavoriteError::Unavailable),
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Lux `/api/v1` Virtual Catalog Endpoints
+    // -------------------------------------------------------------------------
+
+    /// Searches external TMDB for un-ingested movies/TV shows matching `raw_query`, deduplicates
+    /// against Lux's `media_item_provider_ids` index, and returns ready-to-serialize Lux `/api/v1`
+    /// item JSON objects. Always returns an empty Vec on timeout, error, or when disabled.
+    pub async fn search_lux_items(
+        &self,
+        principal: AccessPrincipal,
+        raw_query: &str,
+        existing_tmdb_keys: &HashSet<(String, i64)>,
+        max_items: usize,
+    ) -> Vec<Value> {
+        let trimmed = raw_query.trim();
+        if trimmed.chars().count() < 2 || max_items == 0 {
+            return Vec::new();
+        }
+        let Some((handle, settings, policy_mode)) = self.enabled_settings_for_user(principal).await
+        else {
+            return Vec::new();
+        };
+        let cap = max_items.min(settings.max_virtual_results);
+        if cap == 0 {
+            return Vec::new();
+        }
+
+        let candidates = self
+            .fetch_tmdb_search_with_timeout(
+                &handle,
+                trimmed,
+                VirtualSearchScope::All,
+                Duration::from_millis(settings.search_timeout_ms),
+            )
+            .await;
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let filtered = self
+            .dedup_against_local_library(candidates, existing_tmdb_keys, cap)
+            .await;
+        if filtered.is_empty() {
+            return Vec::new();
+        }
+
+        let user_id = principal.user_id_string();
+        let user_fav_keys = self.load_user_active_request_keys(&handle, &user_id).await;
+        let request_map = self
+            .load_requests_for_discover_items(&handle, &filtered)
+            .await;
+
+        filtered
+            .into_iter()
+            .filter_map(|item| {
+                let vid = virtual_id_for_discover(&item)?;
+                let kind_norm = normalize_kind(&item.kind);
+                let is_fav = user_fav_keys.contains(&(kind_norm.to_owned(), item.tmdb_id));
+                let req = request_map.get(&(kind_norm.to_owned(), item.tmdb_id));
+                Some(project_discover_item_to_lux_dto(
+                    &item,
+                    vid,
+                    &settings,
+                    &policy_mode,
+                    is_fav,
+                    req,
+                ))
+            })
+            .collect()
+    }
+
+    /// Builds a complete native Lux `/api/v1/items/{id}` detail payload for a virtual item ID.
+    pub async fn get_lux_item_detail(
+        &self,
+        principal: AccessPrincipal,
+        vid: VirtualItemId,
+    ) -> Option<Value> {
+        let (handle, settings, policy_mode) = self.enabled_settings_for_user(principal).await?;
+        let tmdb_id = vid.tmdb_id()?;
+        let kind = vid.kind.hexgate_kind();
+        let meta = self
+            .fetch_metadata_details_cached(&handle, kind, tmdb_id)
+            .await?;
+
+        let user_id = principal.user_id_string();
+        let latest_req = handle
+            .state()
+            .store
+            .find_latest_media_request(kind, tmdb_id)
+            .await
+            .ok()
+            .flatten();
+        let is_fav = if let Some(ref req) = latest_req
+            && matches!(req.status.as_str(), "pending" | "approved" | "subscribed")
+        {
+            handle
+                .state()
+                .store
+                .find_user_vote_for_request(req.id, &user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+
+        match vid.kind {
+            VirtualItemKind::Movie | VirtualItemKind::Series => {
+                Some(project_metadata_detail_to_lux_dto(
+                    &meta,
+                    vid,
+                    &settings,
+                    &policy_mode,
+                    is_fav,
+                    latest_req.as_ref(),
+                ))
+            }
+            VirtualItemKind::Season => {
+                let sub = self
+                    .fetch_subscription_details_cached(&handle, "tv", tmdb_id)
+                    .await;
+                Some(project_season_detail_to_lux_dto(
+                    &meta,
+                    sub.as_ref(),
+                    vid,
+                    &settings,
+                    &policy_mode,
+                    is_fav,
+                    latest_req.as_ref(),
+                ))
+            }
+            VirtualItemKind::Episode => {
+                let sub = self
+                    .fetch_subscription_details_cached(&handle, "tv", tmdb_id)
+                    .await;
+                Some(project_episode_detail_to_lux_dto(
+                    &meta,
+                    sub.as_ref(),
+                    vid,
+                    &settings,
+                    &policy_mode,
+                    is_fav,
+                    latest_req.as_ref(),
+                ))
+            }
+        }
+    }
+
+    /// Lists virtual seasons for a virtual TV series (`GET /api/v1/items/{series_vid}/children`).
+    pub async fn list_lux_seasons(
+        &self,
+        principal: AccessPrincipal,
+        series_vid: VirtualItemId,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(Vec<Value>, usize)> {
+        if series_vid.kind != VirtualItemKind::Series {
+            return None;
+        }
+        let (handle, settings, policy_mode) = self.enabled_settings_for_user(principal).await?;
+        let tmdb_id = series_vid.tmdb_id()?;
+        let meta = self
+            .fetch_metadata_details_cached(&handle, "tv", tmdb_id)
+            .await?;
+        let sub = self
+            .fetch_subscription_details_cached(&handle, "tv", tmdb_id)
+            .await;
+
+        let user_id = principal.user_id_string();
+        let latest_req = handle
+            .state()
+            .store
+            .find_latest_media_request("tv", tmdb_id)
+            .await
+            .ok()
+            .flatten();
+        let is_fav = if let Some(ref req) = latest_req
+            && matches!(req.status.as_str(), "pending" | "approved" | "subscribed")
+        {
+            handle
+                .state()
+                .store
+                .find_user_vote_for_request(req.id, &user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+
+        let mut season_numbers: Vec<i32> = if let Some(ref sub_det) = sub
+            && !sub_det.seasons.is_empty()
+        {
+            sub_det
+                .seasons
+                .iter()
+                .map(|s| s.season_number)
+                .filter(|&n| n > 0 || (n == 0 && settings.include_specials))
+                .collect()
+        } else {
+            meta.seasons
+                .iter()
+                .map(|s| s.season_number)
+                .filter(|&n| n > 0 || (n == 0 && settings.include_specials))
+                .collect()
+        };
+        season_numbers.sort_unstable();
+        season_numbers.dedup();
+
+        let total = season_numbers.len();
+        let page_items: Vec<Value> = season_numbers
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .filter_map(|sn| {
+                let svid = VirtualItemId::tmdb_season(tmdb_id, sn)?;
+                Some(project_season_detail_to_lux_dto(
+                    &meta,
+                    sub.as_ref(),
+                    svid,
+                    &settings,
+                    &policy_mode,
+                    is_fav,
+                    latest_req.as_ref(),
+                ))
+            })
+            .collect();
+        Some((page_items, total))
+    }
+
+    /// Lists virtual episodes for a virtual TV series / season (`GET /api/v1/items/{id}/children`).
+    pub async fn list_lux_episodes(
+        &self,
+        principal: AccessPrincipal,
+        series_vid: VirtualItemId,
+        season_filter: Option<VirtualItemId>,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(Vec<Value>, usize)> {
+        if series_vid.kind != VirtualItemKind::Series {
+            return None;
+        }
+        let (handle, settings, policy_mode) = self.enabled_settings_for_user(principal).await?;
+        let tmdb_id = series_vid.tmdb_id()?;
+        let meta = self
+            .fetch_metadata_details_cached(&handle, "tv", tmdb_id)
+            .await?;
+        let sub = self
+            .fetch_subscription_details_cached(&handle, "tv", tmdb_id)
+            .await?;
+
+        let user_id = principal.user_id_string();
+        let latest_req = handle
+            .state()
+            .store
+            .find_latest_media_request("tv", tmdb_id)
+            .await
+            .ok()
+            .flatten();
+        let is_fav = if let Some(ref req) = latest_req
+            && matches!(req.status.as_str(), "pending" | "approved" | "subscribed")
+        {
+            handle
+                .state()
+                .store
+                .find_user_vote_for_request(req.id, &user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+
+        let target_season = season_filter.and_then(|sv| {
+            (sv.kind == VirtualItemKind::Season && sv.provider_id == series_vid.provider_id)
+                .then_some(sv.season as i32)
+        });
+
+        let mut all_episodes: Vec<(i32, i32)> = Vec::new();
+        for s in &sub.seasons {
+            if s.season_number == 0 && !settings.include_specials && target_season != Some(0) {
+                continue;
+            }
+            if let Some(wanted) = target_season
+                && s.season_number != wanted
+            {
+                continue;
+            }
+            if !s.episodes.is_empty() {
+                for ep in &s.episodes {
+                    if ep.number > 0 {
+                        all_episodes.push((s.season_number, ep.number));
+                    }
+                }
+            } else if s.episode_count > 0 {
+                for ep_num in 1..=s.episode_count.min(200) {
+                    all_episodes.push((s.season_number, ep_num));
+                }
+            }
+        }
+
+        let total = all_episodes.len();
+        let page_items: Vec<Value> = all_episodes
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .filter_map(|(sn, en)| {
+                let evid = VirtualItemId::tmdb_episode(tmdb_id, sn, en)?;
+                Some(project_episode_detail_to_lux_dto(
+                    &meta,
+                    Some(&sub),
+                    evid,
+                    &settings,
+                    &policy_mode,
+                    is_fav,
+                    latest_req.as_ref(),
+                ))
+            })
+            .collect();
+        Some((page_items, total))
+    }
+
+    /// Returns active unfulfilled media requests for `principal` formatted as native Lux
+    /// `/api/v1` item JSON objects so Lux clients' Favorites tab displays pending/subscribed
+    /// requests live.
+    pub async fn list_user_favorite_lux_virtual_items(
+        &self,
+        principal: AccessPrincipal,
+    ) -> Vec<Value> {
+        let Some((handle, settings, policy_mode)) = self.enabled_settings_for_user(principal).await
+        else {
+            return Vec::new();
+        };
+        if !settings.show_requests_in_favorites {
+            return Vec::new();
+        }
+        self.maybe_reconcile_fulfilled_requests_throttled(&handle, &settings)
+            .await;
+
+        let user_id = principal.user_id_string();
+        let Ok(rows) = handle
+            .state()
+            .store
+            .list_user_active_media_requests(&user_id)
+            .await
+        else {
+            return Vec::new();
+        };
+        if rows.is_empty() {
+            return Vec::new();
+        }
+
+        let movie_ids: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.kind == "movie")
+            .map(|r| r.tmdb_id)
+            .collect();
+        let tv_ids: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.kind == "tv")
+            .map(|r| r.tmdb_id)
+            .collect();
+        let owned_movies = self
+            .database
+            .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids)
+            .await
+            .unwrap_or_default();
+        let owned_tv = self
+            .database
+            .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids)
+            .await
+            .unwrap_or_default();
+
+        rows.into_iter()
+            .filter(|r| {
+                if r.kind == "movie" {
+                    !owned_movies.contains_key(&r.tmdb_id)
+                } else {
+                    !owned_tv.contains_key(&r.tmdb_id)
+                }
+            })
+            .filter_map(|r| {
+                let vid = if r.kind == "movie" {
+                    VirtualItemId::tmdb_movie(r.tmdb_id)?
+                } else {
+                    VirtualItemId::tmdb_series(r.tmdb_id)?
+                };
+                Some(project_request_row_to_lux_dto(
+                    &r,
+                    vid,
+                    &settings,
+                    &policy_mode,
+                ))
+            })
+            .collect()
     }
 
     /// Reconciles all unfulfilled media requests against Lux's indexed `media_item_provider_ids`,
@@ -1565,6 +2043,289 @@ fn project_request_row_to_emby_dto(
         map.insert("MediaSources".to_owned(), json!([]));
     }
     obj
+}
+
+// =============================================================================
+// Native Lux `/api/v1` DTO Builders
+// =============================================================================
+
+const VIRTUAL_LUX_LIBRARY_ID: &str = "virtual";
+
+fn lux_virtual_user_data_json(is_favorite: bool) -> Value {
+    json!({
+        "isFavorite": is_favorite,
+        "isPlayed": false,
+        "lastPlayedAt": Value::Null,
+        "playCount": 0,
+        "positionTicks": 0,
+    })
+}
+
+fn build_lux_image_tags(poster_path: &str, backdrop_path: &str, logo_path: &str) -> Value {
+    let poster = stable_image_tag(poster_path);
+    let fanart = stable_image_tag(backdrop_path);
+    let logo = stable_image_tag(logo_path);
+    let thumb = fanart.clone();
+    json!({
+        "fanart": fanart,
+        "logo": logo,
+        "poster": poster,
+        "thumb": thumb,
+    })
+}
+
+fn project_discover_item_to_lux_dto(
+    item: &TmdbDiscoverItem,
+    vid: VirtualItemId,
+    settings: &VirtualCatalogSettings,
+    policy_mode: &str,
+    is_favorite: bool,
+    request: Option<&MediaRequestRow>,
+) -> Value {
+    let display_title = apply_title_badge(&item.title, settings);
+    let rating = (item.vote_average > 0.0).then_some(item.vote_average);
+    json!({
+        "id": vid.to_emby_id(),
+        "libraryId": VIRTUAL_LUX_LIBRARY_ID,
+        "itemType": vid.kind.lux_item_type(),
+        "title": display_title,
+        "sortTitle": item.title,
+        "originalTitle": (!item.original_title.trim().is_empty()).then_some(item.original_title.as_str()),
+        "overview": build_status_overview(&item.overview, policy_mode, request),
+        "productionYear": item.year,
+        "premiereDate": (!item.release_date.trim().is_empty()).then_some(item.release_date.as_str()),
+        "rating": rating,
+        "ratingSource": rating.map(|_| "TMDB"),
+        "providerIds": { "tmdb": item.tmdb_id.to_string() },
+        "imageTags": build_lux_image_tags(&item.poster_path, &item.backdrop_path, ""),
+        "mediaSources": [],
+        "userData": lux_virtual_user_data_json(is_favorite),
+        "metadataPending": false,
+        "localMetadataPending": false,
+        "isVirtual": true,
+    })
+}
+
+fn project_metadata_detail_to_lux_dto(
+    meta: &TmdbMetadataDetails,
+    vid: VirtualItemId,
+    settings: &VirtualCatalogSettings,
+    policy_mode: &str,
+    is_favorite: bool,
+    request: Option<&MediaRequestRow>,
+) -> Value {
+    let display_title = apply_title_badge(&meta.title, settings);
+    let year = parse_year_from_date(&meta.release_date);
+    let rating = (meta.vote_average > 0.0).then_some(meta.vote_average);
+    let runtime_ticks = (meta.runtime > 0).then_some(meta.runtime as i64 * 60 * 10_000_000);
+    let mut provider_ids = serde_json::Map::new();
+    provider_ids.insert("tmdb".to_owned(), json!(meta.id.to_string()));
+    if !meta.imdb_id.trim().is_empty() {
+        provider_ids.insert("imdb".to_owned(), json!(meta.imdb_id.trim()));
+    }
+    if meta.tvdb_id > 0 {
+        provider_ids.insert("tvdb".to_owned(), json!(meta.tvdb_id.to_string()));
+    }
+
+    let actors: Vec<Value> = meta
+        .cast
+        .iter()
+        .take(20)
+        .map(|actor| {
+            json!({
+                "id": format!("virtual-person-{}", actor.id),
+                "provider": "tmdb",
+                "name": actor.name,
+                "character": (!actor.character.trim().is_empty()).then_some(actor.character.as_str()),
+                "isFavorite": false,
+                "providerIds": { "tmdb": actor.id.to_string() },
+                "genres": [],
+            })
+        })
+        .collect();
+
+    let season_count = (vid.kind == VirtualItemKind::Series)
+        .then(|| {
+            meta.seasons
+                .iter()
+                .filter(|s| s.season_number > 0 || settings.include_specials)
+                .count() as i64
+        })
+        .filter(|&c| c > 0);
+
+    let tagline = meta.tagline.trim();
+    let taglines: Vec<&str> = if tagline.is_empty() {
+        Vec::new()
+    } else {
+        vec![tagline]
+    };
+    let nfo = json!({
+        "rating": rating,
+        "tagline": (!tagline.is_empty()).then_some(tagline),
+        "premiered": (!meta.release_date.trim().is_empty()).then_some(meta.release_date.as_str()),
+        "runtime": (meta.runtime > 0).then_some(meta.runtime),
+        "genres": meta.genres,
+    });
+
+    json!({
+        "id": vid.to_emby_id(),
+        "libraryId": VIRTUAL_LUX_LIBRARY_ID,
+        "itemType": vid.kind.lux_item_type(),
+        "title": display_title,
+        "sortTitle": meta.title,
+        "originalTitle": (!meta.original_title.trim().is_empty()).then_some(meta.original_title.as_str()),
+        "overview": build_status_overview(&meta.overview, policy_mode, request),
+        "productionYear": year,
+        "premiereDate": (!meta.release_date.trim().is_empty()).then_some(meta.release_date.as_str()),
+        "rating": rating,
+        "ratingSource": rating.map(|_| "TMDB"),
+        "runtimeTicks": runtime_ticks,
+        "seasonCount": season_count,
+        "genres": meta.genres,
+        "taglines": taglines,
+        "providerIds": Value::Object(provider_ids),
+        "imageTags": build_lux_image_tags(&meta.poster_path, &meta.backdrop_path, &meta.logo_path),
+        "mediaSources": [],
+        "userData": lux_virtual_user_data_json(is_favorite),
+        "actors": actors,
+        "addedAt": 0,
+        "nfo": nfo,
+        "metadataPending": false,
+        "localMetadataPending": false,
+        "isVirtual": true,
+    })
+}
+
+fn project_season_detail_to_lux_dto(
+    meta: &TmdbMetadataDetails,
+    sub: Option<&TmdbSubscriptionDetails>,
+    vid: VirtualItemId,
+    settings: &VirtualCatalogSettings,
+    policy_mode: &str,
+    is_favorite: bool,
+    request: Option<&MediaRequestRow>,
+) -> Value {
+    let sn = vid.season as i32;
+    let artwork = meta.seasons.iter().find(|s| s.season_number == sn);
+    let sub_season = sub.and_then(|d| d.seasons.iter().find(|s| s.season_number == sn));
+    let name = artwork
+        .map(|s| s.name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            sub_season
+                .map(|s| s.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if sn == 0 {
+                "特别篇".to_owned()
+            } else {
+                format!("第 {sn} 季")
+            }
+        });
+    let overview = artwork.map(|s| s.overview.as_str()).unwrap_or("");
+    let poster = artwork
+        .map(|s| s.poster_path.as_str())
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(&meta.poster_path);
+    let series_id = vid.series_parent().map(VirtualItemId::to_emby_id);
+    let episode_count = sub_season
+        .map(|s| s.episode_count.max(s.episodes.len() as i32))
+        .filter(|&c| c > 0);
+    json!({
+        "id": vid.to_emby_id(),
+        "libraryId": VIRTUAL_LUX_LIBRARY_ID,
+        "itemType": "SEASON",
+        "title": name,
+        "sortTitle": name,
+        "overview": build_status_overview(overview, policy_mode, request),
+        "parentId": series_id,
+        "seriesId": series_id,
+        "seriesName": apply_title_badge(&meta.title, settings),
+        "parentIndexNumber": sn,
+        "episodeCount": episode_count,
+        "providerIds": { "tmdb": meta.id.to_string() },
+        "imageTags": build_lux_image_tags(poster, &meta.backdrop_path, ""),
+        "mediaSources": [],
+        "userData": lux_virtual_user_data_json(is_favorite),
+        "metadataPending": false,
+        "localMetadataPending": false,
+        "isVirtual": true,
+    })
+}
+
+fn project_episode_detail_to_lux_dto(
+    meta: &TmdbMetadataDetails,
+    sub: Option<&TmdbSubscriptionDetails>,
+    vid: VirtualItemId,
+    settings: &VirtualCatalogSettings,
+    policy_mode: &str,
+    is_favorite: bool,
+    request: Option<&MediaRequestRow>,
+) -> Value {
+    let sn = vid.season as i32;
+    let en = vid.episode as i32;
+    let sub_ep = sub
+        .and_then(|d| d.seasons.iter().find(|s| s.season_number == sn))
+        .and_then(|s| s.episodes.iter().find(|e| e.number == en));
+    let ep_name = sub_ep
+        .map(|e| e.name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("第 {en} 集"));
+    let series_id = vid.series_parent().map(VirtualItemId::to_emby_id);
+    let season_id = vid.season_parent().map(VirtualItemId::to_emby_id);
+    let air_date = sub_ep
+        .map(|e| e.air_date.trim())
+        .filter(|s| !s.is_empty());
+    json!({
+        "id": vid.to_emby_id(),
+        "libraryId": VIRTUAL_LUX_LIBRARY_ID,
+        "itemType": "EPISODE",
+        "title": ep_name,
+        "sortTitle": ep_name,
+        "overview": build_status_overview("", policy_mode, request),
+        "parentId": season_id,
+        "seriesId": series_id,
+        "seriesName": apply_title_badge(&meta.title, settings),
+        "parentIndexNumber": sn,
+        "indexNumber": en,
+        "premiereDate": air_date,
+        "providerIds": { "tmdb": meta.id.to_string() },
+        "imageTags": build_lux_image_tags(&meta.poster_path, &meta.backdrop_path, ""),
+        "mediaSources": [],
+        "userData": lux_virtual_user_data_json(is_favorite),
+        "metadataPending": false,
+        "localMetadataPending": false,
+        "isVirtual": true,
+    })
+}
+
+fn project_request_row_to_lux_dto(
+    req: &MediaRequestRow,
+    vid: VirtualItemId,
+    settings: &VirtualCatalogSettings,
+    policy_mode: &str,
+) -> Value {
+    let display_title = apply_title_badge(&req.title, settings);
+    json!({
+        "id": vid.to_emby_id(),
+        "libraryId": VIRTUAL_LUX_LIBRARY_ID,
+        "itemType": vid.kind.lux_item_type(),
+        "title": display_title,
+        "sortTitle": req.title,
+        "originalTitle": (!req.original_title.trim().is_empty()).then_some(req.original_title.as_str()),
+        "overview": build_status_overview("", policy_mode, Some(req)),
+        "productionYear": (req.year > 0).then_some(req.year),
+        "providerIds": { "tmdb": req.tmdb_id.to_string() },
+        "imageTags": build_lux_image_tags(&req.poster_path, &req.backdrop_path, ""),
+        "mediaSources": [],
+        "userData": lux_virtual_user_data_json(true),
+        "metadataPending": false,
+        "localMetadataPending": false,
+        "isVirtual": true,
+    })
 }
 
 #[cfg(test)]

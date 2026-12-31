@@ -231,9 +231,10 @@ pub(in super::super) async fn lux_search(
     let (offset, limit) =
         page_params(query.page, query.page_size).map_err(|_| StatusCode::BAD_REQUEST)?;
     let catalog = state.catalog();
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
     let page = catalog
         .search_items_with_types_and_total(
-            AccessPrincipal::new(user.id, user.is_admin),
+            principal,
             &search_query,
             &like_query,
             LUX_SEARCH_ITEM_TYPES
@@ -249,10 +250,55 @@ pub(in super::super) async fn lux_search(
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         })?;
-    let response = lux_catalog_page_response_for_user(catalog, &user.id.to_string(), &page)
+    let extra_virtual_items = if offset == 0 {
+        let mut existing_tmdb_keys = std::collections::HashSet::new();
+        for item in &page.items {
+            let kind = match item.item_type.as_str() {
+                "MOVIE" => "movie",
+                "SERIES" => "tv",
+                _ => continue,
+            };
+            if let Some(tmdb_id) = item
+                .provider_ids
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("tmdb"))
+                .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+            {
+                existing_tmdb_keys.insert((kind.to_owned(), tmdb_id));
+            }
+        }
+        state
+            .virtual_catalog()
+            .search_lux_items(
+                principal,
+                raw_query,
+                &existing_tmdb_keys,
+                limit.clamp(1, 20) as usize,
+            )
+            .await
+    } else {
+        Vec::new()
+    };
+    let user_id = user.id.to_string();
+    if extra_virtual_items.is_empty() {
+        let response = lux_catalog_page_response_for_user(catalog, &user_id, &page)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(response);
+    }
+    let mut body = lux_catalog_page_json_for_user(catalog, &user_id, &page)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(response)
+    let extra_len = extra_virtual_items.len() as i64;
+    if let Some(items) = body.get_mut("items").and_then(Value::as_array_mut) {
+        items.extend(extra_virtual_items);
+    }
+    if let Some(total) = body.get("total").and_then(Value::as_i64)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("total".to_owned(), json!(total + extra_len));
+    }
+    Ok(Json(body).into_response())
 }
 
 #[derive(Serialize)]
@@ -1186,22 +1232,42 @@ pub(in super::super) async fn lux_list_favorites(
         descending: true,
         ..CatalogFilter::default()
     };
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
     let page = catalog
-        .list_all_items_filtered(
-            AccessPrincipal::new(user.id, user.is_admin),
-            &filter,
-            offset,
-            limit,
-        )
+        .list_all_items_filtered(principal, &filter, offset, limit)
         .await
         .map_err(|error| match error {
             CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
             CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         })?;
-    let response = lux_catalog_page_response_for_user(catalog, &user.id.to_string(), &page)
+    let extra_virtual_items = if offset == 0 {
+        state
+            .virtual_catalog()
+            .list_user_favorite_lux_virtual_items(principal)
+            .await
+    } else {
+        Vec::new()
+    };
+    let user_id = user.id.to_string();
+    if extra_virtual_items.is_empty() {
+        let response = lux_catalog_page_response_for_user(catalog, &user_id, &page)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(response);
+    }
+    let mut body = lux_catalog_page_json_for_user(catalog, &user_id, &page)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(response)
+    let extra_len = extra_virtual_items.len() as i64;
+    if let Some(items) = body.get_mut("items").and_then(Value::as_array_mut) {
+        items.extend(extra_virtual_items);
+    }
+    if let Some(total) = body.get("total").and_then(Value::as_i64)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("total".to_owned(), json!(total + extra_len));
+    }
+    Ok(Json(body).into_response())
 }
 
 pub(in super::super) async fn lux_list_library_items(

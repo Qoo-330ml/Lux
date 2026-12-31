@@ -9,6 +9,16 @@ pub(in super::super) async fn lux_get_item(
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if let Some(vid) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        let item = state
+            .virtual_catalog()
+            .get_lux_item_detail(principal, vid)
+            .await
+            .ok_or_else(|| ApiError::not_found(&headers, "媒体条目不存在"))?;
+        return Ok(Json(item).into_response());
+    }
     let catalog = state.catalog();
     let mut item = catalog
         .find_item(principal, &item_id)
@@ -192,6 +202,16 @@ pub(in super::super) async fn lux_get_similar(
         .and_then(|pages| pages.checked_mul(limit))
         .ok_or_else(|| ApiError::bad_request(&headers, "相似条目分页参数无效"))?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Ok(Json(json!({
+            "items": [],
+            "page": page_number,
+            "pageSize": limit,
+            "total": 0,
+            "hasNext": false,
+        }))
+        .into_response());
+    }
     let page = similar_items_page(&state, principal, &item_id, offset, limit)
         .await
         .map_err(|error| match error {
@@ -641,6 +661,59 @@ pub(in super::super) async fn lux_get_children(
     let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if let Some(vid) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        use crate::application::virtual_catalog::{VirtualItemId, VirtualItemKind};
+        let (items, total) = match vid.kind {
+            VirtualItemKind::Series
+                if query
+                    .item_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("EPISODE"))
+                    || query.season_id.is_some() =>
+            {
+                let season_filter = query
+                    .season_id
+                    .as_deref()
+                    .and_then(VirtualItemId::parse_emby_id);
+                state
+                    .virtual_catalog()
+                    .list_lux_episodes(principal, vid, season_filter, offset as usize, limit as usize)
+                    .await
+                    .ok_or(StatusCode::NOT_FOUND)?
+            }
+            VirtualItemKind::Series => state
+                .virtual_catalog()
+                .list_lux_seasons(principal, vid, offset as usize, limit as usize)
+                .await
+                .ok_or(StatusCode::NOT_FOUND)?,
+            VirtualItemKind::Season => {
+                let series_vid = vid.series_parent().ok_or(StatusCode::NOT_FOUND)?;
+                state
+                    .virtual_catalog()
+                    .list_lux_episodes(
+                        principal,
+                        series_vid,
+                        Some(vid),
+                        offset as usize,
+                        limit as usize,
+                    )
+                    .await
+                    .ok_or(StatusCode::NOT_FOUND)?
+            }
+            _ => (Vec::new(), 0),
+        };
+        let has_next = (offset as usize).saturating_add(items.len()) < total;
+        return Ok(Json(json!({
+            "items": items,
+            "page": offset / limit + 1,
+            "pageSize": limit,
+            "total": total,
+            "hasNext": has_next,
+        }))
+        .into_response());
+    }
     let parent = catalog
         .find_item(principal, &item_id)
         .await

@@ -48,6 +48,15 @@ impl VirtualItemKind {
         }
     }
 
+    pub const fn lux_item_type(self) -> &'static str {
+        match self {
+            Self::Movie => "MOVIE",
+            Self::Series => "SERIES",
+            Self::Season => "SEASON",
+            Self::Episode => "EPISODE",
+        }
+    }
+
     pub const fn is_folder(self) -> bool {
         matches!(self, Self::Series | Self::Season)
     }

@@ -13,6 +13,9 @@ pub(in super::super) async fn lux_subtitle(
     let stream_index = stream_index
         .parse::<i64>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     Ok(serve_subtitle(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
@@ -202,6 +205,9 @@ pub(in super::super) async fn lux_stream(
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     serve_media_file(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
@@ -231,6 +237,9 @@ pub(in super::super) async fn lux_external_play_url(
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
 ) -> JsonResult<ExternalPlayUrlResponse> {
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     let source = state
         .access()
         .authorized_playback_source(
@@ -319,6 +328,9 @@ pub(in super::super) async fn lux_download(
     Query(query): Query<LuxStreamQuery>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     let source = state
         .access()
         .authorized_playback_source(

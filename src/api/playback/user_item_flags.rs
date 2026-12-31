@@ -261,13 +261,69 @@ pub(in super::super) struct LuxPlayedRequest {
 
 pub(in super::super) async fn lux_set_favorite(
     WebCsrfUser(user): WebCsrfUser,
+    headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxFavoriteRequest>,
 ) -> ApiResult<StatusCode> {
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        let username = if !user.display_name.trim().is_empty() {
+            user.display_name.as_str()
+        } else {
+            user.username_normalized.as_str()
+        };
+        let client_name = header_str(&headers, "user-agent")
+            .map(str::trim)
+            .filter(|ua| !ua.is_empty())
+            .map(|ua| ua.chars().take(64).collect::<String>())
+            .unwrap_or_else(|| "Lux".to_owned());
+        return match state
+            .virtual_catalog()
+            .handle_lux_favorite(
+                principal,
+                username,
+                &client_name,
+                virtual_id,
+                request.favorite,
+            )
+            .await
+        {
+            Ok(_) => {
+                state
+                    .user_events
+                    .publish_for_user(UserEventScope::Favorites, &user.id.to_string());
+                Ok(StatusCode::NO_CONTENT)
+            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::NotFound) => {
+                Err(ApiError::not_found(&headers, "未入库求片功能未开启或条目不存在"))
+            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::Forbidden(msg)) => {
+                Err(ApiError::new(
+                    &headers,
+                    StatusCode::FORBIDDEN,
+                    lux::ApiErrorCode::PermissionDenied,
+                    &msg,
+                ))
+            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::TooManyRequests(
+                msg,
+            )) => Err(ApiError::new(
+                &headers,
+                StatusCode::TOO_MANY_REQUESTS,
+                lux::ApiErrorCode::RateLimited,
+                &msg,
+            )),
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::Unavailable) => {
+                Err(ApiError::service_unavailable(&headers, "服务暂时不可用"))
+            }
+        };
+    }
     apply_user_item_flag(
         &state,
-        AccessPrincipal::new(user.id, user.is_admin),
+        principal,
         &item_id,
         UserItemFlag::Favorite(request.favorite),
     )
@@ -281,6 +337,9 @@ pub(in super::super) async fn lux_set_played(
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxPlayedRequest>,
 ) -> ApiResult<StatusCode> {
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.into());
+    }
     apply_user_item_flag(
         &state,
         AccessPrincipal::new(user.id, user.is_admin),
@@ -296,6 +355,9 @@ pub(in super::super) async fn lux_remove_continue_watching(
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult<StatusCode> {
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let user_id = user.id.to_string();
     state

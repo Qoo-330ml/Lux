@@ -1,5 +1,50 @@
 use super::*;
 
+async fn serve_lux_virtual_image(
+    state: &ReadyAppState,
+    method: &Method,
+    vid: crate::application::virtual_catalog::VirtualItemId,
+    image_type: &str,
+    image_index: i64,
+) -> Response {
+    match state
+        .virtual_catalog()
+        .fetch_virtual_image(vid, image_type, image_index, None)
+        .await
+    {
+        Ok((image, tag)) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, image.content_type)
+                .header(
+                    axum::http::header::CACHE_CONTROL,
+                    "private, max-age=86400, immutable",
+                )
+                .header("x-content-type-options", "nosniff");
+            if let Some(tag) = tag {
+                builder = builder.header(axum::http::header::ETAG, format!("\"{tag}\""));
+            }
+            let body = if *method == Method::HEAD {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(image.bytes)
+            };
+            builder
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(crate::application::virtual_catalog::VirtualImageError::Unauthorized) => {
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+        Err(crate::application::virtual_catalog::VirtualImageError::NotFound) => {
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(crate::application::virtual_catalog::VirtualImageError::Upstream) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
 pub(in super::super) async fn lux_image(
     WebUser(user): WebUser,
     headers: HeaderMap,
@@ -9,6 +54,11 @@ pub(in super::super) async fn lux_image(
     RawQuery(raw_query): RawQuery,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
+    if let Some(vid) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        return Ok(serve_lux_virtual_image(&state, &method, vid, &image_type, 0).await);
+    }
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let images = state.images();
@@ -44,6 +94,11 @@ pub(in super::super) async fn lux_image_at_index(
     let image_index = image_index
         .parse::<i64>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Some(vid) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        return Ok(serve_lux_virtual_image(&state, &method, vid, &image_type, image_index).await);
+    }
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     let images = state.images();

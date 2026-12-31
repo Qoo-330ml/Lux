@@ -6,9 +6,29 @@ pub(in super::super) async fn lux_get_playback(
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> JsonResult {
+    let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if let Some(vid) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        let is_favorite = state
+            .virtual_catalog()
+            .is_virtual_item_favorite(principal, vid)
+            .await
+            .ok_or(StatusCode::NOT_FOUND)?;
+        return Ok(Json(json!({
+            "itemId": item_id,
+            "positionTicks": 0,
+            "isPlayed": false,
+            "isFavorite": is_favorite,
+            "playCount": 0,
+            "state": Value::Null,
+            "isPaused": false,
+            "lastEventAt": Value::Null,
+        })));
+    }
     if !state
         .access()
-        .can_view_item(AccessPrincipal::new(user.id, user.is_admin), &item_id)
+        .can_view_item(principal, &item_id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
@@ -2606,6 +2626,9 @@ pub(in super::super) async fn lux_post_progress(
 ) -> ApiResult<StatusCode> {
     if request.position_ticks < 0 || request.duration_ticks.is_some_and(|duration| duration < 0) {
         return Err(StatusCode::BAD_REQUEST.into());
+    }
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Ok(StatusCode::NO_CONTENT);
     }
     // The web player posts progress every ~10 s for the same item, so this tick may reuse a recent
     // "allowed" answer instead of re-reading library access and content restrictions.
