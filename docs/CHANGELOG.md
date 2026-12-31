@@ -6,6 +6,38 @@ Lux 的版本变更记录，按版本倒序排列；`0.0.1~1.0.0` 汇总了迈�
 > 类型包括 `feat`（新功能）、`fix`（修复）、`perf`（性能）、`refactor`（重构）、`docs`（文档）、`build`（构建）、`test`（测试）、`chore`（杂项），`💥 BREAKING CHANGES` 表示破坏性变更。
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v1-0.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [1.0.2] - 2026-12-31
+
+1.0.2 推出虚拟 TMDB 目录搜索与「收藏即求片」工作流（ADR-058，覆盖 Emby 与 Lux `/api/v1`）、Lux 与内嵌 Hexgate 统一通知中心（含企业微信图文卡片、双向回调与自定义菜单）、多作用域 API Token 体系以及插件图标与三区卡片改版，并修复定向 STRM 生成回退与分类策略顺序等关键问题。
+
+### ✨ feat
+
+* **emby,lux-api:** 虚拟 TMDB 目录搜索与「收藏即求片」工作流（ADR-058）
+
+  - 新增可选的虚拟 TMDB 目录条目（可逆 128 位 `VirtualItemId`，与本地 `media_item_provider_ids` 自动去重且不污染核心媒体表），同时接入 Emby 与 Lux `/api/v1` 的搜索、详情、季/集、图片代理与安全读写/播放保护。
+  - 收藏虚拟条目自动触发内嵌 Hexgate 订阅创建或分季合并；支持按用户组配置求片权限模式、配额、积分扣费/退款与入库后自动迁移收藏，并配套求片海报墙、虚拟目录设置与策略管理界面。
+
+* **notifications:** 统一 Lux 与内嵌 Hexgate 通知管线并升级卡片与企业微信交互
+
+  - 通过 `HostNotificationBridge` 将云盘、整理、上传、订阅、风控与系统等 6 类自动化事件汇入 Lux 统一通知队列与投递日志，收口入库通知至 Lux `MEDIA_ADDED` 消除重复推送，并在后台异步补齐 TMDB 封面/评分/简介与清晰度徽章（连集自动折叠如 `S01E15–E17`）。
+  - 重设计企业微信（统一图文卡片）、Bark、Telegram、钉钉、飞书与 PushPlus 通知排版；`org.lux.notifier.wecom-app` 原生支持企业微信自建应用双向回调与自定义菜单同步。
+
+* **auth:** 统一管理员 API Key 与 Webhook Key 为多作用域 API Token
+
+  - 按 `admin` / `share_transfer` / `webhook` 作用域持久化至 `0600` 权限 `lux_api_tokens.json`（启动兼容导入旧密钥），新增 `/api/v1/admin/api-tokens` CRUD 与多 Token 管理面板并按作用域校验内嵌回调与 302 播放回退。
+
+* **plugins,web:** 支持端到端插件图标与内置图标，为插件账号/状态面板新增通用 SWR 缓存，重设计插件三区卡片与多账号来源卡片，并优化移动端管理底栏/更多面板与云盘文件浏览器样式。
+
+### ♻️ refactor
+
+* **admin-users,media-requests:** 统一管理端用户与策略组为 Apple Settings 风格表面；拆分求片海报墙、虚拟目录设置与用户/组策略视图。
+
+### 🐛 fix
+
+* **strm,organizer:** 定向单文件 STRM 与附属文件解析在 `search_file_in_dir` 未命中或报错时回退 `list_dir` 并将错误透出至调度日志与事件；配置 API 改为强类型 DTO 与原始字节反序列化以保留影视分类策略顺序，自动修复历史按字母排序的默认分类策略，并在实时 TMDB 查询失败时从本地元数据/订阅缓存回填类型与地区。
+
+* **plugins,web:** 隐藏插件 Schema 中的隐藏字段并对齐多账号 `ui-config` 持久化；管理端媒体库操作菜单改为 Portal 渲染避免裁切与 `z-index` 穿透。
+
 ## [1.0.1] - 2026-12-30
 
 1.0.1 引入插件平台 v2.1 通用原语（ADR-057）、原生发现页与榜单、内网反代默认信任开关及用户禁用状态统一（迁移 SQLite 0267 / PostgreSQL 0271），并修复 115 粘性 Cookie/离线任务碰撞/跨源黑名单、番剧集数解析与媒体标签/通知标题清理等问题；同时 `hex` 正式转正至 `main` 发布 `:latest` 镜像。

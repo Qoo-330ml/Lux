@@ -2,6 +2,24 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases10: ChangelogRelease[] = [
   {
+    version: "1.0.2",
+    date: "2026-12-31",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(emby,lux-api): 虚拟 TMDB 目录搜索与收藏即求片（ADR-058） — Emby 与 Lux /api/v1 同步支持可选虚拟 TMDB 搜索、详情与图片代理，收藏虚拟条目自动触发内嵌 Hexgate 订阅/分季合并，支持按组配额、积分扣退与入库后自动迁移收藏。",
+        "✨ feat(notifications): 统一 Lux 与内嵌 Hexgate 通知中心 — 6 类云盘/自动化事件汇入统一队列并收口入库出口消除重复推送，后台异步补齐 TMDB 封面/评分/清晰度徽章与连集折叠；重设计多渠道卡片，企业微信统一图文卡片并原生支持自建应用双向回调与自定义菜单同步。",
+        "✨ feat(auth,plugins,web): 管理员 API Key 与 Webhook Key 升级为多作用域 API Token（admin / share_transfer / webhook）；新增端到端插件图标、插件状态面板通用 SWR 缓存、三区插件卡片与多账号来源卡片，优化移动端管理底栏与云盘文件浏览器。",
+      ] },
+      { kind: "changed", items: [
+        "♻️ refactor(admin-users,media-requests): 统一管理端用户与策略组为 Apple Settings 视觉表面；拆分求片海报墙、虚拟目录设置与用户/组策略视图。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(strm,organizer): 定向 STRM/附属文件解析失败时回退 list_dir 并显式上报错误；配置接口改为强类型 DTO 保留分类策略顺序并自动修复历史字母排序策略，TMDB 实时查询失败时从本地缓存回填类型与地区。",
+        "🐛 fix(plugins,web): 隐藏插件 Schema 隐藏字段并对齐多账号 ui-config 持久化；管理端媒体库操作菜单改为 Portal 渲染避免裁切与层级穿透。",
+      ] },
+    ],
+  },
+  {
     version: "1.0.1",
     date: "2026-12-30",
     sections: [
