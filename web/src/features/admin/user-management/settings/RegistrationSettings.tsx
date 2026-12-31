@@ -50,13 +50,22 @@ export function AdminUserRegistrationSettings() {
   }
 
   return (
-    <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-registration-title">
-      <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-registration-title">注册与邀请</h2></div></div>
-      <p className="lux-admin-muted">默认采用邀请制，管理员也可以直接创建账户。关闭公开注册不会撤销仍有效的已发邀请。</p>
-      <form className="lux-admin-form lux-admin-user-profile-form" onSubmit={submit} aria-busy={update.isPending} aria-describedby="lux-admin-registration-help">
-        <label>注册模式<LuxSelectField aria-label="注册模式" value={mode} disabled={update.isPending} onChange={(event) => { setDraft(event.target.value as RegistrationMode); setNotice(""); update.reset(); }}>
-          <option value="INVITATION_ONLY">仅邀请注册</option><option value="PUBLIC_EMAIL">公开邮箱注册</option>
-        </LuxSelectField></label>
+    <section className="lux-admin-panel lux-admin-user-policy-card" aria-labelledby="lux-admin-registration-title">
+      <div className="lux-admin-panel-heading">
+        <div>
+          <h2 id="lux-admin-registration-title">注册与邀请</h2>
+          <p className="lux-admin-muted">默认采用邀请制，管理员也可以直接创建账户。关闭公开注册不会撤销仍有效的已发邀请。</p>
+        </div>
+        <span className={mode === "PUBLIC_EMAIL" ? "lux-status-pill is-ready" : "lux-status-pill is-idle"}>
+          {mode === "PUBLIC_EMAIL" ? "公开邮箱注册" : "仅邀请注册"}
+        </span>
+      </div>
+      <form className="lux-admin-form lux-users-policy-form" aria-labelledby="lux-admin-registration-title" onSubmit={submit} aria-busy={update.isPending} aria-describedby="lux-admin-registration-help">
+        <div className="lux-users-inline-field-row">
+          <label>注册模式<LuxSelectField aria-label="注册模式" value={mode} disabled={update.isPending} onChange={(event) => { setDraft(event.target.value as RegistrationMode); setNotice(""); update.reset(); }}>
+            <option value="INVITATION_ONLY">仅邀请注册</option><option value="PUBLIC_EMAIL">公开邮箱注册</option>
+          </LuxSelectField></label>
+        </div>
         <p id="lux-admin-registration-help" className="lux-admin-muted">公开申请需先验证邮箱，再等待管理员审批。账户权限由管理员分配，申请者不能自行选择权限。</p>
         <div className="lux-admin-user-profile-actions">
           <LuxButton tone="primary" type="submit" disabled={!changed || update.isPending}>{update.isPending ? "保存中…" : "保存注册模式"}</LuxButton>

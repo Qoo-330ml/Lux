@@ -91,22 +91,24 @@ export function TrustedProxyPlaceholder() {
   }
 
   return (
-    <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-user-proxy-title">
+    <section className="lux-admin-panel lux-admin-user-policy-card" aria-labelledby="lux-admin-user-proxy-title">
       <div className="lux-admin-panel-heading">
-        <div><h2 id="lux-admin-user-proxy-title">可信代理</h2></div>
-        <span className={savedTrustPrivate || savedCidrs.length > 0 ? "lux-user-badge is-active" : "lux-user-badge"}>
+        <div>
+          <h2 id="lux-admin-user-proxy-title">可信代理</h2>
+          <p className="lux-admin-muted">
+            只有来自可信代理的连接才会采用 X-Forwarded-For 判断来源 IP。Docker 部署会自动信任容器运行时的默认网关；开启下方开关后，局域网内的 Lucky / Nginx / Caddy 等私网反代无需手动填写 IP，保存后全站与 302 播放链路会自动同步继承。
+          </p>
+        </div>
+        <span className={savedTrustPrivate || savedCidrs.length > 0 ? "lux-status-pill is-ready" : "lux-status-pill is-idle"}>
           {badgeText}
         </span>
       </div>
-      <p className="lux-admin-muted">
-        只有来自可信代理的连接才会采用 X-Forwarded-For 判断来源 IP。Docker 部署会自动信任容器运行时的默认网关；开启下方开关后，局域网内的 Lucky / Nginx / Caddy 等私网反代无需手动填写 IP，保存后全站与 302 播放链路会自动同步继承。
-      </p>
       {settingsQuery.isPending ? (
-        <p className="lux-admin-muted" role="status">正在读取可信代理配置…</p>
+        <p className="lux-admin-muted">正在读取可信代理配置…</p>
       ) : settingsQuery.error ? (
         <p className="lux-error-copy" role="alert">读取可信代理配置失败：{settingsQuery.error.message}</p>
       ) : (
-        <form className="lux-admin-form lux-admin-user-profile-form" onSubmit={handleSubmit}>
+        <form className="lux-admin-form lux-users-policy-form" aria-labelledby="lux-admin-user-proxy-title" onSubmit={handleSubmit}>
           <LuxSwitch
             className="lux-admin-toggle"
             aria-label="信任私网前置反代"
@@ -122,6 +124,9 @@ export function TrustedProxyPlaceholder() {
               aria-label="可信代理 IP 或 CIDR 列表"
               className="lux-admin-textarea"
               rows={4}
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               placeholder={"192.168.10.6/32\n10.0.0.0/8"}
               value={effectiveDraft}
               disabled={pending}

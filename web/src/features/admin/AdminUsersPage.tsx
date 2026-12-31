@@ -412,6 +412,26 @@ export function AdminUsersPage() {
           </Suspense>
         ) : (
           <>
+            {view === "users" && activeQueryHasData ? (
+              <section className="lux-users-stats" aria-label="用户概览">
+                <div className="lux-users-stat">
+                  <span>{search || filter !== "all" ? "匹配用户" : "用户总数"}</span>
+                  <strong>{totalCount}</strong>
+                </div>
+                <div className="lux-users-stat">
+                  <span>已禁用</span>
+                  <strong className={disabledCount > 0 ? "is-danger" : undefined}>{disabledCount}</strong>
+                </div>
+                <div className="lux-users-stat">
+                  <span>已到期</span>
+                  <strong className={expiredCount > 0 ? "is-warn" : undefined}>{expiredCount}</strong>
+                </div>
+                <div className="lux-users-stat">
+                  <span>永不过期</span>
+                  <strong className={neverExpiresCount > 0 ? "is-ok" : undefined}>{neverExpiresCount}</strong>
+                </div>
+              </section>
+            ) : null}
             <section className="lux-users-toolbar" aria-label={`${VIEW_LABELS[view]}筛选`}>
               <label className="lux-users-search">
                 <Search size={15} aria-hidden="true" />
@@ -419,6 +439,9 @@ export function AdminUsersPage() {
                   type="search"
                   aria-label="搜索用户"
                   placeholder="搜索用户名、显示名或邮箱"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   value={searchInput}
                   onChange={(event) => setSearchInput(event.target.value)}
                 />

@@ -218,12 +218,12 @@ export function AdminUserPermissionPresetsSettings() {
   }
 
   return (
-    <section className="lux-admin-panel lux-admin-user-permissions lux-admin-user-presets" aria-labelledby="lux-admin-user-presets-title">
+    <section className="lux-admin-panel lux-admin-user-policy-card lux-admin-user-permissions lux-admin-user-presets" aria-labelledby="lux-admin-user-presets-title">
       <div className="lux-admin-panel-heading">
         <div><h2 id="lux-admin-user-presets-title">角色预设</h2><p className="lux-admin-muted">预设保存权限快照；之后修改不会改变已应用到用户的权限。</p></div>
         <LuxButton tone="primary" type="button" onClick={startCreate} disabled={busy}>新建角色预设</LuxButton>
       </div>
-      <div className="lux-admin-user-defaults-form">
+      <div className="lux-users-preset-grid">
         {presets.map((preset) => {
           const librarySummary = preset.permissions.libraryAccessMode === "ALL"
             ? "全部媒体库"
@@ -231,75 +231,89 @@ export function AdminUserPermissionPresetsSettings() {
               ? "无媒体库"
               : `指定 ${preset.permissions.libraryIds.length} 个媒体库`;
           return (
-            <article className="lux-admin-panel" key={preset.id}>
-              <div className="lux-admin-panel-heading">
-                <div><h3>{preset.name}</h3><p className="lux-admin-muted">{preset.isBuiltin ? "内置预设" : `自定义预设 · v${preset.version}`}</p></div>
+            <article className="lux-users-preset-item" key={preset.id}>
+              <div className="lux-users-preset-head">
+                <div className="lux-users-preset-title-row">
+                  <h3>{preset.name}</h3>
+                  <span className={preset.isBuiltin ? "lux-status-pill is-idle" : "lux-status-pill is-ready"}>
+                    {preset.isBuiltin ? "内置预设" : `自定义预设 · v${preset.version}`}
+                  </span>
+                </div>
                 <div className="lux-admin-user-profile-actions">
                   <LuxButton tone="secondary" type="button" aria-label={`编辑预设 ${preset.name}`} onClick={() => startEdit(preset)} disabled={busy || preset.isBuiltin}>编辑</LuxButton>
                   <LuxButton tone="secondary" type="button" aria-label={`删除预设 ${preset.name}`} onClick={() => deletePreset(preset)} disabled={busy || preset.isBuiltin}>删除</LuxButton>
                 </div>
               </div>
               <p className="lux-admin-muted">{preset.description || "未填写说明"} · {preset.isAdmin ? "管理员" : "普通用户"}{preset.canManageServer ? "，可进入管理台" : ""}</p>
-              <p className="lux-admin-muted">{librarySummary} · {preset.permissions.canDownload ? "允许下载" : "禁止下载"} · {preset.permissions.canPlay ? "允许播放" : "禁止播放"} · 并发 {preset.permissions.maxSimultaneousPlaybacks === 0 ? "不限" : preset.permissions.maxSimultaneousPlaybacks}</p>
-              <p className="lux-admin-muted">封装转换 {preset.permissions.allowRemux ? "允许" : "禁止"} · 音频转码 {preset.permissions.allowAudioTranscode ? "允许" : "禁止"} · 视频转码 {preset.permissions.allowVideoTranscode ? "允许" : "禁止"}</p>
+              <div className="lux-users-preset-meta">
+                <p className="lux-admin-muted">{librarySummary} · {preset.permissions.canDownload ? "允许下载" : "禁止下载"} · {preset.permissions.canPlay ? "允许播放" : "禁止播放"} · 并发 {preset.permissions.maxSimultaneousPlaybacks === 0 ? "不限" : preset.permissions.maxSimultaneousPlaybacks}</p>
+                <p className="lux-admin-muted">封装转换 {preset.permissions.allowRemux ? "允许" : "禁止"} · 音频转码 {preset.permissions.allowAudioTranscode ? "允许" : "禁止"} · 视频转码 {preset.permissions.allowVideoTranscode ? "允许" : "禁止"}</p>
+              </div>
             </article>
           );
         })}
       </div>
       {draft ? (
-        <form className="lux-admin-form lux-admin-user-defaults-form" onSubmit={save}>
-          <div className="lux-admin-panel-heading"><div><h3>{editingPreset ? `编辑预设：${editingPreset.name}` : "新建角色预设"}</h3></div></div>
-          <label>预设名称<LuxTextField aria-label="预设名称" aria-invalid={showNameError || undefined} maxLength={80} value={draft.name} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, name: true }))} onChange={(event) => { setTouched((current) => ({ ...current, name: true })); updateDraft({ name: event.currentTarget.value }); }} /></label>
-          <label>说明<LuxTextField aria-label="预设说明" aria-invalid={showDescriptionError || undefined} maxLength={500} value={draft.description ?? ""} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, description: true }))} onChange={(event) => { setTouched((current) => ({ ...current, description: true })); updateDraft({ description: event.currentTarget.value || null }); }} /></label>
-          <fieldset className="lux-admin-user-defaults-policy-options">
-            <legend>账号角色</legend>
-            <LuxCheckbox aria-label="管理员角色" checked={draft.isAdmin} disabled={busy} onChange={(event) => updateDraft({ isAdmin: event.currentTarget.checked })} label="管理员角色" />
-            <LuxCheckbox aria-label="允许进入管理台" checked={draft.canManageServer} disabled={busy || !draft.isAdmin} onChange={(event) => updateDraft({ canManageServer: event.currentTarget.checked })} label="允许进入管理台" />
-          </fieldset>
-          <fieldset className="lux-admin-user-access-modes">
-            <legend>媒体库访问范围</legend>
-            {([
-              ["ALL", "全部媒体库"],
-              ["SELECTED", "指定媒体库"],
-              ["NONE", "无媒体库权限"],
-            ] as const).map(([mode, title]) => (
-              <LuxRadio key={mode} name="preset-library-access" value={mode} checked={draft.permissions.libraryAccessMode === mode} disabled={busy} onChange={() => updatePermissionDraft({ libraryAccessMode: mode })} label=<><strong>{title}</strong></> />
-            ))}
-          </fieldset>
-          {draft.permissions.libraryAccessMode === "SELECTED" ? (
-            <>
-              {unavailableLibraryNames.length ? (
-                <p className="lux-admin-muted" role="status">已停用或不可用媒体库当前不可访问，保存指定范围时会移除：{unavailableLibraryNames.join("、")}。</p>
-              ) : null}
-              {enabledLibraries.length ? (
-                <div className="lux-admin-library-access">
-                  {enabledLibraries.map((library) => (
-                    <LuxCheckbox key={library.id} checked={selectedLibraryIds.includes(library.id)} disabled={busy} onChange={(event) => toggleLibrary(library.id, event.currentTarget.checked)} label=<>{library.name}</> />
-                  ))}
-                </div>
-              ) : <p className="lux-admin-muted">当前没有已启用的媒体库；空选择保存后会设为无媒体库权限。</p>}
-              {enabledLibraries.length > 0 && selectedLibraryIds.length === 0 ? <p className="lux-admin-muted">空选择保存后会设为无媒体库权限。</p> : null}
-            </>
-          ) : null}
-          <fieldset className="lux-admin-user-defaults-policy-options">
-            <legend>下载与播放/转码</legend>
-            <LuxCheckbox aria-label="允许下载" checked={draft.permissions.canDownload} disabled={busy} onChange={(event) => updatePermissionDraft({ canDownload: event.currentTarget.checked })} label="允许下载" />
-            <LuxCheckbox aria-label="允许播放" checked={draft.permissions.canPlay} disabled={busy} onChange={(event) => updatePermissionDraft({ canPlay: event.currentTarget.checked })} label="允许播放" />
-            <LuxCheckbox aria-label="允许封装转换" checked={draft.permissions.allowRemux} disabled={busy} onChange={(event) => updatePermissionDraft({ allowRemux: event.currentTarget.checked })} label="允许封装转换" />
-            <LuxCheckbox aria-label="允许音频转码" checked={draft.permissions.allowAudioTranscode} disabled={busy} onChange={(event) => updatePermissionDraft({ allowAudioTranscode: event.currentTarget.checked })} label="允许音频转码" />
-            <LuxCheckbox aria-label="允许视频转码" checked={draft.permissions.allowVideoTranscode} disabled={busy} onChange={(event) => updatePermissionDraft({ allowVideoTranscode: event.currentTarget.checked })} label="允许视频转码" />
-          </fieldset>
-          <label className="lux-admin-user-playback-limit">同时播放上限（0 表示不限）<LuxTextField type="number" aria-label="预设同时播放上限" aria-invalid={showLimitError || undefined} min={0} step={1} value={limitDraft} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, limit: true }))} onChange={(event) => { setTouched((current) => ({ ...current, limit: true })); setLimitDraft(event.currentTarget.value); setError(""); setNotice(""); }} /></label>
-          {showNameError ? <p className="lux-admin-user-playback-validation" role="alert">请输入 1–80 个字符的预设名称。</p> : null}
-          {showDescriptionError ? <p className="lux-admin-user-playback-validation" role="alert">说明不能超过 500 个字符。</p> : null}
-          {showLimitError ? <p className="lux-admin-user-playback-validation" role="alert">请输入大于或等于 0 的整数。</p> : null}
-          <p className="lux-admin-muted">应用预设时会复制权限快照；以后修改预设不会自动改变已有用户。</p>
-          <div className="lux-admin-user-profile-actions">
-            <LuxButton tone="primary" type="submit" disabled={busy}>{busy ? "保存中…" : "保存预设"}</LuxButton>
-            <LuxButton tone="secondary" type="button" disabled={busy} onClick={() => { setDraft(null); setEditingPreset(null); resetValidation(); setError(""); }}>取消</LuxButton>
-            {error ? <span role="alert">{error}</span> : notice ? <span role="status">{notice}</span> : null}
-          </div>
-        </form>
+        <>
+          <div className="lux-admin-settings-divider" role="separator" />
+          <form className="lux-admin-form lux-users-policy-form lux-users-preset-editor" onSubmit={save}>
+            <div className="lux-users-policy-subhead">
+              <h3>{editingPreset ? `编辑预设：${editingPreset.name}` : "新建角色预设"}</h3>
+            </div>
+            <div className="lux-users-form-grid-2">
+              <label>预设名称<LuxTextField aria-label="预设名称" aria-invalid={showNameError || undefined} maxLength={80} value={draft.name} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, name: true }))} onChange={(event) => { setTouched((current) => ({ ...current, name: true })); updateDraft({ name: event.currentTarget.value }); }} /></label>
+              <label>说明<LuxTextField aria-label="预设说明" aria-invalid={showDescriptionError || undefined} maxLength={500} value={draft.description ?? ""} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, description: true }))} onChange={(event) => { setTouched((current) => ({ ...current, description: true })); updateDraft({ description: event.currentTarget.value || null }); }} /></label>
+            </div>
+            <fieldset className="lux-admin-user-defaults-policy-options lux-users-check-grid">
+              <legend>账号角色</legend>
+              <LuxCheckbox aria-label="管理员角色" checked={draft.isAdmin} disabled={busy} onChange={(event) => updateDraft({ isAdmin: event.currentTarget.checked })} label="管理员角色" />
+              <LuxCheckbox aria-label="允许进入管理台" checked={draft.canManageServer} disabled={busy || !draft.isAdmin} onChange={(event) => updateDraft({ canManageServer: event.currentTarget.checked })} label="允许进入管理台" />
+            </fieldset>
+            <fieldset className="lux-admin-user-access-modes lux-users-access-mode-grid">
+              <legend>媒体库访问范围</legend>
+              {([
+                ["ALL", "全部媒体库"],
+                ["SELECTED", "指定媒体库"],
+                ["NONE", "无媒体库权限"],
+              ] as const).map(([mode, title]) => (
+                <LuxRadio key={mode} name="preset-library-access" value={mode} checked={draft.permissions.libraryAccessMode === mode} disabled={busy} onChange={() => updatePermissionDraft({ libraryAccessMode: mode })} label=<><strong>{title}</strong></> />
+              ))}
+            </fieldset>
+            {draft.permissions.libraryAccessMode === "SELECTED" ? (
+              <>
+                {unavailableLibraryNames.length ? (
+                  <p className="lux-admin-muted" role="status">已停用或不可用媒体库当前不可访问，保存指定范围时会移除：{unavailableLibraryNames.join("、")}。</p>
+                ) : null}
+                {enabledLibraries.length ? (
+                  <div className="lux-admin-library-access">
+                    {enabledLibraries.map((library) => (
+                      <LuxCheckbox key={library.id} checked={selectedLibraryIds.includes(library.id)} disabled={busy} onChange={(event) => toggleLibrary(library.id, event.currentTarget.checked)} label=<>{library.name}</> />
+                    ))}
+                  </div>
+                ) : <p className="lux-admin-muted">当前没有已启用的媒体库；空选择保存后会设为无媒体库权限。</p>}
+                {enabledLibraries.length > 0 && selectedLibraryIds.length === 0 ? <p className="lux-admin-muted">空选择保存后会设为无媒体库权限。</p> : null}
+              </>
+            ) : null}
+            <fieldset className="lux-admin-user-defaults-policy-options lux-users-check-grid">
+              <legend>下载与播放/转码</legend>
+              <LuxCheckbox aria-label="允许下载" checked={draft.permissions.canDownload} disabled={busy} onChange={(event) => updatePermissionDraft({ canDownload: event.currentTarget.checked })} label="允许下载" />
+              <LuxCheckbox aria-label="允许播放" checked={draft.permissions.canPlay} disabled={busy} onChange={(event) => updatePermissionDraft({ canPlay: event.currentTarget.checked })} label="允许播放" />
+              <LuxCheckbox aria-label="允许封装转换" checked={draft.permissions.allowRemux} disabled={busy} onChange={(event) => updatePermissionDraft({ allowRemux: event.currentTarget.checked })} label="允许封装转换" />
+              <LuxCheckbox aria-label="允许音频转码" checked={draft.permissions.allowAudioTranscode} disabled={busy} onChange={(event) => updatePermissionDraft({ allowAudioTranscode: event.currentTarget.checked })} label="允许音频转码" />
+              <LuxCheckbox aria-label="允许视频转码" checked={draft.permissions.allowVideoTranscode} disabled={busy} onChange={(event) => updatePermissionDraft({ allowVideoTranscode: event.currentTarget.checked })} label="允许视频转码" />
+            </fieldset>
+            <label className="lux-admin-user-playback-limit">同时播放上限（0 表示不限）<LuxTextField type="number" aria-label="预设同时播放上限" aria-invalid={showLimitError || undefined} min={0} step={1} value={limitDraft} disabled={busy} onBlur={() => setTouched((current) => ({ ...current, limit: true }))} onChange={(event) => { setTouched((current) => ({ ...current, limit: true })); setLimitDraft(event.currentTarget.value); setError(""); setNotice(""); }} /></label>
+            {showNameError ? <p className="lux-admin-user-playback-validation" role="alert">请输入 1–80 个字符的预设名称。</p> : null}
+            {showDescriptionError ? <p className="lux-admin-user-playback-validation" role="alert">说明不能超过 500 个字符。</p> : null}
+            {showLimitError ? <p className="lux-admin-user-playback-validation" role="alert">请输入大于或等于 0 的整数。</p> : null}
+            <p className="lux-admin-muted">应用预设时会复制权限快照；以后修改预设不会自动改变已有用户。</p>
+            <div className="lux-admin-user-profile-actions">
+              <LuxButton tone="primary" type="submit" disabled={busy}>{busy ? "保存中…" : "保存预设"}</LuxButton>
+              <LuxButton tone="secondary" type="button" disabled={busy} onClick={() => { setDraft(null); setEditingPreset(null); resetValidation(); setError(""); }}>取消</LuxButton>
+              {error ? <span role="alert">{error}</span> : notice ? <span role="status">{notice}</span> : null}
+            </div>
+          </form>
+        </>
       ) : notice ? <p role="status">{notice}</p> : error ? <p role="alert">{error}</p> : null}
     </section>
   );

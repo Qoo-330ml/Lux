@@ -84,10 +84,10 @@ describe("admin user management page composition", () => {
   });
 
   const settingsGroups: Array<{ section: string; headings: string[] }> = [
-    { section: "registration", headings: ["注册与邀请", "SMTP 服务", "SMTP 身份验证", "连接检查"] },
+    { section: "registration", headings: ["注册与邀请", "账号邮件服务（SMTP）"] },
     { section: "defaults", headings: ["角色预设", "新用户默认权限"] },
-    { section: "blocklist", headings: ["全站黑名单", "可信代理"] },
-    { section: "retention", headings: ["删除账号保留期限", "活动记录保留"] },
+    { section: "blocklist", headings: ["全站黑名单", "可信代理", "数据保留策略"] },
+    { section: "retention", headings: ["全站黑名单", "可信代理", "数据保留策略"] },
   ];
 
   it.each(settingsGroups)("assembles the $section policy group in a stable panel order", async ({ section, headings }) => {
@@ -98,13 +98,14 @@ describe("admin user management page composition", () => {
     expect(container.querySelector(".lux-users-pane > .lux-users-policy-body")).toBeTruthy();
   });
 
-  it("keeps the mail settings panels separate while sharing one section heading", async () => {
+  it("groups SMTP settings, credentials, and connection check into one unified card", async () => {
     renderSettings("mail");
     await act(async () => {
-      await vi.waitFor(() => expect(settingsHeadings()).toContain("SMTP 服务"));
+      await vi.waitFor(() => {
+        expect(settingsHeadings()).toEqual(["注册与邀请", "账号邮件服务（SMTP）"]);
+        expect(container.querySelectorAll("#lux-admin-mail-settings-title, #lux-admin-mail-credentials-title, #lux-admin-mail-connection-title")).toHaveLength(3);
+      });
     });
-    expect(settingsHeadings()).toEqual(["注册与邀请", "SMTP 服务", "SMTP 身份验证", "连接检查"]);
-    expect(container.querySelectorAll("#lux-admin-mail-settings-title, #lux-admin-mail-credentials-title, #lux-admin-mail-connection-title")).toHaveLength(3);
   });
 
   it("edits and saves trusted proxy CIDRs and toggles trustPrivateProxies from the blocklist settings section", async () => {

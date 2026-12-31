@@ -140,9 +140,24 @@ export function AdminUserMailSettings() {
     onError: (error) => setConnectionNotice(error.message || "SMTP 连接失败，请检查设置后重试。"),
   });
 
-  if (settingsQuery.isPending) return <p className="lux-admin-muted" role="status">正在读取 SMTP 设置…</p>;
+  if (settingsQuery.isPending) {
+    return (
+      <section className="lux-admin-panel lux-admin-user-policy-card" aria-labelledby="lux-admin-mail-settings-title">
+        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-mail-settings-title">账号邮件服务（SMTP）</h2></div></div>
+        <p className="lux-admin-muted" role="status">正在读取 SMTP 设置…</p>
+      </section>
+    );
+  }
   if (settingsQuery.error || !settingsQuery.data) {
-    return <div role="alert" className="lux-error-copy">读取 SMTP 设置失败：{settingsQuery.error?.message || "没有收到设置数据"}<LuxButton tone="secondary" type="button" onClick={() => void settingsQuery.refetch()}>重试</LuxButton></div>;
+    return (
+      <section className="lux-admin-panel lux-admin-user-policy-card" aria-labelledby="lux-admin-mail-settings-title">
+        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-mail-settings-title">账号邮件服务（SMTP）</h2></div></div>
+        <div role="alert" className="lux-error-copy">
+          读取 SMTP 设置失败：{settingsQuery.error?.message || "没有收到设置数据"}
+          <LuxButton tone="secondary" type="button" onClick={() => void settingsQuery.refetch()}>重试</LuxButton>
+        </div>
+      </section>
+    );
   }
 
   function updateDraft(patch: Partial<MailSettingsDraft>) {
@@ -199,35 +214,55 @@ export function AdminUserMailSettings() {
   const credentialsConfigured = settingsQuery.data.credentialsConfigured;
 
   return (
-    <div className="lux-admin-user-management-page">
-      <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-mail-settings-title">
-        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-mail-settings-title">SMTP 服务</h2></div></div>
-        <form className="lux-admin-form lux-admin-user-profile-form" onSubmit={saveMailSettings}>
-          <label>SMTP 主机<LuxTextField aria-label="SMTP 主机" value={draft.host} onChange={(event) => updateDraft({ host: event.target.value })} autoComplete="off" maxLength={253} required disabled={saving} /></label>
+    <section className="lux-admin-panel lux-admin-user-policy-card lux-admin-mail-card" aria-labelledby="lux-admin-mail-settings-title">
+      <div className="lux-admin-panel-heading">
+        <div>
+          <h2 id="lux-admin-mail-settings-title">账号邮件服务（SMTP）</h2>
+          <p className="lux-admin-muted">仅用于邀请注册与邮箱验证链接；媒体、订阅等业务推送请在「通知」页配置。</p>
+        </div>
+        <div className="lux-users-policy-badges">
+          <span className={settingsQuery.data.configured ? "lux-status-pill is-ready" : "lux-status-pill is-idle"}>
+            {settingsQuery.data.configured ? "已配置" : "未配置"}
+          </span>
+          {credentialsConfigured ? <span className="lux-status-pill is-ready">已设凭据</span> : null}
+        </div>
+      </div>
+
+      <form className="lux-admin-form lux-users-policy-form" aria-labelledby="lux-admin-mail-settings-title" onSubmit={saveMailSettings}>
+        <div className="lux-users-form-grid-smtp">
+          <label>SMTP 主机<LuxTextField aria-label="SMTP 主机" value={draft.host} onChange={(event) => updateDraft({ host: event.target.value })} autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false} maxLength={253} required disabled={saving} /></label>
           <label>SMTP 端口<LuxTextField aria-label="SMTP 端口" type="number" min={1} max={65_535} step={1} value={draft.port} onChange={(event) => updateDraft({ port: event.target.value })} required disabled={saving} /></label>
           <label>传输加密<LuxSelectField aria-label="SMTP TLS 模式" value={draft.tlsMode} onChange={(event) => updateDraft({ tlsMode: event.target.value as SmtpTlsMode })} disabled={saving}><option value="SMTPS">隐式 TLS（SMTPS）</option><option value="STARTTLS">强制 STARTTLS</option></LuxSelectField></label>
+        </div>
+        <div className="lux-users-form-grid-2">
           <label>发件人名称<LuxTextField aria-label="SMTP 发件人名称" value={draft.senderName} onChange={(event) => updateDraft({ senderName: event.target.value })} maxLength={128} required disabled={saving} /></label>
-          <label>发件人邮箱<LuxTextField aria-label="SMTP 发件人邮箱" type="email" value={draft.senderEmail} onChange={(event) => updateDraft({ senderEmail: event.target.value })} maxLength={320} autoComplete="email" required disabled={saving} /></label>
-          <label>站点访问地址<LuxTextField aria-label="SMTP 站点访问地址" type="url" value={draft.siteUrl} onChange={(event) => updateDraft({ siteUrl: event.target.value })} placeholder="https://lux.example.com" required disabled={saving} /></label>
-          <p className="lux-admin-muted">仅支持 SMTPS 或强制 STARTTLS。此地址用于后续邮件中的验证链接。</p>
-          {validationError ? (
-            settingsTouched || settingsQuery.data.configured
-              ? <p className="lux-error-copy" role="alert">{validationError}</p>
-              : <p className="lux-admin-muted">{validationError}</p>
-          ) : null}
-          <div className="lux-admin-user-profile-actions">
-            <LuxButton tone="primary" type="submit" disabled={!validSettings || !settingsChanged || saving}>{saving ? "保存中…" : "保存 SMTP 设置"}</LuxButton>
-            {settingsNotice ? <span role={saveSettings.isError ? "alert" : "status"}>{saveSettings.error?.message || settingsNotice}</span> : null}
-          </div>
-        </form>
-      </section>
+          <label>发件人邮箱<LuxTextField aria-label="SMTP 发件人邮箱" type="email" value={draft.senderEmail} onChange={(event) => updateDraft({ senderEmail: event.target.value })} maxLength={320} autoComplete="email" autoCorrect="off" autoCapitalize="none" spellCheck={false} required disabled={saving} /></label>
+        </div>
+        <label>站点访问地址<LuxTextField aria-label="SMTP 站点访问地址" type="url" value={draft.siteUrl} onChange={(event) => updateDraft({ siteUrl: event.target.value })} placeholder="https://lux.example.com" autoCorrect="off" autoCapitalize="none" spellCheck={false} required disabled={saving} /></label>
+        <p className="lux-admin-muted">仅支持 SMTPS 或强制 STARTTLS。此地址用于后续邮件中的验证链接。</p>
+        {validationError ? (
+          settingsTouched || settingsQuery.data.configured
+            ? <p className="lux-error-copy" role="alert">{validationError}</p>
+            : <p className="lux-admin-muted">{validationError}</p>
+        ) : null}
+        <div className="lux-admin-user-profile-actions">
+          <LuxButton tone="primary" type="submit" disabled={!validSettings || !settingsChanged || saving}>{saving ? "保存中…" : "保存 SMTP 设置"}</LuxButton>
+          {settingsNotice ? <span role={saveSettings.isError ? "alert" : "status"}>{saveSettings.error?.message || settingsNotice}</span> : null}
+        </div>
+      </form>
 
-      <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-mail-credentials-title">
-        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-mail-credentials-title">SMTP 身份验证</h2></div></div>
+      <div className="lux-admin-settings-divider" role="separator" />
+
+      <div className="lux-users-policy-subblock">
+        <div className="lux-users-policy-subhead">
+          <h3 id="lux-admin-mail-credentials-title">SMTP 身份验证</h3>
+        </div>
         <p className="lux-admin-muted" role="status">{credentialsConfigured ? "SMTP 凭据已配置；当前用户名和密码不会显示。" : "SMTP 凭据未配置；如邮件服务器需要认证，请输入用户名和密码。"}</p>
-        <form className="lux-admin-form lux-admin-user-profile-form" onSubmit={submitCredentials}>
-          <label>SMTP 用户名<LuxTextField aria-label="SMTP 用户名" value={username} onChange={(event) => { setUsername(event.target.value); setCredentialsNotice(""); setCredentialsError(false); setConnectionNotice(""); testConnection.reset(); }} autoComplete="username" maxLength={320} disabled={credentialBusy} /></label>
-          <label>SMTP 密码<LuxTextField aria-label="SMTP 密码" type="password" value={password} onChange={(event) => { setPassword(event.target.value); setCredentialsNotice(""); setCredentialsError(false); setConnectionNotice(""); testConnection.reset(); }} autoComplete="new-password" maxLength={4_096} disabled={credentialBusy} /></label>
+        <form className="lux-admin-form lux-users-policy-form" aria-labelledby="lux-admin-mail-credentials-title" onSubmit={submitCredentials}>
+          <div className="lux-users-form-grid-2">
+            <label>SMTP 用户名<LuxTextField aria-label="SMTP 用户名" value={username} onChange={(event) => { setUsername(event.target.value); setCredentialsNotice(""); setCredentialsError(false); setConnectionNotice(""); testConnection.reset(); }} autoComplete="username" autoCorrect="off" autoCapitalize="none" spellCheck={false} maxLength={320} disabled={credentialBusy} /></label>
+            <label>SMTP 密码<LuxTextField aria-label="SMTP 密码" type="password" value={password} onChange={(event) => { setPassword(event.target.value); setCredentialsNotice(""); setCredentialsError(false); setConnectionNotice(""); testConnection.reset(); }} autoComplete="new-password" maxLength={4_096} disabled={credentialBusy} /></label>
+          </div>
           {hasCredentialInput && !validCredentialPair ? <p className="lux-error-copy" role="alert">请同时填写 SMTP 用户名和密码。</p> : null}
           <div className="lux-admin-user-profile-actions">
             <LuxButton tone="primary" type="submit" disabled={!validCredentialPair || credentialBusy}>{savingCredentials ? "保存中…" : "保存 SMTP 凭据"}</LuxButton>
@@ -235,10 +270,14 @@ export function AdminUserMailSettings() {
             {credentialsNotice ? <span role={credentialsError || deleteCredentials.isError ? "alert" : "status"}>{deleteCredentials.error?.message || credentialsNotice}</span> : null}
           </div>
         </form>
-      </section>
+      </div>
 
-      <section className="lux-admin-panel lux-admin-user-profile-panel" aria-labelledby="lux-admin-mail-connection-title">
-        <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-mail-connection-title">连接检查</h2></div></div>
+      <div className="lux-admin-settings-divider" role="separator" />
+
+      <div className="lux-users-policy-subblock">
+        <div className="lux-users-policy-subhead">
+          <h3 id="lux-admin-mail-connection-title">连接检查</h3>
+        </div>
         <p className="lux-admin-muted">连接检查使用最近一次保存的配置，通过 TLS 执行 SMTP NOOP，不会发送测试邮件；单次检查最多等待 8 秒。</p>
         {!settingsQuery.data.configured ? (
           <p className="lux-admin-muted">请先保存 SMTP 设置后再检查连接。</p>
@@ -249,7 +288,7 @@ export function AdminUserMailSettings() {
           <LuxButton tone="secondary" type="button" onClick={() => { setConnectionNotice(""); testConnection.mutate(); }} disabled={!settingsQuery.data.configured || settingsChanged || connectionBusy}>{connectionBusy ? "检查中…" : "检查 SMTP 连接"}</LuxButton>
           {connectionNotice ? <span role={testConnection.isError ? "alert" : "status"}>{connectionNotice}</span> : null}
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
   );
 }

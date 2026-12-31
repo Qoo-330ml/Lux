@@ -126,10 +126,15 @@ export function AdminUserDefaultPermissionsSettings() {
   }
 
   return (
-    <section className="lux-admin-panel lux-admin-user-permissions lux-admin-new-user-permissions" aria-labelledby="lux-admin-new-user-permissions-title">
-      <div className="lux-admin-panel-heading"><div><h2 id="lux-admin-new-user-permissions-title">新用户默认权限</h2></div></div>
-      <form className="lux-admin-form lux-admin-user-defaults-form" onSubmit={submit}>
-        <fieldset className="lux-admin-user-access-modes">
+    <section className="lux-admin-panel lux-admin-user-policy-card lux-admin-user-permissions lux-admin-new-user-permissions" aria-labelledby="lux-admin-new-user-permissions-title">
+      <div className="lux-admin-panel-heading">
+        <div>
+          <h2 id="lux-admin-new-user-permissions-title">新用户默认权限</h2>
+          <p className="lux-admin-muted">配置新账号的初始媒体库与播放权限快照；修改不会自动改变已有用户。</p>
+        </div>
+      </div>
+      <form className="lux-admin-form lux-users-policy-form" aria-labelledby="lux-admin-new-user-permissions-title" onSubmit={submit}>
+        <fieldset className="lux-admin-user-access-modes lux-users-access-mode-grid">
           <legend>媒体库访问范围</legend>
           {([
             ["ALL", "全部媒体库", "允许访问所有已启用媒体库，包括之后新增的媒体库。"],
@@ -160,7 +165,7 @@ export function AdminUserDefaultPermissionsSettings() {
             ) : null}
           </>
         ) : null}
-        <fieldset className="lux-admin-user-defaults-policy-options">
+        <fieldset className="lux-admin-user-defaults-policy-options lux-users-check-grid">
           <legend>下载与播放/转码</legend>
           <LuxCheckbox aria-label="允许下载" checked={currentDraft.canDownload} disabled={update.isPending} onChange={(event) => updateDraft({ canDownload: event.currentTarget.checked })} label="允许下载" />
           <LuxCheckbox aria-label="允许播放" checked={currentDraft.canPlay} disabled={update.isPending} onChange={(event) => updateDraft({ canPlay: event.currentTarget.checked })} label="允许播放" />

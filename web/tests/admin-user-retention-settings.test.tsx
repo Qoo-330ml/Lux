@@ -110,6 +110,7 @@ describe("AdminUserSettingsPage retention settings", () => {
   });
 
   it("shows clear inline validation feedback and offers retry when retention settings fail to load", async () => {
+    vi.spyOn(api, "adminGlobalAccessBlacklistRules").mockResolvedValue({ rules: [], page: 1, pageSize: 20, totalCount: 0 });
     const load = vi.spyOn(api, "adminSettings")
       .mockRejectedValueOnce(new Error("保留设置读取超时"))
       .mockResolvedValue(settings(14, 30));
@@ -151,6 +152,7 @@ describe("AdminUserSettingsPage retention settings", () => {
   });
 
   function renderPage(userDeletionGraceDays: number | undefined, userActivityRetentionDays?: number) {
+    vi.spyOn(api, "adminGlobalAccessBlacklistRules").mockResolvedValue({ rules: [], page: 1, pageSize: 20, totalCount: 0 });
     vi.spyOn(api, "adminSettings").mockResolvedValue(settings(userDeletionGraceDays, userActivityRetentionDays));
     container = document.createElement("div");
     document.body.append(container);

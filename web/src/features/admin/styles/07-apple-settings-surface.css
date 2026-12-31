@@ -29,11 +29,13 @@
 .lux-admin-page .lux-tc-history,
 .lux-admin-page .lux-tc-group,
 .lux-admin-page .lux-users-card,
+.lux-admin-page .lux-users-stat,
 .lux-admin-page .lux-users-table-card,
 .lux-admin-page .lux-users-card-item,
 .lux-admin-page .lux-users-detail-body .lux-admin-panel,
 .lux-admin-page .lux-users-policy-body .lux-admin-panel,
 .lux-admin-page .lux-users-pane .lux-admin-panel,
+.lux-admin-page .lux-admin-user-policy-card,
 .lux-admin-page .lux-admin-user-profile-panel,
 .lux-admin-page .lux-admin-user-lifecycle-panel,
 .lux-admin-page .lux-admin-user-batch-panel,
@@ -68,11 +70,13 @@ html[data-lux-theme="light"] .lux-admin-page .lux-tc-empty,
 html[data-lux-theme="light"] .lux-admin-page .lux-tc-history,
 html[data-lux-theme="light"] .lux-admin-page .lux-tc-group,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-card,
+html[data-lux-theme="light"] .lux-admin-page .lux-users-stat,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-table-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-card-item,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-detail-body .lux-admin-panel,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-policy-body .lux-admin-panel,
 html[data-lux-theme="light"] .lux-admin-page .lux-users-pane .lux-admin-panel,
+html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-policy-card,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-profile-panel,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-lifecycle-panel,
 html[data-lux-theme="light"] .lux-admin-page .lux-admin-user-batch-panel,
@@ -147,10 +151,27 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
 .lux-admin-page .lux-admin-settings-form select,
 .lux-admin-page .lux-tc-field select,
 .lux-admin-page .lux-tc-field input[type="text"],
-.lux-admin-page .lux-log-export-controls input {
+.lux-admin-page .lux-log-export-controls input,
+.lux-admin-page .lux-users-policy-form input:not([type="checkbox"]):not([type="radio"]),
+.lux-admin-page .lux-users-policy-form select,
+.lux-admin-page .lux-users-policy-form textarea,
+.lux-admin-page .lux-users-detail-body .lux-admin-form input:not([type="checkbox"]):not([type="radio"]),
+.lux-admin-page .lux-users-detail-body .lux-admin-form select,
+.lux-admin-page .lux-users-detail-body .lux-admin-form textarea,
+.lux-admin-page .lux-admin-user-activity-filters input,
+.lux-admin-page .lux-admin-user-activity-filters select,
+.lux-admin-page .lux-admin-user-content-policy-form textarea {
   border: 0;
   border-radius: 10px;
   background: var(--lux-bg-pill);
+}
+
+.lux-admin-page .lux-users-retention-item input:not([type="checkbox"]):not([type="radio"]),
+.lux-admin-page .lux-users-retention-item select {
+  border: 0;
+  border-radius: 10px;
+  background: var(--lux-canvas-card);
+  box-shadow: inset 0 0 0 1px var(--lux-hairline);
 }
 
 .lux-admin-page .lux-notification-form input:not([type="checkbox"]):not([type="radio"]):focus,
@@ -165,7 +186,17 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
 .lux-admin-page .lux-admin-settings-form select:focus,
 .lux-admin-page .lux-tc-field select:focus,
 .lux-admin-page .lux-tc-field input[type="text"]:focus,
-.lux-admin-page .lux-log-export-controls input:focus {
+.lux-admin-page .lux-log-export-controls input:focus,
+.lux-admin-page .lux-users-policy-form input:not([type="checkbox"]):not([type="radio"]):focus,
+.lux-admin-page .lux-users-policy-form select:focus,
+.lux-admin-page .lux-users-policy-form textarea:focus,
+.lux-admin-page .lux-users-detail-body .lux-admin-form input:not([type="checkbox"]):not([type="radio"]):focus,
+.lux-admin-page .lux-users-detail-body .lux-admin-form select:focus,
+.lux-admin-page .lux-users-detail-body .lux-admin-form textarea:focus,
+.lux-admin-page .lux-users-retention-item input:not([type="checkbox"]):not([type="radio"]):focus,
+.lux-admin-page .lux-admin-user-activity-filters input:focus,
+.lux-admin-page .lux-admin-user-activity-filters select:focus,
+.lux-admin-page .lux-admin-user-content-policy-form textarea:focus {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--lux-accent) 42%, transparent);
 }
 
@@ -177,6 +208,10 @@ html[data-lux-theme="light"] .lux-admin-page .lux-admin-log-list {
 .lux-admin-page .lux-library-strategy-toggle,
 .lux-admin-page .lux-admin-user-registration-card,
 .lux-admin-page .lux-admin-user-preferences-group,
+.lux-admin-page .lux-users-preset-item,
+.lux-admin-page .lux-users-retention-item,
+.lux-admin-page .lux-membership-metric,
+.lux-admin-page .lux-membership-editor-panel,
 .lux-admin-page .lux-workbench-alloc-card {
   border: 0;
   border-radius: 11px;
@@ -765,9 +800,15 @@ html[data-lux-theme="light"] .lux-bento-icon-tile.is-recent {
   background: currentColor;
 }
 
-.lux-status-pill.is-direct {
+.lux-status-pill.is-direct,
+.lux-status-pill.is-ready {
   background: rgba(48, 209, 88, 0.14);
   color: #30d158;
+}
+
+.lux-status-pill.is-idle {
+  background: var(--lux-bg-pill);
+  color: var(--lux-muted);
 }
 
 .lux-status-pill.is-transcode {
@@ -780,7 +821,8 @@ html[data-lux-theme="light"] .lux-bento-icon-tile.is-recent {
   color: #ff9f0a;
 }
 
-html[data-lux-theme="light"] .lux-status-pill.is-direct {
+html[data-lux-theme="light"] .lux-status-pill.is-direct,
+html[data-lux-theme="light"] .lux-status-pill.is-ready {
   background: rgba(40, 167, 69, 0.12);
   color: #1c8538;
 }

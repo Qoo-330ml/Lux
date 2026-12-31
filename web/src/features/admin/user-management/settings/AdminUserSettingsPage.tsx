@@ -12,8 +12,7 @@ import { TrustedProxyPlaceholder } from "./TrustedProxyPlaceholder";
 const policyGroups = [
   { id: "registration", sections: ["registration", "mail"] },
   { id: "defaults", sections: ["defaults", "presets"] },
-  { id: "blocklist", sections: ["blocklist", "proxy"] },
-  { id: "retention", sections: ["retention"] },
+  { id: "security", sections: ["blocklist", "proxy", "retention"] },
 ] as const;
 
 type PolicyGroupId = (typeof policyGroups)[number]["id"];
@@ -38,13 +37,12 @@ export function AdminUserSettingsPage() {
               <AdminUserPermissionPresetsSettings />
               <AdminUserDefaultPermissionsSettings />
             </>
-          ) : groupId === "blocklist" ? (
+          ) : (
             <>
               <AdminUserGlobalAccessRulesPanel />
               <TrustedProxyPlaceholder />
+              <AdminUserRetentionSettings />
             </>
-          ) : (
-            <AdminUserRetentionSettings />
           )}
         </div>
       </UsersWorkspace>
