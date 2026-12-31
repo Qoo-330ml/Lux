@@ -48,7 +48,11 @@
         "task.run",
         "task.cancel",
         "subtitle.search",
-        "subtitle.download"
+        "subtitle.download",
+        "quota.reserve",
+        "quota.commit",
+        "quota.refund",
+        "quota.balance"
       ]
     },
     "pluginToHostMethods": {
@@ -71,7 +75,16 @@
         "host.strm.upsert",
         "host.strm.delete",
         "host.strm.triggerScan",
-        "host.metadata.search"
+        "host.metadata.search",
+        "host.users.get",
+        "host.users.list",
+        "host.users.resolveByUsername",
+        "host.users.create",
+        "host.users.setExpiration",
+        "host.users.setBanState",
+        "host.users.setGroup",
+        "host.notifications.send",
+        "host.runtime.getPublicBaseUrl"
       ]
     },
     "request": {

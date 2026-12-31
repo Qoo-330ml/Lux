@@ -7,14 +7,18 @@
 use serde_json::{Value, json};
 
 use crate::{
-    ALL_HOST_API_PERMISSIONS, ALL_SUBSCRIBABLE_EVENTS, EVENT_DISPATCH_METHOD,
-    EVENTS_SUBSCRIBE_CAPABILITY, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
-    HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_DELETE_METHOD,
-    HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD,
-    HOST_METADATA_SEARCH_METHOD, HOST_PLAYBACK_MARK_PLAYED_METHOD,
-    HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
+    ALL_HOST_API_PERMISSIONS, ALL_PLUGIN_UI_MOUNT_PLACEMENTS, ALL_SUBSCRIBABLE_EVENTS,
+    EVENT_DISPATCH_METHOD, EVENTS_SUBSCRIBE_CAPABILITY, HOST_ITEM_GET_METHOD,
+    HOST_ITEM_LIST_METHOD, HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD,
+    HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD,
+    HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_NOTIFICATIONS_SEND_METHOD,
+    HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
+    HOST_PLAYBACK_USER_STATE_METHOD, HOST_RUNTIME_PUBLIC_BASE_URL_METHOD,
     HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_STRM_DELETE_METHOD,
     HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD,
+    HOST_USERS_CREATE_METHOD, HOST_USERS_GET_METHOD, HOST_USERS_LIST_METHOD,
+    HOST_USERS_RESOLVE_BY_USERNAME_METHOD, HOST_USERS_SET_BAN_STATE_METHOD,
+    HOST_USERS_SET_EXPIRATION_METHOD, HOST_USERS_SET_GROUP_METHOD, HTTP_PUBLIC_WEBHOOK_CAPABILITY,
     MEDIA_SOURCE_KIND_LOCAL_FILE, MEDIA_SOURCE_KIND_STRM_URL, PLUGIN_API_VERSION,
     PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_AUTOMATION, PLUGIN_CATEGORY_INTEGRATION,
     PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK,
@@ -24,8 +28,9 @@ use crate::{
     PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION,
     PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_METADATA,
     PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE,
-    SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_METHOD, TASK_CANCEL_METHOD, TASK_RUN_METHOD,
-    TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY,
+    QUOTA_BALANCE_METHOD, QUOTA_CHARGE_HOOK_CAPABILITY, QUOTA_COMMIT_METHOD, QUOTA_REFUND_METHOD,
+    QUOTA_RESERVE_METHOD, SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_METHOD, TASK_CANCEL_METHOD,
+    TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY,
 };
 
 pub const MANIFEST_SCHEMA_FILENAME: &str = "plugin-manifest.v1.schema.json";
@@ -501,8 +506,12 @@ pub fn manifest_v2_schema() -> Value {
                 "type": "array",
                 "default": [],
                 "description": format!(
-                    "Declared capabilities (e.g. {}, {}, {}, or domain slot capabilities).",
-                    EVENTS_SUBSCRIBE_CAPABILITY, TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY
+                    "Declared capabilities (e.g. {}, {}, {}, {}, {}, or domain slot capabilities).",
+                    EVENTS_SUBSCRIBE_CAPABILITY,
+                    TASKS_RUN_CAPABILITY,
+                    UI_PANEL_CAPABILITY,
+                    HTTP_PUBLIC_WEBHOOK_CAPABILITY,
+                    QUOTA_CHARGE_HOOK_CAPABILITY
                 ),
                 "items": { "type": "string", "minLength": 1 }
             },
@@ -515,6 +524,8 @@ pub fn manifest_v2_schema() -> Value {
                     "entryPath": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 }
                 }
             },
+            "uiMounts": ui_mounts_schema(),
+            "publicWebhooks": public_webhooks_schema(),
             "subscribedEvents": {
                 "type": "array",
                 "default": [],
@@ -530,6 +541,63 @@ pub fn manifest_v2_schema() -> Value {
             "permissions": permissions,
             "files": files,
             "signature": signature
+        }
+    })
+}
+
+fn ui_mounts_schema() -> Value {
+    json!({
+        "type": "array",
+        "default": [],
+        "maxItems": 16,
+        "description": "Dynamic UI navigation and page mounts for apiVersion >= 3 uds-http plugins declaring ui.panel.",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "placement", "label", "entryPath"],
+            "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "placement": { "type": "string", "enum": ALL_PLUGIN_UI_MOUNT_PLACEMENTS },
+                "label": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "icon": { "type": ["string", "null"], "minLength": 1, "maxLength": 32 },
+                "entryPath": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "order": { "type": ["integer", "null"] },
+                "publicSlug": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+                "allowedPathPrefixes": {
+                    "type": "array",
+                    "default": [],
+                    "maxItems": 16,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+            }
+        }
+    })
+}
+
+fn public_webhooks_schema() -> Value {
+    json!({
+        "type": "array",
+        "default": [],
+        "maxItems": 16,
+        "description": "Public webhook routes for apiVersion >= 3 uds-http plugins declaring http.public_webhook.",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "pathPrefix", "methods"],
+            "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "pathPrefix": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "methods": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+                    }
+                }
+            }
         }
     })
 }
@@ -664,7 +732,11 @@ pub fn rpc_v2_schema() -> Value {
                     TASK_RUN_METHOD,
                     TASK_CANCEL_METHOD,
                     SUBTITLE_SEARCH_METHOD,
-                    SUBTITLE_DOWNLOAD_METHOD
+                    SUBTITLE_DOWNLOAD_METHOD,
+                    QUOTA_RESERVE_METHOD,
+                    QUOTA_COMMIT_METHOD,
+                    QUOTA_REFUND_METHOD,
+                    QUOTA_BALANCE_METHOD
                 ]
             },
             "pluginToHostMethods": {
@@ -687,7 +759,16 @@ pub fn rpc_v2_schema() -> Value {
                     HOST_STRM_UPSERT_METHOD,
                     HOST_STRM_DELETE_METHOD,
                     HOST_STRM_TRIGGER_SCAN_METHOD,
-                    HOST_METADATA_SEARCH_METHOD
+                    HOST_METADATA_SEARCH_METHOD,
+                    HOST_USERS_GET_METHOD,
+                    HOST_USERS_LIST_METHOD,
+                    HOST_USERS_RESOLVE_BY_USERNAME_METHOD,
+                    HOST_USERS_CREATE_METHOD,
+                    HOST_USERS_SET_EXPIRATION_METHOD,
+                    HOST_USERS_SET_BAN_STATE_METHOD,
+                    HOST_USERS_SET_GROUP_METHOD,
+                    HOST_NOTIFICATIONS_SEND_METHOD,
+                    HOST_RUNTIME_PUBLIC_BASE_URL_METHOD
                 ]
             },
             "helloResult": {

@@ -285,7 +285,7 @@ impl UdsRpcClient {
         Ok(parsed)
     }
 
-    /// Forwards an admin UI HTTP request over the plugin's UDS to `/ui{sub_path}`.
+    /// Forwards an admin/user/public UI HTTP request over the plugin's UDS to `/ui{sub_path}`.
     ///
     /// `sub_path` must be empty or begin with `/` and must not contain path traversal (`..`),
     /// query/fragment delimiters, or control characters. Hop-by-hop and `set-cookie` response
@@ -301,10 +301,63 @@ impl UdsRpcClient {
         max_response_bytes: usize,
         call_timeout: Duration,
     ) -> Result<UdsHttpResponse, UdsRpcError> {
+        self.proxy_scoped_http_request(
+            "ui",
+            method,
+            sub_path,
+            query,
+            headers,
+            body,
+            max_response_bytes,
+            call_timeout,
+        )
+        .await
+    }
+
+    /// Forwards a public webhook HTTP request over the plugin's UDS to `/webhook{sub_path}`.
+    ///
+    /// Preserves raw body bytes and query string for plugin signature verification while enforcing
+    /// path traversal checks, response size bounds, and `set-cookie`/hop-by-hop stripping.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_webhook_request(
+        &self,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        call_timeout: Duration,
+    ) -> Result<UdsHttpResponse, UdsRpcError> {
+        self.proxy_scoped_http_request(
+            "webhook",
+            method,
+            sub_path,
+            query,
+            headers,
+            body,
+            max_response_bytes,
+            call_timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_scoped_http_request(
+        &self,
+        mount_namespace: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        call_timeout: Duration,
+    ) -> Result<UdsHttpResponse, UdsRpcError> {
         if !sub_path.is_empty() && !sub_path.starts_with('/') {
-            return Err(UdsRpcError::Protocol(
-                "UI sub-path must be empty or start with '/'".to_owned(),
-            ));
+            return Err(UdsRpcError::Protocol(format!(
+                "{mount_namespace} sub-path must be empty or start with '/'"
+            )));
         }
         if sub_path.contains('\\')
             || sub_path.contains('?')
@@ -312,16 +365,16 @@ impl UdsRpcClient {
             || sub_path.chars().any(|ch| ch.is_control())
             || sub_path.split('/').any(|segment| segment == "..")
         {
-            return Err(UdsRpcError::Protocol(
-                "UI sub-path contains disallowed characters or traversal".to_owned(),
-            ));
+            return Err(UdsRpcError::Protocol(format!(
+                "{mount_namespace} sub-path contains disallowed characters or traversal"
+            )));
         }
-        let mut url = format!("http://localhost/ui{sub_path}");
+        let mut url = format!("http://localhost/{mount_namespace}{sub_path}");
         if let Some(query) = query.filter(|q| !q.is_empty()) {
             if query.contains('#') || query.chars().any(|ch| ch.is_control()) {
-                return Err(UdsRpcError::Protocol(
-                    "UI query string contains disallowed characters".to_owned(),
-                ));
+                return Err(UdsRpcError::Protocol(format!(
+                    "{mount_namespace} query string contains disallowed characters"
+                )));
             }
             url.push('?');
             url.push_str(query);
@@ -1057,6 +1110,92 @@ mod tests {
             )
             .await
             .expect_err("traversal must fail");
+        assert!(matches!(traversal, UdsRpcError::Protocol(_)));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn uds_client_proxies_webhook_requests_and_strips_set_cookie() {
+        use axum::{Router, http::HeaderMap, routing::post};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("webhook-plugin.sock");
+        let listener = UnixListener::bind(&sock).expect("bind uds");
+
+        let router = Router::new().route(
+            "/webhook/notify/epay",
+            post(
+                |headers: HeaderMap,
+                 axum::extract::RawQuery(query): axum::extract::RawQuery,
+                 body: String| async move {
+                    let sig = headers
+                        .get("x-webhook-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let query_str = query.unwrap_or_default();
+                    (
+                        StatusCode::OK,
+                        [
+                            ("content-type", "text/plain".to_owned()),
+                            ("set-cookie", "evil=1".to_owned()),
+                            ("x-echo-sig", sig),
+                        ],
+                        format!("ok:{query_str}:{body}"),
+                    )
+                },
+            ),
+        );
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = UdsRpcClient::new(&sock).expect("client");
+        let res = client
+            .proxy_webhook_request(
+                reqwest::Method::POST,
+                "/notify/epay",
+                Some("order_id=123"),
+                &[
+                    (
+                        "Content-Type".to_owned(),
+                        "application/x-www-form-urlencoded".to_owned(),
+                    ),
+                    ("X-Webhook-Signature".to_owned(), "sha256=abc".to_owned()),
+                ],
+                b"trade_status=TRADE_SUCCESS".to_vec(),
+                64 * 1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("webhook post");
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&res.body),
+            "ok:order_id=123:trade_status=TRADE_SUCCESS"
+        );
+        assert!(res.headers.iter().all(|(k, _)| k != "set-cookie"));
+        assert!(
+            res.headers
+                .iter()
+                .any(|(k, v)| k == "x-echo-sig" && v == "sha256=abc")
+        );
+
+        let traversal = client
+            .proxy_webhook_request(
+                reqwest::Method::POST,
+                "/../ui/admin",
+                None,
+                &[],
+                Vec::new(),
+                64 * 1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("webhook traversal must fail");
         assert!(matches!(traversal, UdsRpcError::Protocol(_)));
 
         server.abort();

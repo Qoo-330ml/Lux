@@ -20,7 +20,7 @@
     },
     "capabilities": {
       "default": [],
-      "description": "Declared capabilities (e.g. events.subscribe, tasks.run, ui.panel, or domain slot capabilities).",
+      "description": "Declared capabilities (e.g. events.subscribe, tasks.run, ui.panel, http.public_webhook, quota.charge_hook, or domain slot capabilities).",
       "items": {
         "minLength": 1,
         "type": "string"
@@ -246,7 +246,11 @@
               "metadata.ratings.write",
               "task.progress",
               "strm.write",
-              "metadata.read"
+              "metadata.read",
+              "users.read",
+              "users.lifecycle",
+              "notifications.send",
+              "runtime.public_url"
             ],
             "type": "string"
           },
@@ -283,6 +287,50 @@
         "string",
         "null"
       ]
+    },
+    "publicWebhooks": {
+      "default": [],
+      "description": "Public webhook routes for apiVersion >= 3 uds-http plugins declaring http.public_webhook.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "methods": {
+            "items": {
+              "enum": [
+                "GET",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE",
+                "HEAD"
+              ],
+              "type": "string"
+            },
+            "maxItems": 6,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "pathPrefix": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "pathPrefix",
+          "methods"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16,
+      "type": "array"
     },
     "runtime": {
       "additionalProperties": false,
@@ -456,6 +504,80 @@
         "login_background"
       ],
       "type": "string"
+    },
+    "uiMounts": {
+      "default": [],
+      "description": "Dynamic UI navigation and page mounts for apiVersion >= 3 uds-http plugins declaring ui.panel.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "allowedPathPrefixes": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "entryPath": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "icon": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "order": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "placement": {
+            "enum": [
+              "admin_nav",
+              "admin_user_detail_section",
+              "user_portal_nav",
+              "public_page"
+            ],
+            "type": "string"
+          },
+          "publicSlug": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "placement",
+          "label",
+          "entryPath"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16,
+      "type": "array"
     },
     "uiPanel": {
       "additionalProperties": false,

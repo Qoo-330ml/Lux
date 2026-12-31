@@ -73,6 +73,8 @@ pub const TASKS_RUN_CAPABILITY: &str = "tasks.run";
 pub const SUBTITLE_SEARCH_CAPABILITY: &str = "subtitle.search";
 pub const SUBTITLE_DOWNLOAD_CAPABILITY: &str = "subtitle.download";
 pub const UI_PANEL_CAPABILITY: &str = "ui.panel";
+pub const HTTP_PUBLIC_WEBHOOK_CAPABILITY: &str = "http.public_webhook";
+pub const QUOTA_CHARGE_HOOK_CAPABILITY: &str = "quota.charge_hook";
 pub const PLUGIN_TASK_TYPE_PREFIX: &str = "PLUGIN_TASK:";
 pub const HOST_API_KV_SELF: &str = "kv.self";
 pub const HOST_API_CATALOG_READ: &str = "catalog.read";
@@ -85,7 +87,11 @@ pub const HOST_API_METADATA_RATINGS_WRITE: &str = "metadata.ratings.write";
 pub const HOST_API_TASK_PROGRESS: &str = "task.progress";
 pub const HOST_API_STRM_WRITE: &str = "strm.write";
 pub const HOST_API_METADATA_READ: &str = "metadata.read";
-pub const ALL_HOST_API_PERMISSIONS: [&str; 11] = [
+pub const HOST_API_USERS_READ: &str = "users.read";
+pub const HOST_API_USERS_LIFECYCLE: &str = "users.lifecycle";
+pub const HOST_API_NOTIFICATIONS_SEND: &str = "notifications.send";
+pub const HOST_API_RUNTIME_PUBLIC_URL: &str = "runtime.public_url";
+pub const ALL_HOST_API_PERMISSIONS: [&str; 15] = [
     HOST_API_KV_SELF,
     HOST_API_CATALOG_READ,
     HOST_API_PLAYBACK_READ,
@@ -97,6 +103,10 @@ pub const ALL_HOST_API_PERMISSIONS: [&str; 11] = [
     HOST_API_TASK_PROGRESS,
     HOST_API_STRM_WRITE,
     HOST_API_METADATA_READ,
+    HOST_API_USERS_READ,
+    HOST_API_USERS_LIFECYCLE,
+    HOST_API_NOTIFICATIONS_SEND,
+    HOST_API_RUNTIME_PUBLIC_URL,
 ];
 pub const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_PLUGIN_STRM_CONTENT_BYTES: usize = 8 * 1024;
@@ -104,6 +114,20 @@ pub const MAX_PLUGIN_STRM_SCAN_PATHS: usize = 500;
 pub const MAX_PLUGIN_STRM_USER_AGENT_BYTES: usize = 512;
 pub const MAX_PLUGIN_UI_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PLUGIN_UI_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PLUGIN_WEBHOOK_REQUEST_BYTES: usize = 256 * 1024;
+pub const MAX_PLUGIN_WEBHOOK_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_PLUGIN_UI_MOUNTS: usize = 16;
+pub const MAX_PLUGIN_PUBLIC_WEBHOOKS: usize = 16;
+pub const PLUGIN_UI_MOUNT_ADMIN_NAV: &str = "admin_nav";
+pub const PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL: &str = "admin_user_detail_section";
+pub const PLUGIN_UI_MOUNT_USER_PORTAL_NAV: &str = "user_portal_nav";
+pub const PLUGIN_UI_MOUNT_PUBLIC_PAGE: &str = "public_page";
+pub const ALL_PLUGIN_UI_MOUNT_PLACEMENTS: [&str; 4] = [
+    PLUGIN_UI_MOUNT_ADMIN_NAV,
+    PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL,
+    PLUGIN_UI_MOUNT_USER_PORTAL_NAV,
+    PLUGIN_UI_MOUNT_PUBLIC_PAGE,
+];
 pub const MAX_PLUGIN_ICON_BYTES: usize = 512 * 1024;
 pub const MAX_PLUGIN_ICON_PATH_BYTES: usize = 256;
 pub const ALLOWED_PLUGIN_ICON_EXTENSIONS: [&str; 6] = ["svg", "png", "webp", "jpg", "jpeg", "ico"];
@@ -146,6 +170,19 @@ pub const HOST_STRM_UPSERT_METHOD: &str = "host.strm.upsert";
 pub const HOST_STRM_DELETE_METHOD: &str = "host.strm.delete";
 pub const HOST_STRM_TRIGGER_SCAN_METHOD: &str = "host.strm.triggerScan";
 pub const HOST_METADATA_SEARCH_METHOD: &str = "host.metadata.search";
+pub const HOST_USERS_GET_METHOD: &str = "host.users.get";
+pub const HOST_USERS_LIST_METHOD: &str = "host.users.list";
+pub const HOST_USERS_RESOLVE_BY_USERNAME_METHOD: &str = "host.users.resolveByUsername";
+pub const HOST_USERS_CREATE_METHOD: &str = "host.users.create";
+pub const HOST_USERS_SET_EXPIRATION_METHOD: &str = "host.users.setExpiration";
+pub const HOST_USERS_SET_BAN_STATE_METHOD: &str = "host.users.setBanState";
+pub const HOST_USERS_SET_GROUP_METHOD: &str = "host.users.setGroup";
+pub const HOST_NOTIFICATIONS_SEND_METHOD: &str = "host.notifications.send";
+pub const HOST_RUNTIME_PUBLIC_BASE_URL_METHOD: &str = "host.runtime.getPublicBaseUrl";
+pub const QUOTA_RESERVE_METHOD: &str = "quota.reserve";
+pub const QUOTA_COMMIT_METHOD: &str = "quota.commit";
+pub const QUOTA_REFUND_METHOD: &str = "quota.refund";
+pub const QUOTA_BALANCE_METHOD: &str = "quota.balance";
 pub const SUBTITLE_SEARCH_METHOD: &str = "subtitle.search";
 pub const SUBTITLE_DOWNLOAD_METHOD: &str = "subtitle.download";
 pub const HOST_PERMISSION_DENIED_CODE: &str = "HOST_PERMISSION_DENIED";
@@ -259,6 +296,10 @@ pub struct PluginManifest {
     pub permissions: PluginPermissions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_panel: Option<PluginUiPanelConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_mounts: Vec<PluginUiMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_webhooks: Vec<PluginPublicWebhook>,
     #[serde(default)]
     pub files: Vec<PluginFile>,
     /// Recorded plugin signature metadata.
@@ -701,13 +742,83 @@ impl PluginManifest {
                     "ui.panel capability requires apiVersion 3 with uds-http transport".to_owned(),
                 ));
             }
-        } else if self.ui_panel.is_some() {
+        } else if self.ui_panel.is_some() || !self.ui_mounts.is_empty() {
             return Err(PluginManifestError::Invalid(
-                "uiPanel requires the ui.panel capability".to_owned(),
+                "uiPanel and uiMounts require the ui.panel capability".to_owned(),
             ));
         }
         if let Some(panel) = &self.ui_panel {
             panel.validate()?;
+        }
+        if self.ui_mounts.len() > MAX_PLUGIN_UI_MOUNTS {
+            return Err(PluginManifestError::Invalid(
+                "manifest declares too many uiMounts".to_owned(),
+            ));
+        }
+        let mut seen_mount_ids = std::collections::HashSet::new();
+        let mut seen_public_slugs = std::collections::HashSet::new();
+        for mount in &self.ui_mounts {
+            mount.validate()?;
+            if !seen_mount_ids.insert(mount.id.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate uiMount id: {}",
+                    mount.id
+                )));
+            }
+            if let Some(slug) = mount.public_slug.as_deref()
+                && !seen_public_slugs.insert(slug)
+            {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate uiMount publicSlug: {slug}"
+                )));
+            }
+        }
+        let declares_public_webhook = self
+            .capabilities
+            .iter()
+            .any(|capability| capability == HTTP_PUBLIC_WEBHOOK_CAPABILITY);
+        if declares_public_webhook {
+            if self.api_version < PLUGIN_API_VERSION_V3
+                || !self.runtime.is_uds_http(self.api_version)
+            {
+                return Err(PluginManifestError::Invalid(
+                    "http.public_webhook capability requires apiVersion 3 with uds-http transport"
+                        .to_owned(),
+                ));
+            }
+            if self.public_webhooks.is_empty() {
+                return Err(PluginManifestError::Invalid(
+                    "http.public_webhook requires at least one entry in publicWebhooks".to_owned(),
+                ));
+            }
+        } else if !self.public_webhooks.is_empty() {
+            return Err(PluginManifestError::Invalid(
+                "publicWebhooks require the http.public_webhook capability".to_owned(),
+            ));
+        }
+        if self.public_webhooks.len() > MAX_PLUGIN_PUBLIC_WEBHOOKS {
+            return Err(PluginManifestError::Invalid(
+                "manifest declares too many publicWebhooks".to_owned(),
+            ));
+        }
+        let mut seen_webhook_ids = std::collections::HashSet::new();
+        for webhook in &self.public_webhooks {
+            webhook.validate()?;
+            if !seen_webhook_ids.insert(webhook.id.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate publicWebhook id: {}",
+                    webhook.id
+                )));
+            }
+        }
+        let declares_quota_hook = self
+            .capabilities
+            .iter()
+            .any(|capability| capability == QUOTA_CHARGE_HOOK_CAPABILITY);
+        if declares_quota_hook && !is_v2 {
+            return Err(PluginManifestError::Invalid(
+                "quota.charge_hook capability requires apiVersion 2 or higher".to_owned(),
+            ));
         }
         if self.emby_routes.len() > 32 {
             return Err(PluginManifestError::Invalid(
@@ -1407,8 +1518,184 @@ pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
             Some(HOST_API_STRM_WRITE)
         }
         HOST_METADATA_SEARCH_METHOD => Some(HOST_API_METADATA_READ),
+        HOST_USERS_GET_METHOD | HOST_USERS_LIST_METHOD | HOST_USERS_RESOLVE_BY_USERNAME_METHOD => {
+            Some(HOST_API_USERS_READ)
+        }
+        HOST_USERS_CREATE_METHOD
+        | HOST_USERS_SET_EXPIRATION_METHOD
+        | HOST_USERS_SET_BAN_STATE_METHOD
+        | HOST_USERS_SET_GROUP_METHOD => Some(HOST_API_USERS_LIFECYCLE),
+        HOST_NOTIFICATIONS_SEND_METHOD => Some(HOST_API_NOTIFICATIONS_SEND),
+        HOST_RUNTIME_PUBLIC_BASE_URL_METHOD => Some(HOST_API_RUNTIME_PUBLIC_URL),
         _ => None,
     }
+}
+
+/// Dynamic UI mount slot declared alongside `capabilities: ["ui.panel"]` (ADR-059).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginUiMount {
+    pub id: String,
+    pub placement: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub entry_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_path_prefixes: Vec<String>,
+}
+
+impl PluginUiMount {
+    pub fn validate(&self) -> Result<(), PluginManifestError> {
+        validate_identifier("uiMount.id", &self.id, 64)?;
+        if !ALL_PLUGIN_UI_MOUNT_PLACEMENTS.contains(&self.placement.as_str()) {
+            return Err(PluginManifestError::Invalid(format!(
+                "unsupported uiMount.placement: {}",
+                self.placement
+            )));
+        }
+        validate_text("uiMount.label", &self.label, 64)?;
+        if let Some(icon) = self.icon.as_deref() {
+            validate_identifier("uiMount.icon", icon, 32)?;
+        }
+        if !is_valid_plugin_ui_entry_path(&self.entry_path) {
+            return Err(PluginManifestError::Invalid(format!(
+                "invalid uiMount.entryPath: {}",
+                self.entry_path
+            )));
+        }
+        if self.placement == PLUGIN_UI_MOUNT_PUBLIC_PAGE {
+            let Some(slug) = self.public_slug.as_deref() else {
+                return Err(PluginManifestError::Invalid(
+                    "public_page uiMount requires publicSlug".to_owned(),
+                ));
+            };
+            if !is_valid_plugin_public_slug(slug) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "invalid uiMount.publicSlug: {slug}"
+                )));
+            }
+        } else if self.public_slug.is_some() {
+            return Err(PluginManifestError::Invalid(
+                "publicSlug is only valid for public_page uiMounts".to_owned(),
+            ));
+        }
+        if self.allowed_path_prefixes.len() > 16 {
+            return Err(PluginManifestError::Invalid(
+                "uiMount declares too many allowedPathPrefixes".to_owned(),
+            ));
+        }
+        for prefix in &self.allowed_path_prefixes {
+            if !is_valid_plugin_ui_entry_path(prefix) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "invalid uiMount.allowedPathPrefixes entry: {prefix}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether `sub_path` is permitted under this mount's declared path scope.
+    ///
+    /// Always permits `/assets/*` for bundled static assets alongside the mount's `entry_path`
+    /// prefix and any explicitly listed `allowed_path_prefixes`.
+    pub fn matches_sub_path(&self, sub_path: &str) -> bool {
+        if path_matches_prefix(sub_path, "/assets") {
+            return true;
+        }
+        if path_matches_prefix(sub_path, &self.entry_path) {
+            return true;
+        }
+        self.allowed_path_prefixes
+            .iter()
+            .any(|prefix| path_matches_prefix(sub_path, prefix))
+    }
+}
+
+/// Public webhook route declared alongside `capabilities: ["http.public_webhook"]` (ADR-059).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginPublicWebhook {
+    pub id: String,
+    pub path_prefix: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+}
+
+impl PluginPublicWebhook {
+    pub fn validate(&self) -> Result<(), PluginManifestError> {
+        validate_identifier("publicWebhook.id", &self.id, 64)?;
+        if !is_valid_plugin_ui_entry_path(&self.path_prefix) {
+            return Err(PluginManifestError::Invalid(format!(
+                "invalid publicWebhook.pathPrefix: {}",
+                self.path_prefix
+            )));
+        }
+        if self.methods.is_empty() || self.methods.len() > 6 {
+            return Err(PluginManifestError::Invalid(
+                "publicWebhook.methods must declare 1 to 6 HTTP methods".to_owned(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for method in &self.methods {
+            let upper = method.to_ascii_uppercase();
+            if upper != *method
+                || !matches!(
+                    upper.as_str(),
+                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+                )
+            {
+                return Err(PluginManifestError::Invalid(format!(
+                    "unsupported publicWebhook HTTP method: {method}"
+                )));
+            }
+            if !seen.insert(method.as_str()) {
+                return Err(PluginManifestError::Invalid(format!(
+                    "duplicate publicWebhook HTTP method: {method}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matches_request(&self, method: &str, sub_path: &str) -> bool {
+        let method_ok = self
+            .methods
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(method));
+        method_ok && path_matches_prefix(sub_path, &self.path_prefix)
+    }
+}
+
+pub fn is_valid_plugin_public_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+pub fn path_matches_prefix(sub_path: &str, prefix: &str) -> bool {
+    let normalized_prefix = if prefix == "/" {
+        "/"
+    } else {
+        prefix.trim_end_matches('/')
+    };
+    if normalized_prefix == "/" {
+        return sub_path.starts_with('/');
+    }
+    sub_path == normalized_prefix
+        || sub_path
+            .strip_prefix(normalized_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Optional admin workbench panel configuration declared alongside `capabilities: ["ui.panel"]`.
@@ -2740,6 +3027,225 @@ pub struct HostMetadataSearchItem {
 pub struct HostMetadataSearchResult {
     pub provider_key: String,
     pub items: Vec<HostMetadataSearchItem>,
+}
+
+/// Sanitized Lux user record returned to plugins holding `users.read` or `users.lifecycle`
+/// (ADR-059). Never includes password hashes, session tokens, or secrets.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUserRecord {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub is_admin: bool,
+    pub is_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersGetRequest {
+    pub user_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersResolveByUsernameRequest {
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersListRequest {
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUsersListResult {
+    pub users: Vec<HostUserRecord>,
+    pub total: u64,
+    pub offset: u64,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersCreateRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersSetExpirationRequest {
+    pub user_id: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersSetBanStateRequest {
+    pub user_id: String,
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostUsersSetGroupRequest {
+    pub user_id: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUserMutationResult {
+    pub user: HostUserRecord,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostNotificationsSendRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+    pub title: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostNotificationsSendResult {
+    pub dispatched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRuntimePublicBaseUrlResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+}
+
+/// Host -> plugin RPC requests/results for `capabilities: ["quota.charge_hook"]` (ADR-059).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuotaReserveRpcRequest {
+    pub idempotency_key: String,
+    pub user_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default = "default_quota_quantity")]
+    pub quantity: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+fn default_quota_quantity() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaReserveRpcResult {
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(default)]
+    pub charged_amount: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_balance: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuotaCommitRpcRequest {
+    pub receipt_id: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaCommitRpcResult {
+    pub committed: bool,
+    pub receipt_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuotaRefundRpcRequest {
+    pub receipt_id: String,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaRefundRpcResult {
+    pub refunded: bool,
+    pub receipt_id: String,
+    #[serde(default)]
+    pub refunded_amount: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_balance: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuotaBalanceRpcRequest {
+    pub user_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaBalanceRpcResult {
+    pub user_id: String,
+    pub balance: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -4525,5 +5031,177 @@ mod tests {
         );
         assert_eq!(detect_plugin_icon_content_type(b"<html></html>"), None);
         assert_eq!(detect_plugin_icon_content_type(b""), None);
+    }
+
+    #[test]
+    fn adr059_ui_mounts_public_webhooks_and_host_api_permissions_validate() {
+        use crate::{
+            HOST_API_NOTIFICATIONS_SEND, HOST_API_RUNTIME_PUBLIC_URL, HOST_API_USERS_LIFECYCLE,
+            HOST_API_USERS_READ, HOST_NOTIFICATIONS_SEND_METHOD,
+            HOST_RUNTIME_PUBLIC_BASE_URL_METHOD, HOST_USERS_CREATE_METHOD, HOST_USERS_GET_METHOD,
+            HOST_USERS_LIST_METHOD, HOST_USERS_RESOLVE_BY_USERNAME_METHOD,
+            HOST_USERS_SET_BAN_STATE_METHOD, HOST_USERS_SET_EXPIRATION_METHOD,
+            HOST_USERS_SET_GROUP_METHOD, QuotaReserveRpcRequest, required_host_api_permission,
+        };
+
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_GET_METHOD),
+            Some(HOST_API_USERS_READ)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_LIST_METHOD),
+            Some(HOST_API_USERS_READ)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_RESOLVE_BY_USERNAME_METHOD),
+            Some(HOST_API_USERS_READ)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_CREATE_METHOD),
+            Some(HOST_API_USERS_LIFECYCLE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_SET_EXPIRATION_METHOD),
+            Some(HOST_API_USERS_LIFECYCLE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_SET_BAN_STATE_METHOD),
+            Some(HOST_API_USERS_LIFECYCLE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_USERS_SET_GROUP_METHOD),
+            Some(HOST_API_USERS_LIFECYCLE)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_NOTIFICATIONS_SEND_METHOD),
+            Some(HOST_API_NOTIFICATIONS_SEND)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_RUNTIME_PUBLIC_BASE_URL_METHOD),
+            Some(HOST_API_RUNTIME_PUBLIC_URL)
+        );
+
+        let manifest = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.example.ext-billing",
+            "name": "External Billing",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": {
+                "kind": "process",
+                "transport": "uds-http",
+                "entrypoint": "bin/plugin"
+            },
+            "type": "general",
+            "category": "INTEGRATION",
+            "capabilities": ["ui.panel", "http.public_webhook", "quota.charge_hook"],
+            "uiMounts": [
+                {
+                    "id": "console",
+                    "placement": "admin_nav",
+                    "label": "Billing",
+                    "icon": "credit-card",
+                    "entryPath": "/admin",
+                    "order": 50
+                },
+                {
+                    "id": "user-detail",
+                    "placement": "admin_user_detail_section",
+                    "label": "Membership",
+                    "entryPath": "/admin/user"
+                },
+                {
+                    "id": "portal",
+                    "placement": "user_portal_nav",
+                    "label": "Member Portal",
+                    "icon": "sparkles",
+                    "entryPath": "/portal",
+                    "allowedPathPrefixes": ["/api/portal"]
+                },
+                {
+                    "id": "checkout",
+                    "placement": "public_page",
+                    "label": "Checkout",
+                    "publicSlug": "pay",
+                    "entryPath": "/public/pay",
+                    "allowedPathPrefixes": ["/api/public"]
+                }
+            ],
+            "publicWebhooks": [
+                {
+                    "id": "notify",
+                    "pathPrefix": "/notify",
+                    "methods": ["POST", "GET"]
+                }
+            ],
+            "permissions": {
+                "hostApi": [
+                    "users.read",
+                    "users.lifecycle",
+                    "notifications.send",
+                    "runtime.public_url"
+                ]
+            }
+        }))
+        .expect("valid ADR-059 v3 manifest should pass");
+
+        assert_eq!(manifest.ui_mounts.len(), 4);
+        assert_eq!(manifest.public_webhooks.len(), 1);
+        let portal_mount = &manifest.ui_mounts[2];
+        assert!(portal_mount.matches_sub_path("/portal"));
+        assert!(portal_mount.matches_sub_path("/portal/orders"));
+        assert!(portal_mount.matches_sub_path("/api/portal/balance"));
+        assert!(portal_mount.matches_sub_path("/assets/app.js"));
+        assert!(!portal_mount.matches_sub_path("/admin"));
+        assert!(!portal_mount.matches_sub_path("/portal-evil"));
+
+        let webhook = &manifest.public_webhooks[0];
+        assert!(webhook.matches_request("POST", "/notify"));
+        assert!(webhook.matches_request("post", "/notify/provider-a"));
+        assert!(!webhook.matches_request("DELETE", "/notify"));
+        assert!(!webhook.matches_request("POST", "/notify-other"));
+
+        // public_page mount without publicSlug must fail
+        let missing_slug = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.example.bad-mount",
+            "name": "Bad Mount",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": { "kind": "process", "transport": "uds-http", "entrypoint": "bin/plugin" },
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["ui.panel"],
+            "uiMounts": [{
+                "id": "p",
+                "placement": "public_page",
+                "label": "Public",
+                "entryPath": "/public"
+            }]
+        }));
+        assert!(missing_slug.is_err());
+
+        // public_webhook without capability or without entries must fail
+        let missing_webhook_entries = PluginManifest::from_value(json!({
+            "formatVersion": 2,
+            "id": "org.example.bad-wh",
+            "name": "Bad Webhook",
+            "version": "1.0.0",
+            "apiVersion": 3,
+            "runtime": { "kind": "process", "transport": "uds-http", "entrypoint": "bin/plugin" },
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["http.public_webhook"]
+        }));
+        assert!(missing_webhook_entries.is_err());
+
+        // quota.reserve defaults quantity to 1
+        let quota_req: QuotaReserveRpcRequest = serde_json::from_value(json!({
+            "idempotencyKey": "req-1",
+            "userId": "u-1",
+            "action": "media_request.create"
+        }))
+        .expect("quota reserve request should deserialize");
+        assert_eq!(quota_req.quantity, 1);
     }
 }
