@@ -29,6 +29,9 @@ type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 const MAX_THROTTLE_ENTRIES: usize = 4096;
 const WECOM_PKCS7_BLOCK_SIZE: usize = 32;
 const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
+const DEFAULT_WECOM_NEWS_URL: &str = "https://work.weixin.qq.com";
+const WECOM_NEWS_TITLE_MAX_BYTES: usize = 128;
+const WECOM_NEWS_DESC_MAX_BYTES: usize = 512;
 const DEFAULT_COALESCE_QUIET: Duration = Duration::from_secs(5);
 const DEFAULT_COALESCE_MAX_WAIT: Duration = Duration::from_secs(15);
 pub const COALESCE_MAX_BATCH_FILES: usize = 200;
@@ -71,7 +74,7 @@ pub struct RichNotificationMessage {
 }
 
 /// Structured rich card notification payload for `NotificationService::send_rich_notification`.
-/// Supports WeCom `news`图文 card format (when `image_url` is set), Telegram photo/caption or
+/// Supports WeCom `news` 图文 card format (with optional cover image), Telegram photo/caption or
 /// HTML link, Bark `icon`/`url`, and Webhook JSON with `image_url`/`detail_url`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RichNotificationPayload {
@@ -466,9 +469,13 @@ impl NotificationService {
                 .await?;
             }
             NotificationChannel::WeCom { webhook_url } => {
+                let article = build_wecom_news_article(&safe_title, &safe_body, None, None);
                 self.post_json(
                     webhook_url,
-                    &json!({ "msgtype": "text", "text": { "content": text } }),
+                    &json!({
+                        "msgtype": "news",
+                        "news": { "articles": [article] }
+                    }),
                 )
                 .await?;
             }
@@ -499,8 +506,7 @@ impl NotificationService {
     }
 
     /// Send a rich card notification to a specific [`NotificationChannel`]:
-    /// - **WeCom**: sends `news` 图文 card when `image_url` is set, `markdown` when `markdown=true`,
-    ///   else `text`.
+    /// - **WeCom**: always sends `news` 图文 card (attaching `picurl` when `image_url` is set).
     /// - **Telegram**: sends `sendPhoto` with caption when `image_url` is set, else `sendMessage`
     ///   with HTML title/content and `<a href="...">` detail link.
     /// - **Bark**: includes `icon`/`image` and `url` fields.
@@ -531,38 +537,14 @@ impl NotificationService {
 
         match channel {
             NotificationChannel::WeCom { webhook_url } => {
-                let body = if let Some(img) = image_url {
-                    let article_url = detail_url.unwrap_or(img);
-                    json!({
-                        "msgtype": "news",
-                        "news": {
-                            "articles": [{
-                                "title": safe_title,
-                                "description": safe_content,
-                                "url": article_url,
-                                "picurl": img,
-                            }]
-                        }
-                    })
-                } else if payload.markdown {
-                    let mut md = format!("**{safe_title}**\n{safe_content}");
-                    if let Some(link) = detail_url {
-                        md.push_str(&format!("\n[查看详情]({link})"));
+                let article =
+                    build_wecom_news_article(&safe_title, &safe_content, detail_url, image_url);
+                let body = json!({
+                    "msgtype": "news",
+                    "news": {
+                        "articles": [article]
                     }
-                    json!({
-                        "msgtype": "markdown",
-                        "markdown": { "content": md }
-                    })
-                } else {
-                    let mut text = format!("{safe_title}\n{safe_content}");
-                    if let Some(link) = detail_url {
-                        text.push_str(&format!("\n{link}"));
-                    }
-                    json!({
-                        "msgtype": "text",
-                        "text": { "content": text }
-                    })
-                };
+                });
                 self.post_json(webhook_url.trim(), &body).await?;
             }
             NotificationChannel::Telegram { bot_token, chat_id } => {
@@ -984,47 +966,20 @@ impl NotificationService {
             to_user.trim()
         };
 
-        let payload = if !safe.image.is_empty() {
-            let url = if !safe.link.is_empty() {
-                safe.link.clone()
-            } else {
-                safe.image.clone()
-            };
-            json!({
-                "touser": target_user,
-                "msgtype": "news",
-                "agentid": agent_id,
-                "news": {
-                    "articles": [{
-                        "title": truncate_utf8_bytes(&safe.title, 128),
-                        "description": truncate_utf8_bytes(&safe.content, 512),
-                        "url": url,
-                        "picurl": safe.image,
-                    }]
-                }
-            })
-        } else if !safe.link.is_empty() {
-            json!({
-                "touser": target_user,
-                "msgtype": "textcard",
-                "agentid": agent_id,
-                "textcard": {
-                    "title": truncate_utf8_bytes(&safe.title, 128),
-                    "description": safe_wechat_work_card_description(&safe.content),
-                    "url": safe.link,
-                    "btntxt": "查看详情",
-                }
-            })
-        } else {
-            json!({
-                "touser": target_user,
-                "msgtype": "text",
-                "agentid": agent_id,
-                "text": {
-                    "content": format!("{}\n\n{}", safe.title, safe.content),
-                }
-            })
-        };
+        let article = build_wecom_news_article(
+            &safe.title,
+            &safe.content,
+            Some(safe.link.as_str()),
+            Some(safe.image.as_str()),
+        );
+        let payload = json!({
+            "touser": target_user,
+            "msgtype": "news",
+            "agentid": agent_id,
+            "news": {
+                "articles": [article]
+            }
+        });
 
         self.post_wechat_work_message_with_retry(cfg, &payload, "send wechat work app message")
             .await
@@ -1044,13 +999,12 @@ impl NotificationService {
             .trim()
             .parse()
             .map_err(|_| HexError::Config("WeChat Work agent_id must be numeric".into()))?;
-        let safe_articles: Vec<WeChatWorkArticle> = articles
+        let safe_articles: Vec<serde_json::Value> = articles
             .iter()
-            .map(|a| WeChatWorkArticle {
-                title: redact_sensitive_share_secrets(a.title.trim()),
-                description: redact_sensitive_share_secrets(a.description.trim()),
-                url: a.url.trim().to_owned(),
-                picurl: a.picurl.trim().to_owned(),
+            .map(|a| {
+                let title = redact_sensitive_share_secrets(a.title.trim());
+                let description = redact_sensitive_share_secrets(a.description.trim());
+                build_wecom_news_article(&title, &description, Some(&a.url), Some(&a.picurl))
             })
             .collect();
         let target = if to_user.trim().is_empty() {
@@ -1855,6 +1809,46 @@ fn truncate_chars_compact(raw: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+fn valid_http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then_some(trimmed)
+}
+
+fn build_wecom_news_article(
+    title: &str,
+    description: &str,
+    link: Option<&str>,
+    image: Option<&str>,
+) -> serde_json::Value {
+    let title = {
+        let trimmed = title.trim();
+        let effective = if trimmed.is_empty() {
+            "Lux 通知"
+        } else {
+            trimmed
+        };
+        truncate_utf8_bytes(effective, WECOM_NEWS_TITLE_MAX_BYTES)
+    };
+    let description = truncate_utf8_bytes(description, WECOM_NEWS_DESC_MAX_BYTES);
+    let picurl = image.and_then(valid_http_url);
+    let url = link
+        .and_then(valid_http_url)
+        .or(picurl)
+        .unwrap_or(DEFAULT_WECOM_NEWS_URL);
+    let mut article = serde_json::Map::new();
+    article.insert("title".into(), json!(title));
+    article.insert("description".into(), json!(description));
+    article.insert("url".into(), json!(url));
+    if let Some(pic) = picurl {
+        article.insert("picurl".into(), json!(pic));
+    }
+    serde_json::Value::Object(article)
 }
 
 fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
@@ -2924,5 +2918,203 @@ mod tests {
             normalize_arrival_dedupe_key("古乐风华录", "S01E12")
         );
         assert!(normalize_arrival_dedupe_key("   ", "").is_none());
+    }
+
+    #[test]
+    fn wecom_news_article_always_uses_valid_url_and_omits_empty_picurl() {
+        let plain = build_wecom_news_article("停止播放", "第一行\n第二行", None, None);
+        assert_eq!(plain["title"], "停止播放");
+        assert_eq!(plain["description"], "第一行\n第二行");
+        assert_eq!(plain["url"], DEFAULT_WECOM_NEWS_URL);
+        assert!(plain.get("picurl").is_none());
+
+        let with_link = build_wecom_news_article(
+            "停止播放",
+            "第一行",
+            Some("https://lux.example.com/item/1"),
+            Some(""),
+        );
+        assert_eq!(with_link["url"], "https://lux.example.com/item/1");
+        assert!(with_link.get("picurl").is_none());
+
+        let with_image_only = build_wecom_news_article(
+            "新剧入库",
+            "更新 1 集",
+            None,
+            Some("https://image.tmdb.org/t/p/w780/backdrop.jpg"),
+        );
+        assert_eq!(
+            with_image_only["url"],
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg"
+        );
+        assert_eq!(
+            with_image_only["picurl"],
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg"
+        );
+
+        let empty_title = build_wecom_news_article("   ", "内容", None, None);
+        assert_eq!(empty_title["title"], "Lux 通知");
+    }
+
+    #[tokio::test]
+    async fn wecom_channels_and_app_always_send_news_format() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = captured.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                let Some(body_start) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&raw[..body_start]).into_owned();
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < body_start + content_len {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let first_line = headers.lines().next().unwrap_or("");
+                let resp_body = if first_line.contains("/cgi-bin/gettoken") {
+                    r#"{"errcode":0,"errmsg":"ok","access_token":"tok-news-only","expires_in":7200}"#
+                } else {
+                    let kind = if first_line.contains("/cgi-bin/message/send") {
+                        "app"
+                    } else {
+                        "webhook"
+                    };
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+                        &raw[body_start..body_start + content_len],
+                    ) {
+                        cap_srv.lock().unwrap().push((kind.into(), v));
+                    }
+                    r#"{"errcode":0,"errmsg":"ok"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base = format!("http://{addr}");
+
+        let svc = NotificationService::new();
+        let wecom_app = WeChatWorkAppNotificationConfig {
+            enabled: true,
+            name: "qmby".into(),
+            corp_id: "ww123".into(),
+            agent_id: "1000002".into(),
+            secret: "sec".into(),
+            proxy_url: base.clone(),
+            ..Default::default()
+        };
+
+        // 1. WeCom self-built app without image or link -> news (never text bubble)
+        svc.send_wechat_work_app_to(
+            &wecom_app,
+            "@all",
+            &RichNotificationMessage {
+                title: "停止播放".into(),
+                content: "进度 4.3%".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. WeCom self-built app with link only -> news (never textcard)
+        svc.send_wechat_work_app_to(
+            &wecom_app,
+            "u1",
+            &RichNotificationMessage {
+                title: "扫描完成".into(),
+                content: "新增 3 项".into(),
+                link: "https://lux.example.com".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. WeCom group robot webhook plain send -> news
+        let hook = NotificationChannel::WeCom {
+            webhook_url: format!("{base}/wecom-webhook"),
+        };
+        svc.send(
+            &hook,
+            &NotificationMessage {
+                title: "普通通知".into(),
+                body: "纯文本内容".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 4. WeCom group robot webhook rich send without image -> news
+        svc.send_rich_to_channel(
+            &hook,
+            &RichNotificationPayload::new("系统告警", "无图内容").with_markdown(true),
+        )
+        .await
+        .unwrap();
+
+        server.abort();
+
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 4);
+        for (kind, payload) in records.iter() {
+            assert_eq!(
+                payload["msgtype"], "news",
+                "{kind} payload must always use news: {payload}"
+            );
+            let article = &payload["news"]["articles"][0];
+            assert!(
+                article["url"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")),
+                "news article url must be valid http(s): {payload}"
+            );
+            assert!(
+                article.get("picurl").is_none(),
+                "picurl should be omitted when absent: {payload}"
+            );
+        }
+        assert_eq!(
+            records[1].1["news"]["articles"][0]["url"],
+            "https://lux.example.com"
+        );
     }
 }

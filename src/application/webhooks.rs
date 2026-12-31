@@ -853,6 +853,13 @@ impl WebhookService {
         }
         if let Some(link) = detail_url.map(str::trim).filter(|value| !value.is_empty()) {
             data.insert("detailUrl".to_owned(), json!(link));
+        } else if let Some(public_base_url) =
+            crate::application::settings::read_public_base_url(&self.database, None)
+                .await
+                .map(|url| url.trim().trim_end_matches('/').to_owned())
+                .filter(|url| !url.is_empty())
+        {
+            data.insert("detailUrl".to_owned(), json!(public_base_url));
         }
         if let Some(source) = source_event
             .map(str::trim)

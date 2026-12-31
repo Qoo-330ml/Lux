@@ -2196,7 +2196,7 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     assert!(recorded.iter().any(|r| {
         r.method == "POST"
             && r.path.starts_with("/cgi-bin/message/send")
-            && r.body.contains("\"msgtype\":\"textcard\"")
+            && r.body.contains("\"msgtype\":\"news\"")
             && r.body.contains("\"touser\":\"u1|u2\"")
     }));
 
