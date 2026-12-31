@@ -71,6 +71,19 @@ mod emby_playback_tests {
             .await
             .expect("active administrator keeps the resource");
         assert!(principal.is_admin);
+        let remote_principal = super::playback_resource_principal(&users, &session, true)
+            .await
+            .expect("newly created administrator defaults to remote access");
+        assert!(remote_principal.is_admin);
+        users
+            .update_user(
+                &user_id,
+                crate::auth::users::UserUpdate {
+                    can_remote_access: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await?;
         assert!(
             super::playback_resource_principal(&users, &session, true)
                 .await

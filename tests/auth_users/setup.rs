@@ -130,6 +130,7 @@ async fn setup_can_create_one_admin_and_then_closes() -> Result<(), Box<dyn std:
     let complete_body: serde_json::Value = complete.json().await?;
     assert_eq!(complete_body["initialized"], true);
     assert_eq!(complete_body["user"]["usernameNormalized"], "admin");
+    assert_eq!(complete_body["user"]["canRemoteAccess"], true);
     assert!(complete_body.get("passwordHash").is_none());
 
     let status = client
@@ -472,6 +473,189 @@ async fn setup_installs_bundled_tmdb_without_binding_home_videos_library()
             .iter()
             .any(|plugin| plugin["id"] == "org.lux.tmdb" && plugin["enabled"] == true)
     );
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn newly_created_admins_allow_remote_login_by_default_while_regular_users_stay_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    let auth = WebAuthService::new(database.clone())?;
+    let emby_auth = EmbyAuthService::new(database.clone())?;
+    let app = app_with_state(AppState::ready(config, database, setup, auth, emby_auth));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let base_url = format!("http://{address}");
+    let remote_ip = "203.0.113.10";
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .cookie_store(true)
+        .build()
+        .expect("test client");
+
+    let complete = client
+        .post(format!("{base_url}/api/v1/setup/complete"))
+        .header("x-forwarded-for", remote_ip)
+        .json(&json!({
+            "username": "Admin",
+            "displayName": "Administrator",
+            "password": "correct horse battery staple"
+        }))
+        .send()
+        .await?;
+    assert_eq!(complete.status(), reqwest::StatusCode::CREATED);
+    let complete_body: serde_json::Value = complete.json().await?;
+    let admin_id = complete_body["user"]["id"]
+        .as_str()
+        .ok_or("missing admin id")?
+        .to_owned();
+    assert_eq!(complete_body["user"]["canRemoteAccess"], true);
+
+    // The initial administrator can immediately sign in from a remote address.
+    let admin_login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .header("x-forwarded-for", remote_ip)
+        .json(&json!({
+            "username": "Admin",
+            "password": "correct horse battery staple"
+        }))
+        .send()
+        .await?;
+    assert_eq!(admin_login.status(), reqwest::StatusCode::OK);
+    let csrf = admin_login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| {
+            value
+                .strip_prefix("lux_csrf=")
+                .and_then(|value| value.split(';').next())
+                .map(str::to_owned)
+        })
+        .ok_or("missing lux_csrf cookie")?;
+
+    let me = client
+        .get(format!("{base_url}/api/v1/auth/me"))
+        .header("x-forwarded-for", remote_ip)
+        .send()
+        .await?;
+    assert_eq!(me.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        me.json::<serde_json::Value>().await?["user"]["canRemoteAccess"],
+        true
+    );
+
+    // Additional admins created via the admin API also default to remote access, while regular
+    // users remain local-only until explicitly granted remote access.
+    let second_admin = client
+        .post(format!("{base_url}/api/v1/admin/users"))
+        .header("x-forwarded-for", remote_ip)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "username": "AdminTwo",
+            "displayName": "Second Admin",
+            "password": "second admin password",
+            "isAdmin": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(second_admin.status(), reqwest::StatusCode::CREATED);
+    assert_eq!(
+        second_admin.json::<serde_json::Value>().await?["user"]["canRemoteAccess"],
+        true
+    );
+
+    let viewer = client
+        .post(format!("{base_url}/api/v1/admin/users"))
+        .header("x-forwarded-for", remote_ip)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "username": "Viewer",
+            "displayName": "Viewer",
+            "password": "viewer password",
+            "isAdmin": false
+        }))
+        .send()
+        .await?;
+    assert_eq!(viewer.status(), reqwest::StatusCode::CREATED);
+    assert_eq!(
+        viewer.json::<serde_json::Value>().await?["user"]["canRemoteAccess"],
+        false
+    );
+
+    let stateless = reqwest::Client::builder().no_proxy().build()?;
+    let second_admin_remote_login = stateless
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .header("x-forwarded-for", remote_ip)
+        .json(&json!({
+            "username": "AdminTwo",
+            "password": "second admin password"
+        }))
+        .send()
+        .await?;
+    assert_eq!(second_admin_remote_login.status(), reqwest::StatusCode::OK);
+
+    let viewer_remote_login = stateless
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .header("x-forwarded-for", remote_ip)
+        .json(&json!({
+            "username": "Viewer",
+            "password": "viewer password"
+        }))
+        .send()
+        .await?;
+    assert_eq!(viewer_remote_login.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // An administrator can still opt out of remote access later; doing so blocks remote login
+    // while keeping local login working.
+    let revoke = client
+        .patch(format!("{base_url}/api/v1/admin/users/{admin_id}"))
+        .header("x-forwarded-for", remote_ip)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "canRemoteAccess": false }))
+        .send()
+        .await?;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+
+    let admin_remote_after_revoke = stateless
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .header("x-forwarded-for", remote_ip)
+        .json(&json!({
+            "username": "Admin",
+            "password": "correct horse battery staple"
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        admin_remote_after_revoke.status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
+    let admin_local_after_revoke = stateless
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({
+            "username": "Admin",
+            "password": "correct horse battery staple"
+        }))
+        .send()
+        .await?;
+    assert_eq!(admin_local_after_revoke.status(), reqwest::StatusCode::OK);
 
     server.abort();
     Ok(())

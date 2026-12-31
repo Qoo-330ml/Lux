@@ -633,9 +633,9 @@ impl Database {
             .query(
                 "INSERT INTO users (
                 id, username_normalized, display_name, password_hash,
-                is_admin, can_manage_server, max_simultaneous_playbacks
+                is_admin, can_manage_server, can_remote_access, max_simultaneous_playbacks
             )
-            SELECT ?, ?, ?, ?, 1, 1, 2
+            SELECT ?, ?, ?, ?, 1, 1, 1, 2
             WHERE NOT EXISTS (SELECT 1 FROM users)",
             )
             .bind(id)
@@ -678,14 +678,15 @@ impl Database {
         self.query(
             "INSERT INTO users (
                 id, username_normalized, display_name, password_hash,
-                is_admin, can_manage_server, has_password, email,
+                is_admin, can_manage_server, can_remote_access, has_password, email,
                 max_simultaneous_playbacks
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 2)",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 2)",
         )
         .bind(user.id)
         .bind(user.username_normalized)
         .bind(user.display_name)
         .bind(user.password_hash)
+        .bind(database_flag(user.is_admin))
         .bind(database_flag(user.is_admin))
         .bind(database_flag(user.is_admin))
         .bind(database_flag(user.has_password))
@@ -705,16 +706,17 @@ impl Database {
         self.query(
             "INSERT INTO users (
                 id, username_normalized, display_name, password_hash,
-                is_admin, can_manage_server, has_password, email,
+                is_admin, can_manage_server, can_remote_access, has_password, email,
                 can_download, can_play, max_simultaneous_playbacks,
                 allow_remux, allow_audio_transcode, allow_video_transcode,
                 library_access_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(user.id)
         .bind(user.username_normalized)
         .bind(user.display_name)
         .bind(user.password_hash)
+        .bind(database_flag(user.is_admin))
         .bind(database_flag(user.is_admin))
         .bind(database_flag(user.is_admin))
         .bind(database_flag(user.has_password))
