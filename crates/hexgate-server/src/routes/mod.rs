@@ -6,12 +6,10 @@
 //! - `organizer_sub`: Organizer, episode plans, media pipelines, link inspect, subscriptions, sources & downloaders
 //! - `files_storage`: Storages, multi-driver file manager, share transfers & delayed pending deletions
 //! - `emby_segments`: Emby/Lux monitor, risk events, users/expiry/groups, invites & media segments
-//! - `economy_pay`: User portal economy (`/api/my/*`), admin points, public & admin payment
 //! - `hexpool_pt_mcp`: HexPool collaborative assist, PT custom adapters & extension sync, OpenAPI & MCP
 //! - `plugins`: Multi-cloud storage, source & downloader plugin instance registry
 
 pub(crate) mod auth_sys;
-mod economy_pay;
 pub(crate) mod emby_segments;
 mod files_storage;
 pub(crate) mod hexpool_pt_mcp;
@@ -589,7 +587,6 @@ fn build_management_routes(state: &AppState) -> Router<AppState> {
         .merge(organizer_sub::routes())
         .merge(files_storage::routes())
         .merge(emby_segments::routes())
-        .merge(economy_pay::routes())
         .merge(media_requests::routes())
         .merge(hexpool_pt_mcp::routes())
         .merge(plugins::routes())

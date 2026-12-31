@@ -1097,7 +1097,12 @@ impl PluginInstaller {
             .as_ref()
             .map(|(v, _)| v.clone())
             .unwrap_or_default();
+        // Overriding a built-in plugin with an external package is non-destructive (uninstalling
+        // falls back to the built-in implementation), so allow it without requiring a second
+        // confirmation. Only guard against overwriting an already-installed external/override/socket
+        // plugin when `allow_overwrite` is false.
         if let Some((_, existing_source)) = existing_meta
+            && existing_source != "builtin"
             && !opts.allow_overwrite
         {
             return Err(InstallError::Conflict {
@@ -3521,5 +3526,115 @@ mod tests {
         assert!(!chk.has_update);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn installing_external_package_over_builtin_skips_overwrite_conflict() {
+        let dir = external_tempdir();
+        let installer = make_installer(dir.path(), &["dian115"]);
+        let bin = make_synthetic_binary(host_os(), host_arch());
+
+        let probed_v1 = ProbedPluginInfo {
+            id: "dian115".into(),
+            category: "source".into(),
+            display_name: "颠影 115".into(),
+            version: "0.3.2".into(),
+            api_version: "vfs.v1".into(),
+            manifest: json!({
+                "id": "dian115",
+                "category": "source",
+                "display_name": "颠影 115",
+                "version": "0.3.2",
+                "api_version": "vfs.v1"
+            }),
+        };
+
+        // 1. Overriding a pure built-in plugin succeeds directly even when allow_overwrite=false.
+        let installed = installer
+            .install_from_bytes_inner(
+                "hexgate-source-dian115",
+                &bin,
+                InstallBytesOptions {
+                    allow_overwrite: false,
+                    install_method: Some("upload".into()),
+                    ..Default::default()
+                },
+                Some(probed_v1),
+            )
+            .await
+            .expect("builtin plugin should allow external override without confirmation");
+        assert!(installed.replaced);
+        assert_eq!(installed.previous_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(installed.package.source, "override");
+        assert!(installed.package.has_builtin_fallback);
+        assert_eq!(
+            installer.list_installed_records()["dian115"].version,
+            "0.3.2"
+        );
+
+        // 2. Once an external override is installed, overwriting it without allow_overwrite still
+        // yields InstallError::Conflict (409).
+        let probed_v2 = ProbedPluginInfo {
+            id: "dian115".into(),
+            category: "source".into(),
+            display_name: "颠影 115".into(),
+            version: "0.3.3".into(),
+            api_version: "vfs.v1".into(),
+            manifest: json!({
+                "id": "dian115",
+                "category": "source",
+                "display_name": "颠影 115",
+                "version": "0.3.3",
+                "api_version": "vfs.v1"
+            }),
+        };
+        let conflict = installer
+            .install_from_bytes_inner(
+                "hexgate-source-dian115",
+                &bin,
+                InstallBytesOptions {
+                    allow_overwrite: false,
+                    install_method: Some("upload".into()),
+                    ..Default::default()
+                },
+                Some(probed_v2.clone()),
+            )
+            .await
+            .expect_err("overwriting an existing override must still require allow_overwrite");
+        match conflict {
+            InstallError::Conflict {
+                plugin_id,
+                existing_version,
+                incoming_version,
+                existing_source,
+            } => {
+                assert_eq!(plugin_id, "dian115");
+                assert_eq!(existing_version, "0.3.2");
+                assert_eq!(incoming_version, "0.3.3");
+                assert_eq!(existing_source, "override");
+            }
+            other => panic!("expected InstallError::Conflict, got {other:?}"),
+        }
+
+        // 3. Explicit allow_overwrite=true upgrades the existing override cleanly.
+        let upgraded = installer
+            .install_from_bytes_inner(
+                "hexgate-source-dian115",
+                &bin,
+                InstallBytesOptions {
+                    allow_overwrite: true,
+                    install_method: Some("upload".into()),
+                    ..Default::default()
+                },
+                Some(probed_v2),
+            )
+            .await
+            .expect("explicit overwrite of existing override succeeds");
+        assert!(upgraded.replaced);
+        assert_eq!(upgraded.previous_version, "0.3.2");
+        assert_eq!(
+            installer.list_installed_records()["dian115"].version,
+            "0.3.3"
+        );
     }
 }

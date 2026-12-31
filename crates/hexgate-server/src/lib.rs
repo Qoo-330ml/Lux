@@ -1160,21 +1160,6 @@ mod tests {
         let state = AppState::initialize(cfg_path, db).await.unwrap();
         let app = build_router(state.clone());
 
-        // 0. User portal login fails closed (503) when Emby is unconfigured
-        let uncfg = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/public/my/login")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"username":"neo","password":"redpill"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(uncfg.status(), StatusCode::SERVICE_UNAVAILABLE);
-
         // Configure mock Emby auth server
         state.config.write().emby.url = spawn_mock_emby_auth_server().await;
 
@@ -1249,22 +1234,8 @@ mod tests {
         assert_eq!(pjson["year"], 2024);
         assert_eq!(pjson["resolution"], "2160p");
 
-        // 5. User portal login rejects wrong password (401), succeeds with valid Emby password
-        let bad_ulogin = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/public/my/login")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"username":"neo","password":"wrong"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_ulogin.status(), StatusCode::UNAUTHORIZED);
-
-        let ulogin = app
+        // 5. Decoupled legacy portal/economy routes must return 404 when no plugin is installed
+        let portal_login = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -1276,49 +1247,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ulogin.status(), StatusCode::OK);
-        let ubytes = axum::body::to_bytes(ulogin.into_body(), 65536)
-            .await
-            .unwrap();
-        let ujson: serde_json::Value = serde_json::from_slice(&ubytes).unwrap();
-        let utoken = ujson["token"].as_str().unwrap().to_owned();
+        assert_eq!(portal_login.status(), StatusCode::NOT_FOUND);
 
         let checkin = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/my/checkin")
-                    .header(header::AUTHORIZATION, format!("Bearer {utoken}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(checkin.status(), StatusCode::OK);
-        let cbytes = axum::body::to_bytes(checkin.into_body(), 65536)
-            .await
-            .unwrap();
-        let cjson: serde_json::Value = serde_json::from_slice(&cbytes).unwrap();
-        let reward = cjson["reward_granules"].as_i64().unwrap();
-        assert!(
-            (5..=10).contains(&reward),
-            "default daily checkin reward should be within Go's [5, 10] range, got {reward}"
-        );
-
-        // Second check-in on the same day must be rejected with 409 Conflict (Wave 11 parity)
-        let dup_checkin = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/my/checkin")
-                    .header(header::AUTHORIZATION, format!("Bearer {utoken}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(dup_checkin.status(), StatusCode::CONFLICT);
+        assert_eq!(checkin.status(), StatusCode::NOT_FOUND);
     }
 
     async fn send_json(
@@ -1383,26 +1324,22 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let admin_tok = admin_login["token"].as_str().unwrap().to_owned();
 
-        let (st, user_login) = send_json(
-            &app,
-            "POST",
-            "/api/public/my/login",
-            None,
-            Some(serde_json::json!({"username":"trinity","password":"zion123"})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let user_tok = user_login["token"].as_str().unwrap().to_owned();
+        let user_tok =
+            crate::auth::issue_user_token(&state.jwt_secret(), "emby-99", "trinity", 24).unwrap();
 
-        let (st, _) = send_json(
-            &app,
-            "GET",
+        // Decoupled payment & economy endpoints must return 404 (ADR-059)
+        for removed_route in [
             "/api/admin/points/stats",
-            Some(&user_tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+            "/api/admin/pay/products",
+            "/api/public/pay/products",
+        ] {
+            let (st, _) = send_json(&app, "GET", removed_route, Some(&admin_tok), None).await;
+            assert_eq!(
+                st,
+                StatusCode::NOT_FOUND,
+                "expected 404 for removed route {removed_route}"
+            );
+        }
 
         // Hardened admin-only routes must also reject user JWTs with 403
         for admin_only_route in [
@@ -1476,11 +1413,11 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // Self-unban must reject unbanned users (403), and user invite creation must require points (409)
+        // Removed legacy self-unban and user-invite routes return 404
         let (st, _) = send_json(&app, "POST", "/api/my/unban", Some(&user_tok), None).await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
         let (st, _) = send_json(&app, "POST", "/api/my/invites", Some(&user_tok), None).await;
-        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
         // Go-compatible /api/session payload for admin token
         let (st, sess) = send_json(&app, "GET", "/api/session", Some(&admin_tok), None).await;
@@ -1729,241 +1666,6 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(segs["items"].as_array().unwrap()[0]["start_ms"], 10000);
 
-        // 6. Economy & Payment full HTTP roundtrip
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/admin/points/items/seed",
-            Some(&admin_tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/admin/points/airdrop",
-            Some(&admin_tok),
-            Some(serde_json::json!({"user_ids": ["emby-99"], "amount_granules": 500, "note": "bonus"})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let (st, shop_items) = send_json(&app, "GET", "/api/my/shop", Some(&user_tok), None).await;
-        assert_eq!(st, StatusCode::OK);
-        let shop_id = shop_items["data"].as_array().unwrap()[0]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let (st, redeem) = send_json(
-            &app,
-            "POST",
-            &format!("/api/my/shop/{shop_id}/redeem"),
-            Some(&user_tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(redeem["balance_after"].as_i64().unwrap() < 500);
-
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/admin/pay/products/seed",
-            Some(&admin_tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        // With payment.enabled=false (default), public products returns empty list & pay_enabled=false
-        let (st, disabled_prods) =
-            send_json(&app, "GET", "/api/public/pay/products", None, None).await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(disabled_prods["pay_enabled"], false);
-        assert!(disabled_prods["data"].as_array().unwrap().is_empty());
-
-        // Enable payment + configure server-side EPay channel -> public catalog exposes seeded products
-        {
-            let mut cfg = state.config.write();
-            cfg.payment.enabled = true;
-            cfg.payment.provider = "epay".into();
-            cfg.payment.extra.insert(
-                "epay_url".into(),
-                serde_yaml_ng::Value::String("https://epay.example.com".into()),
-            );
-            cfg.payment.extra.insert(
-                "epay_pid".into(),
-                serde_yaml_ng::Value::String("1001".into()),
-            );
-            cfg.system.public_host = "https://pay.example.com".into();
-            cfg.system.payment_secret = "test-pay-secret".into();
-        }
-        let (st, pay_prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
-        assert_eq!(st, StatusCode::OK);
-        let prod_id = pay_prods["data"].as_array().unwrap()[0]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        // Unauthenticated order creation targeting a user ID or spending points must be rejected (401)
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/public/pay/orders",
-            None,
-            Some(serde_json::json!({
-                "product_id": prod_id,
-                "emby_user_id": "emby-99",
-                "provider": "epay",
-                "pay_type": "alipay"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-        // Forged amount_cents=1 and forged emby_user_id must be ignored in favor of DB price & JWT identity
-        let (st, order) = send_json(
-            &app,
-            "POST",
-            "/api/public/pay/orders",
-            Some(&user_tok),
-            Some(serde_json::json!({
-                "product_id": prod_id,
-                "product_name": "FORGED",
-                "product_type": "renew",
-                "emby_user_id": "victim-user",
-                "emby_user_name": "victim",
-                "amount_cents": 1,
-                "provider": "epay",
-                "pay_type": "alipay"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(order["payable_cents"], 1500);
-        let order_id = order["order_id"].as_str().unwrap().to_owned();
-        let query_token = order["query_token"].as_str().unwrap().to_owned();
-
-        // Public order lookup requires valid query_token (404 without / wrong token to prevent enumeration, 200 with valid)
-        let (st, _) = send_json(
-            &app,
-            "GET",
-            &format!("/api/public/pay/orders/{order_id}"),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
-        let (st, fetched_order) = send_json(
-            &app,
-            "GET",
-            &format!("/api/public/pay/orders/{order_id}?query_token={query_token}"),
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(fetched_order["order_id"], order_id);
-        assert!(fetched_order["emby_user_id"].is_null());
-        assert_eq!(fetched_order["emby_user_name"], "trinity");
-
-        // Payment callback fails closed (503) when secret is unconfigured
-        state.config.write().system.payment_secret.clear();
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/public/pay/notify/epay",
-            None,
-            Some(serde_json::json!({"out_trade_no": order_id, "trade_no": "trd-1001"})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
-
-        // Configure secret -> wrong signature returns 401; valid signature marks paid AND auto-grants
-        state.config.write().system.payment_secret = "test-pay-secret".into();
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/public/pay/notify/epay",
-            None,
-            Some(serde_json::json!({"out_trade_no": order_id, "trade_no": "trd-1001", "sign": "bad"})),
-        )
-        .await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
-
-        // P0-12: EPay callback without money must be rejected even with valid signature
-        let mut no_money_params = std::collections::BTreeMap::new();
-        no_money_params.insert("out_trade_no".into(), order_id.clone());
-        no_money_params.insert("trade_no".into(), "trd-1001".into());
-        no_money_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
-        let no_money_sign = hexgate_services::sign_epay_params(&no_money_params, "test-pay-secret");
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/public/pay/notify/epay",
-            None,
-            Some(serde_json::json!({
-                "out_trade_no": order_id,
-                "trade_no": "trd-1001",
-                "trade_status": "TRADE_SUCCESS",
-                "sign": no_money_sign
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-
-        // Ensure deterministic synchronous grant assertion in this integration test
-        state.services.payment.set_notify_async_fulfill(false);
-
-        let mut epay_params = std::collections::BTreeMap::new();
-        epay_params.insert("out_trade_no".into(), order_id.clone());
-        epay_params.insert("trade_no".into(), "trd-1001".into());
-        epay_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
-        epay_params.insert("money".into(), "15.00".into());
-        let valid_sign = hexgate_services::sign_epay_params(&epay_params, "test-pay-secret");
-        let (st, notify_resp) = send_json(
-            &app,
-            "POST",
-            "/api/public/pay/notify/epay",
-            None,
-            Some(serde_json::json!({
-                "out_trade_no": order_id,
-                "trade_no": "trd-1001",
-                "trade_status": "TRADE_SUCCESS",
-                "money": "15.00",
-                "sign": valid_sign
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(notify_resp["transitioned"], true);
-        assert_eq!(notify_resp["granted"], true);
-
-        // Re-running retry-grant is idempotent (returns granted: false since already granted)
-        let (st, granted) = send_json(
-            &app,
-            "POST",
-            &format!("/api/admin/pay/orders/{order_id}/retry-grant"),
-            Some(&admin_tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(granted["granted"], false);
-
-        // Verify real entitlement applied to user account (expires_at populated!)
-        let (st, me) = send_json(&app, "GET", "/api/my/me", Some(&user_tok), None).await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(me["expires_at"].as_str().is_some_and(|s| !s.is_empty()));
-        let (st, csv_val) = send_json(
-            &app,
-            "GET",
-            "/api/admin/pay/reconcile/export",
-            Some(&admin_tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(csv_val["_raw"].as_str().unwrap().contains(&order_id));
-
         // 7. HexPool + Custom PT Adapter + OpenAPI + MCP tools/call
         let (st, _) = send_json(
             &app,
@@ -2093,8 +1795,8 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(spa["_raw"].as_str().unwrap().contains("hexgate-spa"));
 
-        // 9. Wave 2 parity checks: masked config GET/PUT + If-Match + subscription health checks + red packet
-        state.config.write().system.payment_secret = "super-secret-pay".into();
+        // 9. Wave 2 parity checks: masked config GET/PUT + If-Match + subscription health checks
+        state.config.write().system.shortcut_token = "super-secret-shortcut".into();
         let cfg_resp = app
             .clone()
             .oneshot(
@@ -2119,7 +1821,7 @@ mod tests {
             .unwrap();
         let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
         assert_eq!(
-            cfg_json["data"]["system"]["payment_secret"],
+            cfg_json["data"]["system"]["shortcut_token"],
             hexgate_core::config::MASKED_SECRET_SENTINEL
         );
 
@@ -2161,8 +1863,8 @@ mod tests {
             .unwrap();
         assert_eq!(save_ok.status(), StatusCode::OK);
         assert_eq!(
-            state.config.read().system.payment_secret,
-            "super-secret-pay"
+            state.config.read().system.shortcut_token,
+            "super-secret-shortcut"
         );
 
         // Subscription health must expose checks array for frontend compatibility
@@ -2180,22 +1882,6 @@ mod tests {
                 .as_array()
                 .is_some_and(|a| a.len() >= 3)
         );
-
-        // User-created red packet must debit wallet_transactions using valid schema columns
-        let (st, rp) = send_json(
-            &app,
-            "POST",
-            "/api/my/coupons/create",
-            Some(&user_tok),
-            Some(serde_json::json!({
-                "title": "Team Bonus",
-                "per_claim_granules": 10,
-                "max_claims": 2
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        assert!(rp["code"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
     #[tokio::test]
@@ -2405,155 +2091,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epay_form_and_query_callback_validates_status_and_amount_and_legacy_302_route_exists()
-    {
+    async fn legacy_302_route_exists_and_payment_routes_removed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
             .await
             .unwrap();
-        state.config.write().system.payment_secret = "epay-sec".into();
-        state
-            .services
-            .payment
-            .seed_default_products()
-            .await
-            .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-pay-form", "FormUser")
-            .await
-            .unwrap();
-        // Order creation must fail closed while payment.enabled == false (Wave 11 parity)
-        assert!(
-            state
-                .services
-                .payment
-                .create_order(&hexgate_services::CreateOrderRequest {
-                    product_id: "prod_month".into(),
-                    emby_user_id: "u-pay-form".into(),
-                    emby_user_name: "FormUser".into(),
-                    provider: "epay".into(),
-                    pay_type: "alipay".into(),
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-        );
+        let app = build_router(state);
 
-        state.config.write().payment.enabled = true;
-        state.sync_runtime_from_config().unwrap();
-        let order = state
-            .services
-            .payment
-            .create_order(&hexgate_services::CreateOrderRequest {
-                product_id: "prod_month".into(),
-                emby_user_id: "u-pay-form".into(),
-                emby_user_name: "FormUser".into(),
-                provider: "epay".into(),
-                pay_type: "alipay".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let app = build_router(state.clone());
-
-        // 1. Form-urlencoded underpayment (money=1.00 < 15.00) must return 400
-        let mut low_params = std::collections::BTreeMap::new();
-        low_params.insert("out_trade_no".into(), order.order_id.clone());
-        low_params.insert("trade_no".into(), "trd-low".into());
-        low_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
-        low_params.insert("money".into(), "1.00".into());
-        let low_sign = hexgate_services::sign_epay_params(&low_params, "epay-sec");
-        let low_body = format!(
-            "out_trade_no={}&trade_no=trd-low&trade_status=TRADE_SUCCESS&money=1.00&sign={low_sign}",
-            order.order_id
-        );
+        // Decoupled payment webhook route returns 404
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/public/pay/notify/epay")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(low_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-
-        // 2. Non-TRADE_SUCCESS query callback is strictly rejected (400) without marking order paid
-        let mut pend_params = std::collections::BTreeMap::new();
-        pend_params.insert("out_trade_no".into(), order.order_id.clone());
-        pend_params.insert("trade_no".into(), "trd-pend".into());
-        pend_params.insert("trade_status".into(), "WAIT_BUYER_PAY".into());
-        pend_params.insert("money".into(), "15.00".into());
-        let pend_sign = hexgate_services::sign_epay_params(&pend_params, "epay-sec");
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!(
-                        "/api/public/pay/notify/epay?out_trade_no={}&trade_no=trd-pend&trade_status=WAIT_BUYER_PAY&money=15.00&sign={pend_sign}",
-                        order.order_id
-                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            state
-                .services
-                .payment
-                .get_order(&order.order_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .pay_status,
-            "unpaid"
-        );
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        // 3. Valid GET query callback with TRADE_SUCCESS + money=15.00 returns plain "success" and grants
-        state.services.payment.set_notify_async_fulfill(false);
-        let mut ok_params = std::collections::BTreeMap::new();
-        ok_params.insert("out_trade_no".into(), order.order_id.clone());
-        ok_params.insert("trade_no".into(), "trd-ok-1".into());
-        ok_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
-        ok_params.insert("money".into(), "15.00".into());
-        let ok_sign = hexgate_services::sign_epay_params(&ok_params, "epay-sec");
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!(
-                        "/api/public/pay/notify/epay?out_trade_no={}&trade_no=trd-ok-1&trade_status=TRADE_SUCCESS&money=15.00&sign={ok_sign}",
-                        order.order_id
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let raw_body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-        assert_eq!(raw_body.as_ref(), b"success");
-        let paid = state
-            .services
-            .payment
-            .get_order(&order.order_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(paid.pay_status, "paid");
-        assert_eq!(paid.grant_status, "done");
-
-        // 4. Legacy /strm/api/302 route is mounted (missing params -> 400, not 404)
+        // Legacy /strm/api/302 route is mounted (missing params -> 400, not 404)
         let resp = app
             .oneshot(
                 Request::builder()
@@ -2994,28 +2554,16 @@ mod tests {
         state.drivers.register("alist", Arc::new(MockCloudDriver));
 
         // Seed an active user, an expired user, and a banned user
-        state
-            .services
-            .economy
-            .ensure_user_account("u-ok", "ActiveUser")
-            .await
-            .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-exp", "ExpiredUser")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-ok', 'ActiveUser'), ('u-exp', 'ExpiredUser'), ('u-ban', 'BannedUser')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         state
             .services
             .monitor
             .set_user_expiry("u-exp", Some("2020-01-01T00:00:00Z"), false)
-            .await
-            .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-ban", "BannedUser")
             .await
             .unwrap();
         sqlx::query(
@@ -3926,18 +3474,12 @@ mod tests {
         }
 
         state.drivers.register("alist1", Arc::new(MockStrmDriver));
-        state
-            .services
-            .economy
-            .ensure_user_account("u-live", "LiveUser")
-            .await
-            .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-old", "OldUser")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-live', 'LiveUser'), ('u-old', 'OldUser')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         state
             .services
             .monitor

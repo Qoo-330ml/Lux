@@ -1243,6 +1243,16 @@ impl PluginService {
             ui_panel: is_ui_panel_plugin(plugin)
                 .then(|| plugin.manifest.ui_panel.clone())
                 .flatten(),
+            ui_mounts: if is_ui_panel_plugin(plugin) {
+                plugin.manifest.ui_mounts.clone()
+            } else {
+                Vec::new()
+            },
+            public_webhooks: if is_public_webhook_plugin(plugin) {
+                plugin.manifest.public_webhooks.clone()
+            } else {
+                Vec::new()
+            },
             subscribed_events: plugin.manifest.subscribed_events.clone(),
             declared_network_permissions: plugin.manifest.permissions.network.clone(),
             declared_host_api,
@@ -1326,6 +1336,8 @@ pub(super) fn remote_plugin_view(
             .iter()
             .any(|cap| cap == UI_PANEL_CAPABILITY),
         ui_panel: None,
+        ui_mounts: Vec::new(),
+        public_webhooks: Vec::new(),
         subscribed_events: Vec::new(),
         declared_network_permissions: Vec::new(),
         declared_host_api: Vec::new(),

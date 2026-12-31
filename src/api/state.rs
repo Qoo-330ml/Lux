@@ -881,6 +881,24 @@ impl AppState {
                 plugins.clone(),
             ),
         )));
+        plugins.set_host_user_lifecycle(Some(Arc::new(
+            crate::application::plugins::host_api::LuxHostUserLifecycleBridge::new(
+                auth.user_store().clone(),
+                plugins.clone(),
+            ),
+        )));
+        if let Some(webhooks_service) = webhooks.clone() {
+            plugins.set_host_notification_dispatcher(Some(Arc::new(
+                crate::application::plugins::host_api::WebhookHostNotificationDispatcher::new(
+                    webhooks_service,
+                ),
+            )));
+        }
+        plugins.set_host_runtime_config_reader(Some(Arc::new(
+            crate::application::plugins::host_api::DatabaseHostRuntimeConfigReader::new(
+                database.clone(),
+            ),
+        )));
         let danmaku = DanmakuService::new(database.clone())
             .with_plugins(plugins.clone())
             .with_resource_metrics(resources.clone());

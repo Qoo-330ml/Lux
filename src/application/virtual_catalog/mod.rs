@@ -877,9 +877,9 @@ impl VirtualCatalogService {
             Err(MediaRequestActionError::QuotaExceeded(msg)) => {
                 Err(VirtualFavoriteError::TooManyRequests(msg))
             }
-            Err(MediaRequestActionError::InsufficientGranules { required }) => Err(
-                VirtualFavoriteError::Forbidden(format!("积分不足（需 {required} 积分）")),
-            ),
+            Err(MediaRequestActionError::QuotaChargeFailed(msg)) => {
+                Err(VirtualFavoriteError::Forbidden(msg))
+            }
             Err(MediaRequestActionError::NotFound(_)) => Err(VirtualFavoriteError::NotFound),
             Err(MediaRequestActionError::InvalidInput(msg)) => {
                 Err(VirtualFavoriteError::Forbidden(msg))

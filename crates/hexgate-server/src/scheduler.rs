@@ -1022,8 +1022,6 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
     // `RunningFlagGuard` that resets its flag to `false` on shutdown.
     let initial_monitor_running = emby_monitor_should_run_with_state(&state, &state.config.read());
     state.services.monitor.set_running(initial_monitor_running);
-    state.grace_worker.set_running(true);
-    state.payment_reconciler.set_running(true);
 
     // Register live SchedulerBridge so `/api/tasks/scheduler` and `/api/tasks/scheduler/{id}/run`
     // can inspect and trigger built-in and dynamic scheduled jobs (P0 #24).
@@ -1118,7 +1116,7 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
         )));
     }
 
-    // 6. Emby Monitor + MediaSegmentBackfillWorker + CoPlay/Sticky/Coupon/Delayed-Deletion Maintenance loop.
+    // 6. Emby Monitor + MediaSegmentBackfillWorker + CoPlay/Sticky/Delayed-Deletion Maintenance loop.
     {
         let st = state.clone();
         let rx = combined_cancel_rx.clone();
@@ -1126,14 +1124,7 @@ pub fn spawn_scheduler(state: AppState) -> SchedulerHandle {
         tasks.push(tokio::spawn(run_emby_and_maintenance_loop(st, rx, reg)));
     }
 
-    // 7. Economy GraceWorker + PaymentReconciler loop.
-    {
-        let st = state.clone();
-        let rx = combined_cancel_rx.clone();
-        tasks.push(tokio::spawn(run_economy_and_payment_loop(st, rx)));
-    }
-
-    // 8. HexPool federated `wss://` reverse tunnel supervisor (config-reactive).
+    // 7. HexPool federated `wss://` reverse tunnel supervisor (config-reactive).
     {
         let st = state.clone();
         let rx = combined_cancel_rx.clone();
@@ -15309,11 +15300,6 @@ async fn run_emby_and_maintenance_loop(
                     if sticky_evicted > 0 {
                         debug!(sticky_evicted, "gc evicted expired sticky routes");
                     }
-                    if let Ok(refunded) = state.services.economy.refund_expired_coupons(100).await
-                        && refunded > 0
-                    {
-                        debug!(refunded, "refunded expired user red packets");
-                    }
                 }
 
                 // 5b. 115 Guest Space Watermark Cleanup every 5 minutes (local ledger first, Audit 3.9)
@@ -15355,143 +15341,6 @@ async fn run_emby_and_maintenance_loop(
         }
     }
     state.services.monitor.set_running(false);
-}
-
-/// D5-P1-1: Recover stale `pending` points redeem orders (warn-only, never interrupts loop).
-pub(crate) async fn run_stale_pending_redeem_recovery_once(state: &AppState) -> usize {
-    match state
-        .services
-        .economy
-        .recover_stale_pending_redeem_orders(
-            None,
-            hexgate_services::economy::DEFAULT_STALE_PENDING_REDEEM_SECS,
-        )
-        .await
-    {
-        Ok(recovered) => {
-            if recovered > 0 {
-                warn!(recovered, "recovered stale pending points redeem orders");
-                state.emit_system_log(
-                    "warn",
-                    "economy",
-                    format!("积分兑换遗留订单兜底恢复：已处理 {recovered} 笔超时 pending 订单"),
-                    Some(json!({ "recovered": recovered })),
-                );
-            }
-            recovered
-        }
-        Err(e) => {
-            warn!(error = %e, "recover_stale_pending_redeem_orders pass failed");
-            0
-        }
-    }
-}
-
-async fn run_economy_and_payment_loop(state: AppState, mut cancel_rx: watch::Receiver<bool>) {
-    // Wire live shared `state.grace_worker` and `state.payment_reconciler` (NOT disconnected local copies!)
-    let grace_worker = state.grace_worker.clone();
-    let payment_reconciler = state.payment_reconciler.clone();
-    grace_worker.set_running(true);
-    payment_reconciler.set_running(true);
-    let gw_for_drop = grace_worker.clone();
-    let pr_for_drop = payment_reconciler.clone();
-    let _running_guard = RunningFlagGuard::new(move || {
-        gw_for_drop.set_running(false);
-        pr_for_drop.set_running(false);
-    });
-
-    // D5-P1-1: Immediate startup recovery pass for stale `pending` points redeem orders.
-    run_stale_pending_redeem_recovery_once(&state).await;
-
-    let mut last_grace = Instant::now();
-    let mut last_reconcile = Instant::now();
-    let mut tick = tokio::time::interval(Duration::from_secs(15));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tick.tick().await;
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = wait_cancel(&mut cancel_rx) => {
-                debug!("economy grace & payment reconciler loop exited cleanly");
-                break;
-            }
-            _ = tick.tick() => {
-                // 0. D5-P1-1: Periodic fallback recovery for stale `pending` redeem orders even
-                //    when GraceWorker is disabled or its hourly cadence has not elapsed yet.
-                run_stale_pending_redeem_recovery_once(&state).await;
-
-                // 1. Hourly Economy GraceWorker pass (deductions, 25d warning, 30d disablement, temp perk revoke)
-                if last_grace.elapsed() >= Duration::from_secs(3600) {
-                    last_grace = Instant::now();
-                    match grace_worker.run_now().await {
-                        Ok(sum) => {
-                            if sum.grace_deducted > 0
-                                || sum.grace_warned > 0
-                                || sum.auto_banned > 0
-                                || sum.temp_perks_reverted > 0
-                            {
-                                state.emit_system_log(
-                                    "info",
-                                    "economy",
-                                    format!(
-                                        "宽限期巡检完成：扣费 {}、25天警告 {}、30天禁号 {}、回收临时特权 {}",
-                                        sum.grace_deducted,
-                                        sum.grace_warned,
-                                        sum.auto_banned,
-                                        sum.temp_perks_reverted
-                                    ),
-                                    Some(json!(sum)),
-                                );
-                            }
-                        }
-                        Err(e) => warn!(error = %e, "GraceWorker hourly pass failed"),
-                    }
-                }
-
-                // 2. PaymentReconciler periodic pass (query-before-expire, lost callback recovery, failed grant retries)
-                let (pay_enabled, interval_secs) = {
-                    let cfg = state.config.read();
-                    (
-                        cfg.payment.enabled,
-                        cfg.payment.effective_query_interval_seconds(),
-                    )
-                };
-                if last_reconcile.elapsed() >= Duration::from_secs(interval_secs) {
-                    last_reconcile = Instant::now();
-                    if pay_enabled {
-                        match payment_reconciler.run_once().await {
-                            Ok(sum) => {
-                                if sum.paid_recovered > 0
-                                    || sum.grants_retried > 0
-                                    || sum.expired_closed > 0
-                                    || sum.fee_errors > 0
-                                {
-                                    state.emit_system_log(
-                                        "info",
-                                        "payment",
-                                        format!(
-                                            "支付对账完成：补单 {}、重试发放 {}、关单 {}、金额异常 {}",
-                                            sum.paid_recovered,
-                                            sum.grants_retried,
-                                            sum.expired_closed,
-                                            sum.fee_errors
-                                        ),
-                                        Some(json!(sum)),
-                                    );
-                                }
-                            }
-                            Err(e) => warn!(error = %e, "PaymentReconciler pass failed"),
-                        }
-                    } else if let Ok(expired) = state.services.payment.expire_unpaid_orders(100).await
-                        && expired > 0
-                    {
-                        debug!(expired, "expired unpaid payment orders while payment disabled");
-                    }
-                }
-            }
-        }
-    }
 }
 
 async fn run_hexpool_tunnel_supervisor(state: AppState, mut cancel_rx: watch::Receiver<bool>) {
@@ -16434,8 +16283,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Live worker running flags must reflect active loops
-        assert!(state.grace_worker.status().running);
-        assert!(state.payment_reconciler.status().running);
         assert!(state.services.monitor.is_running());
 
         let bridge = state
@@ -16498,8 +16345,6 @@ mod tests {
 
         // Shutdown must cleanly clear all live running flags
         assert!(handle.shutdown_with_timeout(Duration::from_secs(5)).await);
-        assert!(!state.grace_worker.status().running);
-        assert!(!state.payment_reconciler.status().running);
         assert!(!state.services.monitor.is_running());
     }
 
@@ -21678,13 +21523,6 @@ mod tests {
         assert_eq!(ingested.upserted, 1);
     }
 
-    #[test]
-    fn d5_p2_1_payment_effective_query_interval_honors_xorpay_override() {
-        let mut pay = hexgate_core::config::PaymentConfig::default();
-        pay.xorpay.query_interval_seconds = 90;
-        assert_eq!(pay.effective_query_interval_seconds(), 90);
-    }
-
     #[tokio::test]
     async fn wave20_d2_p1_1_scheduled_single_task_strm_isolates_sibling_task_and_shared_cursor() {
         let dir = tempfile::tempdir().unwrap();
@@ -23536,122 +23374,6 @@ mod tests {
             collect_same_uid_115_aliases(&cfg, "uid:99999"),
             vec!["副账号 115 Web".to_owned(), "副账号".to_owned()]
         );
-    }
-
-    #[tokio::test]
-    async fn wave21_b4_economy_loop_recovers_stale_pending_redeem_orders_on_startup() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open_in_memory().await.unwrap();
-        let state = AppState::initialize(dir.path().join("config.yaml"), db)
-            .await
-            .unwrap();
-
-        let eco = &state.services.economy;
-        eco.save_economy_settings(&hexgate_services::EconomySettings {
-            enabled: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        eco.save_shop_item(&hexgate_services::PointsShopItemRow {
-            id: "shop_b4_pending".into(),
-            name: "7天续费".into(),
-            description: String::new(),
-            item_type: "renew_days".into(),
-            cost_granules: 120,
-            duration_days: 7,
-            ip_delta: 0,
-            group_id: String::new(),
-            valid_days: 0,
-            stock: 10,
-            sold: 3,
-            per_user_limit: 5,
-            badge: String::new(),
-            features_json: "[]".into(),
-            enabled: true,
-            sort_order: 1,
-            created_at: String::new(),
-            updated_at: String::new(),
-        })
-        .await
-        .unwrap();
-        eco.ensure_user_account("u-b4-stale", "stale_user")
-            .await
-            .unwrap();
-        eco.ensure_user_account("u-b4-fresh", "fresh_user")
-            .await
-            .unwrap();
-
-        let now = Utc::now();
-        let stale_ts = (now
-            - ChronoDuration::seconds(
-                hexgate_services::economy::DEFAULT_STALE_PENDING_REDEEM_SECS + 120,
-            ))
-        .to_rfc3339();
-        let fresh_ts = (now - ChronoDuration::seconds(30)).to_rfc3339();
-
-        for (oid, uid, uname, ts) in [
-            ("rdm_b4_stale", "u-b4-stale", "stale_user", &stale_ts),
-            ("rdm_b4_fresh", "u-b4-fresh", "fresh_user", &fresh_ts),
-        ] {
-            sqlx::query(
-                r#"INSERT INTO points_redeem_orders
-                   (id, emby_user_id, emby_user_name, item_id, item_name, item_type, cost_granules,
-                    status, result_summary, result_json, expires_at, revert_payload_json, created_at, updated_at)
-                   VALUES (?, ?, ?, 'shop_b4_pending', '7天续费', 'renew_days', 120, 'pending', '', '{}', NULL, '', ?, ?)"#,
-            )
-            .bind(oid)
-            .bind(uid)
-            .bind(uname)
-            .bind(ts)
-            .bind(ts)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
-        }
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let loop_handle = tokio::spawn(run_economy_and_payment_loop(state.clone(), cancel_rx));
-
-        let mut recovered_stale = false;
-        for _ in 0..40 {
-            let (st,): (String,) =
-                sqlx::query_as("SELECT status FROM points_redeem_orders WHERE id = 'rdm_b4_stale'")
-                    .fetch_one(state.store.pool())
-                    .await
-                    .unwrap();
-            if st == "failed" {
-                recovered_stale = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            recovered_stale,
-            "run_economy_and_payment_loop must recover stale pending redeem orders on startup even when grace_enabled=false"
-        );
-        assert_eq!(eco.get_user_balance("u-b4-stale").await.unwrap(), 120);
-        let (sold_after,): (i64,) =
-            sqlx::query_as("SELECT sold FROM points_shop_items WHERE id = 'shop_b4_pending'")
-                .fetch_one(state.store.pool())
-                .await
-                .unwrap();
-        assert_eq!(sold_after, 2);
-
-        let (st_fresh,): (String,) =
-            sqlx::query_as("SELECT status FROM points_redeem_orders WHERE id = 'rdm_b4_fresh'")
-                .fetch_one(state.store.pool())
-                .await
-                .unwrap();
-        assert_eq!(
-            st_fresh, "pending",
-            "fresh pending order within timeout must remain pending"
-        );
-
-        let _ = cancel_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle)
-            .await
-            .expect("economy loop must exit cleanly on cancel");
     }
 
     #[tokio::test]

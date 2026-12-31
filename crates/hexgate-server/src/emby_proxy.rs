@@ -4971,18 +4971,12 @@ mod tests {
             );
         }
         state.drivers.register("luxstore", Arc::new(SingleHopDriver));
-        state
-            .services
-            .economy
-            .ensure_user_account("lux-live", "LiveLux")
-            .await
-            .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("lux-expired", "ExpiredLux")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('lux-live', 'LiveLux'), ('lux-expired', 'ExpiredLux')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         state
             .services
             .monitor
@@ -5891,12 +5885,12 @@ mod tests {
             cfg.emby.url = format!("http://{addr}");
             cfg.emby.api_key = "k-exp".into();
         }
-        state
-            .services
-            .economy
-            .ensure_user_account("u-exp-all", "ExpiredAll")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-exp-all', 'ExpiredAll')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         state
             .services
             .monitor
@@ -6688,12 +6682,12 @@ mod tests {
             cfg.emby.url = format!("http://{addr}");
             cfg.emby.api_key = "k-mix".into();
         }
-        state
-            .services
-            .economy
-            .ensure_user_account("u-exp-local", "ExpiredLocal")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-exp-local', 'ExpiredLocal')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         state
             .services
             .monitor
@@ -6762,12 +6756,12 @@ mod tests {
         assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
 
         // 3. Banned user requesting `MediaSourceId=local-ms` is also blocked with 403 Forbidden
-        state
-            .services
-            .economy
-            .ensure_user_account("u-ban-local", "BannedLocal")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-ban-local', 'BannedLocal')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, updated_at) VALUES ('u-ban-local', 'BannedLocal', 'abuse', 1, 'banned for abuse', '2026-01-01T00:00:00Z')",
         )
@@ -6841,12 +6835,12 @@ mod tests {
         // Mark `vip-admin` as banned so if a spoofed `uid=vip-admin` were trusted it would also
         // alter access control, and ensure fallback signing uses an unresolvable storage so we
         // exercise step 3 (`sign_playback_url`).
-        state
-            .services
-            .economy
-            .ensure_user_account("vip-admin", "VipAdmin")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('vip-admin', 'VipAdmin')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, updated_at) VALUES ('vip-admin', 'VipAdmin', 'abuse', 1, 'banned', '2026-01-01T00:00:00Z')",
         )
@@ -7059,12 +7053,12 @@ mod tests {
                 calls: cloud_calls.clone(),
             }),
         );
-        state
-            .services
-            .economy
-            .ensure_user_account("u-exp-cloud", "ExpiredCloud")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-exp-cloud', 'ExpiredCloud')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         state
             .services
             .monitor

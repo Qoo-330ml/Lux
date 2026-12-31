@@ -191,6 +191,45 @@ pub struct EmbyUserGroupRow {
     pub updated_at: String,
 }
 
+/// Built-in reserved usernames blocked on invite/account registration (case-insensitive).
+pub const DEFAULT_RESERVED_USERNAMES: &[&str] = &[
+    "admin",
+    "administrator",
+    "root",
+    "system",
+    "emby",
+    "jellyfin",
+    "hexgate",
+    "guest",
+    "anonymous",
+    "support",
+    "staff",
+    "moderator",
+    "mod",
+    "superadmin",
+    "owner",
+    "operator",
+    "null",
+    "undefined",
+];
+
+/// Returns true if `username` matches a built-in or configured reserved username (case-insensitive).
+pub fn is_reserved_username(username: &str, extra_reserved: &[String]) -> bool {
+    let u = username.trim();
+    if u.is_empty() {
+        return true;
+    }
+    if DEFAULT_RESERVED_USERNAMES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(u))
+    {
+        return true;
+    }
+    extra_reserved
+        .iter()
+        .any(|r| !r.trim().is_empty() && r.trim().eq_ignore_ascii_case(u))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct EmbyInviteRow {
     pub code: String,
@@ -203,7 +242,6 @@ pub struct EmbyInviteRow {
     pub inviter_emby_user_id: String,
     pub invitee_emby_user_id: String,
     pub invitee_emby_user_name: String,
-    pub cost_granules: i64,
     pub note: String,
     pub is_active: bool,
     pub created_by: String,
@@ -1564,6 +1602,92 @@ impl EmbyMonitorService {
             .map_err(|e| HexError::Other(e.to_string()))
     }
 
+    pub async fn ensure_user_account_row(
+        &self,
+        emby_user_id: &str,
+        username: &str,
+        display_name: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let name = if username.trim().is_empty() {
+            emby_user_id
+        } else {
+            username.trim()
+        };
+        let label = if display_name.trim().is_empty() {
+            name
+        } else {
+            display_name.trim()
+        };
+        sqlx::query(
+            r#"INSERT OR IGNORE INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)"#,
+        )
+        .bind(emby_user_id)
+        .bind(name)
+        .bind(label)
+        .bind(enabled)
+        .bind(&now)
+        .bind(&now)
+        .execute(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn primary_group_id_for_user(&self, user_id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT group_id FROM emby_user_group_members WHERE user_id = ? ORDER BY created_at ASC, group_id ASC LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))
+    }
+
+    pub async fn set_user_primary_group(
+        &self,
+        user_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<()> {
+        let normalized_group = group_id.map(str::trim).filter(|g| !g.is_empty());
+        let mut tx = self.store.begin_immediate().await?;
+        if let Some(gid) = normalized_group {
+            let exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM emby_user_groups WHERE id = ? LIMIT 1")
+                    .bind(gid)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+            if exists.is_none() {
+                return Err(HexError::InvalidInput("group not found".into()));
+            }
+        }
+        sqlx::query("DELETE FROM emby_user_group_members WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        if let Some(gid) = normalized_group {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(gid)
+            .bind(user_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(())
+    }
+
     async fn sync_local_user_disabled_state(
         &self,
         emby_user_id: &str,
@@ -1706,22 +1830,10 @@ impl EmbyMonitorService {
             return Err(HexError::InvalidInput("emby_user_id required".into()));
         }
         let mut tx = self.store.begin_immediate().await?;
-        for (sql, bind_col) in [
-            ("DELETE FROM emby_user_group_members WHERE user_id = ?", uid),
-            ("DELETE FROM checkin_records WHERE emby_user_id = ?", uid),
-            (
-                "DELETE FROM wallet_transactions WHERE emby_user_id = ?",
-                uid,
-            ),
-            (
-                "DELETE FROM points_redeem_orders WHERE emby_user_id = ?",
-                uid,
-            ),
-            (
-                "DELETE FROM points_coupon_claims WHERE emby_user_id = ?",
-                uid,
-            ),
-        ] {
+        for (sql, bind_col) in [(
+            "DELETE FROM emby_user_group_members WHERE user_id = ?",
+            uid,
+        )] {
             sqlx::query(sql)
                 .bind(bind_col)
                 .execute(&mut *tx)
@@ -2044,7 +2156,7 @@ impl EmbyMonitorService {
             sqlx::query_as(
                 r#"SELECT code, expires_at, max_uses, used_count, group_id, library_scope,
                           account_valid_days, inviter_emby_user_id, invitee_emby_user_id,
-                          invitee_emby_user_name, cost_granules, note, is_active, created_by, created_at
+                          invitee_emby_user_name, note, is_active, created_by, created_at
                    FROM emby_invites WHERE inviter_emby_user_id = ? ORDER BY created_at DESC"#,
             )
             .bind(inviter)
@@ -2055,7 +2167,7 @@ impl EmbyMonitorService {
             sqlx::query_as(
                 r#"SELECT code, expires_at, max_uses, used_count, group_id, library_scope,
                           account_valid_days, inviter_emby_user_id, invitee_emby_user_id,
-                          invitee_emby_user_name, cost_granules, note, is_active, created_by, created_at
+                          invitee_emby_user_name, note, is_active, created_by, created_at
                    FROM emby_invites ORDER BY created_at DESC LIMIT 200"#,
             )
             .fetch_all(self.store.pool())
@@ -2070,7 +2182,7 @@ impl EmbyMonitorService {
         sqlx::query_as(
             r#"SELECT code, expires_at, max_uses, used_count, group_id, library_scope,
                       account_valid_days, inviter_emby_user_id, invitee_emby_user_id,
-                      invitee_emby_user_name, cost_granules, note, is_active, created_by, created_at
+                      invitee_emby_user_name, note, is_active, created_by, created_at
                FROM emby_invites
                WHERE code = ? OR (token_hash <> '' AND token_hash = ?)"#,
         )
@@ -2108,7 +2220,7 @@ impl EmbyMonitorService {
         let inv: EmbyInviteRow = sqlx::query_as(
             r#"SELECT code, expires_at, max_uses, used_count, group_id, library_scope,
                       account_valid_days, inviter_emby_user_id, invitee_emby_user_id,
-                      invitee_emby_user_name, cost_granules, note, is_active, created_by, created_at
+                      invitee_emby_user_name, note, is_active, created_by, created_at
                FROM emby_invites
                WHERE code = ? OR (token_hash <> '' AND token_hash = ?)"#,
         )

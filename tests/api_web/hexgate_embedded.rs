@@ -441,7 +441,7 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
         .execute(database.pool())
         .await?;
     let users = UserStore::new(database.clone())?;
-    let viewer = users
+    let _viewer = users
         .create_user("viewer", "Viewer", "viewer password", false)
         .await?;
 
@@ -637,8 +637,9 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
         "expected S01E02 directly from Lux media_items, got {found_episodes:?}"
     );
 
-    // Bridge 4 (`LuxUserAuthBridge`): non-admin Lux viewer cookie authenticates `/api/hex/my/me`
-    // directly with zero second login while `/api/hex/config` remains admin-only (403).
+    // Bridge 4 (`LuxUserAuthBridge`): non-admin Lux viewer cookie authenticates
+    // `/api/hex/portal/media-requests` directly with zero second login, legacy `/api/hex/my/me`
+    // is removed (404), and `/api/hex/config` remains admin-only (403).
     let viewer_login = client
         .post(format!("{base_url}/api/v1/auth/login"))
         .json(&json!({ "username": "viewer", "password": "viewer password" }))
@@ -647,17 +648,24 @@ async fn embedded_hexgate_five_in_process_bridges_end_to_end()
     assert_eq!(viewer_login.status(), StatusCode::OK);
     let viewer_cookie = cookie_pair(viewer_login.headers());
 
-    let viewer_me = client
+    let viewer_portal = client
+        .get(format!("{base_url}/api/hex/portal/media-requests"))
+        .header(COOKIE, &viewer_cookie)
+        .send()
+        .await?;
+    assert_eq!(viewer_portal.status(), StatusCode::OK);
+    let viewer_portal_json: Value = viewer_portal.json().await?;
+    assert!(
+        viewer_portal_json["items"].is_array(),
+        "expected portal media-requests items array: {viewer_portal_json}"
+    );
+
+    let legacy_my_me = client
         .get(format!("{base_url}/api/hex/my/me"))
         .header(COOKIE, &viewer_cookie)
         .send()
         .await?;
-    assert_eq!(viewer_me.status(), StatusCode::OK);
-    let viewer_me_json: Value = viewer_me.json().await?;
-    assert_eq!(
-        viewer_me_json["emby_user_id"].as_str(),
-        Some(viewer.id.to_string().as_str())
-    );
+    assert_eq!(legacy_my_me.status(), StatusCode::NOT_FOUND);
 
     let viewer_admin = client
         .get(format!("{base_url}/api/hex/config"))

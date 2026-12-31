@@ -1,8 +1,8 @@
 //! Lux host user provisioning, access control, live playback sessions, and local asset bridge
 //! for embedded Hexgate (ADR-056 Phase 4).
 //!
-//! Replaces all external `EmbyHttpClient` calls across `EmbyMonitorService`, `EconomyService`,
-//! `PaymentService`, and `emby_segments` routes when Hexgate runs embedded inside Lux.
+//! Replaces all external `EmbyHttpClient` calls across `EmbyMonitorService` and
+//! `emby_segments` routes when Hexgate runs embedded inside Lux.
 
 use std::{
     collections::HashMap,

@@ -17,9 +17,10 @@ use hexgate_core::config::{
 use hexgate_core::hexlog::{HEXLOG_SCHEMA_VERSION, HexLogEvent, HexLogFact, parse_hexlog_payload};
 use hexgate_core::{
     EventBus, HexError, HexgateConfig, HostApiTokenBridge, HostCatalogLookup,
-    HostMetadataCacheBridge, HostNotificationBridge, HostRuntimeConfigBridge,
-    HostSegmentsSyncCallback, HostTelemetryBridge, HostUserProvisioningBridge, Result,
-    StorageDriver, StreamResolution, StrmIngestHint, UploadOutcome, VfsKind, normalize_cloud_path,
+    HostMetadataCacheBridge, HostNotificationBridge, HostQuotaChargeBridge,
+    HostRuntimeConfigBridge, HostSegmentsSyncCallback, HostTelemetryBridge,
+    HostUserProvisioningBridge, Result, StorageDriver, StreamResolution, StrmIngestHint,
+    UploadOutcome, VfsKind, normalize_cloud_path,
 };
 use hexgate_db::{
     ApiRequestLogEntry, BINDING_GENERATION_GLOBAL_SCOPE, Database, LogBatcher, Store,
@@ -41,8 +42,7 @@ use hexgate_p115::{
     open115_binding_fingerprint, set_debug_115_enabled, set_debug_115_event_hook,
 };
 use hexgate_services::{
-    GraceRunReport, GraceWorker, NotificationChannel, NotificationMessage, NotificationService,
-    PaymentReconciler, ReconcileReport, RichNotificationMessage, RichNotificationPayload,
+    NotificationChannel, NotificationMessage, NotificationService, RichNotificationMessage,
     ServicesHub, canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
 };
 use hexgate_sources::ptadapter::{AdapterPackage, parse_package_json};
@@ -692,8 +692,6 @@ pub struct AppState {
     pub rate_limiter: Arc<PublicRateLimiter>,
     pub cdn_guard: Arc<CdnOutboundGuard>,
     pub read_slot_guard: Arc<DeviceReadSlotGuard>,
-    pub grace_worker: Arc<GraceWorker>,
-    pub payment_reconciler: Arc<PaymentReconciler>,
     pub organizer_cancels: Arc<DashMap<usize, Arc<AtomicBool>>>,
     pub pt_payload_tokens: Arc<DashMap<String, (String, Instant)>>,
     pub source_payload_tokens: Arc<DashMap<String, (SourcePayloadTokenRef, Instant)>>,
@@ -766,6 +764,7 @@ pub struct AppState {
     host_segments_callback: Arc<RwLock<Option<Arc<dyn HostSegmentsSyncCallback>>>>,
     host_runtime_config: Arc<RwLock<Option<Arc<dyn HostRuntimeConfigBridge>>>>,
     host_api_tokens: Arc<RwLock<Option<Arc<dyn HostApiTokenBridge>>>>,
+    host_quota_charge: Arc<RwLock<Option<Arc<dyn HostQuotaChargeBridge>>>>,
 }
 
 fn resolve_or_persist_secret_file(
@@ -830,9 +829,7 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
         if let Some(raw_action) = meta_val.get("action").and_then(Value::as_str)
             && matches!(
                 raw_action,
-                "p115.daily_sign_in"
-                    | "filemanager.pending_deletion_guard"
-                    | "payment.reconcile_anomaly"
+                "p115.daily_sign_in" | "filemanager.pending_deletion_guard"
             )
         {
             return false;
@@ -849,8 +846,7 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
             | "organizer.download_triggered"
             | "license.verified"
             | "p115.daily_sign_in"
-            | "filemanager.pending_deletion_guard"
-            | "payment.reconcile_anomaly" => return false,
+            | "filemanager.pending_deletion_guard" => return false,
             "emby.shadow_sync"
                 if payload.data_i64("saved") == 0 && payload.data_i64("stale") == 0 =>
             {
@@ -1071,8 +1067,6 @@ fn system_log_category_label(category: &str) -> &str {
         "emby" => "媒体服务器",
         "upload" => "云盘上传",
         "filemanager" => "文件管理",
-        "payment" => "支付系统",
-        "economy" => "积分系统",
         "hexpool" => "HexPool",
         "pt" | "downloader" => "下载与做种",
         "backup" => "数据备份",
@@ -3290,164 +3284,6 @@ impl AppState {
             organizer_inbox_cache: organizer_inbox_cache.clone(),
         }));
 
-        let grace_worker = Arc::new(GraceWorker::new(
-            services.economy.clone(),
-            Duration::from_secs(3600),
-        ));
-        let payment_reconciler = Arc::new(PaymentReconciler::new(services.payment.clone()));
-
-        // Wave 13: Wire GraceWorker Day-25 warning & Day-30 auto-ban admin notification hook
-        {
-            let hook_config = config_arc.clone();
-            let hook_notify = services.notifications.clone();
-            let hook_logs = logs.clone();
-            let hook_events = events.clone();
-            grace_worker.set_alert_hook(move |report: &GraceRunReport| {
-                if report.day25_warnings.is_empty() && report.day30_banned.is_empty() {
-                    return;
-                }
-                let mut lines = Vec::new();
-                if !report.day25_warnings.is_empty() {
-                    let names: Vec<String> = report
-                        .day25_warnings
-                        .iter()
-                        .map(|u| {
-                            format!(
-                                "{} (宽限 {}/{} 天, 余额 {} 粒)",
-                                if u.emby_user_name.is_empty() {
-                                    u.emby_user_id.as_str()
-                                } else {
-                                    u.emby_user_name.as_str()
-                                },
-                                u.grace_days,
-                                u.max_grace_days,
-                                u.remaining_granules
-                            )
-                        })
-                        .collect();
-                    lines.push(format!(
-                        "宽限期临期预警 ({}人)：{}",
-                        report.day25_warnings.len(),
-                        names.join("、")
-                    ));
-                }
-                if !report.day30_banned.is_empty() {
-                    let names: Vec<String> = report
-                        .day30_banned
-                        .iter()
-                        .map(|u| {
-                            if u.emby_user_name.is_empty() {
-                                u.emby_user_id.clone()
-                            } else {
-                                u.emby_user_name.clone()
-                            }
-                        })
-                        .collect();
-                    lines.push(format!(
-                        "宽限期满已自动封禁 ({}人)：{}",
-                        report.day30_banned.len(),
-                        names.join("、")
-                    ));
-                }
-                let content = lines.join("\n");
-                let title = "⚠️ 宽限期巡检告警".to_owned();
-                hook_logs.push_system_log(SystemLogEntry {
-                    level: "warn".into(),
-                    category: "emby".into(),
-                    message: content.clone(),
-                    metadata: json!({
-                        "action": "economy.grace_alert",
-                        "day25_warnings": report.day25_warnings.len(),
-                        "day30_banned": report.day30_banned.len(),
-                    })
-                    .to_string(),
-                });
-                hook_events.publish(
-                    "emby",
-                    json!({
-                        "grace_alert": true,
-                        "day25_warnings": report.day25_warnings.len(),
-                        "day30_banned": report.day30_banned.len(),
-                    }),
-                );
-                let mut payload =
-                    RichNotificationPayload::new(title, content).with_event_type("emby_risk");
-                if let Some(base) =
-                    crate::routes::emby_segments::hexgate_public_base_url(&hook_config.read())
-                {
-                    payload = payload.with_detail_url(base);
-                }
-                let notify_clone = hook_notify.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = notify_clone.send_rich_notification(&payload).await;
-                    });
-                }
-            });
-        }
-
-        // Wave 13: Wire PaymentReconciler anomaly alert hook -> admin notification
-        {
-            let hook_config = config_arc.clone();
-            let hook_notify = services.notifications.clone();
-            let hook_logs = logs.clone();
-            let hook_events = events.clone();
-            payment_reconciler.set_anomaly_hook(move |report: &ReconcileReport| {
-                if report.anomalies_count == 0 && report.detected_anomalies.is_empty() {
-                    return;
-                }
-                let details: Vec<String> = report
-                    .detected_anomalies
-                    .iter()
-                    .take(10)
-                    .map(|a| format!("· [{}] {}：{}", a.kind, a.order_id, a.detail))
-                    .collect();
-                let count = report.anomalies_count.max(report.detected_anomalies.len());
-                let content = if details.is_empty() {
-                    format!(
-                        "异常数：{} 条\n明细：金额错误 {} · 发放耗尽 {}",
-                        count, report.fee_errors, report.grants_exhausted
-                    )
-                } else {
-                    format!("异常数：{} 条\n{}", count, details.join("\n"))
-                };
-                let title = "🚨 支付对账异常告警".to_owned();
-                hook_logs.push_system_log(SystemLogEntry {
-                    level: "error".into(),
-                    category: "payment".into(),
-                    message: content.clone(),
-                    metadata: json!({
-                        "action": "payment.reconcile_anomaly",
-                        "skip_log_notify": true,
-                        "anomalies_count": count,
-                        "fee_errors": report.fee_errors,
-                        "grants_exhausted": report.grants_exhausted,
-                    })
-                    .to_string(),
-                });
-                hook_events.publish(
-                    "dashboard",
-                    json!({
-                        "payment_anomaly": true,
-                        "anomalies_count": count,
-                    }),
-                );
-                let mut payload =
-                    RichNotificationPayload::new(title, content).with_event_type("payment_anomaly");
-                if let Some(base) =
-                    crate::routes::emby_segments::hexgate_public_base_url(&hook_config.read())
-                {
-                    payload = payload.with_detail_url(base);
-                }
-                let notify_clone = hook_notify.clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = notify_clone.send_rich_notification(&payload).await;
-                    });
-                }
-            });
-        }
-
         // Wire 115 cookie failure hook -> structured hexlog.v1 + SSE + anomaly notification
         {
             let hook_logs = logs.clone();
@@ -3523,8 +3359,6 @@ impl AppState {
             rate_limiter: Arc::new(PublicRateLimiter::new()),
             cdn_guard: Arc::new(CdnOutboundGuard::default()),
             read_slot_guard: Arc::new(DeviceReadSlotGuard::new(cfg.cookies.max_read_slots)),
-            grace_worker,
-            payment_reconciler,
             organizer_cancels: Arc::new(DashMap::new()),
             pt_payload_tokens: Arc::new(DashMap::new()),
             source_payload_tokens: Arc::new(DashMap::new()),
@@ -3589,7 +3423,14 @@ impl AppState {
             host_segments_callback: Arc::new(RwLock::new(None)),
             host_runtime_config: Arc::new(RwLock::new(None)),
             host_api_tokens: Arc::new(RwLock::new(None)),
+            host_quota_charge: Arc::new(RwLock::new(None)),
         };
+
+        if state.config.read().has_legacy_payment_config() {
+            warn!(
+                "detected legacy payment config keys in YAML; embedded payment/economy has been decoupled into the optional org.lux.payment-economy plugin (ADR-059) — legacy keys are ignored and masked from API responses"
+            );
+        }
 
         // Start any installed external UDS plugin binaries & hydrate custom PT adapters BEFORE
         // building live runtime instances so overrides & custom scripts are ready immediately on boot.
@@ -3636,9 +3477,6 @@ impl AppState {
     pub fn set_embedded_in_lux(&self, embedded: bool) {
         self.embedded_in_lux.store(embedded, Ordering::Relaxed);
         self.strm.set_embedded_protocol(embedded);
-        self.services
-            .payment
-            .set_api_prefix(if embedded { "/api/hex" } else { "/api" });
     }
 
     pub fn is_embedded_in_lux(&self) -> bool {
@@ -3683,13 +3521,19 @@ impl AppState {
 
     pub fn set_host_users(&self, bridge: Option<Arc<dyn HostUserProvisioningBridge>>) {
         *self.host_users.write() = bridge.clone();
-        self.services.monitor.set_host_users(bridge.clone());
-        self.services.economy.set_host_users(bridge.clone());
-        self.services.payment.set_host_users(bridge);
+        self.services.monitor.set_host_users(bridge);
     }
 
     pub fn host_users(&self) -> Option<Arc<dyn HostUserProvisioningBridge>> {
         self.host_users.read().clone()
+    }
+
+    pub fn set_host_quota_charge(&self, bridge: Option<Arc<dyn HostQuotaChargeBridge>>) {
+        *self.host_quota_charge.write() = bridge;
+    }
+
+    pub fn host_quota_charge(&self) -> Option<Arc<dyn HostQuotaChargeBridge>> {
+        self.host_quota_charge.read().clone()
     }
 
     pub fn set_host_metadata_cache(&self, bridge: Option<Arc<dyn HostMetadataCacheBridge>>) {
@@ -6498,47 +6342,6 @@ impl AppState {
             .collect();
         self.services.notifications.set_channels(rust_channels);
 
-        // Payment
-        let master_secret = std::env::var("HEXGATE_ENCRYPT_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| self.jwt_secret());
-        let raw_notify_base = if !cfg.payment.xorpay.notify_base_url.trim().is_empty() {
-            cfg.payment.xorpay.notify_base_url.trim()
-        } else if !cfg.system.public_host.trim().is_empty() {
-            cfg.system.public_host.trim()
-        } else {
-            cfg.system.host.trim()
-        };
-        let notify_base = hexgate_services::payment::normalize_public_base_url(raw_notify_base);
-        if let Err(e) = self.services.payment.configure(
-            cfg.payment.clone(),
-            Some(cfg.emby.clone()),
-            notify_base,
-            master_secret.as_bytes(),
-        ) {
-            warn!(error = %e, "payment service configure skipped");
-        }
-        let mut reserved_usernames = Vec::new();
-        let admin_u = cfg.server.admin_username.trim();
-        if !admin_u.is_empty() {
-            reserved_usernames.push(admin_u.to_owned());
-        }
-        if let Some(ref admin) = cfg.admin {
-            let u = admin.user.trim();
-            if !u.is_empty() && !reserved_usernames.iter().any(|x| x.eq_ignore_ascii_case(u)) {
-                reserved_usernames.push(u.to_owned());
-            }
-        }
-        self.services
-            .payment
-            .set_reserved_usernames(reserved_usernames);
-        self.payment_reconciler
-            .set_interval_seconds(cfg.payment.effective_query_interval_seconds());
-
-        // Economy
-        self.services.economy.configure_emby(cfg.emby.clone());
-
         // Emby Monitor
         self.services
             .monitor
@@ -8256,12 +8059,6 @@ mod tests {
         )));
         assert!(!should_notify_system_log(&mk(
             "error",
-            "payment",
-            "支付对账异常",
-            r#"{"action":"payment.reconcile_anomaly","skip_log_notify":true}"#
-        )));
-        assert!(!should_notify_system_log(&mk(
-            "error",
             "custom",
             "custom error",
             r#"{"skip_log_notify":true}"#
@@ -8269,7 +8066,7 @@ mod tests {
 
         assert_eq!(system_log_category_label("115"), "115 网盘");
         assert_eq!(system_log_category_label("organizer"), "媒体整理");
-        assert_eq!(system_log_category_label("payment"), "支付系统");
+        assert_eq!(system_log_category_label("hexpool"), "HexPool");
     }
 
     #[tokio::test]

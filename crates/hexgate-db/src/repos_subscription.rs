@@ -3508,47 +3508,6 @@ impl Store {
         Ok(cnt)
     }
 
-    // -------------------------------------------------------------------------
-    // Payment Events
-    // -------------------------------------------------------------------------
-
-    pub async fn insert_payment_event(&self, event: &PaymentEventRow) -> Result<i64> {
-        let now = if event.created_at.trim().is_empty() {
-            now_iso()
-        } else {
-            event.created_at.clone()
-        };
-        let payload = if event.payload_json.trim().is_empty() {
-            "{}"
-        } else {
-            event.payload_json.as_str()
-        };
-        let res = sqlx::query(
-            r#"INSERT INTO payment_events
-               (order_id, event_type, actor, message, payload_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)"#,
-        )
-        .bind(&event.order_id)
-        .bind(&event.event_type)
-        .bind(&event.actor)
-        .bind(&event.message)
-        .bind(payload)
-        .bind(&now)
-        .execute(self.pool())
-        .await
-        .map_err(db_err)?;
-        Ok(res.last_insert_rowid())
-    }
-
-    pub async fn list_payment_events_by_order(&self, order_id: &str) -> Result<Vec<PaymentEventRow>> {
-        sqlx::query_as(
-            "SELECT * FROM payment_events WHERE order_id = ? ORDER BY created_at ASC, id ASC",
-        )
-        .bind(order_id.trim())
-        .fetch_all(self.pool())
-        .await
-        .map_err(db_err)
-    }
 }
 
 #[cfg(test)]

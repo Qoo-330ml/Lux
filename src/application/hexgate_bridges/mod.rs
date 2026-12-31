@@ -17,6 +17,7 @@ mod deletion;
 mod metadata;
 mod notifications;
 mod playback;
+mod quota;
 mod scan;
 mod segments;
 mod subtitles;
@@ -44,6 +45,7 @@ pub(crate) use deletion::{DeletedStrmSource, on_lux_strm_sources_deleted};
 pub(crate) use metadata::{LuxMetadataCacheBridge, record_lux_manual_selection_to_hexgate};
 pub(crate) use notifications::LuxNotificationBridge;
 pub(crate) use playback::{record_lux_playback_event_to_hexgate, schedule_detail_preheat_for_strm};
+pub(crate) use quota::LuxQuotaChargeBridge;
 pub(crate) use scan::{LuxScanBridge, StrmIngestHintCache};
 #[allow(unused_imports)]
 pub(crate) use segments::{
@@ -129,6 +131,8 @@ pub(crate) fn wire_hexgate_bridges(
     }
 
     if let Some(plugins) = plugins {
+        let quota_bridge = Arc::new(LuxQuotaChargeBridge::new(plugins.clone()));
+        hexgate.state().set_host_quota_charge(Some(quota_bridge));
         plugins.set_hexgate(Some(hexgate.clone()));
     }
 }

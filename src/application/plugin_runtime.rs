@@ -387,6 +387,12 @@ pub struct PluginSupervisor {
     host_callback_server: Arc<OnceCell<Arc<HostCallbackServer>>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UdsHttpProxyNamespace {
+    Ui,
+    Webhook,
+}
+
 impl PluginSupervisor {
     pub fn new(catalog: PluginCatalog) -> Self {
         Self::new_with_shared_catalog(Arc::new(RwLock::new(Arc::new(catalog))))
@@ -537,11 +543,65 @@ impl PluginSupervisor {
             .await
     }
 
-    /// Forwards an admin UI HTTP request to a supervised `lux-uds.v1` plugin's `/ui/*` endpoint.
+    /// Forwards an admin/user/public UI HTTP request to a supervised `lux-uds.v1` plugin's `/ui/*` endpoint.
     #[allow(clippy::too_many_arguments)]
     pub async fn proxy_ui_http(
         &self,
         plugin_id: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> Result<UdsHttpResponse, PluginRuntimeError> {
+        self.proxy_uds_http_namespace(
+            plugin_id,
+            UdsHttpProxyNamespace::Ui,
+            method,
+            sub_path,
+            query,
+            headers,
+            body,
+            max_response_bytes,
+            timeout,
+        )
+        .await
+    }
+
+    /// Forwards a public webhook HTTP request to a supervised `lux-uds.v1` plugin's `/webhook/*` endpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_webhook_http(
+        &self,
+        plugin_id: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> Result<UdsHttpResponse, PluginRuntimeError> {
+        self.proxy_uds_http_namespace(
+            plugin_id,
+            UdsHttpProxyNamespace::Webhook,
+            method,
+            sub_path,
+            query,
+            headers,
+            body,
+            max_response_bytes,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_uds_http_namespace(
+        &self,
+        plugin_id: &str,
+        namespace: UdsHttpProxyNamespace,
         method: reqwest::Method,
         sub_path: &str,
         query: Option<&str>,
@@ -562,7 +622,7 @@ impl PluginSupervisor {
             .is_uds_http(plugin.manifest.api_version)
         {
             return Err(PluginRuntimeError::Protocol(
-                "plugin UI proxy requires uds-http transport".to_owned(),
+                "plugin HTTP proxy requires uds-http transport".to_owned(),
             ));
         }
         let process = self.get_or_spawn_process(&plugin, true).await?;
@@ -570,7 +630,8 @@ impl PluginSupervisor {
             let _ = process.ensure_v2_handshake().await;
         }
         let result = process
-            .proxy_ui_http(
+            .proxy_uds_http(
+                namespace,
                 method,
                 sub_path,
                 query,
@@ -1335,8 +1396,9 @@ impl PluginProcess {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn proxy_ui_http(
+    async fn proxy_uds_http(
         &self,
+        namespace: UdsHttpProxyNamespace,
         method: reqwest::Method,
         sub_path: &str,
         query: Option<&str>,
@@ -1363,17 +1425,34 @@ impl PluginProcess {
             drop(permit);
             return Err(PluginRuntimeError::Timeout);
         }
-        let res = client
-            .proxy_ui_request(
-                method,
-                sub_path,
-                query,
-                headers,
-                body,
-                max_response_bytes,
-                remaining,
-            )
-            .await;
+        let res = match namespace {
+            UdsHttpProxyNamespace::Ui => {
+                client
+                    .proxy_ui_request(
+                        method,
+                        sub_path,
+                        query,
+                        headers,
+                        body,
+                        max_response_bytes,
+                        remaining,
+                    )
+                    .await
+            }
+            UdsHttpProxyNamespace::Webhook => {
+                client
+                    .proxy_webhook_request(
+                        method,
+                        sub_path,
+                        query,
+                        headers,
+                        body,
+                        max_response_bytes,
+                        remaining,
+                    )
+                    .await
+            }
+        };
         drop(permit);
         match res {
             Ok(response) => Ok(response),

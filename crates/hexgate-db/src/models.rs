@@ -273,10 +273,6 @@ pub struct EmbyUserAccountRow {
     pub expires_at: Option<String>,
     pub never_expires: bool,
     pub ip_threshold: i64,
-    pub granules: i64,
-    pub invite_quota: i64,
-    pub checkin_streak: i64,
-    pub last_checkin_date: String,
     pub account_name: String,
     pub account_user_id: String,
     pub created_at: String,
@@ -1066,17 +1062,6 @@ pub struct HexPoolStatusDbStats {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
-pub struct PaymentEventRow {
-    pub id: i64,
-    pub order_id: String,
-    pub event_type: String,
-    pub actor: String,
-    pub message: String,
-    pub payload_json: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct ApiRequestLogRow {
     pub id: i64,
     pub event_type: String,
@@ -1320,8 +1305,8 @@ pub struct MediaRequestVoteRow {
     pub requested_seasons_json: String,
     pub source_channel: String,
     pub source_client: String,
-    pub granules_charged: i64,
-    pub granules_refunded: i64,
+    pub charge_receipt_id: String,
+    pub charge_status: String,
     pub favorite_migrated: i64,
     pub notified_fulfilled_at: Option<String>,
     pub created_at: String,
@@ -1335,8 +1320,6 @@ pub struct MediaRequestGroupPolicyRow {
     pub max_pending_requests: i64,
     pub max_requests_per_day: i64,
     pub max_requests_per_week: i64,
-    pub granules_cost_movie: i64,
-    pub granules_cost_series: i64,
     pub default_rule_set_id: Option<i64>,
     pub updated_at: String,
 }
@@ -1349,8 +1332,6 @@ impl Default for MediaRequestGroupPolicyRow {
             max_pending_requests: 5,
             max_requests_per_day: 3,
             max_requests_per_week: 10,
-            granules_cost_movie: 0,
-            granules_cost_series: 0,
             default_rule_set_id: None,
             updated_at: String::new(),
         }
@@ -1373,8 +1354,6 @@ impl MediaRequestGroupPolicyRow {
         self.max_pending_requests = self.max_pending_requests.clamp(0, 1000);
         self.max_requests_per_day = self.max_requests_per_day.clamp(0, 500);
         self.max_requests_per_week = self.max_requests_per_week.clamp(0, 2000);
-        self.granules_cost_movie = self.granules_cost_movie.clamp(0, 1_000_000);
-        self.granules_cost_series = self.granules_cost_series.clamp(0, 1_000_000);
         self.default_rule_set_id = self.default_rule_set_id.filter(|&id| id > 0);
         self
     }

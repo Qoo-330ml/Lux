@@ -299,7 +299,7 @@ impl FromRequestParts<AppState> for AdminAuth {
     }
 }
 
-/// Axum extractor enforcing a valid Emby User Portal JWT (strictly scoped to `/api/my/*`).
+/// Axum extractor enforcing a valid Emby User Portal JWT (or Lux embedded user identity).
 #[derive(Debug, Clone)]
 pub struct UserAuth(pub JwtClaims);
 
@@ -379,7 +379,7 @@ pub fn extract_client_ip_from_peer(
 // Public Endpoint IP Sliding-Window Rate Limiter
 // =============================================================================
 
-/// Bounded per-IP sliding-window rate limiter for login, `/api/public/*`, and `/api/my/login`.
+/// Bounded per-IP sliding-window rate limiter for login and `/api/public/*`.
 #[derive(Debug, Clone)]
 pub struct PublicRateLimiter {
     buckets: Arc<DashMap<String, VecDeque<Instant>>>,
@@ -1059,8 +1059,7 @@ pub async fn check_emby_user_playback_access(
     }
 }
 
-/// Determine whether an Emby user account has expired according to Go `EmbyUserAccountExpired`
-/// (`internal/database/emby_user_account_store.go`), `economy.rs` grace worker, and `/api/my/me`:
+/// Determine whether an Emby user account has expired:
 /// an account expiring today (local calendar date) remains valid for the entire day; it is only
 /// expired once `expiry_local_date < today_local_date`.
 pub fn is_emby_account_expired(
@@ -2591,12 +2590,12 @@ mod tests {
             cfg.emby.url = format!("http://{addr}");
             cfg.emby.api_key = "admin-emby-key".into();
         }
-        state
-            .services
-            .economy
-            .ensure_user_account("u-live", "Live")
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u-live', 'Live')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
 
         // 1. Signed with empty uid="": extra Authorization UserId or ?UserId must NOT break HMAC verification!
         let signed_no_uid = sign_playback_url(

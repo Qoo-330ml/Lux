@@ -233,10 +233,105 @@ impl PluginService {
         self.host_api_handler.set_metadata_searcher(searcher);
     }
 
+    pub(crate) fn set_host_user_lifecycle(
+        &self,
+        bridge: Option<Arc<dyn host_api::HostUserLifecycleBridge>>,
+    ) {
+        self.host_api_handler.set_user_lifecycle(bridge);
+    }
+
+    pub(crate) fn set_host_notification_dispatcher(
+        &self,
+        dispatcher: Option<Arc<dyn host_api::HostNotificationDispatcher>>,
+    ) {
+        self.host_api_handler
+            .set_notification_dispatcher(dispatcher);
+    }
+
+    pub(crate) fn set_host_runtime_config_reader(
+        &self,
+        reader: Option<Arc<dyn host_api::HostRuntimeConfigReader>>,
+    ) {
+        self.host_api_handler.set_runtime_config_reader(reader);
+    }
+
+    /// Lists dynamic UI mounts declared by all installed and enabled `ui.panel` plugins for `scope`.
+    pub async fn list_active_ui_mounts(
+        &self,
+        scope: PluginUiMountScope,
+    ) -> Result<Vec<ActivePluginUiMount>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let mut mounts = Vec::new();
+        for plugin in &catalog.plugins {
+            if !is_ui_panel_plugin(plugin) || plugin.manifest.ui_mounts.is_empty() {
+                continue;
+            }
+            let matching_mounts: Vec<&PluginUiMount> = plugin
+                .manifest
+                .ui_mounts
+                .iter()
+                .filter(|mount| scope.matches_placement(&mount.placement))
+                .collect();
+            if matching_mounts.is_empty() {
+                continue;
+            }
+            if self.cached_installation_status(&plugin.manifest.id).await? != Some(true) {
+                continue;
+            }
+            let ui_base_url = scope.ui_base_url(&plugin.manifest.id);
+            for mount in matching_mounts {
+                mounts.push(ActivePluginUiMount {
+                    plugin_id: plugin.manifest.id.clone(),
+                    plugin_name: plugin.manifest.name.clone(),
+                    mount: mount.clone(),
+                    ui_base_url: ui_base_url.clone(),
+                });
+            }
+        }
+        mounts.sort_by(|a, b| {
+            a.mount
+                .order
+                .unwrap_or(100)
+                .cmp(&b.mount.order.unwrap_or(100))
+                .then_with(|| a.plugin_id.cmp(&b.plugin_id))
+                .then_with(|| a.mount.id.cmp(&b.mount.id))
+        });
+        Ok(mounts)
+    }
+
     /// Proxies an admin UI HTTP request to an installed, enabled `ui.panel` plugin over its UDS.
     #[allow(clippy::too_many_arguments)]
     pub async fn proxy_ui_http(
         &self,
+        plugin_id: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> Result<lux_plugin_supervisor::UdsHttpResponse, PluginServiceError> {
+        self.proxy_ui_http_for_scope(
+            PluginUiMountScope::Admin,
+            plugin_id,
+            method,
+            sub_path,
+            query,
+            headers,
+            body,
+            max_response_bytes,
+            timeout,
+        )
+        .await
+    }
+
+    /// Proxies an admin, user, or public UI HTTP request to an installed, enabled `ui.panel`
+    /// plugin over its UDS, enforcing declared mount path isolation for non-admin scopes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_ui_http_for_scope(
+        &self,
+        scope: PluginUiMountScope,
         plugin_id: &str,
         method: reqwest::Method,
         sub_path: &str,
@@ -253,6 +348,25 @@ impl PluginService {
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
         if !is_ui_panel_plugin(plugin) {
             return Err(PluginServiceError::Unsupported(UI_PANEL_CAPABILITY));
+        }
+        if scope != PluginUiMountScope::Admin {
+            let scoped_mounts: Vec<&PluginUiMount> = plugin
+                .manifest
+                .ui_mounts
+                .iter()
+                .filter(|mount| scope.matches_placement(&mount.placement))
+                .collect();
+            if scoped_mounts.is_empty() {
+                return Err(PluginServiceError::Unsupported(UI_PANEL_CAPABILITY));
+            }
+            if !scoped_mounts
+                .iter()
+                .any(|mount| mount.matches_sub_path(sub_path))
+            {
+                return Err(PluginServiceError::InvalidRequest(
+                    "path is outside the plugin's declared UI mount scope",
+                ));
+            }
         }
         let installed_enabled = self.cached_installation_status(&plugin_id).await?;
         if installed_enabled != Some(true) {
@@ -271,6 +385,165 @@ impl PluginService {
             )
             .await
             .map_err(PluginServiceError::Runtime)
+    }
+
+    /// Proxies a public webhook HTTP request to an installed, enabled `http.public_webhook`
+    /// plugin over its UDS after verifying declared route prefix and HTTP method allowlist.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn proxy_webhook_http(
+        &self,
+        plugin_id: &str,
+        method: reqwest::Method,
+        sub_path: &str,
+        query: Option<&str>,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        max_response_bytes: usize,
+        timeout: Duration,
+    ) -> Result<lux_plugin_supervisor::UdsHttpResponse, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let plugin_id = self.canonical_plugin_id(plugin_id, &catalog);
+        let plugin = catalog
+            .get(&plugin_id)
+            .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
+        if !is_public_webhook_plugin(plugin) {
+            return Err(PluginServiceError::Unsupported(
+                HTTP_PUBLIC_WEBHOOK_CAPABILITY,
+            ));
+        }
+        if !plugin
+            .manifest
+            .public_webhooks
+            .iter()
+            .any(|webhook| webhook.matches_request(method.as_str(), sub_path))
+        {
+            return Err(PluginServiceError::InvalidRequest(
+                "webhook path or method is not declared by this plugin",
+            ));
+        }
+        let installed_enabled = self.cached_installation_status(&plugin_id).await?;
+        if installed_enabled != Some(true) {
+            return Err(PluginServiceError::Unavailable(plugin_id));
+        }
+        self.supervisor
+            .proxy_webhook_http(
+                &plugin_id,
+                method,
+                sub_path,
+                query,
+                headers,
+                body,
+                max_response_bytes,
+                timeout,
+            )
+            .await
+            .map_err(PluginServiceError::Runtime)
+    }
+
+    async fn active_quota_charge_plugin_id(&self) -> Result<Option<String>, PluginServiceError> {
+        let catalog = self.catalog_snapshot().await;
+        let mut candidates: Vec<&str> = catalog
+            .plugins
+            .iter()
+            .filter(|plugin| is_quota_charge_hook_plugin(plugin))
+            .map(|plugin| plugin.manifest.id.as_str())
+            .collect();
+        candidates.sort_unstable();
+        for plugin_id in candidates {
+            if self.cached_installation_status(plugin_id).await? == Some(true) {
+                return Ok(Some(plugin_id.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns true when at least one `quota.charge_hook` plugin is currently installed & enabled.
+    pub async fn has_active_quota_charge_plugin(&self) -> bool {
+        matches!(self.active_quota_charge_plugin_id().await, Ok(Some(_)))
+    }
+
+    /// Invokes `quota.reserve` on the active `quota.charge_hook` plugin, returning `Ok(None)` when
+    /// no quota charge plugin is installed and enabled.
+    pub async fn quota_reserve(
+        &self,
+        request: QuotaReserveRpcRequest,
+    ) -> Result<Option<QuotaReserveRpcResult>, PluginServiceError> {
+        let Some(plugin_id) = self.active_quota_charge_plugin_id().await? else {
+            return Ok(None);
+        };
+        let params =
+            serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?;
+        let value = self
+            .supervisor
+            .call(&plugin_id, QUOTA_RESERVE_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        let parsed: QuotaReserveRpcResult =
+            serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)?;
+        Ok(Some(parsed))
+    }
+
+    /// Invokes `quota.commit` on the active `quota.charge_hook` plugin, returning `Ok(None)` when
+    /// no quota charge plugin is installed and enabled.
+    pub async fn quota_commit(
+        &self,
+        request: QuotaCommitRpcRequest,
+    ) -> Result<Option<QuotaCommitRpcResult>, PluginServiceError> {
+        let Some(plugin_id) = self.active_quota_charge_plugin_id().await? else {
+            return Ok(None);
+        };
+        let params =
+            serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?;
+        let value = self
+            .supervisor
+            .call(&plugin_id, QUOTA_COMMIT_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        let parsed: QuotaCommitRpcResult =
+            serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)?;
+        Ok(Some(parsed))
+    }
+
+    /// Invokes `quota.refund` on the active `quota.charge_hook` plugin, returning `Ok(None)` when
+    /// no quota charge plugin is installed and enabled.
+    pub async fn quota_refund(
+        &self,
+        request: QuotaRefundRpcRequest,
+    ) -> Result<Option<QuotaRefundRpcResult>, PluginServiceError> {
+        let Some(plugin_id) = self.active_quota_charge_plugin_id().await? else {
+            return Ok(None);
+        };
+        let params =
+            serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?;
+        let value = self
+            .supervisor
+            .call(&plugin_id, QUOTA_REFUND_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        let parsed: QuotaRefundRpcResult =
+            serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)?;
+        Ok(Some(parsed))
+    }
+
+    /// Invokes `quota.balance` on the active `quota.charge_hook` plugin, returning `Ok(None)` when
+    /// no quota charge plugin is installed and enabled.
+    pub async fn quota_balance(
+        &self,
+        request: QuotaBalanceRpcRequest,
+    ) -> Result<Option<QuotaBalanceRpcResult>, PluginServiceError> {
+        let Some(plugin_id) = self.active_quota_charge_plugin_id().await? else {
+            return Ok(None);
+        };
+        let params =
+            serde_json::to_value(request).map_err(|_| PluginServiceError::InvalidResponse)?;
+        let value = self
+            .supervisor
+            .call(&plugin_id, QUOTA_BALANCE_METHOD, params)
+            .await
+            .map_err(PluginServiceError::Runtime)?;
+        let parsed: QuotaBalanceRpcResult =
+            serde_json::from_value(value).map_err(|_| PluginServiceError::InvalidResponse)?;
+        Ok(Some(parsed))
     }
 
     pub(crate) fn set_hexgate(

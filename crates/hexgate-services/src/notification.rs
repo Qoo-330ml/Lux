@@ -1898,7 +1898,7 @@ pub fn extract_serverchan3_uid(send_key: &str) -> Option<String> {
 /// Map any Hexgate notification category or event name to Go's canonical notification event keys
 /// (`playback`, `strm`, `organizer`, `upload`, `resource_subscriber`, `account`, `emby`, `system`).
 ///
-/// Ensures domain events such as `media_arrival`, `115`, `pt`, `subscription`, `payment`,
+/// Ensures domain events such as `media_arrival`, `115`, `pt`, `subscription`,
 /// `playback.start`, and `library.new` are properly matched against `Notification.Events`
 /// instead of being silently dropped.
 pub fn canonical_notification_event(raw: &str) -> String {
@@ -1936,9 +1936,9 @@ pub fn canonical_notification_event(raw: &str) -> String {
         "playback" | "ban" | "risk" | "monitor" | "emby_monitor" | "emby_risk" => {
             "playback".to_owned()
         }
-        // System / payment / economy / hexpool / infra / Lux background jobs
-        "system" | "payment" | "payment_anomaly" | "economy" | "hexpool" | "backup" | "config"
-        | "license" | "server" | "storage" | "filemanager" | "job_failed" => "system".to_owned(),
+        // System / hexpool / infra / Lux background jobs
+        "system" | "hexpool" | "backup" | "config" | "license" | "server" | "storage"
+        | "filemanager" | "job_failed" => "system".to_owned(),
         _ => {
             if lower.starts_with("playback.")
                 || lower.starts_with("playback_")
@@ -1977,12 +1977,7 @@ pub fn canonical_notification_event(raw: &str) -> String {
                 || lower.starts_with("item.")
             {
                 "emby".to_owned()
-            } else if lower.starts_with("system.")
-                || lower.starts_with("payment.")
-                || lower.starts_with("payment_")
-                || lower.starts_with("economy.")
-                || lower.starts_with("hexpool.")
-            {
+            } else if lower.starts_with("system.") || lower.starts_with("hexpool.") {
                 "system".to_owned()
             } else {
                 lower
@@ -2513,11 +2508,8 @@ mod tests {
             canonical_notification_event("risk_concurrent_stream"),
             "playback"
         );
-        assert_eq!(canonical_notification_event("payment_anomaly"), "system");
-        assert_eq!(
-            canonical_notification_event("payment_grant_failed"),
-            "system"
-        );
+        assert_eq!(canonical_notification_event("job_failed"), "system");
+        assert_eq!(canonical_notification_event("hexpool.offline"), "system");
 
         let cfg = GoNotificationConfig {
             events: vec!["playback".into(), "system".into()],
@@ -2525,8 +2517,8 @@ mod tests {
         };
         assert!(is_notification_event_enabled(&cfg, "emby_risk"));
         assert!(is_notification_event_enabled(&cfg, "risk_ban"));
-        assert!(is_notification_event_enabled(&cfg, "payment_anomaly"));
-        assert!(is_notification_event_enabled(&cfg, "payment_late"));
+        assert!(is_notification_event_enabled(&cfg, "job_failed"));
+        assert!(is_notification_event_enabled(&cfg, "system.alert"));
 
         let svc = NotificationService::new();
         assert!(!svc.should_suppress("", 60));

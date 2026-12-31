@@ -882,7 +882,6 @@ fn is_reserved_pref_key(key: &str) -> bool {
             "shortcut_token"
                 | "jwt_secret"
                 | "strm_sign_secret"
-                | "payment_secret"
                 | "webhook_api_key"
                 | "cookie_sync_token"
                 | "pt_extension_token"
@@ -2573,18 +2572,9 @@ async fn update_config(
                 .map(str::to_owned)
         });
 
-    let (is_wrapped, payload_has_payment) = match raw.get("data") {
-        Some(inner) if inner.is_object() => (
-            true,
-            inner
-                .as_object()
-                .is_some_and(|obj| obj.contains_key("payment")),
-        ),
-        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => (
-            false,
-            raw.as_object()
-                .is_some_and(|obj| obj.contains_key("payment")),
-        ),
+    let is_wrapped = match raw.get("data") {
+        Some(inner) if inner.is_object() => true,
+        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => false,
         _ => {
             return api_err(
                 StatusCode::BAD_REQUEST,
@@ -2683,15 +2673,9 @@ async fn update_config(
         }
     }
 
-    // Go `internal/server/config.go` parity: payment settings are managed via `/api/admin/pay/settings`.
-    // Never let a general `PUT /api/config` wipe `payment.xorpay.app_secret` when omitted or empty.
-    if !payload_has_payment {
-        next.payment = existing.payment.clone();
-    } else if next.payment.xorpay.app_secret.trim().is_empty()
-        && !existing.payment.xorpay.app_secret.trim().is_empty()
-    {
-        next.payment.xorpay.app_secret = existing.payment.xorpay.app_secret.clone();
-    }
+    // Never allow a general `PUT /api/config` payload to re-inject legacy payment YAML keys.
+    next.extra.remove("payment");
+    next.system.extra.remove("payment_secret");
 
     // Go `internal/server/config.go` parity: lock HexPool sharing scope to STRM tasks & inbox,
     // preserve server-assigned node identity (`node_id` / `approval_status`) when omitted from
@@ -6930,7 +6914,7 @@ mod tests {
             let mut cfg = state.config_snapshot();
             cfg.emby.url = "http://127.0.0.1:8096".into();
             cfg.emby.api_key = "emby-real-secret".into();
-            cfg.system.payment_secret = "pay-real-secret".into();
+            cfg.system.shortcut_token = "shortcut-real-secret".into();
             cfg.cookies.main_cookies = vec![CookieAccount {
                 name: "main1".into(),
                 cookie: "UID=123456_A1_abc; CID=cid1; SEID=seid1".into(),
@@ -6970,12 +6954,12 @@ mod tests {
             "https://api.day.app/my-bark-key"
         );
         assert_eq!(
-            got["data"]["system"]["payment_secret"],
+            got["data"]["system"]["shortcut_token"],
             MASKED_SECRET_SENTINEL
         );
         assert_eq!(got["data"]["emby"]["api_key"], MASKED_SECRET_SENTINEL);
 
-        // 2. PUT /api/config: keep payment_secret masked, explicitly clear emby.api_key & emby.url
+        // 2. PUT /api/config: keep shortcut_token masked, explicitly clear emby.api_key & emby.url
         got["data"]["emby"]["api_key"] = json!("");
         got["data"]["emby"]["url"] = json!("");
         got["data"]["system"]["host"] = json!("http://192.168.1.99:2083");
@@ -6992,7 +6976,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
 
         let saved = state.config_snapshot();
-        assert_eq!(saved.system.payment_secret, "pay-real-secret");
+        assert_eq!(saved.system.shortcut_token, "shortcut-real-secret");
         assert_eq!(saved.emby.api_key, "");
         assert_eq!(saved.emby.url, "");
         assert_eq!(saved.system.host, "http://192.168.1.99:2083");
@@ -7199,7 +7183,7 @@ mod tests {
             "__scheduler_meta__",
             "__internal_flag",
             "jwt_secret",
-            "payment_secret",
+            "webhook_api_key",
             "cookie_sync_token",
         ] {
             let (st, _, _) = send_req(
@@ -8211,9 +8195,17 @@ mod tests {
             "expected exactly 2 replies (1 status + 1 click help, dedupe & allowlist suppressed others), got {replies:?}"
         );
         assert!(replies.iter().all(|r| r["touser"] == "alice"));
-        let contents: Vec<&str> = replies
+        let contents: Vec<String> = replies
             .iter()
-            .filter_map(|r| r["text"]["content"].as_str())
+            .filter_map(|r| {
+                if let Some(s) = r["text"]["content"].as_str() {
+                    return Some(s.to_owned());
+                }
+                let article = r["news"]["articles"].get(0)?;
+                let title = article["title"].as_str().unwrap_or("");
+                let desc = article["description"].as_str().unwrap_or("");
+                Some(format!("{title}\n{desc}"))
+            })
             .collect();
         assert!(
             contents.iter().any(|c| c.contains("Native Axum")),
@@ -9598,7 +9590,7 @@ mod tests {
         all_app.to_user = "@all".into();
         let cfg_all = host_wecom_app_to_config(all_app);
         assert!(cfg_all.admin_users.is_empty());
-        assert!(cfg_all.extra.get("touser").is_none());
+        assert!(!cfg_all.extra.contains_key("touser"));
 
         let mut single_user_app = bridge.app.clone();
         single_user_app.admin_users.clear();

@@ -43,7 +43,8 @@ pub struct NewMediaRequestInput {
     pub source_channel: String,
     pub source_client: String,
     pub initial_status: String,
-    pub granules_charged: i64,
+    pub charge_receipt_id: String,
+    pub charge_status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +61,7 @@ pub struct WithdrawMediaRequestOutcome {
     pub request_id: i64,
     pub request_cancelled: bool,
     pub vote_removed: bool,
-    pub granules_to_refund: i64,
+    pub refund_receipt_id: Option<String>,
     pub status_after: String,
 }
 
@@ -163,16 +164,13 @@ impl Store {
         sqlx::query(
             r#"INSERT INTO media_request_group_policies
                (group_id, mode, max_pending_requests, max_requests_per_day,
-                max_requests_per_week, granules_cost_movie, granules_cost_series,
-                default_rule_set_id, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                max_requests_per_week, default_rule_set_id, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(group_id) DO UPDATE SET
                    mode = excluded.mode,
                    max_pending_requests = excluded.max_pending_requests,
                    max_requests_per_day = excluded.max_requests_per_day,
                    max_requests_per_week = excluded.max_requests_per_week,
-                   granules_cost_movie = excluded.granules_cost_movie,
-                   granules_cost_series = excluded.granules_cost_series,
                    default_rule_set_id = excluded.default_rule_set_id,
                    updated_at = excluded.updated_at"#,
         )
@@ -181,8 +179,6 @@ impl Store {
         .bind(normalized.max_pending_requests)
         .bind(normalized.max_requests_per_day)
         .bind(normalized.max_requests_per_week)
-        .bind(normalized.granules_cost_movie)
-        .bind(normalized.granules_cost_series)
         .bind(normalized.default_rule_set_id)
         .bind(&normalized.updated_at)
         .execute(self.pool())
@@ -709,8 +705,8 @@ impl Store {
             sqlx::query(
                 r#"INSERT INTO media_request_votes
                    (request_id, lux_user_id, lux_username, requested_seasons_json,
-                    source_channel, source_client, granules_charged, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)"#,
+                    source_channel, source_client, charge_receipt_id, charge_status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
             )
             .bind(request_id)
             .bind(input.lux_user_id.trim())
@@ -718,7 +714,8 @@ impl Store {
             .bind(&seasons_json)
             .bind(input.source_channel.trim())
             .bind(input.source_client.trim())
-            .bind(input.granules_charged.max(0))
+            .bind(input.charge_receipt_id.trim())
+            .bind(input.charge_status.trim())
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -807,11 +804,15 @@ impl Store {
             return Ok(None);
         };
 
-        // Only refund granules if the request has not yet started subscribing/downloading.
-        let granules_to_refund = if req.status == "pending" && vote.granules_refunded == 0 {
-            vote.granules_charged.max(0)
+        // Only refund reserved external quota if the request has not yet started subscribing.
+        let refund_receipt_id = if req.status == "pending"
+            && !vote.charge_receipt_id.trim().is_empty()
+            && vote.charge_status != "refunded"
+            && vote.charge_status != "committed"
+        {
+            Some(vote.charge_receipt_id.clone())
         } else {
-            0
+            None
         };
 
         sqlx::query("DELETE FROM media_request_votes WHERE id = ?")
@@ -856,7 +857,7 @@ impl Store {
             request_id: req.id,
             request_cancelled,
             vote_removed: true,
-            granules_to_refund,
+            refund_receipt_id,
             status_after,
         }))
     }
@@ -945,7 +946,7 @@ impl Store {
         .map_err(db_err)?;
 
         sqlx::query(
-            "UPDATE media_request_votes SET granules_refunded = 1 WHERE request_id = ? AND granules_charged > 0",
+            "UPDATE media_request_votes SET charge_status = 'refunded' WHERE request_id = ? AND charge_receipt_id <> ''",
         )
         .bind(request_id)
         .execute(&mut *tx)
@@ -960,6 +961,17 @@ impl Store {
                 .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(Some((updated, votes)))
+    }
+
+    pub async fn mark_media_request_votes_committed(&self, request_id: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE media_request_votes SET charge_status = 'committed' WHERE request_id = ? AND charge_receipt_id <> '' AND charge_status = 'reserved'",
+        )
+        .bind(request_id)
+        .execute(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn mark_media_request_fulfilled(
@@ -1120,7 +1132,8 @@ mod tests {
                 source_channel: "emby_favorite".into(),
                 source_client: "Yamby".into(),
                 initial_status: "pending".into(),
-                granules_charged: 10,
+                charge_receipt_id: "rcpt-u1".into(),
+                charge_status: "reserved".into(),
             })
             .await
             .unwrap();
@@ -1144,7 +1157,8 @@ mod tests {
                 source_channel: "emby_favorite".into(),
                 source_client: "Infuse".into(),
                 initial_status: "pending".into(),
-                granules_charged: 10,
+                charge_receipt_id: "rcpt-u2".into(),
+                charge_status: "reserved".into(),
             })
             .await
             .unwrap();
@@ -1158,14 +1172,14 @@ mod tests {
             vec![1, 2]
         );
 
-        // User u2 withdraws -> request stays pending with count 1 and refunds u2's granules.
+        // User u2 withdraws -> request stays pending with count 1 and returns u2's receipt for refund.
         let w2 = store
             .withdraw_user_media_request_vote("tv", 89275, "u2")
             .await
             .unwrap()
             .unwrap();
         assert!(!w2.request_cancelled);
-        assert_eq!(w2.granules_to_refund, 10);
+        assert_eq!(w2.refund_receipt_id.as_deref(), Some("rcpt-u2"));
 
         // Mark subscribed, then u1 withdraws -> subscription must NOT be cancelled!
         store
@@ -1179,7 +1193,7 @@ mod tests {
             .unwrap();
         assert!(!w1.request_cancelled);
         assert_eq!(w1.status_after, "subscribed");
-        assert_eq!(w1.granules_to_refund, 0);
+        assert!(w1.refund_receipt_id.is_none());
 
         // Mark fulfilled.
         let fulfilled = store

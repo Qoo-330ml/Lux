@@ -5974,9 +5974,6 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
             "banned": is_banned,
             "ban_reason": ban_reason,
             "ban_message": ban_message,
-            "granules": 0,
-            "invite_quota": 0,
-            "checkin_streak": 0,
         });
         ordered_ids.push(uid.clone());
         merged_by_id.insert(uid, val);
@@ -7237,7 +7234,6 @@ async fn release_claimed_invite_slot(state: &AppState, code: &str) {
 ///   WHERE code = ? AND is_active = 1 AND (max_uses <= 0 OR used_count < max_uses)`) BEFORE
 ///   remote Emby provisioning so concurrent registrations can NEVER exceed `max_uses`, and
 ///   release the slot + roll back the remote Emby user if any provisioning step fails!
-/// - Persist PBKDF2 password hash in `emby_user_accounts.portal_pass_hash`!
 async fn register_public_invite(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
@@ -7329,35 +7325,6 @@ async fn register_public_invite(
         }
     };
     if local_dup.is_some() {
-        return api_err(StatusCode::CONFLICT, "该用户名已被占用，请更换用户名");
-    }
-
-    // P0-7: Reject usernames reserved by active unpaid or in-flight granting `plan_new` orders.
-    let now_check_iso = Utc::now().to_rfc3339();
-    let inflight_plan_new: Option<(i64,)> = match sqlx::query_as(
-        r#"SELECT 1 FROM payment_orders
-           WHERE LOWER(product_type) IN ('plan_new', 'new')
-             AND LOWER(TRIM(emby_user_name)) = LOWER(?)
-             AND (
-                 (pay_status = 'unpaid' AND (expires_at = '' OR expires_at > ?))
-                 OR (pay_status = 'paid' AND grant_status IN ('none', 'pending'))
-             )
-           LIMIT 1"#,
-    )
-    .bind(username)
-    .bind(&now_check_iso)
-    .fetch_optional(state.store.pool())
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            return api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("检查在途开号订单失败: {e}"),
-            );
-        }
-    };
-    if inflight_plan_new.is_some() {
         return api_err(StatusCode::CONFLICT, "该用户名已被占用，请更换用户名");
     }
 
@@ -7568,16 +7535,6 @@ async fn register_public_invite(
         }
         release_claimed_invite_slot(&state, &inv.code).await;
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
-
-    // Persist PBKDF2 password hash into `emby_user_accounts.portal_pass_hash` for `/my` portal login
-    if let Err(e) = state
-        .services
-        .economy
-        .set_portal_password(&emby_user_id, password)
-        .await
-    {
-        warn!(user_id = %emby_user_id, error = %e, "failed to persist portal_pass_hash");
     }
 
     state.emit_system_log(
@@ -9339,18 +9296,16 @@ mod tests {
         )
         .await;
         let gid2 = grp2["id"].as_str().unwrap().to_owned();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-ok", "OkUser")
+        for (uid, uname) in [("u-ok", "OkUser"), ("u-fail", "FailUser")] {
+            sqlx::query(
+                "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, created_at, updated_at) VALUES (?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(uid)
+            .bind(uname)
+            .execute(state.store.pool())
             .await
             .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-fail", "FailUser")
-            .await
-            .unwrap();
+        }
         state
             .services
             .monitor
@@ -9894,37 +9849,7 @@ mod tests {
             );
         }
 
-        // 2. Active unpaid `plan_new` order reserving username "pending_buyer" -> 409 Conflict
-        let future_exp = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
-        let now_iso = Utc::now().to_rfc3339();
-        sqlx::query(
-            r#"INSERT INTO payment_orders
-               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
-                original_amount_cents, points_used, points_discount_cents, amount_cents,
-                currency, provider, pay_type, pay_status, grant_status, query_token_hash,
-                expires_at, created_at, updated_at)
-               VALUES ('ord-inflight-1', 'p1', 'New Plan', 'plan_new', '', 'pending_buyer',
-                       1500, 0, 0, 1500, 'CNY', 'epay', 'alipay', 'unpaid', 'none', 'qth-inflight-1',
-                       ?, ?, ?)"#,
-        )
-        .bind(&future_exp)
-        .bind(&now_iso)
-        .bind(&now_iso)
-        .execute(state.store.pool())
-        .await
-        .unwrap();
-
-        let (st_inflight, _) = send_json(
-            &app,
-            "POST",
-            &format!("/api/public/emby-invites/{raw_token}/register"),
-            None,
-            Some(json!({ "username": "Pending_Buyer", "password": "Password123!" })),
-        )
-        .await;
-        assert_eq!(st_inflight, StatusCode::CONFLICT);
-
-        // 3. When Emby `list_users()` fails -> MUST return 502 Bad Gateway (never silently allow!)
+        // 2. When Emby `list_users()` fails -> MUST return 502 Bad Gateway (never silently allow!)
         fail_list_users.store(true, Ordering::SeqCst);
         let (st_502, _) = send_json(
             &app,
@@ -11770,24 +11695,20 @@ mod tests {
         .await;
         let gid = grp["id"].as_str().unwrap().to_owned();
 
-        state
-            .services
-            .economy
-            .ensure_user_account("u-w24-new", "Alice")
+        for (uid, uname) in [
+            ("u-w24-new", "Alice"),
+            ("u-w24-grace", "Bob"),
+            ("u-w24-outside", "Carol"),
+        ] {
+            sqlx::query(
+                "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, created_at, updated_at) VALUES (?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            )
+            .bind(uid)
+            .bind(uname)
+            .execute(state.store.pool())
             .await
             .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-w24-grace", "Bob")
-            .await
-            .unwrap();
-        state
-            .services
-            .economy
-            .ensure_user_account("u-w24-outside", "Carol")
-            .await
-            .unwrap();
+        }
         state
             .services
             .monitor

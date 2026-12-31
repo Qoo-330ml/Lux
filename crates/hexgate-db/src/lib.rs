@@ -733,7 +733,7 @@ impl LogBatcher {
 /// Columns that legitimately allow `NULL` in Go/Rust business semantics and must NEVER
 /// be forcibly overwritten with `''` or `0` during legacy NULL scrubbing.
 /// Strictly `(table_name, col_name)`-aware so `NOT NULL` columns with shared names
-/// (e.g. `expires_at` in `payment_orders` / `emby_invites` / `ip_location_cache`,
+/// (e.g. `expires_at` in `emby_invites` / `ip_location_cache`,
 /// `purge_after` in `pending_deletions`, `next_retry_at` in `segment_backfill_queue`,
 /// `cooldown_until` in `log_anomaly_throttle`) are ALWAYS scrubbed during migration.
 fn is_nullable_business_column(table: &str, col: &str) -> bool {
@@ -792,7 +792,6 @@ fn is_nullable_business_column(table: &str, col: &str) -> bool {
             | ("emby_shadow_sync_state", "last_synced")
             | ("emby_playback_sessions", "ended_at")
             | ("emby_user_accounts", "expires_at")
-            | ("emby_user_accounts", "grace_started_at")
             | ("emby_user_accounts", "bound_at")
             | ("emby_user_accounts", "last_login_at")
             | ("emby_user_ban_states", "cleared_at")
@@ -804,14 +803,12 @@ fn is_nullable_business_column(table: &str, col: &str) -> bool {
             | ("ip_location_cache", "latitude")
             | ("ip_location_cache", "longitude")
             | ("ip_location_cache", "uploaded_at")
-            // Economy, payments, points shop & coupons
-            | ("payment_products", "deleted_at")
-            | ("payment_orders", "paid_at")
-            | ("payment_orders", "granted_at")
-            | ("points_shop_items", "deleted_at")
-            | ("points_redeem_orders", "expires_at")
-            | ("points_redeem_orders", "reverted_at")
-            | ("points_coupons", "expires_at")
+            // Media requests (ADR-058)
+            | ("media_requests", "subscription_id")
+            | ("media_requests", "reviewed_at")
+            | ("media_requests", "fulfilled_at")
+            | ("media_request_votes", "notified_fulfilled_at")
+            | ("media_request_group_policies", "default_rule_set_id")
     )
 }
 
@@ -1963,38 +1960,7 @@ impl Database {
             ),
             (
                 "emby_user_accounts",
-                "granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "emby_user_accounts",
-                "invite_quota",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "emby_user_accounts",
                 "inviter_emby_user_id",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "emby_user_accounts",
-                "last_checkin_date",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "emby_user_accounts",
-                "checkin_streak",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "emby_user_accounts",
-                "grace_deducted_days",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("emby_user_accounts", "grace_started_at", "TEXT"),
-            (
-                "emby_user_accounts",
-                "portal_pass_hash",
                 "TEXT NOT NULL DEFAULT ''",
             ),
             ("emby_user_accounts", "cookie", "TEXT NOT NULL DEFAULT ''"),
@@ -2055,262 +2021,19 @@ impl Database {
                 "invitee_emby_user_name",
                 "TEXT NOT NULL DEFAULT ''",
             ),
-            (
-                "emby_invites",
-                "cost_granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
             ("emby_invites", "note", "TEXT NOT NULL DEFAULT ''"),
             ("emby_invites", "is_active", "INTEGER NOT NULL DEFAULT 1"),
             ("emby_invites", "created_by", "TEXT NOT NULL DEFAULT ''"),
             ("emby_invites", "used_at", "TEXT"),
-            // wallet_transactions
+            // media_request_votes (ADR-059 pluggable quota charge receipts)
             (
-                "wallet_transactions",
-                "emby_user_name",
+                "media_request_votes",
+                "charge_receipt_id",
                 "TEXT NOT NULL DEFAULT ''",
             ),
             (
-                "wallet_transactions",
-                "related_type",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "wallet_transactions",
-                "related_id",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "wallet_transactions",
-                "related_order_id",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "wallet_transactions",
-                "idempotency_key",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            ("wallet_transactions", "note", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "wallet_transactions",
-                "operator",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            // payment_products & payment_orders
-            (
-                "payment_products",
-                "currency",
-                "TEXT NOT NULL DEFAULT 'CNY'",
-            ),
-            (
-                "payment_products",
-                "duration_days",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("payment_products", "group_id", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "payment_products",
-                "library_scope",
-                "TEXT NOT NULL DEFAULT 'all'",
-            ),
-            (
-                "payment_products",
-                "allowed_library_ids_json",
-                "TEXT NOT NULL DEFAULT '[]'",
-            ),
-            ("payment_products", "badge", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "payment_products",
-                "features_json",
-                "TEXT NOT NULL DEFAULT '[]'",
-            ),
-            ("payment_products", "stock", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_products", "reserved", "INTEGER NOT NULL DEFAULT 0"),
-            ("payment_products", "sold", "INTEGER NOT NULL DEFAULT 0"),
-            (
-                "payment_products",
-                "per_user_limit",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("payment_products", "deleted_at", "TEXT"),
-            (
-                "payment_orders",
-                "entitlement_snapshot_json",
-                "TEXT NOT NULL DEFAULT '{}'",
-            ),
-            (
-                "payment_orders",
-                "original_amount_cents",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "points_used",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "points_discount_cents",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "cashback_granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "points_held",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "refunded_cents",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("payment_orders", "currency", "TEXT NOT NULL DEFAULT 'CNY'"),
-            (
-                "payment_orders",
-                "provider_order_id",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            ("payment_orders", "pay_url", "TEXT NOT NULL DEFAULT ''"),
-            ("payment_orders", "qr_code", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "payment_orders",
-                "grant_status",
-                "TEXT NOT NULL DEFAULT 'none'",
-            ),
-            (
-                "payment_orders",
-                "grant_attempts",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "grant_result_json",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            ("payment_orders", "last_error", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "payment_orders",
-                "provisioning_payload_enc",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            ("payment_orders", "client_ip", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "payment_orders",
-                "verify_source",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "payment_orders",
-                "late_payment",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "payment_orders",
-                "stock_reserved",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("payment_orders", "paid_at", "TEXT"),
-            ("payment_orders", "granted_at", "TEXT"),
-            // points_shop_items, points_coupons, points_redeem_orders
-            (
-                "points_shop_items",
-                "duration_days",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "points_shop_items",
-                "ip_delta",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("points_shop_items", "group_id", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "points_shop_items",
-                "valid_days",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("points_shop_items", "stock", "INTEGER NOT NULL DEFAULT 0"),
-            ("points_shop_items", "sold", "INTEGER NOT NULL DEFAULT 0"),
-            (
-                "points_shop_items",
-                "per_user_limit",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("points_shop_items", "badge", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "points_shop_items",
-                "features_json",
-                "TEXT NOT NULL DEFAULT '[]'",
-            ),
-            ("points_shop_items", "deleted_at", "TEXT"),
-            (
-                "points_coupons",
-                "creator_type",
-                "TEXT NOT NULL DEFAULT 'admin'",
-            ),
-            (
-                "points_coupons",
-                "creator_emby_user_id",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            ("points_coupons", "creator_name", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "points_coupons",
-                "split_mode",
-                "TEXT NOT NULL DEFAULT 'fixed'",
-            ),
-            (
-                "points_coupons",
-                "total_granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "points_coupons",
-                "remaining_granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "points_coupons",
-                "fee_granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "points_coupons",
-                "per_claim_granules",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("points_coupons", "max_claims", "INTEGER NOT NULL DEFAULT 1"),
-            (
-                "points_coupons",
-                "claimed_count",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("points_coupons", "expires_at", "TEXT"),
-            ("points_coupons", "enabled", "INTEGER NOT NULL DEFAULT 1"),
-            ("points_coupons", "note", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "points_redeem_orders",
-                "emby_user_name",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "points_redeem_orders",
-                "result_summary",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "points_redeem_orders",
-                "result_json",
-                "TEXT NOT NULL DEFAULT '{}'",
-            ),
-            ("points_redeem_orders", "expires_at", "TEXT"),
-            ("points_redeem_orders", "reverted_at", "TEXT"),
-            (
-                "points_redeem_orders",
-                "revert_payload_json",
+                "media_request_votes",
+                "charge_status",
                 "TEXT NOT NULL DEFAULT ''",
             ),
             // ip_location_cache & system_logs
@@ -2458,7 +2181,6 @@ impl Database {
                 "emby_user_accounts",
                 &[
                     "expires_at",
-                    "grace_started_at",
                     "bound_at",
                     "last_login_at",
                     "created_at",
@@ -2468,24 +2190,6 @@ impl Database {
             ("emby_user_ban_states", &["cleared_at", "updated_at"]),
             ("playback_stat_dedupes", &["expires_at"]),
             ("download_episode_claims", &["expires_at"]),
-            ("points_coupons", &["expires_at"]),
-            (
-                "points_redeem_orders",
-                &["expires_at", "reverted_at", "created_at"],
-            ),
-            (
-                "payment_orders",
-                &[
-                    "expires_at",
-                    "paid_at",
-                    "granted_at",
-                    "created_at",
-                    "updated_at",
-                ],
-            ),
-            ("payment_events", &["created_at"]),
-            ("payment_refunds", &["created_at", "updated_at"]),
-            ("wallet_transactions", &["created_at"]),
             ("ip_location_cache", &["expires_at", "uploaded_at"]),
             ("media_items", &["metadata_refreshed_at", "next_refresh_at"]),
             ("subscriptions", &["last_activity_at"]),
@@ -3558,7 +3262,6 @@ mod tests {
             "nullable expires_at must remain NULL"
         );
         assert_eq!(user.emby_user_name, "");
-        assert_eq!(user.granules, 0);
         assert!(!user.created_at.is_empty());
 
         let pub_row: HexPoolPublishedFileRow =
@@ -4297,22 +4000,6 @@ mod tests {
         assert!(!d2.allow);
         assert_eq!(d2.suppressed_before, 1);
 
-        // Payment events
-        store
-            .insert_payment_event(&PaymentEventRow {
-                order_id: "ORD-1".into(),
-                event_type: "created".into(),
-                actor: "system".into(),
-                message: "order created".into(),
-                payload_json: r#"{"amount":100}"#.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let pevs = store.list_payment_events_by_order("ORD-1").await.unwrap();
-        assert_eq!(pevs.len(), 1);
-        assert_eq!(pevs[0].event_type, "created");
-
         // Remote file cache replace_children + list_children + delete_by_file_ids
         store
             .replace_remote_file_children(
@@ -5007,11 +4694,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            sqlx::query("CREATE TABLE payment_orders (order_id TEXT PRIMARY KEY, product_id TEXT, product_name TEXT, product_type TEXT, original_amount_cents INTEGER, amount_cents INTEGER, provider TEXT, pay_type TEXT, query_token_hash TEXT UNIQUE, expires_at TEXT, paid_at TEXT)")
-                .execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO payment_orders (order_id, product_id, product_name, product_type, original_amount_cents, amount_cents, provider, pay_type, query_token_hash, expires_at, paid_at) VALUES ('ord-1','p1','VIP','vip',100,100,'epay','alipay','tok1',NULL,NULL)")
-                .execute(&pool).await.unwrap();
-
             sqlx::query("CREATE TABLE emby_invites (code TEXT PRIMARY KEY, expires_at TEXT, account_expiry_date TEXT, used_at TEXT)")
                 .execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO emby_invites (code, expires_at, account_expiry_date, used_at) VALUES ('INV1', NULL, NULL, NULL)")
@@ -5054,26 +4736,12 @@ mod tests {
             .await
             .unwrap();
 
-            sqlx::query("CREATE TABLE points_coupons (id TEXT PRIMARY KEY, code TEXT UNIQUE, title TEXT, total_granules INTEGER, remaining_granules INTEGER, max_claims INTEGER, expires_at TEXT)")
-                .execute(&pool).await.unwrap();
-            sqlx::query("INSERT INTO points_coupons (id, code, title, total_granules, remaining_granules, max_claims, expires_at) VALUES ('c1','CODE1','Gift',100,100,1,NULL)")
-                .execute(&pool).await.unwrap();
-
             pool.close().await;
         }
 
         let db = Database::connect(&db_path).await.unwrap();
 
         // NOT NULL columns MUST be scrubbed (no UnexpectedNullError when reading as String!)
-        let (ord_exp, ord_paid): (String, Option<String>) = sqlx::query_as(
-            "SELECT expires_at, paid_at FROM payment_orders WHERE order_id = 'ord-1'",
-        )
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(ord_exp, "");
-        assert!(ord_paid.is_none());
-
         let (inv_exp, inv_acct_exp, inv_used): (String, Option<String>, Option<String>) =
             sqlx::query_as("SELECT expires_at, account_expiry_date, used_at FROM emby_invites WHERE code = 'INV1'")
                 .fetch_one(db.pool()).await.unwrap();
@@ -5122,13 +4790,38 @@ mod tests {
                 .await
                 .unwrap();
         assert!(user_exp.is_none());
+    }
 
-        let (coupon_exp,): (Option<String>,) =
-            sqlx::query_as("SELECT expires_at FROM points_coupons WHERE id = 'c1'")
-                .fetch_one(db.pool())
+    #[tokio::test]
+    async fn fresh_database_contains_zero_payment_or_economy_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&dir.path().join("fresh_zero_payment.db"))
+            .await
+            .unwrap();
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(db.pool())
                 .await
                 .unwrap();
-        assert!(coupon_exp.is_none());
+        let names: Vec<String> = rows.into_iter().map(|(n,)| n).collect();
+        for forbidden in [
+            "payment_products",
+            "payment_orders",
+            "payment_events",
+            "payment_refunds",
+            "wallet_transactions",
+            "checkin_records",
+            "economy_settings",
+            "points_shop_items",
+            "points_redeem_orders",
+            "points_coupons",
+            "points_coupon_claims",
+        ] {
+            assert!(
+                !names.iter().any(|n| n == forbidden),
+                "fresh DB must not create decoupled payment/economy table {forbidden}"
+            );
+        }
     }
 
     #[test]
@@ -6561,7 +6254,7 @@ mod tests {
         let db_path = dir.path().join("ts_formats.db");
 
         // Initialize full schema first, then inject legacy space-formatted timestamps across both
-        // INTEGER PRIMARY KEY (`resource_candidates`) and TEXT PRIMARY KEY (`payment_orders`,
+        // INTEGER PRIMARY KEY (`resource_candidates`) and TEXT PRIMARY KEY (`emby_invites`,
         // `emby_user_accounts`) tables, and re-run `Database::connect`.
         {
             let db = Database::connect(&db_path).await.unwrap();
@@ -6637,9 +6330,9 @@ mod tests {
                 .unwrap();
             }
 
-            // TEXT PRIMARY KEY table (`payment_orders`) with both SQL fast-path & Rust fallback rows.
+            // TEXT PRIMARY KEY table (`emby_invites`) with both SQL fast-path & Rust fallback rows.
             sqlx::query(
-                "INSERT INTO payment_orders (order_id, product_id, product_name, product_type, emby_user_id, original_amount_cents, amount_cents, provider, pay_type, pay_status, query_token_hash, expires_at, paid_at, created_at, updated_at) VALUES ('ord-1', 'p1', 'VIP', 'renew', 'u1', 100, 100, 'epay', 'alipay', 'paid', 'qtok-1', '2026-12-25 23:59:59+08:00', '2026-01-01 12:00:00.250 +0800 CST m=+0.1', '2026-12-20 07:45:13+00:00', '2026-12-20 07:45:13')",
+                "INSERT INTO emby_invites (code, expires_at, used_at, created_at, updated_at) VALUES ('INV-TS-1', '2026-12-25 23:59:59+08:00', '2026-01-01 12:00:00.250 +0800 CST m=+0.1', '2026-12-20 07:45:13+00:00', '2026-12-20 07:45:13')",
             )
             .execute(pool)
             .await
@@ -6727,17 +6420,17 @@ mod tests {
             assert_eq!(updated_at, "2026-12-20T07:45:13.999+00:00");
         }
 
-        let (ord_exp, ord_paid, ord_created, ord_updated): (String, Option<String>, String, String) =
+        let (inv_exp, inv_used, inv_created, inv_updated): (String, Option<String>, String, String) =
             sqlx::query_as(
-                "SELECT expires_at, paid_at, created_at, updated_at FROM payment_orders WHERE order_id = 'ord-1'",
+                "SELECT expires_at, used_at, created_at, updated_at FROM emby_invites WHERE code = 'INV-TS-1'",
             )
             .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(ord_exp, "2026-12-25T15:59:59+00:00");
-        assert_eq!(ord_paid.as_deref(), Some("2026-01-01T04:00:00.250+00:00"));
-        assert_eq!(ord_created, "2026-12-20T07:45:13+00:00");
-        assert_eq!(ord_updated, "2026-12-20T07:45:13+00:00");
+        assert_eq!(inv_exp, "2026-12-25T15:59:59+00:00");
+        assert_eq!(inv_used.as_deref(), Some("2026-01-01T04:00:00.250+00:00"));
+        assert_eq!(inv_created, "2026-12-20T07:45:13+00:00");
+        assert_eq!(inv_updated, "2026-12-20T07:45:13+00:00");
 
         let (u_exp, u_bound, u_created, u_updated): (Option<String>, Option<String>, String, String) =
             sqlx::query_as(

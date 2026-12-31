@@ -515,7 +515,7 @@ pub trait HostApiTokenBridge: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostNotificationEvent {
     /// Hexgate logical event name (`"strm"`, `"organizer"`, `"upload"`, `"subscription"`,
-    /// `"account"`, `"emby_risk"`, `"payment_anomaly"`, `"system"`, etc.).
+    /// `"account"`, `"emby_risk"`, `"system"`, etc.).
     pub source_event: String,
     pub title: String,
     pub content: String,
@@ -556,4 +556,39 @@ pub trait HostNotificationBridge: Send + Sync {
     async fn list_wecom_apps(&self) -> Result<Vec<HostWecomAppConfig>> {
         Ok(Vec::new())
     }
+}
+
+// =============================================================================
+// 9. Host Pluggable Quota Charge Hook Bridge (ADR-059 Primitive 4)
+// =============================================================================
+
+/// Result of reserving quota via an external `quota.charge_hook` plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostQuotaChargeReserveResult {
+    pub charged: bool,
+    pub receipt_id: String,
+    pub amount: i64,
+    pub balance_after: Option<i64>,
+    pub currency_label: Option<String>,
+}
+
+/// Optional host-managed quota billing bridge backed by an external plugin declaring
+/// `quota.charge_hook` (ADR-059). When no provider is enabled, `reserve` returns `Ok(None)`
+/// (fail-open / free). When a provider IS enabled, `reserve` fails closed on insufficient
+/// balance or provider failure.
+#[async_trait]
+pub trait HostQuotaChargeBridge: Send + Sync {
+    async fn is_enabled(&self) -> bool;
+
+    async fn reserve(
+        &self,
+        user_id: &str,
+        action: &str,
+        idempotency_key: &str,
+        metadata: serde_json::Value,
+    ) -> Result<Option<HostQuotaChargeReserveResult>>;
+
+    async fn commit(&self, receipt_id: &str, idempotency_key: &str) -> Result<()>;
+
+    async fn refund(&self, receipt_id: &str, idempotency_key: &str, reason: &str) -> Result<()>;
 }

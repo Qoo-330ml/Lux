@@ -25,36 +25,48 @@ use crate::{
             ALLOWED_SUBTITLE_FORMATS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
             HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD,
             HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD,
-            HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_PERMISSION_DENIED_CODE,
-            HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
-            HOST_PLAYBACK_USER_STATE_METHOD, HOST_QUOTA_EXCEEDED_CODE,
+            HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_NOTIFICATIONS_SEND_METHOD,
+            HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_MARK_PLAYED_METHOD,
+            HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
+            HOST_QUOTA_EXCEEDED_CODE, HOST_RUNTIME_PUBLIC_BASE_URL_METHOD,
             HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
             HOST_STRM_DELETE_METHOD, HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD,
-            HOST_TASK_REPORT_PROGRESS_METHOD, HostItemGetRequest, HostItemGetResult,
+            HOST_TASK_REPORT_PROGRESS_METHOD, HOST_USERS_CREATE_METHOD, HOST_USERS_GET_METHOD,
+            HOST_USERS_LIST_METHOD, HOST_USERS_RESOLVE_BY_USERNAME_METHOD,
+            HOST_USERS_SET_BAN_STATE_METHOD, HOST_USERS_SET_EXPIRATION_METHOD,
+            HOST_USERS_SET_GROUP_METHOD, HostItemGetRequest, HostItemGetResult,
             HostItemListRequest, HostItemListResult, HostItemSummary,
             HostItemUpsertChaptersRequest, HostItemUpsertChaptersResult,
             HostItemUpsertRatingsRequest, HostItemUpsertRatingsResult, HostKvDeleteRequest,
             HostKvDeleteResult, HostKvGetRequest, HostKvGetResult, HostKvListEntry,
             HostKvListRequest, HostKvListResult, HostKvSetRequest, HostKvSetResult,
             HostLibraryListResult, HostLibrarySummary, HostMetadataSearchItem,
-            HostMetadataSearchRequest, HostMetadataSearchResult, HostPlaybackMarkPlayedRequest,
+            HostMetadataSearchRequest, HostMetadataSearchResult, HostNotificationsSendRequest,
+            HostNotificationsSendResult, HostPlaybackMarkPlayedRequest,
             HostPlaybackUpdateProgressRequest, HostPlaybackUserStateEntry,
             HostPlaybackUserStateRequest, HostPlaybackUserStateResult, HostPlaybackWriteResult,
-            HostSidecarWriteDanmakuRequest, HostSidecarWriteDanmakuResult,
-            HostSidecarWriteSubtitleRequest, HostSidecarWriteSubtitleResult, HostStrmDeleteRequest,
-            HostStrmDeleteResult, HostStrmTriggerScanRequest, HostStrmTriggerScanResult,
-            HostStrmUpsertRequest, HostStrmUpsertResult, HostTaskReportProgressRequest,
-            HostTaskReportProgressResult, MAX_PLUGIN_KV_KEY_CHARS, MAX_PLUGIN_KV_TOTAL_BYTES,
-            MAX_PLUGIN_KV_VALUE_BYTES, MAX_PLUGIN_STRM_CONTENT_BYTES, MAX_PLUGIN_STRM_SCAN_PATHS,
-            MAX_SUBTITLE_BYTES, METADATA_SEARCH_CAPABILITY, PLUGIN_TYPE_METADATA, PluginRpcError,
+            HostRuntimePublicBaseUrlResult, HostSidecarWriteDanmakuRequest,
+            HostSidecarWriteDanmakuResult, HostSidecarWriteSubtitleRequest,
+            HostSidecarWriteSubtitleResult, HostStrmDeleteRequest, HostStrmDeleteResult,
+            HostStrmTriggerScanRequest, HostStrmTriggerScanResult, HostStrmUpsertRequest,
+            HostStrmUpsertResult, HostTaskReportProgressRequest, HostTaskReportProgressResult,
+            HostUserMutationResult, HostUserRecord, HostUsersCreateRequest, HostUsersGetRequest,
+            HostUsersListRequest, HostUsersListResult, HostUsersResolveByUsernameRequest,
+            HostUsersSetBanStateRequest, HostUsersSetExpirationRequest, HostUsersSetGroupRequest,
+            MAX_PLUGIN_KV_KEY_CHARS, MAX_PLUGIN_KV_TOTAL_BYTES, MAX_PLUGIN_KV_VALUE_BYTES,
+            MAX_PLUGIN_STRM_CONTENT_BYTES, MAX_PLUGIN_STRM_SCAN_PATHS, MAX_SUBTITLE_BYTES,
+            METADATA_SEARCH_CAPABILITY, PLUGIN_TYPE_METADATA, PluginRpcError,
             parse_plugin_strm_target, required_host_api_permission,
         },
         plugin_runtime::{HostPermissionsFuture, HostRpcFuture, HostRpcHandler, PluginCatalog},
         scanner::{IncrementalScanChange, ScanJobService},
         scraper::{ScraperItemType, ScraperSearchRequest, ScraperSearchResult},
         watch::ChangeKind,
+        webhooks::{WebhookEventType, WebhookService},
     },
+    auth::users::{UserRecord, UserStore, UserStoreError, UserUpdate},
     domain::ids::LibraryId,
+    security::KeyedRateLimiter,
     storage::{
         Database, NewDanmakuTrack, NewMediaChapterMarker, PluginKvSetOutcome, StoredLibraryRoot,
         StoredPluginHostItem,
@@ -82,6 +94,588 @@ pub(crate) trait HostMetadataSearcher: Send + Sync + 'static {
         &'a self,
         request: HostMetadataSearchRequest,
     ) -> HostMetadataSearchFuture<'a>;
+}
+
+pub(crate) type HostUserLookupFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<HostUserRecord>, PluginRpcError>> + Send + 'a>>;
+pub(crate) type HostUserListFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<HostUsersListResult, PluginRpcError>> + Send + 'a>>;
+pub(crate) type HostUserMutationFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<HostUserRecord, PluginRpcError>> + Send + 'a>>;
+
+/// Host-side bridge for controlled `host.users.*` plugin RPCs (ADR-059).
+///
+/// Implementations MUST forbid mutating administrator accounts (`is_admin == true`)
+/// and MUST never return password hashes, tokens, or secrets.
+pub(crate) trait HostUserLifecycleBridge: Send + Sync + 'static {
+    fn get_user<'a>(&'a self, user_id: String) -> HostUserLookupFuture<'a>;
+    fn resolve_by_username<'a>(&'a self, username: String) -> HostUserLookupFuture<'a>;
+    fn list_users<'a>(&'a self, request: HostUsersListRequest) -> HostUserListFuture<'a>;
+    fn create_user<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersCreateRequest,
+    ) -> HostUserMutationFuture<'a>;
+    fn set_expiration<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersSetExpirationRequest,
+    ) -> HostUserMutationFuture<'a>;
+    fn set_ban_state<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersSetBanStateRequest,
+    ) -> HostUserMutationFuture<'a>;
+    fn set_group<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersSetGroupRequest,
+    ) -> HostUserMutationFuture<'a>;
+}
+
+pub(crate) type HostNotificationSendFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<HostNotificationsSendResult, PluginRpcError>> + Send + 'a>>;
+
+/// Host-side bridge for `host.notifications.send` (ADR-059).
+pub(crate) trait HostNotificationDispatcher: Send + Sync + 'static {
+    fn send_notification<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostNotificationsSendRequest,
+    ) -> HostNotificationSendFuture<'a>;
+}
+
+pub(crate) type HostPublicBaseUrlFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, PluginRpcError>> + Send + 'a>>;
+
+/// Host-side bridge for `host.runtime.getPublicBaseUrl` (ADR-059).
+pub(crate) trait HostRuntimeConfigReader: Send + Sync + 'static {
+    fn public_base_url<'a>(&'a self) -> HostPublicBaseUrlFuture<'a>;
+}
+
+/// Concrete Lux bridge for `host.users.*`, backed by `UserStore` and optional embedded Hexgate
+/// account metadata (`expires_at`, `group_id`).
+pub(crate) struct LuxHostUserLifecycleBridge {
+    users: UserStore,
+    plugins: super::PluginService,
+}
+
+impl LuxHostUserLifecycleBridge {
+    pub(crate) fn new(users: UserStore, plugins: super::PluginService) -> Self {
+        Self { users, plugins }
+    }
+
+    async fn project_user(&self, user: UserRecord) -> HostUserRecord {
+        let user_id = user.id.to_string();
+        let (expires_at, group_id) = if let Some(hexgate) = self.plugins.hexgate() {
+            let monitor = &hexgate.state().services.monitor;
+            let expires_at = monitor
+                .get_user_by_id(&user_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| {
+                    if row.never_expires {
+                        None
+                    } else {
+                        row.expires_at
+                            .as_deref()
+                            .and_then(hexgate_db::parse_emby_account_expiry_end)
+                            .map(|dt| dt.timestamp())
+                    }
+                });
+            let group_id = monitor
+                .primary_group_id_for_user(&user_id)
+                .await
+                .ok()
+                .flatten();
+            (expires_at, group_id)
+        } else {
+            (None, None)
+        };
+        HostUserRecord {
+            id: user_id,
+            username: user.username_normalized,
+            display_name: user.display_name,
+            role: if user.is_admin {
+                "ADMIN".to_owned()
+            } else {
+                "USER".to_owned()
+            },
+            is_admin: user.is_admin,
+            is_disabled: user.is_disabled,
+            disabled_reason: (!user.disabled_reason.trim().is_empty())
+                .then_some(user.disabled_reason),
+            disabled_message: (!user.disabled_message.trim().is_empty())
+                .then_some(user.disabled_message),
+            disabled_at: user.disabled_at,
+            expires_at,
+            group_id,
+            created_at: None,
+        }
+    }
+
+    fn map_user_store_error(error: UserStoreError) -> PluginRpcError {
+        match error {
+            UserStoreError::InvalidUsername => rpc_error("INVALID_PARAMS", "invalid username"),
+            UserStoreError::InvalidEmail => rpc_error("INVALID_PARAMS", "invalid email"),
+            UserStoreError::InvalidUserId(_) => rpc_error("INVALID_PARAMS", "invalid userId"),
+            UserStoreError::Password(_) => {
+                rpc_error("INVALID_PARAMS", "password does not satisfy host policy")
+            }
+            UserStoreError::LastManager => rpc_error(
+                HOST_PERMISSION_DENIED_CODE,
+                "cannot disable or modify the last administrator",
+            ),
+            UserStoreError::Storage(crate::storage::StorageError::Conflict(_)) => {
+                rpc_error("USER_ALREADY_EXISTS", "username already exists")
+            }
+            _ => rpc_error("HOST_STORAGE_ERROR", "failed to access host user store"),
+        }
+    }
+}
+
+impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
+    fn get_user<'a>(&'a self, user_id: String) -> HostUserLookupFuture<'a> {
+        Box::pin(async move {
+            let user = self
+                .users
+                .find_by_id(&user_id)
+                .await
+                .map_err(Self::map_user_store_error)?;
+            match user {
+                Some(record) => Ok(Some(self.project_user(record).await)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn resolve_by_username<'a>(&'a self, username: String) -> HostUserLookupFuture<'a> {
+        Box::pin(async move {
+            let user = self
+                .users
+                .find_by_username(&username)
+                .await
+                .map_err(Self::map_user_store_error)?;
+            match user {
+                Some(record) => Ok(Some(self.project_user(record).await)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn list_users<'a>(&'a self, request: HostUsersListRequest) -> HostUserListFuture<'a> {
+        Box::pin(async move {
+            let mut all_users = self
+                .users
+                .list_users()
+                .await
+                .map_err(Self::map_user_store_error)?;
+            if let Some(search) = request.search.as_deref() {
+                let needle = search.trim().to_ascii_lowercase();
+                if !needle.is_empty() {
+                    all_users.retain(|user| {
+                        user.username_normalized
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                            || user.display_name.to_ascii_lowercase().contains(&needle)
+                    });
+                }
+            }
+            let total = u64::try_from(all_users.len()).unwrap_or(u64::MAX);
+            let limit = request.limit.unwrap_or(50).clamp(1, 200);
+            let offset = request.offset;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let page_records: Vec<UserRecord> = all_users
+                .into_iter()
+                .skip(start)
+                .take(limit as usize)
+                .collect();
+            let mut users = Vec::with_capacity(page_records.len());
+            for record in page_records {
+                users.push(self.project_user(record).await);
+            }
+            Ok(HostUsersListResult {
+                users,
+                total,
+                offset,
+                limit,
+            })
+        })
+    }
+
+    fn create_user<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersCreateRequest,
+    ) -> HostUserMutationFuture<'a> {
+        Box::pin(async move {
+            let display_name = request
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&request.username);
+            // Plugins are strictly forbidden from creating administrator accounts.
+            let created = self
+                .users
+                .create_user(&request.username, display_name, &request.password, false)
+                .await
+                .map_err(Self::map_user_store_error)?;
+            let user_id = created.id.to_string();
+            if let Some(hexgate) = self.plugins.hexgate() {
+                let monitor = &hexgate.state().services.monitor;
+                if request.expires_at.is_some() || request.group_id.is_some() {
+                    monitor
+                        .ensure_user_account_row(
+                            &user_id,
+                            &created.username_normalized,
+                            &created.display_name,
+                            !created.is_disabled,
+                        )
+                        .await
+                        .map_err(|_| {
+                            rpc_error(
+                                "HOST_STORAGE_ERROR",
+                                "failed to initialize user lifecycle record",
+                            )
+                        })?;
+                }
+                if let Some(ts) = request.expires_at {
+                    let iso = format_unix_timestamp_rfc3339(ts)?;
+                    monitor
+                        .set_user_expiry(&user_id, Some(&iso), false)
+                        .await
+                        .map_err(|_| {
+                            rpc_error("HOST_STORAGE_ERROR", "failed to set user expiration")
+                        })?;
+                }
+                if let Some(group_id) = request.group_id.as_deref() {
+                    monitor
+                        .set_user_primary_group(&user_id, Some(group_id))
+                        .await
+                        .map_err(|err| match err {
+                            hexgate_core::HexError::InvalidInput(msg) => {
+                                rpc_error("INVALID_PARAMS", msg)
+                            }
+                            _ => rpc_error("HOST_STORAGE_ERROR", "failed to set user group"),
+                        })?;
+                }
+            }
+            info!(
+                plugin_id = %plugin_id,
+                user_id = %user_id,
+                username = %created.username_normalized,
+                "plugin created non-admin user via host.users.create"
+            );
+            Ok(self.project_user(created).await)
+        })
+    }
+
+    fn set_expiration<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersSetExpirationRequest,
+    ) -> HostUserMutationFuture<'a> {
+        Box::pin(async move {
+            let user = self
+                .users
+                .find_by_id(&request.user_id)
+                .await
+                .map_err(Self::map_user_store_error)?
+                .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
+            if user.is_admin {
+                return Err(rpc_error(
+                    HOST_PERMISSION_DENIED_CODE,
+                    "plugins cannot mutate administrator accounts",
+                ));
+            }
+            let hexgate = self.plugins.hexgate().ok_or_else(|| {
+                rpc_error("HOST_UNAVAILABLE", "user expiration store is not available")
+            })?;
+            let user_id = user.id.to_string();
+            let monitor = &hexgate.state().services.monitor;
+            monitor
+                .ensure_user_account_row(
+                    &user_id,
+                    &user.username_normalized,
+                    &user.display_name,
+                    !user.is_disabled,
+                )
+                .await
+                .map_err(|_| {
+                    rpc_error(
+                        "HOST_STORAGE_ERROR",
+                        "failed to initialize user lifecycle record",
+                    )
+                })?;
+            let iso = match request.expires_at {
+                Some(ts) => Some(format_unix_timestamp_rfc3339(ts)?),
+                None => None,
+            };
+            monitor
+                .set_user_expiry(&user_id, iso.as_deref(), false)
+                .await
+                .map_err(|_| rpc_error("HOST_STORAGE_ERROR", "failed to update user expiration"))?;
+            info!(
+                plugin_id = %plugin_id,
+                user_id = %user_id,
+                expires_at = ?request.expires_at,
+                "plugin updated user expiration via host.users.setExpiration"
+            );
+            Ok(self.project_user(user).await)
+        })
+    }
+
+    fn set_ban_state<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersSetBanStateRequest,
+    ) -> HostUserMutationFuture<'a> {
+        Box::pin(async move {
+            let user = self
+                .users
+                .find_by_id(&request.user_id)
+                .await
+                .map_err(Self::map_user_store_error)?
+                .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
+            if user.is_admin {
+                return Err(rpc_error(
+                    HOST_PERMISSION_DENIED_CODE,
+                    "plugins cannot mutate administrator accounts",
+                ));
+            }
+            let reason = if request.disabled {
+                request
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("plugin")
+            } else {
+                ""
+            };
+            let message = if request.disabled {
+                request.message.as_deref().map(str::trim).unwrap_or("")
+            } else {
+                ""
+            };
+            let updated = self
+                .users
+                .update_user(
+                    &request.user_id,
+                    UserUpdate {
+                        is_disabled: Some(request.disabled),
+                        disabled_reason: Some(reason),
+                        disabled_message: Some(message),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(Self::map_user_store_error)?
+                .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
+            if let Some(hexgate) = self.plugins.hexgate() {
+                crate::application::hexgate_bridges::sync_lux_user_disabled_state_to_hexgate(
+                    &hexgate,
+                    &request.user_id,
+                    &updated.username_normalized,
+                    updated.is_disabled,
+                )
+                .await;
+            }
+            info!(
+                plugin_id = %plugin_id,
+                user_id = %request.user_id,
+                disabled = updated.is_disabled,
+                "plugin updated user ban state via host.users.setBanState"
+            );
+            Ok(self.project_user(updated).await)
+        })
+    }
+
+    fn set_group<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostUsersSetGroupRequest,
+    ) -> HostUserMutationFuture<'a> {
+        Box::pin(async move {
+            let user = self
+                .users
+                .find_by_id(&request.user_id)
+                .await
+                .map_err(Self::map_user_store_error)?
+                .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
+            if user.is_admin {
+                return Err(rpc_error(
+                    HOST_PERMISSION_DENIED_CODE,
+                    "plugins cannot mutate administrator accounts",
+                ));
+            }
+            let hexgate = self.plugins.hexgate().ok_or_else(|| {
+                rpc_error("HOST_UNAVAILABLE", "user group store is not available")
+            })?;
+            let user_id = user.id.to_string();
+            let group_id = request
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty());
+            hexgate
+                .state()
+                .services
+                .monitor
+                .set_user_primary_group(&user_id, group_id)
+                .await
+                .map_err(|err| match err {
+                    hexgate_core::HexError::InvalidInput(msg) => rpc_error("INVALID_PARAMS", msg),
+                    _ => rpc_error("HOST_STORAGE_ERROR", "failed to update user group"),
+                })?;
+            info!(
+                plugin_id = %plugin_id,
+                user_id = %user_id,
+                group_id = ?group_id,
+                "plugin updated user group via host.users.setGroup"
+            );
+            Ok(self.project_user(user).await)
+        })
+    }
+}
+
+const PLUGIN_NOTIFICATION_RATE_LIMIT_PER_WINDOW: u32 = 60;
+
+/// Concrete Lux bridge for `host.notifications.send`, routing through `WebhookService`.
+pub(crate) struct WebhookHostNotificationDispatcher {
+    webhooks: WebhookService,
+    rate_limiter: KeyedRateLimiter,
+}
+
+impl WebhookHostNotificationDispatcher {
+    pub(crate) fn new(webhooks: WebhookService) -> Self {
+        Self {
+            webhooks,
+            rate_limiter: KeyedRateLimiter::default(),
+        }
+    }
+}
+
+impl HostNotificationDispatcher for WebhookHostNotificationDispatcher {
+    fn send_notification<'a>(
+        &'a self,
+        plugin_id: String,
+        request: HostNotificationsSendRequest,
+    ) -> HostNotificationSendFuture<'a> {
+        Box::pin(async move {
+            let limiter_key = format!("plugin-notify:{plugin_id}");
+            if !self
+                .rate_limiter
+                .try_acquire(&limiter_key, PLUGIN_NOTIFICATION_RATE_LIMIT_PER_WINDOW)
+                .await
+            {
+                return Err(rpc_error(
+                    HOST_QUOTA_EXCEEDED_CODE,
+                    "plugin notification rate limit exceeded",
+                ));
+            }
+            let event_type = match request
+                .event_type
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("account" | "user" | "billing" | "payment" | "payment_anomaly") => {
+                    WebhookEventType::CloudAccount
+                }
+                Some("subscription" | "media_request") => WebhookEventType::CloudSubscription,
+                Some("strm") => WebhookEventType::CloudStrm,
+                Some("organizer") => WebhookEventType::CloudOrganizer,
+                Some("upload") => WebhookEventType::CloudUpload,
+                _ => WebhookEventType::CloudSystem,
+            };
+            let occurred_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or_default();
+            let dedupe_key = match request
+                .dedupe_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw) => format!("plugin:{plugin_id}:{raw}"),
+                None => format!("plugin:{plugin_id}:{}", Uuid::now_v7()),
+            };
+            let source_tag = format!("plugin:{plugin_id}");
+            let event_id = self
+                .webhooks
+                .publish_cloud_event(
+                    event_type,
+                    &dedupe_key,
+                    occurred_at,
+                    request.title.trim(),
+                    request.content.trim(),
+                    request.image_url.as_deref(),
+                    request.detail_url.as_deref(),
+                    Some(source_tag.as_str()),
+                )
+                .await
+                .map_err(|_| {
+                    rpc_error(
+                        "HOST_NOTIFICATION_ERROR",
+                        "failed to dispatch notification through host pipeline",
+                    )
+                })?;
+            info!(
+                plugin_id = %plugin_id,
+                event_type = event_type.as_str(),
+                dispatched = event_id.is_some(),
+                "plugin dispatched notification via host.notifications.send"
+            );
+            Ok(HostNotificationsSendResult {
+                dispatched: event_id.is_some(),
+                event_id,
+            })
+        })
+    }
+}
+
+/// Concrete Lux bridge for `host.runtime.getPublicBaseUrl`.
+pub(crate) struct DatabaseHostRuntimeConfigReader {
+    database: Database,
+}
+
+impl DatabaseHostRuntimeConfigReader {
+    pub(crate) fn new(database: Database) -> Self {
+        Self { database }
+    }
+}
+
+impl HostRuntimeConfigReader for DatabaseHostRuntimeConfigReader {
+    fn public_base_url<'a>(&'a self) -> HostPublicBaseUrlFuture<'a> {
+        Box::pin(async move {
+            let value =
+                self.database.public_base_url().await.map_err(|_| {
+                    rpc_error("HOST_STORAGE_ERROR", "failed to read public base URL")
+                })?;
+            Ok(value.and_then(|raw| {
+                let trimmed = raw.trim().trim_end_matches('/');
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }))
+        })
+    }
+}
+
+fn format_unix_timestamp_rfc3339(ts: i64) -> Result<String, PluginRpcError> {
+    let dt = time::OffsetDateTime::from_unix_timestamp(ts)
+        .map_err(|_| rpc_error("INVALID_PARAMS", "expiresAt timestamp is out of range"))?;
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| {
+            rpc_error(
+                "INVALID_PARAMS",
+                "expiresAt timestamp could not be formatted",
+            )
+        })
 }
 
 /// Bridges `host.strm.triggerScan` to Lux's bounded incremental scanner (`ScanJobService`).
@@ -418,6 +1012,9 @@ pub(crate) struct PluginHostApiHandler {
     runtime_cache: Arc<RwLock<super::PluginRuntimeCache>>,
     strm_scan_trigger: Arc<std::sync::RwLock<Option<Arc<dyn HostStrmScanTrigger>>>>,
     metadata_searcher: Arc<std::sync::RwLock<Option<Arc<dyn HostMetadataSearcher>>>>,
+    user_lifecycle: Arc<std::sync::RwLock<Option<Arc<dyn HostUserLifecycleBridge>>>>,
+    notification_dispatcher: Arc<std::sync::RwLock<Option<Arc<dyn HostNotificationDispatcher>>>>,
+    runtime_config_reader: Arc<std::sync::RwLock<Option<Arc<dyn HostRuntimeConfigReader>>>>,
 }
 
 impl PluginHostApiHandler {
@@ -434,6 +1031,9 @@ impl PluginHostApiHandler {
             runtime_cache,
             strm_scan_trigger: Arc::new(std::sync::RwLock::new(None)),
             metadata_searcher: Arc::new(std::sync::RwLock::new(None)),
+            user_lifecycle: Arc::new(std::sync::RwLock::new(None)),
+            notification_dispatcher: Arc::new(std::sync::RwLock::new(None)),
+            runtime_config_reader: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -446,6 +1046,30 @@ impl PluginHostApiHandler {
     pub(crate) fn set_metadata_searcher(&self, searcher: Option<Arc<dyn HostMetadataSearcher>>) {
         if let Ok(mut guard) = self.metadata_searcher.write() {
             *guard = searcher;
+        }
+    }
+
+    pub(crate) fn set_user_lifecycle(&self, bridge: Option<Arc<dyn HostUserLifecycleBridge>>) {
+        if let Ok(mut guard) = self.user_lifecycle.write() {
+            *guard = bridge;
+        }
+    }
+
+    pub(crate) fn set_notification_dispatcher(
+        &self,
+        dispatcher: Option<Arc<dyn HostNotificationDispatcher>>,
+    ) {
+        if let Ok(mut guard) = self.notification_dispatcher.write() {
+            *guard = dispatcher;
+        }
+    }
+
+    pub(crate) fn set_runtime_config_reader(
+        &self,
+        reader: Option<Arc<dyn HostRuntimeConfigReader>>,
+    ) {
+        if let Ok(mut guard) = self.runtime_config_reader.write() {
+            *guard = reader;
         }
     }
 
@@ -561,6 +1185,15 @@ impl PluginHostApiHandler {
             HOST_STRM_DELETE_METHOD => self.strm_delete(plugin_id, params).await,
             HOST_STRM_TRIGGER_SCAN_METHOD => self.strm_trigger_scan(plugin_id, params).await,
             HOST_METADATA_SEARCH_METHOD => self.metadata_search(params).await,
+            HOST_USERS_GET_METHOD => self.users_get(params).await,
+            HOST_USERS_LIST_METHOD => self.users_list(params).await,
+            HOST_USERS_RESOLVE_BY_USERNAME_METHOD => self.users_resolve_by_username(params).await,
+            HOST_USERS_CREATE_METHOD => self.users_create(plugin_id, params).await,
+            HOST_USERS_SET_EXPIRATION_METHOD => self.users_set_expiration(plugin_id, params).await,
+            HOST_USERS_SET_BAN_STATE_METHOD => self.users_set_ban_state(plugin_id, params).await,
+            HOST_USERS_SET_GROUP_METHOD => self.users_set_group(plugin_id, params).await,
+            HOST_NOTIFICATIONS_SEND_METHOD => self.notifications_send(plugin_id, params).await,
+            HOST_RUNTIME_PUBLIC_BASE_URL_METHOD => self.runtime_get_public_base_url().await,
             _ => Err(rpc_error(
                 "METHOD_NOT_FOUND",
                 format!("unknown host RPC method: {method}"),
@@ -1550,6 +2183,272 @@ impl PluginHostApiHandler {
         let result = searcher.search_metadata(request).await?;
         to_result_value(result)
     }
+
+    fn require_user_lifecycle(&self) -> Result<Arc<dyn HostUserLifecycleBridge>, PluginRpcError> {
+        self.user_lifecycle
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                rpc_error(
+                    "HOST_UNAVAILABLE",
+                    "host user lifecycle bridge is not available",
+                )
+            })
+    }
+
+    async fn users_get(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostUsersGetRequest = parse_params(params)?;
+        let user_id = validate_host_identifier(&request.user_id, "userId", 128)?;
+        let bridge = self.require_user_lifecycle()?;
+        let user = bridge.get_user(user_id).await?;
+        to_result_value(serde_json::json!({ "user": user }))
+    }
+
+    async fn users_resolve_by_username(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostUsersResolveByUsernameRequest = parse_params(params)?;
+        let username = validate_host_identifier(&request.username, "username", 64)?;
+        let bridge = self.require_user_lifecycle()?;
+        let user = bridge.resolve_by_username(username).await?;
+        to_result_value(serde_json::json!({ "user": user }))
+    }
+
+    async fn users_list(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let mut request: HostUsersListRequest = parse_params(params)?;
+        if let Some(search) = request.search.as_deref() {
+            let trimmed = search.trim();
+            if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "search must be at most 128 non-control characters",
+                ));
+            }
+            request.search = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        request.limit = Some(request.limit.unwrap_or(50).clamp(1, 200));
+        let bridge = self.require_user_lifecycle()?;
+        let result = bridge.list_users(request).await?;
+        to_result_value(result)
+    }
+
+    async fn users_create(&self, plugin_id: &str, params: Value) -> Result<Value, PluginRpcError> {
+        let mut request: HostUsersCreateRequest = parse_params(params)?;
+        request.username = validate_host_identifier(&request.username, "username", 64)?;
+        if request.password.is_empty()
+            || request.password.chars().count() > 128
+            || request.password.chars().any(char::is_control)
+        {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "password must be 1-128 non-control characters",
+            ));
+        }
+        if let Some(display_name) = request.display_name.as_deref() {
+            let trimmed = display_name.trim();
+            if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "displayName must be at most 128 non-control characters",
+                ));
+            }
+            request.display_name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(group_id) = request.group_id.as_deref() {
+            let clean = validate_host_identifier(group_id, "groupId", 128)?;
+            request.group_id = Some(clean);
+        }
+        let bridge = self.require_user_lifecycle()?;
+        let user = bridge.create_user(plugin_id.to_owned(), request).await?;
+        to_result_value(HostUserMutationResult { user })
+    }
+
+    async fn users_set_expiration(
+        &self,
+        plugin_id: &str,
+        params: Value,
+    ) -> Result<Value, PluginRpcError> {
+        let mut request: HostUsersSetExpirationRequest = parse_params(params)?;
+        request.user_id = validate_host_identifier(&request.user_id, "userId", 128)?;
+        if let Some(ts) = request.expires_at {
+            let _ = format_unix_timestamp_rfc3339(ts)?;
+        }
+        let bridge = self.require_user_lifecycle()?;
+        let user = bridge.set_expiration(plugin_id.to_owned(), request).await?;
+        to_result_value(HostUserMutationResult { user })
+    }
+
+    async fn users_set_ban_state(
+        &self,
+        plugin_id: &str,
+        params: Value,
+    ) -> Result<Value, PluginRpcError> {
+        let mut request: HostUsersSetBanStateRequest = parse_params(params)?;
+        request.user_id = validate_host_identifier(&request.user_id, "userId", 128)?;
+        if let Some(reason) = request.reason.as_deref() {
+            let trimmed = reason.trim();
+            if trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "reason must be at most 64 non-control characters",
+                ));
+            }
+            request.reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(message) = request.message.as_deref() {
+            let trimmed = message.trim();
+            if trimmed.chars().count() > 512 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "message must be at most 512 non-control characters",
+                ));
+            }
+            request.message = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        let bridge = self.require_user_lifecycle()?;
+        let user = bridge.set_ban_state(plugin_id.to_owned(), request).await?;
+        to_result_value(HostUserMutationResult { user })
+    }
+
+    async fn users_set_group(
+        &self,
+        plugin_id: &str,
+        params: Value,
+    ) -> Result<Value, PluginRpcError> {
+        let mut request: HostUsersSetGroupRequest = parse_params(params)?;
+        request.user_id = validate_host_identifier(&request.user_id, "userId", 128)?;
+        if let Some(group_id) = request.group_id.as_deref() {
+            let trimmed = group_id.trim();
+            if trimmed.is_empty() {
+                request.group_id = None;
+            } else {
+                request.group_id = Some(validate_host_identifier(trimmed, "groupId", 128)?);
+            }
+        }
+        let bridge = self.require_user_lifecycle()?;
+        let user = bridge.set_group(plugin_id.to_owned(), request).await?;
+        to_result_value(HostUserMutationResult { user })
+    }
+
+    async fn notifications_send(
+        &self,
+        plugin_id: &str,
+        params: Value,
+    ) -> Result<Value, PluginRpcError> {
+        let mut request: HostNotificationsSendRequest = parse_params(params)?;
+        let title = request.title.trim();
+        if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "title must be 1-200 non-control characters",
+            ));
+        }
+        request.title = title.to_owned();
+        let content = request.content.trim();
+        if content.is_empty() || content.chars().count() > 4000 {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "content must be 1-4000 characters",
+            ));
+        }
+        request.content = content.to_owned();
+        if let Some(event_type) = request.event_type.as_deref() {
+            let trimmed = event_type.trim();
+            if trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "eventType must be at most 64 non-control characters",
+                ));
+            }
+            request.event_type = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(image_url) = request.image_url.as_deref() {
+            request.image_url = validate_optional_http_url(image_url, "imageUrl")?;
+        }
+        if let Some(detail_url) = request.detail_url.as_deref() {
+            request.detail_url = validate_optional_http_url(detail_url, "detailUrl")?;
+        }
+        if let Some(dedupe_key) = request.dedupe_key.as_deref() {
+            let trimmed = dedupe_key.trim();
+            if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "dedupeKey must be at most 128 non-control characters",
+                ));
+            }
+            request.dedupe_key = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        let dispatcher = self
+            .notification_dispatcher
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                rpc_error(
+                    "HOST_UNAVAILABLE",
+                    "host notification dispatcher is not available",
+                )
+            })?;
+        let result = dispatcher
+            .send_notification(plugin_id.to_owned(), request)
+            .await?;
+        to_result_value(result)
+    }
+
+    async fn runtime_get_public_base_url(&self) -> Result<Value, PluginRpcError> {
+        let public_base_url = if let Some(reader) = self
+            .runtime_config_reader
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            reader.public_base_url().await?
+        } else {
+            self.database
+                .public_base_url()
+                .await
+                .map_err(|_| rpc_error("HOST_STORAGE_ERROR", "failed to read public base URL"))?
+                .and_then(|raw| {
+                    let trimmed = raw.trim().trim_end_matches('/');
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+        };
+        to_result_value(HostRuntimePublicBaseUrlResult { public_base_url })
+    }
+}
+
+fn validate_host_identifier(
+    raw: &str,
+    field: &str,
+    max_chars: usize,
+) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!("{field} must be 1-{max_chars} non-control characters"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_optional_http_url(raw: &str, field: &str) -> Result<Option<String>, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 1024
+        || trimmed.chars().any(char::is_control)
+        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!("{field} must be a valid http:// or https:// URL"),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn validate_plugin_scan_relative_path(raw: &str) -> Result<String, PluginRpcError> {
@@ -2070,6 +2969,7 @@ mod strm_and_metadata_host_api_tests {
     #[derive(Default)]
     struct RecordedScanCall {
         library_id: Option<LibraryId>,
+        #[allow(dead_code)]
         root_id: String,
         upsert_paths: Vec<String>,
         deleted_paths: Vec<String>,
@@ -2529,6 +3429,329 @@ mod strm_and_metadata_host_api_tests {
             .await
             .expect_err("ungranted metadata.read must fail");
         assert_eq!(meta_err.code, HOST_PERMISSION_DENIED_CODE);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_users_notifications_and_runtime_rpc_enforce_permissions_and_admin_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::plugin_protocol::{
+            HOST_API_NOTIFICATIONS_SEND, HOST_API_RUNTIME_PUBLIC_URL, HOST_API_USERS_LIFECYCLE,
+            HOST_API_USERS_READ,
+        };
+
+        struct MockUserLifecycle {
+            users: StdMutex<Vec<HostUserRecord>>,
+        }
+
+        impl HostUserLifecycleBridge for MockUserLifecycle {
+            fn get_user<'a>(&'a self, user_id: String) -> HostUserLookupFuture<'a> {
+                Box::pin(async move {
+                    Ok(self
+                        .users
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|u| u.id == user_id)
+                        .cloned())
+                })
+            }
+
+            fn resolve_by_username<'a>(&'a self, username: String) -> HostUserLookupFuture<'a> {
+                Box::pin(async move {
+                    Ok(self
+                        .users
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|u| u.username.eq_ignore_ascii_case(&username))
+                        .cloned())
+                })
+            }
+
+            fn list_users<'a>(&'a self, request: HostUsersListRequest) -> HostUserListFuture<'a> {
+                Box::pin(async move {
+                    let guard = self.users.lock().unwrap_or_else(|e| e.into_inner());
+                    let filtered: Vec<HostUserRecord> = guard
+                        .iter()
+                        .filter(|u| match request.search.as_deref() {
+                            Some(q) => u.username.contains(q) || u.display_name.contains(q),
+                            None => true,
+                        })
+                        .cloned()
+                        .collect();
+                    let total = filtered.len() as u64;
+                    let limit = request.limit.unwrap_or(50);
+                    Ok(HostUsersListResult {
+                        users: filtered
+                            .into_iter()
+                            .skip(request.offset as usize)
+                            .take(limit as usize)
+                            .collect(),
+                        total,
+                        offset: request.offset,
+                        limit,
+                    })
+                })
+            }
+
+            fn create_user<'a>(
+                &'a self,
+                _plugin_id: String,
+                request: HostUsersCreateRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async move {
+                    let record = HostUserRecord {
+                        id: format!("u-{}", request.username),
+                        username: request.username.clone(),
+                        display_name: request.display_name.unwrap_or(request.username),
+                        role: "USER".to_owned(),
+                        is_admin: false,
+                        is_disabled: false,
+                        expires_at: request.expires_at,
+                        group_id: request.group_id,
+                        ..Default::default()
+                    };
+                    self.users
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(record.clone());
+                    Ok(record)
+                })
+            }
+
+            fn set_expiration<'a>(
+                &'a self,
+                _plugin_id: String,
+                request: HostUsersSetExpirationRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async move {
+                    let mut guard = self.users.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(user) = guard.iter_mut().find(|u| u.id == request.user_id) else {
+                        return Err(rpc_error("USER_NOT_FOUND", "user not found"));
+                    };
+                    if user.is_admin {
+                        return Err(rpc_error(
+                            HOST_PERMISSION_DENIED_CODE,
+                            "plugins cannot mutate administrator accounts",
+                        ));
+                    }
+                    user.expires_at = request.expires_at;
+                    Ok(user.clone())
+                })
+            }
+
+            fn set_ban_state<'a>(
+                &'a self,
+                _plugin_id: String,
+                request: HostUsersSetBanStateRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async move {
+                    let mut guard = self.users.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(user) = guard.iter_mut().find(|u| u.id == request.user_id) else {
+                        return Err(rpc_error("USER_NOT_FOUND", "user not found"));
+                    };
+                    if user.is_admin {
+                        return Err(rpc_error(
+                            HOST_PERMISSION_DENIED_CODE,
+                            "plugins cannot mutate administrator accounts",
+                        ));
+                    }
+                    user.is_disabled = request.disabled;
+                    user.disabled_reason = request.reason;
+                    user.disabled_message = request.message;
+                    Ok(user.clone())
+                })
+            }
+
+            fn set_group<'a>(
+                &'a self,
+                _plugin_id: String,
+                request: HostUsersSetGroupRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async move {
+                    let mut guard = self.users.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(user) = guard.iter_mut().find(|u| u.id == request.user_id) else {
+                        return Err(rpc_error("USER_NOT_FOUND", "user not found"));
+                    };
+                    if user.is_admin {
+                        return Err(rpc_error(
+                            HOST_PERMISSION_DENIED_CODE,
+                            "plugins cannot mutate administrator accounts",
+                        ));
+                    }
+                    user.group_id = request.group_id;
+                    Ok(user.clone())
+                })
+            }
+        }
+
+        struct MockNotifications {
+            sent: StdMutex<Vec<(String, HostNotificationsSendRequest)>>,
+        }
+
+        impl HostNotificationDispatcher for MockNotifications {
+            fn send_notification<'a>(
+                &'a self,
+                plugin_id: String,
+                request: HostNotificationsSendRequest,
+            ) -> HostNotificationSendFuture<'a> {
+                Box::pin(async move {
+                    self.sent
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((plugin_id, request));
+                    Ok(HostNotificationsSendResult {
+                        dispatched: true,
+                        event_id: Some("evt-1".to_owned()),
+                    })
+                })
+            }
+        }
+
+        struct MockRuntimeReader(Option<String>);
+
+        impl HostRuntimeConfigReader for MockRuntimeReader {
+            fn public_base_url<'a>(&'a self) -> HostPublicBaseUrlFuture<'a> {
+                Box::pin(async move { Ok(self.0.clone()) })
+            }
+        }
+
+        let plugin_id = "org.example.lifecycle";
+        let (_tmp, _media_root, _library_id, handler, _, _) = setup_host_api_fixture(
+            plugin_id,
+            &[
+                HOST_API_USERS_READ,
+                HOST_API_USERS_LIFECYCLE,
+                HOST_API_NOTIFICATIONS_SEND,
+                HOST_API_RUNTIME_PUBLIC_URL,
+            ],
+            &[
+                HOST_API_USERS_READ,
+                HOST_API_USERS_LIFECYCLE,
+                HOST_API_NOTIFICATIONS_SEND,
+                HOST_API_RUNTIME_PUBLIC_URL,
+            ],
+        )
+        .await?;
+
+        let user_bridge = Arc::new(MockUserLifecycle {
+            users: StdMutex::new(vec![HostUserRecord {
+                id: "u-admin".to_owned(),
+                username: "admin".to_owned(),
+                display_name: "Admin".to_owned(),
+                role: "ADMIN".to_owned(),
+                is_admin: true,
+                ..Default::default()
+            }]),
+        });
+        let notifier = Arc::new(MockNotifications {
+            sent: StdMutex::new(Vec::new()),
+        });
+        handler.set_user_lifecycle(Some(user_bridge));
+        handler.set_notification_dispatcher(Some(notifier.clone()));
+        handler.set_runtime_config_reader(Some(Arc::new(MockRuntimeReader(Some(
+            "https://media.example.com".to_owned(),
+        )))));
+
+        // 1. Create a non-admin user and read it back.
+        let created: HostUserMutationResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_USERS_CREATE_METHOD,
+                    json!({
+                        "username": "alice",
+                        "password": "secret-password-123",
+                        "displayName": "Alice",
+                        "expiresAt": 1_900_000_000_i64,
+                        "groupId": "grp_vip"
+                    }),
+                )
+                .await
+                .expect("users.create should succeed"),
+        )?;
+        assert_eq!(created.user.username, "alice");
+        assert!(!created.user.is_admin);
+        assert_eq!(created.user.group_id.as_deref(), Some("grp_vip"));
+
+        let listed: HostUsersListResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_USERS_LIST_METHOD,
+                    json!({ "search": "alice" }),
+                )
+                .await
+                .expect("users.list should succeed"),
+        )?;
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.users[0].id, created.user.id);
+
+        // 2. Mutating an admin account must be rejected.
+        let admin_ban_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_USERS_SET_BAN_STATE_METHOD,
+                json!({ "userId": "u-admin", "disabled": true, "reason": "expired" }),
+            )
+            .await
+            .expect_err("plugins must not ban admin accounts");
+        assert_eq!(admin_ban_err.code, HOST_PERMISSION_DENIED_CODE);
+
+        // 3. Notification dispatch validates URLs and forwards sanitized payload.
+        let bad_url_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_NOTIFICATIONS_SEND_METHOD,
+                json!({
+                    "title": "Alert",
+                    "content": "Body",
+                    "detailUrl": "javascript:alert(1)"
+                }),
+            )
+            .await
+            .expect_err("non-http URL must be rejected");
+        assert_eq!(bad_url_err.code, "INVALID_PARAMS");
+
+        let notify_res: HostNotificationsSendResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_NOTIFICATIONS_SEND_METHOD,
+                    json!({
+                        "eventType": "account",
+                        "title": "Renewal Completed",
+                        "content": "User alice renewed for 30 days",
+                        "detailUrl": "https://media.example.com/admin"
+                    }),
+                )
+                .await
+                .expect("valid notification should dispatch"),
+        )?;
+        assert!(notify_res.dispatched);
+        assert_eq!(notify_res.event_id.as_deref(), Some("evt-1"));
+        assert_eq!(
+            notifier
+                .sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        // 4. Runtime public base URL returns normalized base URL.
+        let url_res: HostRuntimePublicBaseUrlResult = serde_json::from_value(
+            handler
+                .dispatch(plugin_id, HOST_RUNTIME_PUBLIC_BASE_URL_METHOD, json!({}))
+                .await
+                .expect("runtime.getPublicBaseUrl should succeed"),
+        )?;
+        assert_eq!(
+            url_res.public_base_url.as_deref(),
+            Some("https://media.example.com")
+        );
 
         Ok(())
     }

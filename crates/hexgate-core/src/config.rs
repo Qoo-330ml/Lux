@@ -70,8 +70,6 @@ pub struct HexgateConfig {
     #[serde(default)]
     pub pt_cookie_sync: PtCookieSyncConfig,
     #[serde(default)]
-    pub payment: PaymentConfig,
-    #[serde(default)]
     pub hexpool: HexPoolConfig,
     #[serde(default)]
     pub ip_location: IpLocationConfig,
@@ -106,7 +104,6 @@ impl Default for HexgateConfig {
             notification: GoNotificationConfig::default(),
             emby_monitor: EmbyMonitorConfig::default(),
             pt_cookie_sync: PtCookieSyncConfig::default(),
-            payment: PaymentConfig::default(),
             hexpool: HexPoolConfig::default(),
             ip_location: IpLocationConfig::default(),
             file_manager: FileManagerConfig::default(),
@@ -549,18 +546,11 @@ pub struct SystemConfig {
     pub webhook_api_key: String,
     #[serde(default)]
     pub shortcut_token: String,
-    #[serde(default)]
-    pub payment_secret: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 impl SystemConfig {
-    /// Return the dedicated `system.payment_secret` without falling back to `webhook_api_key`.
-    pub fn effective_payment_secret(&self) -> &str {
-        self.payment_secret.trim()
-    }
-
     /// Validate configured `trusted_proxies` entries (rejects `"*"` and illegal CIDRs; supports `"private"`).
     pub fn validate_trusted_proxies(&self) -> Result<()> {
         validate_trusted_proxies(&self.trusted_proxies)
@@ -2493,191 +2483,6 @@ impl PtCookieSyncConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaymentXorPayConfig {
-    #[serde(default)]
-    pub aid: String,
-    #[serde(default)]
-    pub app_secret: String,
-    #[serde(default = "default_xorpay_pay_type")]
-    pub pay_type: String,
-    #[serde(default = "default_xorpay_api_base")]
-    pub api_base: String,
-    #[serde(default)]
-    pub notify_base_url: String,
-    #[serde(default = "default_payment_expire_seconds")]
-    pub default_expire_seconds: u64,
-    #[serde(default = "default_payment_query_interval_seconds")]
-    pub query_interval_seconds: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-impl Default for PaymentXorPayConfig {
-    fn default() -> Self {
-        Self {
-            aid: String::new(),
-            app_secret: String::new(),
-            pay_type: default_xorpay_pay_type(),
-            api_base: default_xorpay_api_base(),
-            notify_base_url: String::new(),
-            default_expire_seconds: default_payment_expire_seconds(),
-            query_interval_seconds: default_payment_query_interval_seconds(),
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-impl PaymentXorPayConfig {
-    pub fn effective_pay_type(&self) -> String {
-        let t = self.pay_type.trim().to_ascii_lowercase();
-        if t.is_empty() {
-            default_xorpay_pay_type()
-        } else {
-            t
-        }
-    }
-
-    pub fn effective_api_base(&self) -> String {
-        let b = self.api_base.trim().trim_end_matches('/');
-        if b.is_empty() {
-            default_xorpay_api_base()
-        } else {
-            b.to_owned()
-        }
-    }
-
-    pub fn effective_expire_seconds(&self) -> u64 {
-        if self.default_expire_seconds == 0 {
-            default_payment_expire_seconds()
-        } else {
-            self.default_expire_seconds.clamp(300, 7200)
-        }
-    }
-
-    pub fn effective_query_interval_seconds(&self) -> u64 {
-        if self.query_interval_seconds == 0 {
-            default_payment_query_interval_seconds()
-        } else {
-            self.query_interval_seconds.clamp(15, 3600)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaymentConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_payment_provider")]
-    pub provider: String,
-    #[serde(default)]
-    pub support_contact: String,
-    #[serde(default)]
-    pub xorpay: PaymentXorPayConfig,
-    #[serde(default)]
-    pub default_expire_seconds: u64,
-    #[serde(default)]
-    pub query_interval_seconds: u64,
-    #[serde(default = "default_payment_order_pending_limit")]
-    pub order_pending_limit: usize,
-    #[serde(default = "default_payment_rate_limit_per_ip")]
-    pub rate_limit_per_ip_per_min: usize,
-    #[serde(default = "default_payment_min_amount_cents")]
-    pub min_amount_cents: i64,
-    #[serde(default = "default_payment_max_amount_cents")]
-    pub max_amount_cents: i64,
-    #[serde(default)]
-    pub refund_enabled: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
-}
-
-impl Default for PaymentConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            provider: default_payment_provider(),
-            support_contact: String::new(),
-            xorpay: PaymentXorPayConfig::default(),
-            default_expire_seconds: 0,
-            query_interval_seconds: 0,
-            order_pending_limit: default_payment_order_pending_limit(),
-            rate_limit_per_ip_per_min: default_payment_rate_limit_per_ip(),
-            min_amount_cents: default_payment_min_amount_cents(),
-            max_amount_cents: default_payment_max_amount_cents(),
-            refund_enabled: false,
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-impl PaymentConfig {
-    pub fn effective_provider(&self) -> String {
-        let p = self.provider.trim().to_ascii_lowercase();
-        if p.is_empty() {
-            default_payment_provider()
-        } else {
-            p
-        }
-    }
-
-    pub fn effective_pending_limit(&self) -> usize {
-        if self.order_pending_limit == 0 {
-            default_payment_order_pending_limit()
-        } else {
-            self.order_pending_limit.min(50)
-        }
-    }
-
-    pub fn effective_rate_limit_per_ip(&self) -> usize {
-        if self.rate_limit_per_ip_per_min == 0 {
-            default_payment_rate_limit_per_ip()
-        } else {
-            self.rate_limit_per_ip_per_min.min(300)
-        }
-    }
-
-    pub fn effective_min_amount_cents(&self) -> i64 {
-        if self.min_amount_cents <= 0 {
-            default_payment_min_amount_cents()
-        } else {
-            self.min_amount_cents
-        }
-    }
-
-    pub fn effective_max_amount_cents(&self) -> i64 {
-        if self.max_amount_cents <= 0 {
-            default_payment_max_amount_cents()
-        } else {
-            self.max_amount_cents
-        }
-    }
-
-    pub fn effective_expire_seconds(&self) -> u64 {
-        if self.xorpay.default_expire_seconds > 0
-            && self.xorpay.default_expire_seconds != default_payment_expire_seconds()
-        {
-            self.xorpay.effective_expire_seconds()
-        } else if self.default_expire_seconds > 0 {
-            self.default_expire_seconds.clamp(300, 7200)
-        } else {
-            self.xorpay.effective_expire_seconds()
-        }
-    }
-
-    pub fn effective_query_interval_seconds(&self) -> u64 {
-        if self.xorpay.query_interval_seconds > 0
-            && self.xorpay.query_interval_seconds != default_payment_query_interval_seconds()
-        {
-            self.xorpay.effective_query_interval_seconds()
-        } else if self.query_interval_seconds > 0 {
-            self.query_interval_seconds.clamp(15, 3600)
-        } else {
-            self.xorpay.effective_query_interval_seconds()
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HexPoolConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -3118,14 +2923,11 @@ impl HexgateConfig {
         )
     }
 
-    /// Return the configured payment signing secret: prefers `payment.xorpay.app_secret`,
-    /// then `system.payment_secret`. NEVER falls back to `system.webhook_api_key`.
-    pub fn effective_payment_secret(&self) -> &str {
-        let xorpay = self.payment.xorpay.app_secret.trim();
-        if !xorpay.is_empty() {
-            return xorpay;
-        }
-        self.system.effective_payment_secret()
+    /// Returns true if this config file still contains legacy embedded payment sections
+    /// (`payment` or `system.payment_secret`) that should be migrated to the external
+    /// `org.lux.payment-economy` plugin (ADR-059).
+    pub fn has_legacy_payment_config(&self) -> bool {
+        self.extra.contains_key("payment") || self.system.extra.contains_key("payment_secret")
     }
 
     /// Return whether either Rust `notifications` or Go `notification` is enabled.
@@ -3491,31 +3293,6 @@ impl HexgateConfig {
         if self.ip_location.cache_ttl_seconds == 0 {
             self.ip_location.cache_ttl_seconds = default_ip_location_cache_ttl_secs();
         }
-
-        // Sync payment expire/query intervals between PaymentConfig and PaymentXorPayConfig
-        // without letting an unset top-level field shadow a customized xorpay value.
-        if self.payment.default_expire_seconds > 0
-            && self.payment.xorpay.default_expire_seconds == default_payment_expire_seconds()
-        {
-            self.payment.xorpay.default_expire_seconds = self.payment.default_expire_seconds;
-        } else if self.payment.xorpay.default_expire_seconds > 0
-            && self.payment.xorpay.default_expire_seconds != default_payment_expire_seconds()
-            && self.payment.default_expire_seconds == 0
-        {
-            self.payment.default_expire_seconds = self.payment.xorpay.default_expire_seconds;
-        }
-        if self.payment.query_interval_seconds > 0
-            && self.payment.xorpay.query_interval_seconds
-                == default_payment_query_interval_seconds()
-        {
-            self.payment.xorpay.query_interval_seconds = self.payment.query_interval_seconds;
-        } else if self.payment.xorpay.query_interval_seconds > 0
-            && self.payment.xorpay.query_interval_seconds
-                != default_payment_query_interval_seconds()
-            && self.payment.query_interval_seconds == 0
-        {
-            self.payment.query_interval_seconds = self.payment.xorpay.query_interval_seconds;
-        }
     }
 
     fn sync_pt_cookie_sync_bidirectional(&mut self) {
@@ -3572,7 +3349,7 @@ impl HexgateConfig {
         // Preserve `system.webhook_api_key` (Go does not mask it and the frontend embeds it
         // directly into copyable Emby Webhook and WeChat Work callback URLs).
         mask_if_nonempty(&mut out.system.shortcut_token);
-        mask_if_nonempty(&mut out.system.payment_secret);
+        out.system.extra.remove("payment_secret");
         mask_extra_map(&mut out.system.extra, true);
 
         mask_if_nonempty(&mut out.emby.api_key);
@@ -3658,11 +3435,6 @@ impl HexgateConfig {
         }
         mask_extra_map(&mut out.notification.extra, true);
 
-        // Payment section
-        mask_if_nonempty(&mut out.payment.xorpay.app_secret);
-        mask_extra_map(&mut out.payment.xorpay.extra, true);
-        mask_extra_map(&mut out.payment.extra, true);
-
         // HexPool section
         mask_if_nonempty(&mut out.hexpool.node_token);
         mask_if_nonempty(&mut out.hexpool.apply_secret);
@@ -3720,7 +3492,9 @@ impl HexgateConfig {
         mask_extra_map(&mut out.file_manager.extra, true);
         mask_extra_map(&mut out.profile.extra, true);
 
-        // Recursively mask top-level unknown YAML sections!
+        // Strip any legacy payment section from API responses (ADR-059) and recursively mask
+        // remaining top-level unknown YAML sections!
+        out.extra.remove("payment");
         mask_extra_map(&mut out.extra, true);
         out
     }
@@ -3811,10 +3585,6 @@ impl HexgateConfig {
         restore_secret(
             &mut self.system.shortcut_token,
             &existing.system.shortcut_token,
-        );
-        restore_secret(
-            &mut self.system.payment_secret,
-            &existing.system.payment_secret,
         );
         restore_extra_map(&mut self.system.extra, &existing.system.extra);
 
@@ -4047,17 +3817,6 @@ impl HexgateConfig {
             }
         }
         restore_extra_map(&mut self.notification.extra, &existing.notification.extra);
-
-        // Payment
-        restore_secret(
-            &mut self.payment.xorpay.app_secret,
-            &existing.payment.xorpay.app_secret,
-        );
-        restore_extra_map(
-            &mut self.payment.xorpay.extra,
-            &existing.payment.xorpay.extra,
-        );
-        restore_extra_map(&mut self.payment.extra, &existing.payment.extra);
 
         // HexPool
         restore_secret(&mut self.hexpool.node_token, &existing.hexpool.node_token);
@@ -4974,33 +4733,6 @@ where
     let opt = Option::<Vec<String>>::deserialize(deserializer)?;
     Ok(opt.unwrap_or_else(default_go_notification_events))
 }
-fn default_payment_provider() -> String {
-    "xorpay".to_owned()
-}
-fn default_xorpay_pay_type() -> String {
-    "alipay".to_owned()
-}
-fn default_xorpay_api_base() -> String {
-    "https://xorpay.com".to_owned()
-}
-fn default_payment_expire_seconds() -> u64 {
-    1800
-}
-fn default_payment_query_interval_seconds() -> u64 {
-    60
-}
-fn default_payment_order_pending_limit() -> usize {
-    3
-}
-fn default_payment_rate_limit_per_ip() -> usize {
-    10
-}
-fn default_payment_min_amount_cents() -> i64 {
-    1
-}
-fn default_payment_max_amount_cents() -> i64 {
-    100_000
-}
 fn default_hexpool_auto_sync_interval_min() -> u64 {
     1440
 }
@@ -5213,8 +4945,6 @@ mod tests {
         assert!(UploadTaskConfig::default().enabled);
         assert_eq!(UploadTaskConfig::default().strm_task_index, -1);
         assert_eq!(OrganizerTaskConfig::default().strm_task_index, -1);
-        assert_eq!(PaymentConfig::default().provider, "xorpay");
-        assert_eq!(PaymentConfig::default().max_amount_cents, 100_000);
         assert_eq!(HexPoolConfig::default().auto_sync_interval_min, 1440);
         assert_eq!(IpLocationConfig::default().cache_ttl_days, 30);
         assert_eq!(FileManagerConfig::default().local_roots.len(), 2);
@@ -5314,17 +5044,14 @@ admin:
         });
 
         // Default masked_for_api() preserves 115 cookie strings (for frontend UID/device grouping)
-        // while masking payment and other high-security secrets.
-        existing.payment.xorpay.app_secret = "xor-secret".into();
+        // while masking other high-security secrets.
+        existing.emby.api_key = "emby-secret".into();
         let api_view = existing.masked_for_api();
         assert_eq!(
             api_view.cookies.main_cookies[0].cookie,
             "UID=42_A1_1; CID=secret-cid; SEID=secret-seid"
         );
-        assert_eq!(
-            api_view.payment.xorpay.app_secret,
-            MASKED_SECRET_SENTINEL
-        );
+        assert_eq!(api_view.emby.api_key, MASKED_SECRET_SENTINEL);
 
         // Strict masked_for_api_with_options(true) masks 115 cookies too, and renaming still
         // restores the previous cookie when the mask sentinel is returned.
@@ -5599,17 +5326,14 @@ plugins:
             "keep_plugin"
         );
 
-        // Payment secret isolation: prefers payment.xorpay.app_secret, NEVER falls back to webhook_api_key
-        assert_eq!(cfg.effective_payment_secret(), "xorpay-secret");
-        let mut no_pay_secret = cfg.clone();
-        no_pay_secret.payment.xorpay.app_secret.clear();
-        no_pay_secret.system.payment_secret.clear();
-        assert_eq!(no_pay_secret.effective_payment_secret(), "");
-        assert_eq!(no_pay_secret.system.effective_payment_secret(), "");
+        // Legacy payment YAML section loads without breaking startup (ADR-059) and is
+        // completely stripped from `masked_for_api()` responses so secrets never leak.
+        assert!(cfg.has_legacy_payment_config());
 
-        // Masking must redact ALL high-security secrets across notification/payment/hexpool/plugins/etc.,
+        // Masking must redact ALL high-security secrets across notification/hexpool/plugins/etc.,
         // while preserving 115 cookie strings, system.webhook_api_key, and Bark/Webhook URLs for frontend UIs.
         let masked_cfg = cfg.masked_for_api();
+        assert!(!masked_cfg.has_legacy_payment_config());
         assert_eq!(masked_cfg.system.webhook_api_key, "hook-only-key");
         assert_eq!(
             masked_cfg.cookies.main_cookies[0].cookie,
@@ -6086,10 +5810,8 @@ upload:
         existing.server.admin_password = "real-admin-pw".into();
         existing.server.jwt_secret = "real-jwt".into();
         existing.system.webhook_api_key = "real-webhook-key".into();
-        existing.system.payment_secret = "real-pay-sec".into();
         existing.emby.api_key = "real-emby-key".into();
         existing.organizer.tmdb_api_key = "real-tmdb-key".into();
-        existing.payment.xorpay.app_secret = "real-xorpay-secret".into();
         existing.hexpool.node_token = "real-node-tok".into();
         existing.pt_cookie_sync.cookiecloud_password = "real-cc-pw".into();
         existing.pt_cookie_sync.extension_sync_token = "real-ext-tok".into();
@@ -6145,8 +5867,6 @@ upload:
         );
         assert_eq!(masked.emby.api_key, MASKED_SECRET_SENTINEL);
         assert_eq!(masked.organizer.tmdb_api_key, MASKED_SECRET_SENTINEL);
-        assert_eq!(masked.payment.xorpay.app_secret, MASKED_SECRET_SENTINEL);
-        assert_eq!(masked.system.payment_secret, MASKED_SECRET_SENTINEL);
         assert_eq!(masked.notification.serverchans[0].sendkey, MASKED_SECRET_SENTINEL);
         assert_eq!(
             masked.extra["custom_secret"],
@@ -6167,7 +5887,6 @@ upload:
         assert_eq!(untouched.server.jwt_secret, "real-jwt");
         assert_eq!(untouched.emby.api_key, "real-emby-key");
         assert_eq!(untouched.organizer.tmdb_api_key, "real-tmdb-key");
-        assert_eq!(untouched.payment.xorpay.app_secret, "real-xorpay-secret");
         assert_eq!(untouched.hexpool.node_token, "real-node-tok");
         assert_eq!(untouched.pt_cookie_sync.cookiecloud_password, "real-cc-pw");
         assert_eq!(
@@ -6183,8 +5902,6 @@ upload:
         let mut cleared = masked.clone();
         cleared.emby.api_key = String::new();
         cleared.organizer.tmdb_api_key = String::new();
-        cleared.payment.xorpay.app_secret = String::new();
-        cleared.system.payment_secret = String::new();
         cleared.hexpool.node_token = String::new();
         cleared.pt_cookie_sync.cookiecloud_password = String::new();
         cleared.notification.serverchans[0].sendkey = String::new();
@@ -6198,8 +5915,6 @@ upload:
 
         assert_eq!(cleared.emby.api_key, "");
         assert_eq!(cleared.organizer.tmdb_api_key, "");
-        assert_eq!(cleared.payment.xorpay.app_secret, "");
-        assert_eq!(cleared.system.payment_secret, "");
         assert_eq!(cleared.hexpool.node_token, "");
         assert_eq!(cleared.pt_cookie_sync.cookiecloud_password, "");
         assert_eq!(
@@ -6552,57 +6267,27 @@ open_platform:
     }
 
     #[test]
-    fn payment_config_effective_intervals_do_not_shadow_xorpay_values() {
-        // Default values
-        let def = PaymentConfig::default();
-        assert_eq!(def.effective_expire_seconds(), 1800);
-        assert_eq!(def.effective_query_interval_seconds(), 60);
-
-        // 1. Only xorpay.* customized in YAML (top-level omitted) -> xorpay wins even without normalize
-        let yaml_xorpay = r#"
+    fn legacy_payment_yaml_loads_tolerantly_and_is_stripped_from_api_view() {
+        let legacy_yaml = r#"
+system:
+  payment_secret: legacy-secret-value
 payment:
   enabled: true
+  provider: xorpay
   xorpay:
-    default_expire_seconds: 900
-    query_interval_seconds: 30
+    aid: "12345"
+    app_secret: legacy-xorpay-secret
 "#;
-        let cfg_xorpay: HexgateConfig = serde_yaml_ng::from_str(yaml_xorpay).unwrap();
-        assert_eq!(cfg_xorpay.payment.default_expire_seconds, 0);
-        assert_eq!(cfg_xorpay.payment.query_interval_seconds, 0);
-        assert_eq!(cfg_xorpay.payment.effective_expire_seconds(), 900);
-        assert_eq!(cfg_xorpay.payment.effective_query_interval_seconds(), 30);
+        let cfg: HexgateConfig = serde_yaml_ng::from_str(legacy_yaml).unwrap();
+        assert!(cfg.has_legacy_payment_config());
 
-        let mut cfg_xorpay_norm = cfg_xorpay.clone();
-        cfg_xorpay_norm.normalize_legacy_fields();
-        assert_eq!(cfg_xorpay_norm.payment.effective_expire_seconds(), 900);
-        assert_eq!(cfg_xorpay_norm.payment.effective_query_interval_seconds(), 30);
-        assert_eq!(cfg_xorpay_norm.payment.xorpay.default_expire_seconds, 900);
-        assert_eq!(cfg_xorpay_norm.payment.xorpay.query_interval_seconds, 30);
-
-        // 2. Only top-level customized (xorpay omitted) -> top-level fallback works and clamps
-        let yaml_top = r#"
-payment:
-  default_expire_seconds: 1200
-  query_interval_seconds: 45
-"#;
-        let mut cfg_top: HexgateConfig = serde_yaml_ng::from_str(yaml_top).unwrap();
-        assert_eq!(cfg_top.payment.effective_expire_seconds(), 1200);
-        assert_eq!(cfg_top.payment.effective_query_interval_seconds(), 45);
-        cfg_top.normalize_legacy_fields();
-        assert_eq!(cfg_top.payment.xorpay.default_expire_seconds, 1200);
-        assert_eq!(cfg_top.payment.xorpay.query_interval_seconds, 45);
-
-        // 3. Clamping bounds [300, 7200] and [15, 3600]
-        let clamped = PaymentConfig {
-            xorpay: PaymentXorPayConfig {
-                default_expire_seconds: 60,
-                query_interval_seconds: 5,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(clamped.effective_expire_seconds(), 300);
-        assert_eq!(clamped.effective_query_interval_seconds(), 15);
+        let masked = cfg.masked_for_api();
+        assert!(!masked.has_legacy_payment_config());
+        let serialized = serde_yaml_ng::to_string(&masked).unwrap();
+        assert!(!serialized.contains("legacy-secret-value"));
+        assert!(!serialized.contains("legacy-xorpay-secret"));
+        assert!(!serialized.contains("payment_secret"));
+        assert!(!serialized.contains("xorpay"));
     }
 
     #[test]

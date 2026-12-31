@@ -41,19 +41,26 @@ use crate::{
             DanmakuFetchRpcRequest, DanmakuMatchRpcRequest, DanmakuMatchRpcResult,
             DanmakuMatchStatus, DanmakuSearchResult, DanmakuSearchRpcRequest,
             EMBY_MIGRATION_CAPABILITY, EVENT_DISPATCH_METHOD, EventDispatchRpcRequest,
-            IP_LOCATION_CAPABILITY, IpLocationRpcRequest, IpLocationRpcResult,
-            LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD, LUX_EDITION_HEXGATE,
-            LUX_EDITION_STANDARD, LoginBackgroundRpcResult, MAX_SUBTITLE_BYTES,
-            MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult,
-            MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD,
-            NotificationSendRpcResult, PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2,
-            PLUGIN_API_VERSION_V3, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
-            PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
-            PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU,
-            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION,
-            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
-            PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE, PluginConfigField, PluginConfigOption,
-            PluginEmbyRouteRequest, PluginEmbyRouteResponse, PluginUiPanelConfig,
+            HTTP_PUBLIC_WEBHOOK_CAPABILITY, IP_LOCATION_CAPABILITY, IpLocationRpcRequest,
+            IpLocationRpcResult, LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD,
+            LUX_EDITION_HEXGATE, LUX_EDITION_STANDARD, LoginBackgroundRpcResult,
+            MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
+            MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
+            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_API_VERSION,
+            PLUGIN_API_VERSION_V2, PLUGIN_API_VERSION_V3, PLUGIN_CATEGORY_MEDIA,
+            PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
+            PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
+            PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL,
+            PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE,
+            PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE,
+            PLUGIN_UI_MOUNT_ADMIN_NAV, PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL,
+            PLUGIN_UI_MOUNT_PUBLIC_PAGE, PLUGIN_UI_MOUNT_USER_PORTAL_NAV, PluginConfigField,
+            PluginConfigOption, PluginEmbyRouteRequest, PluginEmbyRouteResponse,
+            PluginPublicWebhook, PluginUiMount, PluginUiPanelConfig, QUOTA_BALANCE_METHOD,
+            QUOTA_CHARGE_HOOK_CAPABILITY, QUOTA_COMMIT_METHOD, QUOTA_REFUND_METHOD,
+            QUOTA_RESERVE_METHOD, QuotaBalanceRpcRequest, QuotaBalanceRpcResult,
+            QuotaCommitRpcRequest, QuotaCommitRpcResult, QuotaRefundRpcRequest,
+            QuotaRefundRpcResult, QuotaReserveRpcRequest, QuotaReserveRpcResult,
             SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD,
             SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_CAPABILITY,
             SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
@@ -550,6 +557,8 @@ pub struct PluginView {
     pub capabilities: Vec<String>,
     pub has_ui_panel: bool,
     pub ui_panel: Option<PluginUiPanelConfig>,
+    pub ui_mounts: Vec<PluginUiMount>,
+    pub public_webhooks: Vec<PluginPublicWebhook>,
     pub subscribed_events: Vec<String>,
     pub declared_network_permissions: Vec<String>,
     pub declared_host_api: Vec<String>,
@@ -900,6 +909,42 @@ fn is_strm_resolver_plugin(plugin: &DiscoveredPlugin) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginUiMountScope {
+    Admin,
+    User,
+    Public,
+}
+
+impl PluginUiMountScope {
+    pub fn matches_placement(self, placement: &str) -> bool {
+        match self {
+            Self::Admin => matches!(
+                placement,
+                PLUGIN_UI_MOUNT_ADMIN_NAV | PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL
+            ),
+            Self::User => placement == PLUGIN_UI_MOUNT_USER_PORTAL_NAV,
+            Self::Public => placement == PLUGIN_UI_MOUNT_PUBLIC_PAGE,
+        }
+    }
+
+    pub fn ui_base_url(self, plugin_id: &str) -> String {
+        match self {
+            Self::Admin => format!("/api/v1/admin/plugins/{plugin_id}/ui"),
+            Self::User => format!("/api/v1/user/plugins/{plugin_id}/ui"),
+            Self::Public => format!("/api/v1/public/plugins/{plugin_id}/ui"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivePluginUiMount {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub mount: PluginUiMount,
+    pub ui_base_url: String,
+}
+
 pub(super) fn is_ui_panel_plugin(plugin: &DiscoveredPlugin) -> bool {
     plugin.manifest.api_version >= PLUGIN_API_VERSION_V3
         && plugin
@@ -911,6 +956,29 @@ pub(super) fn is_ui_panel_plugin(plugin: &DiscoveredPlugin) -> bool {
             .capabilities
             .iter()
             .any(|capability| capability == UI_PANEL_CAPABILITY)
+}
+
+pub(super) fn is_public_webhook_plugin(plugin: &DiscoveredPlugin) -> bool {
+    plugin.manifest.api_version >= PLUGIN_API_VERSION_V3
+        && plugin
+            .manifest
+            .runtime
+            .is_uds_http(plugin.manifest.api_version)
+        && plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == HTTP_PUBLIC_WEBHOOK_CAPABILITY)
+        && !plugin.manifest.public_webhooks.is_empty()
+}
+
+pub(super) fn is_quota_charge_hook_plugin(plugin: &DiscoveredPlugin) -> bool {
+    plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
+        && plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == QUOTA_CHARGE_HOOK_CAPABILITY)
 }
 
 fn is_media_probe_plugin(plugin: &DiscoveredPlugin) -> bool {

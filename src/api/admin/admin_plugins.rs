@@ -18,6 +18,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             get(admin_list_chapter_sources),
         )
         .route(
+            "/api/v1/admin/plugins/ui-mounts",
+            get(admin_list_plugin_ui_mounts),
+        )
+        .route(
             "/api/v1/admin/plugins/installed",
             get(admin_list_installed_plugins),
         )
@@ -79,6 +83,56 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             "/api/v1/admin/plugins/{plugin_id}/ui/{*path}",
             any(admin_plugin_ui_proxy_path).layer(DefaultBodyLimit::max(
                 crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/user/plugins/ui-mounts",
+            get(user_list_plugin_ui_mounts),
+        )
+        .route(
+            "/api/v1/user/plugins/{plugin_id}/ui",
+            any(user_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/user/plugins/{plugin_id}/ui/",
+            any(user_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/user/plugins/{plugin_id}/ui/{*path}",
+            any(user_plugin_ui_proxy_path).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/public/plugins/ui-mounts",
+            get(public_list_plugin_ui_mounts),
+        )
+        .route(
+            "/api/v1/public/plugins/{plugin_id}/ui",
+            any(public_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/public/plugins/{plugin_id}/ui/",
+            any(public_plugin_ui_proxy_root).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/public/plugins/{plugin_id}/ui/{*path}",
+            any(public_plugin_ui_proxy_path).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_UI_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/public/plugins/{plugin_id}/webhook/{*path}",
+            any(public_plugin_webhook_proxy_path).layer(DefaultBodyLimit::max(
+                crate::application::plugin_protocol::MAX_PLUGIN_WEBHOOK_REQUEST_BYTES,
             )),
         )
         .route(
@@ -718,6 +772,9 @@ pub(crate) async fn admin_plugin_health(
 pub(in crate::api) struct PluginUiProxyResponse;
 
 const PLUGIN_UI_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const PLUGIN_WEBHOOK_PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PUBLIC_PLUGIN_UI_RATE_LIMIT: u32 = 120;
+const PUBLIC_PLUGIN_WEBHOOK_RATE_LIMIT: u32 = 120;
 
 fn is_allowed_plugin_ui_request_header(name: &str) -> bool {
     matches!(
@@ -731,6 +788,115 @@ fn is_allowed_plugin_ui_request_header(name: &str) -> bool {
             | "user-agent"
             | "x-requested-with"
     )
+}
+
+fn is_allowed_plugin_webhook_request_header(name: &str) -> bool {
+    if matches!(
+        name,
+        "accept"
+            | "content-type"
+            | "user-agent"
+            | "x-timestamp"
+            | "x-nonce"
+            | "x-request-id"
+            | "x-idempotency-key"
+            | "stripe-signature"
+    ) {
+        return true;
+    }
+    name.starts_with("x-signature")
+        || name.starts_with("x-webhook-")
+        || name.starts_with("x-hub-signature")
+        || name.starts_with("alipay-")
+        || name.starts_with("wechatpay-")
+}
+
+fn plugin_ui_mount_json(entry: &crate::application::plugins::ActivePluginUiMount) -> Value {
+    let raw_entry = entry.mount.entry_path.trim();
+    let ui_url = if raw_entry.is_empty() || raw_entry == "/" {
+        format!("{}/", entry.ui_base_url)
+    } else {
+        format!("{}{}", entry.ui_base_url, raw_entry)
+    };
+    json!({
+        "pluginId": entry.plugin_id,
+        "pluginName": entry.plugin_name,
+        "id": entry.mount.id,
+        "placement": entry.mount.placement,
+        "label": entry.mount.label,
+        "icon": entry.mount.icon,
+        "entryPath": entry.mount.entry_path,
+        "order": entry.mount.order,
+        "publicSlug": entry.mount.public_slug,
+        "uiBaseUrl": entry.ui_base_url,
+        "uiUrl": ui_url,
+    })
+}
+
+pub(crate) async fn admin_list_plugin_ui_mounts(
+    _admin: AdminUser,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let mounts = state
+        .plugins()
+        .list_active_ui_mounts(crate::application::plugins::PluginUiMountScope::Admin)
+        .await
+        .map_err(|error| plugin_error(&headers, error))?;
+    Ok(Json(json!({
+        "mounts": mounts.iter().map(plugin_ui_mount_json).collect::<Vec<_>>(),
+    })))
+}
+
+pub(crate) async fn user_list_plugin_ui_mounts(
+    _user: WebUser,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+) -> JsonResult {
+    let mounts = state
+        .plugins()
+        .list_active_ui_mounts(crate::application::plugins::PluginUiMountScope::User)
+        .await
+        .map_err(|error| plugin_error(&headers, error))?;
+    Ok(Json(json!({
+        "mounts": mounts.iter().map(plugin_ui_mount_json).collect::<Vec<_>>(),
+    })))
+}
+
+pub(crate) async fn public_list_plugin_ui_mounts(
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let ip_key = request_client_ip(&headers, &state)
+        .await
+        .unwrap_or_else(|| "unknown".to_owned());
+    if !state
+        .keyed_rate_limiter
+        .try_acquire(
+            &format!("public-plugin-mounts:{ip_key}"),
+            PUBLIC_PLUGIN_UI_RATE_LIMIT,
+        )
+        .await
+    {
+        return api_error(
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            lux::ApiErrorCode::RateLimited,
+            "请求过于频繁，请稍后重试",
+        )
+        .into_response();
+    }
+    match state
+        .plugins()
+        .list_active_ui_mounts(crate::application::plugins::PluginUiMountScope::Public)
+        .await
+    {
+        Ok(mounts) => Json(json!({
+            "mounts": mounts.iter().map(plugin_ui_mount_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(error) => plugin_error(&headers, error),
+    }
 }
 
 fn is_allowed_plugin_ui_response_header(name: &str) -> bool {
@@ -878,37 +1044,305 @@ async fn admin_plugin_ui_proxy(
     }
     forwarded_headers.push(("x-lux-plugin-ui-base".to_owned(), ui_base.clone()));
     forwarded_headers.push(("x-lux-admin-actor".to_owned(), actor_label.to_owned()));
+    forwarded_headers.push(("x-lux-actor-role".to_owned(), "admin".to_owned()));
+    if let Some(user_id) = actor.user_id.map(|id| id.to_string()) {
+        forwarded_headers.push(("x-lux-actor-id".to_owned(), user_id));
+    }
+
+    finish_plugin_ui_proxy(
+        crate::application::plugins::PluginUiMountScope::Admin,
+        safe_plugin_id,
+        &ui_base,
+        reqwest_method,
+        &sub_path,
+        uri.query(),
+        &forwarded_headers,
+        body.to_vec(),
+        &headers,
+        &state,
+    )
+    .await
+}
+
+pub(crate) async fn user_plugin_ui_proxy_root(
+    Path(plugin_id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    user_plugin_ui_proxy(plugin_id, "/".to_owned(), method, uri, headers, state, body).await
+}
+
+pub(crate) async fn user_plugin_ui_proxy_path(
+    Path((plugin_id, raw_path)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let sub_path = format!("/{}", raw_path.trim_start_matches('/'));
+    user_plugin_ui_proxy(plugin_id, sub_path, method, uri, headers, state, body).await
+}
+
+async fn user_plugin_ui_proxy(
+    plugin_id: String,
+    sub_path: String,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    state: ReadyAppState,
+    body: Bytes,
+) -> Response {
+    if !matches!(
+        method,
+        Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return api_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件页面不支持该 HTTP 方法",
+        )
+        .into_response();
+    }
+
+    let user = if matches!(method, Method::GET | Method::HEAD) {
+        match require_web_user(&headers, &state).await {
+            Ok(user) => user,
+            Err(response) => return *response,
+        }
+    } else {
+        match users::require_web_user_with_csrf(&headers, &state).await {
+            Ok(user) => user,
+            Err(response) => return *response,
+        }
+    };
+
+    let Some((safe_plugin_id, reqwest_method)) =
+        validate_plugin_proxy_target(&plugin_id, &sub_path, &method)
+    else {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件页面路径或标识无效",
+        )
+        .into_response();
+    };
+
+    let ui_base = format!("/api/v1/user/plugins/{safe_plugin_id}/ui");
+    let mut forwarded_headers = collect_allowed_ui_request_headers(&headers);
+    forwarded_headers.push(("x-lux-plugin-ui-base".to_owned(), ui_base.clone()));
+    forwarded_headers.push(("x-lux-actor-id".to_owned(), user.id.to_string()));
+    forwarded_headers.push((
+        "x-lux-actor-username".to_owned(),
+        user.username_normalized.clone(),
+    ));
+    forwarded_headers.push((
+        "x-lux-actor-role".to_owned(),
+        if user.is_admin { "admin" } else { "user" }.to_owned(),
+    ));
+
+    finish_plugin_ui_proxy(
+        crate::application::plugins::PluginUiMountScope::User,
+        safe_plugin_id,
+        &ui_base,
+        reqwest_method,
+        &sub_path,
+        uri.query(),
+        &forwarded_headers,
+        body.to_vec(),
+        &headers,
+        &state,
+    )
+    .await
+}
+
+pub(crate) async fn public_plugin_ui_proxy_root(
+    Path(plugin_id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    public_plugin_ui_proxy(plugin_id, "/".to_owned(), method, uri, headers, state, body).await
+}
+
+pub(crate) async fn public_plugin_ui_proxy_path(
+    Path((plugin_id, raw_path)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let sub_path = format!("/{}", raw_path.trim_start_matches('/'));
+    public_plugin_ui_proxy(plugin_id, sub_path, method, uri, headers, state, body).await
+}
+
+async fn public_plugin_ui_proxy(
+    plugin_id: String,
+    sub_path: String,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    state: ReadyAppState,
+    body: Bytes,
+) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
+        return api_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            lux::ApiErrorCode::InvalidRequest,
+            "公开插件页面不支持该 HTTP 方法",
+        )
+        .into_response();
+    }
+
+    let Some((safe_plugin_id, reqwest_method)) =
+        validate_plugin_proxy_target(&plugin_id, &sub_path, &method)
+    else {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件页面路径或标识无效",
+        )
+        .into_response();
+    };
+
+    let ip_key = request_client_ip(&headers, &state)
+        .await
+        .unwrap_or_else(|| "unknown".to_owned());
+    if !state
+        .keyed_rate_limiter
+        .try_acquire(
+            &format!("public-plugin-ui:{safe_plugin_id}:{ip_key}"),
+            PUBLIC_PLUGIN_UI_RATE_LIMIT,
+        )
+        .await
+    {
+        return api_error(
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            lux::ApiErrorCode::RateLimited,
+            "请求过于频繁，请稍后重试",
+        )
+        .into_response();
+    }
+
+    let ui_base = format!("/api/v1/public/plugins/{safe_plugin_id}/ui");
+    let mut forwarded_headers = collect_allowed_ui_request_headers(&headers);
+    forwarded_headers.push(("x-lux-plugin-ui-base".to_owned(), ui_base.clone()));
+
+    finish_plugin_ui_proxy(
+        crate::application::plugins::PluginUiMountScope::Public,
+        safe_plugin_id,
+        &ui_base,
+        reqwest_method,
+        &sub_path,
+        uri.query(),
+        &forwarded_headers,
+        body.to_vec(),
+        &headers,
+        &state,
+    )
+    .await
+}
+
+pub(crate) async fn public_plugin_webhook_proxy_path(
+    Path((plugin_id, raw_path)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    if !matches!(
+        method,
+        Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        return api_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件回调网关不支持该 HTTP 方法",
+        )
+        .into_response();
+    }
+    let sub_path = format!("/{}", raw_path.trim_start_matches('/'));
+    let Some((safe_plugin_id, reqwest_method)) =
+        validate_plugin_proxy_target(&plugin_id, &sub_path, &method)
+    else {
+        return api_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            lux::ApiErrorCode::InvalidRequest,
+            "插件回调路径或标识无效",
+        )
+        .into_response();
+    };
+
+    let ip_key = request_client_ip(&headers, &state)
+        .await
+        .unwrap_or_else(|| "unknown".to_owned());
+    if !state
+        .keyed_rate_limiter
+        .try_acquire(
+            &format!("public-plugin-webhook:{safe_plugin_id}:{ip_key}"),
+            PUBLIC_PLUGIN_WEBHOOK_RATE_LIMIT,
+        )
+        .await
+    {
+        return api_error(
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+            lux::ApiErrorCode::RateLimited,
+            "请求过于频繁，请稍后重试",
+        )
+        .into_response();
+    }
+
+    let mut forwarded_headers = Vec::with_capacity(12);
+    for (name, value) in &headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if !is_allowed_plugin_webhook_request_header(&lower) {
+            continue;
+        }
+        if let Ok(text) = value.to_str()
+            && !text.chars().any(char::is_control)
+        {
+            forwarded_headers.push((lower, text.to_owned()));
+        }
+    }
 
     let upstream = match state
         .plugins()
-        .proxy_ui_http(
+        .proxy_webhook_http(
             safe_plugin_id,
             reqwest_method,
             &sub_path,
             uri.query(),
             &forwarded_headers,
             body.to_vec(),
-            crate::application::plugin_protocol::MAX_PLUGIN_UI_RESPONSE_BYTES,
-            PLUGIN_UI_PROXY_TIMEOUT,
+            crate::application::plugin_protocol::MAX_PLUGIN_WEBHOOK_RESPONSE_BYTES,
+            PLUGIN_WEBHOOK_PROXY_TIMEOUT,
         )
         .await
     {
         Ok(response) => response,
-        Err(PluginServiceError::UnknownPlugin(_)) => {
+        Err(PluginServiceError::UnknownPlugin(_))
+        | Err(PluginServiceError::Unsupported(_))
+        | Err(PluginServiceError::InvalidRequest(_)) => {
             return api_error(
                 &headers,
                 StatusCode::NOT_FOUND,
                 lux::ApiErrorCode::NotFound,
-                "未找到指定插件",
-            )
-            .into_response();
-        }
-        Err(PluginServiceError::Unsupported(_)) => {
-            return api_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                lux::ApiErrorCode::NotFound,
-                "该插件未声明工作台界面能力",
+                "未找到匹配的插件回调入口",
             )
             .into_response();
         }
@@ -928,7 +1362,7 @@ async fn admin_plugin_ui_proxy(
                 &headers,
                 StatusCode::GATEWAY_TIMEOUT,
                 lux::ApiErrorCode::PluginUnavailable,
-                "插件工作台响应超时",
+                "插件回调响应超时",
             )
             .into_response();
         }
@@ -937,11 +1371,176 @@ async fn admin_plugin_ui_proxy(
                 &headers,
                 StatusCode::BAD_GATEWAY,
                 lux::ApiErrorCode::PluginUnavailable,
-                "插件工作台进程响应异常",
+                "插件回调进程响应异常",
             )
             .into_response();
         }
         Err(error) => return plugin_error(&headers, error),
+    };
+
+    let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    tracing::info!(
+        plugin_id = %safe_plugin_id,
+        method = %method,
+        status = status.as_u16(),
+        "forwarded public plugin webhook request"
+    );
+
+    let mut response_headers = HeaderMap::new();
+    for (name, value) in upstream.headers {
+        let lower = name.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "content-type" | "cache-control") {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            response_headers.append(header_name, header_value);
+        }
+    }
+    response_headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response_headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+
+    let mut response = (status, response_headers, upstream.body).into_response();
+    response.extensions_mut().insert(PluginUiProxyResponse);
+    response
+}
+
+fn validate_plugin_proxy_target<'a>(
+    plugin_id: &'a str,
+    sub_path: &str,
+    method: &Method,
+) -> Option<(&'a str, reqwest::Method)> {
+    if sub_path.contains('\\')
+        || sub_path.contains('?')
+        || sub_path.contains('#')
+        || sub_path.chars().any(char::is_control)
+        || sub_path.split('/').any(|segment| segment == "..")
+    {
+        return None;
+    }
+    let safe_plugin_id = plugin_id.trim();
+    if safe_plugin_id.is_empty()
+        || safe_plugin_id.len() > 128
+        || safe_plugin_id.chars().any(char::is_control)
+        || safe_plugin_id.contains('/')
+        || safe_plugin_id.contains('\\')
+    {
+        return None;
+    }
+    let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes()).ok()?;
+    Some((safe_plugin_id, reqwest_method))
+}
+
+fn collect_allowed_ui_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut forwarded = Vec::with_capacity(10);
+    for (name, value) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if !is_allowed_plugin_ui_request_header(&lower) {
+            continue;
+        }
+        if let Ok(text) = value.to_str()
+            && !text.chars().any(char::is_control)
+        {
+            forwarded.push((lower, text.to_owned()));
+        }
+    }
+    forwarded
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_plugin_ui_proxy(
+    scope: crate::application::plugins::PluginUiMountScope,
+    safe_plugin_id: &str,
+    ui_base: &str,
+    reqwest_method: reqwest::Method,
+    sub_path: &str,
+    query: Option<&str>,
+    forwarded_headers: &[(String, String)],
+    body: Vec<u8>,
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Response {
+    let upstream = match state
+        .plugins()
+        .proxy_ui_http_for_scope(
+            scope,
+            safe_plugin_id,
+            reqwest_method,
+            sub_path,
+            query,
+            forwarded_headers,
+            body,
+            crate::application::plugin_protocol::MAX_PLUGIN_UI_RESPONSE_BYTES,
+            PLUGIN_UI_PROXY_TIMEOUT,
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(PluginServiceError::UnknownPlugin(_)) => {
+            return api_error(
+                headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "未找到指定插件",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Unsupported(_)) => {
+            return api_error(
+                headers,
+                StatusCode::NOT_FOUND,
+                lux::ApiErrorCode::NotFound,
+                "该插件未声明工作台界面能力",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::InvalidRequest(_)) => {
+            return api_error(
+                headers,
+                StatusCode::FORBIDDEN,
+                lux::ApiErrorCode::PermissionDenied,
+                "请求路径超出该插件声明的挂载范围",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Unavailable(_)) => {
+            return api_error(
+                headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                lux::ApiErrorCode::PluginUnavailable,
+                "插件未启用或暂时不可用",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Runtime(
+            crate::application::plugin_runtime::PluginRuntimeError::Timeout,
+        )) => {
+            return api_error(
+                headers,
+                StatusCode::GATEWAY_TIMEOUT,
+                lux::ApiErrorCode::PluginUnavailable,
+                "插件工作台响应超时",
+            )
+            .into_response();
+        }
+        Err(PluginServiceError::Runtime(_)) => {
+            return api_error(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                lux::ApiErrorCode::PluginUnavailable,
+                "插件工作台进程响应异常",
+            )
+            .into_response();
+        }
+        Err(error) => return plugin_error(headers, error),
     };
 
     let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -950,7 +1549,7 @@ async fn admin_plugin_ui_proxy(
     for (name, value) in upstream.headers {
         let lower = name.to_ascii_lowercase();
         let allowed = is_allowed_plugin_ui_response_header(&lower)
-            || (lower == "location" && is_safe_plugin_ui_redirect_location(&value, &ui_base));
+            || (lower == "location" && is_safe_plugin_ui_redirect_location(&value, ui_base));
         if !allowed {
             continue;
         }
@@ -1072,6 +1671,38 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
             })
         })
         .collect();
+    let ui_panel = plugin.ui_panel.as_ref().map(|panel| {
+        json!({
+            "title": panel.title,
+            "entryPath": panel.entry_path,
+        })
+    });
+    let ui_mounts: Vec<Value> = plugin
+        .ui_mounts
+        .iter()
+        .map(|mount| {
+            json!({
+                "id": mount.id,
+                "placement": mount.placement,
+                "label": mount.label,
+                "icon": mount.icon,
+                "entryPath": mount.entry_path,
+                "order": mount.order,
+                "publicSlug": mount.public_slug,
+            })
+        })
+        .collect();
+    let public_webhooks: Vec<Value> = plugin
+        .public_webhooks
+        .iter()
+        .map(|wh| {
+            json!({
+                "id": wh.id,
+                "pathPrefix": wh.path_prefix,
+                "methods": wh.methods,
+            })
+        })
+        .collect();
     json!({
         "id": plugin.id,
         "name": plugin.name,
@@ -1110,10 +1741,9 @@ pub(crate) fn plugin_json(plugin: &crate::application::plugins::PluginView) -> V
         "builtin": plugin.builtin,
         "uninstallable": plugin.uninstallable,
         "hasUiPanel": plugin.has_ui_panel,
-        "uiPanel": plugin.ui_panel.as_ref().map(|panel| json!({
-            "title": panel.title,
-            "entryPath": panel.entry_path,
-        })),
+        "uiPanel": ui_panel,
+        "uiMounts": ui_mounts,
+        "publicWebhooks": public_webhooks,
     })
 }
 

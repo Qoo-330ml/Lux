@@ -69,7 +69,6 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # Crypto & hashing (for 115 m115 / ec115 / OSS HMAC-SHA1 / JWT / password)
 aes = "0.8"
-aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
 p224 = { version = "0.13", features = ["ecdh", "arithmetic"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
@@ -153,8 +152,8 @@ hexgate-server = { workspace = true }
 hexgate-strm = { workspace = true }
 hexgate-subscription = { workspace = true }
 libc = "0.2"
-lux-plugin-protocol = { path = "crates/lux-plugin-protocol" }
-lux-plugin-supervisor = { path = "crates/lux-plugin-supervisor" }
+lux-plugin-protocol = { workspace = true }
+lux-plugin-supervisor = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 imageproc = "0.25"
 md-5 = "0.11"

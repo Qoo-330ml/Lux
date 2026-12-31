@@ -100,7 +100,7 @@ pub enum MediaRequestActionError {
     ViewOnly,
     CooldownActive { days_remaining: i64 },
     QuotaExceeded(String),
-    InsufficientGranules { required: i64 },
+    QuotaChargeFailed(String),
     NotFound(String),
     InvalidInput(String),
     Internal(String),
@@ -118,9 +118,7 @@ impl std::fmt::Display for MediaRequestActionError {
                 write!(f, "recently rejected; retry after {days_remaining} day(s)")
             }
             Self::QuotaExceeded(msg) => write!(f, "{msg}"),
-            Self::InsufficientGranules { required } => {
-                write!(f, "insufficient granules (requires {required})")
-            }
+            Self::QuotaChargeFailed(msg) => write!(f, "{msg}"),
             Self::NotFound(msg) => write!(f, "{msg}"),
             Self::InvalidInput(msg) => write!(f, "{msg}"),
             Self::Internal(msg) => write!(f, "{msg}"),
@@ -141,8 +139,6 @@ pub async fn resolve_effective_policy(
             max_pending_requests: 0,
             max_requests_per_day: 0,
             max_requests_per_week: 0,
-            granules_cost_movie: 0,
-            granules_cost_series: 0,
             default_rule_set_id: None,
             updated_at: String::new(),
         };
@@ -155,7 +151,7 @@ pub async fn resolve_effective_policy(
 }
 
 /// Submits a media request (or +1 vote / direct admin subscription) with policy, cooldown,
-/// quota, optional granules deduction, idempotent subscription upsert, and notifications.
+/// quota, optional plugin quota charge hook, idempotent subscription upsert, and notifications.
 pub async fn submit_media_request(
     state: &AppState,
     input: SubmitMediaRequestInput,
@@ -212,8 +208,9 @@ pub async fn submit_media_request(
         false
     };
 
-    // Enforce rejection cooldown, quotas, and optional granules only for non-admin new votes.
-    let mut granules_charged: i64 = 0;
+    // Enforce rejection cooldown, quotas, and optional plugin quota charge only for non-admin new votes.
+    let mut charge_receipt_id = String::new();
+    let mut charge_status = String::new();
     if !input.is_admin && !already_voted {
         // 1. Rejection cooldown check
         if existing_active.is_none()
@@ -278,40 +275,42 @@ pub async fn submit_media_request(
             }
         }
 
-        // 3. Optional granules deduction
-        let required_cost = if kind == "movie" {
-            policy.granules_cost_movie
-        } else {
-            policy.granules_cost_series
-        };
-        if required_cost > 0 {
-            let idem_key = format!(
-                "media_req_hold:{}:{}:{}:{}",
+        // 3. Optional plugin quota charge hook (ADR-059 Primitive 4):
+        //    No plugin enabled -> fail-open (free); plugin enabled -> reserve & fail-closed on error.
+        if let Some(quota_bridge) = state.host_quota_charge()
+            && quota_bridge.is_enabled().await
+        {
+            let action = if kind == "movie" {
+                "media_request.movie"
+            } else {
+                "media_request.series"
+            };
+            let reference_id = format!(
+                "media_req:{}:{}:{}:{}",
                 kind,
                 input.tmdb_id,
                 input.lux_user_id,
                 Utc::now().timestamp()
             );
-            let note = format!("求片扣除积分：{}", input.title);
-            match state
-                .store
-                .apply_wallet_delta(
-                    &input.lux_user_id,
-                    -required_cost,
-                    "media_request_hold",
-                    &note,
-                    &input.lux_username,
-                    &idem_key,
-                )
+            let metadata = serde_json::json!({
+                "kind": kind,
+                "tmdb_id": input.tmdb_id,
+                "title": input.title,
+                "note": format!("求片预扣：{}", input.title),
+            });
+            match quota_bridge
+                .reserve(&input.lux_user_id, action, &reference_id, metadata)
                 .await
             {
-                Ok(_) => {
-                    granules_charged = required_cost;
+                Ok(Some(res)) => {
+                    if res.charged && !res.receipt_id.trim().is_empty() {
+                        charge_receipt_id = res.receipt_id;
+                        charge_status = "reserved".to_owned();
+                    }
                 }
-                Err(_) => {
-                    return Err(MediaRequestActionError::InsufficientGranules {
-                        required: required_cost,
-                    });
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(MediaRequestActionError::QuotaChargeFailed(err.to_string()));
                 }
             }
         }
@@ -341,31 +340,32 @@ pub async fn submit_media_request(
             source_channel: input.source_channel.clone(),
             source_client: input.source_client.clone(),
             initial_status,
-            granules_charged,
+            charge_receipt_id: charge_receipt_id.clone(),
+            charge_status: charge_status.clone(),
         })
         .await
     {
         Ok(o) => o,
         Err(e) => {
-            if granules_charged > 0 {
-                let _ = refund_user_granules(
+            if !charge_receipt_id.is_empty() {
+                let _ = refund_quota_receipt(
                     state,
-                    &input.lux_user_id,
-                    granules_charged,
-                    &format!("求片创建失败退款：{}", input.title),
-                    &format!(
-                        "media_req_rollback:{}:{}:{}:{}",
-                        kind,
-                        input.tmdb_id,
-                        input.lux_user_id,
-                        Utc::now().timestamp()
-                    ),
+                    &charge_receipt_id,
+                    &format!("求片创建失败退还：{}", input.title),
                 )
                 .await;
             }
             return Err(MediaRequestActionError::Internal(e.to_string()));
         }
     };
+
+    if should_auto_subscribe && !charge_receipt_id.is_empty() {
+        let _ = commit_quota_receipt(state, &charge_receipt_id).await;
+        let _ = state
+            .store
+            .mark_media_request_votes_committed(outcome.request.id)
+            .await;
+    }
 
     let mut request = outcome.request;
     let mut subscription_id = request.subscription_id;
@@ -488,7 +488,7 @@ pub async fn submit_media_request(
     })
 }
 
-/// Safely withdraws a user's virtual favorite / media request vote and refunds granules if pending.
+/// Safely withdraws a user's virtual favorite / media request vote and refunds any reserved quota receipt.
 pub async fn withdraw_media_request(
     state: &AppState,
     kind: &str,
@@ -501,15 +501,8 @@ pub async fn withdraw_media_request(
         .await
         .map_err(|e| e.to_string())?;
     if let Some(ref w) = outcome {
-        if w.granules_to_refund > 0 {
-            let _ = refund_user_granules(
-                state,
-                lux_user_id,
-                w.granules_to_refund,
-                "撤回待审核求片退还积分",
-                &format!("media_req_withdraw_refund:{}:{}", w.request_id, lux_user_id),
-            )
-            .await;
+        if let Some(ref receipt_id) = w.refund_receipt_id {
+            let _ = refund_quota_receipt(state, receipt_id, "撤回待审核求片退还").await;
         }
         state.emit_topic_event(
             "media_requests",
@@ -578,6 +571,24 @@ pub async fn approve_media_request(
         .map_err(|e| MediaRequestActionError::Internal(e.to_string()))?
         .unwrap_or(req);
 
+    // Commit any reserved quota charge receipts on approval.
+    if let Ok(votes_map) = state
+        .store
+        .list_media_request_votes_by_request_ids(&[request_id])
+        .await
+        && let Some(votes) = votes_map.get(&request_id)
+    {
+        for vote in votes {
+            if !vote.charge_receipt_id.trim().is_empty() && vote.charge_status == "reserved" {
+                let _ = commit_quota_receipt(state, &vote.charge_receipt_id).await;
+            }
+        }
+        let _ = state
+            .store
+            .mark_media_request_votes_committed(request_id)
+            .await;
+    }
+
     state.emit_topic_event(
         "media_requests",
         json!({
@@ -590,7 +601,7 @@ pub async fn approve_media_request(
     Ok((updated, sub_outcome.subscription_id))
 }
 
-/// Rejects a pending media request and refunds granules to every charged requester.
+/// Rejects a pending media request and refunds any reserved quota receipts via the active quota plugin.
 pub async fn reject_media_request(
     state: &AppState,
     request_id: i64,
@@ -608,31 +619,16 @@ pub async fn reject_media_request(
         )));
     };
 
-    let mut total_refunded: i64 = 0;
+    let mut refunded_count: i64 = 0;
     for vote in &votes {
-        if vote.granules_charged > 0 && vote.granules_refunded == 0 {
+        if !vote.charge_receipt_id.trim().is_empty() && vote.charge_status == "reserved" {
             let note = if review_note.trim().is_empty() {
-                format!("求片未通过退还积分：{}", updated.title)
+                format!("求片未通过退还：{}", updated.title)
             } else {
-                format!(
-                    "求片未通过退还积分：{}（{}）",
-                    updated.title,
-                    review_note.trim()
-                )
+                format!("求片未通过退还：{}（{}）", updated.title, review_note.trim())
             };
-            if refund_user_granules(
-                state,
-                &vote.lux_user_id,
-                vote.granules_charged,
-                &note,
-                &format!(
-                    "media_req_reject_refund:{}:{}",
-                    updated.id, vote.lux_user_id
-                ),
-            )
-            .await
-            {
-                total_refunded += vote.granules_charged;
+            if refund_quota_receipt(state, &vote.charge_receipt_id, &note).await {
+                refunded_count += 1;
             }
         }
     }
@@ -642,11 +638,11 @@ pub async fn reject_media_request(
         json!({
             "action": "rejected",
             "request_id": updated.id,
-            "refunded_granules": total_refunded,
+            "refunded_receipts": refunded_count,
         }),
     );
 
-    Ok((updated, total_refunded))
+    Ok((updated, refunded_count))
 }
 
 /// Dispatches fulfillment notification for a newly fulfilled media request.
@@ -683,26 +679,27 @@ pub async fn notify_media_request_fulfilled(
     .await;
 }
 
-async fn refund_user_granules(
-    state: &AppState,
-    lux_user_id: &str,
-    amount: i64,
-    note: &str,
-    idempotency_key: &str,
-) -> bool {
-    if amount <= 0 {
+async fn commit_quota_receipt(state: &AppState, receipt_id: &str) -> bool {
+    if receipt_id.trim().is_empty() {
         return false;
     }
-    state
-        .store
-        .apply_wallet_delta(
-            lux_user_id,
-            amount,
-            "media_request_refund",
-            note,
-            "system",
-            idempotency_key,
-        )
+    let Some(bridge) = state.host_quota_charge() else {
+        return false;
+    };
+    let idempotency_key = format!("commit:{receipt_id}");
+    bridge.commit(receipt_id, &idempotency_key).await.is_ok()
+}
+
+async fn refund_quota_receipt(state: &AppState, receipt_id: &str, reason: &str) -> bool {
+    if receipt_id.trim().is_empty() {
+        return false;
+    }
+    let Some(bridge) = state.host_quota_charge() else {
+        return false;
+    };
+    let idempotency_key = format!("refund:{receipt_id}");
+    bridge
+        .refund(receipt_id, &idempotency_key, reason)
         .await
         .is_ok()
 }
@@ -902,9 +899,9 @@ async fn admin_reject_media_request(
         claims.user.as_str()
     };
     match reject_media_request(&state, id, reviewer, &payload.review_note).await {
-        Ok((request, refunded_granules)) => api_ok(json!({
+        Ok((request, refunded_receipts)) => api_ok(json!({
             "request": request,
-            "refunded_granules": refunded_granules,
+            "refunded_receipts": refunded_receipts,
         })),
         Err(MediaRequestActionError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
         Err(MediaRequestActionError::InvalidInput(msg)) => api_err(StatusCode::BAD_REQUEST, msg),
@@ -1012,10 +1009,6 @@ struct UpsertGroupPolicyBody {
     #[serde(default)]
     max_requests_per_week: i64,
     #[serde(default)]
-    granules_cost_movie: i64,
-    #[serde(default)]
-    granules_cost_series: i64,
-    #[serde(default)]
     default_rule_set_id: Option<i64>,
 }
 
@@ -1031,8 +1024,6 @@ async fn admin_upsert_group_policy(
         max_pending_requests: body.max_pending_requests,
         max_requests_per_day: body.max_requests_per_day,
         max_requests_per_week: body.max_requests_per_week,
-        granules_cost_movie: body.granules_cost_movie,
-        granules_cost_series: body.granules_cost_series,
         default_rule_set_id: body.default_rule_set_id,
         updated_at: String::new(),
     };
@@ -1092,8 +1083,8 @@ async fn portal_list_my_requests(
                 "review_note": req.review_note,
                 "fulfilled_lux_item_id": req.fulfilled_lux_item_id,
                 "fulfilled_at": req.fulfilled_at,
-                "granules_charged": vote.granules_charged,
-                "granules_refunded": vote.granules_refunded != 0,
+                "charge_receipt_id": vote.charge_receipt_id,
+                "charge_status": vote.charge_status,
                 "can_withdraw": req.status == "pending",
                 "created_at": vote.created_at,
                 "updated_at": req.updated_at,
@@ -1119,7 +1110,7 @@ async fn portal_withdraw_my_request(
         Ok(Some(outcome)) => api_ok(json!({
             "request_id": outcome.request_id,
             "request_cancelled": outcome.request_cancelled,
-            "granules_refunded": outcome.granules_to_refund,
+            "refund_receipt_id": outcome.refund_receipt_id,
             "status": outcome.status_after,
         })),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "vote not found for current user"),
@@ -1129,11 +1120,75 @@ async fn portal_withdraw_my_request(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use hexgate_core::{HexError, HostQuotaChargeBridge, HostQuotaChargeReserveResult};
     use hexgate_db::Database;
+    use parking_lot::Mutex;
+
+    use super::*;
+
+    struct MockQuotaBridge {
+        enabled: bool,
+        fail_reserve: bool,
+        reserved: Mutex<Vec<String>>,
+        committed: Mutex<Vec<String>>,
+        refunded: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HostQuotaChargeBridge for MockQuotaBridge {
+        async fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+
+        async fn reserve(
+            &self,
+            _user_id: &str,
+            _action: &str,
+            idempotency_key: &str,
+            _metadata: serde_json::Value,
+        ) -> hexgate_core::Result<Option<HostQuotaChargeReserveResult>> {
+            if !self.enabled {
+                return Ok(None);
+            }
+            if self.fail_reserve {
+                return Err(HexError::InvalidInput("insufficient quota balance".into()));
+            }
+            let receipt = format!("rcpt:{idempotency_key}");
+            self.reserved.lock().push(receipt.clone());
+            Ok(Some(HostQuotaChargeReserveResult {
+                receipt_id: receipt,
+                charged: true,
+                amount: 10,
+                balance_after: Some(20),
+                currency_label: Some("积分".to_owned()),
+            }))
+        }
+
+        async fn commit(
+            &self,
+            receipt_id: &str,
+            _idempotency_key: &str,
+        ) -> hexgate_core::Result<()> {
+            self.committed.lock().push(receipt_id.to_owned());
+            Ok(())
+        }
+
+        async fn refund(
+            &self,
+            receipt_id: &str,
+            _idempotency_key: &str,
+            _reason: &str,
+        ) -> hexgate_core::Result<()> {
+            self.refunded.lock().push(receipt_id.to_owned());
+            Ok(())
+        }
+    }
 
     #[tokio::test]
-    async fn submit_quota_granules_and_reject_refund_work_end_to_end() {
+    async fn submit_quota_charge_hook_and_reject_refund_work_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(dir.path().join("config.yaml"), db)
@@ -1164,7 +1219,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(disabled_err, MediaRequestActionError::Disabled));
 
-        // Enable virtual catalog + set default policy with granules cost & pending limit = 1.
+        // Enable virtual catalog + set default policy with pending limit = 1.
         state
             .store
             .save_virtual_catalog_settings(&VirtualCatalogSettings {
@@ -1181,23 +1236,78 @@ mod tests {
                 max_pending_requests: 1,
                 max_requests_per_day: 5,
                 max_requests_per_week: 10,
-                granules_cost_movie: 20,
-                granules_cost_series: 30,
                 default_rule_set_id: None,
                 updated_at: String::new(),
             })
             .await
             .unwrap();
 
-        // Seed user-1 with 50 granules.
-        sqlx::query(
-            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, granules) VALUES ('user-1', 'alice', 50)",
+        // 1. Without any quota plugin attached -> free request succeeds (fail-open).
+        let free_res = submit_media_request(
+            &state,
+            SubmitMediaRequestInput {
+                kind: "movie".into(),
+                tmdb_id: 603,
+                douban_id: String::new(),
+                title: "The Matrix".into(),
+                original_title: "The Matrix".into(),
+                year: 1999,
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                requested_seasons: vec![],
+                lux_user_id: "user-free".into(),
+                lux_username: "bob".into(),
+                is_admin: false,
+                source_channel: "emby_favorite".into(),
+                source_client: "Yamby".into(),
+            },
         )
-        .execute(state.store.pool())
         .await
         .unwrap();
+        assert!(free_res.vote.charge_receipt_id.is_empty());
+        assert!(free_res.vote.charge_status.is_empty());
 
-        // Submit TV request -> charges 30 granules (balance = 20).
+        // 2. With failing quota bridge -> fail-closed returns QuotaChargeFailed.
+        state.set_host_quota_charge(Some(Arc::new(MockQuotaBridge {
+            enabled: true,
+            fail_reserve: true,
+            reserved: Mutex::new(Vec::new()),
+            committed: Mutex::new(Vec::new()),
+            refunded: Mutex::new(Vec::new()),
+        })));
+        let err = submit_media_request(
+            &state,
+            SubmitMediaRequestInput {
+                kind: "tv".into(),
+                tmdb_id: 89275,
+                douban_id: String::new(),
+                title: "庆余年".into(),
+                original_title: "庆余年".into(),
+                year: 2019,
+                poster_path: "/p.jpg".into(),
+                backdrop_path: "/b.jpg".into(),
+                requested_seasons: vec![1],
+                lux_user_id: "user-1".into(),
+                lux_username: "alice".into(),
+                is_admin: false,
+                source_channel: "emby_favorite".into(),
+                source_client: "Yamby".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MediaRequestActionError::QuotaChargeFailed(_)));
+
+        // 3. With healthy quota bridge -> reserves receipt on submit and refunds on reject.
+        let bridge = Arc::new(MockQuotaBridge {
+            enabled: true,
+            fail_reserve: false,
+            reserved: Mutex::new(Vec::new()),
+            committed: Mutex::new(Vec::new()),
+            refunded: Mutex::new(Vec::new()),
+        });
+        state.set_host_quota_charge(Some(bridge.clone()));
+
         let res = submit_media_request(
             &state,
             SubmitMediaRequestInput {
@@ -1220,16 +1330,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res.request.status, "pending");
-        assert!(!res.auto_subscribed);
-        let bal: i64 = sqlx::query_scalar(
-            "SELECT granules FROM emby_user_accounts WHERE emby_user_id = 'user-1'",
-        )
-        .fetch_one(state.store.pool())
-        .await
-        .unwrap();
-        assert_eq!(bal, 20);
+        assert_eq!(res.vote.charge_status, "reserved");
+        assert!(!res.vote.charge_receipt_id.is_empty());
+        assert_eq!(bridge.reserved.lock().len(), 1);
 
-        // Second request hits pending quota limit = 1.
+        // Second request hits pending quota limit = 1 without calling reserve again.
         let quota_err = submit_media_request(
             &state,
             SubmitMediaRequestInput {
@@ -1255,20 +1360,15 @@ mod tests {
             quota_err,
             MediaRequestActionError::QuotaExceeded(_)
         ));
+        assert_eq!(bridge.reserved.lock().len(), 1);
 
-        // Reject request -> refunds 30 granules (balance restored to 50).
-        let (rejected, refunded) =
+        // Reject request -> refunds reserved receipt via quota bridge.
+        let (rejected, refunded_count) =
             reject_media_request(&state, res.request.id, "admin", "已有替代片源")
                 .await
                 .unwrap();
         assert_eq!(rejected.status, "rejected");
-        assert_eq!(refunded, 30);
-        let bal_after: i64 = sqlx::query_scalar(
-            "SELECT granules FROM emby_user_accounts WHERE emby_user_id = 'user-1'",
-        )
-        .fetch_one(state.store.pool())
-        .await
-        .unwrap();
-        assert_eq!(bal_after, 50);
+        assert_eq!(refunded_count, 1);
+        assert_eq!(bridge.refunded.lock().as_slice(), &[res.vote.charge_receipt_id]);
     }
 }

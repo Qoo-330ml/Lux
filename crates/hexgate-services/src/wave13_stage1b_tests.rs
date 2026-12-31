@@ -8,7 +8,6 @@
 //! 6. `IpLocationService` client timeout rebuild, 2x transient retry, & `HEXGATE_CLOUD_URL` lookup/report
 //! 7. `HexPoolPurityFilter`, `scan_and_sync_driver`, `ingest_strm_changes`, & 404 auto-disable
 //! 8. `NotificationService::send_rich_notification` (WeCom `news` card, Telegram photo/HTML, Bark, Webhook)
-//! 9. `GraceWorker` Day-25/Day-30 alert reporting & `PaymentReconciler` anomaly reporting + hooks
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,11 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use hexgate_core::budget::AccountBudgetRegistry;
 use hexgate_core::config::{
-    EmbyConfig, HexPoolConfig, IpLocationConfig, LocalRootConfig, PaymentConfig, PluginHostPolicy,
+    EmbyConfig, HexPoolConfig, IpLocationConfig, LocalRootConfig, PluginHostPolicy,
     PluginInstanceConfig,
 };
 use hexgate_core::{
@@ -37,7 +36,6 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsFrame;
 
-use crate::economy::{EconomyService, EconomySettings, GraceRunReport, GraceWorker};
 use crate::emby_client::{EmbyHttpClient, EmbyItemDetail};
 use crate::filemanager::{
     FileManagerService, TransferEndpoint, TransferProgress, BRIDGE_COPY_MAX_DEPTH,
@@ -51,9 +49,6 @@ use crate::host_policy::{HostPolicyRegistry, StorageHostPolicy};
 use crate::iplocation::IpLocationService;
 use crate::mediasegments::{MediaSegmentsService, STATUS_OK, TYPE_INTRO};
 use crate::notification::{NotificationChannel, NotificationService, RichNotificationPayload};
-use crate::payment::{
-    CreateOrderRequest, PaymentProductRow, PaymentReconciler, PaymentService, ReconcileReport,
-};
 
 #[derive(Debug, Clone)]
 struct RecordedReq {
@@ -1664,153 +1659,3 @@ async fn wave13_rich_notification_wecom_news_telegram_bark_and_webhook() {
     assert_eq!(wh_json["markdown"], true);
 }
 
-// =============================================================================
-// 8. `GraceWorker` Day-25 / Day-30 Alert Reporting & `PaymentReconciler` Anomaly Reporting
-// =============================================================================
-
-#[tokio::test]
-async fn wave13_grace_worker_and_payment_reconciler_admin_alert_hooks() {
-    let db = Database::open_in_memory().await.unwrap();
-    let store = db.store();
-
-    // --- GraceWorker Day-25 warning + Day-30 auto-ban ---
-    let eco = EconomyService::new(store.clone());
-    let settings = EconomySettings {
-        enabled: true,
-        daily_grace_cost: 10,
-        grace_warn_day: 25,
-        max_grace_days: 30,
-        ..Default::default()
-    };
-    eco.save_economy_settings(&settings).await.unwrap();
-
-    // User 1: expired, 24 grace days already deducted, 100 granules -> today hits day 25 warning!
-    eco.ensure_user_account("u-day25", "Alice25").await.unwrap();
-    eco.admin_airdrop(&["u-day25".into()], 100, "seed", "admin")
-        .await
-        .unwrap();
-    let past_exp = (Utc::now() - ChronoDuration::days(35)).to_rfc3339();
-    sqlx::query(
-        "UPDATE emby_user_accounts SET expires_at = ?, grace_deducted_days = 24 WHERE emby_user_id = 'u-day25'",
-    )
-    .bind(&past_exp)
-    .execute(store.pool())
-    .await
-    .unwrap();
-
-    // User 2: expired, 30 grace days exhausted -> auto-banned on Day 30!
-    eco.ensure_user_account("u-day30", "Bob30").await.unwrap();
-    sqlx::query(
-        "UPDATE emby_user_accounts SET expires_at = ?, grace_deducted_days = 30 WHERE emby_user_id = 'u-day30'",
-    )
-    .bind(&past_exp)
-    .execute(store.pool())
-    .await
-    .unwrap();
-
-    let captured_grace = Arc::new(Mutex::new(Vec::<GraceRunReport>::new()));
-    let cap_g = captured_grace.clone();
-    let worker = GraceWorker::new(eco, Duration::from_secs(3600)).with_alert_hook(move |rep| {
-        cap_g.lock().unwrap().push(rep.clone());
-    });
-
-    let report = worker.run_now_report().await.unwrap();
-    assert_eq!(report.day25_warnings.len(), 1);
-    assert_eq!(report.day25_warnings[0].emby_user_id, "u-day25");
-    assert_eq!(report.day25_warnings[0].grace_days, 25);
-    assert_eq!(report.day25_warnings[0].remaining_granules, 90);
-    assert_eq!(report.day30_banned.len(), 1);
-    assert_eq!(report.day30_banned[0].emby_user_id, "u-day30");
-    assert_eq!(captured_grace.lock().unwrap().len(), 1);
-
-    // --- PaymentReconciler anomaly detection & admin hook ---
-    let (xorpay_url, _) = spawn_http_mock(Arc::new(|req| {
-        if req.path.contains("/api/query2/") {
-            return (
-                200,
-                json!({
-                    "status": "fee_error",
-                    "aoid": "ao-fee-999"
-                })
-                .to_string(),
-                vec![],
-            );
-        }
-        (404, String::new(), vec![])
-    }))
-    .await;
-
-    let mut pay_cfg = PaymentConfig {
-        enabled: true,
-        ..Default::default()
-    };
-    pay_cfg.xorpay.aid = "aid1".into();
-    pay_cfg.xorpay.app_secret = "sec1".into();
-    pay_cfg.xorpay.api_base = xorpay_url;
-
-    let pay = PaymentService::with_config(
-        store.clone(),
-        pay_cfg,
-        None,
-        "https://shop.example.com",
-        b"wave13-pay-secret",
-    )
-    .unwrap();
-
-    pay.save_product(&PaymentProductRow {
-        id: "prod_anom".into(),
-        name: "月卡".into(),
-        description: String::new(),
-        product_type: "renew".into(),
-        price_cents: 1500,
-        currency: "CNY".into(),
-        duration_days: 30,
-        group_id: String::new(),
-        library_scope: "all".into(),
-        badge: String::new(),
-        features_json: "[]".into(),
-        enabled: true,
-        sort_order: 1,
-        stock: 10,
-        reserved: 0,
-        sold: 0,
-        per_user_limit: 0,
-    })
-    .await
-    .unwrap();
-
-    let ord = pay
-        .create_order(&CreateOrderRequest {
-            product_id: "prod_anom".into(),
-            emby_user_id: "u-day25".into(),
-            emby_user_name: "Alice25".into(),
-            provider: "xorpay".into(),
-            pay_type: "alipay".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    // Backdate expiry and attach provider_order_id so reconciler queries upstream -> fee_error!
-    sqlx::query(
-        "UPDATE payment_orders SET provider_order_id = 'ao-fee-999', expires_at = '2020-01-01T00:00:00Z' WHERE order_id = ?",
-    )
-    .bind(&ord.order_id)
-    .execute(store.pool())
-    .await
-    .unwrap();
-
-    let captured_pay = Arc::new(Mutex::new(Vec::<ReconcileReport>::new()));
-    let cap_p = captured_pay.clone();
-    let reconciler = PaymentReconciler::new(pay).with_anomaly_hook(move |rep| {
-        cap_p.lock().unwrap().push(rep.clone());
-    });
-
-    let rec_report = reconciler.run_once_report().await.unwrap();
-    assert_eq!(rec_report.fee_errors, 1);
-    assert!(rec_report.anomalies_count >= 1);
-    assert!(rec_report
-        .detected_anomalies
-        .iter()
-        .any(|a| a.kind == "fee_error" && a.order_id == ord.order_id));
-    assert_eq!(captured_pay.lock().unwrap().len(), 1);
-}

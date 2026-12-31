@@ -326,8 +326,8 @@ async fn emby_virtual_catalog_search_detail_guards_and_media_request_lifecycle()
 
     // Seed viewer's wallet row with 100 granules in hexgate.db.
     sqlx::query(
-        "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, granules, created_at, updated_at)
-         VALUES (?, 'viewer', 100, datetime('now'), datetime('now'))",
+        "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, created_at, updated_at)
+         VALUES (?, 'viewer', datetime('now'), datetime('now'))",
     )
     .bind(viewer.id.to_string())
     .execute(hexgate.state().store.pool())
@@ -392,8 +392,6 @@ async fn emby_virtual_catalog_search_detail_guards_and_media_request_lifecycle()
             max_pending_requests: 5,
             max_requests_per_day: 5,
             max_requests_per_week: 20,
-            granules_cost_movie: 0,
-            granules_cost_series: 50,
             default_rule_set_id: None,
             updated_at: String::new(),
         })
@@ -567,7 +565,7 @@ async fn emby_virtual_catalog_search_detail_guards_and_media_request_lifecycle()
         StatusCode::NO_CONTENT
     );
 
-    // 5. Phase 2 & 3: Viewer favorites virtual TV -> creates pending request + deducts 50 granules.
+    // 5. Phase 2 & 3: Viewer favorites virtual TV -> creates pending request (free without quota plugin).
     let fav_resp = client
         .post(format!(
             "{base_url}/Users/{viewer_uid}/FavoriteItems/{tv_emby_id}"
@@ -579,12 +577,13 @@ async fn emby_virtual_catalog_search_detail_guards_and_media_request_lifecycle()
     let fav_json: Value = fav_resp.json().await?;
     assert_eq!(fav_json["IsFavorite"].as_bool(), Some(true));
 
-    let wallet_after_submit: i64 =
-        sqlx::query_scalar("SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?")
-            .bind(viewer.id.to_string())
-            .fetch_one(hexgate.state().store.pool())
-            .await?;
-    assert_eq!(wallet_after_submit, 50);
+    let charge_status_after_submit: String = sqlx::query_scalar(
+        "SELECT charge_status FROM media_request_votes WHERE lux_user_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(viewer.id.to_string())
+    .fetch_one(hexgate.state().store.pool())
+    .await?;
+    assert_eq!(charge_status_after_submit, "");
 
     // Appears in Emby FavoriteItems.
     let fav_list: Value = client
@@ -600,7 +599,7 @@ async fn emby_virtual_catalog_search_detail_guards_and_media_request_lifecycle()
             .is_some_and(|arr| arr.iter().any(|i| i["Id"].as_str() == Some(&tv_emby_id)))
     );
 
-    // Unfavorite while pending withdraws request and refunds granules.
+    // Unfavorite while pending withdraws request.
     let unfav_resp = client
         .delete(format!(
             "{base_url}/Users/{viewer_uid}/FavoriteItems/{tv_emby_id}"
@@ -609,12 +608,14 @@ async fn emby_virtual_catalog_search_detail_guards_and_media_request_lifecycle()
         .send()
         .await?;
     assert_eq!(unfav_resp.status(), StatusCode::OK);
-    let wallet_after_withdraw: i64 =
-        sqlx::query_scalar("SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?")
-            .bind(viewer.id.to_string())
-            .fetch_one(hexgate.state().store.pool())
-            .await?;
-    assert_eq!(wallet_after_withdraw, 100);
+    assert!(
+        hexgate
+            .state()
+            .store
+            .find_active_media_request("tv", 91001)
+            .await?
+            .is_none()
+    );
 
     // Re-favorite and have admin approve -> creates subscription; subsequent unfavorite does NOT delete subscription.
     let refav = client
@@ -827,8 +828,8 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
         .set_override_tmdb_client_for_tests(mock_client);
 
     sqlx::query(
-        "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, granules, created_at, updated_at)
-         VALUES (?, 'viewer', 100, datetime('now'), datetime('now'))",
+        "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, created_at, updated_at)
+         VALUES (?, 'viewer', datetime('now'), datetime('now'))",
     )
     .bind(viewer.id.to_string())
     .execute(hexgate.state().store.pool())
@@ -907,8 +908,6 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
             max_pending_requests: 5,
             max_requests_per_day: 5,
             max_requests_per_week: 20,
-            granules_cost_movie: 0,
-            granules_cost_series: 50,
             default_rule_set_id: None,
             updated_at: String::new(),
         })
@@ -1079,7 +1078,7 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
         StatusCode::NOT_FOUND
     );
 
-    // 5. Viewer favorites virtual TV via Lux /api/v1 -> creates pending request + deducts 50 granules.
+    // 5. Viewer favorites virtual TV via Lux /api/v1 -> creates pending request (free without quota plugin).
     let fav_resp = client
         .put(format!("{base_url}/api/v1/items/{tv_vid}/favorite"))
         .header(reqwest::header::COOKIE, &viewer_cookie)
@@ -1105,12 +1104,14 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
     .await?;
     assert_eq!(vote_channel, "lux_favorite");
 
-    let wallet_after: i64 =
-        sqlx::query_scalar("SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?")
-            .bind(viewer.id.to_string())
-            .fetch_one(hexgate.state().store.pool())
-            .await?;
-    assert_eq!(wallet_after, 50);
+    let charge_status_after: String = sqlx::query_scalar(
+        "SELECT charge_status FROM media_request_votes WHERE request_id = ? AND lux_user_id = ?",
+    )
+    .bind(req_row.id)
+    .bind(viewer.id.to_string())
+    .fetch_one(hexgate.state().store.pool())
+    .await?;
+    assert_eq!(charge_status_after, "");
 
     // Playback state, detail banner, and /api/v1/favorites all reflect the favorite immediately.
     let pb_after: Value = client
@@ -1151,7 +1152,7 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
                 && i["isVirtual"].as_bool() == Some(true)))
     );
 
-    // Unfavorite withdraws pending request and refunds granules.
+    // Unfavorite withdraws pending request.
     let unfav_resp = client
         .put(format!("{base_url}/api/v1/items/{tv_vid}/favorite"))
         .header(reqwest::header::COOKIE, &viewer_cookie)
@@ -1161,12 +1162,14 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
         .await?;
     assert_eq!(unfav_resp.status(), StatusCode::NO_CONTENT);
 
-    let wallet_refunded: i64 =
-        sqlx::query_scalar("SELECT granules FROM emby_user_accounts WHERE emby_user_id = ?")
-            .bind(viewer.id.to_string())
-            .fetch_one(hexgate.state().store.pool())
-            .await?;
-    assert_eq!(wallet_refunded, 100);
+    assert!(
+        hexgate
+            .state()
+            .store
+            .find_active_media_request("tv", 91001)
+            .await?
+            .is_none()
+    );
 
     // 6. Admin favorites virtual movie -> auto-approved to subscribed.
     let admin_fav = client
@@ -1209,8 +1212,6 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
             max_pending_requests: 5,
             max_requests_per_day: 5,
             max_requests_per_week: 20,
-            granules_cost_movie: 0,
-            granules_cost_series: 0,
             default_rule_set_id: None,
             updated_at: String::new(),
         })

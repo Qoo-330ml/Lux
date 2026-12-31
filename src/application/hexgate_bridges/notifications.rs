@@ -31,9 +31,7 @@ pub(crate) fn map_hexgate_event_type(source_event: &str) -> WebhookEventType {
         | "media_request_hot"
         | "media_request_fulfilled"
         | "media_request_rejected" => WebhookEventType::CloudSubscription,
-        "account" | "emby_risk" | "payment_anomaly" | "cookie" | "115" | "p115" => {
-            WebhookEventType::CloudAccount
-        }
+        "account" | "emby_risk" | "cookie" | "115" | "p115" => WebhookEventType::CloudAccount,
         _ => WebhookEventType::CloudSystem,
     }
 }
