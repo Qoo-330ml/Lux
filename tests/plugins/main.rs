@@ -6,6 +6,7 @@ mod danmaku_manual_api;
 mod ip_location_plugins;
 mod media_info_config;
 mod media_info_config_api;
+mod payment_economy_lifecycle;
 mod platform_v2;
 mod plugin_protocol;
 mod plugin_runtime;

@@ -97,7 +97,7 @@ pnpm --dir web test
 | `images` | `image_api`, `image_resolve_cache`, `image_variants`, `image_writer`, `images`, `thumbnails` |
 | `playback` | `chapter_detection`, `chapter_detection_api`, `chapters`, `playback`, `playback_history_archive`, `playback_strm_probe`, `playback_token`, `playback_webhooks`, `watch`, `watch_state_archive` |
 | `storage` | `database_config`, `database_maintenance`, `database_setup_api`, `database_startup_guard`, `index_audit`, `log_migration`, `schema_upgrade`, `sqlite_wal`, `storage` |
-| `plugins` | `danmaku`, `danmaku_api`, `danmaku_config`, `danmaku_config_api`, `danmaku_manual_api`, `ip_location_plugins`, `media_info_config`, `media_info_config_api`, `platform_v2`, `plugin_protocol`, `plugin_runtime`, `plugins`, `ratings_sync` |
+| `plugins` | `danmaku`, `danmaku_api`, `danmaku_config`, `danmaku_config_api`, `danmaku_manual_api`, `ip_location_plugins`, `media_info_config`, `media_info_config_api`, `payment_economy_lifecycle`, `platform_v2`, `plugin_protocol`, `plugin_runtime`, `plugins`, `ratings_sync` |
 | `strm` | `probe`, `strm`, `strm_allowed_roots`, `strm_playback`, `strm_probe`, `strm_probe_api`, `strm_resolver`, `strm_resolver_playback`, `strm_target` |
 
 > 注：`tests/playback/playback.rs` 仍通过 `#[path = "playback_strm_probe.rs"]` 复用了
