@@ -13,6 +13,7 @@ import { AdminUserManagementState } from "../AdminUserManagementState";
 import { AdminUserActivityPanel } from "./ActivityPanel";
 import { AdminUserContentRestrictionSection } from "./ContentRestrictionSection";
 import { AdminUserLifecycleActions } from "./LifecycleActions";
+import { AdminUserMediaRequestPolicySection } from "./MediaRequestPolicySection";
 import { AdminUserMembershipPointsSection } from "./MembershipPointsSection";
 import { AdminUserPasswordPanel } from "./PasswordPanel";
 import { AdminUserPermissionsSection } from "./PermissionsSection";
@@ -204,6 +205,7 @@ export function AdminUserDetailPage() {
               onPresetApplied={() => setPresetRevision((current) => current + 1)}
             />
             <AdminUserPlaybackPolicySection key={`playback-${user.id}`} user={user} resetToken={presetRevision} />
+            <AdminUserMediaRequestPolicySection key={`media-request-${user.id}`} user={user} />
             <AdminUserContentRestrictionSection key={`content-${user.id}`} user={user} />
           </>
         ) : sectionId === "devices" ? (

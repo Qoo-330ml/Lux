@@ -40,7 +40,7 @@ describe("admin user management page composition", () => {
   const detailSections: Array<{ section: string; headings: string[] }> = [
     { section: "overview", headings: ["账户资料", "账号状态", "密码"] },
     { section: "membership", headings: ["会员与积分", "积分流水"] },
-    { section: "access", headings: ["角色预设", "权限", "播放与转码", "用户内容限制", "内容分类索引"] },
+    { section: "access", headings: ["角色预设", "权限", "播放与转码", "求片与虚拟目录权限", "用户内容限制", "内容分类索引"] },
     { section: "devices", headings: ["设备清单", "此用户访问黑名单", "Web 登录", "Emby 登录", "当前播放"] },
     { section: "activity", headings: ["活动记录"] },
     { section: "preferences", headings: ["账户偏好"] },

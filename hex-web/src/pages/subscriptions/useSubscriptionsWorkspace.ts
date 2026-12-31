@@ -16,7 +16,7 @@ import type {
 } from "./types"
 
 export type WorkspaceTab = "subs" | "schedule" | "candidates" | "strategy" | "sources" | "hexpool"
-export type TriageFilter = "all" | "active" | "waiting" | "attention" | "completed"
+export type TriageFilter = "all" | "active" | "waiting" | "attention" | "completed" | "requests"
 export type SortMode = "updated" | "missing" | "progress"
 export type SubsViewMode = "poster" | "card"
 
@@ -39,6 +39,7 @@ export type TriageStats = {
   waitingTotal: number
   missingUnits: number
   earliestEta: string
+  pendingRequests: number
 }
 
 type SubscriptionsWorkspaceCache = {
@@ -51,6 +52,7 @@ type SubscriptionsWorkspaceCache = {
   globalSourceOrder: string[]
   rules: RuleSetView[]
   schedulerEnabled: boolean
+  pendingRequests: number
 }
 
 const workspaceCache: SubscriptionsWorkspaceCache = {
@@ -63,6 +65,7 @@ const workspaceCache: SubscriptionsWorkspaceCache = {
   globalSourceOrder: [],
   rules: [],
   schedulerEnabled: true,
+  pendingRequests: 0,
 }
 
 export function useSubscriptionsWorkspace(
@@ -85,6 +88,8 @@ export function useSubscriptionsWorkspace(
   const [memory, setMemory] = useState<SmartMemoryView | null>(null)
   const [schedulerEnabled, setSchedulerEnabled] = useState(() => workspaceCache.schedulerEnabled)
   const [schedulerSaving, setSchedulerSaving] = useState(false)
+  const [pendingRequests, setPendingRequests] = useState(() => workspaceCache.pendingRequests)
+  const [requestsRefreshSignal, setRequestsRefreshSignal] = useState(0)
 
   // Batch & card-level quick actions
   const [batchMode, setBatchMode] = useState(false)
@@ -165,6 +170,13 @@ export function useSubscriptionsWorkspace(
           const h = await healthRes.json()
           workspaceCache.health = h
           setHealth(h)
+        }),
+        apiFetch("/api/media-requests?status=pending&limit=1").then(async reqRes => {
+          if (!reqRes.ok) return
+          const d = await reqRes.json().catch(() => ({}))
+          const count = typeof d?.total === "number" ? d.total : 0
+          workspaceCache.pendingRequests = count
+          setPendingRequests(count)
         }),
         apiFetch("/api/subscription-rules").then(async ruleRes => {
           if (!ruleRes.ok) return
@@ -329,6 +341,23 @@ export function useSubscriptionsWorkspace(
       }
       void loadSubscriptionsOnly(true)
       void detailState.refreshOpenDetailSilent()
+    },
+    true,
+  )
+
+  useServerEvent(
+    ["media_requests"],
+    () => {
+      void apiFetch("/api/media-requests?status=pending&limit=1")
+        .then(async res => {
+          if (!res.ok) return
+          const d = await res.json().catch(() => ({}))
+          const count = typeof d?.total === "number" ? d.total : 0
+          workspaceCache.pendingRequests = count
+          setPendingRequests(count)
+        })
+        .catch(() => undefined)
+      setRequestsRefreshSignal(n => n + 1)
     },
     true,
   )
@@ -600,8 +629,9 @@ export function useSubscriptionsWorkspace(
       waitingTotal: waitingUnits + upgradingUnits,
       missingUnits,
       earliestEta,
+      pendingRequests,
     }
-  }, [subscriptions])
+  }, [subscriptions, pendingRequests])
 
   const filteredSubscriptions = useMemo(() => {
     const q = localQuery.trim().toLowerCase()
@@ -639,6 +669,8 @@ export function useSubscriptionsWorkspace(
 
   return {
     scheduleRefreshSignal,
+    requestsRefreshSignal,
+    triggerRequestsRefresh: () => setRequestsRefreshSignal(n => n + 1),
     health,
     healthOkCount,
     subscriptions,

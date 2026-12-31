@@ -1,4 +1,4 @@
-import { Heart, Inbox, Rss, Share2, SlidersHorizontal } from "lucide-react";
+import { Compass, Inbox, Rss, Share2, SlidersHorizontal } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { getErrorMessage } from "@/lib/config";
@@ -12,26 +12,31 @@ const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePlugin
 const CandidatesPanel = lazy(() => import("@/pages/subscriptions/CandidatesPanel"));
 const StrategyAndEvalPanel = lazy(() => import("@/pages/subscriptions/StrategyAndEvalPanel"));
 const HexPoolPage = lazy(() => import("@/pages/HexPool"));
-const MediaRequestsAdminPanel = lazy(() => import("@/pages/subscriptions/MediaRequestsAdminPanel"));
+const VirtualCatalogSettingsPanel = lazy(
+  () => import("@/pages/subscriptions/VirtualCatalogSettingsPanel"),
+);
 
-export type SubscriptionEngineTab = "sources" | "candidates" | "strategy" | "hexpool" | "requests";
+export type SubscriptionEngineTab = "sources" | "candidates" | "strategy" | "hexpool" | "virtual";
 
 const ENGINE_TABS: Array<{ id: SubscriptionEngineTab; label: string; icon: typeof Rss }> = [
   { id: "sources", label: "资源源", icon: Rss },
   { id: "candidates", label: "候选池", icon: Inbox },
   { id: "strategy", label: "策略规则", icon: SlidersHorizontal },
   { id: "hexpool", label: "HexPool", icon: Share2 },
-  { id: "requests", label: "求片与虚拟目录", icon: Heart },
+  { id: "virtual", label: "虚拟目录", icon: Compass },
 ];
 
 export function resolveSubscriptionEngineTab(searchParams: URLSearchParams): SubscriptionEngineTab {
   const tab = searchParams.get("tab");
+  if (tab === "requests" || tab === "virtual_catalog") {
+    return "virtual";
+  }
   if (
     tab === "sources" ||
     tab === "candidates" ||
     tab === "strategy" ||
     tab === "hexpool" ||
-    tab === "requests"
+    tab === "virtual"
   ) {
     return tab;
   }
@@ -166,7 +171,7 @@ export function AdminSubscriptionEnginePage() {
       <header className="lux-admin-page-heading">
         <div>
           <h1>订阅引擎</h1>
-          <p>统一管理搜片资源源、候选池、追更策略规则与 HexPool 协作。</p>
+          <p>统一管理搜片资源源、候选池、追更策略规则、HexPool 与虚拟目录配置。</p>
         </div>
       </header>
 
@@ -220,8 +225,8 @@ export function AdminSubscriptionEnginePage() {
             <HexPoolPage onStatusChanged={() => void loadStrategyBase()} />
           ) : null}
 
-          {activeTab === "requests" ? (
-            <MediaRequestsAdminPanel rules={rules} />
+          {activeTab === "virtual" ? (
+            <VirtualCatalogSettingsPanel />
           ) : null}
         </Suspense>
       </HexStage>

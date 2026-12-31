@@ -29,9 +29,10 @@ pub use repos::{INTERNAL_STATE_SCOPE, Store};
 pub use repos_emby::build_playback_stat_dedupe_keys;
 pub use repos_logs::{build_log_anomaly_fingerprint, normalize_log_anomaly_message};
 pub use repos_media_requests::{
-    NewMediaRequestInput, UpsertMediaRequestOutcome, VIRTUAL_CATALOG_PREF_USER_KEY,
-    VIRTUAL_CATALOG_SETTINGS_PREF_KEY, WithdrawMediaRequestOutcome, merge_seasons_json,
-    parse_seasons_json,
+    NewMediaRequestInput, ResolvedUserMediaRequestPolicy, USER_MEDIA_REQUEST_POLICY_PREFIX,
+    UpsertMediaRequestOutcome, VIRTUAL_CATALOG_PREF_USER_KEY, VIRTUAL_CATALOG_SETTINGS_PREF_KEY,
+    WithdrawMediaRequestOutcome, merge_seasons_json, parse_seasons_json,
+    user_media_request_policy_key,
 };
 pub use repos_organizer::{
     BINDING_GENERATION_GLOBAL_SCOPE, binding_scope_for_account, binding_scope_for_strm_task,

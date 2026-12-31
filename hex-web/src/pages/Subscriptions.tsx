@@ -21,6 +21,7 @@ import { SubscriptionsListToolbar } from "./subscriptions/SubscriptionsListToolb
 const CandidatesPanel = lazy(() => import("./subscriptions/CandidatesPanel"))
 const DiscoverMediaDrawer = lazy(() => import("./subscriptions/DiscoverMediaDrawer"))
 const HexPoolPage = lazy(() => import("@/pages/HexPool"))
+const MediaRequestsPosterGrid = lazy(() => import("./subscriptions/MediaRequestsPosterGrid"))
 const MediaResourceSearchDrawer = lazy(() => import("./subscriptions/MediaResourceSearchDrawer"))
 const PrepareSubscriptionDialog = lazy(() => import("./subscriptions/PrepareSubscriptionDialog"))
 const SchedulePanel = lazy(() => import("./subscriptions/SchedulePanel"))
@@ -120,6 +121,21 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
   }, [])
 
   const ws = useSubscriptionsWorkspace(activeTab, notify, closeDiscover)
+
+  const rawFilterParam = searchParams.get("filter")
+  const setStatusFilter = ws.setStatusFilter
+  useEffect(() => {
+    if (
+      rawFilterParam === "all" ||
+      rawFilterParam === "active" ||
+      rawFilterParam === "waiting" ||
+      rawFilterParam === "attention" ||
+      rawFilterParam === "completed" ||
+      rawFilterParam === "requests"
+    ) {
+      setStatusFilter(rawFilterParam)
+    }
+  }, [rawFilterParam, setStatusFilter])
 
   const openSubDetail = ws.detailState.openDetail
   const handleOpenSubDetail = useCallback((id: number) => {
@@ -428,26 +444,44 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
               ws.setBatchMode(false)
               ws.setSelectedIds(new Set())
             }}
-            onRefresh={() => void ws.loadBase()}
+            onRefresh={() => {
+              void ws.loadBase()
+              if (ws.statusFilter === "requests") {
+                ws.triggerRequestsRefresh()
+              }
+            }}
           />
 
-          <SubscriptionCardsGrid
-            subscriptions={ws.filteredSubscriptions}
-            totalCount={ws.subscriptions.length}
-            loading={ws.loading}
-            viewMode={viewMode}
-            batchMode={ws.batchMode}
-            selectedIds={ws.selectedIds}
-            searchingIds={ws.searchingIds}
-            storages={ws.storages}
-            defaultStorageId={ws.defaultStorageId}
-            onOpenDiscover={openDiscover}
-            onOpenDetail={handleOpenSubDetail}
-            onToggleSelect={ws.toggleSelectId}
-            onSearchNow={handleCardSearchNow}
-            onTogglePause={handleToggleSubPause}
-            onRequestDelete={ws.setDeleteTarget}
-          />
+          {ws.statusFilter === "requests" ? (
+            <Suspense fallback={<TabPanelFallback />}>
+              <MediaRequestsPosterGrid
+                rules={ws.rules}
+                viewMode={viewMode}
+                localQuery={ws.localQuery}
+                refreshSignal={ws.requestsRefreshSignal}
+                onOpenSubscription={handleOpenSubDetail}
+                onChanged={() => void ws.loadBase(true)}
+              />
+            </Suspense>
+          ) : (
+            <SubscriptionCardsGrid
+              subscriptions={ws.filteredSubscriptions}
+              totalCount={ws.subscriptions.length}
+              loading={ws.loading}
+              viewMode={viewMode}
+              batchMode={ws.batchMode}
+              selectedIds={ws.selectedIds}
+              searchingIds={ws.searchingIds}
+              storages={ws.storages}
+              defaultStorageId={ws.defaultStorageId}
+              onOpenDiscover={openDiscover}
+              onOpenDetail={handleOpenSubDetail}
+              onToggleSelect={ws.toggleSelectId}
+              onSearchNow={handleCardSearchNow}
+              onTogglePause={handleToggleSubPause}
+              onRequestDelete={ws.setDeleteTarget}
+            />
+          )}
         </div>
       )}
 

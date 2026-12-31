@@ -14,6 +14,18 @@ use crate::repos::{Store, db_err, now_iso};
 
 pub const VIRTUAL_CATALOG_PREF_USER_KEY: &str = "virtual_catalog";
 pub const VIRTUAL_CATALOG_SETTINGS_PREF_KEY: &str = "settings";
+pub const USER_MEDIA_REQUEST_POLICY_PREFIX: &str = "user:";
+
+pub fn user_media_request_policy_key(lux_user_id: &str) -> String {
+    format!("{USER_MEDIA_REQUEST_POLICY_PREFIX}{}", lux_user_id.trim())
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedUserMediaRequestPolicy {
+    pub effective_policy: MediaRequestGroupPolicyRow,
+    pub user_override: Option<MediaRequestGroupPolicyRow>,
+    pub source: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct NewMediaRequestInput {
@@ -188,21 +200,42 @@ impl Store {
         Ok(res.rows_affected())
     }
 
-    /// Resolves the effective policy for a non-admin Lux user by checking their memberships in
-    /// `emby_user_group_members`. When a user belongs to multiple groups, the most permissive mode
-    /// wins (auto_approve > request_review > view_only > disabled); otherwise falls back to
-    /// `__default__` (or `MediaRequestGroupPolicyRow::default()`).
-    pub async fn resolve_media_request_policy_for_user(
+    /// Resolves the effective policy and its provenance for a non-admin Lux user:
+    /// 1. Explicit per-user override (`group_id = "user:<lux_user_id>"`)
+    /// 2. Most permissive group policy among memberships in `emby_user_group_members`
+    ///    (`auto_approve > request_review > view_only > disabled`)
+    /// 3. Global default policy (`__default__`) or `MediaRequestGroupPolicyRow::default()`.
+    pub async fn resolve_media_request_policy_details_for_user(
         &self,
         lux_user_id: &str,
-    ) -> Result<MediaRequestGroupPolicyRow> {
+    ) -> Result<ResolvedUserMediaRequestPolicy> {
+        let trimmed = lux_user_id.trim();
+        if !trimmed.is_empty() {
+            let user_key = user_media_request_policy_key(trimmed);
+            let override_row: Option<MediaRequestGroupPolicyRow> = sqlx::query_as(
+                "SELECT * FROM media_request_group_policies WHERE group_id = ? LIMIT 1",
+            )
+            .bind(&user_key)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)?;
+
+            if let Some(row) = override_row.map(MediaRequestGroupPolicyRow::normalized) {
+                return Ok(ResolvedUserMediaRequestPolicy {
+                    effective_policy: row.clone(),
+                    user_override: Some(row),
+                    source: "user_override".to_owned(),
+                });
+            }
+        }
+
         let user_policies: Vec<MediaRequestGroupPolicyRow> = sqlx::query_as(
             r#"SELECT p.*
                FROM media_request_group_policies p
                INNER JOIN emby_user_group_members m ON m.group_id = p.group_id
                WHERE m.user_id = ?"#,
         )
-        .bind(lux_user_id.trim())
+        .bind(trimmed)
         .fetch_all(self.pool())
         .await
         .map_err(db_err)?;
@@ -219,7 +252,11 @@ impl Store {
                     )
                 })
                 .unwrap_or_default();
-            return Ok(best);
+            return Ok(ResolvedUserMediaRequestPolicy {
+                effective_policy: best,
+                user_override: None,
+                source: "group".to_owned(),
+            });
         }
 
         let default_row: Option<MediaRequestGroupPolicyRow> =
@@ -229,9 +266,23 @@ impl Store {
                 .await
                 .map_err(db_err)?;
 
-        Ok(default_row
-            .map(MediaRequestGroupPolicyRow::normalized)
-            .unwrap_or_default())
+        Ok(ResolvedUserMediaRequestPolicy {
+            effective_policy: default_row
+                .map(MediaRequestGroupPolicyRow::normalized)
+                .unwrap_or_default(),
+            user_override: None,
+            source: "default".to_owned(),
+        })
+    }
+
+    pub async fn resolve_media_request_policy_for_user(
+        &self,
+        lux_user_id: &str,
+    ) -> Result<MediaRequestGroupPolicyRow> {
+        Ok(self
+            .resolve_media_request_policy_details_for_user(lux_user_id)
+            .await?
+            .effective_policy)
     }
 
     // -------------------------------------------------------------------------
@@ -1018,6 +1069,39 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.mode, "auto_approve");
         assert_eq!(resolved.max_requests_per_day, 20);
+
+        // Explicit per-user override takes precedence over group policies, even if more restrictive.
+        let user_key = user_media_request_policy_key("u1");
+        store
+            .upsert_media_request_group_policy(&MediaRequestGroupPolicyRow {
+                group_id: user_key.clone(),
+                mode: "request_review".into(),
+                max_requests_per_day: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let details = store
+            .resolve_media_request_policy_details_for_user("u1")
+            .await
+            .unwrap();
+        assert_eq!(details.source, "user_override");
+        assert!(details.user_override.is_some());
+        assert_eq!(details.effective_policy.mode, "request_review");
+        assert_eq!(details.effective_policy.max_requests_per_day, 2);
+
+        // Removing per-user override restores group inheritance.
+        store
+            .delete_media_request_group_policy(&user_key)
+            .await
+            .unwrap();
+        let restored = store
+            .resolve_media_request_policy_details_for_user("u1")
+            .await
+            .unwrap();
+        assert_eq!(restored.source, "group");
+        assert!(restored.user_override.is_none());
+        assert_eq!(restored.effective_policy.mode, "auto_approve");
 
         // Two users request the same TV series (one for S1, one for S2) -> single aggregated request!
         let r1 = store

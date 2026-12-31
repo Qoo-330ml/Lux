@@ -6,6 +6,7 @@ import EmbyInvitesDialog from "@/pages/emby/EmbyInvitesDialog"
 import { UserTableSection } from "@/pages/emby/UserTableSection"
 import { UserGroupsSection } from "@/pages/emby/UserGroupsSection"
 import { UserDetailPanel } from "@/pages/emby/UserDetailPanel"
+import MediaRequestPoliciesPanel from "@/pages/subscriptions/MediaRequestPoliciesPanel"
 import {
   displayName,
   type UserGroup,
@@ -261,11 +262,16 @@ export default function UserListPage({
       )}
 
       {activeTab === "groups" && (
-        <UserGroupsSection
-          groups={groups}
-          allUsers={allUsers}
-          onMutate={mutate}
-        />
+        <div className="space-y-6">
+          <UserGroupsSection
+            groups={groups}
+            allUsers={allUsers}
+            onMutate={mutate}
+          />
+          <MediaRequestPoliciesPanel
+            groups={groups.map(g => ({ id: g.id, name: g.name }))}
+          />
+        </div>
       )}
 
       {!groupsOnly && (

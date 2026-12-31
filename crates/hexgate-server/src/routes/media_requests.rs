@@ -11,8 +11,9 @@ use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use hexgate_db::{
     DEFAULT_MEDIA_REQUEST_GROUP_ID, MediaRequestGroupPolicyRow, MediaRequestRow,
-    MediaRequestVoteRow, NewMediaRequestInput, VirtualCatalogSettings, WithdrawMediaRequestOutcome,
-    parse_seasons_json,
+    MediaRequestVoteRow, NewMediaRequestInput, USER_MEDIA_REQUEST_POLICY_PREFIX,
+    VirtualCatalogSettings, WithdrawMediaRequestOutcome, parse_seasons_json,
+    user_media_request_policy_key,
 };
 use hexgate_services::notification::RichNotificationMessage;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(
             "/api/media-requests/policies/{group_id}",
             put(admin_upsert_group_policy).delete(admin_delete_group_policy),
+        )
+        .route(
+            "/api/media-requests/users/{user_id}/policy",
+            get(admin_get_user_media_request_policy),
         )
         .route(
             "/api/media-requests/{id}/approve",
@@ -915,11 +920,14 @@ async fn admin_get_media_request_settings(
         Ok(s) => s,
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let policies = state
+    let policies: Vec<MediaRequestGroupPolicyRow> = state
         .store
         .list_media_request_group_policies()
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !p.group_id.starts_with(USER_MEDIA_REQUEST_POLICY_PREFIX))
+        .collect();
     let groups: Vec<(String, String)> =
         sqlx::query_as("SELECT id, name FROM emby_user_groups ORDER BY name ASC")
             .fetch_all(state.store.pool())
@@ -957,7 +965,38 @@ async fn admin_save_media_request_settings(
 
 async fn admin_list_group_policies(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     match state.store.list_media_request_group_policies().await {
-        Ok(policies) => api_ok(json!({ "policies": policies })),
+        Ok(policies) => {
+            let group_policies: Vec<MediaRequestGroupPolicyRow> = policies
+                .into_iter()
+                .filter(|p| !p.group_id.starts_with(USER_MEDIA_REQUEST_POLICY_PREFIX))
+                .collect();
+            api_ok(json!({ "policies": group_policies }))
+        }
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn admin_get_user_media_request_policy(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> Response {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "user_id is required");
+    }
+    match state
+        .store
+        .resolve_media_request_policy_details_for_user(trimmed)
+        .await
+    {
+        Ok(resolved) => api_ok(json!({
+            "user_id": trimmed,
+            "override_key": user_media_request_policy_key(trimmed),
+            "source": resolved.source,
+            "effective_policy": resolved.effective_policy,
+            "user_override": resolved.user_override,
+        })),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

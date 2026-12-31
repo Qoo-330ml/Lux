@@ -438,3 +438,93 @@ export async function airdropHexUserPoints(payload: {
   }
   return body.data;
 }
+
+export type HexMediaRequestPolicyMode = "disabled" | "view_only" | "request_review" | "auto_approve";
+
+export interface HexMediaRequestPolicy {
+  group_id: string;
+  mode: HexMediaRequestPolicyMode | string;
+  max_pending_requests: number;
+  max_requests_per_day: number;
+  max_requests_per_week: number;
+  granules_cost_movie: number;
+  granules_cost_series: number;
+  default_rule_set_id: number | null;
+  updated_at?: string;
+}
+
+export interface HexUserMediaRequestPolicyResponse {
+  user_id: string;
+  override_key: string;
+  source: "user_override" | "group" | "default";
+  effective_policy: HexMediaRequestPolicy;
+  user_override: HexMediaRequestPolicy | null;
+}
+
+export function hexUserMediaRequestPolicyQueryKey(userId: string) {
+  return ["admin", "hex-user-media-request-policy", userId] as const;
+}
+
+export const HEX_MEDIA_REQUEST_POLICY_MODE_LABELS: Record<string, string> = {
+  disabled: "关闭虚拟目录",
+  view_only: "仅搜索浏览（不可求片）",
+  request_review: "收藏提交求片（需审核）",
+  auto_approve: "收藏直接订阅（自动批准）",
+};
+
+export async function fetchHexUserMediaRequestPolicy(
+  userId: string,
+  signal?: AbortSignal,
+): Promise<HexUserMediaRequestPolicyResponse> {
+  const res = await fetch(
+    `/api/hex/media-requests/users/${encodeURIComponent(userId)}/policy`,
+    {
+      credentials: "same-origin",
+      signal,
+    },
+  );
+  const body = (await res.json().catch(() => null)) as
+    | (HexUserMediaRequestPolicyResponse & { error?: string })
+    | null;
+  if (!res.ok || !body?.effective_policy) {
+    throw new Error(body?.error || `读取求片权限失败 (${res.status})`);
+  }
+  return body;
+}
+
+export async function saveHexUserMediaRequestPolicy(
+  userId: string,
+  policy: Omit<HexMediaRequestPolicy, "group_id" | "updated_at">,
+): Promise<HexMediaRequestPolicy> {
+  const overrideKey = `user:${userId.trim()}`;
+  const res = await fetch(
+    `/api/hex/media-requests/policies/${encodeURIComponent(overrideKey)}`,
+    {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: hexJsonHeaders(),
+      body: JSON.stringify(policy),
+    },
+  );
+  const body = (await res.json().catch(() => null)) as {
+    policy?: HexMediaRequestPolicy;
+    error?: string;
+  } | null;
+  if (!res.ok || !body?.policy) {
+    throw new Error(body?.error || `保存求片权限失败 (${res.status})`);
+  }
+  return body.policy;
+}
+
+export async function resetHexUserMediaRequestPolicy(userId: string): Promise<void> {
+  const overrideKey = `user:${userId.trim()}`;
+  const res = await fetch(
+    `/api/hex/media-requests/policies/${encodeURIComponent(overrideKey)}`,
+    {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: hexJsonHeaders(),
+    },
+  );
+  await parseHexMutationResponse(res, "恢复继承用户组策略失败");
+}

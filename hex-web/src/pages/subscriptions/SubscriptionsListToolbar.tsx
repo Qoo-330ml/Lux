@@ -131,6 +131,14 @@ export function SubscriptionsListToolbar({
       hint: triageStats.missingUnits > 0 ? `缺 ${triageStats.missingUnits}` : undefined,
     },
     { key: "completed", label: "已收齐", count: triageStats.completed },
+    {
+      key: "requests",
+      label: "求片",
+      count: triageStats.pendingRequests,
+      dot: "bg-rose-500",
+      hint: triageStats.pendingRequests > 0 ? `${triageStats.pendingRequests} 条待审核` : "查看用户求片海报墙",
+      alwaysShow: true,
+    },
   ]
 
   // Only show secondary filter pills when relevant (count > 0 or currently active)
@@ -348,7 +356,9 @@ export function SubscriptionsListToolbar({
             type="text"
             value={localQuery}
             onChange={e => onLocalQueryChange(e.target.value)}
-            placeholder="搜索已订阅的电影或剧集..."
+            placeholder={
+              statusFilter === "requests" ? "搜索求片片名、TMDB ID 或申请人..." : "搜索已订阅的电影或剧集..."
+            }
             className="h-9 w-full rounded-full border border-border/70 bg-secondary/55 pl-9 pr-9 text-[13px] text-foreground placeholder:text-muted-foreground/80 outline-none transition-colors focus:border-primary/45 focus:bg-card"
           />
           <button
@@ -366,7 +376,7 @@ export function SubscriptionsListToolbar({
       )}
 
       {/* Batch Selection Bar */}
-      {batchMode && (
+      {batchMode && statusFilter !== "requests" && (
         <div className="hg-glass flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-primary/30 px-4 py-2.5 text-xs text-foreground shadow-[var(--hg-shadow-elevated)]">
           <div className="flex items-center gap-3">
             <span className="font-semibold text-primary">已选择 {selectedCount} 部订阅</span>

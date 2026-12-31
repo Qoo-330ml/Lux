@@ -49,8 +49,12 @@ vi.mock("@/pages/subscriptions/SchedulePanel", () => ({
   default: () => <div data-testid="panel-schedule">schedule-panel</div>,
 }));
 
-vi.mock("@/pages/subscriptions/MediaRequestsAdminPanel", () => ({
-  default: () => <div data-testid="panel-requests">requests-panel</div>,
+vi.mock("@/pages/subscriptions/VirtualCatalogSettingsPanel", () => ({
+  default: () => <div data-testid="panel-virtual">virtual-catalog-panel</div>,
+}));
+
+vi.mock("@/pages/subscriptions/MediaRequestsPosterGrid", () => ({
+  default: () => <div data-testid="panel-requests-posters">requests-poster-grid</div>,
 }));
 
 function LocationProbe() {
@@ -83,6 +87,9 @@ beforeEach(() => {
       }
       if (url.includes("/api/hex/storages")) {
         return new Response(JSON.stringify({ storages: [] }), { status: 200 });
+      }
+      if (url.includes("/api/hex/media-requests")) {
+        return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     }),
@@ -134,10 +141,20 @@ describe("embedded subscriptions & console subscription engine split", () => {
     expect(container.querySelector("h1")?.textContent?.trim()).toBe("订阅");
     expect(container.textContent).not.toContain("管理剧集与电影追更与更新日历");
 
-    const filterTabs = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="订阅状态筛选"] button')].map(
-      (btn) => btn.textContent?.trim() ?? "",
-    );
-    expect(filterTabs).toEqual(["全部", "追更中"]);
+    const filterButtons = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="订阅状态筛选"] button')];
+    const filterTabs = filterButtons.map((btn) => btn.textContent?.trim() ?? "");
+    expect(filterTabs).toEqual(["全部", "追更中", "求片"]);
+
+    // Clicking 求片 switches to the media requests poster wall
+    act(() => {
+      filterButtons[2].click();
+    });
+    await flushUi();
+    expect(container.querySelector('[data-testid="panel-requests-posters"]')).not.toBeNull();
+    act(() => {
+      filterButtons[0].click();
+    });
+    await flushUi();
 
     // Search input starts collapsed and expands on click
     expect(container.querySelector('input[placeholder*="搜索已订阅"]')).toBeNull();
@@ -202,7 +219,7 @@ describe("embedded subscriptions & console subscription engine split", () => {
       "候选池",
       "策略规则",
       "HexPool",
-      "求片与虚拟目录",
+      "虚拟目录",
     ]);
     expect(container.querySelector('[data-testid="panel-sources"]')).not.toBeNull();
 
@@ -231,12 +248,12 @@ describe("embedded subscriptions & console subscription engine split", () => {
     expect(container.querySelector('[data-testid="location-probe"]')?.textContent).toBe("/admin/sources?tab=hexpool");
     expect(container.querySelector('[data-testid="panel-hexpool"]')).not.toBeNull();
 
-    // Switch to 求片与虚拟目录
+    // Switch to 虚拟目录
     act(() => {
       tabs[4].click();
     });
     await flushUi();
-    expect(container.querySelector('[data-testid="location-probe"]')?.textContent).toBe("/admin/sources?tab=requests");
-    expect(container.querySelector('[data-testid="panel-requests"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="location-probe"]')?.textContent).toBe("/admin/sources?tab=virtual");
+    expect(container.querySelector('[data-testid="panel-virtual"]')).not.toBeNull();
   });
 });
