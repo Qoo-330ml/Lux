@@ -333,15 +333,34 @@ export function EmbyConfigSection({
             </div>
           )}
 
-          <AdvancedSection
-            title={embedded ? "删除联动" : "联动、Webhook 与附加 Emby"}
-            summary={embedded
-              ? `远端删源${config.emby.delete_remote_115_enabled ? "已开" : "关闭"}`
-              : `附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}
-            contentClassName="space-y-4"
-          >
-            <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/25">
-              {!embedded && (
+          {embedded ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/75 bg-secondary/30 px-4 py-3">
+              <div>
+                <div className="text-[13.5px] font-medium text-foreground">
+                  STRM 删除联动（远端删源{config.emby.delete_remote_115_enabled ? "已开启" : "已关闭"}）
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  删除 STRM 时同步将 115 远端源文件排入 24 小时延迟清理队列的开关已收口至「云盘 → STRM 生成」页面管理。
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px]"
+                onClick={() => navigate("/admin/cloud?tab=strm")}
+              >
+                前往 STRM 生成
+                <ArrowUpRight className="h-3 w-3" />
+              </Button>
+            </div>
+          ) : (
+            <AdvancedSection
+              title="联动、Webhook 与附加 Emby"
+              summary={`附加 Emby ${config.emby.additional_servers?.length ?? 0} 个 · 删除同步${config.emby.delete_sync_enabled ? "已开" : "关闭"}`}
+              contentClassName="space-y-4"
+            >
+              <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/75 bg-secondary/25">
                 <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">Emby 删除同步到 STRM</div>
@@ -349,19 +368,15 @@ export function EmbyConfigSection({
                   </div>
                   <Switch checked={config.emby.delete_sync_enabled} onCheckedChange={v => updateConfig(["emby", "delete_sync_enabled"], v)} />
                 </label>
-              )}
-              <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-foreground">同步删除远端网盘源文件</div>
-                  <div className="text-xs text-muted-foreground">
-                    {embedded
-                      ? "在 Lux 删除 STRM 媒体条目时将对应 115 云端源文件排入延迟清理队列（默认关闭，请谨慎开启）"
-                      : "触发删除同步时一并清理 115 云端源文件（请谨慎开启）"}
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-foreground">同步删除远端网盘源文件</div>
+                    <div className="text-xs text-muted-foreground">
+                      触发删除同步时一并清理 115 云端源文件（请谨慎开启）
+                    </div>
                   </div>
-                </div>
-                <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
-              </label>
-              {!embedded && (
+                  <Switch checked={config.emby.delete_remote_115_enabled} onCheckedChange={v => updateConfig(["emby", "delete_remote_115_enabled"], v)} />
+                </label>
                 <label className="flex cursor-pointer items-center justify-between gap-3 px-3 py-3 sm:gap-4 sm:px-4">
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">Emby 播放事件通知</div>
@@ -369,8 +384,6 @@ export function EmbyConfigSection({
                   </div>
                   <Switch checked={config.emby.event_notify_enabled} onCheckedChange={v => updateConfig(["emby", "event_notify_enabled"], v)} />
                 </label>
-              )}
-              {!embedded && (
                 <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-3 sm:flex-nowrap sm:gap-3 sm:px-4">
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-medium text-foreground">Emby 影子库全量同步</div>
@@ -381,10 +394,8 @@ export function EmbyConfigSection({
                     {syncingEmbyShadow ? "同步中" : "全量同步"}
                   </Button>
                 </div>
-              )}
-            </div>
+              </div>
 
-            {!embedded && (
               <div className="space-y-1.5">
                 <Label>Emby Webhook 回调地址</Label>
                 <div className="flex items-center gap-2">
@@ -394,9 +405,7 @@ export function EmbyConfigSection({
                   </Button>
                 </div>
               </div>
-            )}
 
-            {!embedded && (
               <div className="space-y-3 pt-1">
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -462,8 +471,8 @@ export function EmbyConfigSection({
                   </div>
                 )}
               </div>
-            )}
-          </AdvancedSection>
+            </AdvancedSection>
+          )}
         </CardContent>
       </Card>
     </div>

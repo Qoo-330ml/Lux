@@ -435,6 +435,44 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
         }
       />
 
+      <div className="glass-surface rounded-2xl border border-border/65 p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Trash2 className="h-4 w-4 shrink-0 text-primary" />
+              <h2 className="text-[14.5px] font-semibold text-foreground">STRM 删除联动</h2>
+              <Badge
+                variant={config.emby.delete_remote_115_enabled ? "warning" : "default"}
+                className="text-[11px]"
+              >
+                {config.emby.delete_remote_115_enabled ? "已开启" : "已关闭"}
+              </Badge>
+            </div>
+            <div className="text-[13px] font-medium text-foreground">同步删除远端网盘源文件</div>
+            <p className="text-xs text-muted-foreground">
+              {inEmbeddedLux
+                ? "在 Lux 删除 STRM 媒体条目时，清理直链缓存并将对应 115 云端源文件排入 24 小时延迟清理队列（默认关闭，请谨慎开启）。"
+                : "触发 Emby 删除同步时，一并将对应 115 云端源文件排入延迟清理队列（默认关闭，请谨慎开启）。"}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center pt-0.5">
+            <Switch
+              aria-label="同步删除远端网盘源文件"
+              checked={config.emby.delete_remote_115_enabled}
+              onCheckedChange={v =>
+                setConfig(prev => ({
+                  ...prev,
+                  emby: {
+                    ...prev.emby,
+                    delete_remote_115_enabled: v,
+                  },
+                }))
+              }
+            />
+          </div>
+        </div>
+      </div>
+
       {/* Slide-over Edit Drawer */}
       <SlidePanel
         open={editingIndex !== null && editingTask !== null}

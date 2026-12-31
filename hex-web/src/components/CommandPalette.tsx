@@ -65,7 +65,7 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
       { id: "nav-emby", label: "Emby（活跃审计 · 直链缓存 · 片头片尾 · 用户 · 接入风控）", group: "运维与资料库", icon: Tv, keywords: "emby monitor users 活跃 审计 直链 缓存 片头片尾 用户 邀请码 302 预热 风控", run: go("/emby") },
       { id: "nav-storage", label: "存储与文件（115 号池 · WebDAV / OpenList）", group: "运维与资料库", icon: Cloud, keywords: "115 cookie 扫码 openlist webdav storage 存储池 qps 签到 同播", run: go("/storage") },
       { id: "nav-files", label: "文件管理（本地目录 · 云端存储）", group: "运维与资料库", icon: FolderOpen, keywords: "files 文件 管理 文件夹 网盘 本地", run: go("/storage?tab=files") },
-      { id: "nav-pipeline", label: "媒体管线（STRM 生成 · 识别整理 · 上传监控）", group: "运维与资料库", icon: Workflow, keywords: "pipeline strm organizer upload 整理 上传 管线 识别 刮削", run: go("/pipeline") },
+      { id: "nav-pipeline", label: "媒体管线（STRM 生成 · 识别整理 · 上传监控）", group: "运维与资料库", icon: Workflow, keywords: "pipeline strm organizer upload 整理 上传 管线 识别 刮削 删除联动 远端删源 115", run: go("/pipeline") },
       { id: "nav-downloaders", label: "下载器（任务控制台 · qB / TR 实例与硬链）", group: "运维与资料库", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速 硬链 实例", run: go("/downloaders") },
       { id: "nav-logs", label: "系统日志（实时追踪 · 异常排查）", group: "运维与资料库", icon: ScrollText, keywords: "logs 日志 调试 报错 追踪", run: go("/logs") },
 
