@@ -2415,19 +2415,31 @@ impl OrganizerEngine {
         if let Some(h) = hint {
             let ctx = h.effective_context();
             if ctx.is_locked() {
-                if self.tmdb.is_configured()
-                    && let Ok(Some(mut m)) = self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await
-                {
-                    if !ctx.canonical_title.trim().is_empty() {
-                        m.title = ctx.canonical_title.trim().to_owned();
+                if self.tmdb.is_configured() {
+                    match self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await {
+                        Ok(Some(mut m)) => {
+                            if !ctx.canonical_title.trim().is_empty() {
+                                m.title = ctx.canonical_title.trim().to_owned();
+                            }
+                            if ctx.year.is_some() {
+                                m.year = ctx.year;
+                            }
+                            m.confidence = CONFIDENCE_LOCKED.to_owned();
+                            return Ok(Some(m));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(
+                                tmdb_id = ctx.tmdb_id,
+                                media_type = %ctx.media_type,
+                                subscription_id = ctx.subscription_id,
+                                error = %e,
+                                "TMDB get_by_id failed for locked media context; falling back to persisted metadata"
+                            );
+                        }
                     }
-                    if ctx.year.is_some() {
-                        m.year = ctx.year;
-                    }
-                    m.confidence = CONFIDENCE_LOCKED.to_owned();
-                    return Ok(Some(m));
                 }
-                return Ok(Some(TmdbMatch {
+                let mut fallback = TmdbMatch {
                     tmdb_id: ctx.tmdb_id,
                     title: ctx.canonical_title.clone(),
                     original_title: ctx.original_title.clone(),
@@ -2435,7 +2447,16 @@ impl OrganizerEngine {
                     media_type: ctx.media_type.clone(),
                     confidence: CONFIDENCE_LOCKED.to_owned(),
                     ..Default::default()
-                }));
+                };
+                hydrate_tmdb_match_from_store(
+                    &self.store,
+                    &ctx.media_type,
+                    ctx.tmdb_id,
+                    ctx.subscription_id,
+                    &mut fallback,
+                )
+                .await;
+                return Ok(Some(fallback));
             }
         }
 
@@ -2458,7 +2479,7 @@ impl OrganizerEngine {
                 m.confidence = CONFIDENCE_CORRECTION.to_owned();
                 return Ok(Some(m));
             }
-            return Ok(Some(TmdbMatch {
+            let mut fallback = TmdbMatch {
                 tmdb_id: corr.corrected_tmdb_id,
                 title: corr.corrected_title,
                 original_title: parsed.title.clone(),
@@ -2466,7 +2487,18 @@ impl OrganizerEngine {
                 media_type: media_type.to_owned(),
                 confidence: CONFIDENCE_CORRECTION.to_owned(),
                 ..Default::default()
-            }));
+            };
+            if corr.corrected_tmdb_id > 0 {
+                hydrate_tmdb_match_from_store(
+                    &self.store,
+                    media_type,
+                    corr.corrected_tmdb_id,
+                    0,
+                    &mut fallback,
+                )
+                .await;
+            }
+            return Ok(Some(fallback));
         }
 
         // 3. Explicit `{tmdb-123}` / `[tmdbid=123]` tag in filename or parent path
@@ -3273,6 +3305,42 @@ async fn ensure_cloud_dir(
         cache.insert(built.clone(), cur.clone());
     }
     Ok((cur, created_any))
+}
+
+pub(crate) async fn hydrate_tmdb_match_from_store(
+    store: &Store,
+    media_type: &str,
+    tmdb_id: i64,
+    subscription_id: i64,
+    target: &mut TmdbMatch,
+) {
+    let Ok(Some(meta)) = store
+        .get_media_item_category_meta(media_type, tmdb_id, subscription_id)
+        .await
+    else {
+        return;
+    };
+    if target.genre_ids.is_empty() && !meta.genre_ids.is_empty() {
+        target.genre_ids = meta.genre_ids;
+    }
+    if target.origin_country.is_empty() && !meta.origin_countries.is_empty() {
+        target.origin_country = meta.origin_countries;
+    }
+    if target.original_language.trim().is_empty() && !meta.original_language.trim().is_empty() {
+        target.original_language = meta.original_language;
+    }
+    if target.imdb_id.trim().is_empty() && !meta.imdb_id.trim().is_empty() {
+        target.imdb_id = meta.imdb_id;
+    }
+    if target.title.trim().is_empty() && !meta.title.trim().is_empty() {
+        target.title = meta.title;
+    }
+    if target.original_title.trim().is_empty() && !meta.original_title.trim().is_empty() {
+        target.original_title = meta.original_title;
+    }
+    if target.year.is_none() && meta.year.is_some() {
+        target.year = meta.year;
+    }
 }
 
 #[cfg(test)]
@@ -6237,6 +6305,83 @@ mod tests {
         assert_eq!(
             path2,
             "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03 - part2.mp4"
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_context_falls_back_to_persisted_media_metadata_when_tmdb_unavailable() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+
+        // Seed `media_items` + `__subscription_meta__` preference (matching production subscription setup)
+        let media_id = store
+            .upsert_media_item(&hexgate_db::MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 297921,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "雪中悍刀行".into(),
+                original_title: "雪中悍刀行".into(),
+                year: 2026,
+                status: "Returning Series".into(),
+                release_date: "2026-04-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .put_user_preference(
+                "__subscription_meta__",
+                &format!("media:{media_id}:meta"),
+                r#"{"tmdb_id":297921,"title":"雪中悍刀行","original_language":"zh","origin_countries":["CN"],"genre_ids":[16,10759,18]}"#,
+            )
+            .await
+            .unwrap();
+
+        // Engine with unconfigured TMDB client (simulating live TMDB failure / offline fallback)
+        let engine = OrganizerEngine::new(
+            store,
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+
+        let parsed = parse_media_filename("雪中悍刀行 S01E06.mp4");
+        let hint = MediaHint {
+            context: crate::LockedMediaContext {
+                mode: crate::media_context::MediaIdentityMode::Locked,
+                origin: crate::media_context::MediaOrigin::Subscription,
+                media_type: "tv".into(),
+                tmdb_id: 297921,
+                canonical_title: "雪中悍刀行".into(),
+                original_title: "雪中悍刀行".into(),
+                year: Some(2026),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved = engine
+            .resolve_media_match("tv", &parsed, Some(&hint))
+            .await
+            .unwrap()
+            .expect("locked context must resolve");
+
+        assert_eq!(resolved.tmdb_id, 297921);
+        assert_eq!(resolved.genre_ids, vec![16, 10759, 18]);
+        assert_eq!(resolved.origin_country, vec!["CN".to_owned()]);
+        assert_eq!(resolved.original_language, "zh");
+
+        // With hydrated metadata + canonical default TV policy, it MUST classify into `国漫`, never `未分类`!
+        let tv_policy = hexgate_core::config::default_tv_policy();
+        assert_eq!(
+            crate::match_category(Some(&resolved), &tv_policy).as_deref(),
+            Some("国漫")
         );
     }
 }

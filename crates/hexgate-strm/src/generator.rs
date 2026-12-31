@@ -1511,44 +1511,77 @@ impl StrmGenerator {
                 && listed_parent_tried.insert(parent_path.clone())
                 && let Ok(mut children) = driver.list_dir(&dir_id).await
             {
-                for ch in &mut children {
-                    if ch.path.trim().is_empty() && !ch.name.trim().is_empty() {
-                        ch.path = join_cloud_path(&parent_path, &ch.name);
-                    } else if !ch.path.trim().is_empty() {
-                        ch.path = normalize_cloud_path(&ch.path);
-                    }
-                    if ch.parent_id.trim().is_empty() {
-                        ch.parent_id = dir_id.clone();
-                    }
-                }
+                normalize_listed_children(&parent_path, &dir_id, &mut children);
                 cache_inputs.extend(children.iter().cloned());
                 listed_dir_children.insert(parent_path.clone(), children);
             }
 
-            let cached_file = listed_dir_children
-                .get(&parent_path)
-                .and_then(|children| {
-                    children
-                        .iter()
-                        .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&file_name))
-                        .cloned()
-                });
+            let cached_file = find_listed_child(&listed_dir_children, &parent_path, &file_name);
 
             let mut file = match cached_file {
                 Some(f) => f,
-                None => match driver.search_file_in_dir(&dir_id, &file_name).await {
-                    Ok(Some(f)) => f,
-                    Ok(None) => {
-                        report
-                            .errors
-                            .push(format!("targeted file not found: {norm}"));
-                        continue;
+                None => {
+                    let search_res = driver.search_file_in_dir(&dir_id, &file_name).await;
+                    match search_res {
+                        Ok(Some(f)) => f,
+                        Ok(None) | Err(_) => {
+                            let search_err = search_res.err();
+                            // 115 `/files/search` can lag right after organizer move/rename;
+                            // fall back to a strongly consistent `list_dir` once per parent dir.
+                            let mut fallback_file = None;
+                            let mut list_err = None;
+                            if listed_parent_tried.insert(parent_path.clone()) {
+                                match driver.list_dir(&dir_id).await {
+                                    Ok(mut children) => {
+                                        normalize_listed_children(
+                                            &parent_path,
+                                            &dir_id,
+                                            &mut children,
+                                        );
+                                        cache_inputs.extend(children.iter().cloned());
+                                        listed_dir_children
+                                            .insert(parent_path.clone(), children);
+                                        fallback_file = find_listed_child(
+                                            &listed_dir_children,
+                                            &parent_path,
+                                            &file_name,
+                                        );
+                                        if fallback_file.is_some() {
+                                            tracing::debug!(
+                                                task = %task.name,
+                                                path = %norm,
+                                                search_had_error = search_err.is_some(),
+                                                "targeted STRM resolved file via list_dir fallback after search miss"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        list_err = Some(e);
+                                    }
+                                }
+                            }
+                            match fallback_file {
+                                Some(f) => f,
+                                None => {
+                                    let msg = match (search_err, list_err) {
+                                        (Some(se), Some(le)) => {
+                                            format!("lookup {norm}: search={se}; list_dir={le}")
+                                        }
+                                        (Some(se), None) => format!("lookup {norm}: {se}"),
+                                        (None, Some(le)) => {
+                                            format!("lookup {norm}: list_dir fallback failed: {le}")
+                                        }
+                                        (None, None) => {
+                                            format!("targeted file not found: {norm}")
+                                        }
+                                    };
+                                    report.errors.push(msg);
+                                    continue;
+                                }
+                            }
+                        }
                     }
-                    Err(e) => {
-                        report.errors.push(format!("lookup {norm}: {e}"));
-                        continue;
-                    }
-                },
+                }
             };
             if file.path.is_empty() {
                 file.path = norm.clone();
@@ -1721,17 +1754,22 @@ impl StrmGenerator {
                 let Some(dir_id) = dir_cache.get(&parent_path).cloned() else {
                     continue;
                 };
-                let found = listed_dir_children
-                    .get(&parent_path)
-                    .and_then(|children| {
-                        children
-                            .iter()
-                            .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&file_name))
-                            .cloned()
-                    });
+                let found = find_listed_child(&listed_dir_children, &parent_path, &file_name);
                 let file_opt = match found {
                     Some(f) => Some(f),
-                    None => driver.search_file_in_dir(&dir_id, &file_name).await.ok().flatten(),
+                    None => match driver.search_file_in_dir(&dir_id, &file_name).await {
+                        Ok(Some(f)) => Some(f),
+                        _ => {
+                            if listed_parent_tried.insert(parent_path.clone())
+                                && let Ok(mut children) = driver.list_dir(&dir_id).await
+                            {
+                                normalize_listed_children(&parent_path, &dir_id, &mut children);
+                                cache_inputs.extend(children.iter().cloned());
+                                listed_dir_children.insert(parent_path.clone(), children);
+                            }
+                            find_listed_child(&listed_dir_children, &parent_path, &file_name)
+                        }
+                    },
                 };
                 if let Some(mut vf) = file_opt {
                     vf.path = norm.clone();
@@ -1933,14 +1971,23 @@ async fn resolve_sidecar_download_key(
     }
     match driver.kind() {
         VfsKind::P115 | VfsKind::P115Open => {
-            if !file.parent_id.trim().is_empty()
-                && !file.name.trim().is_empty()
-                && let Ok(Some(found)) = driver
+            if !file.parent_id.trim().is_empty() && !file.name.trim().is_empty() {
+                if let Ok(Some(found)) = driver
                     .search_file_in_dir(&file.parent_id, &file.name)
                     .await
-                && !found.pick_code.trim().is_empty()
-            {
-                return Ok(found.pick_code.trim().to_owned());
+                    && !found.pick_code.trim().is_empty()
+                {
+                    return Ok(found.pick_code.trim().to_owned());
+                }
+                if let Ok(children) = driver.list_dir(&file.parent_id).await
+                    && let Some(found) = children.into_iter().find(|c| {
+                        !c.is_dir
+                            && c.name.eq_ignore_ascii_case(&file.name)
+                            && !c.pick_code.trim().is_empty()
+                    })
+                {
+                    return Ok(found.pick_code.trim().to_owned());
+                }
             }
             Err(HexError::InvalidInput(
                 "missing pick_code for 115 sidecar".into(),
@@ -1971,6 +2018,32 @@ async fn resolve_sidecar_download_key(
             }
         }
     }
+}
+
+fn normalize_listed_children(parent_path: &str, dir_id: &str, children: &mut [VfsFile]) {
+    for ch in children {
+        if ch.path.trim().is_empty() && !ch.name.trim().is_empty() {
+            ch.path = join_cloud_path(parent_path, &ch.name);
+        } else if !ch.path.trim().is_empty() {
+            ch.path = normalize_cloud_path(&ch.path);
+        }
+        if ch.parent_id.trim().is_empty() {
+            ch.parent_id = dir_id.to_owned();
+        }
+    }
+}
+
+fn find_listed_child(
+    listed_dir_children: &HashMap<String, Vec<VfsFile>>,
+    parent_path: &str,
+    file_name: &str,
+) -> Option<VfsFile> {
+    listed_dir_children.get(parent_path).and_then(|children| {
+        children
+            .iter()
+            .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(file_name))
+            .cloned()
+    })
 }
 
 fn strip_storage_prefix(raw: &str) -> &str {
@@ -4495,5 +4568,158 @@ mod tests {
         );
         assert!(rendered.contains("pickcode=pc123"), "got: {rendered}");
         assert!(rendered.contains("path=Movies%2FDune.mkv"), "got: {rendered}");
+    }
+
+    #[tokio::test]
+    async fn targeted_single_file_falls_back_to_list_dir_when_search_misses_or_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LaggingSearchDriver {
+            fail_search: bool,
+            search_calls: AtomicUsize,
+            list_calls: AtomicUsize,
+            children: Vec<VfsFile>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for LaggingSearchDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115-main"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: "dir_s01".into(),
+                    name: "Season 1".into(),
+                    path: path.to_owned(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.children.clone())
+            }
+            async fn search_file_in_dir(
+                &self,
+                _dir_id: &str,
+                _file_name: &str,
+            ) -> Result<Option<VfsFile>> {
+                self.search_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_search {
+                    Err(HexError::upstream("transient 115 search error"))
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn list_flat_tree(
+                &self,
+                _root_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let target_path = "/video/每日更新/国漫/雪中悍刀行 (2026)/Season 1/雪中悍刀行 S01E05.mp4";
+        let ep5 = VfsFile {
+            id: "f_ep5".into(),
+            parent_id: "dir_s01".into(),
+            name: "雪中悍刀行 S01E05.mp4".into(),
+            path: String::new(),
+            pick_code: "pc_ep5_fresh".into(),
+            size: 1_471_635_070,
+            sha1: "ABC123".into(),
+            is_dir: false,
+            ..Default::default()
+        };
+
+        for fail_search in [false, true] {
+            let db = hexgate_db::Database::open_in_memory().await.unwrap();
+            let store = db.store().clone();
+            let events = EventBus::new(16);
+            let generator = StrmGenerator::new(store, events);
+            let tmp = tempfile::tempdir().unwrap();
+
+            let drv = Arc::new(LaggingSearchDriver {
+                fail_search,
+                search_calls: AtomicUsize::new(0),
+                list_calls: AtomicUsize::new(0),
+                children: vec![ep5.clone()],
+            });
+
+            let global = StrmConfig::default();
+            let task = StrmTaskConfig {
+                name: "每日更新".into(),
+                path: "/video/每日更新".into(),
+                output_dir: tmp.path().to_string_lossy().into_owned(),
+                storage_type: "115".into(),
+                storage_name: "115-main".into(),
+                download_metadata: false,
+                ..Default::default()
+            };
+
+            let rep = generator
+                .apply_targeted_paths_with_options(
+                    drv.clone(),
+                    &global,
+                    &task,
+                    &[target_path.to_owned()],
+                    1,
+                    StrmRunOptions {
+                        system_host: "http://127.0.0.1:2083".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(rep.strm_written, 1, "fail_search={fail_search}: {rep:?}");
+            assert!(
+                rep.errors.is_empty(),
+                "fail_search={fail_search}: unexpected errors {:?}",
+                rep.errors
+            );
+            assert_eq!(drv.search_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
+
+            let out_file = tmp
+                .path()
+                .join("国漫/雪中悍刀行 (2026)/Season 1/雪中悍刀行 S01E05.strm");
+            assert!(
+                out_file.exists(),
+                "expected generated STRM at {}",
+                out_file.display()
+            );
+            let content = tokio::fs::read_to_string(&out_file).await.unwrap();
+            assert!(content.contains("pickcode=pc_ep5_fresh"), "got: {content}");
+        }
     }
 }

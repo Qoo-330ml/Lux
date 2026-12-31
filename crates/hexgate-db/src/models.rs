@@ -163,6 +163,22 @@ pub struct MediaItemRow {
     pub updated_at: String,
 }
 
+/// Persisted classification metadata for a media item (`media_items` columns merged with
+/// subscription L1 identity metadata in `user_preferences`), used as a resilient offline
+/// fallback when live TMDB `get_by_id` lookup fails for a locked media context.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaItemCategoryMeta {
+    pub media_item_id: i64,
+    pub tmdb_id: i64,
+    pub imdb_id: String,
+    pub title: String,
+    pub original_title: String,
+    pub year: Option<i32>,
+    pub original_language: String,
+    pub origin_countries: Vec<String>,
+    pub genre_ids: Vec<i32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct SubscriptionRow {
     pub id: i64,

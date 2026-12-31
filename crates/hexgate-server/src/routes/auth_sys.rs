@@ -41,7 +41,7 @@ use hexgate_sources::{AddTorrentOptions, SearchQuery, extract_magnet_info_hash};
 use hexgate_subscription::{
     CandidateInput, QualityPreference, extract_115_share_code, inspect_resource_links,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -2500,14 +2500,36 @@ fn attach_config_headers(resp: &mut Response, rev: &str) {
     }
 }
 
+#[derive(Serialize)]
+struct GetConfigResponse {
+    data: HexgateConfig,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct WrappedConfigPayload {
+    data: HexgateConfig,
+}
+
+#[derive(Serialize)]
+struct UpdateConfigResponse<P: Serialize> {
+    saved: bool,
+    message: &'static str,
+    revision: String,
+    data: HexgateConfig,
+    pool: P,
+}
+
 async fn get_config(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let cfg = state.config_snapshot();
     let rev = state.config_revision();
     let masked = cfg.masked_for_api();
-    let mut resp = api_ok(json!({
-        "data": masked,
-        "revision": rev,
-    }));
+    // Serialize directly via typed struct rather than `serde_json::json!` (`Value`/`BTreeMap`)
+    // so ordered map fields such as `movie` and `tv` category policies keep their exact order.
+    let mut resp = api_ok(GetConfigResponse {
+        data: masked,
+        revision: rev.clone(),
+    });
     attach_config_headers(&mut resp, &rev);
     resp
 }
@@ -2516,8 +2538,17 @@ async fn update_config(
     _auth: AdminAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(raw): Json<Value>,
+    body: Bytes,
 ) -> Response {
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid config payload: {e}"),
+            );
+        }
+    };
     let existing = state.config_snapshot();
 
     let expected_rev = headers
@@ -2542,9 +2573,18 @@ async fn update_config(
                 .map(str::to_owned)
         });
 
-    let payload = match raw.get("data") {
-        Some(inner) if inner.is_object() => inner.clone(),
-        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => raw,
+    let (is_wrapped, payload_has_payment) = match raw.get("data") {
+        Some(inner) if inner.is_object() => (
+            true,
+            inner
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("payment")),
+        ),
+        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => (
+            false,
+            raw.as_object()
+                .is_some_and(|obj| obj.contains_key("payment")),
+        ),
         _ => {
             return api_err(
                 StatusCode::BAD_REQUEST,
@@ -2553,16 +2593,27 @@ async fn update_config(
         }
     };
 
-    let payload_has_payment = payload
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("payment"));
-    let mut next: HexgateConfig = match serde_json::from_value(payload) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return api_err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid config payload: {e}"),
-            );
+    // Deserialize `HexgateConfig` directly from raw JSON bytes instead of `serde_json::Value`
+    // (`BTreeMap`) so ordered map fields (`movie`, `tv` category policies) keep incoming order.
+    let mut next: HexgateConfig = if is_wrapped {
+        match serde_json::from_slice::<WrappedConfigPayload>(&body) {
+            Ok(w) => w.data,
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid config payload: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_slice::<HexgateConfig>(&body) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid config payload: {e}"),
+                );
+            }
         }
     };
 
@@ -2686,13 +2737,13 @@ async fn update_config(
                 "系统配置已保存并热生效",
                 Some(json!({ "action": "config.saved", "revision": new_rev })),
             );
-            let mut resp = api_ok(json!({
-                "saved": true,
-                "message": "配置已保存",
-                "revision": new_rev,
-                "data": masked,
-                "pool": state.pool115.stats(),
-            }));
+            let mut resp = api_ok(UpdateConfigResponse {
+                saved: true,
+                message: "配置已保存",
+                revision: new_rev.clone(),
+                data: masked,
+                pool: state.pool115.stats(),
+            });
             attach_config_headers(&mut resp, &new_rev);
             resp
         }
@@ -9558,5 +9609,77 @@ mod tests {
             cfg_single.extra.get("touser").and_then(|v| v.as_str()),
             Some("SpecificAdmin")
         );
+    }
+
+    #[tokio::test]
+    async fn config_api_preserves_tv_and_movie_category_policy_order_across_roundtrip() {
+        let (dir, state, app, tok) = setup_app().await;
+
+        let expected_tv_order: Vec<String> = state
+            .config_snapshot()
+            .tv
+            .rules()
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(expected_tv_order[0], "国漫");
+        assert_eq!(expected_tv_order[5], "国产剧");
+        assert_eq!(expected_tv_order.last().map(String::as_str), Some("未分类"));
+
+        // 1. GET /api/config must preserve exact JSON key order for `tv` (not BTreeMap-sorted).
+        let (st_get, _, get_bytes) =
+            send_req(&app, "GET", "/api/config", Some(&tok), &[], None).await;
+        assert_eq!(st_get, StatusCode::OK);
+        let get_text = std::str::from_utf8(&get_bytes).unwrap();
+        let pos_guoman = get_text.find("\"国漫\"").expect("missing 国漫");
+        let pos_guochan = get_text.find("\"国产剧\"").expect("missing 国产剧");
+        let pos_weifenlei = get_text.find("\"未分类\"").expect("missing 未分类");
+        let pos_zongyi = get_text.find("\"综艺\"").expect("missing 综艺");
+        assert!(
+            pos_guoman < pos_guochan,
+            "GET /api/config must place 国漫 before 国产剧"
+        );
+        assert!(
+            pos_zongyi < pos_weifenlei,
+            "GET /api/config must place 综艺 before 未分类"
+        );
+
+        // 2. PUT /api/config with the exact raw JSON bytes from GET must preserve order in memory, response, and YAML.
+        let put_req = Request::builder()
+            .method("PUT")
+            .uri("/api/config")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(get_bytes))
+            .unwrap();
+        let put_resp = app.clone().oneshot(put_req).await.unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_bytes = axum::body::to_bytes(put_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let put_text = std::str::from_utf8(&put_bytes).unwrap();
+        assert!(
+            put_text.find("\"国漫\"").unwrap() < put_text.find("\"国产剧\"").unwrap(),
+            "PUT /api/config response must keep 国漫 before 国产剧"
+        );
+
+        let saved_order: Vec<String> = state
+            .config_snapshot()
+            .tv
+            .rules()
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(saved_order, expected_tv_order);
+
+        let yaml_on_disk = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        let reloaded: HexgateConfig = serde_yaml_ng::from_str(&yaml_on_disk).unwrap();
+        let reloaded_order: Vec<String> = reloaded
+            .tv
+            .rules()
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(reloaded_order, expected_tv_order);
     }
 }

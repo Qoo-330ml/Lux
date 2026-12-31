@@ -84,17 +84,34 @@ pub fn movie_base_name(title: &str, year: Option<i32>) -> String {
 ///
 /// Supports Go's `genre_ids`, `original_language`, `origin_country`, plus optional
 /// `year` / `year_min` / `year_max` constraints stored in `rule.extra`.
+///
+/// Unconditional catch-all rules (e.g., `未分类: {}` or `外语电影: {}`) are always evaluated
+/// last as a fallback so a misplaced catch-all rule never shadows conditional rules.
 pub fn match_category(tmdb: Option<&TmdbMatch>, policy: &CategoryPolicyConfig) -> Option<String> {
+    let mut fallback: Option<String> = None;
     for rule in policy.rules() {
         let name = rule.name.trim();
         if name.is_empty() {
+            continue;
+        }
+        if !category_rule_has_condition(rule) {
+            if fallback.is_none() {
+                fallback = Some(name.to_owned());
+            }
             continue;
         }
         if category_rule_matches(tmdb, rule) {
             return Some(name.to_owned());
         }
     }
-    None
+    fallback
+}
+
+fn category_rule_has_condition(rule: &CategoryRuleConfig) -> bool {
+    !rule.genre_ids.trim().is_empty()
+        || !rule.original_language.trim().is_empty()
+        || !rule.origin_country.trim().is_empty()
+        || rule.extra.contains_key("year")
 }
 
 pub fn category_policy_needs_tmdb_metadata(policy: &CategoryPolicyConfig) -> bool {
@@ -863,6 +880,67 @@ mod tests {
         assert_eq!(
             without_part,
             "/Media/TV/再见爱人 (2021)/Season 4/再见爱人 S04E03.mp4"
+        );
+    }
+
+    #[test]
+    fn match_category_defers_unconditional_catch_all_rules() {
+        // Even if `未分类: {}` appears before `欧美剧` and `综艺`, conditional rules still win.
+        let scrambled = CategoryPolicyConfig(vec![
+            hexgate_core::config::CategoryRuleConfig {
+                name: "国漫".into(),
+                genre_ids: "16".into(),
+                origin_country: "CN,TW,HK".into(),
+                ..Default::default()
+            },
+            hexgate_core::config::CategoryRuleConfig {
+                name: "未分类".into(),
+                ..Default::default()
+            },
+            hexgate_core::config::CategoryRuleConfig {
+                name: "欧美剧".into(),
+                origin_country: "US,GB".into(),
+                ..Default::default()
+            },
+        ]);
+
+        let us_show = TmdbMatch {
+            tmdb_id: 100,
+            title: "Severance".into(),
+            media_type: "tv".into(),
+            origin_country: vec!["US".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            match_category(Some(&us_show), &scrambled).as_deref(),
+            Some("欧美剧")
+        );
+
+        let cn_anime = TmdbMatch {
+            tmdb_id: 297921,
+            title: "雪中悍刀行".into(),
+            media_type: "tv".into(),
+            genre_ids: vec![16, 10759, 18],
+            original_language: "zh".into(),
+            origin_country: vec!["CN".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            match_category(Some(&cn_anime), &default_tv_policy()).as_deref(),
+            Some("国漫")
+        );
+
+        // Truly unmatched item still falls back to `未分类`
+        let unknown = TmdbMatch {
+            tmdb_id: 999,
+            title: "Unknown".into(),
+            media_type: "tv".into(),
+            origin_country: vec!["BR".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            match_category(Some(&unknown), &scrambled).as_deref(),
+            Some("未分类")
         );
     }
 }

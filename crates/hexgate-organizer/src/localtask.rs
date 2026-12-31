@@ -1871,19 +1871,31 @@ impl LocalOrganizer {
         if let Some(h) = hint {
             let ctx = h.effective_context();
             if ctx.is_locked() {
-                if self.tmdb.is_configured()
-                    && let Ok(Some(mut m)) = self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await
-                {
-                    if !ctx.canonical_title.trim().is_empty() {
-                        m.title = ctx.canonical_title.trim().to_owned();
+                if self.tmdb.is_configured() {
+                    match self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await {
+                        Ok(Some(mut m)) => {
+                            if !ctx.canonical_title.trim().is_empty() {
+                                m.title = ctx.canonical_title.trim().to_owned();
+                            }
+                            if ctx.year.is_some() {
+                                m.year = ctx.year;
+                            }
+                            m.confidence = CONFIDENCE_LOCKED.to_owned();
+                            return Ok(Some(m));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                tmdb_id = ctx.tmdb_id,
+                                media_type = %ctx.media_type,
+                                subscription_id = ctx.subscription_id,
+                                error = %e,
+                                "TMDB get_by_id failed for locked media context in localtask; falling back to persisted metadata"
+                            );
+                        }
                     }
-                    if ctx.year.is_some() {
-                        m.year = ctx.year;
-                    }
-                    m.confidence = CONFIDENCE_LOCKED.to_owned();
-                    return Ok(Some(m));
                 }
-                return Ok(Some(TmdbMatch {
+                let mut fallback = TmdbMatch {
                     tmdb_id: ctx.tmdb_id,
                     title: ctx.canonical_title.clone(),
                     original_title: ctx.original_title.clone(),
@@ -1891,7 +1903,16 @@ impl LocalOrganizer {
                     media_type: ctx.media_type.clone(),
                     confidence: CONFIDENCE_LOCKED.to_owned(),
                     ..Default::default()
-                }));
+                };
+                crate::engine::hydrate_tmdb_match_from_store(
+                    &self.store,
+                    &ctx.media_type,
+                    ctx.tmdb_id,
+                    ctx.subscription_id,
+                    &mut fallback,
+                )
+                .await;
+                return Ok(Some(fallback));
             }
         }
 
@@ -1913,7 +1934,7 @@ impl LocalOrganizer {
                 m.confidence = CONFIDENCE_CORRECTION.to_owned();
                 return Ok(Some(m));
             }
-            return Ok(Some(TmdbMatch {
+            let mut fallback = TmdbMatch {
                 tmdb_id: corr.corrected_tmdb_id,
                 title: corr.corrected_title,
                 original_title: parsed.title.clone(),
@@ -1921,7 +1942,18 @@ impl LocalOrganizer {
                 media_type: media_type.to_owned(),
                 confidence: CONFIDENCE_CORRECTION.to_owned(),
                 ..Default::default()
-            }));
+            };
+            if corr.corrected_tmdb_id > 0 {
+                crate::engine::hydrate_tmdb_match_from_store(
+                    &self.store,
+                    media_type,
+                    corr.corrected_tmdb_id,
+                    0,
+                    &mut fallback,
+                )
+                .await;
+            }
+            return Ok(Some(fallback));
         }
 
         // Explicit `{tmdb-123}` tag in filename/path

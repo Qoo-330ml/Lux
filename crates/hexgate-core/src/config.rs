@@ -1411,6 +1411,31 @@ impl CategoryPolicyConfig {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Self-heal a legacy bug where `GET/PUT /api/config` passed `HexgateConfig` through
+    /// `serde_json::Value` (`BTreeMap`), scrambling the default category rules into strict
+    /// UTF-8 alphabetical order (e.g., putting `国产剧` ahead of `国漫` and `未分类` ahead of
+    /// `欧美剧`/`纪录片`/`综艺`).
+    ///
+    /// Only restores `canonical` when `self` contains the exact same set of rules as
+    /// `canonical` (identical names and conditions) AND is currently sorted strictly by rule
+    /// name — never overriding custom rules or intentional non-alphabetical user ordering.
+    pub fn repair_legacy_sorted_default(&mut self, canonical: &CategoryPolicyConfig) -> bool {
+        if self.0.len() != canonical.0.len() || self.0 == canonical.0 || self.0.len() < 2 {
+            return false;
+        }
+        let strictly_sorted_by_name = self.0.windows(2).all(|w| w[0].name < w[1].name);
+        if !strictly_sorted_by_name {
+            return false;
+        }
+        let mut expected_sorted = canonical.0.clone();
+        expected_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.0 == expected_sorted {
+            self.0 = canonical.0.clone();
+            return true;
+        }
+        false
+    }
 }
 
 impl Serialize for CategoryPolicyConfig {
@@ -3384,9 +3409,14 @@ impl HexgateConfig {
         }
         if self.movie.is_empty() {
             self.movie = default_movie_policy();
+        } else {
+            self.movie
+                .repair_legacy_sorted_default(&default_movie_policy());
         }
         if self.tv.is_empty() {
             self.tv = default_tv_policy();
+        } else {
+            self.tv.repair_legacy_sorted_default(&default_tv_policy());
         }
 
         // Subscription & bidirectional `pt_cookie_sync` synchronization
@@ -6573,5 +6603,57 @@ payment:
         };
         assert_eq!(clamped.effective_expire_seconds(), 300);
         assert_eq!(clamped.effective_query_interval_seconds(), 15);
+    }
+
+    #[test]
+    fn category_policy_repairs_legacy_alphabetized_default_without_touching_custom() {
+        let canonical = default_tv_policy();
+        let mut alphabetized = canonical.clone();
+        alphabetized.0.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_ne!(alphabetized, canonical);
+        assert_eq!(alphabetized.0[0].name, "儿童");
+        assert_eq!(alphabetized.0[1].name, "国产剧");
+        assert_eq!(alphabetized.0[2].name, "国漫");
+
+        let mut cfg = HexgateConfig {
+            tv: alphabetized,
+            ..Default::default()
+        };
+        cfg.normalize_legacy_fields();
+        assert_eq!(
+            cfg.tv, canonical,
+            "alphabetically scrambled default tv policy must self-heal to canonical order"
+        );
+
+        // Intentional custom non-alphabetical reorder of default rules must be preserved
+        let mut custom_order = canonical.clone();
+        custom_order.0.swap(0, 1); // 日番 before 国漫
+        let expected_custom = custom_order.clone();
+        let mut cfg_custom = HexgateConfig {
+            tv: custom_order,
+            ..Default::default()
+        };
+        cfg_custom.normalize_legacy_fields();
+        assert_eq!(cfg_custom.tv, expected_custom);
+
+        // Custom rule set (even if alphabetically sorted) must be preserved
+        let custom_rules = CategoryPolicyConfig(vec![
+            CategoryRuleConfig {
+                name: "A剧".into(),
+                origin_country: "CN".into(),
+                ..Default::default()
+            },
+            CategoryRuleConfig {
+                name: "B剧".into(),
+                ..Default::default()
+            },
+        ]);
+        let expected_rules = custom_rules.clone();
+        let mut cfg_custom_rules = HexgateConfig {
+            tv: custom_rules,
+            ..Default::default()
+        };
+        cfg_custom_rules.normalize_legacy_fields();
+        assert_eq!(cfg_custom_rules.tv, expected_rules);
     }
 }

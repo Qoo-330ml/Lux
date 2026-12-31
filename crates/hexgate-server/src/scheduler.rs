@@ -6126,6 +6126,14 @@ async fn run_targeted_strm_for_paths(
             .await
         {
             Ok(rep) => {
+                if !rep.errors.is_empty() {
+                    warn!(
+                        task = %effective_task.name,
+                        error_count = rep.errors.len(),
+                        errors = ?rep.errors,
+                        "targeted STRM generation completed with errors"
+                    );
+                }
                 for local in collect_local_strm_paths_for_report(&strm_cfg, &effective_task, &rep) {
                     if seen_local.insert(local.clone()) {
                         created_local_strms.push(local);
@@ -6950,12 +6958,18 @@ async fn execute_single_media_pipeline_job(
         );
     }
 
+    let strm_errors: Vec<String> = strm_reports
+        .iter()
+        .flat_map(|r| r.errors.iter().cloned())
+        .collect();
+
     state.emit_topic_event(
         "strm",
         json!({
             "pipeline_job_id": job.id,
             "strm_written": total_strm_written,
             "local_paths": created_local_strms,
+            "errors": strm_errors,
         }),
     );
     state.emit_topic_event(
@@ -6973,22 +6987,41 @@ async fn execute_single_media_pipeline_job(
             "title": job.canonical_title,
             "organized_count": merged_paths.len(),
             "strm_written": total_strm_written,
+            "strm_error_count": strm_errors.len(),
         }),
     );
-    state.emit_system_log(
-        "info",
-        "organizer",
+    let log_level = if strm_errors.is_empty() {
+        "info"
+    } else {
+        "warn"
+    };
+    let log_msg = if strm_errors.is_empty() {
         format!(
             "媒体流水线 #{} ({}) 执行完成：整理 {} 个文件、定向生成 {} 个 STRM",
             job.id,
             job.canonical_title,
             merged_paths.len(),
             total_strm_written
-        ),
+        )
+    } else {
+        format!(
+            "媒体流水线 #{} ({}) 执行完成：整理 {} 个文件、定向生成 {} 个 STRM（{} 个 STRM 错误）",
+            job.id,
+            job.canonical_title,
+            merged_paths.len(),
+            total_strm_written,
+            strm_errors.len()
+        )
+    };
+    state.emit_system_log(
+        log_level,
+        "organizer",
+        log_msg,
         Some(json!({
             "pipeline_job_id": job.id,
             "organized_paths": merged_paths,
             "strm_written": total_strm_written,
+            "strm_errors": strm_errors,
         })),
     );
 }

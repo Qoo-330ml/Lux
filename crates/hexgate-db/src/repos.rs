@@ -1046,6 +1046,133 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Load cached classification metadata (`genre_ids`, `origin_countries`, `original_language`)
+    /// from `media_items` and (if present) subscription L1 identity preferences so organizer
+    /// category matching stays accurate even when live TMDB `get_by_id` transiently fails.
+    pub async fn get_media_item_category_meta(
+        &self,
+        kind: &str,
+        tmdb_id: i64,
+        subscription_id: i64,
+    ) -> Result<Option<MediaItemCategoryMeta>> {
+        #[derive(sqlx::FromRow)]
+        struct MediaItemCategoryRow {
+            id: i64,
+            tmdb_id: i64,
+            imdb_id: String,
+            title: String,
+            original_title: String,
+            year: i64,
+            original_language: String,
+            origin_countries_json: String,
+            genre_ids_json: String,
+        }
+
+        #[derive(serde::Deserialize, Default)]
+        struct StoredIdentityPref {
+            #[serde(default)]
+            imdb_id: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            original_title: String,
+            #[serde(default)]
+            year: i32,
+            #[serde(default)]
+            original_language: String,
+            #[serde(default)]
+            origin_countries: Vec<String>,
+            #[serde(default)]
+            genre_ids: Vec<i32>,
+        }
+
+        let norm_kind = kind.trim();
+        let mut row: Option<MediaItemCategoryRow> = if !norm_kind.is_empty() && tmdb_id > 0 {
+            sqlx::query_as(
+                "SELECT id, tmdb_id, imdb_id, title, original_title, year, \
+                 original_language, origin_countries_json, genre_ids_json \
+                 FROM media_items WHERE kind = ? AND tmdb_id = ? LIMIT 1",
+            )
+            .bind(norm_kind)
+            .bind(tmdb_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            None
+        };
+
+        if row.is_none() && subscription_id > 0 {
+            row = sqlx::query_as(
+                "SELECT m.id, m.tmdb_id, m.imdb_id, m.title, m.original_title, m.year, \
+                 m.original_language, m.origin_countries_json, m.genre_ids_json \
+                 FROM media_items m \
+                 INNER JOIN subscriptions s ON s.media_item_id = m.id \
+                 WHERE s.id = ? LIMIT 1",
+            )
+            .bind(subscription_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let mut meta = MediaItemCategoryMeta {
+            media_item_id: row.id,
+            tmdb_id: row.tmdb_id,
+            imdb_id: row.imdb_id,
+            title: row.title,
+            original_title: row.original_title,
+            year: (row.year > 0).then_some(row.year as i32),
+            original_language: row.original_language,
+            origin_countries: serde_json::from_str(&row.origin_countries_json).unwrap_or_default(),
+            genre_ids: serde_json::from_str(&row.genre_ids_json).unwrap_or_default(),
+        };
+
+        // Backfill from subscription L1 identity preference (`__subscription_meta__` / `media:{id}:meta`)
+        // where `save_media_identity_meta` persists `genre_ids`, `origin_countries`, and `original_language`.
+        let pref_key = format!("media:{}:meta", row.id);
+        let pref_json: Option<String> = sqlx::query_scalar(
+            "SELECT value_json FROM user_preferences WHERE user_key = '__subscription_meta__' AND pref_key = ? LIMIT 1",
+        )
+        .bind(&pref_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        if let Some(raw) = pref_json
+            && let Ok(pref) = serde_json::from_str::<StoredIdentityPref>(&raw)
+        {
+            if meta.genre_ids.is_empty() && !pref.genre_ids.is_empty() {
+                meta.genre_ids = pref.genre_ids;
+            }
+            if meta.origin_countries.is_empty() && !pref.origin_countries.is_empty() {
+                meta.origin_countries = pref.origin_countries;
+            }
+            if meta.original_language.trim().is_empty() && !pref.original_language.trim().is_empty()
+            {
+                meta.original_language = pref.original_language;
+            }
+            if meta.imdb_id.trim().is_empty() && !pref.imdb_id.trim().is_empty() {
+                meta.imdb_id = pref.imdb_id;
+            }
+            if meta.title.trim().is_empty() && !pref.title.trim().is_empty() {
+                meta.title = pref.title;
+            }
+            if meta.original_title.trim().is_empty() && !pref.original_title.trim().is_empty() {
+                meta.original_title = pref.original_title;
+            }
+            if meta.year.is_none() && pref.year > 0 {
+                meta.year = Some(pref.year);
+            }
+        }
+
+        Ok(Some(meta))
+    }
+
     pub async fn list_media_items_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, MediaItemRow>> {
         let mut out = HashMap::new();
         if ids.is_empty() {
