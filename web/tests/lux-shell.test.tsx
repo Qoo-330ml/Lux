@@ -279,20 +279,14 @@ describe("LuxShell user control", () => {
     });
 
     expect(container.querySelector('.lux-desktop-nav a[href="/favorites"]')?.textContent).toBe("收藏");
-    expect(container.querySelector('.lux-desktop-nav a[href="/portal"]')?.textContent).toBe("会员与积分");
-    expect(container.querySelector('.lux-desktop-nav a[href="/pay"]')?.textContent).toBe("会员购买");
+    expect(container.querySelector('.lux-desktop-nav a[href="/portal"]')).toBeNull();
+    expect(container.querySelector('.lux-desktop-nav a[href="/pay"]')).toBeNull();
     expect(container.querySelector('.lux-desktop-nav a[href="/search"]')).toBeNull();
     const groupLabels = [...container.querySelectorAll(".lux-desktop-nav .lux-sidebar-group-label")].map((el) => el.textContent);
-    expect(groupLabels).toEqual(["浏览", "媒体库", "会员服务"]);
+    expect(groupLabels).toEqual(["浏览", "媒体库"]);
     const navChildren = [...container.querySelectorAll(".lux-desktop-nav > *")];
-    const membershipHeaderIndex = navChildren.findIndex((el) => el.textContent === "会员服务");
     const librariesGroupIndex = navChildren.findIndex((el) => el.tagName === "DETAILS");
-    const portalIndex = navChildren.findIndex((el) => el.getAttribute("href") === "/portal");
-    const payIndex = navChildren.findIndex((el) => el.getAttribute("href") === "/pay");
     expect(librariesGroupIndex).toBeGreaterThan(0);
-    expect(membershipHeaderIndex).toBeGreaterThan(librariesGroupIndex);
-    expect(portalIndex).toBe(membershipHeaderIndex + 1);
-    expect(payIndex).toBe(membershipHeaderIndex + 2);
     const mobileTabs = [...container.querySelectorAll(".lux-mobile-tabbar-pill a")].map((el) => ({
       href: el.getAttribute("href"),
       label: el.textContent,
@@ -300,7 +294,7 @@ describe("LuxShell user control", () => {
     expect(mobileTabs).toEqual([
       { href: "/", label: "首页" },
       { href: "/libraries", label: "媒体库" },
-      { href: "/portal", label: "会员" },
+      { href: "/favorites", label: "收藏" },
       { href: "/account/user-1", label: "设置" },
     ]);
     expect(container.querySelector('.lux-mobile-search-orb[href="/search"]')).not.toBeNull();

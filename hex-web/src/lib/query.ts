@@ -185,10 +185,6 @@ export const queryKeys = {
     root: [QUERY_ROOT, "invites"] as const,
     list: () => [QUERY_ROOT, "invites", "list"] as const,
   },
-  economy: {
-    root: [QUERY_ROOT, "economy"] as const,
-    overview: () => [QUERY_ROOT, "economy", "overview"] as const,
-  },
   ruleGroups: {
     root: [QUERY_ROOT, "ruleGroups"] as const,
     list: () => [QUERY_ROOT, "ruleGroups", "list"] as const,

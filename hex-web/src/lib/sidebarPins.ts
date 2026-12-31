@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import {
   Bell,
   Cloud,
-  CreditCard,
   Download,
   Globe,
   Puzzle,
@@ -23,7 +22,6 @@ export const PINNABLE_SIDEBAR_PAGES: readonly PinnableSidebarPage[] = [
   { to: "/storage", label: "存储与文件", icon: Cloud },
   { to: "/pipeline", label: "媒体管线", icon: Workflow },
   { to: "/downloaders", label: "下载器", icon: Download },
-  { to: "/payments", label: "支付与积分", icon: CreditCard },
   { to: "/logs", label: "系统日志", icon: ScrollText },
   { to: "/settings/general", label: "基础与偏好", icon: Globe },
   { to: "/settings/notify", label: "通知通道", icon: Bell },

@@ -2,9 +2,14 @@ import "./admin.css";
 import "./users-workspace.css";
 import { MoreHorizontal, ShieldCheck } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useShellContext } from "../../components/layout/shell-context";
+import { api } from "../../lib/api/client";
+import { queryKeys } from "../../lib/api/query-keys";
+import type { PluginUiMountView } from "../../lib/api/types";
+import { resolvePluginMountIcon } from "../plugins/plugin-mount-icons";
+import { adminPluginMountRoute } from "../plugins/plugin-mount-url";
 import { adminNav } from "./admin-nav-items";
 import { prefetchAdminPage } from "./admin-navigation";
 import { useAdminEvents } from "./useAdminEvents";
@@ -43,6 +48,73 @@ export function AdminLayout() {
   const moreButtonRef = useRef<HTMLButtonElement>(null);
   const moreSheetRef = useRef<HTMLDivElement>(null);
   useAdminEvents();
+
+  const [pluginMounts, setPluginMounts] = useState<PluginUiMountView[]>(
+    () => queryClient.getQueryData<{ mounts?: PluginUiMountView[] }>(queryKeys.adminPluginUiMounts)?.mounts ?? [],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const refreshMounts = () => {
+      if (typeof api.adminPluginUiMounts !== "function") return;
+      void api.adminPluginUiMounts()
+        .then((data) => {
+          if (active && Array.isArray(data?.mounts)) {
+            setPluginMounts(data.mounts);
+          }
+        })
+        .catch(() => {});
+    };
+
+    refreshMounts();
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (!event.query) return;
+      const key = event.query.queryKey;
+      const isPluginMountKey = key[0] === "admin" && key[1] === "plugins" && key[2] === "ui-mounts";
+      const isPluginsKey = key[0] === "admin" && key[1] === "plugins" && key.length <= 3;
+      if (isPluginMountKey && event.type === "removed") {
+        setPluginMounts([]);
+        return;
+      }
+      if (
+        isPluginsKey
+        && event.type === "updated"
+        && (event.action.type === "invalidate" || event.action.type === "success")
+      ) {
+        refreshMounts();
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [queryClient]);
+
+  const dynamicAdminNav = useMemo(
+    () =>
+      pluginMounts
+        .filter((mount) => mount.placement === "admin_nav")
+        .map((mount) => ({
+          to: adminPluginMountRoute(mount.pluginId, mount.mountId),
+          label: mount.label,
+          icon: resolvePluginMountIcon(mount.icon),
+          end: false as const,
+        })),
+    [pluginMounts],
+  );
+  const resolvedAdminNav = useMemo(
+    () => (dynamicAdminNav.length > 0 ? [...adminNav, ...dynamicAdminNav] : adminNav),
+    [dynamicAdminNav],
+  );
+  const resolvedConsoleSubnav = useMemo(
+    () => (dynamicAdminNav.length > 0 ? [...consoleSubnav, ...dynamicAdminNav] : consoleSubnav),
+    [dynamicAdminNav],
+  );
+  const resolvedSecondaryNav = useMemo(
+    () => (dynamicAdminNav.length > 0 ? [...secondaryNav, ...dynamicAdminNav] : secondaryNav),
+    [dynamicAdminNav],
+  );
 
   const closeMoreSheet = useCallback((restoreFocus = false) => {
     setMoreOpen(false);
@@ -92,7 +164,7 @@ export function AdminLayout() {
 
   const isDiscoverRoute = pathname === "/admin/discover" || pathname.startsWith("/admin/discover/");
   const showConsoleSubnav = hasUnifiedSidebar && !isSidebarPinnedAdminRoute(pathname);
-  const secondaryActive = secondaryNav.some(({ to }) => pathname === to || pathname.startsWith(`${to}/`));
+  const secondaryActive = resolvedSecondaryNav.some(({ to }) => pathname === to || pathname.startsWith(`${to}/`));
 
   const preload = (to: string) => {
     prefetchAdminPage(queryClient, to);
@@ -114,7 +186,7 @@ export function AdminLayout() {
             <div><strong>Lux 控制台</strong><small>服务器管理</small></div>
           </div>
           <nav className="lux-admin-nav">
-            {adminNav.map(({ to, label, icon: Icon, end }) => (
+            {resolvedAdminNav.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
@@ -133,7 +205,7 @@ export function AdminLayout() {
       <div className="lux-admin-content">
         {showConsoleSubnav ? (
           <nav className="lux-admin-subnav" aria-label="控制台导航">
-            {consoleSubnav.map(({ to, label, icon: Icon, end }) => (
+            {resolvedConsoleSubnav.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
@@ -194,7 +266,7 @@ export function AdminLayout() {
                 <span className="lux-admin-more-grab" aria-hidden="true" />
                 <h2 id="lux-admin-more-sheet-title">更多管理</h2>
                 <div className="lux-admin-more-grid">
-                  {secondaryNav.map(({ to, label, icon: Icon }) => (
+                  {resolvedSecondaryNav.map(({ to, label, icon: Icon }) => (
                     <NavLink
                       key={to}
                       to={to}

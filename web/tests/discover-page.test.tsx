@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiscoverPage } from "../src/features/discover/DiscoverPage";
 import { api } from "../src/lib/api/client";
 import type { DiscoverChartsResponse } from "../src/lib/api/types";
+import { clearPosterTintCache, rememberPosterTint } from "../src/lib/media/poster-tint";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -204,6 +205,8 @@ describe("DiscoverPage", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    clearPosterTintCache();
+    document.documentElement.removeAttribute("data-lux-theme");
     if (root) {
       act(() => {
         root?.unmount();
@@ -428,6 +431,75 @@ describe("DiscoverPage", () => {
       playNowBtn!.click();
     });
     expect(container.textContent).toContain("detail-route");
+
+    queryClient.clear();
+  });
+
+  it("adapts ambient hero tint to light/dark themes and aligns Hero and horizontal rails with HomePage", async () => {
+    document.documentElement.setAttribute("data-lux-theme", "light");
+    rememberPosterTint("/api/v1/discover/images/tmdb/w1280/dune2_bg.jpg", { r: 0.2, g: 0.65, b: 0.72 });
+    vi.spyOn(api, "discoverCharts").mockResolvedValue(buildMockCharts());
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/discover"]}>
+            <DiscoverPage
+              user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const rootEl = container.querySelector<HTMLElement>(".lux-discover");
+    expect(rootEl).not.toBeNull();
+
+    // Light theme must resolve to a bright pastel tint (never dark hex like #1c2436 / #2c1d2e).
+    const lightTop = rootEl!.style.getPropertyValue("--lux-hero-tint-top");
+    expect(lightTop).toMatch(/^#[0-9a-f]{6}$/);
+    const lr = Number.parseInt(lightTop.slice(1, 3), 16);
+    const lg = Number.parseInt(lightTop.slice(3, 5), 16);
+    const lb = Number.parseInt(lightTop.slice(5, 7), 16);
+    expect(Math.min(lr, lg, lb)).toBeGreaterThan(170);
+
+    // Home-aligned continuous backdrop tint, transparent overlay, and HorizontalScrollRail shelves.
+    expect(container.querySelector(".lux-home-tint-bg")).not.toBeNull();
+    expect(container.querySelector(".lux-discover-hero-scrim")).toBeNull();
+    expect(container.querySelector(".lux-hero-overlay")).not.toBeNull();
+    expect(container.querySelector(".lux-home-content.lux-discover-body")).not.toBeNull();
+    expect(container.querySelectorAll(".lux-horizontal-scroll-rail").length).toBe(3);
+
+    // Hero slide switch advances cleanly via Home-style arrow control.
+    const nextBtn = container.querySelector<HTMLButtonElement>('button[aria-label="下一部推荐"]');
+    expect(nextBtn).not.toBeNull();
+    await act(async () => {
+      nextBtn!.click();
+    });
+    expect(container.querySelector(".lux-hero-title")?.textContent).toContain("人生切割术");
+
+    // Switching to dark theme updates the CSS tint tokens to dark ambient values.
+    await act(async () => {
+      document.documentElement.setAttribute("data-lux-theme", "dark");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await vi.waitFor(() => {
+      const darkTop = rootEl!.style.getPropertyValue("--lux-hero-tint-top");
+      const dr = Number.parseInt(darkTop.slice(1, 3), 16);
+      const dg = Number.parseInt(darkTop.slice(3, 5), 16);
+      const db = Number.parseInt(darkTop.slice(5, 7), 16);
+      expect(Math.max(dr, dg, db)).toBeLessThan(120);
+    });
 
     queryClient.clear();
   });

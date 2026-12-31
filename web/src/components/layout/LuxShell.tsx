@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronLeft,
   Compass,
-  CreditCard,
   Film,
   FolderCog,
   FolderOpen,
@@ -19,7 +18,6 @@ import {
   Rss,
   Search,
   Settings2,
-  Sparkles,
   Sun,
   Tv,
   X,
@@ -29,9 +27,11 @@ import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { adminNav } from "../../features/admin/admin-nav-items";
 import { adminEntryPath, prefetchAdminPage } from "../../features/admin/admin-navigation";
+import { resolvePluginMountIcon } from "../../features/plugins/plugin-mount-icons";
+import { userPluginMountRoute } from "../../features/plugins/plugin-mount-url";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import { GLOBAL_COLLECTION_LIBRARY_ID, type AccountPreferences, type AccountPreferencesUpdate, type Library as LuxLibrary, type LuxUser } from "../../lib/api/types";
+import { GLOBAL_COLLECTION_LIBRARY_ID, type AccountPreferences, type AccountPreferencesUpdate, type Library as LuxLibrary, type LuxUser, type PluginUiMountView } from "../../lib/api/types";
 import {
   applyAccountAccent,
   applyAccountTheme,
@@ -64,8 +64,6 @@ const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
   "/libraries": () => import("../../features/library/LibrariesPage"),
   "/favorites": () => import("../../features/favorites/FavoritesPage"),
   "/history": () => import("../../features/history/WatchHistoryPage"),
-  "/portal": () => import("../../features/hex/PortalPage"),
-  "/pay": () => import("../../features/hex/PublicHexPages"),
   "/search": () => import("../../features/search/SearchPage"),
   "/account": () => import("../../features/account/AccountPage"),
   "/admin": () => import("../../features/admin/AdminLayout"),
@@ -113,6 +111,53 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
 
   const [libraries, setLibraries] = useState<LuxLibrary[]>(
     () => queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries)?.libraries ?? [],
+  );
+
+  const [userPluginMounts, setUserPluginMounts] = useState<PluginUiMountView[]>(
+    () => queryClient.getQueryData<{ mounts?: PluginUiMountView[] }>(queryKeys.userPluginUiMounts)?.mounts ?? [],
+  );
+
+  useEffect(() => {
+    let active = true;
+    const refreshUserMounts = () => {
+      if (typeof api.userPluginUiMounts !== "function") return;
+      void api.userPluginUiMounts()
+        .then((data) => {
+          if (active && Array.isArray(data?.mounts)) {
+            setUserPluginMounts(data.mounts);
+          }
+        })
+        .catch(() => {});
+    };
+
+    refreshUserMounts();
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (!event.query) return;
+      const key = event.query.queryKey;
+      const isUserMountsKey = key[0] === "user" && key[1] === "plugins" && key[2] === "ui-mounts";
+      const isAdminPluginsKey = key[0] === "admin" && key[1] === "plugins";
+      if (isUserMountsKey && event.type === "removed") {
+        setUserPluginMounts([]);
+        return;
+      }
+      if (
+        (isUserMountsKey || isAdminPluginsKey)
+        && event.type === "updated"
+        && (event.action.type === "invalidate" || event.action.type === "success")
+      ) {
+        refreshUserMounts();
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [queryClient, user.id]);
+
+  const userPortalMounts = useMemo(
+    () => userPluginMounts.filter((mount) => mount.placement === "user_portal_nav"),
+    [userPluginMounts],
   );
 
   useEffect(() => {
@@ -527,19 +572,26 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                     <span>资源订阅</span>
                   </NavLink>
                 </>
-              ) : (
+              ) : null}
+
+              {userPortalMounts.length > 0 ? (
                 <>
-                  <div className="lux-sidebar-group-label lux-sidebar-group-spaced">会员服务</div>
-                  <NavLink className={navClass} to="/portal" onPointerEnter={() => preload("/portal")} onFocus={() => preload("/portal")}>
-                    <Sparkles size={16} strokeWidth={1.9} aria-hidden="true" />
-                    <span>会员与积分</span>
-                  </NavLink>
-                  <NavLink className={navClass} to="/pay" onPointerEnter={() => preload("/pay")} onFocus={() => preload("/pay")}>
-                    <CreditCard size={16} strokeWidth={1.9} aria-hidden="true" />
-                    <span>会员购买</span>
-                  </NavLink>
+                  <div className="lux-sidebar-group-label lux-sidebar-group-spaced">扩展服务</div>
+                  {userPortalMounts.map((mount) => {
+                    const Icon = resolvePluginMountIcon(mount.icon);
+                    return (
+                      <NavLink
+                        key={`${mount.pluginId}:${mount.mountId}`}
+                        className={navClass}
+                        to={userPluginMountRoute(mount.pluginId, mount.mountId)}
+                      >
+                        <Icon size={16} strokeWidth={1.9} aria-hidden="true" />
+                        <span>{mount.label}</span>
+                      </NavLink>
+                    );
+                  })}
                 </>
-              )}
+              ) : null}
             </nav>
           </div>
 
@@ -689,12 +741,12 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
                   </NavLink>
                   <NavLink
                     className={mobileTabClass}
-                    to="/portal"
-                    onPointerEnter={() => preload("/portal")}
-                    onFocus={() => preload("/portal")}
+                    to="/favorites"
+                    onPointerEnter={() => preload("/favorites")}
+                    onFocus={() => preload("/favorites")}
                   >
-                    <Sparkles size={19} strokeWidth={1.9} aria-hidden="true" />
-                    <span>会员</span>
+                    <Heart size={19} strokeWidth={1.9} aria-hidden="true" />
+                    <span>收藏</span>
                   </NavLink>
                   <NavLink
                     className={() => (isAccountRoute ? "lux-mobile-tab is-active" : "lux-mobile-tab")}
@@ -764,7 +816,7 @@ function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): 
   if (pathname === "/libraries") return "媒体库";
   if (pathname === "/favorites") return "收藏";
   if (pathname === "/history") return "观看历史";
-  if (pathname === "/portal" || pathname.startsWith("/portal/")) return "会员与积分";
+  if (pathname === "/portal" || pathname.startsWith("/portal/")) return "扩展服务";
   if (pathname === "/search") return "搜索";
   if (pathname.startsWith("/account")) return "账户与偏好";
   if (pathname.startsWith("/libraries/")) {

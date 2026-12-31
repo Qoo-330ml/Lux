@@ -32,6 +32,7 @@ import type {
   ChapterSource,
   MetadataRefreshMode,
   AdminDirectoryPage,
+  PluginUiMountView,
 } from "../types";
 import { PlaybackApiClient } from "./playback";
 
@@ -153,6 +154,18 @@ export class AdminLibrariesApiClient extends PlaybackApiClient {
     return this.request<{ edition?: string; plugins?: AdminPlugin[]; total?: number; page?: number; pageSize?: number }>(
       "/api/v1/admin/plugins/installed?page=1&pageSize=50",
     );
+  }
+
+  adminPluginUiMounts() {
+    return this.request<{ mounts?: PluginUiMountView[] }>("/api/v1/admin/plugins/ui-mounts");
+  }
+
+  userPluginUiMounts() {
+    return this.request<{ mounts?: PluginUiMountView[] }>("/api/v1/user/plugins/ui-mounts");
+  }
+
+  publicPluginUiMounts() {
+    return this.request<{ mounts?: PluginUiMountView[] }>("/api/v1/public/plugins/ui-mounts");
   }
 
   adminNotificationProviders() {

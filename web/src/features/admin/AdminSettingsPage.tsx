@@ -383,7 +383,7 @@ export function AdminSettingsPage() {
           <h3 id="public-base-url-heading" className="lux-admin-settings-subhead">站点公网访问地址</h3>
           <label>
             <span>公网地址（可选）</span>
-            <small>用于生成企业微信回调、分享转存接口、支付回调与外链地址；留空时将回退到「注册与邮件」中的 SMTP 站点地址。</small>
+            <small>用于生成企业微信回调、分享转存接口与外链地址；留空时将回退到「注册与邮件」中的 SMTP 站点地址。</small>
             <LuxTextField
               type="url"
               aria-label="站点公网访问地址"

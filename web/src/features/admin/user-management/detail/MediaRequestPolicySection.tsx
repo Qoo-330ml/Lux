@@ -19,8 +19,6 @@ type PolicyDraft = {
   max_pending_requests: number;
   max_requests_per_day: number;
   max_requests_per_week: number;
-  granules_cost_movie: number;
-  granules_cost_series: number;
   default_rule_set_id: number | null;
 };
 
@@ -30,8 +28,6 @@ function draftFromPolicy(policy: HexMediaRequestPolicy, isOverride: boolean): Po
     max_pending_requests: policy.max_pending_requests,
     max_requests_per_day: policy.max_requests_per_day,
     max_requests_per_week: policy.max_requests_per_week,
-    granules_cost_movie: policy.granules_cost_movie,
-    granules_cost_series: policy.granules_cost_series,
     default_rule_set_id: policy.default_rule_set_id ?? null,
   };
 }
@@ -65,7 +61,7 @@ export function AdminUserMediaRequestPolicySection({ user }: { user: AdminUser }
           </div>
         </div>
         <p className="lux-admin-muted">
-          该账号为 Lux 管理员，虚拟目录收藏固定为「直接订阅（免审核、不限配额与积分）」。可在{" "}
+          该账号为 Lux 管理员，虚拟目录收藏固定为「直接订阅（免审核、不限配额）」。可在{" "}
           <Link to="/admin/sources?tab=virtual">订阅引擎 → 虚拟目录</Link> 管理全局总开关。
         </p>
       </section>
@@ -110,8 +106,6 @@ function AdminUserMediaRequestPolicyEditor({ user }: { user: AdminUser }) {
         max_pending_requests: Math.max(0, next.max_pending_requests),
         max_requests_per_day: Math.max(0, next.max_requests_per_day),
         max_requests_per_week: Math.max(0, next.max_requests_per_week),
-        granules_cost_movie: Math.max(0, next.granules_cost_movie),
-        granules_cost_series: Math.max(0, next.granules_cost_series),
         default_rule_set_id: next.default_rule_set_id,
       });
       return "saved";
@@ -244,35 +238,11 @@ function AdminUserMediaRequestPolicyEditor({ user }: { user: AdminUser }) {
                 }
               />
             </label>
-            <label className="lux-admin-field">
-              <span>电影消耗积分</span>
-              <LuxTextField
-                type="number"
-                min={0}
-                value={String(draft.granules_cost_movie)}
-                onChange={(event) =>
-                  setDraft({ ...draft, granules_cost_movie: Number.parseInt(event.target.value, 10) || 0 })
-                }
-              />
-            </label>
-            <label className="lux-admin-field">
-              <span>剧集消耗积分</span>
-              <LuxTextField
-                type="number"
-                min={0}
-                value={String(draft.granules_cost_series)}
-                onChange={(event) =>
-                  setDraft({ ...draft, granules_cost_series: Number.parseInt(event.target.value, 10) || 0 })
-                }
-              />
-            </label>
           </div>
         ) : (
           <p className="lux-admin-muted">
             配额（待审 / 日 / 周）：{serverData.effective_policy.max_pending_requests} /{" "}
             {serverData.effective_policy.max_requests_per_day} / {serverData.effective_policy.max_requests_per_week}
-            {" · "}积分消耗（影 / 剧）：{serverData.effective_policy.granules_cost_movie} /{" "}
-            {serverData.effective_policy.granules_cost_series}
           </p>
         )}
 

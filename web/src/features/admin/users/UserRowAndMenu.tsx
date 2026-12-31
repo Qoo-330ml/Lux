@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Ban, Coins, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
+import { Ban, CalendarClock, KeyRound, ShieldCheck, Trash2, UserCheck } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { AdminUser, AdminUserSortBy } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton, luxButtonClass } from "../../../components/ui";
@@ -71,24 +71,19 @@ export function ActiveUserRow({ user, membership, sortBy = "lastActivityAt", gra
         <div className="lux-users-tags">{accessTags(user)}</div>
       </td>
       <td className="lux-users-col-membership">
-        <Link className="lux-users-membership-cell" to={`${detailHref}?section=membership`}>
+        <Link className="lux-users-membership-cell" to={`${detailHref}?section=validity`}>
           {membership ? (() => {
             const expiry = formatHexExpiry(membership);
             const ip = formatHexIpThreshold(membership);
             return (
               <>
                 <span className="lux-users-membership-top">
-                  <span className="lux-users-membership-points">
-                    <Coins size={13} aria-hidden="true" />
-                    {(membership.granules ?? 0).toLocaleString("zh-CN")} 积分
-                  </span>
                   <span className={`lux-users-ip-pill${ip.isCustom ? " is-custom" : ""}`} title={`并发 IP 阈值：${ip.label}`}>
                     {ip.label}
                   </span>
                 </span>
                 <span className={`lux-users-membership-sub is-${expiry.tone}`}>
                   {expiry.label}
-                  {(membership.checkin_streak ?? 0) > 0 ? ` · 连签 ${membership.checkin_streak} 天` : ""}
                 </span>
               </>
             );
@@ -280,7 +275,7 @@ export function UserMenu({ user, membership, graceDays, isCurrentUser = false, o
       {open ? (
         <div ref={menuRef} id={menuId} className="lux-users-menu" role="menu" style={menuStyle} onKeyDown={handleMenuKeyDown}>
           <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}`} onClick={onClose}>查看详情</Link>
-          <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}?section=membership`} onClick={onClose}><Coins size={14} aria-hidden="true" />会员与积分</Link>
+          <Link role="menuitem" to={`/admin/users/${encodeURIComponent(user.id)}?section=validity`} onClick={onClose}><CalendarClock size={14} aria-hidden="true" />有效期与分组</Link>
           <button role="menuitem" type="button" onClick={() => runMenuAction(() => onCopyPermission(triggerRef.current))}><ShieldCheck size={14} aria-hidden="true" />复制权限…</button>
           <button role="menuitem" type="button" onClick={() => runMenuAction(() => onCopyPreference(triggerRef.current))}><KeyRound size={14} aria-hidden="true" />复制偏好…</button>
           <div className="lux-users-menu-divider" role="separator" />

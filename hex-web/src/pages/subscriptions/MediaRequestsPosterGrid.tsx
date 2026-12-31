@@ -469,12 +469,12 @@ export default function MediaRequestsPosterGrid({
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || "拒绝求片失败")
-      const refunded = typeof data.refunded_granules === "number" ? data.refunded_granules : 0
+      const refundedCount = typeof data.refunded_charges === "number" ? data.refunded_charges : 0
       toast({
         variant: "success",
         text:
-          refunded > 0
-            ? `已拒绝《${rejectTarget.title}》，已自动退还 ${refunded} 积分`
+          refundedCount > 0
+            ? `已拒绝《${rejectTarget.title}》，已通知计费插件退还 ${refundedCount} 笔预扣`
             : `已拒绝《${rejectTarget.title}》`,
       })
       setRejectTarget(null)
@@ -667,7 +667,13 @@ export default function MediaRequestsPosterGrid({
                                 ) : null}
                               </span>
                               <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
-                                {v.granules_charged > 0 ? `-${v.granules_charged}分 · ` : ""}
+                                {v.charge_status === "reserved"
+                                  ? "已预扣 · "
+                                  : v.charge_status === "committed"
+                                    ? "已结算 · "
+                                    : v.charge_status === "refunded"
+                                      ? "已退还 · "
+                                      : ""}
                                 {v.created_at?.slice(0, 16).replace("T", " ")}
                               </span>
                             </div>
@@ -802,7 +808,7 @@ export default function MediaRequestsPosterGrid({
           <DialogHeader>
             <DialogTitle>拒绝求片申请</DialogTitle>
             <DialogDescription>
-              拒绝《{rejectTarget?.title}》后，若申请人预扣了积分，系统会自动全额退还并写入钱包流水。
+              拒绝《{rejectTarget?.title}》后，若关联计费插件预扣了配额，系统会自动发起退还。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-1.5 py-2">
@@ -829,7 +835,7 @@ export default function MediaRequestsPosterGrid({
               disabled={rejecting}
             >
               {rejecting && <Loader2 className="h-4 w-4 animate-spin" />}
-              确认拒绝并退分
+              确认拒绝
             </Button>
           </DialogFooter>
         </DialogContent>

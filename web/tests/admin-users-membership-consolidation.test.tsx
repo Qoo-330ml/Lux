@@ -57,7 +57,6 @@ describe("Admin users table consolidation", () => {
       {
         emby_user_id: "u-1",
         emby_user_name: "alice",
-        granules: 1000,
         expires_at: "2026-01-01T00:00:00Z",
         is_expired: true,
         never_expires: false,
@@ -68,7 +67,6 @@ describe("Admin users table consolidation", () => {
       {
         emby_user_id: "u-2",
         emby_user_name: "bob",
-        granules: 200,
         never_expires: true,
         is_expired: false,
         ip_threshold: 0,
@@ -78,7 +76,6 @@ describe("Admin users table consolidation", () => {
       {
         emby_user_id: "u-3",
         emby_user_name: "carol",
-        granules: 50,
         expires_at: "2028-05-01T00:00:00Z",
         is_expired: false,
         never_expires: false,
@@ -242,7 +239,7 @@ describe("Admin users table consolidation", () => {
     });
   });
 
-  it("edits expiry, IP threshold, and user groups inline inside detail MembershipPointsSection", async () => {
+  it("edits expiry, IP threshold, and user groups inline inside detail AccountValiditySection", async () => {
     const requests: Array<{ url: string; method: string; body: unknown }> = [];
     const groups: HexUserGroup[] = [
       { id: "grp-vip", name: "VIP", members: [] },
@@ -252,7 +249,6 @@ describe("Admin users table consolidation", () => {
       {
         emby_user_id: "user-1",
         emby_user_name: "viewer",
-        granules: 500,
         expires_at: "2027-01-15T00:00:00Z",
         never_expires: false,
         is_expired: false,
@@ -273,12 +269,6 @@ describe("Admin users table consolidation", () => {
       }
       if (url.endsWith("/api/hex/users/emby/groups") && method === "GET") {
         return new Response(JSON.stringify({ data: groups }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.includes("/api/hex/admin/points/transactions")) {
-        return new Response(JSON.stringify({ data: [], total: 0, page: 1, page_size: 20 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -306,7 +296,7 @@ describe("Admin users table consolidation", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/admin/users/user-1?section=membership"]}>
+          <MemoryRouter initialEntries={["/admin/users/user-1?section=validity"]}>
             <Routes>
               <Route path="/admin/users/:userId" element={<AdminUserDetailPage />} />
             </Routes>
@@ -317,7 +307,7 @@ describe("Admin users table consolidation", () => {
 
     await act(async () => {
       await vi.waitFor(() => {
-        const dateInput = container.querySelector<HTMLInputElement>('input[aria-label="会员到期日期"]');
+        const dateInput = container.querySelector<HTMLInputElement>('input[aria-label="账号到期日期"]');
         expect(dateInput?.value).toBe("2027-01-15");
       });
     });
@@ -327,7 +317,7 @@ describe("Admin users table consolidation", () => {
     expect(container.querySelector('a[href="/admin/users?view=groups"]')?.textContent).toContain("管理用户组");
 
     // Save updated expiry date.
-    const dateInput = container.querySelector<HTMLInputElement>('input[aria-label="会员到期日期"]')!;
+    const dateInput = container.querySelector<HTMLInputElement>('input[aria-label="账号到期日期"]')!;
     await act(async () => {
       setInputValue(dateInput, "2028-06-30");
     });

@@ -5,7 +5,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Cloud,
-  CreditCard,
   Download,
   Globe,
   Pin,
@@ -95,13 +94,6 @@ const OPS_ENTRIES: OpsEntry[] = [
     subtitle: "任务控制台 · qB / TR 实例与硬链配置",
     icon: Download,
     keywords: "downloader qbittorrent transmission 下载器 种子 做种 龟速 硬链 实例 配置",
-  },
-  {
-    to: "/payments",
-    label: "支付与积分",
-    subtitle: "套餐商品 · 订单流水 · 积分运营 · 通道配置",
-    icon: CreditCard,
-    keywords: "payment 支付 套餐 订单 积分 对账 易支付 退款 通道",
   },
   {
     to: "/logs",
@@ -376,7 +368,7 @@ export default function SettingsCenter({
           <section className="space-y-2.5">
             <div className="flex items-baseline justify-between px-1">
               <h2 className="text-[13px] font-semibold text-muted-foreground">运维与资料库</h2>
-              <span className="text-[12px] text-muted-foreground/80">6 个工作台 · 也可随时按 ⌘K 直达</span>
+              <span className="text-[12px] text-muted-foreground/80">5 个工作台 · 也可随时按 ⌘K 直达</span>
             </div>
             <div className="grid grid-cols-2 gap-3">
               {OPS_ENTRIES.map(entry => {

@@ -1,12 +1,13 @@
 import "../../user-management.css";
 import { ArrowLeft, ShieldAlert, Unlock } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { LuxButton, useLuxConfirm } from "../../../../components/ui";
 import { api } from "../../../../lib/api/client";
 import { queryKeys } from "../../../../lib/api/query-keys";
 import type { AdminUser } from "../../../../lib/api/types";
+import { PluginUiFrame } from "../../../plugins/PluginUiFrame";
 import { formatRelativeTime, formatTimestamp } from "../../users/format";
 import { fetchHexAdminUsers, findHexUserSummary, hexAdminUsersQueryKey, resolveUserDisabledState } from "../../users/hex-membership";
 import { AdminUserManagementState } from "../AdminUserManagementState";
@@ -14,7 +15,7 @@ import { AdminUserActivityPanel } from "./ActivityPanel";
 import { AdminUserContentRestrictionSection } from "./ContentRestrictionSection";
 import { AdminUserLifecycleActions } from "./LifecycleActions";
 import { AdminUserMediaRequestPolicySection } from "./MediaRequestPolicySection";
-import { AdminUserMembershipPointsSection } from "./MembershipPointsSection";
+import { AdminUserAccountValiditySection } from "./AccountValiditySection";
 import { AdminUserPasswordPanel } from "./PasswordPanel";
 import { AdminUserPermissionsSection } from "./PermissionsSection";
 import { AdminUserPlaybackPolicySection } from "./PlaybackPolicySection";
@@ -24,7 +25,7 @@ import { AdminUserSessionsSection } from "./sessions/SessionsSection";
 
 const detailSections = [
   { id: "overview", label: "概览" },
-  { id: "membership", label: "会员与积分" },
+  { id: "validity", label: "有效期与分组" },
   { id: "access", label: "访问权限" },
   { id: "devices", label: "设备与访问" },
   { id: "activity", label: "活动记录" },
@@ -39,8 +40,8 @@ const detailSectionAliases: Record<string, DetailSectionId> = {
   content: "access",
   playback: "access",
   overview: "overview",
-  membership: "membership",
-  points: "membership",
+  validity: "validity",
+  membership: "validity",
   access: "access",
   devices: "devices",
   activity: "activity",
@@ -55,6 +56,28 @@ export function AdminUserDetailPage() {
   const confirm = useLuxConfirm();
   const queryClient = useQueryClient();
   const requestedSection = searchParams.get("section") ?? "overview";
+  const pluginMountsQuery = useQuery({
+    queryKey: queryKeys.adminPluginUiMounts,
+    queryFn: () =>
+      typeof api.adminPluginUiMounts === "function"
+        ? api.adminPluginUiMounts()
+        : Promise.resolve({ mounts: [] }),
+    enabled: Boolean(userId),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const pluginDetailSections = useMemo(
+    () =>
+      (pluginMountsQuery.data?.mounts ?? [])
+        .filter((mount) => mount.placement === "admin_user_detail_section")
+        .map((mount) => ({
+          id: `plugin:${mount.pluginId}:${mount.mountId}`,
+          label: mount.label,
+          mount,
+        })),
+    [pluginMountsQuery.data?.mounts],
+  );
+  const activePluginSection = pluginDetailSections.find((item) => item.id === requestedSection);
   const sectionId: DetailSectionId = detailSectionAliases[requestedSection] ?? "overview";
   const userQuery = useQuery({
     queryKey: queryKeys.adminUser(userId),
@@ -144,7 +167,6 @@ export function AdminUserDetailPage() {
               {[
                 user.canRemoteAccess ? "允许远程访问" : "仅本地访问",
                 user.canDownload ? "允许下载" : "禁止下载",
-                hexSummary ? `积分 ${(hexSummary.granules ?? 0).toLocaleString("zh-CN")}` : null,
                 user.presetSource ? `预设：${user.presetSource}` : null,
                 (user.currentPlaybackCount ?? 0) > 0 ? `播放中 ${user.currentPlaybackCount} 路` : null,
               ].filter((tag): tag is string => Boolean(tag)).map((tag) => <span key={tag} className="lux-users-tag">{tag}</span>)}
@@ -182,20 +204,42 @@ export function AdminUserDetailPage() {
       ) : null}
       <nav className="lux-users-segments" aria-label="用户详情分区">
         {detailSections.map((item) => (
-          <button key={item.id} type="button" aria-current={item.id === sectionId ? "page" : undefined} onClick={() => setSearchParams({ section: item.id })}>
+          <button
+            key={item.id}
+            type="button"
+            aria-current={!activePluginSection && item.id === sectionId ? "page" : undefined}
+            onClick={() => setSearchParams({ section: item.id })}
+          >
+            {item.label}
+          </button>
+        ))}
+        {pluginDetailSections.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            aria-current={activePluginSection?.id === item.id ? "page" : undefined}
+            onClick={() => setSearchParams({ section: item.id })}
+          >
             {item.label}
           </button>
         ))}
       </nav>
       <div className="lux-users-detail-body">
-        {sectionId === "overview" ? (
+        {activePluginSection ? (
+          <PluginUiFrame
+            key={`${activePluginSection.id}-${user.id}`}
+            mount={activePluginSection.mount}
+            query={{ userId: user.id }}
+            compact
+          />
+        ) : sectionId === "overview" ? (
           <>
             <AdminUserProfileEditor key={`profile-${user.id}`} user={user} />
             <AdminUserLifecycleActions key={`lifecycle-${user.id}`} user={user} hexSummary={hexSummary} />
             <AdminUserPasswordPanel key={`password-${user.id}`} user={user} />
           </>
-        ) : sectionId === "membership" ? (
-          <AdminUserMembershipPointsSection key={`membership-${user.id}`} user={user} />
+        ) : sectionId === "validity" ? (
+          <AdminUserAccountValiditySection key={`validity-${user.id}`} user={user} />
         ) : sectionId === "access" ? (
           <>
             <AdminUserPermissionsSection

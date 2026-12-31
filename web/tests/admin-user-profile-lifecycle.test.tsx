@@ -170,7 +170,7 @@ describe("AdminUserDetailPage account lifecycle", () => {
     const sectionLabels = sections.map((section) => section.textContent ?? "").join(" ");
     expect(sections).toHaveLength(6);
     expect(sectionLabels).toContain("概览");
-    expect(sectionLabels).toContain("会员与积分");
+    expect(sectionLabels).toContain("有效期与分组");
     expect(sectionLabels).toContain("访问权限");
     expect(sectionLabels).toContain("设备与访问");
     expect(sectionLabels).toContain("活动记录");

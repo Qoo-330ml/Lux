@@ -4,9 +4,7 @@ import { useNavigate } from "react-router-dom"
 import {
   Bell,
   Cloud,
-  CreditCard,
   Download,
-  ExternalLink,
   FolderOpen,
   Globe,
   Layers,
@@ -69,7 +67,6 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
       { id: "nav-files", label: "文件管理（本地目录 · 云端存储）", group: "运维与资料库", icon: FolderOpen, keywords: "files 文件 管理 文件夹 网盘 本地", run: go("/storage?tab=files") },
       { id: "nav-pipeline", label: "媒体管线（STRM 生成 · 识别整理 · 上传监控）", group: "运维与资料库", icon: Workflow, keywords: "pipeline strm organizer upload 整理 上传 管线 识别 刮削", run: go("/pipeline") },
       { id: "nav-downloaders", label: "下载器（任务控制台 · qB / TR 实例与硬链）", group: "运维与资料库", icon: Download, keywords: "downloader qbittorrent transmission torrent seed qb tr 下载器 种子 保种 限速 硬链 实例", run: go("/downloaders") },
-      { id: "nav-payments", label: "支付与积分（套餐 · 订单 · 积分运营 · 对账）", group: "运维与资料库", icon: CreditCard, keywords: "pay payment order product xorpay refund points checkin shop coupon airdrop reconcile 支付 订单 套餐 退款 通道 收款 积分 签到 商城 红包 空投 对账", run: go("/payments") },
       { id: "nav-logs", label: "系统日志（实时追踪 · 异常排查）", group: "运维与资料库", icon: ScrollText, keywords: "logs 日志 调试 报错 追踪", run: go("/logs") },
 
       { id: "set-root", label: "打开系统设置（运维与配置中心）", group: "系统配置", icon: Settings, keywords: "settings config 设置 配置 运维 资料库", run: go("/settings") },
@@ -100,28 +97,6 @@ export default function CommandPalette({ open, onOpenChange, onOpenLinkSubmit }:
         run: () => {
           onOpenChange(false)
           setPlanDrawerOpen(true)
-        },
-      },
-      {
-        id: "act-public-pay",
-        label: "打开公开购买页（/pay）",
-        group: "快捷动作",
-        icon: ExternalLink,
-        keywords: "pay store shop checkout 购买 续费 开号 自助",
-        run: () => {
-          onOpenChange(false)
-          window.open("/pay", "_blank", "noopener,noreferrer")
-        },
-      },
-      {
-        id: "act-public-my",
-        label: "打开用户积分中心（/my）",
-        group: "快捷动作",
-        icon: Sparkles,
-        keywords: "my portal points checkin shop 个人中心 积分 签到 商城 红包",
-        run: () => {
-          onOpenChange(false)
-          window.open("/my", "_blank", "noopener,noreferrer")
         },
       },
       {

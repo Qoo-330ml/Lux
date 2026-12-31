@@ -102,6 +102,39 @@ export type AdminPlugin = {
     title?: string | null;
     entryPath?: string | null;
   } | null;
+  uiMounts?: Array<{
+    id: string;
+    placement: PluginUiMountPlacement | string;
+    label: string;
+    icon?: string | null;
+    order?: number;
+    entryPath: string;
+    publicSlug?: string | null;
+  }>;
+  publicWebhooks?: Array<{
+    id: string;
+    pathPrefix: string;
+    methods: string[];
+  }>;
+};
+
+export type PluginUiMountPlacement =
+  | "admin_nav"
+  | "admin_user_detail_section"
+  | "user_portal_nav"
+  | "public_page";
+
+export type PluginUiMountView = {
+  pluginId: string;
+  pluginName: string;
+  mountId: string;
+  placement: PluginUiMountPlacement | string;
+  label: string;
+  icon?: string | null;
+  order: number;
+  entryPath: string;
+  publicSlug?: string | null;
+  proxyBasePath: string;
 };
 
 export type AdminPluginLogEntry = {

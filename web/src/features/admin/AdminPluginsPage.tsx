@@ -166,6 +166,8 @@ function AdminPluginsPageInner({
   const invalidatePluginDependents = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminPlugins });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminInstalledPlugins });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.adminPluginUiMounts });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.userPluginUiMounts });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminHexPluginPackages });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminLibraries });
     void queryClient.invalidateQueries({ queryKey: queryKeys.adminNotificationProviders });

@@ -3,20 +3,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronUp,
-  CreditCard,
   GripVertical,
+  Heart,
   LogOut,
   Monitor,
   Moon,
   Palette,
   PlayCircle,
-  Sparkles,
   Sun,
   UserRound,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
-import { LuxButton, LuxSelect, LuxTextField, luxButtonClass } from "../../components/ui";
+import { useLocation, useNavigate } from "react-router-dom";
+import { LuxButton, LuxSelect, LuxTextField } from "../../components/ui";
 import { ApiError, api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { clearSessionCaches } from "../../lib/api/session";
@@ -25,6 +24,7 @@ import { useAvatar } from "../../lib/auth/avatar-context";
 import { moveLibrary, orderLibraries } from "./account-settings";
 import { AccentOption, libraryKindLabel, SettingsSection, ToggleRow } from "./sections/AccountSectionPrimitives";
 import { AvatarEditorSection } from "./sections/AvatarEditorSection";
+import { MyMediaRequestsSection } from "./sections/MyMediaRequestsSection";
 import { PasswordChangeForm } from "./sections/PasswordChangeForm";
 import { useAccountPreferencesSync } from "./sections/useAccountPreferencesSync";
 
@@ -35,32 +35,6 @@ export function AccountPage({ user }: { user: LuxUser }) {
   const accountProfile = useQuery({ queryKey: queryKeys.accountProfile, queryFn: () => api.accountProfile() });
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
   const playbackSettings = useQuery({ queryKey: queryKeys.userSettings, queryFn: () => api.userSettings() });
-  const hexMembership = useQuery({
-    queryKey: ["hex-my-me", user.id],
-    queryFn: async () => {
-      try {
-        const res = await fetch("/api/hex/my/me", { credentials: "same-origin" });
-        if (!res.ok) return null;
-        const json = await res.json() as {
-          data?: {
-            granules?: number;
-            expires_at?: string | null;
-            never_expires?: boolean;
-            is_expired?: boolean;
-            days_left?: number;
-            checkin_streak?: number;
-            groups?: Array<{ id?: string; name?: string }> | null;
-            pay_enabled?: boolean;
-          };
-        };
-        return json.data ?? null;
-      } catch {
-        return null;
-      }
-    },
-    retry: false,
-    staleTime: 60_000,
-  });
   const { avatarUrl, setAvatarUrl } = useAvatar();
   const [playedPercent, setPlayedPercent] = useState("95");
   const {
@@ -93,13 +67,13 @@ export function AccountPage({ user }: { user: LuxUser }) {
     kind: "pending" | "success" | "error";
     message: string;
   } | null>(null);
-  const [activeSection, setActiveSection] = useState<"membership" | "appearance" | "home-layout" | "playback" | "account">("membership");
+  const [activeSection, setActiveSection] = useState<"requests" | "appearance" | "home-layout" | "playback" | "account">("requests");
   const emailVerificationHandled = useRef(false);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof IntersectionObserver === "undefined") return;
-    const sectionIds: Array<"membership" | "appearance" | "home-layout" | "playback" | "account"> = [
-      "membership",
+    const sectionIds: Array<"requests" | "appearance" | "home-layout" | "playback" | "account"> = [
+      "requests",
       "appearance",
       "home-layout",
       "playback",
@@ -116,7 +90,7 @@ export function AccountPage({ user }: { user: LuxUser }) {
           .filter((entry) => entry.isIntersecting)
           .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
         if (visible?.target.id) {
-          setActiveSection(visible.target.id as "membership" | "appearance" | "home-layout" | "playback" | "account");
+          setActiveSection(visible.target.id as "requests" | "appearance" | "home-layout" | "playback" | "account");
         }
       },
       { rootMargin: "-96px 0px -60% 0px", threshold: 0 },
@@ -429,11 +403,11 @@ export function AccountPage({ user }: { user: LuxUser }) {
 
         <nav className="lux-account-settings-nav" aria-label="账户设置导航">
           <a
-            href="#membership"
-            className={activeSection === "membership" ? "is-active" : undefined}
-            onClick={() => setActiveSection("membership")}
+            href="#requests"
+            className={activeSection === "requests" ? "is-active" : undefined}
+            onClick={() => setActiveSection("requests")}
           >
-            <Sparkles size={15} /><span>会员与积分</span>
+            <Heart size={15} /><span>我的求片</span>
           </a>
           <a
             href="#appearance"
@@ -492,27 +466,8 @@ export function AccountPage({ user }: { user: LuxUser }) {
               ) : null}
             </p>
           ) : null}
-          <SettingsSection id="membership" icon={<Sparkles size={18} />} title="会员与积分">
-            <div className="lux-setting-row lux-account-membership-row">
-              <div>
-                <strong>
-                  {typeof hexMembership.data?.granules === "number"
-                    ? `当前积分：${hexMembership.data.granules.toLocaleString("zh-CN")}`
-                    : "会员中心与积分服务"}
-                </strong>
-                <p>
-                  {formatAccountMembershipSummary(hexMembership.data)}
-                </p>
-              </div>
-              <div className="lux-account-membership-actions">
-                <Link className={luxButtonClass({ tone: "primary", size: "compact" })} to="/portal">
-                  <Sparkles size={14} aria-hidden="true" />进入会员与积分
-                </Link>
-                <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to="/pay">
-                  <CreditCard size={14} aria-hidden="true" />会员购买
-                </Link>
-              </div>
-            </div>
+          <SettingsSection id="requests" icon={<Heart size={18} />} title="我的求片">
+            <MyMediaRequestsSection userId={user.id} />
           </SettingsSection>
 
           <SettingsSection id="appearance" icon={<Palette size={18} />} title="主题">
@@ -718,43 +673,4 @@ export function AccountPage({ user }: { user: LuxUser }) {
       </div>
     </section>
   );
-}
-
-function formatAccountMembershipSummary(data: {
-  granules?: number;
-  expires_at?: string | null;
-  never_expires?: boolean;
-  is_expired?: boolean;
-  days_left?: number;
-  checkin_streak?: number;
-  groups?: Array<{ id?: string; name?: string }> | null;
-} | null | undefined): string {
-  if (!data) {
-    return "前往个人中心进行每日签到、积分商城兑换、口令红包、邀请返利与会员自助购买。";
-  }
-  const parts: string[] = [];
-  if (data.never_expires) {
-    parts.push("会员状态：永久有效");
-  } else if (data.expires_at) {
-    const dateLabel = data.expires_at.slice(0, 10);
-    if (data.is_expired) {
-      parts.push(`会员已到期（${dateLabel}）`);
-    } else if (typeof data.days_left === "number") {
-      parts.push(`到期日期：${dateLabel}（剩余 ${data.days_left} 天）`);
-    } else {
-      parts.push(`到期日期：${dateLabel}`);
-    }
-  } else {
-    parts.push("未设置会员有效期");
-  }
-  const groupNames = (data.groups ?? [])
-    .map((g) => g?.name?.trim())
-    .filter((name): name is string => Boolean(name));
-  if (groupNames.length > 0) {
-    parts.push(`分组：${groupNames.join(" / ")}`);
-  }
-  if (typeof data.checkin_streak === "number" && data.checkin_streak > 0) {
-    parts.push(`已连续签到 ${data.checkin_streak} 天`);
-  }
-  return parts.join(" · ");
 }

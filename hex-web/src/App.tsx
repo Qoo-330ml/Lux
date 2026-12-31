@@ -32,15 +32,12 @@ function lazyWithReload<T extends React.ComponentType<any>>(loader: () => Promis
 const Layout = lazyWithReload(() => import("@/components/Layout"))
 const LoginPage = lazyWithReload(() => import("@/pages/Login"))
 const EmbyInviteRegisterPage = lazyWithReload(() => import("@/pages/EmbyInviteRegister"))
-const PayPage = lazyWithReload(() => import("@/pages/Pay"))
-const MyPortalPage = lazyWithReload(() => import("@/pages/MyPortal"))
 const DashboardPage = lazyWithReload(() => import("@/pages/Dashboard"))
 const DiscoverHub = lazyWithReload(() => import("@/pages/DiscoverHub"))
 const EmbyHub = lazyWithReload(() => import("@/pages/EmbyHub"))
 const AccountPage = lazyWithReload(() => import("@/pages/Account"))
 const PipelineHub = lazyWithReload(() => import("@/pages/PipelineHub"))
 const DownloaderConsolePage = lazyWithReload(() => import("@/pages/DownloaderConsole"))
-const PaymentAdminPage = lazyWithReload(() => import("@/pages/PaymentAdmin"))
 const LogsPage = lazyWithReload(() => import("@/pages/Logs"))
 const SettingsCenter = lazyWithReload(() => import("@/pages/SettingsCenter"))
 
@@ -61,9 +58,6 @@ function LegacySettingsEmbyRoute() {
   const tab = searchParams.get("tab")
   if (tab === "realtime" || tab === "cache" || tab === "segments" || tab === "users") {
     return <Navigate to={`/emby?tab=${encodeURIComponent(tab)}`} replace />
-  }
-  if (tab === "payments") {
-    return <Navigate to="/payments" replace />
   }
   return <Navigate to="/emby?tab=settings" replace />
 }
@@ -128,9 +122,6 @@ export default function App() {
           <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route path="/invite/:token" element={<EmbyInviteRegisterPage />} />
-            <Route path="/pay" element={<PayPage />} />
-            <Route path="/pay/order/:orderId" element={<PayPage />} />
-            <Route path="/my" element={<MyPortalPage />} />
             <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
               {/* Primary Workspaces (Apple Podcasts Clean Sidebar + Mobile Home Hub) */}
               <Route index element={<DashboardPage />} />
@@ -140,7 +131,6 @@ export default function App() {
               <Route path="pipeline" element={<PipelineHub />} />
               <Route path="downloaders" element={<DownloaderConsolePage />} />
               <Route path="downloaders/:instanceId" element={<DownloaderConsolePage />} />
-              <Route path="payments" element={<PaymentAdminPage />} />
               <Route path="logs" element={<LogsPage />} />
 
               {/* Unified Pure Configuration Center */}
@@ -148,8 +138,6 @@ export default function App() {
               <Route path="settings/storage" element={<LegacySettingsStorageRedirect />} />
               <Route path="settings/pipeline" element={<LegacySettingsPipelineRedirect />} />
               <Route path="settings/emby" element={<LegacySettingsEmbyRoute />} />
-              <Route path="settings/payment" element={<Navigate to="/payments" replace />} />
-              <Route path="settings/payments" element={<Navigate to="/payments" replace />} />
               <Route path="settings/logs" element={<Navigate to="/logs" replace />} />
               <Route path="settings/:section" element={<SettingsCenter />} />
 

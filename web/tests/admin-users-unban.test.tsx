@@ -39,7 +39,6 @@ describe("Unified disabled status with reason and inline re-enable actions", () 
     const restrictedHexUser: HexAdminUserSummary = {
       emby_user_id: "user-1",
       emby_user_name: "viewer",
-      granules: 120,
       never_expires: true,
       banned: true,
       ban_reason: "risk:multi_ip",
@@ -99,7 +98,6 @@ describe("Unified disabled status with reason and inline re-enable actions", () 
     const restrictedHexUser: HexAdminUserSummary = {
       emby_user_id: "user-1",
       emby_user_name: "viewer",
-      granules: 250,
       expires_at: "2026-01-01T00:00:00Z",
       is_expired: true,
       banned: true,
@@ -137,9 +135,9 @@ describe("Unified disabled status with reason and inline re-enable actions", () 
     });
     expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: hexAdminUsersQueryKey }));
 
-    // Switch to 会员与积分 tab: top banner stays visible, membership metric shows expiry cleanly without duplicate ban copy.
+    // Switch to 有效期与分组 tab: top banner stays visible, membership metric shows expiry cleanly without duplicate ban copy.
     const membershipTab = [...container.querySelectorAll<HTMLButtonElement>(".lux-users-segments button")].find((btn) =>
-      btn.textContent?.includes("会员与积分"),
+      btn.textContent?.includes("有效期与分组"),
     );
     expect(membershipTab).toBeTruthy();
     act(() => {
@@ -206,12 +204,6 @@ describe("Unified disabled status with reason and inline re-enable actions", () 
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("/api/hex/users/emby")) {
         return new Response(JSON.stringify({ data: hexUsers }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.includes("/api/hex/admin/points/transactions")) {
-        return new Response(JSON.stringify({ data: [], total: 0, page: 1, page_size: 20 }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });

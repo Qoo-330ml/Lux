@@ -64,8 +64,6 @@ export function hexRoute(path: string): string {
   }
 
   if (pathname === "/") return withQuery("/admin")
-  if (pathname === "/my") return withQuery("/portal")
-  if (pathname === "/pay" || pathname.startsWith("/pay/")) return withQuery(pathname)
   if (pathname.startsWith("/invite/")) return withQuery(pathname)
   if (pathname === "/discover" || pathname === "/subscriptions") {
     const t = params.get("tab")
@@ -103,9 +101,6 @@ export function hexRoute(path: string): string {
   }
   if (pathname === "/emby" || pathname === "/monitor") return withQuery("/admin/playback")
   if (pathname === "/users") return withQuery("/admin/users")
-  if (pathname === "/payments" || pathname === "/settings/payment" || pathname === "/settings/payments") {
-    return withQuery("/admin/payments")
-  }
   if (pathname === "/logs" || pathname === "/settings/logs") return withQuery("/admin/jobs", { tab: "hex-logs" })
   if (pathname === "/settings/hexpool" || pathname === "/hexpool") {
     return withQuery("/admin/sources", { tab: "hexpool" })

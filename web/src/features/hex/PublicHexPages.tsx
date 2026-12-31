@@ -1,19 +1,8 @@
 import { Navigate, useLocation } from "react-router-dom";
 import EmbyInviteRegisterPage from "@/pages/EmbyInviteRegister";
-import PayPage from "@/pages/Pay";
 import { hexRoute } from "@/lib/utils";
 import { HexBridgeProvider } from "./HexBridgeProvider";
 import { HexStage } from "./HexStage";
-
-export function PublicPayPage() {
-  return (
-    <HexBridgeProvider>
-      <HexStage variant="plain">
-        <PayPage />
-      </HexStage>
-    </HexBridgeProvider>
-  );
-}
 
 export function PublicInvitePage() {
   return (

@@ -526,7 +526,7 @@ export function AdminUsersPage() {
                           ) : null}
                           <th scope="col">用户</th>
                           {view === "users" ? <th scope="col" className="lux-users-col-access">角色与访问</th> : <th scope="col">删除于</th>}
-                          {view === "users" ? <th scope="col" className="lux-users-col-membership">会员与积分</th> : null}
+                          {view === "users" ? <th scope="col" className="lux-users-col-membership">有效期与限额</th> : null}
                           {view === "users" ? (
                             <th scope="col">
                               <button type="button" onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")} aria-label={`按${SORT_BY_LABELS[sortBy]}排序`}>
@@ -673,13 +673,9 @@ export function AdminUsersPage() {
                           const expiry = formatHexExpiry(membership);
                           const ip = formatHexIpThreshold(membership);
                           return (
-                            <Link className="lux-users-card-membership" to={`/admin/users/${encodeURIComponent(user.id)}?section=membership`}>
-                              <span className="lux-users-membership-points">{(membership.granules ?? 0).toLocaleString("zh-CN")} 积分</span>
+                            <Link className="lux-users-card-membership" to={`/admin/users/${encodeURIComponent(user.id)}?section=validity`}>
                               <span className={`lux-users-ip-pill${ip.isCustom ? " is-custom" : ""}`}>{ip.label}</span>
                               <span className={`lux-users-membership-sub is-${expiry.tone}`}>{expiry.label}</span>
-                              {(membership.checkin_streak ?? 0) > 0 ? (
-                                <span className="lux-users-membership-sub">连签 {membership.checkin_streak} 天</span>
-                              ) : null}
                             </Link>
                           );
                         })() : null}

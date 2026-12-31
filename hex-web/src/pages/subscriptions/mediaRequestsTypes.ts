@@ -5,8 +5,8 @@ export interface MediaRequestVote {
   lux_username: string
   client_name: string
   requested_seasons_json: string
-  granules_charged: number
-  granules_refunded: number
+  charge_receipt_id?: string
+  charge_status?: string
   created_at: string
 }
 
@@ -57,8 +57,6 @@ export interface MediaRequestGroupPolicy {
   max_pending_requests: number
   max_requests_per_day: number
   max_requests_per_week: number
-  granules_cost_movie: number
-  granules_cost_series: number
   default_rule_set_id: number | null
   updated_at?: string
 }

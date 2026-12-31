@@ -1,7 +1,6 @@
 import { memo, useMemo, useState } from "react"
 import {
   CalendarDays,
-  Coins,
   Infinity as InfinityIcon,
   Lock,
   Search,
@@ -127,11 +126,6 @@ const UserMobileRow = memo(function UserMobileRow({
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
-        <span className="inline-flex items-center gap-1 font-medium text-foreground">
-          <Coins className="h-3 w-3 text-warning" />
-          {(user.granules ?? 0).toLocaleString("zh-CN")} 积分
-          {(user.checkin_streak ?? 0) > 0 ? ` · 连签 ${user.checkin_streak} 天` : ""}
-        </span>
         <span>到期：{user.never_expires ? "永不过期" : shortDateText(user.expires_at)}</span>
         <span>IP 阈值：{user.ip_threshold || `默认 ${user.effective_ip_threshold || 2}`}</span>
       </div>
@@ -166,15 +160,6 @@ const UserDesktopRow = memo(function UserDesktopRow({
             <div className="max-w-[220px] truncate font-mono text-[10.5px] text-muted-foreground">{user.emby_user_id}</div>
           </div>
         </div>
-      </td>
-      <td className="whitespace-nowrap px-3 py-2.5 font-mono text-xs tabular-nums">
-        <div className="inline-flex items-center gap-1 font-semibold text-foreground">
-          <Coins className="h-3.5 w-3.5 text-warning" />
-          <span>{(user.granules ?? 0).toLocaleString("zh-CN")}</span>
-        </div>
-        {(user.checkin_streak ?? 0) > 0 && (
-          <div className="mt-0.5 text-[10.5px] text-muted-foreground">连签 {user.checkin_streak} 天</div>
-        )}
       </td>
       <td className="whitespace-nowrap px-3 py-2.5 font-mono text-xs text-muted-foreground tabular-nums">
         {user.never_expires ? "永不过期" : shortDateText(user.expires_at)}
@@ -337,7 +322,6 @@ export function UserTableSection({
                   <thead>
                     <tr className="border-b border-border/70 bg-secondary/40 text-[11px] text-muted-foreground">
                       <th className="px-4 py-2 font-medium">用户</th>
-                      <th className="whitespace-nowrap px-3 py-2 font-medium">积分</th>
                       <th className="whitespace-nowrap px-3 py-2 font-medium">到期时间</th>
                       <th className="whitespace-nowrap px-3 py-2 font-medium">IP 阈值</th>
                       <th className="whitespace-nowrap px-3 py-2 font-medium">状态</th>

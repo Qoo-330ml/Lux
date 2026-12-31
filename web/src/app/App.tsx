@@ -20,7 +20,6 @@ import {
   loadAdminLibrariesPage,
   loadAdminNotificationsPage,
   loadAdminOperationsPage,
-  loadAdminPaymentsPage,
   loadAdminPlaybackPage,
   loadAdminPluginsPage,
   loadAdminSettingsPage,
@@ -44,10 +43,11 @@ const MediaDetailPage = lazy(() => import("../features/detail/MediaDetailPage").
 const CollectionDetailPage = lazy(() => import("../features/detail/CollectionDetailPage").then(({ CollectionDetailPage }) => ({ default: CollectionDetailPage })));
 const PersonDetailPage = lazy(() => import("../features/detail/PersonDetailPage").then(({ PersonDetailPage }) => ({ default: PersonDetailPage })));
 const AccountPage = lazy(() => import("../features/account/AccountPage").then(({ AccountPage }) => ({ default: AccountPage })));
-const PortalPage = lazy(() => import("../features/hex/PortalPage").then(({ PortalPage }) => ({ default: PortalPage })));
-const PublicPayPage = lazy(() => import("../features/hex/PublicHexPages").then(({ PublicPayPage }) => ({ default: PublicPayPage })));
 const PublicInvitePage = lazy(() => import("../features/hex/PublicHexPages").then(({ PublicInvitePage }) => ({ default: PublicInvitePage })));
 const HexLegacyRedirect = lazy(() => import("../features/hex/PublicHexPages").then(({ HexLegacyRedirect }) => ({ default: HexLegacyRedirect })));
+const AdminPluginMountPage = lazy(() => import("../features/plugins/PluginMountPages").then(({ AdminPluginMountPage }) => ({ default: AdminPluginMountPage })));
+const UserPluginMountPage = lazy(() => import("../features/plugins/PluginMountPages").then(({ UserPluginMountPage }) => ({ default: UserPluginMountPage })));
+const PublicPluginMountPage = lazy(() => import("../features/plugins/PluginMountPages").then(({ PublicPluginMountPage }) => ({ default: PublicPluginMountPage })));
 const AdminLayout = lazy(() => import("../features/admin/AdminLayout").then(({ AdminLayout }) => ({ default: AdminLayout })));
 const AdminDashboardPage = lazy(loadAdminDashboardPage);
 const AdminLibrariesPage = lazy(loadAdminLibrariesPage);
@@ -55,7 +55,6 @@ const AdminDiscoverPage = lazy(loadAdminDiscoverPage);
 const AdminCloudHubPage = lazy(loadAdminCloudHubPage);
 const AdminSubscriptionEnginePage = lazy(loadAdminSubscriptionEnginePage);
 const AdminPlaybackPage = lazy(loadAdminPlaybackPage);
-const AdminPaymentsPage = lazy(loadAdminPaymentsPage);
 const AdminPluginsPage = lazy(loadAdminPluginsPage);
 const AdminNotificationsPage = lazy(loadAdminNotificationsPage);
 const AdminUsersPage = lazy(loadAdminUsersPage);
@@ -82,19 +81,23 @@ export function App() {
         <RegisterPage />
       </Suspense>
     );
+  } else if (pathname.startsWith("/p/")) {
+    content = (
+      <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
+        <Routes>
+          <Route path="/p/:pluginId/:slug/*" element={<PublicPluginMountPage />} />
+          <Route path="/p/:pluginId/:slug" element={<PublicPluginMountPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
+    );
   } else if (
-    pathname === "/pay"
-    || pathname.startsWith("/pay/")
-    || pathname.startsWith("/invite/")
-    || pathname === "/hex/pay"
-    || pathname.startsWith("/hex/pay/")
+    pathname.startsWith("/invite/")
     || pathname.startsWith("/hex/invite/")
   ) {
     content = (
       <Suspense fallback={<LoadingScreen label="正在打开页面" />}>
         <Routes>
-          <Route path="/pay" element={<PublicPayPage />} />
-          <Route path="/pay/order/:orderId" element={<PublicPayPage />} />
           <Route path="/invite/:token" element={<PublicInvitePage />} />
           <Route path="/hex/*" element={<HexLegacyRedirect />} />
           <Route path="*" element={<Navigate to="/" replace />} />
@@ -259,7 +262,7 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
               <Route path="libraries/:libraryId" element={<SuspensePage><LibraryPage serverName={serverName} /></SuspensePage>} />
               <Route path="favorites" element={<SuspensePage><FavoritesPage /></SuspensePage>} />
               <Route path="history" element={<SuspensePage><WatchHistoryPage /></SuspensePage>} />
-              <Route path="portal" element={<SuspensePage><PortalPage /></SuspensePage>} />
+              <Route path="portal/p/:pluginId/:mountId" element={<SuspensePage><UserPluginMountPage /></SuspensePage>} />
               <Route path="items/:itemId" element={<SuspensePage><MediaDetailPage /></SuspensePage>} />
               <Route path="collections/:collectionId" element={<SuspensePage><CollectionDetailPage /></SuspensePage>} />
               <Route path="people/:personId" element={<SuspensePage><PersonDetailPage user={user} /></SuspensePage>} />
@@ -277,7 +280,6 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
                 <Route path="cloud/downloaders/:instanceId" element={<AdminCloudHubPage />} />
                 <Route path="sources" element={<AdminSubscriptionEnginePage />} />
                 <Route path="playback" element={<AdminPlaybackPage />} />
-                <Route path="payments" element={<AdminPaymentsPage />} />
                 <Route path="plugins" element={<AdminPluginsPage />} />
                 <Route path="notifications" element={<AdminNotificationsPage />} />
                 <Route path="users" element={<AdminUsersPage />} />
@@ -286,6 +288,7 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
                 <Route path="jobs" element={<AdminOperationsPage />} />
                 <Route path="settings" element={<AdminSettingsPage />} />
                 <Route path="changelog" element={<AdminChangelogPage />} />
+                <Route path="p/:pluginId/:mountId" element={<AdminPluginMountPage />} />
               </Route>
               <Route path="hex/*" element={<SuspensePage><HexLegacyRedirect /></SuspensePage>} />
             </Route>

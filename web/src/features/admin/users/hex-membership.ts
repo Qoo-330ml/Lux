@@ -11,10 +11,6 @@ export interface HexAdminUserSummary {
   ip_threshold?: number;
   effective_ip_threshold?: number;
   groups?: string[];
-  granules?: number;
-  checkin_streak?: number;
-  last_checkin_date?: string;
-  invite_quota?: number;
   banned?: boolean;
   ban_reason?: string;
   ban_message?: string;
@@ -29,59 +25,8 @@ export interface HexUserGroup {
   updated_at?: string;
 }
 
-export interface HexWalletTransaction {
-  id: string;
-  emby_user_id: string;
-  emby_user_name: string;
-  amount_granules: number;
-  balance_after: number;
-  type: string;
-  related_type?: string;
-  related_id?: string;
-  note?: string;
-  operator?: string;
-  created_at: string;
-}
-
-export interface HexTransactionsPage {
-  data: HexWalletTransaction[];
-  total: number;
-  page: number;
-  page_size: number;
-}
-
 export const hexAdminUsersQueryKey = ["admin", "hex-users"] as const;
 export const hexUserGroupsQueryKey = ["admin", "hex-user-groups"] as const;
-
-export function hexUserTransactionsQueryKey(userId: string, page: number) {
-  return ["admin", "hex-user-transactions", userId, page] as const;
-}
-
-const TX_TYPE_LABELS: Record<string, string> = {
-  checkin: "每日签到",
-  grant: "系统发放",
-  system_grant: "系统发放",
-  welcome_gift: "新人礼包",
-  cashback: "消费返积分",
-  invite_rebate: "邀请首单返利",
-  airdrop: "运营空投",
-  coupon_claim: "领取口令红包",
-  order_points_unhold: "订单退回预扣",
-  order_points_refund: "退款退回积分",
-  shop_redeem: "积分商城兑换",
-  grace_deduct: "到期宽限扣分",
-  self_unban: "积分解封账号",
-  order_points_hold: "支付抵扣预扣",
-  coupon_create: "发出口令红包",
-  coupon_fee: "红包手续费",
-  cashback_clawback: "退款扣回返积分",
-  invite_rebate_clawback: "退款扣回邀请返利",
-  admin_adjust: "系统调整",
-};
-
-export function formatHexTxType(type: string): string {
-  return TX_TYPE_LABELS[type] || type || "其他变动";
-}
 
 const DISABLE_REASON_LABELS: Record<string, string> = {
   expired_grace_exhausted: "到期宽限耗尽",
@@ -225,35 +170,6 @@ export async function fetchHexAdminUsers(signal?: AbortSignal): Promise<HexAdmin
   } catch {
     return [];
   }
-}
-
-export async function fetchHexUserTransactions(
-  userId: string,
-  page = 1,
-  pageSize = 20,
-  signal?: AbortSignal,
-): Promise<HexTransactionsPage> {
-  const qs = new URLSearchParams({
-    emby_user_id: userId,
-    page: String(page),
-    page_size: String(pageSize),
-  });
-  const res = await fetch(`/api/hex/admin/points/transactions?${qs.toString()}`, {
-    credentials: "same-origin",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-  if (!res.ok) {
-    const errPayload = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(errPayload?.error || `积分流水加载失败 (${res.status})`);
-  }
-  const payload = (await res.json().catch(() => null)) as Partial<HexTransactionsPage> | null;
-  return {
-    data: Array.isArray(payload?.data) ? payload.data : [],
-    total: Number(payload?.total ?? 0),
-    page: Number(payload?.page ?? page),
-    page_size: Number(payload?.page_size ?? pageSize),
-  };
 }
 
 function hexJsonHeaders(): Record<string, string> {
@@ -411,34 +327,6 @@ export async function batchSetHexUserIpThreshold(
   );
 }
 
-export async function airdropHexUserPoints(payload: {
-  emby_user_id: string;
-  emby_user_name: string;
-  amount: number;
-  note?: string;
-}): Promise<{ batch_id: string; target_count: number; credited_count: number; total_granules: number }> {
-  const res = await fetch("/api/hex/admin/points/airdrop", {
-    method: "POST",
-    credentials: "same-origin",
-    headers: hexJsonHeaders(),
-    body: JSON.stringify({
-      scope: "single",
-      emby_user_id: payload.emby_user_id,
-      emby_user_name: payload.emby_user_name,
-      amount: payload.amount,
-      note: payload.note?.trim() || "管理员手工发放积分",
-    }),
-  });
-  const body = (await res.json().catch(() => null)) as {
-    data?: { batch_id: string; target_count: number; credited_count: number; total_granules: number };
-    error?: string;
-  } | null;
-  if (!res.ok || !body?.data) {
-    throw new Error(body?.error || `发放积分失败 (${res.status})`);
-  }
-  return body.data;
-}
-
 export type HexMediaRequestPolicyMode = "disabled" | "view_only" | "request_review" | "auto_approve";
 
 export interface HexMediaRequestPolicy {
@@ -447,8 +335,6 @@ export interface HexMediaRequestPolicy {
   max_pending_requests: number;
   max_requests_per_day: number;
   max_requests_per_week: number;
-  granules_cost_movie: number;
-  granules_cost_series: number;
   default_rule_set_id: number | null;
   updated_at?: string;
 }

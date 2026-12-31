@@ -22,7 +22,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe("membership and points entry points & admin visibility", () => {
+describe("decoupled core entry points (no embedded payment/points, native My Requests)", () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -34,7 +34,7 @@ describe("membership and points entry points & admin visibility", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders a self-service purchase link on the login page", () => {
+  it("does not render a hardcoded /pay purchase link on the login page", () => {
     vi.spyOn(api, "loginBackground").mockResolvedValue({ source: "STATIC", images: [] });
     container = document.createElement("div");
     document.body.append(container);
@@ -49,12 +49,12 @@ describe("membership and points entry points & admin visibility", () => {
       );
     });
 
-    const payLink = container.querySelector<HTMLAnchorElement>('.lux-auth-pay-link[href="/pay"]');
-    expect(payLink).not.toBeNull();
-    expect(payLink?.textContent).toContain("会员自助购买");
+    expect(container.querySelector('a[href="/pay"]')).toBeNull();
+    expect(container.textContent).not.toContain("会员自助购买");
   });
 
-  it("loads /api/hex/my/me on AccountPage and exposes /portal and /pay links", async () => {
+  it("renders native My Media Requests on AccountPage and supports CSRF-protected withdraw", async () => {
+    writeStoredCsrfToken("csrf-portal-token");
     vi.spyOn(api, "accountProfile").mockResolvedValue({
       user: { id: "user-1", usernameNormalized: "alice", displayName: "Alice", email: "alice@example.com" },
     } as never);
@@ -74,21 +74,32 @@ describe("membership and points entry points & admin visibility", () => {
       updatedAt: null,
     });
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    let withdrawn = false;
+    const withdrawCalls: Array<{ url: string; method?: string; headers?: HeadersInit }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/api/hex/my/me")) {
+      if (url === "/api/hex/portal/media-requests") {
         return jsonResponse({
-          data: {
-            granules: 360,
-            expires_at: "2027-06-01T00:00:00Z",
-            never_expires: false,
-            is_expired: false,
-            days_left: 150,
-            checkin_streak: 5,
-            groups: [{ id: "g1", name: "VIP" }],
-            pay_enabled: true,
-          },
+          items: withdrawn
+            ? []
+            : [{
+                id: 42,
+                kind: "movie",
+                tmdb_id: 1001,
+                title: "沙丘 2",
+                year: 2024,
+                requested_seasons: [],
+                status: "pending",
+                charge_status: "none",
+                can_withdraw: true,
+                created_at: "2026-12-28T08:00:00Z",
+              }],
         });
+      }
+      if (url === "/api/hex/portal/media-requests/42" && init?.method === "DELETE") {
+        withdrawCalls.push({ url, method: init.method, headers: init.headers });
+        withdrawn = true;
+        return jsonResponse({ ok: true });
       }
       return jsonResponse({}, 404);
     });
@@ -119,21 +130,31 @@ describe("membership and points entry points & admin visibility", () => {
     });
 
     await act(async () => {
-      await vi.waitFor(() => expect(container.textContent).toContain("当前积分：360"));
+      await vi.waitFor(() => expect(container.textContent).toContain("沙丘 2"));
     });
 
-    expect(container.textContent).toContain("已连续签到 5 天");
-    expect(container.textContent).toContain("2027-06-01");
-    expect(container.textContent).toContain("VIP");
-    expect(container.querySelector('#membership a[href="/portal"]')).not.toBeNull();
-    expect(container.querySelector('#membership a[href="/pay"]')).not.toBeNull();
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/hex/my/me",
-      expect.objectContaining({ credentials: "same-origin" }),
+    expect(container.querySelector('a[href="/portal"]')).toBeNull();
+    expect(container.querySelector('a[href="/pay"]')).toBeNull();
+    expect(container.querySelector("#requests")).not.toBeNull();
+    expect(container.textContent).toContain("待审核");
+
+    const withdrawBtn = [...container.querySelectorAll<HTMLButtonElement>("#requests button")].find((btn) =>
+      btn.textContent?.includes("撤回"),
     );
+    expect(withdrawBtn).toBeDefined();
+
+    await act(async () => {
+      withdrawBtn?.click();
+      await vi.waitFor(() => expect(withdrawCalls).toHaveLength(1));
+    });
+
+    expect(withdrawCalls[0]?.headers).toMatchObject({ "X-CSRF-Token": "csrf-portal-token" });
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("已撤回《沙丘 2》的求片申请"));
+    });
   });
 
-  it("shows user points and expiry in AdminUsersPage and links to the membership detail tab", async () => {
+  it("shows user expiry and IP threshold in AdminUsersPage without points and links to validity tab", async () => {
     const mockUsers: AdminUser[] = [{
       id: "user-1",
       usernameNormalized: "viewer",
@@ -145,6 +166,8 @@ describe("membership and points entry points & admin visibility", () => {
       canDownload: false,
     }];
     vi.spyOn(api, "adminUsers").mockResolvedValue({ users: mockUsers, totalCount: 1 });
+    vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [] });
+    vi.spyOn(api, "adminUserPermissionPresets").mockResolvedValue({ presets: [] });
     vi.spyOn(api, "adminSettings").mockResolvedValue({ userDeletionGraceDays: 7 } as AdminSettings);
     vi.stubGlobal(
       "fetch",
@@ -155,10 +178,10 @@ describe("membership and points entry points & admin visibility", () => {
             data: [{
               emby_user_id: "user-1",
               emby_user_name: "viewer",
-              granules: 420,
-              checkin_streak: 4,
               never_expires: true,
               is_expired: false,
+              ip_threshold: 4,
+              effective_ip_threshold: 2,
               groups: ["尊享组"],
             }],
           });
@@ -183,22 +206,25 @@ describe("membership and points entry points & admin visibility", () => {
     });
 
     await act(async () => {
-      await vi.waitFor(() => expect(container.textContent).toContain("420 积分"));
+      await vi.waitFor(() => {
+        const cell = container.querySelector<HTMLAnchorElement>(".lux-users-membership-cell");
+        expect(cell?.textContent).toContain("永不过期");
+      });
     });
 
-    const tableLink = container.querySelector<HTMLAnchorElement>(".lux-users-col-membership a");
-    expect(tableLink?.getAttribute("href")).toBe("/admin/users/user-1?section=membership");
-    expect(tableLink?.textContent).toContain("420 积分");
+    const tableLink = container.querySelector<HTMLAnchorElement>(".lux-users-membership-cell");
+    expect(tableLink?.getAttribute("href")).toBe("/admin/users/user-1?section=validity");
+    expect(tableLink?.textContent).toContain("4 IP");
     expect(tableLink?.textContent).toContain("永不过期");
-    expect(tableLink?.textContent).toContain("连签 4 天");
+    expect(tableLink?.textContent).not.toContain("积分");
 
     const cardLink = container.querySelector<HTMLAnchorElement>(".lux-users-card-membership");
-    expect(cardLink?.getAttribute("href")).toBe("/admin/users/user-1?section=membership");
-    expect(cardLink?.textContent).toContain("420 积分");
+    expect(cardLink?.getAttribute("href")).toBe("/admin/users/user-1?section=validity");
+    expect(cardLink?.textContent).toContain("永不过期");
+    expect(cardLink?.textContent).not.toContain("积分");
   });
 
-  it("displays points & transactions in AdminUserDetailPage membership section and sends CSRF-protected airdrop", async () => {
-    writeStoredCsrfToken("csrf-test-token");
+  it("displays validity and group editors in AdminUserDetailPage without points or airdrop UI", async () => {
     vi.spyOn(api, "adminUser").mockResolvedValue({
       user: {
         id: "user-1",
@@ -209,52 +235,24 @@ describe("membership and points entry points & admin visibility", () => {
         email: "viewer@example.com",
       },
     });
-
-    let currentGranules = 150;
-    const airdropCalls: Array<{ url: string; headers: HeadersInit | undefined; body: string | undefined }> = [];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/api/hex/users/emby/groups")) {
+          return jsonResponse({ data: [{ id: "g1", name: "核心组", members: ["user-1"] }] });
+        }
         if (url.includes("/api/hex/users/emby")) {
           return jsonResponse({
             data: [{
               emby_user_id: "user-1",
               emby_user_name: "viewer",
-              granules: currentGranules,
-              checkin_streak: 3,
-              last_checkin_date: "2026-12-28",
               never_expires: false,
               expires_at: "2027-01-31T00:00:00Z",
               is_expired: false,
               ip_threshold: 4,
-              groups: ["核心会员"],
+              groups: ["核心组"],
             }],
-          });
-        }
-        if (url.includes("/api/hex/admin/points/transactions")) {
-          return jsonResponse({
-            data: [{
-              id: "tx-1",
-              emby_user_id: "user-1",
-              emby_user_name: "viewer",
-              amount_granules: 25,
-              balance_after: currentGranules,
-              type: "checkin",
-              note: "每日签到奖励",
-              operator: "system",
-              created_at: "2026-12-28T08:00:00Z",
-            }],
-            total: 1,
-            page: 1,
-            page_size: 20,
-          });
-        }
-        if (url.includes("/api/hex/admin/points/airdrop") && init?.method === "POST") {
-          airdropCalls.push({ url, headers: init.headers, body: typeof init.body === "string" ? init.body : undefined });
-          currentGranules += 80;
-          return jsonResponse({
-            data: { batch_id: "batch-1", target_count: 1, credited_count: 1, total_granules: 80 },
           });
         }
         return jsonResponse({}, 404);
@@ -269,7 +267,7 @@ describe("membership and points entry points & admin visibility", () => {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/admin/users/user-1?section=membership"]}>
+          <MemoryRouter initialEntries={["/admin/users/user-1?section=validity"]}>
             <Routes>
               <Route path="/admin/users" element={<div />} />
               <Route path="/admin/users/:userId" element={<AdminUserDetailPage />} />
@@ -281,33 +279,12 @@ describe("membership and points entry points & admin visibility", () => {
 
     await act(async () => {
       await vi.waitFor(() => {
-        expect(container.textContent).toContain("150");
-        expect(container.textContent).toContain("每日签到奖励");
+        expect(container.textContent).toContain("2027-01-31 到期");
+        expect(container.textContent).toContain("4 IP");
       });
     });
 
-    const amountInput = container.querySelector<HTMLInputElement>('input[aria-label="发放积分数"]')!;
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    await act(async () => {
-      setter?.call(amountInput, "80");
-      amountInput.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => {
-      container.querySelector<HTMLFormElement>(".lux-membership-airdrop-form")?.dispatchEvent(
-        new Event("submit", { bubbles: true, cancelable: true }),
-      );
-      await vi.waitFor(() => expect(airdropCalls).toHaveLength(1));
-    });
-
-    expect(airdropCalls[0]?.headers).toMatchObject({ "X-CSRF-Token": "csrf-test-token" });
-    expect(JSON.parse(airdropCalls[0]?.body ?? "{}")).toMatchObject({
-      scope: "single",
-      emby_user_id: "user-1",
-      emby_user_name: "viewer",
-      amount: 80,
-    });
-    await act(async () => {
-      await vi.waitFor(() => expect(container.textContent).toContain("已向 观众 发放 80 积分"));
-    });
+    expect(container.querySelector('input[aria-label="发放积分数"]')).toBeNull();
+    expect(container.textContent).not.toContain("积分流水");
   });
 });

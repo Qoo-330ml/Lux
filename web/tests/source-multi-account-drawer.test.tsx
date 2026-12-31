@@ -188,7 +188,7 @@ describe("SourceInstanceEditorDrawer multi-account cards & popup login", () => {
         );
       }
 
-      if (url.endsWith("/plugins/dian115/instances/dian115-1/ui-config") && method === "PUT") {
+      if (url.endsWith("/plugins/dian115/instances/dian115-1/ui-config") && (method === "PATCH" || method === "PUT")) {
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -271,7 +271,7 @@ describe("SourceInstanceEditorDrawer multi-account cards & popup login", () => {
     expect(document.body.textContent).toContain("2/2 可用");
     expect(
       recordedCalls.some(
-        c => c.url.endsWith("/plugins/dian115/instances/dian115-1/ui-config") && c.method === "PUT",
+        c => c.url.endsWith("/plugins/dian115/instances/dian115-1/ui-config") && (c.method === "PATCH" || c.method === "PUT"),
       ),
     ).toBe(true);
     expect(onSaved).toHaveBeenCalled();

@@ -81,8 +81,6 @@ export default function MediaRequestPoliciesPanel({ groups: externalGroups }: Pr
         max_pending_requests: 5,
         max_requests_per_day: 3,
         max_requests_per_week: 10,
-        granules_cost_movie: 0,
-        granules_cost_series: 0,
         default_rule_set_id: null,
       },
     [policyMap],
@@ -191,9 +189,6 @@ export default function MediaRequestPoliciesPanel({ groups: externalGroups }: Pr
                       配额（待审/日/周）：{effective.max_pending_requests} / {effective.max_requests_per_day} /{" "}
                       {effective.max_requests_per_week}
                     </span>
-                    <span>
-                      积分（影/剧）：{effective.granules_cost_movie} / {effective.granules_cost_series}
-                    </span>
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -235,7 +230,7 @@ export default function MediaRequestPoliciesPanel({ groups: externalGroups }: Pr
           <DialogHeader>
             <DialogTitle>配置用户组求片权限：{policyModal?.groupName}</DialogTitle>
             <DialogDescription>
-              控制该组用户在第三方播放器中搜索未入库影视、点收藏求片、配额与可选积分扣费规则。
+              控制该组用户在第三方播放器中搜索未入库影视、点收藏求片与配额上限规则。
             </DialogDescription>
           </DialogHeader>
           {policyModal && (
@@ -320,42 +315,6 @@ export default function MediaRequestPoliciesPanel({ groups: externalGroups }: Pr
                         policy: {
                           ...policyModal.policy,
                           max_requests_per_week: Number.parseInt(e.target.value, 10) || 0,
-                        },
-                      })
-                    }
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <Label className="text-xs">电影消耗积分（0=免费）</Label>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={policyModal.policy.granules_cost_movie}
-                    onChange={e =>
-                      setPolicyModal({
-                        ...policyModal,
-                        policy: {
-                          ...policyModal.policy,
-                          granules_cost_movie: Number.parseInt(e.target.value, 10) || 0,
-                        },
-                      })
-                    }
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs">剧集消耗积分（0=免费）</Label>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={policyModal.policy.granules_cost_series}
-                    onChange={e =>
-                      setPolicyModal({
-                        ...policyModal,
-                        policy: {
-                          ...policyModal.policy,
-                          granules_cost_series: Number.parseInt(e.target.value, 10) || 0,
                         },
                       })
                     }
