@@ -31,6 +31,12 @@ struct TmdbOwnedCountRow {
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
+struct TmdbActiveItemIdRow {
+    tmdb_id_text: String,
+    item_id: String,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredEnabledLibraryRoot {
     pub(crate) library_id: String,
     pub(crate) root_id: String,
@@ -276,6 +282,62 @@ impl Database {
             }
         }
         Ok(owned)
+    }
+
+    /// Batch-resolves active Lux `media_items.id` values keyed by TMDB ID for a specific media kind
+    /// (`"movie"` -> `'MOVIE'`, `"tv"` -> `'SERIES'`). Used by the virtual Emby catalog to
+    /// deduplicate already-ingested items and fulfill completed media requests without touching
+    /// `emby_shadow_episodes` or doing full-table JSON scans.
+    pub(crate) async fn find_active_item_ids_by_kind_and_tmdb_ids(
+        &self,
+        kind: &str,
+        tmdb_ids: &[i64],
+    ) -> Result<HashMap<i64, String>, StorageError> {
+        let mut out = HashMap::new();
+        let item_type = if kind.trim().eq_ignore_ascii_case("movie") {
+            "MOVIE"
+        } else {
+            "SERIES"
+        };
+        let unique_ids: Vec<String> = tmdb_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in unique_ids.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT pid.provider_id AS tmdb_id_text,
+                        MIN(mi.id) AS item_id
+                 FROM media_item_provider_ids pid
+                 JOIN media_items mi ON mi.id = pid.media_item_id
+                 JOIN libraries l ON l.id = mi.library_id
+                 WHERE pid.item_type = ?
+                   AND pid.provider = 'tmdb'
+                   AND pid.provider_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND l.is_enabled = 1
+                 GROUP BY pid.provider_id"
+            );
+            let mut q = self
+                .query_as_dynamic::<TmdbActiveItemIdRow>(sqlx::AssertSqlSafe(sql))
+                .bind(item_type);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            for row in q.fetch_all(&self.pool).await.map_err(self.sqlx_err())? {
+                if let Ok(parsed) = row.tmdb_id_text.parse::<i64>() {
+                    out.entry(parsed).or_insert(row.item_id);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Batch-counts owned active items (movies + episodes) keyed by TMDB ID for discovery/feed

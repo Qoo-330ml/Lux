@@ -23,6 +23,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+pub use hexgate_organizer;
 pub use hexgate_services;
 pub use routes::{
     build_embedded_api_router, build_embedded_compat_playback_router,

@@ -2192,3 +2192,17 @@ lux_websocket::` 15/15、`cargo test --locked --lib websocket::` 25/25、`cargo 
 `cargo clippy --locked --all-targets --all-features -- -D warnings`、`python3
 scripts/check-backend-branches.py`、`scripts/check-proxy-config.sh`、`bash -n scripts/*.sh` 全部通过；
 `scripts/proxy-smoke.sh` **未运行**（本机无 nginx，脚本需要 Docker 构建 `lux:arm64-local`，任务禁止）。
+
+## ADR-058 Emby 虚拟目录与收藏求片（2026-12-31）
+
+证据等级：**服务端与 Web 端由自动化单元测试和进程内真实 HTTP socket 集成测试覆盖（mock TMDB）；
+真实第三方播放器（Infuse / VidHub / Hills / Yamby / SenPlayer / Forward）真机联调待部署后验证**。
+
+- 默认关闭（`virtual_catalog.enabled = false`）：关闭时 Emby 搜索、详情、收藏、图片与播放链路完全无额外外部请求或 DTO 变化，保持与既有 Emby 兼容面字节等价。
+- 虚拟 ID 编码（`VirtualItemId`）：采用与 Lux 公开 ID 同构的 128 位纯十进制字符串（48 位固定魔数 `0x4C55_5856_0001` + 版本半字节 `0xF`），数学上与 UUIDv4/v7 零冲突，且不向 Lux 核心库写入任何伪文件或占位媒体行。
+- 覆盖端点：
+  - 搜索融合：`GET /Users/{uid}/Items?SearchTerm=...`、`GET /Items?SearchTerm=...`、`GET /Search/Hints?SearchTerm=...`（受 `search_timeout_ms` 硬超时保护，异常时静默退化，自动按 `media_item_provider_ids` 去重）。
+  - 虚拟详情与层级：`GET /Users/{uid}/Items/{vid}`、`GET /Items/{vid}`、`GET /Users/{uid}/Items?Ids={vid}`、`GET /Shows/{vid}/Seasons`、`GET /Shows/{vid}/Episodes` 及 `ParentId={vid}` 浏览，海报/背景图走 `DiscoverImageProxy` 代理并校验未鉴权请求的确定性 `tag`。
+  - 收藏即求片/订阅：`POST/DELETE /Users/{uid}/FavoriteItems/{vid}`、未入库求片在 `GET /Users/{uid}/FavoriteItems` 展示、入库自动核销并迁移收藏到 Lux 真实条目；取消收藏仅撤回 `pending` 申请（并退还预扣积分），绝不删除已生效订阅或已下载文件。
+  - 安全写保护：`POST /Items/{vid}/PlaybackInfo` 返回空 `MediaSources: []`（不触发 `ffprobe`/STRM 探测）；`DELETE /Items/{vid}`、`POST /Items/{vid}`、`POST /Items/{vid}/Refresh`、`POST /Users/{uid}/PlayedItems/{vid}` 返回 `422`；`Ancestors`/`Similar`/`MediaSegments` 返回空集；`Sessions/Playing*` 返回 `204`。
+- **待真机验证项**：各第三方播放器对虚拟电影 `LocationType = "Virtual"` 与 `"FileSystem"` 两种模式的呈现差异（已在后台提供 `movie_location_mode` 可切换开关）。

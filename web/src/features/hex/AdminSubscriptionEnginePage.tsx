@@ -1,4 +1,4 @@
-import { Inbox, Rss, Share2, SlidersHorizontal } from "lucide-react";
+import { Heart, Inbox, Rss, Share2, SlidersHorizontal } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { getErrorMessage } from "@/lib/config";
@@ -12,19 +12,27 @@ const SourcePluginsPanel = lazy(() => import("@/pages/subscriptions/SourcePlugin
 const CandidatesPanel = lazy(() => import("@/pages/subscriptions/CandidatesPanel"));
 const StrategyAndEvalPanel = lazy(() => import("@/pages/subscriptions/StrategyAndEvalPanel"));
 const HexPoolPage = lazy(() => import("@/pages/HexPool"));
+const MediaRequestsAdminPanel = lazy(() => import("@/pages/subscriptions/MediaRequestsAdminPanel"));
 
-export type SubscriptionEngineTab = "sources" | "candidates" | "strategy" | "hexpool";
+export type SubscriptionEngineTab = "sources" | "candidates" | "strategy" | "hexpool" | "requests";
 
 const ENGINE_TABS: Array<{ id: SubscriptionEngineTab; label: string; icon: typeof Rss }> = [
   { id: "sources", label: "资源源", icon: Rss },
   { id: "candidates", label: "候选池", icon: Inbox },
   { id: "strategy", label: "策略规则", icon: SlidersHorizontal },
   { id: "hexpool", label: "HexPool", icon: Share2 },
+  { id: "requests", label: "求片与虚拟目录", icon: Heart },
 ];
 
 export function resolveSubscriptionEngineTab(searchParams: URLSearchParams): SubscriptionEngineTab {
   const tab = searchParams.get("tab");
-  if (tab === "sources" || tab === "candidates" || tab === "strategy" || tab === "hexpool") {
+  if (
+    tab === "sources" ||
+    tab === "candidates" ||
+    tab === "strategy" ||
+    tab === "hexpool" ||
+    tab === "requests"
+  ) {
     return tab;
   }
   return "sources";
@@ -210,6 +218,10 @@ export function AdminSubscriptionEnginePage() {
 
           {activeTab === "hexpool" ? (
             <HexPoolPage onStatusChanged={() => void loadStrategyBase()} />
+          ) : null}
+
+          {activeTab === "requests" ? (
+            <MediaRequestsAdminPanel rules={rules} />
           ) : null}
         </Suspense>
       </HexStage>

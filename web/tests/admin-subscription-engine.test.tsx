@@ -49,6 +49,10 @@ vi.mock("@/pages/subscriptions/SchedulePanel", () => ({
   default: () => <div data-testid="panel-schedule">schedule-panel</div>,
 }));
 
+vi.mock("@/pages/subscriptions/MediaRequestsAdminPanel", () => ({
+  default: () => <div data-testid="panel-requests">requests-panel</div>,
+}));
+
 function LocationProbe() {
   const location = useLocation();
   return <output data-testid="location-probe">{`${location.pathname}${location.search}`}</output>;
@@ -177,7 +181,7 @@ describe("embedded subscriptions & console subscription engine split", () => {
     expect(container.querySelector('[data-testid="panel-candidates"]')).not.toBeNull();
   });
 
-  it("renders the 4 subscription engine tabs in console and hands off candidate evaluation to strategy", async () => {
+  it("renders the 5 subscription engine tabs in console and hands off candidate evaluation to strategy", async () => {
     act(() => {
       root.render(
         <ToastProvider>
@@ -193,7 +197,13 @@ describe("embedded subscriptions & console subscription engine split", () => {
     await flushUi();
 
     const tabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(["资源源", "候选池", "策略规则", "HexPool"]);
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
+      "资源源",
+      "候选池",
+      "策略规则",
+      "HexPool",
+      "求片与虚拟目录",
+    ]);
     expect(container.querySelector('[data-testid="panel-sources"]')).not.toBeNull();
 
     // Switch to 候选池 and trigger candidate evaluation -> hands off to 策略规则 with prefill
@@ -220,5 +230,13 @@ describe("embedded subscriptions & console subscription engine split", () => {
     await flushUi();
     expect(container.querySelector('[data-testid="location-probe"]')?.textContent).toBe("/admin/sources?tab=hexpool");
     expect(container.querySelector('[data-testid="panel-hexpool"]')).not.toBeNull();
+
+    // Switch to 求片与虚拟目录
+    act(() => {
+      tabs[4].click();
+    });
+    await flushUi();
+    expect(container.querySelector('[data-testid="location-probe"]')?.textContent).toBe("/admin/sources?tab=requests");
+    expect(container.querySelector('[data-testid="panel-requests"]')).not.toBeNull();
   });
 });

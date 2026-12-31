@@ -547,6 +547,9 @@ pub(super) async fn emby_refresh_item(
     if query.recursive == Some(false) {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
     let item_id = emby_internal_id(&item_id);
     if query.wants_full_metadata_refresh() {
         return emby_refresh_item_metadata(&headers, &state, &item_id).await;

@@ -13,6 +13,7 @@ import {
   EyeOff,
   Flame,
   Gift,
+  Heart,
   History,
   Loader2,
   LogOut,
@@ -85,10 +86,13 @@ import {
   getWalletTxTypeLabel,
 } from "@/pages/economyData"
 
-type PortalTab = "overview" | "shop" | "invites" | "coupons" | "transactions" | "orders"
+import MyMediaRequestsSection from "@/pages/MyMediaRequestsSection"
+
+type PortalTab = "overview" | "requests" | "shop" | "invites" | "coupons" | "transactions" | "orders"
 
 const NAV_ITEMS: { id: PortalTab; label: string; icon: typeof CalendarCheck }[] = [
   { id: "overview", label: "概览与签到", icon: CalendarCheck },
+  { id: "requests", label: "我的求片", icon: Heart },
   { id: "shop", label: "积分商城", icon: ShoppingBag },
   { id: "invites", label: "我的邀请", icon: UserPlus },
   { id: "coupons", label: "口令红包", icon: Gift },
@@ -1906,6 +1910,8 @@ export default function MyPortalPage({ embeddedInLuxShell = false }: { embeddedI
                   )}
                 </section>
               )}
+
+              {activeTab === "requests" && <MyMediaRequestsSection />}
             </div>
           </div>
         ) : null}

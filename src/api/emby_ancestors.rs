@@ -49,6 +49,9 @@ pub(super) async fn emby_item_ancestors(
             Err(status) => return status.into_response(),
         };
 
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Json(Vec::<Value>::new()).into_response();
+    }
     let internal_item_id = emby_internal_id(&item_id);
     if internal_item_id == GLOBAL_COLLECTION_LIBRARY_ID {
         let catalog = state.catalog();

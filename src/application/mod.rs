@@ -103,6 +103,7 @@ pub(crate) mod user_invitations;
 pub(crate) mod user_permission_copy;
 pub(crate) mod user_presets;
 pub(crate) mod user_registration;
+pub mod virtual_catalog;
 pub mod watch;
 pub mod webhooks;
 

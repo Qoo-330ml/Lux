@@ -252,6 +252,13 @@ pub(super) async fn emby_media_segments(
         Err(status) => return status.into_response(),
     };
     let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+        }))
+        .into_response();
+    }
     let internal_id = emby_internal_id(&item_id);
     match state.access().can_view_item(principal, &internal_id).await {
         Ok(true) => {}

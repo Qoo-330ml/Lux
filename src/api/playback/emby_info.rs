@@ -24,6 +24,15 @@ pub(in super::super) async fn emby_playback_info(
     };
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        return Json(json!({
+            "MediaSources": [],
+            "PlaySessionId": format!("virtual-{}", virtual_id.to_emby_id()),
+        }))
+        .into_response();
+    }
     let internal_item_id = emby_internal_id(&item_id);
     let item = match catalog.find_item(principal, &internal_item_id).await {
         Ok(Some(item)) => item,

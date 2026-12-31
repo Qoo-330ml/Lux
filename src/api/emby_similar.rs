@@ -97,6 +97,13 @@ pub(super) async fn emby_item_similar(
         Ok(limit) => limit,
         Err(status) => return status.into_response(),
     };
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+        }))
+        .into_response();
+    }
     // The native Lux route is the authoritative implementation of this query; this handler only
     // adapts the result to the Emby `Items`/`TotalRecordCount` DTO and its query parameters.
     let page = match similar_items_page(&state, principal, &emby_internal_id(&item_id), 0, limit)

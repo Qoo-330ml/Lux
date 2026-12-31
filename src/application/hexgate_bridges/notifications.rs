@@ -23,9 +23,14 @@ pub(crate) fn map_hexgate_event_type(source_event: &str) -> WebhookEventType {
         "strm" => WebhookEventType::CloudStrm,
         "organizer" | "media_arrival" => WebhookEventType::CloudOrganizer,
         "upload" => WebhookEventType::CloudUpload,
-        "subscription" | "subscriptions" | "resource_subscriber" => {
-            WebhookEventType::CloudSubscription
-        }
+        "subscription"
+        | "subscriptions"
+        | "resource_subscriber"
+        | "media_request"
+        | "media_request_created"
+        | "media_request_hot"
+        | "media_request_fulfilled"
+        | "media_request_rejected" => WebhookEventType::CloudSubscription,
         "account" | "emby_risk" | "payment_anomaly" | "cookie" | "115" | "p115" => {
             WebhookEventType::CloudAccount
         }

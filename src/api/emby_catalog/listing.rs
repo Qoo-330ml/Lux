@@ -409,6 +409,29 @@ pub(in super::super) async fn emby_show_seasons(
         Ok(params) => params,
         Err(status) => return status.into_response(),
     };
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&series_id)
+    {
+        return match state
+            .virtual_catalog()
+            .list_emby_seasons(
+                principal,
+                &state.server_id,
+                virtual_id,
+                offset.max(0) as usize,
+                limit.max(0) as usize,
+            )
+            .await
+        {
+            Some((items, total)) => Json(json!({
+                "Items": items,
+                "TotalRecordCount": total,
+                "StartIndex": offset,
+            }))
+            .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     let catalog = state.catalog();
     let series_id = emby_internal_id(&series_id);
     match catalog
@@ -455,6 +478,34 @@ pub(in super::super) async fn emby_show_episodes(
         Ok(params) => params,
         Err(status) => return status.into_response(),
     };
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&series_id)
+    {
+        let season_filter = query
+            .season_id
+            .as_deref()
+            .and_then(crate::application::virtual_catalog::VirtualItemId::parse_emby_id);
+        return match state
+            .virtual_catalog()
+            .list_emby_episodes(
+                principal,
+                &state.server_id,
+                virtual_id,
+                season_filter,
+                offset.max(0) as usize,
+                limit.max(0) as usize,
+            )
+            .await
+        {
+            Some((items, total)) => Json(json!({
+                "Items": items,
+                "TotalRecordCount": total,
+                "StartIndex": offset,
+            }))
+            .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     let catalog = state.catalog();
     let series_id = emby_internal_id(&series_id);
     // Emby clients commonly serialize an unset season selector as `SeasonId=`.
@@ -702,6 +753,140 @@ impl Serialize for EmbyCatalogItemsSliceView<'_> {
             seq.serialize_element(&view)?;
         }
         seq.end()
+    }
+}
+
+struct EmbyCatalogItemsWithVirtualSliceView<'a> {
+    items: &'a [CatalogItem],
+    ctx: &'a EmbyCatalogBatchContext,
+    render: EmbyCatalogBatchRenderOptions<'a>,
+    virtual_items: &'a [Value],
+}
+
+impl Serialize for EmbyCatalogItemsWithVirtualSliceView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq =
+            serializer.serialize_seq(Some(self.items.len() + self.virtual_items.len()))?;
+        for (index, item) in self.items.iter().enumerate() {
+            let view = self.ctx.item_view(item, index, &self.render);
+            seq.serialize_element(&view)?;
+        }
+        for virtual_item in self.virtual_items {
+            seq.serialize_element(virtual_item)?;
+        }
+        seq.end()
+    }
+}
+
+pub(in super::super) fn virtual_search_scope_for_emby_query(
+    parent_library_kind: Option<LibraryKind>,
+    include_item_types: Option<&str>,
+) -> Option<crate::application::virtual_catalog::VirtualSearchScope> {
+    use crate::application::virtual_catalog::VirtualSearchScope;
+
+    let (mut allow_movie, mut allow_series) = match parent_library_kind {
+        Some(LibraryKind::HomeVideos) => return None,
+        Some(LibraryKind::Movie) => (true, false),
+        Some(LibraryKind::Series) => (false, true),
+        Some(LibraryKind::Mixed) | None => (true, true),
+    };
+    if let Some(raw_types) = include_item_types {
+        let tokens: Vec<String> = raw_types
+            .split(',')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !tokens.is_empty() {
+            let wants_movie = tokens.iter().any(|t| t == "movie");
+            let wants_series = tokens.iter().any(|t| t == "series");
+            allow_movie &= wants_movie;
+            allow_series &= wants_series;
+        }
+    }
+    match (allow_movie, allow_series) {
+        (true, true) => Some(VirtualSearchScope::All),
+        (true, false) => Some(VirtualSearchScope::MoviesOnly),
+        (false, true) => Some(VirtualSearchScope::SeriesOnly),
+        (false, false) => None,
+    }
+}
+
+async fn emby_virtual_parent_items_response(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    parent_vid: crate::application::virtual_catalog::VirtualItemId,
+    query: &EmbyItemsQuery,
+) -> Response {
+    use crate::application::virtual_catalog::{VirtualItemId, VirtualItemKind};
+
+    let (offset, limit) = match emby_catalog_items_page_params(query) {
+        Ok(params) => params,
+        Err(status) => return status.into_response(),
+    };
+    let wants_episodes = query.include_item_types.as_deref().is_some_and(|raw| {
+        raw.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("episode"))
+    });
+    let result = match parent_vid.kind {
+        VirtualItemKind::Series if wants_episodes => {
+            let season_filter = query
+                .season_id
+                .as_deref()
+                .and_then(VirtualItemId::parse_emby_id);
+            state
+                .virtual_catalog()
+                .list_emby_episodes(
+                    principal,
+                    &state.server_id,
+                    parent_vid,
+                    season_filter,
+                    offset.max(0) as usize,
+                    limit.max(0) as usize,
+                )
+                .await
+        }
+        VirtualItemKind::Series => {
+            state
+                .virtual_catalog()
+                .list_emby_seasons(
+                    principal,
+                    &state.server_id,
+                    parent_vid,
+                    offset.max(0) as usize,
+                    limit.max(0) as usize,
+                )
+                .await
+        }
+        VirtualItemKind::Season => {
+            let series_vid = VirtualItemId {
+                kind: VirtualItemKind::Series,
+                provider: parent_vid.provider,
+                provider_id: parent_vid.provider_id,
+                season: 0,
+                episode: 0,
+            };
+            state
+                .virtual_catalog()
+                .list_emby_episodes(
+                    principal,
+                    &state.server_id,
+                    series_vid,
+                    Some(parent_vid),
+                    offset.max(0) as usize,
+                    limit.max(0) as usize,
+                )
+                .await
+        }
+        _ => Some((Vec::new(), 0)),
+    };
+    match result {
+        Some((items, total)) => Json(json!({
+            "Items": items,
+            "TotalRecordCount": total,
+            "StartIndex": offset,
+        }))
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -1177,6 +1362,13 @@ pub(in super::super) async fn emby_list_items(
         )
         .await;
     }
+    if let Some(parent_vid) = query
+        .parent_id
+        .as_deref()
+        .and_then(crate::application::virtual_catalog::VirtualItemId::parse_emby_id)
+    {
+        return emby_virtual_parent_items_response(state, principal, parent_vid, query).await;
+    }
     if let Some(response) =
         emby_single_id_lookup_response(state, principal, can_download, can_delete, query).await
     {
@@ -1188,19 +1380,120 @@ pub(in super::super) async fn emby_list_items(
             let user_id = principal.user_id_string();
             let include_start_index = emby_query_include_types_requests_series_children(query)
                 || parent_is_series_or_collection;
-            emby_catalog_page_for_user_with_preferred_source_and_options(
-                state,
-                &user_id,
-                &page,
-                query.fields.as_deref(),
-                can_download,
-                EmbyCatalogPageOptions {
-                    can_delete,
-                    preferred_source_id,
-                    include_start_index,
-                },
-            )
-            .await
+
+            let mut extra_virtual_items: Vec<Value> = Vec::new();
+            let is_first_page = query.start_index.unwrap_or(0) == 0;
+            if is_first_page
+                && !parent_is_series_or_collection
+                && let Some(raw_query) = query
+                    .search_term
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let parent_kind = match query
+                    .parent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => None,
+                    Some(pid) if emby_internal_id(pid) == root_id => None,
+                    Some(pid) => emby_parent_library_kind(state, pid).await,
+                };
+                if let Some(scope) = virtual_search_scope_for_emby_query(
+                    parent_kind,
+                    query.include_item_types.as_deref(),
+                ) {
+                    let max_virtual = query.limit.unwrap_or(20).clamp(1, 50) as usize;
+                    let empty_keys = std::collections::HashSet::new();
+                    extra_virtual_items = state
+                        .virtual_catalog()
+                        .search_emby_items(
+                            principal,
+                            &state.server_id,
+                            raw_query,
+                            scope,
+                            &empty_keys,
+                            max_virtual,
+                        )
+                        .await;
+                }
+            } else if is_first_page
+                && query.is_favorite == Some(true)
+                && query
+                    .search_term
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                && query.parent_id.is_none()
+                && let Some(scope) =
+                    virtual_search_scope_for_emby_query(None, query.include_item_types.as_deref())
+            {
+                use crate::application::virtual_catalog::VirtualSearchScope;
+                let favs = state
+                    .virtual_catalog()
+                    .list_user_favorite_virtual_items(principal, &state.server_id)
+                    .await;
+                extra_virtual_items = favs
+                    .into_iter()
+                    .filter(|item| {
+                        let ty = item.get("Type").and_then(Value::as_str).unwrap_or("");
+                        match scope {
+                            VirtualSearchScope::All => true,
+                            VirtualSearchScope::MoviesOnly => ty == "Movie",
+                            VirtualSearchScope::SeriesOnly => ty == "Series",
+                        }
+                    })
+                    .collect();
+            }
+
+            if extra_virtual_items.is_empty() {
+                emby_catalog_page_for_user_with_preferred_source_and_options(
+                    state,
+                    &user_id,
+                    &page,
+                    query.fields.as_deref(),
+                    can_download,
+                    EmbyCatalogPageOptions {
+                        can_delete,
+                        preferred_source_id,
+                        include_start_index,
+                    },
+                )
+                .await
+            } else {
+                match load_emby_catalog_batch_context(
+                    state,
+                    &user_id,
+                    &page.items,
+                    query.fields.as_deref(),
+                )
+                .await
+                {
+                    Ok(ctx) => Json(EmbyItemsResponseView {
+                        items: EmbyCatalogItemsWithVirtualSliceView {
+                            items: &page.items,
+                            ctx: &ctx,
+                            render: EmbyCatalogBatchRenderOptions {
+                                server_id: &state.server_id,
+                                can_download,
+                                can_delete,
+                                preferred_source_id,
+                                group_counts: None,
+                                member_counts: None,
+                                force_is_folder: false,
+                            },
+                            virtual_items: &extra_virtual_items,
+                        },
+                        total_record_count: page.total + extra_virtual_items.len() as i64,
+                        start_index: include_start_index.then_some(page.offset),
+                    })
+                    .into_response(),
+                    Err(status) => status.into_response(),
+                }
+            }
         }
         Err(status) => status.into_response(),
     }
@@ -1300,6 +1593,24 @@ pub(in super::super) async fn emby_single_id_lookup_response(
     query: &EmbyItemsQuery,
 ) -> Option<Response> {
     let requested_id = emby_single_id_lookup(query)?;
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(requested_id)
+    {
+        let items: Vec<Value> = state
+            .virtual_catalog()
+            .get_emby_item_detail(principal, &state.server_id, virtual_id)
+            .await
+            .into_iter()
+            .collect();
+        let total = items.len();
+        return Some(
+            Json(json!({
+                "Items": items,
+                "TotalRecordCount": total,
+            }))
+            .into_response(),
+        );
+    }
     let internal_item_id = emby_internal_id(requested_id);
     // `Ids` may name the media source instead of the item; the stored identifier is what the
     // catalog and the preferred-source ordering compare against.

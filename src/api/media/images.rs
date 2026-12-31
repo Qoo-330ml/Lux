@@ -430,6 +430,58 @@ async fn serve_emby_image(
         query.tag.is_some(),
         emby_image_diag::EmbyImageAuthMode::for_request(principal.is_some(), filmly_branch),
     );
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        if principal.is_none() && !filmly_branch && query.tag.is_none() {
+            return record_served_image(
+                &diagnostics,
+                ServedImage::uncached(StatusCode::UNAUTHORIZED.into_response()),
+            );
+        }
+        let require_tag = if principal.is_none() && !filmly_branch {
+            query.tag.as_deref()
+        } else {
+            None
+        };
+        let response = match state
+            .virtual_catalog()
+            .fetch_virtual_image(virtual_id, &image_type, image_index, require_tag)
+            .await
+        {
+            Ok((image, tag)) => {
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum::http::header::CONTENT_TYPE, image.content_type)
+                    .header(
+                        axum::http::header::CACHE_CONTROL,
+                        "private, max-age=86400, immutable",
+                    )
+                    .header("x-content-type-options", "nosniff");
+                if let Some(tag) = tag {
+                    builder = builder.header(axum::http::header::ETAG, format!("\"{tag}\""));
+                }
+                let body = if method == Method::HEAD {
+                    axum::body::Body::empty()
+                } else {
+                    axum::body::Body::from(image.bytes)
+                };
+                builder
+                    .body(body)
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            }
+            Err(crate::application::virtual_catalog::VirtualImageError::Unauthorized) => {
+                StatusCode::UNAUTHORIZED.into_response()
+            }
+            Err(crate::application::virtual_catalog::VirtualImageError::NotFound) => {
+                StatusCode::NOT_FOUND.into_response()
+            }
+            Err(crate::application::virtual_catalog::VirtualImageError::Upstream) => {
+                StatusCode::BAD_GATEWAY.into_response()
+            }
+        };
+        return record_served_image(&diagnostics, ServedImage::uncached(response));
+    }
     let is_poster = normalized_type == Some("POSTER");
     if is_poster
         && let Some(response) = serve_emby_library_cover(

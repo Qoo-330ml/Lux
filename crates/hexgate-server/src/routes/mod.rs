@@ -15,6 +15,7 @@ mod economy_pay;
 pub(crate) mod emby_segments;
 mod files_storage;
 pub(crate) mod hexpool_pt_mcp;
+pub mod media_requests;
 pub(crate) mod organizer_sub;
 mod p115_strm;
 mod plugins;
@@ -589,6 +590,7 @@ fn build_management_routes(state: &AppState) -> Router<AppState> {
         .merge(files_storage::routes())
         .merge(emby_segments::routes())
         .merge(economy_pay::routes())
+        .merge(media_requests::routes())
         .merge(hexpool_pt_mcp::routes())
         .merge(plugins::routes())
         // P0 #24: Unified scheduler routes (admin-authed inside handlers via `AdminAuth`)

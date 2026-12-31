@@ -20,6 +20,7 @@ mod emby_season_scope;
 mod emby_series_season_strm_paths;
 mod emby_similar;
 mod emby_system;
+mod emby_virtual_catalog;
 mod emby_websocket;
 mod mixed_library_api;
 mod query_case;

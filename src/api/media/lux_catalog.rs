@@ -979,7 +979,7 @@ pub(in super::super) async fn emby_search_hints(
         Ok(page) => page,
         Err(status) => return status.into_response(),
     };
-    let hints = page
+    let mut hints = page
         .items
         .iter()
         .map(|item| {
@@ -993,9 +993,54 @@ pub(in super::super) async fn emby_search_hints(
             })
         })
         .collect::<Vec<_>>();
+    let mut total_record_count = page.total;
+    if offset == 0 {
+        let user_root_id = principal.user_id_string();
+        let parent_library_kind = match query
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(pid) if emby_internal_id(pid) == user_root_id => None,
+            Some(pid) => {
+                let internal_pid = emby_internal_id(pid);
+                if let Ok(lib_id) = internal_pid.parse::<crate::domain::ids::LibraryId>() {
+                    state
+                        .libraries()
+                        .get_library(lib_id)
+                        .await
+                        .ok()
+                        .filter(|lib| lib.is_enabled)
+                        .map(|lib| lib.kind)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(scope) = virtual_search_scope_for_emby_query(
+            parent_library_kind,
+            query.include_item_types.as_deref(),
+        ) {
+            let empty_keys = std::collections::HashSet::new();
+            let virtual_hints = state
+                .virtual_catalog()
+                .search_emby_hints(
+                    principal,
+                    raw_query,
+                    scope,
+                    &empty_keys,
+                    limit.clamp(1, 20) as usize,
+                )
+                .await;
+            total_record_count += virtual_hints.len() as i64;
+            hints.extend(virtual_hints);
+        }
+    }
     Json(json!({
         "SearchHints": hints,
-        "TotalRecordCount": page.total,
+        "TotalRecordCount": total_record_count,
     }))
     .into_response()
 }

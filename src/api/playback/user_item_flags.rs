@@ -81,6 +81,28 @@ async fn apply_user_item_flag(
     Ok(())
 }
 
+fn emby_client_name_from_headers(headers: &HeaderMap) -> Option<String> {
+    for header_name in ["x-emby-authorization", "authorization"] {
+        if let Some(raw) = header_str(headers, header_name) {
+            let params = raw.split_once(' ').map_or(raw, |(_, rest)| rest);
+            for part in params.split(',') {
+                if let Some((key, val)) = part.trim().split_once('=')
+                    && key.trim().eq_ignore_ascii_case("Client")
+                {
+                    let client = val.trim().trim_matches('"');
+                    if !client.is_empty() {
+                        return Some(client.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    header_str(headers, "user-agent")
+        .map(str::trim)
+        .filter(|ua| !ua.is_empty())
+        .map(|ua| ua.chars().take(64).collect())
+}
+
 pub(in super::super) async fn handle_emby_user_flag(
     headers: HeaderMap,
     user_id: String,
@@ -101,6 +123,62 @@ pub(in super::super) async fn handle_emby_user_flag(
             Err(status) => return status.into_response(),
         };
     let target_user_id = principal.user_id_string();
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
+    {
+        if played {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        let username = if let Some(user) = auth_principal
+            .user()
+            .filter(|u| Some(u.id) == principal.user_id)
+        {
+            if !user.display_name.trim().is_empty() {
+                user.display_name.clone()
+            } else {
+                user.username_normalized.clone()
+            }
+        } else if let Ok(Some(user)) = state.user_store().find_by_id(&target_user_id).await {
+            if !user.display_name.trim().is_empty() {
+                user.display_name
+            } else {
+                user.username_normalized
+            }
+        } else {
+            target_user_id.clone()
+        };
+        let client_name = emby_client_name_from_headers(&headers);
+        return match state
+            .virtual_catalog()
+            .handle_emby_favorite(
+                principal,
+                &username,
+                client_name.as_deref().unwrap_or(""),
+                virtual_id,
+                value,
+            )
+            .await
+        {
+            Ok(user_data) => {
+                state
+                    .user_events
+                    .publish_for_user(UserEventScope::Favorites, &target_user_id);
+                Json(user_data).into_response()
+            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::NotFound) => {
+                StatusCode::NOT_FOUND.into_response()
+            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::Forbidden(msg)) => {
+                (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::TooManyRequests(
+                msg,
+            )) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg }))).into_response(),
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::Unavailable) => {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        };
+    }
     let item_id = emby_internal_id(&item_id);
     let flag = if played {
         UserItemFlag::Played(value)

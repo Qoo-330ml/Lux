@@ -1192,6 +1192,187 @@ pub struct CleanupReport {
     pub errors: Vec<String>,
 }
 
+// =============================================================================
+// Emby Virtual Catalog & Media Requests (ADR-058)
+// =============================================================================
+
+pub const DEFAULT_MEDIA_REQUEST_GROUP_ID: &str = "__default__";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VirtualCatalogSettings {
+    /// Master switch. Disabled by default so existing Emby compatibility contracts are untouched.
+    pub enabled: bool,
+    /// Hard timeout in milliseconds for external TMDB search enrichment before falling back to local results.
+    pub search_timeout_ms: u64,
+    /// Maximum virtual items appended per Emby search request.
+    pub max_virtual_results: usize,
+    /// Title badge mode: `"none"` | `"prefix"` | `"suffix"`.
+    pub title_badge_mode: String,
+    /// Optional custom badge text (defaults to `"[未入库]"`).
+    pub title_badge_text: String,
+    /// Movie `LocationType` wire mode: `"virtual"` (Emby spec) | `"filesystem_empty"` (client compat).
+    pub movie_location_mode: String,
+    /// Include unfulfilled user media requests in Emby `/Users/{id}/FavoriteItems`.
+    pub show_requests_in_favorites: bool,
+    /// Automatically copy user favorites onto the real Lux item once fulfilled.
+    pub auto_migrate_favorite_on_fulfill: bool,
+    /// Cooldown days after a request is explicitly rejected before the same user can re-request it.
+    pub rejected_cooldown_days: i64,
+    /// Whether to include TMDB Season 0 (Specials) in virtual series seasons list.
+    pub include_specials: bool,
+}
+
+impl Default for VirtualCatalogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            search_timeout_ms: 1500,
+            max_virtual_results: 10,
+            title_badge_mode: "none".to_owned(),
+            title_badge_text: "[未入库]".to_owned(),
+            movie_location_mode: "virtual".to_owned(),
+            show_requests_in_favorites: true,
+            auto_migrate_favorite_on_fulfill: true,
+            rejected_cooldown_days: 7,
+            include_specials: false,
+        }
+    }
+}
+
+impl VirtualCatalogSettings {
+    pub fn normalized(mut self) -> Self {
+        self.search_timeout_ms = self.search_timeout_ms.clamp(300, 5000);
+        self.max_virtual_results = self.max_virtual_results.clamp(1, 30);
+        self.title_badge_mode = match self.title_badge_mode.trim().to_ascii_lowercase().as_str() {
+            "prefix" => "prefix".to_owned(),
+            "suffix" => "suffix".to_owned(),
+            _ => "none".to_owned(),
+        };
+        let badge = self.title_badge_text.trim();
+        self.title_badge_text = if badge.is_empty() {
+            "[未入库]".to_owned()
+        } else {
+            badge.chars().take(24).collect()
+        };
+        self.movie_location_mode = match self
+            .movie_location_mode
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "filesystem_empty" => "filesystem_empty".to_owned(),
+            _ => "virtual".to_owned(),
+        };
+        self.rejected_cooldown_days = self.rejected_cooldown_days.clamp(0, 365);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct MediaRequestRow {
+    pub id: i64,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub douban_id: String,
+    pub title: String,
+    pub original_title: String,
+    pub year: i64,
+    pub poster_path: String,
+    pub backdrop_path: String,
+    pub requested_seasons_json: String,
+    pub status: String,
+    pub subscription_id: Option<i64>,
+    pub requester_count: i64,
+    pub first_requester_user_id: String,
+    pub first_requester_name: String,
+    pub reviewed_by: String,
+    pub reviewed_at: Option<String>,
+    pub review_note: String,
+    pub fulfilled_lux_item_id: String,
+    pub fulfilled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+pub struct MediaRequestVoteRow {
+    pub id: i64,
+    pub request_id: i64,
+    pub lux_user_id: String,
+    pub lux_username: String,
+    pub requested_seasons_json: String,
+    pub source_channel: String,
+    pub source_client: String,
+    pub granules_charged: i64,
+    pub granules_refunded: i64,
+    pub favorite_migrated: i64,
+    pub notified_fulfilled_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MediaRequestGroupPolicyRow {
+    pub group_id: String,
+    /// `"disabled"` | `"view_only"` | `"request_review"` | `"auto_approve"`
+    pub mode: String,
+    pub max_pending_requests: i64,
+    pub max_requests_per_day: i64,
+    pub max_requests_per_week: i64,
+    pub granules_cost_movie: i64,
+    pub granules_cost_series: i64,
+    pub default_rule_set_id: Option<i64>,
+    pub updated_at: String,
+}
+
+impl Default for MediaRequestGroupPolicyRow {
+    fn default() -> Self {
+        Self {
+            group_id: DEFAULT_MEDIA_REQUEST_GROUP_ID.to_owned(),
+            mode: "request_review".to_owned(),
+            max_pending_requests: 5,
+            max_requests_per_day: 3,
+            max_requests_per_week: 10,
+            granules_cost_movie: 0,
+            granules_cost_series: 0,
+            default_rule_set_id: None,
+            updated_at: String::new(),
+        }
+    }
+}
+
+impl MediaRequestGroupPolicyRow {
+    pub fn normalized(mut self) -> Self {
+        self.group_id = if self.group_id.trim().is_empty() {
+            DEFAULT_MEDIA_REQUEST_GROUP_ID.to_owned()
+        } else {
+            self.group_id.trim().to_owned()
+        };
+        self.mode = match self.mode.trim().to_ascii_lowercase().as_str() {
+            "disabled" => "disabled".to_owned(),
+            "view_only" => "view_only".to_owned(),
+            "auto_approve" => "auto_approve".to_owned(),
+            _ => "request_review".to_owned(),
+        };
+        self.max_pending_requests = self.max_pending_requests.clamp(0, 1000);
+        self.max_requests_per_day = self.max_requests_per_day.clamp(0, 500);
+        self.max_requests_per_week = self.max_requests_per_week.clamp(0, 2000);
+        self.granules_cost_movie = self.granules_cost_movie.clamp(0, 1_000_000);
+        self.granules_cost_series = self.granules_cost_series.clamp(0, 1_000_000);
+        self.default_rule_set_id = self.default_rule_set_id.filter(|&id| id > 0);
+        self
+    }
+
+    pub fn mode_rank(&self) -> u8 {
+        match self.mode.as_str() {
+            "auto_approve" => 3,
+            "request_review" => 2,
+            "view_only" => 1,
+            _ => 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

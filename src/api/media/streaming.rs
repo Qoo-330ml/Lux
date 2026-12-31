@@ -370,6 +370,9 @@ pub(in super::super) async fn emby_subtitle_with_source(
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Ok(stream_index) = stream_index.parse::<i64>() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -422,6 +425,9 @@ pub(in super::super) async fn emby_subtitle_without_source(
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Ok(stream_index) = stream_index.parse::<i64>() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -821,6 +827,9 @@ pub(in super::super) async fn emby_download(
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
     };
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let access = state.access();
     let source = match access
         .authorized_playback_source(principal, &item_id, query.media_source_id.as_deref())

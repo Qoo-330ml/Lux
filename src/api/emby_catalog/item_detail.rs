@@ -61,6 +61,9 @@ pub(in super::super) async fn emby_delete_item(
     if let Err(status) = emby_access_principal(&auth_principal, None) {
         return status.into_response();
     }
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
     // Emby clients send the public item id (a decimal u128) and the public source id (32 hex for
     // STRM sources); the deletion service needs the stored identifiers.
     let item_id = emby_internal_id(&item_id);
@@ -121,6 +124,9 @@ pub(in super::super) async fn emby_update_item(
             Ok(principal) => principal,
             Err(status) => return status.into_response(),
         };
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
     let internal_id = emby_internal_id(&item_id);
     match emby_item_update_target(&state, &item_id, &internal_id, &body).await {
         Ok(EmbyItemUpdateTarget::Person) => {}
@@ -551,6 +557,18 @@ pub(in super::super) async fn emby_item_response(
 ) -> Response {
     if item_id == principal.user_id_string() {
         return emby_user_root_response(state, principal).await;
+    }
+    if let Some(virtual_id) =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(item_id)
+    {
+        return match state
+            .virtual_catalog()
+            .get_emby_item_detail(principal, &state.server_id, virtual_id)
+            .await
+        {
+            Some(dto) => Json(dto).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
     }
     let internal_item_id = emby_internal_id(item_id);
     if internal_item_id == GLOBAL_COLLECTION_LIBRARY_ID {

@@ -269,6 +269,10 @@ pub(in super::super) async fn handle_emby_playback_event(
         );
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&request.item_id).is_some()
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let item_id_prefix = playback_identifier_prefix(&request.item_id);
     let database = state.database();
     let principal = AccessPrincipal::new(user.id, user.is_admin);

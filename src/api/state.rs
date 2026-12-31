@@ -80,6 +80,7 @@ pub struct ReadyServices {
     libraries: LibraryService,
     pub(super) catalog: CatalogService,
     discover: DiscoverChartsService,
+    virtual_catalog: crate::application::virtual_catalog::VirtualCatalogService,
     home: HomeService,
     images: ImageService,
     image_variants: Arc<ImageVariantService>,
@@ -229,6 +230,7 @@ impl ReadyAppState {
         libraries -> LibraryService,
         catalog -> CatalogService,
         discover -> DiscoverChartsService,
+        virtual_catalog -> crate::application::virtual_catalog::VirtualCatalogService,
         home -> HomeService,
         images -> ImageService,
         image_variants -> Arc<ImageVariantService>,
@@ -959,6 +961,18 @@ impl AppState {
         )
         .with_probe(Some(probe.clone()))
         .with_library_change_notifications(libraries.change_notifier());
+        let discover = DiscoverChartsService::new(
+            database.clone(),
+            access.clone(),
+            plugins.clone(),
+            Some(config_dir.clone()),
+            network_proxy_url.clone(),
+        );
+        let virtual_catalog = crate::application::virtual_catalog::VirtualCatalogService::new(
+            database.clone(),
+            catalog.clone(),
+            discover.clone(),
+        );
         let ready = ReadyServices {
             database_setup,
             setup,
@@ -968,13 +982,8 @@ impl AppState {
             database_diagnostics: DatabaseDiagnosticsService::new(database.clone()),
             libraries,
             catalog,
-            discover: DiscoverChartsService::new(
-                database.clone(),
-                access.clone(),
-                plugins.clone(),
-                Some(config_dir.clone()),
-                network_proxy_url.clone(),
-            ),
+            discover,
+            virtual_catalog,
             home,
             images: ImageService::new(database.clone(), access.clone(), config.config_dir.clone()),
             image_variants,
@@ -1310,6 +1319,7 @@ impl AppState {
             }
             ready.deletion.set_hexgate(Some(hexgate.clone()));
             ready.discover.set_hexgate(Some(hexgate.clone()));
+            ready.virtual_catalog.set_hexgate(Some(hexgate.clone()));
             ready.ip_location.set_hexgate(Some(hexgate.clone()));
             if let Some(webhooks) = ready.webhooks.as_ref() {
                 webhooks.set_hexgate(Some(hexgate.clone()));
@@ -1372,6 +1382,7 @@ impl AppState {
             handle.start_background_tasks().await?;
             ready.deletion.set_hexgate(Some(handle.clone()));
             ready.discover.set_hexgate(Some(handle.clone()));
+            ready.virtual_catalog.set_hexgate(Some(handle.clone()));
             ready.ip_location.set_hexgate(Some(handle.clone()));
             if let Some(webhooks) = ready.webhooks.as_ref() {
                 webhooks.set_hexgate(Some(handle.clone()));
@@ -1381,6 +1392,14 @@ impl AppState {
             handle.start_background_tasks().await?;
         }
         Ok(())
+    }
+
+    pub async fn reconcile_virtual_catalog_requests(&self) -> usize {
+        if let Some(ready) = self.ready.as_ref() {
+            ready.virtual_catalog.reconcile_fulfilled_requests().await
+        } else {
+            0
+        }
     }
 
     pub fn require_database_selection(mut self) -> Self {

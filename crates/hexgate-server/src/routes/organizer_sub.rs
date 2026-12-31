@@ -10466,6 +10466,295 @@ async fn create_subscription(
     }
 }
 
+/// Parameters for in-process subscription creation/merging from Lux Emby virtual favorites or
+/// approved media requests (ADR-058).
+#[derive(Debug, Clone)]
+pub struct InternalMediaRequestSubscriptionInput {
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub douban_id: String,
+    pub title: String,
+    pub seasons: Vec<i64>,
+    pub rule_set_id: Option<i64>,
+    pub created_by: String,
+    pub origin: String,
+    pub search_immediately: bool,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct InternalMediaRequestSubscriptionOutcome {
+    pub subscription_id: i64,
+    pub reused: bool,
+    pub added_seasons: Vec<i64>,
+    pub search_queued: bool,
+}
+
+/// Creates a new Hexgate subscription for `(kind, tmdb_id)` or merges newly requested seasons
+/// into an existing TV subscription without going through HTTP self-calls.
+pub async fn upsert_subscription_for_media_request(
+    state: &AppState,
+    input: InternalMediaRequestSubscriptionInput,
+) -> std::result::Result<InternalMediaRequestSubscriptionOutcome, String> {
+    let kind = if input.kind.trim().eq_ignore_ascii_case("movie") {
+        "movie".to_owned()
+    } else {
+        "tv".to_owned()
+    };
+    if input.tmdb_id <= 0 {
+        return Err("valid tmdb_id is required".to_owned());
+    }
+
+    let mut explicit_seasons: Vec<i64> = if kind == "movie" {
+        Vec::new()
+    } else {
+        let mut s: Vec<i64> = input.seasons.iter().copied().filter(|&v| v >= 0).collect();
+        s.sort_unstable();
+        s.dedup();
+        s
+    };
+
+    // If a subscription already exists for `(kind, tmdb_id)`, reuse it and merge any newly
+    // requested seasons for TV series.
+    if let Ok(Some((existing_id, existing_seasons_json))) = sqlx::query_as::<_, (i64, String)>(
+        r#"SELECT s.id, s.seasons_json FROM subscriptions s
+           JOIN media_items m ON m.id = s.media_item_id
+           WHERE LOWER(m.kind) = LOWER(?) AND m.tmdb_id = ?
+           ORDER BY s.id DESC LIMIT 1"#,
+    )
+    .bind(&kind)
+    .bind(input.tmdb_id)
+    .fetch_optional(state.store.pool())
+    .await
+    {
+        let mut added_seasons = Vec::new();
+        if kind == "tv" && !explicit_seasons.is_empty() {
+            let existing_seasons = hexgate_db::parse_seasons_json(&existing_seasons_json);
+            if !existing_seasons.is_empty() {
+                let mut merged = existing_seasons.clone();
+                for &sn in &explicit_seasons {
+                    if !merged.contains(&sn) {
+                        merged.push(sn);
+                        added_seasons.push(sn);
+                    }
+                }
+                if !added_seasons.is_empty() {
+                    merged.sort_unstable();
+                    merged.dedup();
+                    let seasons_json_str =
+                        serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into());
+                    let now = Utc::now().to_rfc3339();
+                    let _ = sqlx::query(
+                        "UPDATE subscriptions SET seasons_json = ?, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&seasons_json_str)
+                    .bind(&now)
+                    .bind(existing_id)
+                    .execute(state.store.pool())
+                    .await;
+                    let _ = state
+                        .subscription
+                        .reconcile_subscription_with_shadow(existing_id)
+                        .await;
+                }
+            }
+        }
+        let search_queued = if input.search_immediately {
+            let (q, _) = trigger_subscription_search_async(
+                state,
+                existing_id,
+                if input.title.trim().is_empty() {
+                    format!("TMDB #{}", input.tmdb_id)
+                } else {
+                    input.title.trim().to_owned()
+                },
+            );
+            q
+        } else {
+            false
+        };
+        return Ok(InternalMediaRequestSubscriptionOutcome {
+            subscription_id: existing_id,
+            reused: true,
+            added_seasons,
+            search_queued,
+        });
+    }
+
+    let mut seasons_episodes: Vec<(i64, i64)> = Vec::new();
+    let mut media_seasons_to_save: Vec<MediaSeasonRow> = Vec::new();
+    let mut fetched_details: Option<hexgate_organizer::TmdbSubscriptionDetails> = None;
+
+    let media = if let Some(tmdb) = state.shared_tmdb_client()
+        && let Ok(det) = tmdb.fetch_subscription_details(&kind, input.tmdb_id).await
+    {
+        if kind == "tv" {
+            let (saved_seasons, filled_seasons) = collect_tmdb_seasons_for_subscription(
+                &det.seasons,
+                &explicit_seasons,
+                &seasons_episodes,
+            );
+            media_seasons_to_save.extend(saved_seasons);
+            seasons_episodes.extend(filled_seasons);
+        }
+        let row = MediaItemRow {
+            id: 0,
+            kind: kind.clone(),
+            tmdb_id: det.tmdb_id,
+            imdb_id: det.imdb_id.clone(),
+            douban_id: input.douban_id.trim().to_owned(),
+            title: if det.title.trim().is_empty() {
+                input.title.trim().to_owned()
+            } else {
+                det.title.clone()
+            },
+            original_title: det.original_title.clone(),
+            year: det.year.unwrap_or(0) as i64,
+            status: det.status.clone(),
+            release_date: det.release_date.clone(),
+            poster_path: det.poster_path.clone(),
+            backdrop_path: det.backdrop_path.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        fetched_details = Some(det);
+        row
+    } else {
+        if kind == "tv" {
+            if explicit_seasons.is_empty() {
+                explicit_seasons.push(1);
+            }
+            for &s in &explicit_seasons {
+                seasons_episodes.push((s, 1));
+            }
+        }
+        let fallback_title = if input.title.trim().is_empty() {
+            format!("TMDB #{}", input.tmdb_id)
+        } else {
+            input.title.trim().to_owned()
+        };
+        MediaItemRow {
+            id: 0,
+            kind: kind.clone(),
+            tmdb_id: input.tmdb_id,
+            imdb_id: String::new(),
+            douban_id: input.douban_id.trim().to_owned(),
+            title: fallback_title.clone(),
+            original_title: fallback_title,
+            year: 0,
+            status: String::new(),
+            release_date: String::new(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    };
+
+    let target_storage = {
+        let cfg = state.config_snapshot();
+        if !cfg.subscription.default_storage_id.trim().is_empty() {
+            cfg.subscription.default_storage_id.trim().to_owned()
+        } else {
+            "115".to_owned()
+        }
+    };
+
+    let mut final_seasons: Vec<i64> = if !explicit_seasons.is_empty() {
+        explicit_seasons.clone()
+    } else {
+        seasons_episodes
+            .iter()
+            .map(|(s, _)| *s)
+            .filter(|&s| s >= 0)
+            .collect()
+    };
+    final_seasons.sort_unstable();
+    final_seasons.dedup();
+    if kind == "movie" {
+        final_seasons.clear();
+    }
+
+    let id = state
+        .subscription
+        .subscribe_media(&media, &seasons_episodes, &target_storage)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(Some(sub)) = state.store.get_subscription(id).await
+        && !media_seasons_to_save.is_empty()
+    {
+        for ms in &mut media_seasons_to_save {
+            ms.media_item_id = sub.media_item_id;
+        }
+        let _ = state
+            .store
+            .upsert_media_seasons(sub.media_item_id, &media_seasons_to_save)
+            .await;
+    }
+
+    let ident_meta = build_identity_meta_for_media(state, &media, fetched_details.as_ref()).await;
+    let _ = state
+        .subscription
+        .save_subscription_identity_meta(id, &ident_meta)
+        .await;
+
+    let now = Utc::now().to_rfc3339();
+    let seasons_json_str = serde_json::to_string(&final_seasons).unwrap_or_else(|_| "[]".into());
+    let follow_future = kind != "movie";
+    let selection_mode = if input.rule_set_id.is_some_and(|v| v > 0) {
+        "rule"
+    } else {
+        "smart"
+    };
+    let rule_set_id = input.rule_set_id.filter(|&v| v > 0);
+    let _ = sqlx::query(
+        r#"UPDATE subscriptions
+           SET rule_set_id = ?,
+               selection_mode = ?,
+               seasons_json = ?,
+               follow_future = ?,
+               created_by = ?,
+               origin = ?,
+               updated_at = ?
+           WHERE id = ?"#,
+    )
+    .bind(rule_set_id)
+    .bind(selection_mode)
+    .bind(&seasons_json_str)
+    .bind(follow_future)
+    .bind(input.created_by.trim())
+    .bind(input.origin.trim())
+    .bind(&now)
+    .bind(id)
+    .execute(state.store.pool())
+    .await;
+
+    let _ = state
+        .subscription
+        .reconcile_subscription_with_shadow(id)
+        .await;
+
+    let search_queued = if input.search_immediately {
+        let (q, _) = trigger_subscription_search_async(state, id, media.title.clone());
+        q
+    } else {
+        false
+    };
+
+    state.emit_topic_event(
+        "subscriptions",
+        json!({ "action": "created", "subscription_id": id, "origin": input.origin }),
+    );
+
+    Ok(InternalMediaRequestSubscriptionOutcome {
+        subscription_id: id,
+        reused: false,
+        added_seasons: final_seasons,
+        search_queued,
+    })
+}
+
 async fn get_subscription_detail(
     _auth: AdminAuth,
     State(state): State<AppState>,

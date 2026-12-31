@@ -5233,6 +5233,13 @@ impl AppState {
         *self.tmdb_client.write() = Some(client);
     }
 
+    /// Injects a custom `TmdbClient` (e.g. pointing at a local mock HTTP server in cross-crate
+    /// integration tests) whose credentials match `config.organizer.tmdb_api_key`.
+    #[doc(hidden)]
+    pub fn set_override_tmdb_client_for_tests(&self, client: Arc<TmdbClient>) {
+        *self.tmdb_client.write() = Some(client);
+    }
+
     /// Enriches a Lux notification event's JSON data map with TMDB backdrop/poster artwork and
     /// missing metadata (year, rating, overview) before embedded Hexgate notification delivery.
     ///
