@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import type { PluginAuthFlowSpec } from "@/lib/config"
+import { pickAuthQrRawValue, renderQrToDataUrl } from "@/lib/qrcodeImage"
 import { apiFetch, copyText } from "@/lib/utils"
 
 interface PluginAuthModalProps {
@@ -52,11 +53,8 @@ export default function PluginAuthModal({
 
   const renderQRImage = async (raw: string) => {
     if (!raw) return ""
-    if (raw.startsWith("data:")) return raw
-    if (raw.startsWith("https://qrcodeapi.115.com/")) return raw
     try {
-      const { default: QRCode } = await import("qrcode")
-      return await QRCode.toDataURL(raw, { width: 280, margin: 2 })
+      return await renderQrToDataUrl(raw, 280)
     } catch {
       return raw
     }
@@ -110,7 +108,7 @@ export default function PluginAuthModal({
         return
       }
 
-      const rawQR = String(json.qrcode_png || json.qrcode_url || json.result?.qrcode || "")
+      const rawQR = pickAuthQrRawValue(json)
       if (rawQR) {
         lastQrRawRef.current = rawQR
         const img = await renderQRImage(rawQR)

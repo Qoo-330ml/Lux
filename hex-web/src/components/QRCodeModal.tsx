@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react"
 import { createPortal } from "react-dom"
 import { apiFetch } from "@/lib/utils"
+import { pickAuthQrRawValue, renderQrToDataUrl } from "@/lib/qrcodeImage"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { X } from "lucide-react"
@@ -101,7 +102,10 @@ export default function QRCodeModal({ open, title, usedApps, onClose, onCookieRe
 
       const uid = String(json.result?.uid || json.session_id || "")
       if (!uid) throw new Error(json.error || "115 插件认证会话为空")
-      setQrcodeUrl(json.qrcode_url || `https://qrcodeapi.115.com/api/1.0/mac/1.0/qrcode?uid=${encodeURIComponent(uid)}`)
+      const rawQr = pickAuthQrRawValue(json) || `https://115.com/scan/dg-${uid}`
+      const imgSrc = await renderQrToDataUrl(rawQr, 300)
+      if (!scanRef.current || ac.signal.aborted) return
+      setQrcodeUrl(imgSrc)
       setStatus("waiting")
 
       pollStatus(uid)
@@ -183,6 +187,7 @@ export default function QRCodeModal({ open, title, usedApps, onClose, onCookieRe
   }
 
   function handleRetry() {
+    stopScan()
     setStatus("loading")
     setQrcodeUrl("")
     setErrorMsg("")
