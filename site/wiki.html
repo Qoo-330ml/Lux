@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>使用 Wiki — Lux 完整使用手册</title>
+  <meta name="description" content="Lux 媒体服务器完整使用教程 Wiki（飞牛 fnOS 实战版）：Docker Compose 双库部署、服务器设置、本地与 .strm 媒体库、元数据刮削、115 号池与订阅引擎、302 直链播放、Emby 客户端接入、插件生态、多用户权限与运维排障。">
+  <meta name="theme-color" content="#0a0a0b">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <meta property="og:title" content="使用 Wiki — Lux 完整使用手册">
+  <meta property="og:description" content="11 章完整图文 Wiki + 17 张脱敏实机截图，覆盖飞牛 fnOS 部署到全流程自动化运维。">
+  <meta property="og:type" content="website">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="nav">
+    <a class="brand" href="./"><img src="assets/logo-white.svg" alt="" width="26" height="26"><span>Lux</span></a>
+    <nav>
+      <a href="./">首页</a>
+      <a href="./#client">客户端</a>
+      <a href="docs.html">配置教程</a>
+      <a href="wiki.html" aria-current="page">使用 Wiki</a>
+      <a href="plugin-dev.html">插件开发</a>
+      <a class="gh" href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="docs wiki-layout">
+    <aside class="wiki-sidebar" aria-label="Wiki 导航与搜索">
+      <div class="wiki-search">
+        <input id="wiki-search-input" type="search" placeholder="搜索章节或关键词…" aria-label="搜索 Wiki 章节" autocomplete="off">
+        <button id="wiki-search-clear" class="wiki-search-clear" type="button" aria-label="清除搜索">✕</button>
+        <div id="wiki-search-meta" class="wiki-search-meta">共 11 章 · 17 张脱敏实机截图</div>
+      </div>
+
+      <nav class="toc wiki-toc" aria-label="Wiki 目录">
+        <div class="toc-group">入门与部署</div>
+        <a class="active" href="#ch-01"><span class="toc-num">01</span><span>认识 Lux 与核心架构</span></a>
+        <a href="#ch-02"><span class="toc-num">02</span><span>飞牛 fnOS 部署指南</span></a>
+        <a href="#ch-03"><span class="toc-num">03</span><span>初始化与服务器设置</span></a>
+
+        <div class="toc-group">媒体库与自动化</div>
+        <a href="#ch-04"><span class="toc-num">04</span><span>浏览、发现与日常观影</span></a>
+        <a href="#ch-05"><span class="toc-num">05</span><span>媒体库管理与 .strm</span></a>
+        <a href="#ch-06"><span class="toc-num">06</span><span>元数据刮削、NFO 与图片</span></a>
+        <a href="#ch-07"><span class="toc-num">07</span><span>云盘、订阅引擎与追更</span></a>
+
+        <div class="toc-group">播放、生态与运维</div>
+        <a href="#ch-08"><span class="toc-num">08</span><span>播放、302 直链与转码</span></a>
+        <a href="#ch-09"><span class="toc-num">09</span><span>Emby 客户端接入与迁移</span></a>
+        <a href="#ch-10"><span class="toc-num">10</span><span>插件生态与通知中心</span></a>
+        <a href="#ch-11"><span class="toc-num">11</span><span>用户权限、安全与排障</span></a>
+      </nav>
+    </aside>
+
+    <article class="article">
+      <section class="wiki-hero">
+        <span class="wiki-eyebrow">Lux 官方使用手册 · 飞牛 fnOS 实战版</span>
+        <h1>Lux 媒体服务器完整使用教程</h1>
+        <p>
+          本手册结合 <strong>飞牛 fnOS 真实生产部署（v1.0.2）</strong> 与 Lux 完整架构编写，涵盖 Docker Compose 安装、SQLite / PostgreSQL 双库选择、本地与 <code>.strm</code> 媒体库、元数据刮削、115 号池与自动化订阅、302 直链播放、Emby 客户端兼容、插件生态与多用户安全运维。全部实机截图均已完成公开分享级隐私脱敏，点击任意截图可放大浏览。
+        </p>
+        <div class="wiki-hero-stats">
+          <div class="wiki-stat">
+            <div class="wiki-stat-label">核心后端</div>
+            <div class="wiki-stat-val">Rust 模块化单体</div>
+            <div class="wiki-stat-sub">实测常驻 ~225–430 MB</div>
+          </div>
+          <div class="wiki-stat">
+            <div class="wiki-stat-label">数据库后端</div>
+            <div class="wiki-stat-val">SQLite / PG 16</div>
+            <div class="wiki-stat-sub">小库零配置 · 大库外置 PG</div>
+          </div>
+          <div class="wiki-stat">
+            <div class="wiki-stat-label">客户端兼容</div>
+            <div class="wiki-stat-val">原生 + Emby 兼容</div>
+            <div class="wiki-stat-sub">Lux 客户端 / VidHub / Infuse 等</div>
+          </div>
+          <div class="wiki-stat">
+            <div class="wiki-stat-label">默认端口</div>
+            <div class="wiki-stat-val">8097 / UDP 7359</div>
+            <div class="wiki-stat-sub">HTTP 服务 + 局域网自动发现</div>
+          </div>
+        </div>
+        <div class="wiki-hero-actions">
+          <button id="wiki-gallery-btn" class="wiki-pill" type="button">浏览全部实机截图 (17)</button>
+          <a class="wiki-pill" href="docs.html">查看精简版快速配置教程 →</a>
+        </div>
+      </section>
+
+      <div id="wiki-empty" class="wiki-empty" role="status">
+        没有找到匹配的章节，请尝试更换关键词（例如：<code>飞牛</code>、<code>115</code>、<code>302</code>、<code>PostgreSQL</code>、<code>Emby</code>、<code>弹幕</code>）。
+      </div>
+
+      <!-- CHAPTER 01 -->
+      <section class="wiki-chapter" id="ch-01">
+        <span class="wiki-chapter-tag">CHAPTER 01</span>
+        <h2>认识 Lux 与核心架构</h2>
+        <p>
+          <strong>Lux</strong> 是一款专为 NAS 与个人/家庭影音场景打造的现代化轻量级媒体服务器。服务端采用 Rust 编写，Web 端采用 React + TypeScript 打造，兼具极低资源占用、清爽原生界面、完善的 Emby 客户端协议兼容以及独立进程隔离的 <strong>Plugin Platform v2</strong> 插件体系。
+        </p>
+
+        <h3 id="ch-01-what">产品定位与核心优势</h3>
+        <div class="wiki-cards">
+          <div class="wiki-card">
+            <h4>极致轻快，专为 NAS 优化</h4>
+            <p>实机管理 7,400+ 电影与剧集条目时，Lux 主容器内存占用仅约 225–430 MB、空载 CPU 低于 0.1%，且内置容器内存压力感知（70% / 85% 自动降并发防 OOM）。</p>
+          </div>
+          <div class="wiki-card">
+            <h4><code>.strm</code> 原生直连与 302 体系</h4>
+            <p>严格遵循 <code>.strm</code> 0 档直连原则：绝不代理转发上游媒体字节、不在扫描或详情请求中触发外部拉流，结合 302 直链缓存与预热，兼顾极速起播与零带宽浪费。</p>
+          </div>
+          <div class="wiki-card">
+            <h4>强大插件与自动化工作流</h4>
+            <p>支持 TMDb / 豆瓣刮削、B站弹幕匹配、片头片尾检测、115 网盘号池与 STRM 管线、资源订阅追更、企业微信 / Webhook 通知以及 Emby 迁移助手。</p>
+          </div>
+          <div class="wiki-card">
+            <h4>完整 Emby 客户端生态兼容</h4>
+            <p>兼容带 <code>/emby</code> 与根路径双挂载，开箱接入 Lux 原生客户端以及 VidHub、Infuse、SenPlayer、Yamby、Hills、爆米花等主流第三方播放器。</p>
+          </div>
+        </div>
+
+        <h3 id="ch-01-ui">Web 端界面与控制台一览</h3>
+        <p>
+          登录 Lux Web 端后，左侧导航分为<strong>浏览区</strong>（首页、发现、收藏、历史、媒体库列表）与<strong>服务端管理区</strong>（控制台、媒体库管理、插件、资源订阅），顶部支持全局快捷搜索（<code>⌘K</code> / <code>Ctrl+K</code>）与浅色/深色主题切换。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 1-1：Lux 首页界面 — 包含顶部海报轮播、继续观看进度条、我的媒体库入口以及左侧全局导航与实时同步状态。">
+            <img src="assets/wiki/01-lux-home.jpg" alt="Lux Web 首页界面" width="1080" height="744" fetchpriority="high">
+          </button>
+          <figcaption><span>图 1-1：Lux Web 首页（顶部轮播、继续观看与我的媒体库）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <p>
+          点击左侧「<strong>控制台</strong>」进入管理员总览仪表盘，可实时查看媒体条目总数（电影/剧集明细）、当前活跃播放会话、宿主机 CPU/内存/存储占用以及服务器版本号与运行时长。顶部二级导航横向整合了仪表盘、云盘、订阅引擎、播放、通知、用户与权限、任务与日志、服务器设置与更新日志。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 1-2：Lux 控制台仪表盘 — 实时监控 7,448 条媒体数据、系统资源占用与当前正在播放会话。">
+            <img src="assets/wiki/02-admin-dashboard.jpg" alt="Lux 控制台仪表盘" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 1-2：控制台仪表盘（系统概览、资源监控与实时播放会话）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+      </section>
+
+      <!-- CHAPTER 02 -->
+      <section class="wiki-chapter" id="ch-02">
+        <span class="wiki-chapter-tag">CHAPTER 02</span>
+        <h2>飞牛 fnOS 部署指南</h2>
+        <p>
+          在飞牛 fnOS 上，推荐使用内置 <strong>Docker → Compose</strong> 通过 YAML 一键编排 Lux。根据媒体库规模，你可以选择<strong>内置 SQLite 轻量版</strong>（单容器零依赖，适合大多数个人用户）或<strong>外置 PostgreSQL 16 进阶版</strong>（更适合多用户高并发、万级以上媒体条目或深度自动化场景）。
+        </p>
+
+        <h3 id="ch-02-compose">Docker Compose 完整配置（飞牛实操）</h3>
+        <ol class="steps">
+          <li>
+            <strong>准备目录结构</strong>
+            在飞牛「文件管理」中新建 Compose 项目目录（例如 <code>/vol1/docker/lux</code>），并确认你的媒体根目录路径（如云盘 STRM 目录与本地影音目录）。
+          </li>
+          <li>
+            <strong>在飞牛 Docker → Compose 中新建项目</strong>
+            打开飞牛桌面 <strong>Docker</strong> 应用 → 左侧点击 <strong>Compose</strong> → 点击右上角「<strong>+ 新增项目</strong>」，项目名称填写 <code>lux</code>，路径选择刚创建的目录，粘贴下方任一 YAML 模板。
+          </li>
+          <li>
+            <strong>启动并放行端口</strong>
+            勾选「创建项目后立即启动」，等待镜像 <code>pdzhou/lux:latest</code> 拉取完成后，浏览器访问 <code>http://你的飞牛内网IP:8097</code> 进入首次引导。
+          </li>
+        </ol>
+
+        <div class="wiki-tabs" data-tab-group="compose">
+          <div class="wiki-tab-bar">
+            <div class="wiki-tab-btns" role="tablist" aria-label="Compose 模板切换">
+              <button class="wiki-tab-btn" type="button" role="tab" aria-selected="true" data-target="compose-pg">PostgreSQL 16 进阶版（实机同款）</button>
+              <button class="wiki-tab-btn" type="button" role="tab" aria-selected="false" data-target="compose-sqlite">SQLite 轻量单容器版（新手首选）</button>
+            </div>
+            <button class="copy" type="button" data-copy-group="compose">复制 YAML</button>
+          </div>
+          <div class="wiki-tab-panel active" id="compose-pg">
+<pre><code>services:
+  lux:
+    image: pdzhou/lux:latest
+    container_name: lux
+    restart: unless-stopped
+    user: "0:0"
+    environment:
+      - TZ=Asia/Shanghai
+      # 可选：限制容器内存并帮助 Rust/SQLite 更快归还闲置内存页
+      - LUX_MALLOC_ARENA_MAX=2
+      - LUX_JEMALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:4
+      # 若通过反代或外部域名访问，可显式声明局域网发现广告地址：
+      # - LUX_DISCOVERY_ADVERTISE_URL=https://lux.example.com
+    devices:
+      - /dev/dri:/dev/dri          # 挂载 Intel/AMD 核显，用于本地媒体硬件转码
+    ports:
+      - "8097:8097"                # Lux HTTP 主端口
+      - "7359:7359/udp"            # Emby 局域网客户端自动发现（可选）
+    volumes:
+      - ./config:/config:rw        # 配置、插件、日志与图片变体缓存（必须持久化）
+      - /你的存储卷/strm-media:/media:rw            # 云盘 STRM 媒体目录（建议与本地分离）
+      - /你的存储卷/local-media:/local-media:rw     # 本地实体影视目录（需 rw 以回写 NFO/图片）
+    mem_limit: 2g
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: lux-postgres
+    restart: unless-stopped
+    shm_size: 512mb
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+    environment:
+      POSTGRES_DB: lux
+      POSTGRES_USER: lux
+      POSTGRES_PASSWORD: "请替换为你自己的强密码"
+    volumes:
+      - ./postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lux -d lux"]
+      interval: 5s
+      timeout: 5s
+      retries: 10</code></pre>
+          </div>
+          <div class="wiki-tab-panel" id="compose-sqlite">
+<pre><code>services:
+  lux:
+    image: pdzhou/lux:latest
+    container_name: lux
+    restart: unless-stopped
+    user: "0:0"
+    environment:
+      - TZ=Asia/Shanghai
+      # SQLite WAL 写入模式：默认 full 最安全；机械盘 NAS 确认风险后可改为 normal 降 IO 延迟
+      - LUX_SQLITE_SYNCHRONOUS=full
+      - LUX_MALLOC_ARENA_MAX=2
+      - LUX_JEMALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000,narenas:4
+    devices:
+      - /dev/dri:/dev/dri          # 挂载核显设备用于硬件转码（无核显可删去此段）
+    ports:
+      - "8097:8097"
+      - "7359:7359/udp"
+    volumes:
+      - ./config:/config:rw        # 包含内置 SQLite 数据库 /config/lux.db、插件与日志
+      - /你的存储卷/media:/media:rw
+    mem_limit: 2g</code></pre>
+          </div>
+        </div>
+
+        <div class="callout warn">
+          <strong>关于 PostgreSQL 启动参数的小提醒：</strong>如果不需要启用 PostgreSQL 慢查询统计扩展，可直接省略上方 <code>shared_preload_libraries=pg_stat_statements</code> 及其前面的 <code>-c</code> 参数；请务必把 <code>POSTGRES_PASSWORD</code> 替换为高强度随机密码，切勿使用默认弱口令。
+        </div>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 2-1：飞牛 fnOS 中实际运行的 Lux Compose YAML — 挂载 /dev/dri 核显、8097 端口，以及 /config、/media（STRM）、/local-media（本地媒体）三个读写卷。">
+            <img src="assets/wiki/03-fnos-compose-yaml.jpg" alt="飞牛 fnOS Docker Compose YAML 详情" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 2-1：飞牛 Docker → Compose 项目详情中的真实 YAML 配置（已脱敏）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3 id="ch-02-mounts">目录挂载、硬解与内存限制说明</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>配置项</th>
+                <th>推荐值</th>
+                <th>作用与注意事项</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>./config:/config:rw</code></td>
+                <td>读写持久化</td>
+                <td>保存 <code>database.json</code>、内置 SQLite（如启用）、插件数据、凭据配置、按 UTC 滚动的日志文件与 <code>image-cache/v1/</code> 图片变体缓存。属于<strong>核心敏感目录</strong>，请做好权限保护与备份（图片缓存目录可不备份）。</td>
+              </tr>
+              <tr>
+                <td><code>/media</code> 与 <code>/local-media</code></td>
+                <td>读写 (<code>rw</code>)</td>
+                <td>强烈建议将<strong>云盘 STRM 目录</strong>与<strong>本地实体盘目录</strong>分开挂载，便于后续分别配置刮削、扫描频率与转码策略。因 NFO、海报、字幕与弹幕旁车需要回写，必须保持 <code>rw</code> 权限。</td>
+              </tr>
+              <tr>
+                <td><code>/dev/dri:/dev/dri</code></td>
+                <td>直通核显</td>
+                <td>飞牛 NAS（Intel N100/i3/i5 等）挂载后，Lux 服务端本地媒体 HLS 转码可自动调用 VAAPI/QSV 硬件加速，大幅降低 CPU 占用。</td>
+              </tr>
+              <tr>
+                <td><code>mem_limit: 2g</code></td>
+                <td>推荐保留上限</td>
+                <td>Lux 扫描常驻目标在 750 MB 以下；显式设置 cgroup 上限可让 Lux 准确感知内存压力（70% 降半并发、85% 降单 worker），避免扫描高峰撑爆 NAS 宿主机内存。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 2-2：飞牛 fnOS 中 Lux + PostgreSQL 双容器稳定运行状态 — lux 仅占 225 MB 内存 / 0.04% CPU，lux-postgres 占 652 MB / 0.00% CPU。">
+            <img src="assets/wiki/04-fnos-containers.jpg" alt="飞牛 fnOS 容器运行资源状态" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 2-2：飞牛项目容器实时监控（lux 225 MB · lux-postgres 652 MB，空载 CPU 近乎 0%）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3 id="ch-02-upgrade">镜像更新与容器维护</h3>
+        <p>
+          在飞牛 fnOS 中升级 Lux 非常简单：进入 <strong>Docker → Compose → lux</strong>，点击右侧菜单选择「<strong>构建 / 更新镜像并重启</strong>」（或在 SSH 中执行 <code>docker compose pull &amp;&amp; docker compose up -d</code>）。注意：修改 Compose 环境变量或内存上限后，需要重建容器（<code>--force-recreate</code>）才能生效，单纯重启旧容器不会加载新配置。
+        </p>
+      </section>
+
+      <!-- CHAPTER 03 -->
+      <section class="wiki-chapter" id="ch-03">
+        <span class="wiki-chapter-tag">CHAPTER 03</span>
+        <h2>首次初始化与服务器设置</h2>
+
+        <h3 id="ch-03-setup">首次引导与数据库选择</h3>
+        <p>首次启动容器并打开 <code>http://NAS_IP:8097</code> 后，Lux 会进入初始化引导流程：</p>
+        <ol class="steps">
+          <li>
+            <strong>选择数据库后端（关键决策）</strong>
+            选择 <strong>SQLite</strong>（默认零配置，数据存于 <code>/config/lux.db</code>）或 <strong>PostgreSQL</strong>（填写主机名 <code>postgres</code>、端口 <code>5432</code>、库名、用户名、密码并测试连接）。选择 PostgreSQL 后点击「重启 Lux」，服务会在容器内平滑重启并自动完成建表迁移。
+          </li>
+          <li>
+            <strong>创建首位管理员账号</strong>
+            设置管理员用户名、显示名称与强密码（密码使用 <code>Argon2id</code> 哈希加密保存），自定义服务器显示名称。
+          </li>
+        </ol>
+
+        <div class="callout danger">
+          <strong>重要限制：数据库后端不可在线互转。</strong>SQLite 与 PostgreSQL 只能在<strong>首次初始化前</strong>选定，已初始化的实例不支持在线切换，也不会自动将已有 SQLite 数据迁移到 PostgreSQL。同时切勿将未初始化的 setup 引导页直接暴露到公网。
+        </div>
+
+        <h3 id="ch-03-settings">服务器设置全景（控制台 → 服务器设置）</h3>
+        <p>完成初始化后，进入「<strong>控制台 → 服务器设置</strong>」，建议优先检查并配置以下五个核心模块：</p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 3-1：服务器设置 — 统一管理分权 API 令牌（支持显示、复制、编辑、轮换、撤销）与播放行为参数。">
+            <img src="assets/wiki/05-admin-settings.jpg" alt="Lux 服务器设置页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 3-1：控制台 → 服务器设置（API 令牌最小权限管理与播放行为配置）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <ul>
+          <li><strong>API 令牌（最小权限原则）</strong>：统一管理 Lux、Emby 外部工具、企业微信回调与分享转存密钥。请务必<strong>按用途拆分令牌</strong>，仅勾选所需最小权限——拥有「服务器管理」权限的令牌等同管理员权限，切勿直接用于公开回调 URL 或聊天记录。支持一键轮换与撤销。</li>
+          <li><strong>播放行为</strong>：设置「继续观看最小进度」（默认 <code>2</code> 分钟，低于此时长不会出现在首页继续观看）、是否显示媒体库「待确认」角标，以及是否强制普通用户按管理员定义的媒体库顺序浏览。</li>
+          <li><strong>登录页背景</strong>：支持「固定海报墙」、「媒体库最新添加」或已安装的登录背景插件。若选择媒体库或插件来源，背景图会在未登录界面展示，请确认内容适合公开访问。</li>
+          <li><strong>网络代理设置（全站唯一代理）</strong>：支持 <code>HTTP / HTTPS / SOCKS4 / SOCKS5 / SOCKS5H</code>（如 <code>http://192.168.1.2:7890</code>）。配置后，<strong>刮削、订阅、通知与网盘插件将自动同步复用</strong>，并可点击「检测延迟与出口」实测出口 IP、归属地及各上游连通耗时。</li>
+          <li><strong>站点公网访问地址 &amp; 高级扩展设置</strong>：填写你的 HTTPS 反代域名（如 <code>https://lux.example.com</code>），用于生成企业微信回调与分享转存外链；折叠面板「高级扩展设置」中可选配置独立的 TMDB API Key 覆盖（留空则自动复用内置 TMDB 插件密钥与缓存）。</li>
+        </ul>
+      </section>
+
+      <!-- CHAPTER 04 -->
+      <section class="wiki-chapter" id="ch-04">
+        <span class="wiki-chapter-tag">CHAPTER 04</span>
+        <h2>浏览、发现与日常观影</h2>
+        <p>对于普通家庭成员与观影用户，Lux 提供了媲美商业流媒体平台的 Web 浏览与追剧体验：</p>
+        <ul>
+          <li><strong>全局搜索（<code>⌘K</code>）</strong>：在左侧搜索框输入片名、原名、剧集或演职员姓名即可秒级检索，支持拼音与模糊匹配。</li>
+          <li><strong>发现页与热播榜单</strong>：聚合全网热播、国内热播榜等电影/剧集排行榜，支持按「全部 / 电影 / 剧集」筛选与手动刷新榜单，看到想看的新片可直接点击「<strong>+ 订阅追更</strong>」进入自动化入库流程，已订阅片目会直接显示「已订阅」角标。</li>
+          <li><strong>收藏与观影历史</strong>：所有观看进度、已看标记与收藏状态均与 Lux 原生客户端及 Emby 客户端双向实时同步。</li>
+        </ul>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 4-1：发现页 — 展示本周热门 TOP 1、全网热播与国内热播榜，支持一键发起订阅追更。">
+            <img src="assets/wiki/06-lux-discover.jpg" alt="Lux 发现与热播榜单页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 4-1：发现页（全网热播榜单与一键订阅追更入口）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>媒体详情页解读</h3>
+        <p>
+          点开任意电影或单集剧集，详情页会清晰呈现画质与编码徽标（如 <code>4K UHD</code>、<code>HEVC</code>、<code>SDR/HDR</code>、<code>E-AC3</code>）、播放控制栏（继续播放、收藏、标记已看、<strong>匹配弹幕</strong>）、详细媒体规格（视频轨、音轨数量、字幕与语言、<strong>存储与来源类型如 STRM 直连及码率</strong>）以及数据来源标识（如「来自本地 NFO」）。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 4-2：媒体详情页 — 展示编码徽标、继续播放/弹幕匹配按钮、3 条轨道媒体规格、STRM 直连来源及本地 NFO 信息。">
+            <img src="assets/wiki/07-lux-detail.jpg" alt="Lux 媒体详情页" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 4-2：媒体详情页（规格徽标、轨道信息、STRM 直连状态与弹幕匹配入口）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+      </section>
+
+      <!-- CHAPTER 05 -->
+      <section class="wiki-chapter" id="ch-05">
+        <span class="wiki-chapter-tag">CHAPTER 05</span>
+        <h2>媒体库管理与 .strm 规则</h2>
+        <p>
+          点击左侧「<strong>媒体库管理</strong>」即可新建、排序、编辑或触发全库扫描。你可以按照内容类型（电影、电视剧、混合内容、家庭视频）将媒体按题材拆分为多个独立媒体库，例如：<code>每日更新（混合）</code>、<code>华语电影</code>、<code>外语电影</code>、<code>动漫电影</code>、<code>国产剧</code>、<code>欧美剧</code>、<code>日韩剧</code>、<code>动漫</code>、<code>综艺与纪录片</code>。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 5-1：媒体库管理 — 展示多分类媒体库自动生成的拼图封面、内容类型与容器内路径映射，支持一键新增与全局扫描。">
+            <img src="assets/wiki/08-admin-libraries.jpg" alt="Lux 媒体库管理界面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 5-1：媒体库管理总览（自动封面生成、分类路径与全局扫描入口）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>推荐的容器内目录组织规范</h3>
+        <div class="code">
+          <button class="copy" type="button" data-copy="wiki-tree">复制</button>
+<pre id="wiki-tree"><code>/media/strm/video/
+├── 每日更新/                    # 混合内容库（电影 + 剧集混放）
+├── movie/
+│   ├── 华语电影/
+│   │   └── 电影名 (2024)/
+│   │       ├── 电影名 (2024) - 2160p.strm
+│   │       ├── movie.nfo
+│   │       └── poster.jpg / fanart.jpg
+│   ├── 外语电影/
+│   └── 动漫电影/
+└── tv/
+    ├── 国产剧/
+    │   └── 剧集名 (2024)/
+    │       ├── tvshow.nfo
+    │       └── Season 01/
+    │           ├── 剧集名 - S01E01.strm
+    │           └── 剧集名 - S01E01.nfo
+    ├── 欧美剧/
+    └── 日韩剧/
+
+/local-media/                    # 本地实体硬盘影音（支持服务端硬件转码 HLS）
+├── 电影/
+└── 剧集/</code></pre>
+        </div>
+
+        <h3>.strm 文件核心机制与边界</h3>
+        <ul>
+          <li><strong>读取规则</strong>：Lux 读取 <code>.strm</code> 文件的<strong>首个非空行</strong>（自动去除 UTF-8 BOM 与首尾空白），并按词法区分 HTTP(S) URL、本地路径或其他协议目标。</li>
+          <li><strong>零扫描扰动</strong>：在媒体库扫描和 <code>PlaybackInfo</code> 请求阶段，Lux <strong>绝不主动拉取或探测远程 STRM 链接</strong>，避免触发网盘风控或拖慢浏览速度。</li>
+          <li><strong>0 档直连红线</strong>：<code>.strm</code> 媒体永远走 Direct 直连（或 302/307 跳转至最终直链），Lux 绝不中转代理上游视频字节，也不会对 <code>.strm</code> 启动服务端 FFmpeg 转码，彻底杜绝 NAS 带宽与 CPU 浪费。</li>
+          <li><strong>本地路径安全边界</strong>：若 <code>.strm</code> 内填写的是本机文件路径，Lux 会严格做 <code>canonicalize</code> 校验，只允许指向存在且可读的普通文件，禁止指向目录或链式套娃 <code>.strm</code>。</li>
+        </ul>
+      </section>
+
+      <!-- CHAPTER 06 -->
+      <section class="wiki-chapter" id="ch-06">
+        <span class="wiki-chapter-tag">CHAPTER 06</span>
+        <h2>元数据刮削、NFO 与图片管理</h2>
+        <p>
+          在「<strong>媒体库管理 → 顶部切换至「高级」</strong>」中，可以为所有未单独覆盖的媒体库设定<strong>全局默认策略</strong>（遵循「继承优先」原则：新建媒体库自动沿用全局规则，已有单库自定义覆盖不会被冲掉）。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 6-1：媒体库全局策略 — 配置元数据与图片语言、分级认证地区、仅补全刮削模式、刮削器与图像抓取开关。">
+            <img src="assets/wiki/09-admin-libraries-policy.jpg" alt="Lux 全局元数据与图片抓取策略" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 6-1：媒体库管理 → 高级（全局元数据默认值、刮削模式与图像抓取策略）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>关键策略配置建议</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>设置项</th>
+                <th>推荐配置</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>元数据语言 / 图片语言 / 认证地区</td>
+                <td>简体中文 / 简体中文 / 中国大陆</td>
+                <td>优先拉取中文简介、中文标题海报与对应分级信息，缺失时按刮削器规则优雅回退。</td>
+              </tr>
+              <tr>
+                <td>元数据刮削模式</td>
+                <td><span class="wiki-badge green">仅补全</span>（日常推荐）</td>
+                <td>「仅补全」只写入缺失的 NFO 与图片，保护你已整理好的本地刮削成果；「完整刮削」会替换已有图片，但<strong>已被锁定的 NFO 字段永远不会被覆盖</strong>。</td>
+              </tr>
+              <tr>
+                <td>刮削器插件</td>
+                <td>TMDb 元数据插件 / 豆瓣元数据插件</td>
+                <td>TMDb 覆盖最全（需在插件配置或网络代理下访问）；国产剧/综艺/纪录片可补充安装并配置豆瓣元数据插件。</td>
+              </tr>
+              <tr>
+                <td>额外保存元数据到 metadata</td>
+                <td>按需开启</td>
+                <td>开启后会在配置卷中额外镜像保存一份 NFO 与图片；一般挂载了读写媒体目录时保持关闭即可。</td>
+              </tr>
+              <tr>
+                <td>图像抓取类型</td>
+                <td>背景图 / 艺术图 / 横幅 / 徽标 / 光盘 / 壁纸</td>
+                <td>按客户端需要勾选，例如 Infuse / VidHub / Lux 详情页非常依赖背景图与透明徽标（Logo）。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout tip">
+          <strong>按显示尺寸提供图片变体（大幅提速移动端加载）：</strong>开启「按显示尺寸提供图片」后，Lux 会根据客户端请求的分辨率按需派生压缩变体并缓存在 <code>/config/image-cache/v1/</code>，绝不改写 <code>/media</code> 中的原始高清图。该缓存目录可随时安全删除重建，备份 <code>/config</code> 时可排除以节省空间。
+        </div>
+      </section>
+
+      <!-- CHAPTER 07 -->
+      <section class="wiki-chapter" id="ch-07">
+        <span class="wiki-chapter-tag">CHAPTER 07</span>
+        <h2>云盘、订阅引擎与自动化追更</h2>
+        <p>
+          Lux 将<strong>网盘存储管线</strong>、<strong>多源搜片引擎</strong>与<strong>追更订阅看板</strong>原生打通，让你无需在多个外部工具间来回跳转，即可在统一控制台内完成「发现 → 搜源 → 转存/下载 → 识别整理 → 生成 STRM → 媒体库秒级入库」的全自动闭环。
+        </p>
+
+        <h3>1. 云盘与管线（控制台 → 云盘）</h3>
+        <p>「云盘与管线」整合了 <strong>115 号池、网盘驱动、文件管理、STRM 生成、识别整理、上传监控与下载器</strong>七大子模块：</p>
+        <ul>
+          <li><strong>115 多端槽位号池</strong>：支持管理员主账号同时绑定多个客户端槽位（如微信小程序、支付宝小程序、TV、Android、115 Android），通过「扫码加端」与「管理凭据」安全维护 Cookie，并支持「一键全签到」与容量刷新。</li>
+          <li><strong>访客转存号池与大号转小号策略</strong>：多人共享时可添加独立转存小号并绑定专属/公共池，开启「大号转小号播放」后，访客观看自动秒传至小号目录播放，保护主号安全与风控配额；系统自动校验 VIP 状态，免费/过期账号会被门禁自动拦截。</li>
+          <li><strong>STRM 生成与识别整理</strong>：一键监控云盘目录变动、自动按 TMDB 识别重命名并输出标准 <code>.strm</code> 文件到 <code>/media/strm</code> 目录。</li>
+        </ul>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 7-1：云盘与管线 — 管理 115 主账号多端槽位、访客转存号池、VIP 门禁、大号转小号策略及 STRM 管线。">
+            <img src="assets/wiki/10-admin-cloud.jpg" alt="Lux 云盘与管线页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 7-1：控制台 → 云盘（115 多端号池、访客转存池与大号转小号策略）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>2. 订阅引擎（控制台 → 订阅引擎）</h3>
+        <p>「订阅引擎」统一管理搜片资源源、候选池、追更策略规则、<strong>HexPool 协作秒传池</strong>与虚拟目录：</p>
+        <ul>
+          <li><strong>拖拽调整搜片优先级</strong>：支持接入 Telegram 频道网盘源、HexPool 协作池、115 影视库源、公开动漫 BT 源（如蜜柑计划）以及 PT 站点，上下拖动即可即时保存自动订阅与主动搜索的默认优先级。</li>
+          <li><strong>保活签到与体检</strong>：内置定时自动签到与 PT 保活机制，随时可点击「体检」检测各资源源连通性与健康度。</li>
+        </ul>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 7-2：订阅引擎 — 统一编排 Telegram 频道源、HexPool 协作池、网盘影视源、动漫与 PT 站优先级及自动签到体检。">
+            <img src="assets/wiki/11-admin-sources.jpg" alt="Lux 订阅引擎页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 7-2：控制台 → 订阅引擎（多资源源优先级排序、HexPool 协作与保活签到）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>3. 资源订阅与追更看板（左侧 → 资源订阅）</h3>
+        <p>
+          进入左侧「<strong>资源订阅</strong>」可全局掌控所有正在追更的影视项目，支持按「追更中 / 等待洗版 / 有缺口 / 已收齐 / 求片」一键过滤，切换「更新日历」查看每日预计更新集数，卡片角标直观提示缺失集数、今日新集与预计触发时间。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 7-3：资源订阅看板 — 一览入库进度、追更状态、缺集提示、今日更新与洗版管理。">
+            <img src="assets/wiki/12-admin-discover-subs.jpg" alt="Lux 资源订阅追更看板" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 7-3：资源订阅看板（追更列表、缺集追踪与更新日历）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+      </section>
+
+      <!-- CHAPTER 08 -->
+      <section class="wiki-chapter" id="ch-08">
+        <span class="wiki-chapter-tag">CHAPTER 08</span>
+        <h2>播放架构、302 直链与硬件转码</h2>
+        <p>
+          Lux 在播放层将<strong>云盘 .strm 直链播放</strong>与<strong>本地媒体转码播放</strong>做了清晰的架构隔离，确保不同来源都能获得最低延迟与最佳画质。
+        </p>
+
+        <h3>1. 播放与 302 直链管理（控制台 → 播放）</h3>
+        <p>进入「<strong>控制台 → 播放</strong>」，可管理 <strong>302 直链缓存、片头片尾标记、播放审计与 302 动态风控</strong>：</p>
+        <ul>
+          <li><strong>直链缓存与详情页预热</strong>：开启「详情页预热」（例如 800ms 触发）与默认 TTL 缓存（如 1800s）后，用户点进详情页即提前解析直链，按下播放近乎秒开；支持按片名/客户端搜索或一键失效单条/全部缓存。</li>
+          <li><strong>片头片尾跳过</strong>：配合「片头片尾检测」插件与定时任务生成 <code>IntroStart / IntroEnd / CreditsStart</code> 标记，自动映射为标准章节信息供 Web 端、Lux 客户端与 Emby 客户端一键跳过。</li>
+          <li><strong>多 IP 动态风控与播放审计</strong>：实时追踪每个账号的客户端 UA、起播时间与并发 IP，防止账号外泄或滥用触发网盘限流。</li>
+        </ul>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 8-1：播放与直链 — 监控活跃 302 直链缓存、网关状态、详情页预热、TTL 与客户端 UA 记录。">
+            <img src="assets/wiki/13-admin-playback.jpg" alt="Lux 播放与直链管理页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 8-1：控制台 → 播放（302 直链缓存、详情页预热、片头片尾与播放审计）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>2. Web 端 0–4 档分层播放与本地硬件转码</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>播放档位</th>
+                <th>适用场景</th>
+                <th>传输与解码方式</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="wiki-badge green">Tier 0 · 直放</span></td>
+                <td>所有 <code>.strm</code> 源 &amp; 浏览器原生支持的本地媒体</td>
+                <td>原生 Range 直放 / 302 直连最终 URL；不消耗服务端 FFmpeg 与转码 CPU。</td>
+              </tr>
+              <tr>
+                <td><span class="wiki-badge blue">Tier 1–4 · 服务端 HLS</span></td>
+                <td>仅限<strong>本地实体媒体</strong>（容器或编解码不兼容时）</td>
+                <td>按需创建有界 fMP4/CMAF HLS 临时会话（优先 Remux 封装，其次调用 <code>/dev/dri</code> 硬件转码，最后软件回退），受并发配额、心跳回收与低磁盘保护约束，停播自动清理临时分片。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>3. 字幕与弹幕机制</h3>
+        <ul>
+          <li><strong>外挂与内嵌字幕</strong>：自动扫描同目录外挂字幕并识别语言 / <code>default</code> / <code>forced</code> 标记；本地媒体内嵌 SRT/ASS/SSA 支持按需无转码抽取交付 Web 渲染，不烧录、不写回原文件。</li>
+          <li><strong>B站弹幕 XML 旁车</strong>：通过「弹幕匹配」插件自动或手动匹配同名弹幕 XML 旁车，并通过 <code>/api/danmu/{itemId}</code> 兼容接口提供给 Web 端与支持弹幕的客户端。</li>
+        </ul>
+      </section>
+
+      <!-- CHAPTER 09 -->
+      <section class="wiki-chapter" id="ch-09">
+        <span class="wiki-chapter-tag">CHAPTER 09</span>
+        <h2>Emby 生态客户端接入与迁移</h2>
+        <p>
+          Lux 实现了完整的 Emby 协议兼容层（同时支持根路径与 <code>/emby</code> 前缀，HTTP 头大小写不敏感），你可以直接使用 <a href="./#client">Lux 原生客户端</a> 或熟悉的第三方播放器连接 Lux。
+        </p>
+
+        <h3>客户端添加服务器参数</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>连接字段</th>
+                <th>局域网直连示例</th>
+                <th>公网 HTTPS 反代示例</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>服务器地址</td>
+                <td><code>http://192.168.1.100</code></td>
+                <td><code>https://lux.example.com</code></td>
+              </tr>
+              <tr>
+                <td>端口</td>
+                <td><code>8097</code></td>
+                <td><code>443</code>（或反代自定义 HTTPS 端口）</td>
+              </tr>
+              <tr>
+                <td>用户名 / 密码</td>
+                <td colspan="2">填写你在 Lux 中创建的任意用户账号与密码（支持普通用户与管理员）</td>
+              </tr>
+              <tr>
+                <td>局域网自动发现</td>
+                <td colspan="2">Compose 映射 <code>7359:7359/udp</code> 后，同局域网客户端可自动发现服务器（反代环境建议设置 <code>LUX_DISCOVERY_ADVERTISE_URL</code>）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>主流第三方客户端适配要点</h3>
+        <div class="wiki-cards">
+          <div class="wiki-card">
+            <h4>Infuse / VidHub / SenPlayer</h4>
+            <p>选择「添加 Emby 服务器」即可接入，完整支持首页继续观看、媒体库分类、剧集分季、302 直链起播、进度双向同步与收藏。</p>
+          </div>
+          <div class="wiki-card">
+            <h4>Yamby / Hills / 爆米花</h4>
+            <p>兼容演职员 Actor 署名、Backdrop 背景图标签、大小写查询参数及管理员端远程刷新元数据、识别（RemoteSearch）与定时任务触发。</p>
+          </div>
+          <div class="wiki-card">
+            <h4>从旧 Emby 服务器迁移</h4>
+            <p>在「插件库」安装 <strong>Emby 迁移助手</strong>，即可将原 Emby 实例的用户资料、观影状态、播放位置、播放次数、最近观看时间与收藏一键导入 Lux（仅支持 Emby → Lux 单向迁移）。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- CHAPTER 10 -->
+      <section class="wiki-chapter" id="ch-10">
+        <span class="wiki-chapter-tag">CHAPTER 10</span>
+        <h2>插件生态与通知中心</h2>
+
+        <h3>1. 插件库（Plugin Platform v2）</h3>
+        <p>
+          Lux 的插件运行在独立受监管的子进程中，第三方凭据统一保存在受保护的插件配置中，绝不硬编码进核心代码、API 响应或日志。点击左侧「<strong>插件</strong>」可浏览官方插件商店（涵盖 <strong>刮削与媒体、网盘存储、资源源、下载器、通知与工具</strong> 5 大分类），也支持上传本地扩展包或管理自定义商店来源；如需编写自定义插件，请参考 <a href="plugin-dev.html">插件开发指南</a>。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 10-1：插件库 — 按刮削与媒体、网盘存储、资源源、下载器、通知与工具分类管理，支持一键安装、配置与检查更新。">
+            <img src="assets/wiki/14-admin-plugins.jpg" alt="Lux 插件库商店界面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 10-1：插件库（插件商店分类浏览、已安装管理与一键配置入口）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <div class="callout">
+          <strong>新手必装插件清单推荐：</strong>
+          基础影音必备：<code>TMDb 元数据插件</code>、<code>豆瓣元数据插件</code>、<code>弹幕匹配</code>、<code>片头片尾检测</code>；
+          云盘追更进阶：<code>115 网盘驱动</code>、对应资源源插件、<code>企业微信应用通知 / Webhook 通知器</code>；
+          老玩家迁移：<code>Emby 迁移助手</code>。
+        </div>
+
+        <h3>2. 通知中心（控制台 → 通知）</h3>
+        <p>
+          安装对应通知器插件后，进入「<strong>控制台 → 通知</strong>」点击「<strong>+ 新建通知</strong>」，可为不同通道精细勾选订阅事件，例如：<em>媒体新增、媒体移除、后台任务失败、网盘账号与风控、网盘整理、STRM 生成</em>等。配置完成后点击「<strong>测试</strong>」即可即时验证推送连通性，并在「投递记录」中追溯历史发送结果。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 10-2：通知中心 — 管理企业微信应用、Webhook 等多个通知目标，支持按事件类型细粒度订阅与一键测试。">
+            <img src="assets/wiki/15-admin-notifications.jpg" alt="Lux 通知中心页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 10-2：控制台 → 通知（多渠道事件订阅、一键开关与连通测试）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+      </section>
+
+      <!-- CHAPTER 11 -->
+      <section class="wiki-chapter" id="ch-11">
+        <span class="wiki-chapter-tag">CHAPTER 11</span>
+        <h2>用户权限、安全加固与运维排障</h2>
+
+        <h3>1. 多用户管理与访问控制（控制台 → 用户与权限）</h3>
+        <p>Lux 拥有极为完善的多用户与权限治理体系，支持<strong>用户列表、待审批、邀请、用户组、回收站与策略与安全</strong>六大视图：</p>
+        <ul>
+          <li><strong>灵活建号方式</strong>：支持管理员手动「+ 创建用户」、生成一次性「邀请成员」链接；公开注册默认关闭（需显式开启并配合邮箱验证 + 管理员审批）。</li>
+          <li><strong>细粒度权限与配额</strong>：可为每个用户或用户组独立分配可见媒体库 ACL、角色（管理员/普通用户）、<strong>是否允许远程访问</strong>、<strong>是否允许下载</strong>、账号有效期（永不过期或到期自动停用）以及并发 IP 限额（例如默认 <code>2 IP</code>）。</li>
+          <li><strong>策略与安全</strong>：支持配置全局及用户级 IP/CIDR 访问控制规则，反代环境下只信任显式配置的受信任代理网段，绝不盲信伪造的 <code>X-Forwarded-For</code> 头。</li>
+        </ul>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 11-1：用户与权限 — 统一管理所有账号角色、远程访问开关、2 IP 限额、有效期状态与待审批/邀请流程。">
+            <img src="assets/wiki/16-admin-users.jpg" alt="Lux 用户与权限管理页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 11-1：控制台 → 用户与权限（用户概览、角色与 IP 限额、到期筛选与审批流）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <h3>2. 定时任务与系统日志（控制台 → 任务与日志）</h3>
+        <p>
+          所有系统内置任务（<strong>全量校验媒体库、元数据刮削、自动生成媒体库封面、片头片尾检测</strong>）与插件注册任务（如<strong>弹幕匹配</strong>）均集中在「<strong>控制台 → 任务与日志</strong>」统一排程。你可以为单个或多个媒体库配置独立的 Cron 执行计划、随时点击「立即执行」，或在「运行记录」与「日志」中排查失败原因。
+        </p>
+
+        <figure class="wiki-shot">
+          <button class="wiki-shot-btn" type="button" data-caption="图 11-2：任务与日志 — 统一编排系统与插件定时任务，查看运行记录与按 UTC 日期下载系统日志。">
+            <img src="assets/wiki/17-admin-jobs.jpg" alt="Lux 任务与日志页面" width="1080" height="744" loading="lazy">
+          </button>
+          <figcaption><span>图 11-2：控制台 → 任务与日志（已注册任务、定时计划与日志导出入口）</span><span class="zoom-hint">点击放大</span></figcaption>
+        </figure>
+
+        <div class="callout warn">
+          <strong>安全加固与日志脱敏清单：</strong><br>
+          1) <strong>公网访问必须走 HTTPS 反向代理或 Tailscale</strong>（反代模板见 <a href="docs.html#remote">配置教程 · 远程访问</a>），不要直接把 HTTP 8097 端口裸奔暴露到公网；<br>
+          2) <strong>严密保护宿主机 <code>./config</code> 目录</strong>（内含数据库、API 密钥与网盘凭据）；<br>
+          3) 下载的 UTC 系统日志或 <code>docker compose logs</code> 仅用于排障，切勿直接将整份日志、<code>/config</code> 目录或数据库文件公开发布到论坛或群聊。
+        </div>
+
+        <h3>3. 常见排障命令与高频 FAQ</h3>
+        <div class="code">
+          <button class="copy" type="button" data-copy="wiki-ops">复制</button>
+<pre id="wiki-ops"><code># 1. 查看最近 1 小时容器运行日志
+docker compose logs --no-color --timestamps --since 1h lux
+
+# 2. 诊断第三方 Emby 客户端（Infuse/VidHub 等）是否命中图片变体缓存（已自动脱敏）
+docker compose logs --no-color --since 1h lux 2&gt;&amp;1 | grep emby_image_diag
+
+# 3. 检查容器内存上限与分配器回收参数是否生效
+docker exec lux sh -c 'cat /sys/fs/cgroup/memory.max; printf "%s\n%s\n" "$MALLOC_ARENA_MAX" "$_RJEM_MALLOC_CONF"'</code></pre>
+        </div>
+
+        <section class="wiki-faq" aria-label="高频常见问题">
+          <details open>
+            <summary>Q1：升级 Lux 镜像后，打开旧标签页提示「页面加载失败 / 页面资源可能已更新」怎么办？</summary>
+            <div class="faq-body">
+              <p>这是新版本前端静态资源哈希更新后的正常提示，直接点击页面上的「重新加载」按钮（或按 <code>Cmd+R</code> / <code>F5</code> 强刷）即可加载最新版界面，不影响服务端运行。</p>
+            </div>
+          </details>
+          <details>
+            <summary>Q2：为什么 .strm 影片在 Web 端无法强制转码，或者某些特殊编码提示不支持？</summary>
+            <div class="faq-body">
+              <p>这是 Lux 的架构级保护策略：<code>.strm</code> 始终坚持 Tier 0 直连，绝不在服务端拉流转发或启动 FFmpeg 转码，避免 NAS 跑满带宽和 CPU。遇到浏览器不支持的编码（如部分 HEVC / 杜比视界 MKV），建议在详情页点击「外部播放」或使用 Lux 客户端、Infuse、VidHub、SenPlayer 等原生客户端直连硬解播放。</p>
+            </div>
+          </details>
+          <details>
+            <summary>Q3：我已经用 SQLite 建好了库，后面想换成 PostgreSQL 可以直接切换吗？</summary>
+            <div class="faq-body">
+              <p>不支持在线切换。数据库后端必须在首次初始化前选定；如果未来决定改用 PostgreSQL，需要新建干净的 <code>/config</code> 目录重新初始化并重新扫描媒体库（因 NFO 与图片已保存在媒体目录中，重新入库速度非常快）。</p>
+            </div>
+          </details>
+          <details>
+            <summary>Q4：飞牛上开启了反向代理后，怎么确保 IP 限制与远程访问判断准确？</summary>
+            <div class="faq-body">
+              <p>在反代配置中正确传递 <code>X-Forwarded-For</code>、<code>X-Forwarded-Proto</code> 及 WebSocket 升级头（<code>Upgrade</code> / <code>Connection</code>，用于「实时同步 · 在线」长连接），并在 Lux 的可信代理 CIDR 中仅配置你的反代服务器 IP/网段；同时在「服务器设置 → 站点公网访问地址」填写最终 HTTPS 域名。</p>
+            </div>
+          </details>
+          <details>
+            <summary>Q5：刮削海外电影 / TMDB 超时或者下载插件很慢怎么办？</summary>
+            <div class="faq-body">
+              <p>前往「控制台 → 服务器设置 → 网络代理设置」填写局域网代理地址（支持 HTTP / SOCKS5），点击「检测延迟与出口」确认 TMDB / GitHub 等上游连通后保存。全站刮削、订阅、通知与插件均会自动复用该代理，无需在每个插件里重复填写。</p>
+            </div>
+          </details>
+        </section>
+      </section>
+    </article>
+  </div>
+
+  <footer class="foot">
+    <span>© Lux</span>
+    <a href="./">返回首页</a>
+    <a href="docs.html">配置教程</a>
+    <a href="plugin-dev.html">插件开发</a>
+    <a href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
+  </footer>
+
+  <dialog id="wiki-lightbox" class="wiki-lightbox" closedby="any" aria-label="图片大图预览">
+    <div class="wiki-lb-wrap">
+      <div class="wiki-lb-bar">
+        <span id="wiki-lb-count" class="wiki-lb-count">1 / 17</span>
+        <div class="wiki-lb-actions">
+          <button id="wiki-lb-prev" class="wiki-lb-btn" type="button" aria-label="上一张">← 上一张</button>
+          <button id="wiki-lb-next" class="wiki-lb-btn" type="button" aria-label="下一张">下一张 →</button>
+          <button id="wiki-lb-close" class="wiki-lb-btn" type="button" autofocus aria-label="关闭大图预览">关闭 (Esc)</button>
+        </div>
+      </div>
+      <div class="wiki-lb-stage">
+        <img id="wiki-lb-img" src="" alt="">
+      </div>
+      <div id="wiki-lb-cap" class="wiki-lb-cap"></div>
+    </div>
+  </dialog>
+
+  <script src="main.js" defer></script>
+</body>
+</html>
