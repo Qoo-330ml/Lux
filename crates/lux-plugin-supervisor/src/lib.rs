@@ -485,8 +485,19 @@ fn parse_error_response(status: reqwest::StatusCode, body: &[u8]) -> UdsRpcError
     }
 }
 
-/// Polls `GET /v1/health` until the plugin reports ready, the child exits early, or `deadline`
-/// expires.
+/// Returns whether a `/v1/health` status means the plugin process is up and serving.
+///
+/// `degraded` is a running state (for example "awaiting configuration"): the plugin still serves
+/// its RPC and UI surfaces, and its own workbench is often where that configuration happens, so it
+/// must not fail startup. Only `error` or unknown statuses keep the plugin from becoming ready.
+fn is_ready_health_status(status: &str) -> bool {
+    status.is_empty()
+        || status.eq_ignore_ascii_case("ok")
+        || status.eq_ignore_ascii_case("degraded")
+}
+
+/// Polls `GET /v1/health` until the plugin reports ready (`ok` or `degraded`), the child exits
+/// early, or `deadline` expires.
 pub async fn wait_until_healthy<F>(
     client: &UdsRpcClient,
     deadline: Duration,
@@ -510,7 +521,7 @@ where
         let remaining = deadline.saturating_sub(elapsed);
         let probe_timeout = remaining.min(Duration::from_secs(1));
         match client.health(probe_timeout).await {
-            Ok(health) if health.status.is_empty() || health.status.eq_ignore_ascii_case("ok") => {
+            Ok(health) if is_ready_health_status(&health.status) => {
                 return Ok(health);
             }
             Ok(other) => {
@@ -847,6 +858,57 @@ mod tests {
                 }))
             })
         }
+    }
+
+    #[test]
+    fn degraded_health_is_ready_but_error_is_not() {
+        assert!(is_ready_health_status(""));
+        assert!(is_ready_health_status("ok"));
+        assert!(is_ready_health_status("OK"));
+        assert!(is_ready_health_status("degraded"));
+        assert!(!is_ready_health_status("error"));
+        assert!(!is_ready_health_status("starting"));
+    }
+
+    async fn serve_fixed_health(status: &'static str) -> (tempfile::TempDir, UdsRpcClient) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = allocate_socket_path(dir.path(), "org.lux.demo").expect("alloc sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let router = Router::new().route(
+            "/v1/health",
+            get(move || async move {
+                Json(json!({
+                    "status": status,
+                    "pluginId": "org.lux.demo",
+                    "protocol": "lux-uds.v1",
+                    "apiVersion": 3,
+                    "bootId": "boot-1"
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = UdsRpcClient::new(&sock).expect("client");
+        (dir, client)
+    }
+
+    #[tokio::test]
+    async fn wait_until_healthy_accepts_degraded_awaiting_configuration() {
+        let (_dir, client) = serve_fixed_health("degraded").await;
+        let health = wait_until_healthy(&client, Duration::from_secs(3), || None)
+            .await
+            .expect("degraded plugin must still become ready");
+        assert_eq!(health.status, "degraded");
+    }
+
+    #[tokio::test]
+    async fn wait_until_healthy_rejects_error_status() {
+        let (_dir, client) = serve_fixed_health("error").await;
+        let err = wait_until_healthy(&client, Duration::from_millis(600), || None)
+            .await
+            .expect_err("error status must not become ready");
+        assert!(err.to_string().contains("error"), "{err}");
     }
 
     #[tokio::test]
