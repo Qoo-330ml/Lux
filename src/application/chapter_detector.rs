@@ -1903,8 +1903,10 @@ fn legacy_chapter_input_fingerprint(
         &source.relative_path,
         source.size,
         source.modified_at,
-        Some(u64::try_from(device).ok()?),
-        Some(u64::try_from(inode).ok()?),
+        Some(crate::application::scanner::decode_file_identity_u64(
+            device,
+        )),
+        Some(crate::application::scanner::decode_file_identity_u64(inode)),
     );
     chapter_input_fingerprint_with_local_source(source, false, options, Some(&legacy_source))
 }
@@ -2262,6 +2264,60 @@ mod tests {
         };
         assert!(!chapter_source_state_matches(
             &changed, false, options, &old_input,
+        ));
+    }
+
+    #[test]
+    fn legacy_chapter_cache_matches_with_high_bit_inode() {
+        let relative_path = "Series/S01E02.mkv";
+        let size = 2_048;
+        let modified_at = 200_000_000;
+        let device = 8_u64;
+        let high_inode = 0x8000_0000_0000_1234_u64;
+        let legacy_source = crate::application::scanner::compute_file_fingerprint(
+            relative_path,
+            size,
+            modified_at,
+            Some(device),
+            Some(high_inode),
+        );
+        let legacy = crate::storage::StoredChapterDetectionSource {
+            source_id: "source-high-inode".to_owned(),
+            item_id: "episode".to_owned(),
+            season_id: "season".to_owned(),
+            fingerprint: Some(legacy_source),
+            relative_path: relative_path.to_owned(),
+            size,
+            modified_at,
+            device: Some(crate::application::scanner::encode_file_identity_i64(
+                device,
+            )),
+            inode: Some(crate::application::scanner::encode_file_identity_i64(
+                high_inode,
+            )),
+            duration_ticks: Some(1_800_000_000),
+            provider_ids_json: None,
+            series_provider_ids_json: None,
+            season_number: Some(1),
+            episode_number: Some(2),
+            state: None,
+        };
+        let options = ChapterDetectionOptions::default();
+        let old_input = chapter_input_fingerprint(&legacy, false, options)
+            .expect("legacy chapter input fingerprint");
+        let migrated = crate::storage::StoredChapterDetectionSource {
+            fingerprint: Some(crate::application::scanner::compute_scan_fingerprint_v2(
+                relative_path,
+                size,
+                modified_at,
+                Some(device),
+                Some(high_inode),
+            )),
+            ..legacy
+        };
+
+        assert!(chapter_source_state_matches(
+            &migrated, false, options, &old_input,
         ));
     }
 

@@ -1065,8 +1065,10 @@ pub(super) fn legacy_scan_fingerprint_for_path(
         relative_path,
         current.size,
         current.modified_at,
-        Some(u64::try_from(device).ok()?),
-        Some(u64::try_from(inode).ok()?),
+        Some(crate::application::scanner::decode_file_identity_u64(
+            device,
+        )),
+        Some(crate::application::scanner::decode_file_identity_u64(inode)),
     ))
 }
 
@@ -1453,5 +1455,41 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(900));
         assert!(started.elapsed() <= Duration::from_millis(1_500));
         Ok(())
+    }
+
+    #[test]
+    fn legacy_scan_fingerprint_for_path_accepts_high_bit_inode() {
+        let relative_path = "Movie-2025/Film.mkv";
+        let size = 4_096;
+        let modified_at = 1_735_689_600_000_000_000_i64;
+        let device = 12_u64;
+        let high_inode = 0xfedc_ba98_7654_3210_u64;
+        let current = crate::storage::StoredItemSourceLocator {
+            root_path: "/media/sync/Movie/Movie-2025".to_owned(),
+            relative_path: relative_path.to_owned(),
+            fingerprint: None,
+            size,
+            modified_at,
+            device: Some(crate::application::scanner::encode_file_identity_i64(
+                device,
+            )),
+            inode: Some(crate::application::scanner::encode_file_identity_i64(
+                high_inode,
+            )),
+            title: "Film".to_owned(),
+            production_year: Some(2025),
+        };
+
+        let expected = crate::application::scanner::compute_file_fingerprint(
+            relative_path,
+            size,
+            modified_at,
+            Some(device),
+            Some(high_inode),
+        );
+        assert_eq!(
+            super::legacy_scan_fingerprint_for_path(&current, relative_path),
+            Some(expected)
+        );
     }
 }

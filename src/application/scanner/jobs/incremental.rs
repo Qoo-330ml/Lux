@@ -653,12 +653,8 @@ impl ScanJobService {
             Some(&existing_entry),
         )
         .await?;
-        let device = observation
-            .device
-            .and_then(|value| i64::try_from(value).ok());
-        let inode = observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok());
+        let device = observation.device.map(encode_file_identity_i64);
+        let inode = observation.inode.map(encode_file_identity_i64);
         self.database
             .silently_update_strm_content(
                 FilesystemEntryUpdate {

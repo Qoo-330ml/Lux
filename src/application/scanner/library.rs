@@ -94,12 +94,8 @@ impl LibraryScanner {
         generation: &str,
         existing_entry: Option<StoredFilesystemEntry>,
     ) -> Result<String, ScannerError> {
-        let device = observation
-            .device
-            .and_then(|value| i64::try_from(value).ok());
-        let inode = observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok());
+        let device = observation.device.map(encode_file_identity_i64);
+        let inode = observation.inode.map(encode_file_identity_i64);
         if let Some(orphan_entry) = existing_entry {
             self.database
                 .update_filesystem_entry(FilesystemEntryUpdate {
@@ -188,7 +184,7 @@ impl LibraryScanner {
             fs::metadata(Path::new(&root.canonical_path).join(&candidate.relative_path)).await
         {
             let (_, inode) = file_identity(&metadata);
-            if let Some(inode) = inode.and_then(|value| i64::try_from(value).ok()) {
+            if let Some(inode) = inode.map(encode_file_identity_i64) {
                 self.database
                     .update_filesystem_entry_inode(&candidate.filesystem_entry_id, Some(inode))
                     .await?;

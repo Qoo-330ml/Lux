@@ -468,8 +468,8 @@ fn complete_pending_manifest_fingerprints_sync(
                                 &entry.relative_path,
                                 entry.size,
                                 entry.modified_at,
-                                entry.device.and_then(|value| u64::try_from(value).ok()),
-                                entry.inode.and_then(|value| u64::try_from(value).ok()),
+                                entry.device.map(decode_file_identity_u64),
+                                entry.inode.map(decode_file_identity_u64),
                             );
                         (baseline.fingerprint.as_deref()
                             == Some(current_legacy_fingerprint.as_slice()))
@@ -483,8 +483,8 @@ fn complete_pending_manifest_fingerprints_sync(
                     &entry.relative_path,
                     entry.size,
                     entry.modified_at,
-                    entry.device.and_then(|value| u64::try_from(value).ok()),
-                    entry.inode.and_then(|value| u64::try_from(value).ok()),
+                    entry.device.map(decode_file_identity_u64),
+                    entry.inode.map(decode_file_identity_u64),
                 )
             });
         entry.fingerprint_pending = false;
@@ -890,23 +890,22 @@ impl ScanJobService {
                                 (seen_entry, is_media || is_sidecar, target)
                             });
                             if let Some(completed) = seen_strm_tasks.wait_for_slot().await {
-                                let (mut seen_entry, record_unchanged, target) =
-                                    completed.map_err(|error| ScannerError::Io {
+                                let (mut seen_entry, record_unchanged, target) = completed
+                                    .map_err(|error| ScannerError::Io {
                                         path: root_path.clone(),
                                         source: std::io::Error::other(error.to_string()),
                                     })?;
                                 match target {
                                     Ok(target) => {
-                                        seen_entry.strm_target = Some(
-                                            crate::storage::NewScanManifestSeenStrmTarget {
+                                        seen_entry.strm_target =
+                                            Some(crate::storage::NewScanManifestSeenStrmTarget {
                                                 strm_target_kind:
                                                     super::super::library::strm_target_kind_name(
                                                         &target,
                                                     )
                                                     .to_owned(),
                                                 external_url: target.value,
-                                            },
-                                        );
+                                            });
                                         if record_unchanged {
                                             unchanged_paths.push(seen_entry.relative_path.clone());
                                         }
@@ -1047,12 +1046,11 @@ impl ScanJobService {
                 })?;
             match target {
                 Ok(target) => {
-                    seen_entry.strm_target =
-                        Some(crate::storage::NewScanManifestSeenStrmTarget {
-                            strm_target_kind: super::super::library::strm_target_kind_name(&target)
-                                .to_owned(),
-                            external_url: target.value,
-                        });
+                    seen_entry.strm_target = Some(crate::storage::NewScanManifestSeenStrmTarget {
+                        strm_target_kind: super::super::library::strm_target_kind_name(&target)
+                            .to_owned(),
+                        external_url: target.value,
+                    });
                     if record_unchanged {
                         unchanged_paths.push(seen_entry.relative_path.clone());
                     }
@@ -2669,6 +2667,110 @@ mod tests {
         assert_eq!(manifest_directory_read_concurrency(1, 16), 4);
         assert_eq!(manifest_directory_read_concurrency(6, 16), 6);
         assert_eq!(manifest_directory_read_concurrency(32, 80), 8);
+    }
+
+    #[test]
+    fn complete_pending_manifest_fingerprints_preserves_high_bit_inodes() {
+        let high_inode = (i64::MAX as u64) + 1_234_567;
+        let encoded_device = encode_file_identity_i64(42);
+        let encoded_inode = encode_file_identity_i64(high_inode);
+        let size = 8_192;
+        let modified_at = 1_735_689_600_000_000_000_i64;
+        let legacy_fp = crate::application::scanner::compute_file_fingerprint(
+            "Movie-2025/Legacy.mkv",
+            size,
+            modified_at,
+            Some(42),
+            Some(high_inode),
+        );
+        let expected_fresh_v2 = crate::application::scanner::compute_scan_fingerprint_v2(
+            "Movie-2025/Fresh.mkv",
+            size,
+            modified_at,
+            Some(42),
+            Some(high_inode),
+        );
+        let baseline_v2 = crate::application::scanner::compute_scan_fingerprint_v2(
+            "Movie-2025/Reused.mkv",
+            size,
+            modified_at,
+            Some(42),
+            Some(high_inode),
+        );
+
+        let mut entries = vec![
+            NewScanManifestEntry {
+                relative_path: "Movie-2025/Fresh.mkv".to_owned(),
+                entry_kind: "FILE".to_owned(),
+                size,
+                modified_at,
+                device: Some(encoded_device),
+                inode: Some(encoded_inode),
+                fingerprint: Vec::new(),
+                fingerprint_pending: true,
+                is_symlink: false,
+                resolved_path: None,
+            },
+            NewScanManifestEntry {
+                relative_path: "Movie-2025/Reused.mkv".to_owned(),
+                entry_kind: "FILE".to_owned(),
+                size,
+                modified_at,
+                device: Some(encoded_device),
+                inode: Some(encoded_inode),
+                fingerprint: Vec::new(),
+                fingerprint_pending: true,
+                is_symlink: false,
+                resolved_path: None,
+            },
+            NewScanManifestEntry {
+                relative_path: "Movie-2025/Legacy.mkv".to_owned(),
+                entry_kind: "FILE".to_owned(),
+                size,
+                modified_at,
+                device: Some(encoded_device),
+                inode: Some(encoded_inode),
+                fingerprint: Vec::new(),
+                fingerprint_pending: true,
+                is_symlink: false,
+                resolved_path: None,
+            },
+        ];
+
+        let mut baselines = HashMap::new();
+        baselines.insert(
+            "Movie-2025/Reused.mkv".to_owned(),
+            crate::storage::StoredScanManifestFilesystemBaseline {
+                id: "baseline-reused".to_owned(),
+                entry_kind: "FILE".to_owned(),
+                size,
+                modified_at,
+                device: Some(encoded_device),
+                inode: Some(encoded_inode),
+                fingerprint: Some(baseline_v2.clone()),
+                is_missing: false,
+            },
+        );
+        baselines.insert(
+            "Movie-2025/Legacy.mkv".to_owned(),
+            crate::storage::StoredScanManifestFilesystemBaseline {
+                id: "baseline-legacy".to_owned(),
+                entry_kind: "FILE".to_owned(),
+                size,
+                modified_at,
+                device: None,
+                inode: None,
+                fingerprint: Some(legacy_fp.clone()),
+                is_missing: false,
+            },
+        );
+
+        complete_pending_manifest_fingerprints_sync(&mut entries, &baselines);
+
+        assert_eq!(entries[0].fingerprint, expected_fresh_v2);
+        assert_eq!(entries[1].fingerprint, baseline_v2);
+        assert_eq!(entries[2].fingerprint, legacy_fp);
+        assert!(entries.iter().all(|entry| !entry.fingerprint_pending));
     }
 
     #[tokio::test]

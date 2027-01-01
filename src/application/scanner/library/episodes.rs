@@ -59,12 +59,8 @@ impl LibraryScanner {
             .database
             .find_filesystem_entry(&root.id, relative_path)
             .await?;
-        let device = observation
-            .device
-            .and_then(|value| i64::try_from(value).ok());
-        let inode = observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok());
+        let device = observation.device.map(encode_file_identity_i64);
+        let inode = observation.inode.map(encode_file_identity_i64);
         if existing_entry.is_none()
             && let Some(matched_device) = device
             && let Some(matched_inode) = inode
@@ -84,8 +80,8 @@ impl LibraryScanner {
                 relative_path.to_owned(),
                 size,
                 modified_at,
-                u64::try_from(matched_device).ok(),
-                u64::try_from(matched_inode).ok(),
+                Some(decode_file_identity_u64(matched_device)),
+                Some(decode_file_identity_u64(matched_inode)),
             )
             .await?;
             self.database
@@ -335,12 +331,8 @@ impl LibraryScanner {
         let relative_path = observation.relative_path.as_str();
         let size = observation.size;
         let modified_at = observation.modified_at;
-        let device = observation
-            .device
-            .and_then(|value| i64::try_from(value).ok());
-        let inode = observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok());
+        let device = observation.device.map(encode_file_identity_i64);
+        let inode = observation.inode.map(encode_file_identity_i64);
         let existing_entry = self
             .database
             .find_filesystem_entry(&root.id, relative_path)

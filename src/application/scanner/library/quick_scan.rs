@@ -565,8 +565,8 @@ impl LibraryScanner {
             })?;
         let (device, inode) = file_identity(&metadata);
         let (Some(device), Some(inode)) = (
-            device.and_then(|value| i64::try_from(value).ok()),
-            inode.and_then(|value| i64::try_from(value).ok()),
+            device.map(encode_file_identity_i64),
+            inode.map(encode_file_identity_i64),
         ) else {
             return Ok(false);
         };
@@ -669,12 +669,8 @@ impl LibraryScanner {
             existing_entries.get(relative_path),
         )
         .await?;
-        let device = observation
-            .device
-            .and_then(|value| i64::try_from(value).ok());
-        let inode = observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok());
+        let device = observation.device.map(encode_file_identity_i64);
+        let inode = observation.inode.map(encode_file_identity_i64);
         if let Some(existing_entry) = existing_entries.get(relative_path) {
             if observation.matches(existing_entry) {
                 return Ok((existing_entry.id.clone(), false));

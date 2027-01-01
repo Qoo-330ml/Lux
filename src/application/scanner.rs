@@ -430,8 +430,8 @@ pub(crate) fn scan_fingerprint_matches_observation(
 
     let stat_matches = baseline.size == size
         && baseline.modified_at == modified_at
-        && baseline.device == i64::try_from(device).ok()
-        && baseline.inode == i64::try_from(inode).ok();
+        && baseline.device == Some(encode_file_identity_i64(device))
+        && baseline.inode == Some(encode_file_identity_i64(inode));
     if stat_matches {
         return true;
     }
@@ -468,8 +468,8 @@ fn manifest_entry_observation(
         entry_kind: entry_kind.to_owned(),
         size,
         modified_at,
-        device: device.and_then(|device| i64::try_from(device).ok()),
-        inode: inode.and_then(|inode| i64::try_from(inode).ok()),
+        device: device.map(encode_file_identity_i64),
+        inode: inode.map(encode_file_identity_i64),
         fingerprint,
         fingerprint_pending,
         is_symlink: false,
@@ -519,8 +519,8 @@ fn manifest_entry_observation_from_stat(
         entry_kind: entry_kind.to_owned(),
         size,
         modified_at,
-        device: device.and_then(|device| i64::try_from(device).ok()),
-        inode: i64::try_from(inode).ok(),
+        device: device.map(encode_file_identity_i64),
+        inode: Some(encode_file_identity_i64(inode)),
         fingerprint,
         fingerprint_pending,
         is_symlink: false,
@@ -582,6 +582,20 @@ async fn current_file_observation(
         device,
         inode,
     })
+}
+
+/// Preserves all 64 bits of a POSIX `st_dev` or `st_ino` inside a signed SQL `INTEGER`/`BIGINT`.
+///
+/// FUSE mounts such as `rclone` synthesize unsigned 64-bit hashed inodes (`u64`), half of which
+/// exceed `i64::MAX`. Non-negative values (`<= i64::MAX`) keep the exact same stored integer,
+/// while high-bit values round-trip losslessly via two's-complement bit-casting.
+pub(crate) const fn encode_file_identity_i64(value: u64) -> i64 {
+    value.cast_signed()
+}
+
+/// Restores a POSIX `st_dev` or `st_ino` previously encoded by [`encode_file_identity_i64`].
+pub(crate) const fn decode_file_identity_u64(value: i64) -> u64 {
+    value.cast_unsigned()
 }
 
 fn file_identity(metadata: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {

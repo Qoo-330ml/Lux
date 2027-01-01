@@ -21,12 +21,8 @@ async fn observed_file_as_manifest_entry(
         entry_kind: "FILE".to_owned(),
         size: observation.size,
         modified_at: observation.modified_at,
-        device: observation
-            .device
-            .and_then(|value| i64::try_from(value).ok()),
-        inode: observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok()),
+        device: observation.device.map(encode_file_identity_i64),
+        inode: observation.inode.map(encode_file_identity_i64),
         fingerprint,
         fingerprint_pending: false,
         is_symlink: false,
@@ -510,12 +506,8 @@ impl LibraryScanner {
         let relative_path = observation.relative_path.as_str();
         let size = observation.size;
         let modified_at = observation.modified_at;
-        let device = observation
-            .device
-            .and_then(|value| i64::try_from(value).ok());
-        let inode = observation
-            .inode
-            .and_then(|value| i64::try_from(value).ok());
+        let device = observation.device.map(encode_file_identity_i64);
+        let inode = observation.inode.map(encode_file_identity_i64);
         let mut report = ScanReport {
             discovered_files: 1,
             ..ScanReport::default()

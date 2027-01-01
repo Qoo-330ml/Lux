@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,16 +17,18 @@ use super::{
     ManifestRootDiscoveryContext, MixedClassification, MixedClassificationCache,
     NewScanManifestDiscoveryChunk, NewScanManifestEntry, PendingManifestDirectoryChunk,
     PreparedManifestFilename, ScanJobService, ScannerError, ScraperAvailabilityPreflight,
-    classify_manifest_removal_outcomes, classify_mixed_file, configured_scan_concurrency,
-    infer_sibling_movie_variant_suffix, is_lite_manifest_discovery,
+    classify_manifest_removal_outcomes, classify_mixed_file, compute_file_fingerprint,
+    compute_scan_fingerprint_v2, configured_scan_concurrency, decode_file_identity_u64,
+    encode_file_identity_i64, infer_sibling_movie_variant_suffix, is_lite_manifest_discovery,
+    manifest_directory_observation_matches, manifest_entry_observation_from_stat,
     manifest_file_observation_matches, manifest_root_identity_matches, media_source_folder,
     merge_movie_provider_ids, metadata_auto_match_policy_for_scan_job,
     metadata_auto_match_policy_for_scan_job_snapshot, normalize_incremental_path,
     notify_local_metadata_images_waiter, parse_episode_filename, parse_movie_filename,
     prepare_manifest_filename, read_manifest_strm_target, resolve_local_metadata_auto_match_policy,
-    retain_link_observations, safe_scan_activity_label, scan_lock_database_wait_backoff,
-    stat_manifest_directory_file_batch_sync, stat_manifest_relative_file_sync,
-    stat_manifest_root_sync,
+    retain_link_observations, safe_scan_activity_label, scan_fingerprint_matches_observation,
+    scan_lock_database_wait_backoff, stat_manifest_directory_file_batch_sync,
+    stat_manifest_relative_file_sync, stat_manifest_root_sync,
 };
 use crate::application::scraper::{
     ScraperAdapter, ScraperCreditsResponse, ScraperError, ScraperExternalIdsResponse,
@@ -2981,8 +2983,8 @@ async fn manifest_strm_read_rejects_same_inode_replaced_by_symlink()
     target_os = "ios"
 ))]
 #[tokio::test]
-async fn manifest_strm_read_allows_in_root_symlink_target()
--> Result<(), Box<dyn std::error::Error>> {
+async fn manifest_strm_read_allows_in_root_symlink_target() -> Result<(), Box<dyn std::error::Error>>
+{
     let temp_dir = tempfile::tempdir()?;
     let library_path = temp_dir.path().join("Library");
     let targets_dir = library_path.join("Targets");
@@ -3011,7 +3013,10 @@ async fn manifest_strm_read_allows_in_root_symlink_target()
         observation,
     )
     .await?;
-    assert_eq!(target.kind, crate::application::strm_target::StrmTargetKind::Url);
+    assert_eq!(
+        target.kind,
+        crate::application::strm_target::StrmTargetKind::Url
+    );
     assert_eq!(target.value.as_deref(), Some("lux://115/pickcode-in-root"));
     Ok(())
 }
@@ -3320,7 +3325,7 @@ mod symlink_discovery {
             .ok_or("the media symlink must be discovered")?;
         assert_eq!(entry.size, 6, "size must come from the target");
         assert_eq!(
-            entry.inode.and_then(|value| u64::try_from(value).ok()),
+            entry.inode.map(decode_file_identity_u64),
             Some(std::fs::metadata(&target)?.ino()),
             "identity must come from the target"
         );
@@ -4358,5 +4363,251 @@ async fn series_batch_and_manifest_scans_skip_extras_and_auto_clean_stale_entrie
             ("绿灯军团".to_owned(), Some(2026)),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn file_identity_i64_round_trips_full_u64_range() {
+    let samples = [
+        0_u64,
+        1_u64,
+        42_u64,
+        i64::MAX as u64,
+        (i64::MAX as u64) + 1,
+        0x9abc_def0_1234_5678_u64,
+        u64::MAX,
+    ];
+    for value in samples {
+        let encoded = encode_file_identity_i64(value);
+        if value <= i64::MAX as u64 {
+            assert_eq!(encoded, value as i64);
+        } else {
+            assert!(encoded < 0);
+        }
+        assert_eq!(decode_file_identity_u64(encoded), value);
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+#[test]
+fn manifest_entry_observation_from_stat_preserves_high_bit_inode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let high_inode = 0x9abc_def0_1234_5678_u64;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    stat.st_dev = 42;
+    stat.st_ino = high_inode;
+    stat.st_size = 0;
+    stat.st_mtime = 1_735_689_600;
+    stat.st_mtime_nsec = 123_456;
+
+    let observed = manifest_entry_observation_from_stat(
+        String::new(),
+        "DIRECTORY",
+        &stat,
+        Path::new("/media/sync/Movie/Movie-2025"),
+    )?;
+
+    assert_eq!(observed.device, Some(encode_file_identity_i64(42)));
+    assert_eq!(observed.inode, Some(encode_file_identity_i64(high_inode)));
+    assert!(
+        manifest_root_identity_matches(observed.device, observed.inode, &observed),
+        "root with high-bit FUSE inode must match its own identity"
+    );
+    assert!(
+        manifest_directory_observation_matches(&observed, &observed),
+        "directory with high-bit FUSE inode must match its own observation"
+    );
+    Ok(())
+}
+
+#[test]
+fn scan_fingerprint_matches_observation_accepts_high_bit_inode() {
+    let relative_path = "Movie-2025/Example.2025.mkv";
+    let size = 4_096;
+    let modified_at = 1_735_689_600_000_000_000_i64;
+    let device = 77_u64;
+    let high_inode = (i64::MAX as u64) + 99;
+    let fingerprint_v2 = compute_scan_fingerprint_v2(
+        relative_path,
+        size,
+        modified_at,
+        Some(device),
+        Some(high_inode),
+    );
+    let baseline = crate::storage::StoredFilesystemEntry {
+        id: "entry-high-inode".to_owned(),
+        relative_path: relative_path.to_owned(),
+        entry_kind: "FILE".to_owned(),
+        size,
+        modified_at,
+        device: Some(encode_file_identity_i64(device)),
+        inode: Some(encode_file_identity_i64(high_inode)),
+        fingerprint: Some(fingerprint_v2),
+        last_seen_generation: "gen-1".to_owned(),
+        is_missing: false,
+        item_id: None,
+        item_type: None,
+        item_identity_key: None,
+        parent_identity_key: None,
+        series_provider_ids_json: None,
+    };
+
+    assert!(scan_fingerprint_matches_observation(
+        &baseline,
+        relative_path,
+        size,
+        modified_at,
+        Some(device),
+        Some(high_inode),
+    ));
+
+    let legacy_baseline = crate::storage::StoredFilesystemEntry {
+        device: None,
+        inode: None,
+        fingerprint: Some(compute_file_fingerprint(
+            relative_path,
+            size,
+            modified_at,
+            Some(device),
+            Some(high_inode),
+        )),
+        ..baseline
+    };
+    assert!(scan_fingerprint_matches_observation(
+        &legacy_baseline,
+        relative_path,
+        size,
+        modified_at,
+        Some(device),
+        Some(high_inode),
+    ));
+}
+
+#[tokio::test]
+async fn high_bit_inode_round_trips_through_database_manifest_and_filesystem_entries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        application::libraries::LibraryService,
+        config::Config,
+        library::LibraryKind,
+        storage::{Database, NewFilesystemEntry},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let database = Database::connect(&Config {
+        http_addr: "127.0.0.1:0".parse()?,
+        config_dir: temp.path().join("config"),
+    })
+    .await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("Rclone High Inode", LibraryKind::Movie, false)
+        .await?;
+    let root_dir = temp.path().join("Movie-2025");
+    tokio::fs::create_dir_all(&root_dir).await?;
+    let root = libraries
+        .add_root(library.id, root_dir.to_str().ok_or("non-utf8 root")?)
+        .await?
+        .root;
+    let root_id = root.id.to_string();
+
+    let high_inode = 0xd1e2_f3a4_b5c6_7890_u64;
+    let encoded_device = encode_file_identity_i64(55);
+    let encoded_inode = encode_file_identity_i64(high_inode);
+
+    let job = ScanJobService::new(database.clone())
+        .create_movie_scan_job(library.id)
+        .await?;
+    assert!(database.claim_scan_job(&job.id).await?);
+    let manifest = database
+        .get_scan_manifest_by_job(&job.id)
+        .await?
+        .ok_or("manifest missing")?;
+
+    let root_entry = NewScanManifestEntry {
+        relative_path: String::new(),
+        entry_kind: "DIRECTORY".to_owned(),
+        size: 0,
+        modified_at: 1_735_689_600_000_000_000,
+        device: Some(encoded_device),
+        inode: Some(encoded_inode),
+        fingerprint: compute_file_fingerprint(
+            "",
+            0,
+            1_735_689_600_000_000_000,
+            Some(55),
+            Some(high_inode),
+        ),
+        fingerprint_pending: false,
+        is_symlink: false,
+        resolved_path: None,
+    };
+    database
+        .commit_scan_manifest_discovery_chunk(&NewScanManifestDiscoveryChunk {
+            manifest_id: &manifest.id,
+            job_id: &job.id,
+            library_root_id: &root_id,
+            child_directories: &[],
+            entries: std::slice::from_ref(&root_entry),
+            positive_indexes: &[],
+            unchanged_paths: &[],
+            seen_filesystem_entries: &[],
+            completed_directory: Some(""),
+        })
+        .await?;
+
+    let stored_identity = database
+        .get_scan_manifest_root_identity(&manifest.id, &root_id)
+        .await?
+        .ok_or("root identity missing")?;
+    assert_eq!(stored_identity.1, Some(encoded_device));
+    assert_eq!(stored_identity.2, Some(encoded_inode));
+    assert!(manifest_root_identity_matches(
+        stored_identity.1,
+        stored_identity.2,
+        &root_entry,
+    ));
+
+    let file_fp = compute_scan_fingerprint_v2(
+        "Film.2025.mkv",
+        1024,
+        1_735_689_600_000_000_000,
+        Some(55),
+        Some(high_inode),
+    );
+    database
+        .insert_filesystem_entry(NewFilesystemEntry {
+            id: "fs-high-inode",
+            library_root_id: &root_id,
+            relative_path: "Film.2025.mkv",
+            entry_kind: "FILE",
+            size: 1024,
+            modified_at: 1_735_689_600_000_000_000,
+            device: Some(encoded_device),
+            inode: Some(encoded_inode),
+            fingerprint: &file_fp,
+            last_seen_generation: &job.generation,
+        })
+        .await?;
+
+    let found = database
+        .find_filesystem_entry_by_inode(
+            &library.id.to_string(),
+            &root_id,
+            encoded_device,
+            encoded_inode,
+            "Renamed.2025.mkv",
+        )
+        .await?
+        .ok_or("entry must be found by high-bit inode")?;
+    assert_eq!(found.id, "fs-high-inode");
+    assert_eq!(found.inode, Some(encoded_inode));
+
+    database.close().await;
     Ok(())
 }

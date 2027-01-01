@@ -327,8 +327,8 @@ async fn process_candidate(
         &candidate.relative_path,
         first.size,
         first.modified_at,
-        Some(first.device as u64),
-        Some(first.inode as u64),
+        Some(scanner::decode_file_identity_u64(first.device)),
+        Some(scanner::decode_file_identity_u64(first.inode)),
     ) != candidate.fingerprint
     {
         return Ok(CandidateResult::Deferred("legacy_fingerprint_mismatch"));
@@ -355,8 +355,8 @@ async fn process_candidate(
         &candidate.relative_path,
         second.size,
         second.modified_at,
-        Some(second.device as u64),
-        Some(second.inode as u64),
+        Some(scanner::decode_file_identity_u64(second.device)),
+        Some(scanner::decode_file_identity_u64(second.inode)),
     );
     match database
         .migrate_scan_fingerprint_candidate(ScanFingerprintMigrationCommit {
@@ -420,8 +420,8 @@ fn observe_candidate(
     }
     #[cfg(unix)]
     let (device, inode) = (
-        i64::try_from(metadata.dev()).map_err(|_| "device_overflow")?,
-        i64::try_from(metadata.ino()).map_err(|_| "inode_overflow")?,
+        scanner::encode_file_identity_i64(metadata.dev()),
+        scanner::encode_file_identity_i64(metadata.ino()),
     );
     #[cfg(not(unix))]
     let (device, inode) = return Err("stable_file_identity_unavailable");
