@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use hexgate_core::{
-    normalize_cloud_path, CategoryPolicyConfig, CategoryRuleConfig, HexError, OrganizerTaskConfig,
-    Result,
+    CategoryPolicyConfig, CategoryRuleConfig, HexError, NamingPolicyConfig, OrganizerTaskConfig,
+    Result, normalize_cloud_path,
 };
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
-use crate::parser::{should_archive_to_extras, MediaKind, ParsedMedia};
+use crate::parser::{MediaKind, ParsedMedia, should_archive_to_extras};
 use crate::tmdb::TmdbMatch;
 
 /// Go-compatible default movie template.
@@ -41,6 +42,26 @@ pub struct TargetPathPlan {
     pub is_extra: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryRuleEval {
+    pub index: usize,
+    pub name: String,
+    pub folder: String,
+    pub enabled: bool,
+    pub is_fallback: bool,
+    pub matched: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryMatchResult {
+    pub index: usize,
+    pub name: String,
+    pub folder: String,
+    pub is_fallback: bool,
+    pub reasons: Vec<String>,
+}
+
 /// Sanitize a single filename/directory segment matching Go `safe115Name`:
 /// - `:` -> ` -`
 /// - `"` -> `'`
@@ -60,6 +81,18 @@ pub fn sanitize_filename(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Sanitize a category folder path that may contain nested `/` segments (e.g. `动漫/国漫`).
+/// Rejects empty, `.`, and `..` segments to prevent path traversal.
+pub fn sanitize_category_path(input: &str) -> String {
+    input
+        .replace('\\', "/")
+        .split('/')
+        .map(sanitize_filename)
+        .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Backward-compatible alias for [`sanitize_filename`].
 pub fn sanitize_segment(input: &str) -> String {
     sanitize_filename(input)
@@ -67,8 +100,29 @@ pub fn sanitize_segment(input: &str) -> String {
 
 /// Format season directory name matching Go `seasonDirName` (`Season 1`, `Season 0` for specials).
 pub fn season_dir_name(season: i32) -> String {
+    season_dir_name_with_format(season, "season")
+}
+
+/// Format season directory name with configurable style (`"season"`, `"season_pad"`, `"s_pad"`).
+pub fn season_dir_name_with_format(season: i32, format: &str) -> String {
     let s = if season < 0 { 1 } else { season };
-    format!("Season {s}")
+    match format.trim().to_ascii_lowercase().as_str() {
+        "season_pad" => format!("Season {s:02}"),
+        "s_pad" => format!("S{s:02}"),
+        _ => format!("Season {s}"),
+    }
+}
+
+/// Format a TMDB ID directory tag according to user preference.
+pub fn format_tmdb_id_tag(tmdb_id: i64, format: &str) -> String {
+    if tmdb_id <= 0 {
+        return String::new();
+    }
+    match format.trim().to_ascii_lowercase().as_str() {
+        "tmdbid" => format!("{{tmdbid-{tmdb_id}}}"),
+        "bracket" => format!("[tmdbid={tmdb_id}]"),
+        _ => format!("{{tmdb-{tmdb_id}}}"),
+    }
 }
 
 /// Format base media folder name matching Go `movieBaseName` (`Title (2024)` or `Title`).
@@ -80,46 +134,210 @@ pub fn movie_base_name(title: &str, year: Option<i32>) -> String {
     }
 }
 
+/// Format work directory name honoring global [`NamingPolicyConfig`] options
+/// (bilingual original title + optional TMDB ID tag).
+pub fn work_dir_name_with_policy(
+    title: &str,
+    original_title: Option<&str>,
+    year: Option<i32>,
+    tmdb_id: Option<i64>,
+    naming: &NamingPolicyConfig,
+) -> String {
+    let safe_title = sanitize_filename(title);
+    if safe_title.is_empty() {
+        return String::new();
+    }
+    let mut name = safe_title.clone();
+    if naming.include_original_title
+        && let Some(orig) = original_title
+    {
+        let safe_orig = sanitize_filename(orig);
+        if !safe_orig.is_empty() && !safe_orig.eq_ignore_ascii_case(&safe_title) {
+            name.push(' ');
+            name.push_str(&safe_orig);
+        }
+    }
+    if let Some(y) = year.filter(|&y| y > 0) {
+        name.push_str(&format!(" ({y})"));
+    }
+    if naming.include_tmdb_id
+        && let Some(tid) = tmdb_id.filter(|&id| id > 0)
+    {
+        let tag = format_tmdb_id_tag(tid, &naming.tmdb_id_format);
+        if !tag.is_empty() {
+            name.push(' ');
+            name.push_str(&tag);
+        }
+    }
+    name
+}
+
 /// Match a media item against an ordered [`CategoryPolicyConfig`] (movie or tv).
-///
-/// Supports Go's `genre_ids`, `original_language`, `origin_country`, plus optional
-/// `year` / `year_min` / `year_max` constraints stored in `rule.extra`.
 ///
 /// Unconditional catch-all rules (e.g., `未分类: {}` or `外语电影: {}`) are always evaluated
 /// last as a fallback so a misplaced catch-all rule never shadows conditional rules.
 pub fn match_category(tmdb: Option<&TmdbMatch>, policy: &CategoryPolicyConfig) -> Option<String> {
-    let mut fallback: Option<String> = None;
-    for rule in policy.rules() {
+    match_category_with_media(tmdb, None, policy).map(|res| res.folder)
+}
+
+/// Match a media item using both TMDB metadata and parsed file metadata.
+pub fn match_category_with_media(
+    tmdb: Option<&TmdbMatch>,
+    parsed: Option<&ParsedMedia>,
+    policy: &CategoryPolicyConfig,
+) -> Option<CategoryMatchResult> {
+    evaluate_category_policy(tmdb, parsed, policy).0
+}
+
+/// Evaluate every rule in `policy`, returning the winning match (if any) plus a per-rule trace.
+pub fn evaluate_category_policy(
+    tmdb: Option<&TmdbMatch>,
+    parsed: Option<&ParsedMedia>,
+    policy: &CategoryPolicyConfig,
+) -> (Option<CategoryMatchResult>, Vec<CategoryRuleEval>) {
+    let mut fallback: Option<CategoryMatchResult> = None;
+    let mut trace = Vec::with_capacity(policy.rules().len());
+    let mut winner: Option<CategoryMatchResult> = None;
+
+    for (idx, rule) in policy.rules().iter().enumerate() {
         let name = rule.name.trim();
-        if name.is_empty() {
+        let raw_folder = rule.target_folder();
+        if name.is_empty() && raw_folder.is_empty() {
             continue;
         }
+        let folder = sanitize_category_path(raw_folder);
+        if folder.is_empty() {
+            continue;
+        }
+        if !rule.enabled {
+            trace.push(CategoryRuleEval {
+                index: idx,
+                name: name.to_owned(),
+                folder,
+                enabled: false,
+                is_fallback: !category_rule_has_condition(rule),
+                matched: false,
+                reason: "规则已禁用".to_owned(),
+            });
+            continue;
+        }
+
         if !category_rule_has_condition(rule) {
-            if fallback.is_none() {
-                fallback = Some(name.to_owned());
+            let is_first_fallback = fallback.is_none();
+            if is_first_fallback {
+                fallback = Some(CategoryMatchResult {
+                    index: idx,
+                    name: name.to_owned(),
+                    folder: folder.clone(),
+                    is_fallback: true,
+                    reasons: vec!["无条件兜底规则".to_owned()],
+                });
             }
+            trace.push(CategoryRuleEval {
+                index: idx,
+                name: name.to_owned(),
+                folder,
+                enabled: true,
+                is_fallback: true,
+                matched: false,
+                reason: if is_first_fallback {
+                    "兜底规则（无条件，延后至末尾评估）".to_owned()
+                } else {
+                    "备用兜底规则（已有更靠前的兜底规则）".to_owned()
+                },
+            });
             continue;
         }
-        if category_rule_matches(tmdb, rule) {
-            return Some(name.to_owned());
+
+        if winner.is_some() {
+            trace.push(CategoryRuleEval {
+                index: idx,
+                name: name.to_owned(),
+                folder,
+                enabled: true,
+                is_fallback: false,
+                matched: false,
+                reason: "前序规则已命中，未继续评估".to_owned(),
+            });
+            continue;
+        }
+
+        match evaluate_category_rule(tmdb, parsed, rule) {
+            Ok(reasons) => {
+                trace.push(CategoryRuleEval {
+                    index: idx,
+                    name: name.to_owned(),
+                    folder: folder.clone(),
+                    enabled: true,
+                    is_fallback: false,
+                    matched: true,
+                    reason: reasons.join("；"),
+                });
+                winner = Some(CategoryMatchResult {
+                    index: idx,
+                    name: name.to_owned(),
+                    folder,
+                    is_fallback: false,
+                    reasons,
+                });
+            }
+            Err(miss_reason) => {
+                trace.push(CategoryRuleEval {
+                    index: idx,
+                    name: name.to_owned(),
+                    folder,
+                    enabled: true,
+                    is_fallback: false,
+                    matched: false,
+                    reason: miss_reason,
+                });
+            }
         }
     }
-    fallback
+
+    if winner.is_none()
+        && let Some(fb) = fallback
+    {
+        if let Some(entry) = trace.iter_mut().find(|e| e.index == fb.index) {
+            entry.matched = true;
+            entry.reason = "所有条件规则均未命中，落入兜底分类".to_owned();
+        }
+        winner = Some(fb);
+    }
+
+    (winner, trace)
 }
 
 fn category_rule_has_condition(rule: &CategoryRuleConfig) -> bool {
     !rule.genre_ids.trim().is_empty()
         || !rule.original_language.trim().is_empty()
         || !rule.origin_country.trim().is_empty()
+        || !rule.exclude_genre_ids.trim().is_empty()
+        || !rule.exclude_original_language.trim().is_empty()
+        || !rule.exclude_origin_country.trim().is_empty()
+        || !rule.year.trim().is_empty()
+        || !rule.vote_average_min.trim().is_empty()
+        || !rule.vote_average_max.trim().is_empty()
+        || !rule.resolution.trim().is_empty()
+        || !rule.hdr.trim().is_empty()
+        || !rule.release_type.trim().is_empty()
+        || !rule.keywords.trim().is_empty()
         || rule.extra.contains_key("year")
 }
 
 pub fn category_policy_needs_tmdb_metadata(policy: &CategoryPolicyConfig) -> bool {
     policy.rules().iter().any(|rule| {
-        !rule.name.trim().is_empty()
+        rule.enabled
+            && !rule.target_folder().is_empty()
             && (!rule.genre_ids.trim().is_empty()
                 || !rule.original_language.trim().is_empty()
                 || !rule.origin_country.trim().is_empty()
+                || !rule.exclude_genre_ids.trim().is_empty()
+                || !rule.exclude_original_language.trim().is_empty()
+                || !rule.exclude_origin_country.trim().is_empty()
+                || !rule.year.trim().is_empty()
+                || !rule.vote_average_min.trim().is_empty()
+                || !rule.vote_average_max.trim().is_empty()
                 || !rule.extra.is_empty())
     })
 }
@@ -130,11 +348,23 @@ pub fn category_dest_path(
     tmdb: Option<&TmdbMatch>,
     policy: &CategoryPolicyConfig,
 ) -> String {
+    category_dest_path_with_media(root, tmdb, None, policy)
+}
+
+/// Append matched category subfolder (supporting nested `a/b` paths and file-level criteria) to `root`.
+pub fn category_dest_path_with_media(
+    root: &str,
+    tmdb: Option<&TmdbMatch>,
+    parsed: Option<&ParsedMedia>,
+    policy: &CategoryPolicyConfig,
+) -> String {
     let base = root.trim_end_matches('/');
-    match match_category(tmdb, policy) {
-        Some(cat) if !cat.is_empty() => {
-            let safe_cat = sanitize_filename(&cat);
-            if base.is_empty() {
+    match match_category_with_media(tmdb, parsed, policy) {
+        Some(res) if !res.folder.is_empty() => {
+            let safe_cat = sanitize_category_path(&res.folder);
+            if safe_cat.is_empty() {
+                root.to_owned()
+            } else if base.is_empty() {
                 format!("/{safe_cat}")
             } else {
                 format!("{base}/{safe_cat}")
@@ -144,13 +374,16 @@ pub fn category_dest_path(
     }
 }
 
-fn category_rule_matches(tmdb: Option<&TmdbMatch>, rule: &CategoryRuleConfig) -> bool {
-    let mut has_condition = false;
+fn evaluate_category_rule(
+    tmdb: Option<&TmdbMatch>,
+    parsed: Option<&ParsedMedia>,
+    rule: &CategoryRuleConfig,
+) -> std::result::Result<Vec<String>, String> {
+    let mut reasons = Vec::new();
 
     if !rule.genre_ids.trim().is_empty() {
-        has_condition = true;
         let Some(m) = tmdb else {
-            return false;
+            return Err("缺少 TMDB 元数据，无法校验类型".to_owned());
         };
         let want = split_rule_values(&rule.genre_ids);
         let have: Vec<String> = m
@@ -160,49 +393,300 @@ fn category_rule_matches(tmdb: Option<&TmdbMatch>, rule: &CategoryRuleConfig) ->
             .map(|id| id.to_string())
             .collect();
         if !intersects_fold(&have, &want) {
-            return false;
+            return Err(format!("类型不匹配（期望 {}）", rule.genre_ids.trim()));
         }
+        reasons.push(format!("类型命中 {}", rule.genre_ids.trim()));
+    }
+
+    if !rule.exclude_genre_ids.trim().is_empty() {
+        let Some(m) = tmdb else {
+            return Err("缺少 TMDB 元数据，无法校验排除类型".to_owned());
+        };
+        let banned = split_rule_values(&rule.exclude_genre_ids);
+        let have: Vec<String> = m
+            .genre_ids
+            .iter()
+            .filter(|&&id| id > 0)
+            .map(|id| id.to_string())
+            .collect();
+        if intersects_fold(&have, &banned) {
+            return Err(format!("命中排除类型 {}", rule.exclude_genre_ids.trim()));
+        }
+        reasons.push(format!("排除类型 {}", rule.exclude_genre_ids.trim()));
     }
 
     if !rule.original_language.trim().is_empty() {
-        has_condition = true;
         let Some(m) = tmdb else {
-            return false;
+            return Err("缺少 TMDB 元数据，无法校验原始语言".to_owned());
         };
         let want = split_rule_values(&rule.original_language);
         if !contains_fold(&want, &m.original_language) {
-            return false;
+            return Err(format!(
+                "语言不匹配（实际 {}，期望 {}）",
+                if m.original_language.is_empty() {
+                    "空"
+                } else {
+                    m.original_language.as_str()
+                },
+                rule.original_language.trim()
+            ));
         }
+        reasons.push(format!("语言命中 {}", m.original_language));
+    }
+
+    if !rule.exclude_original_language.trim().is_empty() {
+        let Some(m) = tmdb else {
+            return Err("缺少 TMDB 元数据，无法校验排除语言".to_owned());
+        };
+        let banned = split_rule_values(&rule.exclude_original_language);
+        if contains_fold(&banned, &m.original_language) {
+            return Err(format!("命中排除语言 {}", m.original_language));
+        }
+        reasons.push(format!(
+            "排除语言 {}",
+            rule.exclude_original_language.trim()
+        ));
     }
 
     if !rule.origin_country.trim().is_empty() {
-        has_condition = true;
         let Some(m) = tmdb else {
-            return false;
+            return Err("缺少 TMDB 元数据，无法校验制片国家/地区".to_owned());
         };
         let want = split_rule_values(&rule.origin_country);
         if !intersects_fold(&m.origin_country, &want) {
-            return false;
+            return Err(format!(
+                "地区不匹配（实际 {}，期望 {}）",
+                if m.origin_country.is_empty() {
+                    "空".to_owned()
+                } else {
+                    m.origin_country.join(",")
+                },
+                rule.origin_country.trim()
+            ));
         }
+        reasons.push(format!("地区命中 {}", m.origin_country.join(",")));
     }
 
-    // Optional year / year range in rule.extra
-    if let Some(year_val) = rule.extra.get("year")
-        && let Ok(json_val) = serde_json::to_value(year_val)
-    {
-        has_condition = true;
+    if !rule.exclude_origin_country.trim().is_empty() {
         let Some(m) = tmdb else {
-            return false;
+            return Err("缺少 TMDB 元数据，无法校验排除地区".to_owned());
         };
-        let Some(my) = m.year else {
-            return false;
-        };
-        if !matches_year_spec(my, &json_val) {
-            return false;
+        let banned = split_rule_values(&rule.exclude_origin_country);
+        if intersects_fold(&m.origin_country, &banned) {
+            return Err(format!(
+                "命中排除地区 {}",
+                rule.exclude_origin_country.trim()
+            ));
         }
+        reasons.push(format!("排除地区 {}", rule.exclude_origin_country.trim()));
     }
 
-    !has_condition || tmdb.is_some()
+    // Year / year range (first-class `rule.year` or legacy `rule.extra["year"]`)
+    let effective_year_spec: Option<serde_json::Value> = if !rule.year.trim().is_empty() {
+        Some(serde_json::Value::String(rule.year.trim().to_owned()))
+    } else {
+        rule.extra
+            .get("year")
+            .and_then(|v| serde_json::to_value(v).ok())
+    };
+    if let Some(year_val) = effective_year_spec {
+        let media_year = tmdb
+            .and_then(|m| m.year)
+            .or_else(|| parsed.and_then(|p| p.year));
+        let Some(my) = media_year else {
+            return Err("缺少年份信息".to_owned());
+        };
+        if !matches_year_spec(my, &year_val) {
+            return Err(format!("年份 {my} 不在条件范围内"));
+        }
+        reasons.push(format!("年份命中 {my}"));
+    }
+
+    // TMDB vote_average min/max
+    let min_rating = parse_optional_f64(&rule.vote_average_min);
+    let max_rating = parse_optional_f64(&rule.vote_average_max);
+    if min_rating.is_some() || max_rating.is_some() {
+        let Some(m) = tmdb else {
+            return Err("缺少 TMDB 元数据，无法校验评分".to_owned());
+        };
+        if m.vote_average <= 0.0 {
+            return Err("缺少有效 TMDB 评分".to_owned());
+        }
+        if let Some(lo) = min_rating
+            && m.vote_average < lo
+        {
+            return Err(format!("评分 {:.1} 低于下限 {:.1}", m.vote_average, lo));
+        }
+        if let Some(hi) = max_rating
+            && m.vote_average > hi
+        {
+            return Err(format!("评分 {:.1} 高于上限 {:.1}", m.vote_average, hi));
+        }
+        reasons.push(format!("评分命中 {:.1}", m.vote_average));
+    }
+
+    // Resolution condition
+    if !rule.resolution.trim().is_empty() {
+        let Some(p) = parsed else {
+            return Err("缺少文件解析信息，无法校验分辨率".to_owned());
+        };
+        let actual = normalize_resolution_token(&p.resolution);
+        let wants: Vec<String> = split_rule_values(&rule.resolution)
+            .into_iter()
+            .map(|s| normalize_resolution_token(&s))
+            .collect();
+        if actual.is_empty() || !wants.iter().any(|w| w == &actual) {
+            return Err(format!(
+                "分辨率不匹配（实际 {}，期望 {}）",
+                if p.resolution.is_empty() {
+                    "未知"
+                } else {
+                    p.resolution.as_str()
+                },
+                rule.resolution.trim()
+            ));
+        }
+        reasons.push(format!("分辨率命中 {}", p.resolution));
+    }
+
+    // HDR condition
+    if !rule.hdr.trim().is_empty() {
+        let Some(p) = parsed else {
+            return Err("缺少文件解析信息，无法校验 HDR".to_owned());
+        };
+        let mut have: Vec<String> = p.hdr_formats.clone();
+        if have.is_empty() && !p.hdr.trim().is_empty() {
+            have.push(p.hdr.trim().to_owned());
+        }
+        let wants = split_rule_values(&rule.hdr);
+        let matched_hdr = wants.iter().any(|w| {
+            let lw = w.to_ascii_lowercase();
+            if lw == "any" || lw == "*" {
+                !have.is_empty()
+            } else if lw == "dv" || lw == "dolby vision" || lw == "dovi" {
+                have.iter().any(|h| {
+                    let lh = h.to_ascii_lowercase();
+                    lh.contains("dolby vision") || lh == "dv" || lh.contains("dovi")
+                })
+            } else {
+                have.iter().any(|h| h.to_ascii_lowercase().contains(&lw))
+            }
+        });
+        if !matched_hdr {
+            return Err(format!("HDR 不匹配（期望 {}）", rule.hdr.trim()));
+        }
+        reasons.push(format!("HDR 命中 {}", have.join("/")));
+    }
+
+    // Release type / source / edition condition
+    if !rule.release_type.trim().is_empty() {
+        let Some(p) = parsed else {
+            return Err("缺少文件解析信息，无法校验版本/片源".to_owned());
+        };
+        let candidates = [
+            p.release_type.as_str(),
+            p.source.as_str(),
+            p.edition.as_str(),
+        ];
+        let wants = split_rule_values(&rule.release_type);
+        let hit = wants.iter().any(|w| {
+            let lw = w.to_ascii_lowercase();
+            candidates
+                .iter()
+                .any(|c| !c.trim().is_empty() && c.to_ascii_lowercase().contains(&lw))
+        });
+        if !hit {
+            return Err(format!(
+                "版本/片源不匹配（期望 {}）",
+                rule.release_type.trim()
+            ));
+        }
+        reasons.push(format!("版本/片源命中 {}", rule.release_type.trim()));
+    }
+
+    // Title / filename keywords or `/regex/`
+    if !rule.keywords.trim().is_empty() {
+        let mut haystacks: Vec<&str> = Vec::new();
+        if let Some(m) = tmdb {
+            if !m.title.trim().is_empty() {
+                haystacks.push(m.title.as_str());
+            }
+            if !m.original_title.trim().is_empty() {
+                haystacks.push(m.original_title.as_str());
+            }
+        }
+        if let Some(p) = parsed {
+            if !p.title.trim().is_empty() {
+                haystacks.push(p.title.as_str());
+            }
+            if !p.raw_name.trim().is_empty() {
+                haystacks.push(p.raw_name.as_str());
+            }
+            if !p.release_group.trim().is_empty() {
+                haystacks.push(p.release_group.as_str());
+            }
+        }
+        if haystacks.is_empty() {
+            return Err("缺少标题或文件名，无法校验关键词".to_owned());
+        }
+        let tokens = split_rule_values(&rule.keywords);
+        let matched_kw = tokens
+            .iter()
+            .find(|tok| matches_keyword_token(tok, &haystacks));
+        let Some(kw) = matched_kw else {
+            return Err(format!("关键词未命中（{}）", rule.keywords.trim()));
+        };
+        reasons.push(format!("关键词命中 {kw}"));
+    }
+
+    Ok(reasons)
+}
+
+fn parse_optional_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+}
+
+fn normalize_resolution_token(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "4k" | "uhd" | "2160p" | "2160" => "2160p".to_owned(),
+        "8k" | "4320p" | "4320" => "4320p".to_owned(),
+        "2k" | "qhd" | "1440p" | "1440" => "1440p".to_owned(),
+        "fhd" | "1080p" | "1080i" | "1080" => "1080p".to_owned(),
+        "hd" | "720p" | "720" => "720p".to_owned(),
+        "sd" | "576p" | "480p" => "480p".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn matches_keyword_token(token: &str, haystacks: &[&str]) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('/') && trimmed.len() >= 2 {
+        let rest = &trimmed[1..];
+        if let Some(last_slash) = rest.rfind('/') {
+            let pattern = &rest[..last_slash];
+            let flags = &rest[last_slash + 1..];
+            let flags_valid = flags
+                .chars()
+                .all(|c| matches!(c, 'i' | 'I' | 'm' | 'M' | 's' | 'S'));
+            if flags_valid && !pattern.is_empty() {
+                return RegexBuilder::new(pattern)
+                    .case_insensitive(true)
+                    .size_limit(1 << 18)
+                    .build()
+                    .is_ok_and(|re| haystacks.iter().any(|h| re.is_match(h)));
+            }
+        }
+    }
+    let needle = trimmed.to_lowercase();
+    haystacks.iter().any(|h| h.to_lowercase().contains(&needle))
 }
 
 fn matches_year_spec(year: i32, val: &serde_json::Value) -> bool {
@@ -214,9 +698,24 @@ fn matches_year_spec(year: i32, val: &serde_json::Value) -> bool {
         if trimmed.is_empty() {
             return true;
         }
-        for part in trimmed.split(',') {
+        for part in trimmed.split([',', '，']) {
             let p = part.trim();
-            if let Some((a, b)) = p.split_once('-') {
+            if p.is_empty() {
+                continue;
+            }
+            if let Some(rest) = p.strip_prefix(">=") {
+                if let Ok(lo) = rest.trim().parse::<i32>()
+                    && year >= lo
+                {
+                    return true;
+                }
+            } else if let Some(rest) = p.strip_prefix("<=") {
+                if let Ok(hi) = rest.trim().parse::<i32>()
+                    && year <= hi
+                {
+                    return true;
+                }
+            } else if let Some((a, b)) = p.split_once("..").or_else(|| p.split_once('-')) {
                 let lo = a.trim().parse::<i32>().unwrap_or(i32::MIN);
                 let hi = b.trim().parse::<i32>().unwrap_or(i32::MAX);
                 if year >= lo && year <= hi {
@@ -234,7 +733,7 @@ fn matches_year_spec(year: i32, val: &serde_json::Value) -> bool {
 }
 
 fn split_rule_values(raw: &str) -> Vec<String> {
-    raw.split(',')
+    raw.split([',', '，'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -265,12 +764,24 @@ pub fn format_movie_filename_with_fields(
     ext: &str,
     fields: &[String],
 ) -> String {
+    format_movie_filename_with_sep(title, year, parsed, ext, fields, " - ")
+}
+
+/// Format movie filename with a custom separator.
+pub fn format_movie_filename_with_sep(
+    title: &str,
+    year: Option<i32>,
+    parsed: &ParsedMedia,
+    ext: &str,
+    fields: &[String],
+    sep: &str,
+) -> String {
     let mut parts = vec![movie_base_name(title, year)];
     if !parsed.movie_part.is_empty() {
         parts.push(parsed.movie_part.clone());
     }
     parts.extend(media_tags_for_fields(parsed, fields));
-    format!("{}{}", join_name_parts(&parts), ext)
+    format!("{}{}", join_name_parts_with_sep(&parts, sep), ext)
 }
 
 /// Format TV episode filename matching Go `FormatEpisodeFileNameWithFields` (no year in filename).
@@ -280,18 +791,36 @@ pub fn format_episode_filename_with_fields(
     ext: &str,
     fields: &[String],
 ) -> String {
+    format_episode_filename_with_opts(title, None, parsed, ext, fields, " - ", false)
+}
+
+/// Format TV episode filename with configurable separator and optional release year.
+pub fn format_episode_filename_with_opts(
+    title: &str,
+    year: Option<i32>,
+    parsed: &ParsedMedia,
+    ext: &str,
+    fields: &[String],
+    sep: &str,
+    include_year: bool,
+) -> String {
     let season = parsed.season.unwrap_or(1).max(0);
     let episode = parsed.episode.unwrap_or(1).max(0);
     let ep_code = match parsed.episode_end.filter(|&end| end > episode) {
         Some(end) => format!("S{season:02}E{episode:02}-E{end:02}"),
         None => format!("S{season:02}E{episode:02}"),
     };
-    let mut parts = vec![sanitize_filename(title), ep_code];
+    let head = if include_year {
+        movie_base_name(title, year)
+    } else {
+        sanitize_filename(title)
+    };
+    let mut parts = vec![head, ep_code];
     if parsed.keep_episode_part && parsed.episode_part_num > 0 {
         parts.push(format!("part{}", parsed.episode_part_num));
     }
     parts.extend(media_tags_for_fields(parsed, fields));
-    format!("{}{}", join_name_parts(&parts), ext)
+    format!("{}{}", join_name_parts_with_sep(&parts, sep), ext)
 }
 
 /// Format extras/variant filename inside `<show>/extras/` matching Go `FormatExtraFileNameWithFields`.
@@ -300,6 +829,17 @@ pub fn format_extra_filename_with_fields(
     parsed: &ParsedMedia,
     ext: &str,
     fields: &[String],
+) -> String {
+    format_extra_filename_with_sep(title, parsed, ext, fields, " - ")
+}
+
+/// Format extras/variant filename with a custom separator.
+pub fn format_extra_filename_with_sep(
+    title: &str,
+    parsed: &ParsedMedia,
+    ext: &str,
+    fields: &[String],
+    sep: &str,
 ) -> String {
     let mut parts = vec![sanitize_filename(title)];
     let s = parsed.season.unwrap_or(0);
@@ -334,7 +874,7 @@ pub fn format_extra_filename_with_fields(
         parts.push(format!("part{}", parsed.episode_part_num));
     }
     parts.extend(media_tags_for_fields(parsed, fields));
-    format!("{}{}", join_name_parts(&parts), ext)
+    format!("{}{}", join_name_parts_with_sep(&parts, sep), ext)
 }
 
 /// Render selected media tags in configured order matching Go's 13 naming fields:
@@ -415,12 +955,17 @@ fn push_non_empty(out: &mut Vec<String>, val: &str) {
 }
 
 pub fn join_name_parts(parts: &[String]) -> String {
+    join_name_parts_with_sep(parts, " - ")
+}
+
+pub fn join_name_parts_with_sep(parts: &[String], sep: &str) -> String {
+    let effective_sep = if sep.is_empty() { " - " } else { sep };
     parts
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" - ")
+        .join(effective_sep)
 }
 
 // =============================================================================
@@ -430,12 +975,31 @@ pub fn join_name_parts(parts: &[String]) -> String {
 /// Render a target cloud path from template + parsed metadata + optional TMDB match.
 ///
 /// Defaults TV season folders to Go's `Season 1` (unpadded) when `template` is empty.
-/// Supports all 13+ naming template variables and cleans residual empty brackets/delimiters.
+/// Supports all 20+ naming template variables and cleans residual empty brackets/delimiters.
 pub fn render_target_path(
     base_dir: &str,
     template: &str,
     parsed: &ParsedMedia,
     tmdb: Option<&TmdbMatch>,
+) -> String {
+    render_target_path_with_context(
+        base_dir,
+        template,
+        parsed,
+        tmdb,
+        None,
+        &NamingPolicyConfig::default(),
+    )
+}
+
+/// Render a target path with additional category and [`NamingPolicyConfig`] context.
+pub fn render_target_path_with_context(
+    base_dir: &str,
+    template: &str,
+    parsed: &ParsedMedia,
+    tmdb: Option<&TmdbMatch>,
+    category: Option<&str>,
+    naming: &NamingPolicyConfig,
 ) -> String {
     let title = tmdb
         .map(|t| t.title.as_str())
@@ -504,6 +1068,10 @@ pub fn render_target_path(
     };
     let episode_end_pad = episode_end.map(|e| format!("{e:02}")).unwrap_or_default();
     let episode_end_raw = episode_end.map(|e| e.to_string()).unwrap_or_default();
+    let episode_code = match episode_end {
+        Some(end) => format!("S{season:02}E{episode:02}-E{end:02}"),
+        None => format!("S{season:02}E{episode:02}"),
+    };
 
     let hdr_str = if !parsed.hdr_formats.is_empty() {
         parsed.hdr_formats.join(" ")
@@ -520,17 +1088,52 @@ pub fn render_target_path(
     } else {
         String::new()
     };
+    let tmdb_id_num = tmdb
+        .map(|t| t.tmdb_id)
+        .filter(|&id| id > 0)
+        .or_else(|| parsed.tmdb_id_hint.filter(|&id| id > 0));
+    let tmdb_id_str = tmdb_id_num.map(|id| id.to_string()).unwrap_or_default();
+    let tmdb_tag_str = tmdb_id_num
+        .map(|id| format_tmdb_id_tag(id, &naming.tmdb_id_format))
+        .unwrap_or_default();
+    let imdb_id_str = tmdb.map(|t| t.imdb_id.trim()).unwrap_or_default();
+    let tvdb_id_str = tmdb
+        .map(|t| t.tvdb_id)
+        .filter(|&id| id > 0)
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let season_dir_str = season_dir_name_with_format(season, &naming.season_dir_format);
+    let air_date_str = parsed.air_date.as_deref().unwrap_or_default();
+    let tag_fields = if is_tv {
+        &naming.tv_fields
+    } else {
+        &naming.movie_fields
+    };
+    let media_tags_str = join_name_parts_with_sep(
+        &media_tags_for_fields(parsed, tag_fields),
+        &naming.separator,
+    );
+    let safe_cat = category.map(sanitize_category_path).unwrap_or_default();
 
     let rendered = effective_template
         .replace("{title}", &sanitize_filename(title))
         .replace("{original_title}", &sanitize_filename(orig_title))
         .replace("{year}", &year)
+        .replace("{tmdb_id}", &tmdb_id_str)
+        .replace("{tmdb_tag}", &tmdb_tag_str)
+        .replace("{imdb_id}", &sanitize_filename(imdb_id_str))
+        .replace("{tvdb_id}", &tvdb_id_str)
+        .replace("{category}", &safe_cat)
+        .replace("{season_dir}", &season_dir_str)
         .replace("{season:02}", &format!("{season:02}"))
         .replace("{season}", &season.to_string())
+        .replace("{episode_code}", &episode_code)
         .replace("{episode_end:02}", &episode_end_pad)
         .replace("{episode_end}", &episode_end_raw)
         .replace("{episode:02}", &episode_pad_str)
         .replace("{episode}", &episode_raw_str)
+        .replace("{air_date}", &sanitize_filename(air_date_str))
+        .replace("{media_tags}", &media_tags_str)
         .replace("{quality}", &parsed.resolution)
         .replace("{resolution}", &parsed.resolution)
         .replace("{source}", &parsed.source)
@@ -588,7 +1191,9 @@ fn cleanup_segment_delimiters(input: &str) -> String {
     loop {
         let before = s.clone();
         // Strip empty brackets / parens (including whitespace-only interiors)
-        for empty in ["()", "( )", "[]", "[ ]", "【】", "【 】", "（）", "（ ）", "{}"] {
+        for empty in [
+            "()", "( )", "[]", "[ ]", "【】", "【 】", "（）", "（ ）", "{}",
+        ] {
             s = s.replace(empty, " ");
         }
         // Collapse whitespace
@@ -611,8 +1216,22 @@ fn cleanup_segment_delimiters(input: &str) -> String {
     }
 }
 
+fn task_uses_custom_fields(task: &OrganizerTaskConfig, is_tv: bool) -> bool {
+    match task.naming_mode.trim().to_ascii_lowercase().as_str() {
+        "global" => false,
+        "custom" => true,
+        _ => {
+            if is_tv {
+                !task.tv_naming_fields.is_empty()
+            } else {
+                !task.movie_naming_fields.is_empty()
+            }
+        }
+    }
+}
+
 /// Resolve full canonical destination path for an [`OrganizerTaskConfig`] + [`CategoryPolicyConfig`]
-/// using Go's exact directory layout (`<dest>/<category>/<Title (Year)>/Season <N>/<filename>`).
+/// using default global naming settings.
 pub fn resolve_task_target_path(
     task: &OrganizerTaskConfig,
     movie_policy: &CategoryPolicyConfig,
@@ -622,9 +1241,34 @@ pub fn resolve_task_target_path(
     tmdb: Option<&TmdbMatch>,
     file_name: &str,
 ) -> Result<TargetPathPlan> {
+    resolve_task_target_path_with_naming(
+        task,
+        &NamingPolicyConfig::default(),
+        movie_policy,
+        tv_policy,
+        media_type,
+        parsed,
+        tmdb,
+        file_name,
+    )
+}
+
+/// Resolve full canonical destination path honoring both global [`NamingPolicyConfig`]
+/// (fields or template mode, separator, season directory format, TMDB ID tag, bilingual folder)
+/// and per-task custom overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_task_target_path_with_naming(
+    task: &OrganizerTaskConfig,
+    naming: &NamingPolicyConfig,
+    movie_policy: &CategoryPolicyConfig,
+    tv_policy: &CategoryPolicyConfig,
+    media_type: &str,
+    parsed: &ParsedMedia,
+    tmdb: Option<&TmdbMatch>,
+    file_name: &str,
+) -> Result<TargetPathPlan> {
     let is_tv = media_type.eq_ignore_ascii_case("tv")
-        || (media_type.is_empty()
-            && matches!(parsed.kind, Some(MediaKind::Tv | MediaKind::Anime)));
+        || (media_type.is_empty() && matches!(parsed.kind, Some(MediaKind::Tv | MediaKind::Anime)));
 
     let dest_root = if is_tv {
         task.tv_dest_path.trim()
@@ -644,38 +1288,136 @@ pub fn resolve_task_target_path(
         .map(|t| t.title.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(&parsed.title);
+    let original_title = tmdb
+        .map(|t| t.original_title.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!parsed.alternate_title.is_empty()).then_some(parsed.alternate_title.as_str())
+        });
     let year = tmdb.and_then(|t| t.year).or(parsed.year);
-    let base_name = movie_base_name(title, year);
-    if base_name.is_empty() {
-        return Err(HexError::InvalidInput("cannot format empty media title".into()));
+    let tmdb_id = tmdb
+        .map(|t| t.tmdb_id)
+        .filter(|&id| id > 0)
+        .or_else(|| parsed.tmdb_id_hint.filter(|&id| id > 0));
+    let work_dir = work_dir_name_with_policy(title, original_title, year, tmdb_id, naming);
+    if work_dir.is_empty() {
+        return Err(HexError::InvalidInput(
+            "cannot format empty media title".into(),
+        ));
     }
 
-    let category = match_category(tmdb, policy).unwrap_or_default();
-    let category_root = category_dest_path(dest_root, tmdb, policy);
+    let cat_match = match_category_with_media(tmdb, Some(parsed), policy);
+    let category = cat_match
+        .as_ref()
+        .map(|m| m.folder.clone())
+        .unwrap_or_default();
+    let category_root = category_dest_path_with_media(dest_root, tmdb, Some(parsed), policy);
     let ext = Path::new(file_name)
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| format!(".{s}"))
         .unwrap_or_else(|| parsed.ext.clone());
 
-    let (target_dir, target_name, is_extra) = if is_tv {
-        let show_dir = format!("{}/{base_name}", category_root.trim_end_matches('/'));
-        if should_archive_to_extras(parsed, file_name) {
-            let dir = format!("{show_dir}/extras");
-            let name = format_extra_filename_with_fields(title, parsed, &ext, &task.tv_naming_fields);
-            (dir, name, true)
+    let use_custom = task_uses_custom_fields(task, is_tv);
+    let is_extra = is_tv && should_archive_to_extras(parsed, file_name);
+
+    // Global template mode (when task doesn't override with custom fields)
+    if !use_custom && naming.mode.trim().eq_ignore_ascii_case("template") {
+        let custom_tpl = if is_tv {
+            if is_extra && !naming.tv_extra_template.trim().is_empty() {
+                Some(naming.tv_extra_template.as_str())
+            } else if !is_extra && !naming.tv_template.trim().is_empty() {
+                Some(naming.tv_template.as_str())
+            } else {
+                None
+            }
+        } else if !naming.movie_template.trim().is_empty() {
+            Some(naming.movie_template.as_str())
+        } else {
+            None
+        };
+
+        if let Some(tpl) = custom_tpl {
+            let mut parsed_with_ext = parsed.clone();
+            parsed_with_ext.ext = ext.clone();
+            let full = render_target_path_with_context(
+                &category_root,
+                tpl,
+                &parsed_with_ext,
+                tmdb,
+                Some(&category),
+                naming,
+            );
+            let p = Path::new(&full);
+            let target_name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name)
+                .to_owned();
+            let target_dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|| category_root.clone());
+            return Ok(TargetPathPlan {
+                category,
+                target_dir: normalize_cloud_path(&target_dir),
+                target_name,
+                target_path: normalize_cloud_path(&full),
+                is_extra,
+            });
+        }
+    }
+
+    let fields = if use_custom {
+        if is_tv {
+            &task.tv_naming_fields
+        } else {
+            &task.movie_naming_fields
+        }
+    } else if is_tv {
+        &naming.tv_fields
+    } else {
+        &naming.movie_fields
+    };
+    let sep = if naming.separator.is_empty() {
+        " - "
+    } else {
+        naming.separator.as_str()
+    };
+
+    let (target_dir, target_name) = if is_tv {
+        let show_dir = format!("{}/{work_dir}", category_root.trim_end_matches('/'));
+        if is_extra {
+            let extras_folder = sanitize_category_path(&naming.extras_dir_name);
+            let extras_folder = if extras_folder.is_empty() {
+                "extras".to_owned()
+            } else {
+                extras_folder
+            };
+            let dir = format!("{show_dir}/{extras_folder}");
+            let name = format_extra_filename_with_sep(title, parsed, &ext, fields, sep);
+            (dir, name)
         } else {
             let s = parsed.season.unwrap_or(1);
-            let dir = format!("{show_dir}/{}", season_dir_name(s));
-            let name =
-                format_episode_filename_with_fields(title, parsed, &ext, &task.tv_naming_fields);
-            (dir, name, false)
+            let dir = format!(
+                "{show_dir}/{}",
+                season_dir_name_with_format(s, &naming.season_dir_format)
+            );
+            let name = format_episode_filename_with_opts(
+                title,
+                year,
+                parsed,
+                &ext,
+                fields,
+                sep,
+                naming.tv_filename_include_year,
+            );
+            (dir, name)
         }
     } else {
-        let dir = format!("{}/{base_name}", category_root.trim_end_matches('/'));
-        let name =
-            format_movie_filename_with_fields(title, year, parsed, &ext, &task.movie_naming_fields);
-        (dir, name, false)
+        let dir = format!("{}/{work_dir}", category_root.trim_end_matches('/'));
+        let name = format_movie_filename_with_sep(title, year, parsed, &ext, fields, sep);
+        (dir, name)
     };
 
     let target_dir = normalize_cloud_path(&target_dir);
@@ -708,7 +1450,10 @@ mod tests {
     #[test]
     fn sanitize_matches_go_safe115_name() {
         assert_eq!(sanitize_filename("Dune: Part Two"), "Dune - Part Two");
-        assert_eq!(sanitize_filename("Spider-Man: \"Home\""), "Spider-Man - 'Home'");
+        assert_eq!(
+            sanitize_filename("Spider-Man: \"Home\""),
+            "Spider-Man - 'Home'"
+        );
         assert_eq!(sanitize_filename("A/B\\C*D?E<F>G|H"), "A B C D E F G H");
     }
 
@@ -771,6 +1516,10 @@ mod tests {
         };
         assert_eq!(
             match_category(Some(&anime_movie), &movie_policy).as_deref(),
+            Some("日本动画电影")
+        );
+        assert_eq!(
+            match_category(Some(&anime_movie), &hexgate_core::classic_movie_policy()).as_deref(),
             Some("动画电影")
         );
 
@@ -823,7 +1572,10 @@ mod tests {
         .collect();
         let formatted = format_episode_filename_with_fields("人生切割术", &p, ".mkv", &fields);
         assert!(formatted.contains("DDP 5.1"), "got: {formatted}");
-        assert!(!formatted.contains("DDP 5.1 - 5.1"), "channels should not duplicate: {formatted}");
+        assert!(
+            !formatted.contains("DDP 5.1 - 5.1"),
+            "channels should not duplicate: {formatted}"
+        );
         assert!(formatted.contains("10-bit") && formatted.contains("60fps"));
     }
 
@@ -941,6 +1693,246 @@ mod tests {
         assert_eq!(
             match_category(Some(&unknown), &scrambled).as_deref(),
             Some("未分类")
+        );
+    }
+
+    #[test]
+    fn fine_policy_distinguishes_hk_tw_from_cn_and_splits_regions() {
+        let tv_policy = default_tv_policy();
+
+        // Pure HK show -> 港台剧
+        let hk = TmdbMatch {
+            tmdb_id: 10,
+            title: "新闻女王".into(),
+            media_type: "tv".into(),
+            origin_country: vec!["HK".into()],
+            original_language: "cn".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_category(Some(&hk), &tv_policy).as_deref(),
+            Some("港台剧")
+        );
+
+        // CN+HK co-production -> excluded from 港台剧 (exclude_origin_country: CN), matches 国产剧
+        let cn_hk = TmdbMatch {
+            tmdb_id: 11,
+            title: "繁花".into(),
+            media_type: "tv".into(),
+            origin_country: vec!["CN".into(), "HK".into()],
+            original_language: "zh".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_category(Some(&cn_hk), &tv_policy).as_deref(),
+            Some("国产剧")
+        );
+
+        // US / GB / FR / JP / KR / TH
+        for (country, expected) in [
+            ("US", "美剧"),
+            ("GB", "英剧"),
+            ("FR", "欧洲剧"),
+            ("JP", "日剧"),
+            ("KR", "韩剧"),
+            ("TH", "东南亚剧"),
+        ] {
+            let show = TmdbMatch {
+                tmdb_id: 20,
+                title: "Test".into(),
+                media_type: "tv".into(),
+                origin_country: vec![country.into()],
+                ..Default::default()
+            };
+            assert_eq!(
+                match_category(Some(&show), &tv_policy).as_deref(),
+                Some(expected),
+                "country={country}"
+            );
+        }
+
+        // US animation -> 欧美动画
+        let us_anim = TmdbMatch {
+            tmdb_id: 30,
+            title: "双城之战".into(),
+            media_type: "tv".into(),
+            genre_ids: vec![16, 10759],
+            origin_country: vec!["US".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            match_category(Some(&us_anim), &tv_policy).as_deref(),
+            Some("欧美动画")
+        );
+    }
+
+    #[test]
+    fn advanced_category_conditions_and_nested_folder_trace() {
+        let policy = CategoryPolicyConfig(vec![
+            hexgate_core::config::CategoryRuleConfig {
+                name: "已禁用规则".into(),
+                enabled: false,
+                resolution: "2160p".into(),
+                ..Default::default()
+            },
+            hexgate_core::config::CategoryRuleConfig {
+                name: "4K 杜比精选".into(),
+                folder: "精选/4K杜比/../高分".into(), // `..` must be stripped safely
+                resolution: "4K".into(),
+                hdr: "dv".into(),
+                vote_average_min: "8.0".into(),
+                year: "2020-2026".into(),
+                keywords: "/dune|沙丘/i".into(),
+                ..Default::default()
+            },
+            hexgate_core::config::CategoryRuleConfig {
+                name: "经典高分老片".into(),
+                folder: "电影/经典".into(),
+                year: "..2000".into(),
+                vote_average_min: "8.5".into(),
+                exclude_genre_ids: "16".into(),
+                ..Default::default()
+            },
+            hexgate_core::config::CategoryRuleConfig {
+                name: "未分类".into(),
+                ..Default::default()
+            },
+        ]);
+
+        let parsed_4k = parse_media_filename("Dune.Part.Two.2024.2160p.WEB-DL.DV.HEVC.mkv");
+        let dune = TmdbMatch {
+            tmdb_id: 693134,
+            title: "沙丘2".into(),
+            original_title: "Dune: Part Two".into(),
+            year: Some(2024),
+            media_type: "movie".into(),
+            vote_average: 8.3,
+            ..Default::default()
+        };
+        let (matched, trace) = evaluate_category_policy(Some(&dune), Some(&parsed_4k), &policy);
+        assert_eq!(
+            matched.as_ref().map(|m| m.folder.as_str()),
+            Some("精选/4K杜比/高分")
+        );
+        assert_eq!(trace.len(), 4);
+        assert!(!trace[0].enabled && !trace[0].matched);
+        assert!(trace[1].matched);
+        assert_eq!(trace[1].folder, "精选/4K杜比/高分");
+        assert_eq!(
+            category_dest_path_with_media("/Media/Movies", Some(&dune), Some(&parsed_4k), &policy),
+            "/Media/Movies/精选/4K杜比/高分"
+        );
+
+        // Nested preset splits 4K movies into `4K电影`
+        let nested_res = match_category_with_media(
+            Some(&dune),
+            Some(&parsed_4k),
+            &hexgate_core::nested_movie_policy(),
+        )
+        .unwrap();
+        assert_eq!(nested_res.folder, "4K电影");
+    }
+
+    #[test]
+    fn global_naming_policy_fields_and_template_and_task_inheritance() {
+        let parsed = parse_media_filename("Severance.S02E05.2160p.WEB-DL.DV.HEVC.DDP5.1-NTb.mkv");
+        let tmdb = TmdbMatch {
+            tmdb_id: 95396,
+            title: "人生切割术".into(),
+            original_title: "Severance".into(),
+            year: Some(2022),
+            media_type: "tv".into(),
+            origin_country: vec!["US".into()],
+            ..Default::default()
+        };
+        let tv_policy = default_tv_policy();
+        let movie_policy = default_movie_policy();
+
+        // 1. Global fields mode with TMDB tag, Season 02, bilingual title, custom separator & TV year
+        let naming = NamingPolicyConfig {
+            mode: "fields".into(),
+            separator: ".".into(),
+            season_dir_format: "season_pad".into(),
+            include_tmdb_id: true,
+            tmdb_id_format: "tmdbid".into(),
+            include_original_title: true,
+            tv_filename_include_year: true,
+            extras_dir_name: "Extras".into(),
+            tv_fields: vec!["quality".into(), "hdr".into(), "video_codec".into()],
+            ..Default::default()
+        };
+        let task_global = OrganizerTaskConfig {
+            name: "t1".into(),
+            tv_dest_path: "/Media/TV".into(),
+            naming_mode: "global".into(),
+            tv_naming_fields: vec!["source".into()], // ignored when naming_mode == "global"
+            ..Default::default()
+        };
+        let plan = resolve_task_target_path_with_naming(
+            &task_global,
+            &naming,
+            &movie_policy,
+            &tv_policy,
+            "tv",
+            &parsed,
+            Some(&tmdb),
+            "Severance.S02E05.2160p.WEB-DL.DV.HEVC.DDP5.1-NTb.mkv",
+        )
+        .unwrap();
+        assert_eq!(plan.category, "美剧");
+        assert_eq!(
+            plan.target_path,
+            "/Media/TV/美剧/人生切割术 Severance (2022) {tmdbid-95396}/Season 02/人生切割术 (2022).S02E05.2160p.Dolby Vision.HEVC.mkv"
+        );
+
+        // 2. Legacy task with non-empty tv_naming_fields and empty naming_mode preserves custom fields
+        let task_legacy = OrganizerTaskConfig {
+            name: "t2".into(),
+            tv_dest_path: "/Media/TV".into(),
+            naming_mode: String::new(),
+            tv_naming_fields: vec!["source".into()],
+            ..Default::default()
+        };
+        let legacy_plan = resolve_task_target_path_with_naming(
+            &task_legacy,
+            &naming,
+            &movie_policy,
+            &tv_policy,
+            "tv",
+            &parsed,
+            Some(&tmdb),
+            "Severance.S02E05.2160p.WEB-DL.DV.HEVC.DDP5.1-NTb.mkv",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_plan.target_name,
+            "人生切割术 (2022).S02E05.WEB-DL.mkv"
+        );
+
+        // 3. Global template mode with {tmdb_tag}, {season_dir}, {episode_code}, {media_tags}
+        let tpl_naming = NamingPolicyConfig {
+            mode: "template".into(),
+            season_dir_format: "s_pad".into(),
+            include_tmdb_id: true,
+            tmdb_id_format: "tmdb".into(),
+            tv_fields: vec!["quality".into(), "video_codec".into()],
+            tv_template: "{title} ({year}) {tmdb_tag}/{season_dir}/{title} - {episode_code} [{media_tags}]{ext}".into(),
+            ..Default::default()
+        };
+        let tpl_plan = resolve_task_target_path_with_naming(
+            &task_global,
+            &tpl_naming,
+            &movie_policy,
+            &tv_policy,
+            "tv",
+            &parsed,
+            Some(&tmdb),
+            "Severance.S02E05.2160p.WEB-DL.DV.HEVC.DDP5.1-NTb.mkv",
+        )
+        .unwrap();
+        assert_eq!(
+            tpl_plan.target_path,
+            "/Media/TV/美剧/人生切割术 (2022) {tmdb-95396}/S02/人生切割术 - S02E05 [2160p - HEVC].mkv"
         );
     }
 }

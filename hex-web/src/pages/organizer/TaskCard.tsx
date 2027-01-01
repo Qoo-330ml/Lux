@@ -3,7 +3,8 @@
  * 将高频的来源/目标目录置于首屏，命名规则、最小体积、演练模式、定时与 STRM 联动收拢至高级选项。
  */
 import { memo } from "react"
-import { Clock, Settings, Trash2 } from "lucide-react"
+import { useNavigate } from "react-router-dom"
+import { Clock, ExternalLink, FolderTree, Settings, Trash2 } from "lucide-react"
 import { AdvancedSection } from "@/components/ui/advanced-section"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -15,6 +16,7 @@ import SchedulePicker from "@/components/SchedulePicker"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import NamingRuleBuilder from "./NamingRuleBuilder"
 import { resolveCloudDriverOptionValue, type CloudDriverOption } from "@/lib/config"
+import { hexRoute } from "@/lib/utils"
 import type { LocalMetadataConfig, OrganizerStrmTask, OrganizerTask } from "./types"
 
 type TaskCardProps = {
@@ -44,6 +46,14 @@ const TaskCard = memo(function TaskCard({
   onOpenMetadataSettings,
   onDone,
 }: TaskCardProps) {
+  const navigate = useNavigate()
+  const effectiveNamingMode: "global" | "custom" =
+    task.naming_mode === "custom" ||
+    (task.naming_mode !== "global" &&
+      (task.movie_naming_fields.length > 0 || task.tv_naming_fields.length > 0))
+      ? "custom"
+      : "global"
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -209,18 +219,64 @@ const TaskCard = memo(function TaskCard({
           />
         </div>
 
-        <NamingRuleBuilder
-          title="电影命名规则"
-          kind="movie"
-          value={task.movie_naming_fields}
-          onChange={fields => onUpdateTask(index, "movie_naming_fields", fields)}
-        />
-        <NamingRuleBuilder
-          title="剧集命名规则"
-          kind="tv"
-          value={task.tv_naming_fields}
-          onChange={fields => onUpdateTask(index, "tv_naming_fields", fields)}
-        />
+        <div className="space-y-3 rounded-xl border border-border bg-secondary/20 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <FolderTree className="h-3.5 w-3.5 text-primary" />
+              命名规则来源
+            </div>
+            <SegmentedControl
+              value={effectiveNamingMode}
+              onChange={v => onUpdateTask(index, "naming_mode", v === "custom" ? "custom" : "global")}
+              options={[
+                { value: "global", label: "跟随全局规则" },
+                { value: "custom", label: "本任务自定义" },
+              ]}
+            />
+          </div>
+
+          {effectiveNamingMode === "global" ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/60 px-3 py-2.5 text-xs text-muted-foreground">
+              <span>当前将自动使用「分类与命名」中配置的全局地区分类、目录结构与重命名规则。</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="shrink-0 gap-1"
+                onClick={() => navigate(hexRoute("/rules"))}
+              >
+                前往「分类与命名」
+                <ExternalLink className="h-3 w-3" />
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>仅覆盖本任务的文件名标签；分类文件夹、TMDB ID 与季目录格式仍统一由「分类与命名」管理。</span>
+                <button
+                  type="button"
+                  onClick={() => navigate(hexRoute("/rules"))}
+                  className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                >
+                  调整分类与目录结构
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              </div>
+              <NamingRuleBuilder
+                title="本任务电影命名标签"
+                kind="movie"
+                value={task.movie_naming_fields}
+                onChange={fields => onUpdateTaskFields(index, { naming_mode: "custom", movie_naming_fields: fields })}
+              />
+              <NamingRuleBuilder
+                title="本任务剧集命名标签"
+                kind="tv"
+                value={task.tv_naming_fields}
+                onChange={fields => onUpdateTaskFields(index, { naming_mode: "custom", tv_naming_fields: fields })}
+              />
+            </div>
+          )}
+        </div>
 
         <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-secondary/25">
           <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">

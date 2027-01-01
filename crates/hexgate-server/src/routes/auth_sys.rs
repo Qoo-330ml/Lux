@@ -9615,7 +9615,15 @@ mod tests {
             .map(|r| r.name.clone())
             .collect();
         assert_eq!(expected_tv_order[0], "国漫");
-        assert_eq!(expected_tv_order[5], "国产剧");
+        let idx_gangtai = expected_tv_order
+            .iter()
+            .position(|n| n == "港台剧")
+            .expect("missing 港台剧");
+        let idx_guochan = expected_tv_order
+            .iter()
+            .position(|n| n == "国产剧")
+            .expect("missing 国产剧");
+        assert!(idx_gangtai < idx_guochan, "港台剧 must precede 国产剧");
         assert_eq!(expected_tv_order.last().map(String::as_str), Some("未分类"));
 
         // 1. GET /api/config must preserve exact JSON key order for `tv` (not BTreeMap-sorted).
@@ -9666,12 +9674,74 @@ mod tests {
 
         let yaml_on_disk = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
         let reloaded: HexgateConfig = serde_yaml_ng::from_str(&yaml_on_disk).unwrap();
-        let reloaded_order: Vec<String> = reloaded
-            .tv
-            .rules()
-            .iter()
-            .map(|r| r.name.clone())
-            .collect();
+        let reloaded_order: Vec<String> =
+            reloaded.tv.rules().iter().map(|r| r.name.clone()).collect();
         assert_eq!(reloaded_order, expected_tv_order);
+    }
+
+    #[tokio::test]
+    async fn organizer_rules_presets_and_preview_api_work_with_draft_overrides() {
+        let (_dir, state, _auth_app, tok) = setup_app().await;
+        let app = crate::routes::organizer_sub::routes().with_state(state);
+
+        let (st_presets, _, presets_bytes) = send_req(
+            &app,
+            "GET",
+            "/api/organizer/rules/presets",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_presets, StatusCode::OK);
+        let presets_val: serde_json::Value = serde_json::from_slice(&presets_bytes).unwrap();
+        let cat_presets = presets_val["category_presets"].as_array().unwrap();
+        assert_eq!(cat_presets.len(), 3);
+        assert_eq!(cat_presets[0]["id"], "fine");
+        assert!(presets_val["naming_presets"].as_array().unwrap().len() >= 4);
+
+        // Preview with default fine TV policy + draft naming override (TMDB ID + Season 02)
+        let preview_body = serde_json::json!({
+            "media_type": "tv",
+            "file_name": "Severance.S02E05.2160p.WEB-DL.DV.HEVC.DDP5.1-NTb.mkv",
+            "title": "人生切割术",
+            "original_title": "Severance",
+            "year": 2022,
+            "tmdb_id": 95396,
+            "origin_country": ["US"],
+            "original_language": "en",
+            "vote_average": 8.4,
+            "naming": {
+                "mode": "fields",
+                "separator": " - ",
+                "season_dir_format": "season_pad",
+                "include_tmdb_id": true,
+                "tmdb_id_format": "tmdb",
+                "tv_fields": ["quality", "hdr", "video_codec"]
+            }
+        });
+        let (st_preview, _, preview_bytes) = send_req(
+            &app,
+            "POST",
+            "/api/organizer/rules/preview",
+            Some(&tok),
+            &[],
+            Some(preview_body),
+        )
+        .await;
+        assert_eq!(st_preview, StatusCode::OK);
+        let preview_val: serde_json::Value = serde_json::from_slice(&preview_bytes).unwrap();
+        assert_eq!(preview_val["plan"]["category"], "美剧");
+        assert_eq!(
+            preview_val["plan"]["target_path"],
+            "/Media/TV/美剧/人生切割术 (2022) {tmdb-95396}/Season 02/人生切割术 - S02E05 - 2160p - Dolby Vision - HEVC.mkv"
+        );
+        assert!(
+            preview_val["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == "美剧" && item["matched"] == true)
+        );
     }
 }

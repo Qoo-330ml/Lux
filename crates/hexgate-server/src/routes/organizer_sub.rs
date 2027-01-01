@@ -17,58 +17,61 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::future::join_all;
 use hexgate_core::config::{
-    OrganizerTaskConfig, PluginInstanceConfig, DEFAULT_TRANSFER_INBOX_DIR,
+    CategoryPolicyConfig, DEFAULT_TRANSFER_INBOX_DIR, NamingPolicyConfig, OrganizerTaskConfig,
+    PluginInstanceConfig, classic_movie_policy, classic_tv_policy, default_movie_policy,
+    default_tv_policy, nested_movie_policy, nested_tv_policy,
 };
-use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver, VfsKind};
+use hexgate_core::{HexError, HexgateConfig, StorageDriver, VfsKind, normalize_cloud_path};
 use hexgate_db::{
-    binding_scope_for_strm_task, normalize_organizer_correction_title, DownloadEpisodePlanRow,
-    MediaCandidateFilter, MediaItemRow, MediaPipelineJobRow, MediaSeasonRow,
-    OrganizerCorrectionRow, OrganizerRecordQuery, ResourceCandidateRow, ShareTransferSnapshotRow,
-    SubscriptionActivityRow, SubscriptionAttemptRow, SubscriptionRow, SubscriptionRuleSetRow,
+    DownloadEpisodePlanRow, MediaCandidateFilter, MediaItemRow, MediaPipelineJobRow,
+    MediaSeasonRow, OrganizerCorrectionRow, OrganizerRecordQuery, ResourceCandidateRow,
+    ShareTransferSnapshotRow, SubscriptionActivityRow, SubscriptionAttemptRow, SubscriptionRow,
+    SubscriptionRuleSetRow, binding_scope_for_strm_task, normalize_organizer_correction_title,
 };
 use hexgate_organizer::parser::{is_ignored_sample_or_extra, is_video_file};
 use hexgate_organizer::{
-    build_download_episode_plan, enrich_episode_plan_rows, parse_media_filename,
-    plan_direct_targets, summarize_episode_plan_rows, summarize_single_episode_plan,
     DirectTargetInput, EpisodePlanBuildInput, EpisodePlanFileInput, LocalOrganizer,
-    LocalOrganizerOptions, ManualReorganizeRequest, OrganizeRunOptions, OrganizerEngine,
-    TmdbDiscoverItem, MEDIA_ERROR_SNAPSHOT_MISSING,
+    LocalOrganizerOptions, MEDIA_ERROR_SNAPSHOT_MISSING, ManualReorganizeRequest,
+    OrganizeRunOptions, OrganizerEngine, TmdbDiscoverItem, TmdbMatch, build_download_episode_plan,
+    enrich_episode_plan_rows, evaluate_category_policy, parse_media_filename, plan_direct_targets,
+    resolve_task_target_path_with_naming, summarize_episode_plan_rows,
+    summarize_single_episode_plan,
 };
 use hexgate_services::{BrowseQuery, HexPoolGatewayClient};
 use hexgate_sources::{
-    extract_magnet_info_hash, normalize_info_hash, parse_torrent_metadata,
-    ptcatalog::DRIVER_CUSTOM_SCRIPT, AddTorrentOptions, AnimeRssConfig, AnimeRssSource, AnimeSite,
-    PtSource, PtSourceConfig, SearchQuery, SourceItem, SourcePayload, TorrentMetadata,
+    AddTorrentOptions, AnimeRssConfig, AnimeRssSource, AnimeSite, PtSource, PtSourceConfig,
+    SearchQuery, SourceItem, SourcePayload, TorrentMetadata, extract_magnet_info_hash,
+    normalize_info_hash, parse_torrent_metadata, ptcatalog::DRIVER_CUSTOM_SCRIPT,
 };
 use hexgate_strm::{
-    resolve_effective_task_for_driver, resolve_strm_output_path,
-    scoped_baseline_task_key_for_task, StrmRunOptions,
+    StrmRunOptions, resolve_effective_task_for_driver, resolve_strm_output_path,
+    scoped_baseline_task_key_for_task,
 };
 use hexgate_subscription::{
-    build_cloud_offline_batches, candidate_input_to_resource_row, compute_pending_hints,
-    decode_rule_set_row, detect_episode_part_from_title, detect_identity_twins,
-    effective_delivery_order, estimate_import_lead_time, evaluate_rule_set_for_media,
-    evaluate_upgrade, extract_115_share_code, extract_ed2k_info_hash, extract_hexpool_sha1,
-    inspect_resource_links, is_115_storage_provider, is_backfill_release,
-    is_locked_dian115_reference, load_pinned_shares, load_smart_memory,
-    load_wanted_selection_state, load_wanted_selection_states_batch, match_prepared_identity,
-    match_share_files_to_wanted_with_satisfied_parts, merge_unique_parts,
+    CandidateEvalOptions, CandidateIdentityInput, CandidateInput, DEFAULT_DELIVERY_ORDER,
+    DeliveryCapabilities, DeliveryDispatchRecordInput, DeliveryRoute, EpisodeCap, IdentityTwin,
+    MediaIdentity, MediaIdentityMeta, OfflineSubmissionBatch, ParsedCandidate, PartFollowupOptions,
+    PinnedShare, PinnedShareWatcher, PostDeliveryOrchestrator, PreparedMediaIdentity,
+    PtTorrentFile, QualityPreference, QualitySnapshot, ReleaseFact, RuleScope, RuleSetSpec,
+    ShareCacheManager, ShareFileEntry, ShareListFetchStatus, ShareListFetcher,
+    ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest, SmartMemoryView, SmartPolicy,
+    SubscriptionGapMeta, UnitEvalAction, WantedSelectionState, build_cloud_offline_batches,
+    candidate_input_to_resource_row, compute_pending_hints, decode_rule_set_row,
+    detect_episode_part_from_title, detect_identity_twins, effective_delivery_order,
+    estimate_import_lead_time, evaluate_rule_set_for_media, evaluate_upgrade,
+    extract_115_share_code, extract_ed2k_info_hash, extract_hexpool_sha1, inspect_resource_links,
+    is_115_storage_provider, is_backfill_release, is_locked_dian115_reference, load_pinned_shares,
+    load_smart_memory, load_wanted_selection_state, load_wanted_selection_states_batch,
+    match_prepared_identity, match_share_files_to_wanted_with_satisfied_parts, merge_unique_parts,
     normalize_storage_provider, normalize_title, parse_candidate, pick_rule_set,
     prepare_media_identity, quality_vector, route_candidate_input, save_pinned_shares,
     save_smart_memory_optimistic, save_wanted_selection_state, select_pt_torrent_files_for_wanted,
     series_key, smart_eligible, snapshot_from_parsed, split_offline_urls, wanted_unit_keys,
-    watchable, CandidateEvalOptions, CandidateIdentityInput, CandidateInput, DeliveryCapabilities,
-    DeliveryDispatchRecordInput, DeliveryRoute, EpisodeCap, IdentityTwin, MediaIdentity,
-    MediaIdentityMeta, OfflineSubmissionBatch, PartFollowupOptions, ParsedCandidate, PinnedShare,
-    PinnedShareWatcher, PostDeliveryOrchestrator, PreparedMediaIdentity, PtTorrentFile,
-    QualityPreference, QualitySnapshot, ReleaseFact, RuleScope, RuleSetSpec, ShareCacheManager,
-    ShareFileEntry, ShareListFetchStatus, ShareListFetcher, ShareTransferBackend,
-    ShareTransferOutcome, ShareTransferRequest, SmartMemoryView, SmartPolicy, SubscriptionGapMeta,
-    UnitEvalAction, WantedSelectionState, DEFAULT_DELIVERY_ORDER,
+    watchable,
 };
 use hexgate_upload::TaskKind;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -113,9 +116,11 @@ pub fn routes() -> Router<AppState> {
             "/api/organizer/records/{id}/reorganize",
             post(reorganize_record),
         )
+        .route("/api/organizer/direct-plan", post(direct_plan_preview))
+        .route("/api/organizer/rules/presets", get(organizer_rules_presets))
         .route(
-            "/api/organizer/direct-plan",
-            post(direct_plan_preview),
+            "/api/organizer/rules/preview",
+            post(organizer_rules_preview),
         )
         .route(
             "/api/organizer/direct-plan/preview",
@@ -148,7 +153,10 @@ pub fn routes() -> Router<AppState> {
             "/api/media-pipelines/{id}",
             get(get_media_pipeline).delete(delete_media_pipeline),
         )
-        .route("/api/media-pipelines/{id}/retry", post(retry_media_pipeline))
+        .route(
+            "/api/media-pipelines/{id}/retry",
+            post(retry_media_pipeline),
+        )
         .route(
             "/api/media-pipelines/{id}/release",
             post(release_media_pipeline),
@@ -169,7 +177,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/sources/search-meta", get(get_source_search_meta))
         .route("/api/sources/search", post(search_sources))
-        .route("/api/sources/feed", get(fetch_sources_feed).post(fetch_sources_feed))
+        .route(
+            "/api/sources/feed",
+            get(fetch_sources_feed).post(fetch_sources_feed),
+        )
         .route("/api/sources/diagnose", post(diagnose_sources))
         .route("/api/sources/share-preview", post(preview_source_share))
         .route("/api/sources/preview", post(preview_source_share))
@@ -326,26 +337,17 @@ pub fn routes() -> Router<AppState> {
             "/api/subscriptions/{id}/episode-hints/{season}/dismiss",
             post(dismiss_sub_episode_hint),
         )
-        .route(
-            "/api/subscriptions/{id}/attempts",
-            get(list_sub_attempts),
-        )
+        .route("/api/subscriptions/{id}/attempts", get(list_sub_attempts))
         .route(
             "/api/subscriptions/{id}/activities",
             get(list_sub_activities),
         )
-        .route(
-            "/api/subscriptions/{id}/notices",
-            get(list_sub_notices),
-        )
+        .route("/api/subscriptions/{id}/notices", get(list_sub_notices))
         .route(
             "/api/subscriptions/{id}/candidates",
             get(list_sub_candidates),
         )
-        .route(
-            "/api/subscriptions/{id}/schedules",
-            get(list_sub_schedules),
-        )
+        .route("/api/subscriptions/{id}/schedules", get(list_sub_schedules))
         .route(
             "/api/subscriptions/{id}/wanted/{wanted_id}/grab-now",
             post(grab_wanted_now),
@@ -432,9 +434,7 @@ fn strip_sensitive_query_params(raw: &str) -> String {
 fn is_pt_source_or_url(plugin_type: &str, source_kind: &str, url: &str) -> bool {
     let pt = plugin_type.trim().to_ascii_lowercase();
     let sk = source_kind.trim().to_ascii_lowercase();
-    matches!(pt.as_str(), "pt" | "torznab")
-        || sk == "pt"
-        || url_has_sensitive_credentials(url)
+    matches!(pt.as_str(), "pt" | "torznab") || sk == "pt" || url_has_sensitive_credentials(url)
 }
 
 fn sanitize_client_download_url(
@@ -564,10 +564,7 @@ fn find_matching_cloud_organizer_task(
     }
 }
 
-fn resolve_strm_driver_for_org(
-    state: &AppState,
-    raw_name: &str,
-) -> Option<Arc<dyn StorageDriver>> {
+fn resolve_strm_driver_for_org(state: &AppState, raw_name: &str) -> Option<Arc<dyn StorageDriver>> {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
         return state.drivers.default_115().or_else(|| {
@@ -661,11 +658,9 @@ fn find_plugin_instance_for_source<'a>(
 ) -> Option<&'a PluginInstanceConfig> {
     let sid = source_id.trim();
     if !sid.is_empty()
-        && let Some(inst) = cfg
-            .plugins
-            .instances
-            .iter()
-            .find(|i| i.enabled && (i.id.eq_ignore_ascii_case(sid) || i.name.eq_ignore_ascii_case(sid)))
+        && let Some(inst) = cfg.plugins.instances.iter().find(|i| {
+            i.enabled && (i.id.eq_ignore_ascii_case(sid) || i.name.eq_ignore_ascii_case(sid))
+        })
     {
         return Some(inst);
     }
@@ -687,8 +682,14 @@ fn find_plugin_instance_for_source<'a>(
 }
 
 pub(crate) enum FetchedTorrentPayload {
-    Torrent { bytes: Vec<u8>, meta: TorrentMetadata },
-    Magnet { url: String, info_hash: String },
+    Torrent {
+        bytes: Vec<u8>,
+        meta: TorrentMetadata,
+    },
+    Magnet {
+        url: String,
+        info_hash: String,
+    },
 }
 
 fn build_pt_source_config_from_instance(
@@ -709,10 +710,7 @@ fn build_pt_source_config_from_instance(
             .to_owned()
     };
     let extra_bool = |key: &str, def: bool| -> bool {
-        inst.extra
-            .get(key)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(def)
+        inst.extra.get(key).and_then(|v| v.as_bool()).unwrap_or(def)
     };
     let token = inst.token.trim().to_owned();
     let cookie = extra_str("cookie");
@@ -776,13 +774,7 @@ fn build_pt_source_from_instance(
             if cfg.site_id.trim().is_empty() || cfg.site_id.eq_ignore_ascii_case(&cfg.id) {
                 cfg.site_id = resolved_id;
             }
-            PtSource::from_config_with_custom_adapter(
-                cfg,
-                Some(pkg),
-                settings,
-                authorization,
-            )
-            .ok()
+            PtSource::from_config_with_custom_adapter(cfg, Some(pkg), settings, authorization).ok()
         }
         Ok(None) => PtSource::from_config(cfg).ok(),
         Err(_) => None,
@@ -849,15 +841,13 @@ pub(crate) async fn fetch_torrent_payload_bytes(
 
     // 0. D4-P2-2: Prefer registered external UDS source plugins (`/v1/instances/{id}/source/payload`)
     //    before falling back to ephemeral built-in PT/Anime builders or generic HTTP GET.
-    if let Some(remote_src) =
-        crate::routes::hexpool_pt_mcp::resolve_external_uds_source_for_payload(
-            state,
-            &cfg,
-            source_id,
-            trimmed,
-            &global_proxy,
-        )
-    {
+    if let Some(remote_src) = crate::routes::hexpool_pt_mcp::resolve_external_uds_source_for_payload(
+        state,
+        &cfg,
+        source_id,
+        trimmed,
+        &global_proxy,
+    ) {
         match remote_src
             .fetch_torrent_payload(external_id, trimmed, false)
             .await
@@ -886,7 +876,12 @@ pub(crate) async fn fetch_torrent_payload_bytes(
                     let meta = parse_torrent_metadata(&bytes)?;
                     return Ok(FetchedTorrentPayload::Torrent { bytes, meta });
                 }
-                if payload.url.trim().to_ascii_lowercase().starts_with("magnet:?") {
+                if payload
+                    .url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("magnet:?")
+                {
                     let mag = payload.url.trim().to_owned();
                     return Ok(FetchedTorrentPayload::Magnet {
                         info_hash: if !payload.info_hash.trim().is_empty() {
@@ -908,8 +903,7 @@ pub(crate) async fn fetch_torrent_payload_bytes(
     if let Some(inst) = find_plugin_instance_for_source(&cfg, source_id, trimmed) {
         let kind = inst.plugin_type.trim().to_ascii_lowercase();
         if matches!(kind.as_str(), "pt" | "torznab")
-            && let Some(pt) =
-                build_pt_source_from_instance(state, inst, &state_dir, &global_proxy)
+            && let Some(pt) = build_pt_source_from_instance(state, inst, &state_dir, &global_proxy)
         {
             let payload = pt.fetch_torrent_payload(trimmed, external_id).await?;
             if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {
@@ -963,7 +957,9 @@ pub(crate) async fn fetch_torrent_payload_bytes(
     let parsed_url = reqwest::Url::parse(trimmed)
         .map_err(|_| HexError::InvalidInput("无效的种子下载 URL".into()))?;
     if !matches!(parsed_url.scheme(), "http" | "https") {
-        return Err(HexError::InvalidInput("仅支持 http/https 协议的种子链接".into()));
+        return Err(HexError::InvalidInput(
+            "仅支持 http/https 协议的种子链接".into(),
+        ));
     }
 
     let mut builder = reqwest::Client::builder()
@@ -1013,7 +1009,9 @@ pub(crate) async fn fetch_torrent_payload_bytes(
             return Err(HexError::Auth(format!("站点拒绝下载种子: HTTP {status}")));
         }
         if status == 429 {
-            return Err(HexError::RateLimited("下载种子触发站点限流: HTTP 429".into()));
+            return Err(HexError::RateLimited(
+                "下载种子触发站点限流: HTTP 429".into(),
+            ));
         }
         if status >= 400 {
             return Err(HexError::upstream(format!("下载种子失败: HTTP {status}")));
@@ -1042,7 +1040,9 @@ impl ShareListFetcher for RouteShareListFetcher {
         storage_id: &'life1 str,
         share_url: &'life2 str,
         receive_code: &'life3 str,
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<ShareListFetchStatus>> + Send + 'async_trait>>
+    ) -> Pin<
+        Box<dyn Future<Output = hexgate_core::Result<ShareListFetchStatus>> + Send + 'async_trait>,
+    >
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -1099,9 +1099,13 @@ impl ShareListFetcher for RouteShareListFetcher {
                 Err(e) => {
                     let msg = e.to_string();
                     let lower = msg.to_ascii_lowercase();
-                    if lower.contains("expired") || msg.contains("过期") || msg.contains("取消") {
+                    if lower.contains("expired") || msg.contains("过期") || msg.contains("取消")
+                    {
                         Ok(ShareListFetchStatus::Expired)
-                    } else if lower.contains("forbid") || lower.contains("violat") || msg.contains("违规") {
+                    } else if lower.contains("forbid")
+                        || lower.contains("violat")
+                        || msg.contains("违规")
+                    {
                         Ok(ShareListFetchStatus::Banned)
                     } else {
                         Ok(ShareListFetchStatus::TransientError(msg))
@@ -1211,7 +1215,9 @@ impl ShareTransferBackend for RouteShareTransferBackend {
     fn transfer_share<'life0, 'life1, 'async_trait>(
         &'life0 self,
         req: &'life1 ShareTransferRequest,
-    ) -> Pin<Box<dyn Future<Output = hexgate_core::Result<ShareTransferOutcome>> + Send + 'async_trait>>
+    ) -> Pin<
+        Box<dyn Future<Output = hexgate_core::Result<ShareTransferOutcome>> + Send + 'async_trait>,
+    >
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -1478,13 +1484,11 @@ async fn enrich_discover_results(state: &AppState, mut items: Vec<Value>) -> Vec
             .to_owned();
 
         let matched_sub = if tmdb_id > 0 {
-            sub_by_kind_tmdb
-                .get(&(kind.clone(), tmdb_id))
-                .or_else(|| {
-                    (!douban_id.is_empty())
-                        .then(|| sub_by_douban.get(&douban_id))
-                        .flatten()
-                })
+            sub_by_kind_tmdb.get(&(kind.clone(), tmdb_id)).or_else(|| {
+                (!douban_id.is_empty())
+                    .then(|| sub_by_douban.get(&douban_id))
+                    .flatten()
+            })
         } else if !douban_id.is_empty() {
             sub_by_douban.get(&douban_id)
         } else {
@@ -1549,7 +1553,11 @@ async fn discover_search_impl(
 
     // Automatic Douban fallback when TMDB is unconfigured, returns empty, or fails!
     let douban = state.shared_douban_client();
-    let db_kind = if kind_norm.is_empty() { "tv" } else { kind_norm };
+    let db_kind = if kind_norm.is_empty() {
+        "tv"
+    } else {
+        kind_norm
+    };
     match douban.search_subjects(q, db_kind).await {
         Ok(subjects) => {
             let mapped: Vec<Value> = subjects
@@ -1615,7 +1623,10 @@ async fn discover_detail(
         return api_err(StatusCode::BAD_REQUEST, "valid tmdb_id is required");
     }
     let Some(tmdb) = state.shared_tmdb_client() else {
-        return api_err(StatusCode::SERVICE_UNAVAILABLE, "TMDB API key is not configured");
+        return api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TMDB API key is not configured",
+        );
     };
     match tmdb.fetch_subscription_details(&q.kind, q.tmdb_id).await {
         Ok(detail) => api_ok(json!({ "data": detail })),
@@ -1693,7 +1704,11 @@ async fn discover_trending(
                         original_title: r.get(ok).and_then(Value::as_str).unwrap_or("").to_owned(),
                         year,
                         release_date,
-                        overview: r.get("overview").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        overview: r
+                            .get("overview")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
                         poster_path: r
                             .get("poster_path")
                             .and_then(Value::as_str)
@@ -1834,12 +1849,14 @@ fn build_local_organizer(state: &AppState) -> LocalOrganizer {
     let tmdb = state
         .shared_tmdb_client()
         .unwrap_or_else(|| Arc::new(state.tmdb_client()));
+    let naming = state.config_snapshot().organizer.naming;
     LocalOrganizer::new(
         state.store.clone(),
         state.events.clone(),
         tmdb,
         state.shared_douban_client(),
     )
+    .with_naming_policy(naming)
 }
 
 async fn run_organizer(
@@ -2162,7 +2179,12 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
                 }
                 Err(e) => {
                     handle.fail(e.to_string());
-                    st.emit_system_log("error", "organizer", format!("本地整理任务失败: {e}"), None);
+                    st.emit_system_log(
+                        "error",
+                        "organizer",
+                        format!("本地整理任务失败: {e}"),
+                        None,
+                    );
                 }
             }
         } else {
@@ -2201,7 +2223,13 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
                 ..Default::default()
             };
             match engine
-                .organize_with_options(driver, &task_label_bg, &task.source_path, task.dry_run, opts)
+                .organize_with_options(
+                    driver,
+                    &task_label_bg,
+                    &task.source_path,
+                    task.dry_run,
+                    opts,
+                )
                 .await
             {
                 Ok(rep) => {
@@ -2262,11 +2290,7 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
 
 async fn cancel_organizer(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let mut cancelled = state.runtime_tasks.cancel_kind(TaskKind::Organize);
-    let active_indices: Vec<usize> = state
-        .organizer_cancels
-        .iter()
-        .map(|e| *e.key())
-        .collect();
+    let active_indices: Vec<usize> = state.organizer_cancels.iter().map(|e| *e.key()).collect();
     for idx in active_indices {
         if state.cancel_organizer_task(idx) && cancelled == 0 {
             cancelled = 1;
@@ -2372,15 +2396,14 @@ async fn run_local_organizer(
     } else {
         task.name.clone()
     };
-    let handle = match state.runtime_tasks.start(
-        &task_id,
-        TaskKind::Organize,
-        task_label,
-        req.task_index,
-    ) {
-        Ok(h) => h,
-        Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
-    };
+    let handle =
+        match state
+            .runtime_tasks
+            .start(&task_id, TaskKind::Organize, task_label, req.task_index)
+        {
+            Ok(h) => h,
+            Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
+        };
 
     let (cancel_flag, _cancel_guard) = if let Some(i) = req.task_index {
         (
@@ -2391,10 +2414,7 @@ async fn run_local_organizer(
             }),
         )
     } else {
-        (
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-        )
+        (Arc::new(std::sync::atomic::AtomicBool::new(false)), None)
     };
     let mut cancel_rx = handle.cancel_token().subscribe();
     let cancel_flag_bg = cancel_flag.clone();
@@ -2829,12 +2849,7 @@ async fn reorganize_record_inner(
         );
     });
 
-    let updated_record = state
-        .store
-        .get_organizer_record(id)
-        .await
-        .ok()
-        .flatten();
+    let updated_record = state.store.get_organizer_record(id).await.ok().flatten();
 
     state.emit_topic_event(
         "downloads",
@@ -3185,9 +3200,7 @@ async fn batch_review_organizer_records(
     state.emit_system_log(
         if failed == 0 { "info" } else { "warn" },
         "organizer",
-        format!(
-            "整理复核批量操作「{action}」完成：成功 {succeeded}，失败 {failed}"
-        ),
+        format!("整理复核批量操作「{action}」完成：成功 {succeeded}，失败 {failed}"),
         Some(json!({
             "action": "organizer.batch_review",
             "review_action": action,
@@ -3253,6 +3266,7 @@ async fn build_direct_plan_inner(
 
     let input = DirectTargetInput {
         task,
+        naming_policy: cfg.organizer.naming.clone(),
         movie_policy: cfg.movie,
         tv_policy: cfg.tv,
         tmdb_api_key: cfg.organizer.tmdb_api_key.clone(),
@@ -3281,6 +3295,327 @@ async fn direct_plan_preview(
     match build_direct_plan_inner(&state, &req).await {
         Ok(plan) => api_ok(json!({ "ok": true, "plan": plan, "data": plan })),
         Err(resp) => resp,
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RulesPreviewReq {
+    #[serde(default)]
+    media_type: String,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    original_title: String,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    tmdb_id: i64,
+    #[serde(default)]
+    imdb_id: String,
+    #[serde(default)]
+    genre_ids: Vec<i32>,
+    #[serde(default)]
+    origin_country: Vec<String>,
+    #[serde(default)]
+    original_language: String,
+    #[serde(default)]
+    vote_average: f64,
+    #[serde(default)]
+    season: Option<i32>,
+    #[serde(default)]
+    episode: Option<i32>,
+    #[serde(default)]
+    episode_end: Option<i32>,
+    #[serde(default)]
+    movie_dest_path: String,
+    #[serde(default)]
+    tv_dest_path: String,
+    #[serde(default)]
+    movie_policy: Option<CategoryPolicyConfig>,
+    #[serde(default)]
+    tv_policy: Option<CategoryPolicyConfig>,
+    #[serde(default)]
+    naming: Option<NamingPolicyConfig>,
+}
+
+async fn organizer_rules_presets(_auth: AdminAuth) -> Response {
+    let fine_movie = default_movie_policy();
+    let fine_tv = default_tv_policy();
+    let classic_movie = classic_movie_policy();
+    let classic_tv = classic_tv_policy();
+    let nested_movie = nested_movie_policy();
+    let nested_tv = nested_tv_policy();
+
+    let naming_presets = vec![
+        json!({
+            "id": "standard",
+            "label": "Lux / Emby 标准命名",
+            "description": "清晰平衡：作品名 (年份) / Season 1 / 剧名 - S01E01 - 分辨率 - 编码",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season".into(),
+                include_tmdb_id: false,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec!["quality".into(), "video_codec".into()],
+                tv_fields: vec!["quality".into(), "video_codec".into()],
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "tmdb_tagged",
+            "label": "防错配推荐（带 TMDB ID）",
+            "description": "目录自动附带 {tmdb-12345}，刮削零误判；文件名含画质/HDR/编码/制作组",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season_pad".into(),
+                include_tmdb_id: true,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec![
+                    "quality".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "audio_codec".into(),
+                    "release_group".into(),
+                ],
+                tv_fields: vec![
+                    "quality".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "release_group".into(),
+                ],
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "bilingual_detail",
+            "label": "双语完整参数（收藏级）",
+            "description": "作品目录附带原名与 {tmdbid-12345}，文件名展示片源/HDR/音轨/声道/字幕",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season_pad".into(),
+                include_tmdb_id: true,
+                tmdb_id_format: "tmdbid".into(),
+                include_original_title: true,
+                tv_filename_include_year: true,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec![
+                    "quality".into(),
+                    "source".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "audio_codec".into(),
+                    "audio_channels".into(),
+                    "subtitle".into(),
+                    "release_group".into(),
+                ],
+                tv_fields: vec![
+                    "quality".into(),
+                    "source".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "audio_codec".into(),
+                    "release_group".into(),
+                ],
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "clean_minimal",
+            "label": "极简纯净命名",
+            "description": "不附加画质/编码等技术标签，仅保留片名、年份与季集号",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season".into(),
+                include_tmdb_id: false,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: Vec::new(),
+                tv_fields: Vec::new(),
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "custom_template",
+            "label": "高级模板示例（方括号标签）",
+            "description": "自由控制完整路径与方括号格式，适合个性化媒体库结构",
+            "naming": NamingPolicyConfig {
+                mode: "template".into(),
+                separator: " ".into(),
+                season_dir_format: "season_pad".into(),
+                include_tmdb_id: true,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec!["quality".into(), "hdr".into(), "video_codec".into()],
+                tv_fields: vec!["quality".into(), "hdr".into(), "video_codec".into()],
+                movie_template: "{title} ({year}) {tmdb_tag}/{title} ({year}) [{media_tags}]{ext}".into(),
+                tv_template: "{title} ({year}) {tmdb_tag}/{season_dir}/{title} - {episode_code} [{media_tags}]{ext}".into(),
+                tv_extra_template: "{title} ({year}) {tmdb_tag}/extras/{title} - {custom}{ext}".into(),
+                ..Default::default()
+            }
+        }),
+    ];
+
+    api_ok(json!({
+        "ok": true,
+        "category_presets": [
+            {
+                "id": "fine",
+                "label": "精细地区预设（默认）",
+                "description": "细分为港台剧、国产剧、美剧、英剧、欧洲剧、日剧、韩剧、东南亚剧、欧美动画、日本/华语/欧美动画电影等",
+                "movie": fine_movie.rules(),
+                "tv": fine_tv.rules(),
+            },
+            {
+                "id": "classic",
+                "label": "经典简洁预设",
+                "description": "保留旧版精简分类：电影分动画/华语/外语，剧集分国漫/日番/纪录片/儿童/综艺/国产/欧美/日韩",
+                "movie": classic_movie.rules(),
+                "tv": classic_tv.rules(),
+            },
+            {
+                "id": "nested",
+                "label": "多级目录 + 4K 专区预设",
+                "description": "自动分流 4K 专区，并使用多级目录（如 动画电影/日本动画、动漫/日番、剧集/欧美/美剧）",
+                "movie": nested_movie.rules(),
+                "tv": nested_tv.rules(),
+            }
+        ],
+        "naming_presets": naming_presets,
+    }))
+}
+
+async fn organizer_rules_preview(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<RulesPreviewReq>,
+) -> Response {
+    let cfg = state.config_snapshot();
+    let movie_policy = req.movie_policy.unwrap_or_else(|| cfg.movie.clone());
+    let tv_policy = req.tv_policy.unwrap_or_else(|| cfg.tv.clone());
+    let mut naming = req.naming.unwrap_or_else(|| cfg.organizer.naming.clone());
+    naming.normalize();
+
+    let file_name = if req.file_name.trim().is_empty() {
+        if req.media_type.trim().eq_ignore_ascii_case("movie") {
+            "Sample.Movie.2024.2160p.WEB-DL.DV.HEVC.DDP5.1-GRP.mkv".to_owned()
+        } else {
+            "Sample.Show.S01E01.2160p.WEB-DL.HEVC.DDP5.1-GRP.mkv".to_owned()
+        }
+    } else {
+        req.file_name.trim().to_owned()
+    };
+
+    let mut parsed = parse_media_filename(&file_name);
+    if let Some(s) = req.season {
+        parsed.season = Some(s);
+        parsed.season_explicit = true;
+    }
+    if let Some(e) = req.episode {
+        parsed.episode = Some(e);
+    }
+    if let Some(ee) = req.episode_end {
+        parsed.episode_end = Some(ee);
+    }
+
+    let media_type = match req.media_type.trim().to_ascii_lowercase().as_str() {
+        "movie" => "movie",
+        "tv" => "tv",
+        _ => {
+            if parsed.season.is_some() || parsed.episode.is_some() {
+                "tv"
+            } else {
+                "movie"
+            }
+        }
+    };
+
+    let effective_title = if !req.title.trim().is_empty() {
+        req.title.trim().to_owned()
+    } else if !parsed.title.trim().is_empty() {
+        parsed.title.clone()
+    } else {
+        "示例作品".to_owned()
+    };
+    let effective_year = req.year.or(parsed.year);
+    let tmdb = TmdbMatch {
+        tmdb_id: req.tmdb_id,
+        title: effective_title,
+        original_title: req.original_title.trim().to_owned(),
+        year: effective_year,
+        media_type: media_type.to_owned(),
+        imdb_id: req.imdb_id.trim().to_owned(),
+        genre_ids: req.genre_ids,
+        origin_country: req.origin_country,
+        original_language: req.original_language.trim().to_owned(),
+        vote_average: req.vote_average,
+        ..Default::default()
+    };
+
+    let movie_dest = if !req.movie_dest_path.trim().is_empty() {
+        req.movie_dest_path.trim().to_owned()
+    } else if !cfg.organizer.movie_target_dir.trim().is_empty() {
+        cfg.organizer.movie_target_dir.clone()
+    } else {
+        "/Media/Movies".to_owned()
+    };
+    let tv_dest = if !req.tv_dest_path.trim().is_empty() {
+        req.tv_dest_path.trim().to_owned()
+    } else if !cfg.organizer.tv_target_dir.trim().is_empty() {
+        cfg.organizer.tv_target_dir.clone()
+    } else {
+        "/Media/TV".to_owned()
+    };
+
+    let dummy_task = OrganizerTaskConfig {
+        name: "preview".into(),
+        movie_dest_path: movie_dest,
+        tv_dest_path: tv_dest,
+        naming_mode: "global".into(),
+        ..Default::default()
+    };
+
+    let policy = if media_type == "tv" {
+        &tv_policy
+    } else {
+        &movie_policy
+    };
+    let (matched_category, trace) = evaluate_category_policy(Some(&tmdb), Some(&parsed), policy);
+
+    match resolve_task_target_path_with_naming(
+        &dummy_task,
+        &naming,
+        &movie_policy,
+        &tv_policy,
+        media_type,
+        &parsed,
+        Some(&tmdb),
+        &file_name,
+    ) {
+        Ok(plan) => api_ok(json!({
+            "ok": true,
+            "media_type": media_type,
+            "parsed": parsed,
+            "matched_category": matched_category,
+            "trace": trace,
+            "plan": plan,
+        })),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -3313,7 +3648,11 @@ async fn direct_plan_execute(
                 .resolve_115_driver_strict(storage)
                 .map(|d| d as Arc<dyn StorageDriver>)
         })
-        .or_else(|| is_generic_115.then(|| state.drivers.default_115()).flatten());
+        .or_else(|| {
+            is_generic_115
+                .then(|| state.drivers.default_115())
+                .flatten()
+        });
     let Some(driver) = driver else {
         return api_err(
             StatusCode::NOT_FOUND,
@@ -3355,7 +3694,10 @@ async fn direct_plan_execute(
             errors.push(format!("未找到源文件目录: {src_parent}"));
             continue;
         };
-        let resolved_src = match driver.search_file_in_dir(&src_parent_dir.id, src_file_name).await {
+        let resolved_src = match driver
+            .search_file_in_dir(&src_parent_dir.id, src_file_name)
+            .await
+        {
             Ok(Some(f)) if !f.is_dir => Some(f),
             _ => driver
                 .list_dir(&src_parent_dir.id)
@@ -3394,7 +3736,10 @@ async fn direct_plan_execute(
             && !existing.is_dir
             && existing.id != src_file.id
         {
-            errors.push(format!("目标路径已存在不同文件: {}/{}", target_dir_norm, target_name));
+            errors.push(format!(
+                "目标路径已存在不同文件: {}/{}",
+                target_dir_norm, target_name
+            ));
             continue;
         }
 
@@ -3424,7 +3769,12 @@ async fn direct_plan_execute(
             if target_name != src_file.name {
                 opaque_renames.push((src_file.id.clone(), target_name));
             }
-            opaque_moves.push((src_file.id.clone(), src_parent_dir.id.clone(), target_dir, src_path));
+            opaque_moves.push((
+                src_file.id.clone(),
+                src_parent_dir.id.clone(),
+                target_dir,
+                src_path,
+            ));
         }
     }
 
@@ -3629,7 +3979,12 @@ async fn list_episode_plans(
     Query(q): Query<EpisodePlansQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
-    if let Some(plan_key) = q.plan_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(plan_key) = q
+        .plan_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let rows: Vec<DownloadEpisodePlanRow> = sqlx::query_as(
             "SELECT * FROM download_episode_plans WHERE plan_key = ? ORDER BY file_index ASC, id ASC",
         )
@@ -4208,7 +4563,12 @@ async fn retry_media_pipeline(
     )
     .bind(&stage)
     .bind(req.tmdb_id.filter(|&v| v > 0))
-    .bind(req.media_type.as_deref().map(str::trim).filter(|s| *s == "movie" || *s == "tv"))
+    .bind(
+        req.media_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| *s == "movie" || *s == "tv"),
+    )
     .bind(req.season_number)
     .bind(req.overwrite_existing)
     .bind(&now)
@@ -4226,7 +4586,10 @@ async fn retry_media_pipeline(
     let engine = build_organizer_engine(&state);
     match engine.retry_pipeline_job(id).await {
         Ok(()) => {
-            state.emit_topic_event("downloads", json!({ "action": "pipeline_retried", "id": id }));
+            state.emit_topic_event(
+                "downloads",
+                json!({ "action": "pipeline_retried", "id": id }),
+            );
             api_ok(json!({
                 "retried": true,
                 "id": id,
@@ -4395,7 +4758,10 @@ async fn inspect_links(
                     .flatten()
                     .or_else(|| state.pool115.primary_driver());
                 let listed = if let Some(d115) = drv115 {
-                    Some(d115.list_share_files_recursive(&share_code, &receive_code, 3).await)
+                    Some(
+                        d115.list_share_files_recursive(&share_code, &receive_code, 3)
+                            .await,
+                    )
                 } else if let Some(drv) = state
                     .drivers
                     .get(req.storage_id.trim())
@@ -4438,8 +4804,10 @@ async fn inspect_links(
                                 idx += 1;
                             }
                             if title.is_empty()
-                                && let Some(first_name) =
-                                    files.first().and_then(|f| f.get("name")).and_then(Value::as_str)
+                                && let Some(first_name) = files
+                                    .first()
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(Value::as_str)
                             {
                                 title = first_name.to_owned();
                             }
@@ -4457,7 +4825,9 @@ async fn inspect_links(
             };
             let meta = match parse_torrent_metadata(&bytes) {
                 Ok(m) => m,
-                Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("解析种子元数据失败: {e}")),
+                Err(e) => {
+                    return api_err(StatusCode::BAD_REQUEST, format!("解析种子元数据失败: {e}"));
+                }
             };
             title = meta.name.trim().to_owned();
             info_hash = meta.info_hash.to_ascii_lowercase();
@@ -4481,66 +4851,67 @@ async fn inspect_links(
                 }));
             }
         }
-        "torrent_url" => {
-            match fetch_torrent_payload_bytes(&state, "", "", &normalized_url).await {
-                Ok(FetchedTorrentPayload::Torrent { meta, .. }) => {
-                    title = meta.name.trim().to_owned();
-                    info_hash = meta.info_hash.to_ascii_lowercase();
-                    total_size = meta.total_size;
-                    tracker_count = meta.announce.len();
-                    for f in &meta.files {
-                        let leaf = StdPath::new(&f.path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&f.path);
-                        let fid = f.index.to_string();
-                        files.push(json!({
-                            "index": f.index as i64,
-                            "id": fid,
-                            "file_id": fid,
-                            "name": leaf,
-                            "path": f.path,
-                            "size": f.size,
-                            "is_dir": false,
-                            "selected": true,
-                        }));
-                    }
-                }
-                Ok(FetchedTorrentPayload::Magnet { url: mag, info_hash: ih }) => {
-                    info_hash = ih;
-                    if let Ok(u) = reqwest::Url::parse(&mag) {
-                        for (k, v) in u.query_pairs() {
-                            if k == "dn" && title.is_empty() {
-                                title = v.into_owned();
-                            } else if k == "xl" && total_size == 0 {
-                                total_size = v.parse().unwrap_or(0);
-                            } else if k == "tr" {
-                                tracker_count += 1;
-                            }
-                        }
-                    }
-                    if !title.is_empty() {
-                        files.push(json!({
-                            "index": 0,
-                            "id": info_hash,
-                            "file_id": info_hash,
-                            "name": title,
-                            "path": title,
-                            "size": total_size,
-                            "is_dir": false,
-                            "selected": true,
-                        }));
-                    }
-                }
-                Err(e) => {
-                    let status = match e {
-                        HexError::Parse(_) | HexError::InvalidInput(_) => StatusCode::BAD_REQUEST,
-                        _ => StatusCode::BAD_GATEWAY,
-                    };
-                    return api_err(status, format!("拉取或解析种子失败: {e}"));
+        "torrent_url" => match fetch_torrent_payload_bytes(&state, "", "", &normalized_url).await {
+            Ok(FetchedTorrentPayload::Torrent { meta, .. }) => {
+                title = meta.name.trim().to_owned();
+                info_hash = meta.info_hash.to_ascii_lowercase();
+                total_size = meta.total_size;
+                tracker_count = meta.announce.len();
+                for f in &meta.files {
+                    let leaf = StdPath::new(&f.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&f.path);
+                    let fid = f.index.to_string();
+                    files.push(json!({
+                        "index": f.index as i64,
+                        "id": fid,
+                        "file_id": fid,
+                        "name": leaf,
+                        "path": f.path,
+                        "size": f.size,
+                        "is_dir": false,
+                        "selected": true,
+                    }));
                 }
             }
-        }
+            Ok(FetchedTorrentPayload::Magnet {
+                url: mag,
+                info_hash: ih,
+            }) => {
+                info_hash = ih;
+                if let Ok(u) = reqwest::Url::parse(&mag) {
+                    for (k, v) in u.query_pairs() {
+                        if k == "dn" && title.is_empty() {
+                            title = v.into_owned();
+                        } else if k == "xl" && total_size == 0 {
+                            total_size = v.parse().unwrap_or(0);
+                        } else if k == "tr" {
+                            tracker_count += 1;
+                        }
+                    }
+                }
+                if !title.is_empty() {
+                    files.push(json!({
+                        "index": 0,
+                        "id": info_hash,
+                        "file_id": info_hash,
+                        "name": title,
+                        "path": title,
+                        "size": total_size,
+                        "is_dir": false,
+                        "selected": true,
+                    }));
+                }
+            }
+            Err(e) => {
+                let status = match e {
+                    HexError::Parse(_) | HexError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                return api_err(status, format!("拉取或解析种子失败: {e}"));
+            }
+        },
         "ed2k" => {
             if let Some((ed_name, ed_size, ed_hash)) = parse_ed2k_file_link(&normalized_url) {
                 title = ed_name.clone();
@@ -4835,7 +5206,11 @@ struct LinkSubmitMediaHint {
     tmdb_id: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     media_type: String,
-    #[serde(default, alias = "canonical_title", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        alias = "canonical_title",
+        deserialize_with = "de_null_default"
+    )]
     title: String,
     #[serde(default, deserialize_with = "de_null_default")]
     original_title: String,
@@ -4881,15 +5256,31 @@ struct SubmitLinkEpisodePlanInput {
     source_episode: i64,
     #[serde(default, alias = "librarySeason", deserialize_with = "de_null_default")]
     library_season: i64,
-    #[serde(default, alias = "libraryEpisode", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        alias = "libraryEpisode",
+        deserialize_with = "de_null_default"
+    )]
     library_episode: i64,
-    #[serde(default, alias = "canonicalSeason", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        alias = "canonicalSeason",
+        deserialize_with = "de_null_default"
+    )]
     canonical_season: i64,
-    #[serde(default, alias = "canonicalEpisode", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        alias = "canonicalEpisode",
+        deserialize_with = "de_null_default"
+    )]
     canonical_episode: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     selected: bool,
-    #[serde(default, alias = "organizeStatus", deserialize_with = "de_null_default")]
+    #[serde(
+        default,
+        alias = "organizeStatus",
+        deserialize_with = "de_null_default"
+    )]
     organize_status: String,
     #[serde(default, alias = "targetPath", deserialize_with = "de_null_default")]
     target_path: String,
@@ -5099,7 +5490,12 @@ async fn create_link_submit_pipeline_job(
         .create_media_pipeline_job(&MediaPipelineJobRow {
             id: 0,
             correlation_id: format!("link_{}", Uuid::now_v7().simple()),
-            identity_mode: if params.hint.tmdb_id > 0 { "locked" } else { "infer" }.into(),
+            identity_mode: if params.hint.tmdb_id > 0 {
+                "locked"
+            } else {
+                "infer"
+            }
+            .into(),
             origin: params.origin.to_owned(),
             subscription_id: params.subscription_id,
             media_request_id: 0,
@@ -5149,7 +5545,8 @@ fn extract_dian115_reference(raw: &str) -> Option<String> {
         return Some(trimmed.to_owned());
     }
     for tok in trimmed.split_whitespace() {
-        let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']'));
+        let cleaned =
+            tok.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']'));
         if is_locked_dian115_reference(cleaned) {
             return Some(cleaned.to_owned());
         }
@@ -5269,17 +5666,19 @@ async fn try_lazy_unlock_source_payload(
         String::new()
     };
 
-    if let Some(remote_src) =
-        crate::routes::hexpool_pt_mcp::resolve_external_uds_source_for_payload(
-            state,
-            &cfg,
-            &inferred_sid,
-            trimmed_url,
-            &global_proxy,
-        )
-    {
+    if let Some(remote_src) = crate::routes::hexpool_pt_mcp::resolve_external_uds_source_for_payload(
+        state,
+        &cfg,
+        &inferred_sid,
+        trimmed_url,
+        &global_proxy,
+    ) {
         match remote_src
-            .fetch_torrent_payload(trimmed_ext, trimmed_url, allow_paid_override.unwrap_or(false))
+            .fetch_torrent_payload(
+                trimmed_ext,
+                trimmed_url,
+                allow_paid_override.unwrap_or(false),
+            )
             .await
         {
             Ok(payload) => return Ok(Some(payload)),
@@ -5342,10 +5741,7 @@ async fn submit_links(
                     payload.magnet.trim().to_owned()
                 };
                 if real_link.is_empty() {
-                    return api_err(
-                        StatusCode::BAD_GATEWAY,
-                        "颠影资源解锁成功但未返回有效链接",
-                    );
+                    return api_err(StatusCode::BAD_GATEWAY, "颠影资源解锁成功但未返回有效链接");
                 }
                 unlocked_url = real_link.clone();
                 unlocked_code = payload.receive_code.trim().to_owned();
@@ -5370,12 +5766,11 @@ async fn submit_links(
     } else {
         unlocked_code
     };
-    let raw_text =
-        if !effective_receive_code.is_empty() && !effective_input.contains("password=") {
-            format!("{effective_input} 访问码: {effective_receive_code}")
-        } else {
-            effective_input.clone()
-        };
+    let raw_text = if !effective_receive_code.is_empty() && !effective_input.contains("password=") {
+        format!("{effective_input} 访问码: {effective_receive_code}")
+    } else {
+        effective_input.clone()
+    };
 
     let links = inspect_resource_links(&raw_text);
     let effective_target = {
@@ -5405,7 +5800,11 @@ async fn submit_links(
     let mut created_sub_id: i64 = 0;
     let mut sub_warning = String::new();
     if req.create_subscription && hint.tmdb_id > 0 {
-        let sub_kind = if hint.media_type == "movie" { "movie" } else { "tv" };
+        let sub_kind = if hint.media_type == "movie" {
+            "movie"
+        } else {
+            "tv"
+        };
         // Reuse existing subscription for `(kind, tmdb_id)` instead of duplicating or clobbering
         // rich `media_seasons` with a 1-episode stub.
         if let Ok(Some(existing_sid)) = sqlx::query_scalar::<_, i64>(
@@ -5430,7 +5829,8 @@ async fn submit_links(
             .await
             .ok()
             .flatten();
-            let pre_existing_seasons: Vec<MediaSeasonRow> = if let Some(mid) = pre_existing_media_id {
+            let pre_existing_seasons: Vec<MediaSeasonRow> = if let Some(mid) = pre_existing_media_id
+            {
                 state
                     .store
                     .list_media_seasons(mid)
@@ -5562,7 +5962,10 @@ async fn submit_links(
                             Err(e) => Err(e),
                         }
                     }
-                    Ok(FetchedTorrentPayload::Magnet { url: mag, info_hash: ih }) => {
+                    Ok(FetchedTorrentPayload::Magnet {
+                        url: mag,
+                        info_hash: ih,
+                    }) => {
                         info_hash = ih;
                         dl.add_url_with_options(&mag, &opts).await
                     }
@@ -5604,8 +6007,7 @@ async fn submit_links(
                     }
                     // P0-5 + P1-25: Register downloader media hint instead of pre-enqueueing a
                     // `snapshot_id == 0` pipeline job before BT download completes!
-                    if !info_hash.is_empty()
-                        && (hint.tmdb_id > 0 || !hint.title.trim().is_empty())
+                    if !info_hash.is_empty() && (hint.tmdb_id > 0 || !hint.title.trim().is_empty())
                     {
                         state.register_downloader_media_hint(
                             &dl_id,
@@ -5624,7 +6026,11 @@ async fn submit_links(
                     }
                     task_ref = format!(
                         "dl:{}",
-                        if info_hash.is_empty() { &dl_id } else { &info_hash }
+                        if info_hash.is_empty() {
+                            &dl_id
+                        } else {
+                            &info_hash
+                        }
                     );
                     (1usize, format!("已推送至下载器 {dl_id}"))
                 }
@@ -5638,7 +6044,10 @@ async fn submit_links(
                 if matches!(link.kind.as_str(), "magnet" | "ed2k") {
                     let u = link.url.trim().to_owned();
                     if url_has_sensitive_credentials(&u) {
-                        return api_err(StatusCode::BAD_REQUEST, "私站 PT 资源禁止提交至 115 云端离线");
+                        return api_err(
+                            StatusCode::BAD_REQUEST,
+                            "私站 PT 资源禁止提交至 115 云端离线",
+                        );
                     }
                     if !u.is_empty() && seen_offline.insert(u.clone()) {
                         offline_urls.push(u);
@@ -5653,7 +6062,12 @@ async fn submit_links(
             } else {
                 req.storage.trim()
             };
-            let dir_id = match resolve_target_dir_id(&state, effective_storage, &effective_save_path).await
+            let dir_id = match resolve_target_dir_id(
+                &state,
+                effective_storage,
+                &effective_save_path,
+            )
+            .await
             {
                 Ok(id) => id,
                 Err(e) => {
@@ -5736,17 +6150,19 @@ async fn submit_links(
                     task_ref = format!("offline:{tid}");
                     (
                         offline_urls.len(),
-                        format!("已提交 {} 项至云端离线 ({effective_save_path})", offline_urls.len()),
+                        format!(
+                            "已提交 {} 项至云端离线 ({effective_save_path})",
+                            offline_urls.len()
+                        ),
                     )
                 }
-                Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("提交云端离线失败: {e}")),
+                Err(e) => {
+                    return api_err(StatusCode::BAD_GATEWAY, format!("提交云端离线失败: {e}"));
+                }
             }
         }
         "share_transfer" => {
-            let share_links: Vec<_> = links
-                .iter()
-                .filter(|l| l.kind == "115_share")
-                .collect();
+            let share_links: Vec<_> = links.iter().filter(|l| l.kind == "115_share").collect();
             if share_links.is_empty() {
                 return api_err(StatusCode::BAD_REQUEST, "未检测到有效的 115 分享链接");
             }
@@ -5794,7 +6210,8 @@ async fn submit_links(
             let mut seen_shares: HashSet<(String, String)> = HashSet::new();
             let mut last_share_code = String::new();
             let mut last_pwd = String::new();
-            let file_ids_opt = (!selected_file_ids.is_empty()).then_some(selected_file_ids.as_slice());
+            let file_ids_opt =
+                (!selected_file_ids.is_empty()).then_some(selected_file_ids.as_slice());
 
             for link in share_links {
                 let pwd = if !link.receive_code.is_empty() {
@@ -5904,7 +6321,10 @@ async fn submit_links(
             )
         }
         other => {
-            return api_err(StatusCode::BAD_REQUEST, format!("不支持的投递目标: {other}"));
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("不支持的投递目标: {other}"),
+            );
         }
     };
 
@@ -6137,8 +6557,23 @@ const ACTIVE_SEARCH_MAX_LIMIT: usize = 100;
 const ACTIVE_SEARCH_PER_SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ACTIVE_SEARCH_SUBTITLE_NOISE_MARKERS: &[&str] = &[
-    "简介", "剧情", "评分", "主演", "演员", "导演", "编剧", "语言", "地区", "制片国家", "类型",
-    "首播", "上映", "又名", "豆瓣", "imdb", "tmdb",
+    "简介",
+    "剧情",
+    "评分",
+    "主演",
+    "演员",
+    "导演",
+    "编剧",
+    "语言",
+    "地区",
+    "制片国家",
+    "类型",
+    "首播",
+    "上映",
+    "又名",
+    "豆瓣",
+    "imdb",
+    "tmdb",
 ];
 
 #[derive(Deserialize, Default, Clone)]
@@ -6351,7 +6786,9 @@ fn normalize_active_source_kind(raw: &SourceItem, plugin_type: &str) -> String {
     let kind = raw.source_kind.trim().to_ascii_lowercase();
     let dl_lower = raw.download_url.trim().to_ascii_lowercase();
     let prov_lower = raw.provider.trim().to_ascii_lowercase();
-    if plugin_type.eq_ignore_ascii_case("hexpool") || matches!(kind.as_str(), "hexpool" | "hexpool_rapid") {
+    if plugin_type.eq_ignore_ascii_case("hexpool")
+        || matches!(kind.as_str(), "hexpool" | "hexpool_rapid")
+    {
         return "hexpool".into();
     }
     match kind.as_str() {
@@ -6833,9 +7270,8 @@ async fn fetch_hexpool_search_hits(
         {
             continue;
         }
-        let matches_query = (want_tmdb > 0 && row.tmdb_id == want_tmdb)
-            || norm_query.is_empty()
-            || {
+        let matches_query =
+            (want_tmdb > 0 && row.tmdb_id == want_tmdb) || norm_query.is_empty() || {
                 let fn_norm = normalize_title(&row.file_name);
                 let title_norm = normalize_title(&row.tmdb_title);
                 let path_norm = normalize_title(&row.file_path);
@@ -6882,9 +7318,7 @@ async fn fetch_hexpool_search_hits(
 
     // 2. Remote HexPool federation gateway when pool_url & node_token are configured
     let hp_cfg = state.config.read().hexpool.clone();
-    if hp_cfg.enabled
-        && !hp_cfg.pool_url.trim().is_empty()
-        && !hp_cfg.node_token.trim().is_empty()
+    if hp_cfg.enabled && !hp_cfg.pool_url.trim().is_empty() && !hp_cfg.node_token.trim().is_empty()
     {
         let gw = HexPoolGatewayClient::from_config(&hp_cfg);
         let bq = BrowseQuery {
@@ -7008,9 +7442,7 @@ async fn search_sources(
 
     let include_hexpool = match req.include_hexpool {
         Some(flag) => flag,
-        None => {
-            cfg.hexpool.enabled && (selected.is_empty() || selected.contains("hexpool"))
-        }
+        None => cfg.hexpool.enabled && (selected.is_empty() || selected.contains("hexpool")),
     };
 
     struct FanOutcome {
@@ -7032,11 +7464,8 @@ async fn search_sources(
         futures_vec.push(Box::pin(async move {
             let started = Instant::now();
             let plugin_type = src.kind().to_owned();
-            match tokio::time::timeout(
-                ACTIVE_SEARCH_PER_SOURCE_TIMEOUT,
-                src.search_rich(&q_clone),
-            )
-            .await
+            match tokio::time::timeout(ACTIVE_SEARCH_PER_SOURCE_TIMEOUT, src.search_rich(&q_clone))
+                .await
             {
                 Ok(Ok(mut resp)) => {
                     resp.items.truncate(limit);
@@ -7471,7 +7900,10 @@ async fn fetch_sources_feed(
                     let mut val = serde_json::to_value(&it).unwrap_or(Value::Null);
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("download_url".into(), json!(client_dl_url));
-                        obj.insert("detail_url".into(), json!(strip_sensitive_query_params(&it.detail_url)));
+                        obj.insert(
+                            "detail_url".into(),
+                            json!(strip_sensitive_query_params(&it.detail_url)),
+                        );
                         if !payload_token.is_empty() {
                             obj.insert("payload_token".into(), json!(payload_token));
                         }
@@ -7806,8 +8238,7 @@ async fn handle_existing_115_offline_task(
             let task_cid = task.dir_id.trim();
             let wp_mismatch =
                 !target_cid.is_empty() && !task_cid.is_empty() && task_cid != target_cid;
-            let has_identity_hint =
-                !task.name.trim().is_empty() || !task.file_id.trim().is_empty();
+            let has_identity_hint = !task.name.trim().is_empty() || !task.file_id.trim().is_empty();
             let missing_in_inbox = if wp_mismatch {
                 true
             } else if !target_cid.is_empty() && has_identity_hint {
@@ -7972,8 +8403,8 @@ fn resolve_cloud_offline_dispatch_url(
             && lower_url.ends_with(".torrent"))
     {
         if is_public_torrent_cloud_offline_item(&pt, &item.provider)
-            && let Some(h) = normalize_info_hash(&item.info_hash)
-                .or_else(|| extract_magnet_info_hash(raw_url))
+            && let Some(h) =
+                normalize_info_hash(&item.info_hash).or_else(|| extract_magnet_info_hash(raw_url))
         {
             return Some(format!("magnet:?xt=urn:btih:{h}"));
         }
@@ -8009,7 +8440,10 @@ fn is_authoritative_pt_dispatch(
     let sid = item.source_instance_id.trim();
     if !sid.is_empty() {
         if let Some(src) = state.sources.get(sid)
-            && matches!(src.value().kind().to_ascii_lowercase().as_str(), "pt" | "torznab")
+            && matches!(
+                src.value().kind().to_ascii_lowercase().as_str(),
+                "pt" | "torznab"
+            )
         {
             return true;
         }
@@ -8225,11 +8659,16 @@ async fn dispatch_source_item(
             } else {
                 req.storage_id.trim()
             };
-            let dir_id =
-                match resolve_target_dir_id(&state, effective_storage, &effective_save_path).await {
-                    Ok(id) => id,
-                    Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
-                };
+            let dir_id = match resolve_target_dir_id(
+                &state,
+                effective_storage,
+                &effective_save_path,
+            )
+            .await
+            {
+                Ok(id) => id,
+                Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
+            };
             let offline_urls = split_offline_urls(&effective_offline_url);
             if offline_urls.is_empty() {
                 return api_err(StatusCode::BAD_REQUEST, "下载链接不能为空");
@@ -8367,20 +8806,29 @@ async fn dispatch_source_item(
                         match dl.add_torrent_bytes(&bytes, &opts).await {
                             Ok(r) => Ok(r),
                             Err(HexError::Unsupported(_))
-                                if !is_authoritative_pt_dispatch(&state, &req.item, &resolved_url) =>
+                                if !is_authoritative_pt_dispatch(
+                                    &state,
+                                    &req.item,
+                                    &resolved_url,
+                                ) =>
                             {
                                 dl.add_url_with_options(&resolved_url, &opts).await
                             }
                             Err(e) => Err(e),
                         }
                     }
-                    Ok(FetchedTorrentPayload::Magnet { url: mag, info_hash }) => {
+                    Ok(FetchedTorrentPayload::Magnet {
+                        url: mag,
+                        info_hash,
+                    }) => {
                         if fallback_hash.is_empty() && !info_hash.trim().is_empty() {
                             fallback_hash = info_hash.trim().to_ascii_lowercase();
                         }
                         dl.add_url_with_options(&mag, &opts).await
                     }
-                    Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("拉取种子载荷失败: {e}")),
+                    Err(e) => {
+                        return api_err(StatusCode::BAD_GATEWAY, format!("拉取种子载荷失败: {e}"));
+                    }
                 }
             } else if !req.item.info_hash.trim().is_empty() {
                 let mag = format!("magnet:?xt=urn:btih:{}", req.item.info_hash.trim());
@@ -8459,7 +8907,10 @@ async fn dispatch_source_item(
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         }
-        other => api_err(StatusCode::BAD_REQUEST, format!("不支持的直发动作: {other}")),
+        other => api_err(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的直发动作: {other}"),
+        ),
     }
 }
 
@@ -8476,7 +8927,9 @@ fn infer_fallback_language(title: &str, original_title: &str) -> String {
     if probe.is_empty() {
         return String::new();
     }
-    let has_cjk = probe.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cjk = probe
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     let has_kana = probe
         .chars()
         .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
@@ -8816,8 +9269,17 @@ async fn build_available_season_summaries(
 async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Value> {
     let sub = state.store.get_subscription(sub_id).await.ok()??;
     let cfg = state.config_snapshot();
-    let media = state.store.get_media_item(sub.media_item_id).await.ok().flatten();
-    let wanted = state.store.list_wanted_items(sub_id).await.unwrap_or_default();
+    let media = state
+        .store
+        .get_media_item(sub.media_item_id)
+        .await
+        .ok()
+        .flatten();
+    let wanted = state
+        .store
+        .list_wanted_items(sub_id)
+        .await
+        .unwrap_or_default();
     let seasons = state
         .store
         .list_media_seasons(sub.media_item_id)
@@ -8882,8 +9344,7 @@ async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Va
 
     let sub_order = load_sub_delivery_order_override(state, sub_id).await;
     let delivery_order = effective_delivery_order(&sub_order, &cfg.subscription.delivery_order);
-    let available_seasons =
-        build_available_season_summaries(state, media.as_ref(), &seasons).await;
+    let available_seasons = build_available_season_summaries(state, media.as_ref(), &seasons).await;
 
     let ep_names = build_episode_name_lookup(&seasons);
     let today_str = Utc::now().format("%Y-%m-%d").to_string();
@@ -8928,7 +9389,12 @@ async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Va
             }
             let air = w.air_date.trim();
             if w.status != "fulfilled" && !air.is_empty() && air >= today_str.as_str() {
-                let candidate = (air.to_owned(), w.season_number, w.episode_number, ep_name.clone());
+                let candidate = (
+                    air.to_owned(),
+                    w.season_number,
+                    w.episode_number,
+                    ep_name.clone(),
+                );
                 let is_earlier = match &next_episode {
                     None => true,
                     Some((cur_air, cur_s, cur_e, _)) => {
@@ -8989,8 +9455,14 @@ async fn hydrate_subscription_detail(state: &AppState, sub_id: i64) -> Option<Va
             map.insert("media_status".into(), json!(m.status));
             map.insert("release_date".into(), json!(m.release_date));
         }
-        map.insert("original_language".into(), json!(ident_meta.original_language));
-        map.insert("origin_countries".into(), json!(ident_meta.origin_countries));
+        map.insert(
+            "original_language".into(),
+            json!(ident_meta.original_language),
+        );
+        map.insert(
+            "origin_countries".into(),
+            json!(ident_meta.origin_countries),
+        );
         map.insert("genre_ids".into(), json!(ident_meta.genre_ids));
         map.insert("selection_mode".into(), json!(selection_mode));
         map.insert("rule_set_name".into(), json!(rule_set_name));
@@ -9298,7 +9770,11 @@ async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) ->
     }
     let cfg = state.config_snapshot();
     let subs = state.store.list_subscriptions().await.unwrap_or_default();
-    let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
+    let claims = state
+        .store
+        .list_episode_claims(100)
+        .await
+        .unwrap_or_default();
     let source_count = state.sources.len();
     let downloader_count = state.downloaders.len();
     let has_storage = !state.drivers.list().is_empty() || state.pool115.primary_driver().is_some();
@@ -9455,8 +9931,12 @@ async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) ->
     );
 
     let narrative = match worst {
-        "error" => "存在阻断性配置项（红色），请先补齐 TMDB 或云盘存储实例后再创建订阅。".to_owned(),
-        "warn" => "订阅底座已可正常建单与对账，部分增强项（黄色）按需补齐即可开启全自动取源。".to_owned(),
+        "error" => {
+            "存在阻断性配置项（红色），请先补齐 TMDB 或云盘存储实例后再创建订阅。".to_owned()
+        }
+        "warn" => {
+            "订阅底座已可正常建单与对账，部分增强项（黄色）按需补齐即可开启全自动取源。".to_owned()
+        }
         _ => format!(
             "订阅基础链路正常：已接入 {source_count} 个资源源、{downloader_count} 个下载器，当前追踪 {} 项订阅。",
             subs.len()
@@ -9935,8 +10415,7 @@ fn collect_tmdb_seasons_for_subscription(
     existing_seasons_episodes: &[(i64, i64)],
 ) -> (Vec<MediaSeasonRow>, Vec<(i64, i64)>) {
     let wanted_seasons: HashSet<i64> = explicit_seasons.iter().copied().collect();
-    let should_fill_from_tmdb =
-        existing_seasons_episodes.is_empty() || !wanted_seasons.is_empty();
+    let should_fill_from_tmdb = existing_seasons_episodes.is_empty() || !wanted_seasons.is_empty();
     let mut media_seasons_to_save = Vec::new();
     let mut filled_seasons = Vec::new();
 
@@ -9984,12 +10463,7 @@ async fn create_subscription(
     let mut fetched_details: Option<hexgate_organizer::TmdbSubscriptionDetails> = None;
 
     // Normalize explicit selected seasons (preserving Season 0 specials when selected!)
-    let mut explicit_seasons: Vec<i64> = req
-        .seasons
-        .iter()
-        .copied()
-        .filter(|&s| s >= 0)
-        .collect();
+    let mut explicit_seasons: Vec<i64> = req.seasons.iter().copied().filter(|&s| s >= 0).collect();
     explicit_seasons.sort_unstable();
     explicit_seasons.dedup();
 
@@ -11044,7 +11518,12 @@ async fn update_subscription(
         let rules = hexgate_subscription::load_rule_sets(&state.store)
             .await
             .unwrap_or_default();
-        let media_for_pick = state.store.get_media_item(sub.media_item_id).await.ok().flatten();
+        let media_for_pick = state
+            .store
+            .get_media_item(sub.media_item_id)
+            .await
+            .ok()
+            .flatten();
         let meta_for_pick = state
             .subscription
             .load_subscription_identity_meta(id)
@@ -11223,8 +11702,7 @@ async fn update_subscription(
                 .list_media_seasons(media.id)
                 .await
                 .unwrap_or_default();
-            let existing_nums: HashSet<i64> =
-                existing_ms.iter().map(|s| s.season_number).collect();
+            let existing_nums: HashSet<i64> = existing_ms.iter().map(|s| s.season_number).collect();
             let mut missing: Vec<i64> = next_seasons
                 .iter()
                 .copied()
@@ -11246,7 +11724,8 @@ async fn update_subscription(
                             season_number: s.season_number as i64,
                             name: s.name.clone(),
                             air_date: s.air_date.clone(),
-                            episode_count: s.episode_count.max(s.episodes.len() as i32).max(1) as i64,
+                            episode_count: s.episode_count.max(s.episodes.len() as i32).max(1)
+                                as i64,
                             episodes_json: serde_json::to_string(&s.episodes)
                                 .unwrap_or_else(|_| "[]".into()),
                             created_at: String::new(),
@@ -11279,7 +11758,10 @@ async fn update_subscription(
                             updated_at: String::new(),
                         })
                         .collect();
-                    let _ = state.store.upsert_media_seasons(media.id, &placeholders).await;
+                    let _ = state
+                        .store
+                        .upsert_media_seasons(media.id, &placeholders)
+                        .await;
                 }
             }
         }
@@ -11320,7 +11802,9 @@ async fn update_subscription(
 
         // D3-P1-8: Immediately refresh/reset stale waiting/awaiting_subtitles units whenever
         // selection_mode, smart_policy, or rule_set_id changes!
-        let policy_changed = !prev_mode.trim().eq_ignore_ascii_case(effective_next_mode.trim())
+        let policy_changed = !prev_mode
+            .trim()
+            .eq_ignore_ascii_case(effective_next_mode.trim())
             || prev_rule_set_id != effective_next_rule_set_id
             || prev_smart_json != next_smart_json;
         if policy_changed {
@@ -11356,7 +11840,14 @@ async fn pause_subscription(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    if state.store.get_subscription(id).await.ok().flatten().is_none() {
+    if state
+        .store
+        .get_subscription(id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return api_err(StatusCode::NOT_FOUND, "subscription not found");
     }
     match state.subscription.pause_subscription(id).await {
@@ -11382,7 +11873,14 @@ async fn resume_subscription(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    if state.store.get_subscription(id).await.ok().flatten().is_none() {
+    if state
+        .store
+        .get_subscription(id)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return api_err(StatusCode::NOT_FOUND, "subscription not found");
     }
     match state.subscription.resume_subscription(id).await {
@@ -11774,10 +12272,16 @@ async fn apply_episode_floor(
     Json(req): Json<EpisodeFloorReq>,
 ) -> Response {
     if req.dismiss {
-        return match state.subscription.dismiss_episode_hint(id, req.season).await {
+        return match state
+            .subscription
+            .dismiss_episode_hint(id, req.season)
+            .await
+        {
             Ok(()) => {
                 let detail = hydrate_subscription_detail(&state, id).await;
-                api_ok(json!({ "dismissed": true, "skipped": 0, "expanded": 0, "subscription": detail }))
+                api_ok(
+                    json!({ "dismissed": true, "skipped": 0, "expanded": 0, "subscription": detail }),
+                )
             }
             Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
         };
@@ -11874,7 +12378,11 @@ async fn post_sub_episode_hint(
     Json(req): Json<PostEpisodeHintReq>,
 ) -> Response {
     if req.dismiss {
-        return match state.subscription.dismiss_episode_hint(id, req.season).await {
+        return match state
+            .subscription
+            .dismiss_episode_hint(id, req.season)
+            .await
+        {
             Ok(()) => api_ok(json!({ "ok": true, "dismissed": true })),
             Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
         };
@@ -11918,7 +12426,11 @@ async fn reconcile_subscription_now(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    match state.subscription.reconcile_subscription_with_shadow(id).await {
+    match state
+        .subscription
+        .reconcile_subscription_with_shadow(id)
+        .await
+    {
         Ok(report) => {
             let detail = hydrate_subscription_detail(&state, id).await;
             api_ok(json!({
@@ -11987,14 +12499,13 @@ async fn put_sub_smart_memory(
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let now_dt = Utc::now();
-    let _ = sqlx::query(
-        "UPDATE subscriptions SET upgrade_enabled = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(pol.allow_upgrade)
-    .bind(now_dt.to_rfc3339())
-    .bind(id)
-    .execute(state.store.pool())
-    .await;
+    let _ =
+        sqlx::query("UPDATE subscriptions SET upgrade_enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(pol.allow_upgrade)
+            .bind(now_dt.to_rfc3339())
+            .bind(id)
+            .execute(state.store.pool())
+            .await;
     if let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await {
         let _ = refresh_waiting_units_on_policy_change(
             &state,
@@ -12109,10 +12620,7 @@ async fn delete_sub_pinned_share(
     }
 }
 
-async fn watch_all_pinned_shares_now(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-) -> Response {
+async fn watch_all_pinned_shares_now(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let watcher = PinnedShareWatcher::new(state.store.clone());
     let fetcher = RouteShareListFetcher {
         state: state.clone(),
@@ -12348,13 +12856,15 @@ async fn mark_subscription_notice_read(
 ) -> Response {
     let now = Utc::now().to_rfc3339();
     let affected = if let Ok(num_id) = id.trim().parse::<i64>() {
-        sqlx::query("UPDATE subscription_notices SET status = 'resolved', updated_at = ? WHERE id = ?")
-            .bind(&now)
-            .bind(num_id)
-            .execute(state.store.pool())
-            .await
-            .map(|r| r.rows_affected())
-            .unwrap_or(0)
+        sqlx::query(
+            "UPDATE subscription_notices SET status = 'resolved', updated_at = ? WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(num_id)
+        .execute(state.store.pool())
+        .await
+        .map(|r| r.rows_affected())
+        .unwrap_or(0)
     } else {
         state
             .store
@@ -12532,27 +13042,28 @@ fn source_item_to_candidate_row(src_id: &str, it: &SourceItem) -> hexgate_db::Re
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let expires_at = (now + chrono::Duration::days(30)).to_rfc3339();
-    let parsed = hexgate_subscription::parse_candidate(&hexgate_subscription::CandidateIdentityInput {
-        fingerprint: fp.clone(),
-        source_kind: source_kind.clone(),
-        provider: it.provider.clone(),
-        category: it.category.clone(),
-        title: it.title.clone(),
-        subtitle: it.subtitle.clone(),
-        download_url: it.download_url.clone(),
-        ed2k: it.ed2k.clone(),
-        imdb_id: it.imdb_id.clone(),
-        douban_id: it.douban_id.clone(),
-        tmdb_id: it.tmdb_id,
-        season_hint: it.season,
-        episode_hint: it.episode,
-        size_bytes: it.size_bytes,
-        seeders: it.seeders,
-        download_factor: it.download_factor,
-        hit_and_run: it.hit_and_run,
-        files_hint: it.files_hint.clone(),
-        ..Default::default()
-    });
+    let parsed =
+        hexgate_subscription::parse_candidate(&hexgate_subscription::CandidateIdentityInput {
+            fingerprint: fp.clone(),
+            source_kind: source_kind.clone(),
+            provider: it.provider.clone(),
+            category: it.category.clone(),
+            title: it.title.clone(),
+            subtitle: it.subtitle.clone(),
+            download_url: it.download_url.clone(),
+            ed2k: it.ed2k.clone(),
+            imdb_id: it.imdb_id.clone(),
+            douban_id: it.douban_id.clone(),
+            tmdb_id: it.tmdb_id,
+            season_hint: it.season,
+            episode_hint: it.episode,
+            size_bytes: it.size_bytes,
+            seeders: it.seeders,
+            download_factor: it.download_factor,
+            hit_and_run: it.hit_and_run,
+            files_hint: it.files_hint.clone(),
+            ..Default::default()
+        });
     let parsed_json = serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into());
     hexgate_db::ResourceCandidateRow {
         fingerprint: fp,
@@ -12873,7 +13384,11 @@ async fn poll_sources_and_match_active_subscriptions(
         if !eligible_sub {
             continue;
         }
-        let wanted = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
+        let wanted = state
+            .store
+            .list_wanted_items(sub.id)
+            .await
+            .unwrap_or_default();
         let has_eligible_wanted = wanted.iter().any(|w| {
             if !w.in_scope {
                 return false;
@@ -13184,16 +13699,11 @@ async fn get_subscription_schedule(
             .unwrap_or_default();
         let mut ep_meta_map: HashMap<(i64, i64), (String, String)> = HashMap::new();
         for s in &seasons {
-            if let Ok(eps) =
-                serde_json::from_str::<Vec<hexgate_organizer::TmdbSubscriptionEpisode>>(
-                    &s.episodes_json,
-                )
-            {
+            if let Ok(eps) = serde_json::from_str::<Vec<hexgate_organizer::TmdbSubscriptionEpisode>>(
+                &s.episodes_json,
+            ) {
                 for ep in eps {
-                    ep_meta_map.insert(
-                        (s.season_number, ep.number as i64),
-                        (ep.name, ep.air_date),
-                    );
+                    ep_meta_map.insert((s.season_number, ep.number as i64), (ep.name, ep.air_date));
                 }
             }
         }
@@ -13218,7 +13728,11 @@ async fn get_subscription_schedule(
             None
         };
 
-        let wanted = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
+        let wanted = state
+            .store
+            .list_wanted_items(sub.id)
+            .await
+            .unwrap_or_default();
         for w in wanted {
             if !w.in_scope {
                 continue;
@@ -13324,7 +13838,10 @@ async fn get_subscription_schedule_reschedules(
     }))
 }
 
-async fn refresh_subscription_metadata(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+async fn refresh_subscription_metadata(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Response {
     let Some(tmdb) = state.shared_tmdb_client() else {
         return api_ok(json!({ "refreshed": 0, "warning": "TMDB API key 未配置", "errors": [] }));
     };
@@ -13349,7 +13866,10 @@ async fn refresh_subscription_metadata(_auth: AdminAuth, State(state): State<App
         if media.tmdb_id <= 0 {
             continue;
         }
-        match tmdb.fetch_subscription_details(&media.kind, media.tmdb_id).await {
+        match tmdb
+            .fetch_subscription_details(&media.kind, media.tmdb_id)
+            .await
+        {
             Ok(det) => {
                 let updated_media = MediaItemRow {
                     id: media.id,
@@ -13480,7 +14000,11 @@ async fn refresh_subscription_metadata(_auth: AdminAuth, State(state): State<App
     let warning = if errors.is_empty() {
         String::new()
     } else {
-        format!("部分订阅元数据刷新失败 ({} 项): {}", errors.len(), errors.join("; "))
+        format!(
+            "部分订阅元数据刷新失败 ({} 项): {}",
+            errors.len(),
+            errors.join("; ")
+        )
     };
     api_ok(json!({ "refreshed": refreshed, "warning": warning, "errors": errors }))
 }
@@ -13600,7 +14124,13 @@ async fn run_targeted_subscription_grab_with_options(
             .sources
             .iter()
             .filter(|e| source_allowed_for_sub(&allowed, e.key()))
-            .map(|e| (e.key().clone(), e.value().kind().to_owned(), e.value().clone()))
+            .map(|e| {
+                (
+                    e.key().clone(),
+                    e.value().kind().to_owned(),
+                    e.value().clone(),
+                )
+            })
             .collect();
         queried_sources = sources.len() + usize::from(allow_hexpool);
 
@@ -13610,7 +14140,8 @@ async fn run_targeted_subscription_grab_with_options(
         let mut to_persist: Vec<ResourceCandidateRow> = Vec::new();
 
         if allow_hexpool {
-            let hp_items = crate::scheduler::search_hexpool_candidates_for_media(&cfg, &media).await;
+            let hp_items =
+                crate::scheduler::search_hexpool_candidates_for_media(&cfg, &media).await;
             for (_, cand, row) in hp_items {
                 if seen_fps.insert(cand.fingerprint.clone()) {
                     candidates.push(cand);
@@ -14005,7 +14536,10 @@ async fn reselect_wanted_now(
             || units.contains(&wanted_id)
             || (!wanted_hash.is_empty()
                 && (att.info_hash.trim().eq_ignore_ascii_case(&wanted_hash)
-                    || att.offline_task_id.trim().eq_ignore_ascii_case(&wanted_hash)));
+                    || att
+                        .offline_task_id
+                        .trim()
+                        .eq_ignore_ascii_case(&wanted_hash)));
         if !matches_attempt || !handled_ids.insert(att.id) {
             continue;
         }
@@ -14115,7 +14649,9 @@ async fn reselect_wanted_now(
             subscription_id: sub_id,
             wanted_item_id: Some(wanted_id),
             event_type: "wanted_reselect".into(),
-            summary: format!("已重置 {unit_label} 为待选状态（已拉黑旧候选并清除等待锚点与制作组锁定）"),
+            summary: format!(
+                "已重置 {unit_label} 为待选状态（已拉黑旧候选并清除等待锚点与制作组锁定）"
+            ),
             ..Default::default()
         })
         .await;
@@ -14695,7 +15231,10 @@ async fn apply_pt_file_selection_with_retry(
             .filter(|f| f.selected)
             .map(|f| f.index)
             .collect();
-        if selected_usize.iter().all(|idx| currently_selected.contains(idx)) {
+        if selected_usize
+            .iter()
+            .all(|idx| currently_selected.contains(idx))
+        {
             return Ok(());
         }
 
@@ -14728,8 +15267,7 @@ async fn apply_pt_file_selection_with_retry(
                             return Ok(());
                         }
                     }
-                    last_err =
-                        "set_file_selection 返回 false（已有种子增量挑集未确认生效）".into();
+                    last_err = "set_file_selection 返回 false（已有种子增量挑集未确认生效）".into();
                 }
                 Err(e) => {
                     last_err = e.to_string();
@@ -14848,13 +15386,7 @@ pub(crate) async fn execute_subscription_dispatch(
     pref: &QualityPreference,
 ) -> hexgate_core::Result<SubscriptionDispatchOutcome> {
     execute_subscription_dispatch_with_options(
-        state,
-        sub_id,
-        tmdb_id,
-        candidates,
-        pref,
-        None,
-        false,
+        state, sub_id, tmdb_id, candidates, pref, None, false,
     )
     .await
 }
@@ -14868,13 +15400,9 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     target_wanted_id: Option<i64>,
     force_immediate: bool,
 ) -> hexgate_core::Result<SubscriptionDispatchOutcome> {
-    let sub = state
-        .store
-        .get_subscription(sub_id)
-        .await?
-        .ok_or_else(|| {
-            hexgate_core::HexError::NotFound(format!("subscription {sub_id} not found"))
-        })?;
+    let sub = state.store.get_subscription(sub_id).await?.ok_or_else(|| {
+        hexgate_core::HexError::NotFound(format!("subscription {sub_id} not found"))
+    })?;
     if sub.status.trim().eq_ignore_ascii_case("paused") && target_wanted_id.is_none() {
         return Ok(SubscriptionDispatchOutcome {
             subscription_id: sub_id,
@@ -14888,7 +15416,11 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         .list_media_seasons(sub.media_item_id)
         .await
         .unwrap_or_default();
-    let all_wanted_rows = state.store.list_wanted_items(sub_id).await.unwrap_or_default();
+    let all_wanted_rows = state
+        .store
+        .list_wanted_items(sub_id)
+        .await
+        .unwrap_or_default();
     let _ = tmdb_id;
 
     let cfg = state.config_snapshot();
@@ -14915,8 +15447,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         } else {
             None
         };
-    let fallback_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> = if explicit_dl.is_none()
-    {
+    let fallback_dl: Option<Arc<dyn hexgate_sources::DownloaderClient>> = if explicit_dl.is_none() {
         if !cfg.subscription.default_downloader_id.trim().is_empty() {
             state
                 .downloaders
@@ -15018,8 +15549,14 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     // D3-P2-4: Populate historical TV release facts so statistical `predict_release` wait windows apply
     let release_history = if let Some(ref media) = media_opt {
         ensure_movie_identity_twins_persisted(state, media, &seasons).await;
-        load_subscription_release_history(state, media, &seasons, &all_wanted_rows, target_wanted_id)
-            .await
+        load_subscription_release_history(
+            state,
+            media,
+            &seasons,
+            &all_wanted_rows,
+            target_wanted_id,
+        )
+        .await
     } else {
         Vec::new()
     };
@@ -15061,7 +15598,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         let Some(ref scored) = decision.selected_candidate else {
             continue;
         };
-        let scope_key = hexgate_subscription::episode_claim_scope_key(sub_id, decision.season_number);
+        let scope_key =
+            hexgate_subscription::episode_claim_scope_key(sub_id, decision.season_number);
         let claim_ep = i32::try_from(decision.episode_number).unwrap_or(0);
         let claim_wanted_id = (decision.wanted_id > 0)
             .then_some(decision.wanted_id)
@@ -15188,11 +15726,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
 
     // Collect wanted rows targeted per candidate fingerprint (including fallback candidates)
     // so selective 115 share & PT torrent file selection cover all pending units in a pack!
-    let wanted_by_id: HashMap<i64, hexgate_db::SubscriptionWantedItemRow> = all_wanted_rows
-        .iter()
-        .cloned()
-        .map(|w| (w.id, w))
-        .collect();
+    let wanted_by_id: HashMap<i64, hexgate_db::SubscriptionWantedItemRow> =
+        all_wanted_rows.iter().cloned().map(|w| (w.id, w)).collect();
     let mut wanted_units_by_fp: HashMap<String, Vec<hexgate_db::SubscriptionWantedItemRow>> =
         HashMap::new();
     for d in &actionable_decisions {
@@ -15269,14 +15804,18 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     let mut hexpool_cache: HashMap<String, std::result::Result<HexpoolExecOutcome, String>> =
         HashMap::new();
     let mut offline_cache: HashMap<String, std::result::Result<String, String>> = HashMap::new();
-    let mut offline_plan_cache: HashMap<(String, String), (Vec<OfflineSubmissionBatch>, bool, usize)> =
-        HashMap::new();
+    let mut offline_plan_cache: HashMap<
+        (String, String),
+        (Vec<OfflineSubmissionBatch>, bool, usize),
+    > = HashMap::new();
     let mut offline_no_match_logged: HashSet<(String, String)> = HashSet::new();
     let mut multiline_offline_dispatched: HashMap<String, (String, usize, usize, usize)> =
         HashMap::new();
     let mut dl_cache: HashMap<(String, String), PtExecResult> = HashMap::new();
-    let mut unlock_cache: HashMap<(String, String), std::result::Result<UnlockExecOutcome, String>> =
-        HashMap::new();
+    let mut unlock_cache: HashMap<
+        (String, String),
+        std::result::Result<UnlockExecOutcome, String>,
+    > = HashMap::new();
     let mut hexpool_quota_exhausted = false;
     let mut failed_attempt_fps: HashSet<String> = HashSet::new();
     let (mut blacklisted_fps, mut blacklisted_keys) = state
@@ -15286,10 +15825,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         .unwrap_or_default();
 
     let share_mgr = ShareCacheManager::new(state.store.clone());
-    let media_kind_str = media_opt
-        .as_ref()
-        .map(|m| m.kind.as_str())
-        .unwrap_or("tv");
+    let media_kind_str = media_opt.as_ref().map(|m| m.kind.as_str()).unwrap_or("tv");
 
     let orchestrator = PostDeliveryOrchestrator::new(state.store.clone(), cfg.subscription.clone());
     let org_task_idx = sub
@@ -15398,48 +15934,48 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                 continue;
             }
             // Step 1: Redeem payload token if present
-            let redeemed_url = match redeem_download_url_token(state, &scored.input.download_url, "")
-            {
-                Ok(u) => u,
-                Err(msg) => {
-                    unit_had_failure = true;
-                    if !scored.input.fingerprint.trim().is_empty()
-                        && failed_attempt_fps.insert(scored.input.fingerprint.clone())
-                    {
-                        let units_json = if decision.wanted_id > 0 {
-                            serde_json::to_string(&[decision.wanted_id])
-                                .unwrap_or_else(|_| "[]".into())
-                        } else {
-                            "[]".to_owned()
-                        };
-                        let _ = state
-                            .store
-                            .create_subscription_attempt(&SubscriptionAttemptRow {
-                                subscription_id: sub_id,
-                                candidate_id: None,
-                                candidate_fingerprint: scored.input.fingerprint.clone(),
-                                units_json,
-                                delivery_method: "token_expired".into(),
-                                owned_by_hexgate: true,
-                                target_storage_id: target_storage.to_owned(),
-                                status: "failed".into(),
-                                failure_reason: compact_attempt_failure_reason(msg),
-                                blacklisted: true,
-                                ..Default::default()
-                            })
-                            .await;
+            let redeemed_url =
+                match redeem_download_url_token(state, &scored.input.download_url, "") {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        unit_had_failure = true;
+                        if !scored.input.fingerprint.trim().is_empty()
+                            && failed_attempt_fps.insert(scored.input.fingerprint.clone())
+                        {
+                            let units_json = if decision.wanted_id > 0 {
+                                serde_json::to_string(&[decision.wanted_id])
+                                    .unwrap_or_else(|_| "[]".into())
+                            } else {
+                                "[]".to_owned()
+                            };
+                            let _ = state
+                                .store
+                                .create_subscription_attempt(&SubscriptionAttemptRow {
+                                    subscription_id: sub_id,
+                                    candidate_id: None,
+                                    candidate_fingerprint: scored.input.fingerprint.clone(),
+                                    units_json,
+                                    delivery_method: "token_expired".into(),
+                                    owned_by_hexgate: true,
+                                    target_storage_id: target_storage.to_owned(),
+                                    status: "failed".into(),
+                                    failure_reason: compact_attempt_failure_reason(msg),
+                                    blacklisted: true,
+                                    ..Default::default()
+                                })
+                                .await;
+                        }
+                        deliveries.push(DeliveryAttemptOutcome {
+                            season,
+                            episode,
+                            title: scored.input.title.clone(),
+                            method: "token_expired".into(),
+                            status: "failed".into(),
+                            detail: msg.to_owned(),
+                        });
+                        continue;
                     }
-                    deliveries.push(DeliveryAttemptOutcome {
-                        season,
-                        episode,
-                        title: scored.input.title.clone(),
-                        method: "token_expired".into(),
-                        status: "failed".into(),
-                        detail: msg.to_owned(),
-                    });
-                    continue;
-                }
-            };
+                };
 
             // Step 2 (D4-P0-1 + Generic UDS source_payload): Two-phase lazy unlock for locked
             // `dian115:` / MADREEL candidates AND external UDS source plugins (e.g. `hdhive`)
@@ -15562,31 +16098,34 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                 routed_input.download_url = redeemed_url.trim().to_owned();
             }
 
-            let (method, delivery_info): (String, DispatchUnitResult) =
-                if let Some((unlock_channel, err)) = unlock_err {
-                    (
-                        unlock_channel.clone(),
-                        DispatchUnitResult::Failed {
-                            attempt_channel: unlock_channel,
-                            err,
-                            force_blacklist: false,
-                            attempt_fingerprint: None,
-                        },
-                    )
-                } else if hexgate_subscription::is_candidate_blacklisted(
-                    &routed_input.fingerprint,
-                    &routed_input.info_hash,
-                    &routed_input.download_url,
-                    &blacklisted_fps,
-                    &blacklisted_keys,
-                ) {
-                    (
-                        "blacklisted".to_owned(),
-                        DispatchUnitResult::Skipped(
-                            "该资源内容（info_hash/分享码）已被其他源拉黑，已跳过".into(),
-                        ),
-                    )
-                } else {
+            let (method, delivery_info): (String, DispatchUnitResult) = if let Some((
+                unlock_channel,
+                err,
+            )) = unlock_err
+            {
+                (
+                    unlock_channel.clone(),
+                    DispatchUnitResult::Failed {
+                        attempt_channel: unlock_channel,
+                        err,
+                        force_blacklist: false,
+                        attempt_fingerprint: None,
+                    },
+                )
+            } else if hexgate_subscription::is_candidate_blacklisted(
+                &routed_input.fingerprint,
+                &routed_input.info_hash,
+                &routed_input.download_url,
+                &blacklisted_fps,
+                &blacklisted_keys,
+            ) {
+                (
+                    "blacklisted".to_owned(),
+                    DispatchUnitResult::Skipped(
+                        "该资源内容（info_hash/分享码）已被其他源拉黑，已跳过".into(),
+                    ),
+                )
+            } else {
                 let source_plugin_type = if scored.input.source_kind.eq_ignore_ascii_case("pt")
                     || is_pt_protected_candidate(&scored, &routed_input.download_url)
                 {
@@ -15910,9 +16449,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     let mut no_match_skip = false;
                                     let mut empty_share_skip = false;
 
-                                    if !list_unsupported
-                                        && let Some(ref entries) = listed_entries
-                                    {
+                                    if !list_unsupported && let Some(ref entries) = listed_entries {
                                         if entries.is_empty() {
                                             empty_share_skip = true;
                                         } else if !batch_wanted.is_empty() {
@@ -16035,11 +16572,9 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                                     target_storage,
                                                                 )
                                                                 .or_else(|| {
-                                                                    state
-                                                                        .pool115
-                                                                        .driver_by_name(
-                                                                            target_storage,
-                                                                        )
+                                                                    state.pool115.driver_by_name(
+                                                                        target_storage,
+                                                                    )
                                                                 })
                                                                 .or_else(|| {
                                                                     is_115_target
@@ -16120,48 +16655,45 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                             )
                                                             .await;
                                                         let mut used_fallback = false;
-                                                        let top_level: Vec<String> =
-                                                            if !after_names.is_empty() {
-                                                                after_names
-                                                            } else {
-                                                                let mut fb: Vec<String> =
-                                                                    selected_file_names
-                                                                        .iter()
-                                                                        .map(|s| s.trim().to_owned())
+                                                        let top_level: Vec<String> = if !after_names
+                                                            .is_empty()
+                                                        {
+                                                            after_names
+                                                        } else {
+                                                            let mut fb: Vec<String> =
+                                                                selected_file_names
+                                                                    .iter()
+                                                                    .map(|s| s.trim().to_owned())
+                                                                    .filter(|s| !s.is_empty())
+                                                                    .collect();
+                                                            if fb.is_empty()
+                                                                && selected_file_ids.is_none()
+                                                                && let Some(ref entries) =
+                                                                    listed_entries
+                                                            {
+                                                                for e in entries {
+                                                                    let seg = e
+                                                                        .path
+                                                                        .trim_start_matches('/')
+                                                                        .split('/')
+                                                                        .next()
+                                                                        .map(str::trim)
                                                                         .filter(|s| !s.is_empty())
-                                                                        .collect();
-                                                                if fb.is_empty()
-                                                                    && selected_file_ids.is_none()
-                                                                    && let Some(ref entries) =
-                                                                        listed_entries
-                                                                {
-                                                                    for e in entries {
-                                                                        let seg = e
-                                                                            .path
-                                                                            .trim_start_matches('/')
-                                                                            .split('/')
-                                                                            .next()
-                                                                            .map(str::trim)
-                                                                            .filter(|s| {
-                                                                                !s.is_empty()
-                                                                            })
-                                                                            .unwrap_or_else(|| {
-                                                                                e.name.trim()
-                                                                            });
-                                                                        if !seg.is_empty() {
-                                                                            fb.push(seg.to_owned());
-                                                                        }
+                                                                        .unwrap_or_else(|| {
+                                                                            e.name.trim()
+                                                                        });
+                                                                    if !seg.is_empty() {
+                                                                        fb.push(seg.to_owned());
                                                                     }
                                                                 }
-                                                                let mut seen = HashSet::new();
-                                                                fb.retain(|n| {
-                                                                    seen.insert(n.clone())
-                                                                });
-                                                                if !fb.is_empty() {
-                                                                    used_fallback = true;
-                                                                }
-                                                                fb
-                                                            };
+                                                            }
+                                                            let mut seen = HashSet::new();
+                                                            fb.retain(|n| seen.insert(n.clone()));
+                                                            if !fb.is_empty() {
+                                                                used_fallback = true;
+                                                            }
+                                                            fb
+                                                        };
                                                         if used_fallback {
                                                             let msg = format!(
                                                                 "分享转存后收件箱目录 diff 为空，已回退使用已选文件名写入快照 (share={share_code}, path={effective_inbox_path}, count={}, before_count={}, list_err={after_err:?})",
@@ -16367,14 +16899,13 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         updated_at: String::new(),
                                     });
                                 }
-                                let (mut batches, multi, mut skipped) =
-                                    build_cloud_offline_batches(
-                                        media_kind_str,
-                                        &scored.input.fingerprint,
-                                        &url,
-                                        &batch_wanted,
-                                        &blacklisted_fps,
-                                    );
+                                let (mut batches, multi, mut skipped) = build_cloud_offline_batches(
+                                    media_kind_str,
+                                    &scored.input.fingerprint,
+                                    &url,
+                                    &batch_wanted,
+                                    &blacklisted_fps,
+                                );
                                 if !blacklisted_keys.is_empty() {
                                     let before_len = batches.len();
                                     batches.retain(|b| {
@@ -16439,30 +16970,32 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     );
                                 }
                                 let computed = match resolved_dir_res.as_ref() {
-                                    Some(Ok(dir_id)) => match submit_cloud_offline_batch_idempotent(
-                                        state,
-                                        target_storage,
-                                        std::slice::from_ref(&line_url),
-                                        dir_id,
-                                    )
-                                    .await
-                                    {
-                                        Ok(ids) => {
-                                            submitted_now = true;
-                                            Ok(ids
-                                                .first()
-                                                .map(|s| s.trim())
-                                                .filter(|s| {
-                                                    !s.is_empty()
-                                                        && !s.eq_ignore_ascii_case("queued")
-                                                })
-                                                .map(str::to_owned)
-                                                .or_else(|| extract_magnet_info_hash(&line_url))
-                                                .or_else(|| extract_ed2k_info_hash(&line_url))
-                                                .unwrap_or_else(|| "queued".to_owned()))
+                                    Some(Ok(dir_id)) => {
+                                        match submit_cloud_offline_batch_idempotent(
+                                            state,
+                                            target_storage,
+                                            std::slice::from_ref(&line_url),
+                                            dir_id,
+                                        )
+                                        .await
+                                        {
+                                            Ok(ids) => {
+                                                submitted_now = true;
+                                                Ok(ids
+                                                    .first()
+                                                    .map(|s| s.trim())
+                                                    .filter(|s| {
+                                                        !s.is_empty()
+                                                            && !s.eq_ignore_ascii_case("queued")
+                                                    })
+                                                    .map(str::to_owned)
+                                                    .or_else(|| extract_magnet_info_hash(&line_url))
+                                                    .or_else(|| extract_ed2k_info_hash(&line_url))
+                                                    .unwrap_or_else(|| "queued".to_owned()))
+                                            }
+                                            Err(e) => Err(e.to_string()),
                                         }
-                                        Err(e) => Err(e.to_string()),
-                                    },
+                                    }
                                     Some(Err(e)) => Err(e.clone()),
                                     None => Err("target save dir unresolved".to_owned()),
                                 };
@@ -16542,16 +17075,14 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 if !notice.target_id.eq_ignore_ascii_case(&dl_id) {
                                     continue;
                                 }
-                                let payload: Value =
-                                    serde_json::from_str(&notice.payload_json).unwrap_or(Value::Null);
+                                let payload: Value = serde_json::from_str(&notice.payload_json)
+                                    .unwrap_or(Value::Null);
                                 let local_dir = payload
                                     .get("local_dir")
                                     .and_then(Value::as_str)
                                     .map(str::trim)
                                     .unwrap_or("");
-                                if !local_dir.is_empty()
-                                    && std::fs::read_dir(local_dir).is_ok()
-                                {
+                                if !local_dir.is_empty() && std::fs::read_dir(local_dir).is_ok() {
                                     let _ = state
                                         .store
                                         .resolve_subscription_notice(&notice.dedupe_key)
@@ -16580,141 +17111,149 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             );
                             (m, DispatchUnitResult::Skipped(brake_reason))
                         } else {
-                        let candidate_info_hash = normalize_non_queued_hash(&routed_input.info_hash)
-                            .or_else(|| normalize_non_queued_hash(&scored.input.info_hash));
-                        let effective_url = if url.trim().is_empty() {
-                            if let Some(ref h) = candidate_info_hash {
-                                format!("magnet:?xt=urn:btih:{h}")
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            url.trim().to_owned()
-                        };
-                        let cache_key = (dl_id.clone(), effective_url.clone());
-                        let res = if let Some(cached) = dl_cache.get(&cache_key) {
-                            cached.clone()
-                        } else {
-                            let batch_wanted = wanted_units_by_fp
-                                .get(&scored.input.fingerprint)
-                                .cloned()
-                                .unwrap_or_default();
-                            let mut opts = AddTorrentOptions {
-                                save_path: dl_save_dir_opt.map(str::to_owned),
-                                category: Some("lux".into()),
-                                tags: vec!["Lux".into(), "subscription".into()],
-                                ..Default::default()
-                            };
-                            let submitted = if effective_url.is_empty() {
-                                PtExecResult::Err("PT/BT 候选缺少有效下载链接或 info_hash".into())
-                            } else if effective_url.to_ascii_lowercase().starts_with("magnet:?") {
-                                match dl.add_url_with_options(&effective_url, &opts).await {
-                                    Ok(r) => {
-                                        let resolved_ih = resolve_submitted_torrent_hash(
-                                            &dl,
-                                            &r.info_hash,
-                                            "",
-                                            &effective_url,
-                                            candidate_info_hash.as_deref(),
-                                            &[&r.name, &scored.input.title],
-                                        )
-                                        .await;
-                                        let ih = if resolved_ih.is_empty() {
-                                            "queued".to_owned()
-                                        } else {
-                                            resolved_ih
-                                        };
-                                        PtExecResult::Delivered(PtExecOutcome {
-                                            info_hash: ih,
-                                            selected_files: Vec::new(),
-                                            selected_file_names: Vec::new(),
-                                            matched_wanted_ids: None,
-                                            already_exists: r.already_exists,
-                                        })
-                                    }
-                                    Err(e) => PtExecResult::Err(e.to_string()),
+                            let candidate_info_hash =
+                                normalize_non_queued_hash(&routed_input.info_hash)
+                                    .or_else(|| normalize_non_queued_hash(&scored.input.info_hash));
+                            let effective_url = if url.trim().is_empty() {
+                                if let Some(ref h) = candidate_info_hash {
+                                    format!("magnet:?xt=urn:btih:{h}")
+                                } else {
+                                    String::new()
                                 }
                             } else {
-                                // Fetch binary .torrent bytes & run PT selective file selection!
-                                // P1-20: Forward `source_instance_id` & `external_id` so M-Team
-                                // (`mteam-id://`) and cross-subdomain private trackers resolve properly.
-                                match fetch_torrent_payload_bytes(
-                                    state,
-                                    scored.input.source_instance_id.trim(),
-                                    scored.input.external_id.trim(),
-                                    &effective_url,
-                                )
-                                .await
+                                url.trim().to_owned()
+                            };
+                            let cache_key = (dl_id.clone(), effective_url.clone());
+                            let res = if let Some(cached) = dl_cache.get(&cache_key) {
+                                cached.clone()
+                            } else {
+                                let batch_wanted = wanted_units_by_fp
+                                    .get(&scored.input.fingerprint)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let mut opts = AddTorrentOptions {
+                                    save_path: dl_save_dir_opt.map(str::to_owned),
+                                    category: Some("lux".into()),
+                                    tags: vec!["Lux".into(), "subscription".into()],
+                                    ..Default::default()
+                                };
+                                let submitted = if effective_url.is_empty() {
+                                    PtExecResult::Err(
+                                        "PT/BT 候选缺少有效下载链接或 info_hash".into(),
+                                    )
+                                } else if effective_url.to_ascii_lowercase().starts_with("magnet:?")
                                 {
-                                    Ok(FetchedTorrentPayload::Torrent { bytes, meta }) => {
-                                        let total_files = meta.files.len();
-                                        let mut selected_i64: Vec<i64> = Vec::new();
-                                        let mut selected_names: Vec<String> = Vec::new();
-                                        let mut matched_wanted_ids: Option<HashSet<i64>> = None;
-                                        let mut file_mismatch = false;
-                                        if let Some(ref media_row) = media_opt
-                                            && !meta.files.is_empty()
-                                            && !batch_wanted.is_empty()
-                                        {
-                                            let pt_files: Vec<PtTorrentFile> = meta
-                                                .files
-                                                .iter()
-                                                .map(|f| PtTorrentFile {
-                                                    index: f.index as i64,
-                                                    name: f.path.clone(),
-                                                    size: f.size,
-                                                    selected: true,
-                                                    progress: 0.0,
-                                                })
-                                                .collect();
-                                            let has_video_files = meta
-                                                .files
-                                                .iter()
-                                                .any(|f| is_video_file(&f.path));
-                                            match select_pt_torrent_files_for_wanted(
-                                                media_row,
-                                                &seasons,
-                                                &batch_wanted,
-                                                &pt_files,
-                                            ) {
-                                                Ok(plan) if !plan.selected_file_indexes.is_empty() => {
-                                                    let sel_set: HashSet<i64> = plan
-                                                        .selected_file_indexes
-                                                        .iter()
-                                                        .copied()
-                                                        .collect();
-                                                    selected_names = meta
-                                                        .files
-                                                        .iter()
-                                                        .filter(|f| {
-                                                            sel_set.contains(&(f.index as i64))
-                                                        })
-                                                        .map(|f| f.path.clone())
-                                                        .collect();
-                                                    selected_i64 = plan.selected_file_indexes;
-                                                    if !plan.matched_wanted_ids.is_empty() {
-                                                        matched_wanted_ids = Some(
-                                                            plan.matched_wanted_ids
-                                                                .into_iter()
-                                                                .collect(),
-                                                        );
-                                                    }
-                                                }
-                                                Ok(_) if has_video_files => {
-                                                    file_mismatch = true;
-                                                }
-                                                _ => {}
-                                            }
+                                    match dl.add_url_with_options(&effective_url, &opts).await {
+                                        Ok(r) => {
+                                            let resolved_ih = resolve_submitted_torrent_hash(
+                                                &dl,
+                                                &r.info_hash,
+                                                "",
+                                                &effective_url,
+                                                candidate_info_hash.as_deref(),
+                                                &[&r.name, &scored.input.title],
+                                            )
+                                            .await;
+                                            let ih = if resolved_ih.is_empty() {
+                                                "queued".to_owned()
+                                            } else {
+                                                resolved_ih
+                                            };
+                                            PtExecResult::Delivered(PtExecOutcome {
+                                                info_hash: ih,
+                                                selected_files: Vec::new(),
+                                                selected_file_names: Vec::new(),
+                                                matched_wanted_ids: None,
+                                                already_exists: r.already_exists,
+                                            })
                                         }
-                                        // D3-P2-1: Refuse submitting video torrents with 0 wanted matches
-                                        // instead of falling back to full-pack download.
-                                        if file_mismatch {
-                                            tracing::warn!(
-                                                subscription_id = sub_id,
-                                                title = %scored.input.title,
-                                                "pt_file_mismatch: torrent contains video files but matched 0 wanted units; blocking full-pack download"
-                                            );
-                                            let _ = state
+                                        Err(e) => PtExecResult::Err(e.to_string()),
+                                    }
+                                } else {
+                                    // Fetch binary .torrent bytes & run PT selective file selection!
+                                    // P1-20: Forward `source_instance_id` & `external_id` so M-Team
+                                    // (`mteam-id://`) and cross-subdomain private trackers resolve properly.
+                                    match fetch_torrent_payload_bytes(
+                                        state,
+                                        scored.input.source_instance_id.trim(),
+                                        scored.input.external_id.trim(),
+                                        &effective_url,
+                                    )
+                                    .await
+                                    {
+                                        Ok(FetchedTorrentPayload::Torrent { bytes, meta }) => {
+                                            let total_files = meta.files.len();
+                                            let mut selected_i64: Vec<i64> = Vec::new();
+                                            let mut selected_names: Vec<String> = Vec::new();
+                                            let mut matched_wanted_ids: Option<HashSet<i64>> = None;
+                                            let mut file_mismatch = false;
+                                            if let Some(ref media_row) = media_opt
+                                                && !meta.files.is_empty()
+                                                && !batch_wanted.is_empty()
+                                            {
+                                                let pt_files: Vec<PtTorrentFile> = meta
+                                                    .files
+                                                    .iter()
+                                                    .map(|f| PtTorrentFile {
+                                                        index: f.index as i64,
+                                                        name: f.path.clone(),
+                                                        size: f.size,
+                                                        selected: true,
+                                                        progress: 0.0,
+                                                    })
+                                                    .collect();
+                                                let has_video_files = meta
+                                                    .files
+                                                    .iter()
+                                                    .any(|f| is_video_file(&f.path));
+                                                match select_pt_torrent_files_for_wanted(
+                                                    media_row,
+                                                    &seasons,
+                                                    &batch_wanted,
+                                                    &pt_files,
+                                                ) {
+                                                    Ok(plan)
+                                                        if !plan
+                                                            .selected_file_indexes
+                                                            .is_empty() =>
+                                                    {
+                                                        let sel_set: HashSet<i64> = plan
+                                                            .selected_file_indexes
+                                                            .iter()
+                                                            .copied()
+                                                            .collect();
+                                                        selected_names = meta
+                                                            .files
+                                                            .iter()
+                                                            .filter(|f| {
+                                                                sel_set.contains(&(f.index as i64))
+                                                            })
+                                                            .map(|f| f.path.clone())
+                                                            .collect();
+                                                        selected_i64 = plan.selected_file_indexes;
+                                                        if !plan.matched_wanted_ids.is_empty() {
+                                                            matched_wanted_ids = Some(
+                                                                plan.matched_wanted_ids
+                                                                    .into_iter()
+                                                                    .collect(),
+                                                            );
+                                                        }
+                                                    }
+                                                    Ok(_) if has_video_files => {
+                                                        file_mismatch = true;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            // D3-P2-1: Refuse submitting video torrents with 0 wanted matches
+                                            // instead of falling back to full-pack download.
+                                            if file_mismatch {
+                                                tracing::warn!(
+                                                    subscription_id = sub_id,
+                                                    title = %scored.input.title,
+                                                    "pt_file_mismatch: torrent contains video files but matched 0 wanted units; blocking full-pack download"
+                                                );
+                                                let _ = state
                                                 .store
                                                 .record_subscription_activity(
                                                     &SubscriptionActivityRow {
@@ -16730,124 +17269,149 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                     },
                                                 )
                                                 .await;
-                                            PtExecResult::Skipped(
+                                                PtExecResult::Skipped(
                                                 "pt_file_mismatch: 种子内视频文件与当前缺失剧集不匹配，已拦截禁止全包下载".into(),
                                             )
-                                        } else {
-                                            // Cross-site same-root-name guard: refuse submitting a different
-                                            // info_hash into the same downloader save dir when another active
-                                            // PT attempt already owns that exact top-level folder/file name.
-                                            let meta_root_name = meta.name.trim();
-                                            let meta_hash_lower = meta.info_hash.trim().to_ascii_lowercase();
-                                            let mut root_name_conflict: Option<String> = None;
-                                            if !meta_root_name.is_empty()
-                                                && !meta_hash_lower.is_empty()
-                                                && let Ok(active_pt) = state
-                                                    .store
-                                                    .list_attempts_by_statuses(
-                                                        Some("pt_upload"),
-                                                        &[
-                                                            "submitting",
-                                                            "active",
-                                                            "trial",
-                                                            "replacement_pending",
-                                                            "uploading",
-                                                        ],
-                                                    )
-                                                    .await
-                                            {
-                                                let norm_save = dl_save_dir_opt
-                                                    .unwrap_or("")
-                                                    .trim()
-                                                    .replace('\\', "/")
-                                                    .trim_end_matches('/')
-                                                    .to_owned();
-                                                for att in active_pt {
-                                                    if !att.downloader_id.eq_ignore_ascii_case(&dl_id) {
-                                                        continue;
-                                                    }
-                                                    let att_hash =
-                                                        att.info_hash.trim().to_ascii_lowercase();
-                                                    if att_hash.is_empty()
-                                                        || att_hash == meta_hash_lower
-                                                    {
-                                                        continue;
-                                                    }
-                                                    let att_save = att
-                                                        .save_path
+                                            } else {
+                                                // Cross-site same-root-name guard: refuse submitting a different
+                                                // info_hash into the same downloader save dir when another active
+                                                // PT attempt already owns that exact top-level folder/file name.
+                                                let meta_root_name = meta.name.trim();
+                                                let meta_hash_lower =
+                                                    meta.info_hash.trim().to_ascii_lowercase();
+                                                let mut root_name_conflict: Option<String> = None;
+                                                if !meta_root_name.is_empty()
+                                                    && !meta_hash_lower.is_empty()
+                                                    && let Ok(active_pt) = state
+                                                        .store
+                                                        .list_attempts_by_statuses(
+                                                            Some("pt_upload"),
+                                                            &[
+                                                                "submitting",
+                                                                "active",
+                                                                "trial",
+                                                                "replacement_pending",
+                                                                "uploading",
+                                                            ],
+                                                        )
+                                                        .await
+                                                {
+                                                    let norm_save = dl_save_dir_opt
+                                                        .unwrap_or("")
                                                         .trim()
                                                         .replace('\\', "/")
                                                         .trim_end_matches('/')
                                                         .to_owned();
-                                                    if !norm_save.is_empty()
-                                                        && !att_save.is_empty()
-                                                        && att_save != norm_save
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if let Ok(Some(existing)) = dl
-                                                        .get_task_detail(&att_hash, false, false, false)
-                                                        .await
-                                                        && existing
-                                                            .root_name
+                                                    for att in active_pt {
+                                                        if !att
+                                                            .downloader_id
+                                                            .eq_ignore_ascii_case(&dl_id)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let att_hash = att
+                                                            .info_hash
                                                             .trim()
-                                                            .eq_ignore_ascii_case(meta_root_name)
-                                                    {
-                                                        root_name_conflict = Some(format!(
-                                                            "跨站同名目录保护：下载器 {dl_id} 已有不同种子({})占用同名目录「{meta_root_name}」，已跳过以防文件覆盖",
-                                                            att_hash
-                                                        ));
-                                                        break;
+                                                            .to_ascii_lowercase();
+                                                        if att_hash.is_empty()
+                                                            || att_hash == meta_hash_lower
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let att_save = att
+                                                            .save_path
+                                                            .trim()
+                                                            .replace('\\', "/")
+                                                            .trim_end_matches('/')
+                                                            .to_owned();
+                                                        if !norm_save.is_empty()
+                                                            && !att_save.is_empty()
+                                                            && att_save != norm_save
+                                                        {
+                                                            continue;
+                                                        }
+                                                        if let Ok(Some(existing)) = dl
+                                                            .get_task_detail(
+                                                                &att_hash, false, false, false,
+                                                            )
+                                                            .await
+                                                            && existing
+                                                                .root_name
+                                                                .trim()
+                                                                .eq_ignore_ascii_case(
+                                                                    meta_root_name,
+                                                                )
+                                                        {
+                                                            root_name_conflict = Some(format!(
+                                                                "跨站同名目录保护：下载器 {dl_id} 已有不同种子({})占用同名目录「{meta_root_name}」，已跳过以防文件覆盖",
+                                                                att_hash
+                                                            ));
+                                                            break;
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            if let Some(conflict_msg) = root_name_conflict {
-                                                tracing::warn!(
-                                                    subscription_id = sub_id,
-                                                    downloader_id = %dl_id,
-                                                    root_name = %meta_root_name,
-                                                    reason = %conflict_msg,
-                                                    "cross-site same-root-name guard blocked conflicting torrent"
-                                                );
-                                                PtExecResult::Skipped(conflict_msg)
-                                            } else {
-                                            // D3-P1-1: Pause on submit ONLY when partial file selection is required.
-                                            let paused_for_selection = !selected_i64.is_empty()
-                                                && (total_files == 0
-                                                    || selected_i64.len() < total_files);
-                                            if paused_for_selection {
-                                                opts.paused = true;
-                                            }
-                                            let add_res =
-                                                match dl.add_torrent_bytes(&bytes, &opts).await {
-                                                    Ok(r) => Ok(r),
-                                                    Err(HexError::Unsupported(_)) if !is_pt => dl
-                                                        .add_url_with_options(&effective_url, &opts)
+                                                if let Some(conflict_msg) = root_name_conflict {
+                                                    tracing::warn!(
+                                                        subscription_id = sub_id,
+                                                        downloader_id = %dl_id,
+                                                        root_name = %meta_root_name,
+                                                        reason = %conflict_msg,
+                                                        "cross-site same-root-name guard blocked conflicting torrent"
+                                                    );
+                                                    PtExecResult::Skipped(conflict_msg)
+                                                } else {
+                                                    // D3-P1-1: Pause on submit ONLY when partial file selection is required.
+                                                    let paused_for_selection = !selected_i64
+                                                        .is_empty()
+                                                        && (total_files == 0
+                                                            || selected_i64.len() < total_files);
+                                                    if paused_for_selection {
+                                                        opts.paused = true;
+                                                    }
+                                                    let add_res = match dl
+                                                        .add_torrent_bytes(&bytes, &opts)
                                                         .await
-                                                        .map_err(|e| e.to_string()),
-                                                    Err(e) => Err(e.to_string()),
-                                                };
-                                            match add_res {
-                                                Ok(r) => {
-                                                    let already_exists = r.already_exists;
-                                                    let ih = resolve_submitted_torrent_hash(
-                                                        &dl,
-                                                        &r.info_hash,
-                                                        &meta.info_hash,
-                                                        &effective_url,
-                                                        candidate_info_hash.as_deref(),
-                                                        &[&r.name, &meta.name, &scored.input.title],
-                                                    )
-                                                    .await;
-                                                    if paused_for_selection
-                                                        || (already_exists
-                                                            && !selected_i64.is_empty())
                                                     {
-                                                        let sel_usize: Vec<usize> = selected_i64
-                                                            .iter()
-                                                            .filter_map(|&i| usize::try_from(i).ok())
-                                                            .collect();
-                                                        match apply_pt_file_selection_with_retry(
+                                                        Ok(r) => Ok(r),
+                                                        Err(HexError::Unsupported(_)) if !is_pt => {
+                                                            dl.add_url_with_options(
+                                                                &effective_url,
+                                                                &opts,
+                                                            )
+                                                            .await
+                                                            .map_err(|e| e.to_string())
+                                                        }
+                                                        Err(e) => Err(e.to_string()),
+                                                    };
+                                                    match add_res {
+                                                        Ok(r) => {
+                                                            let already_exists = r.already_exists;
+                                                            let ih =
+                                                                resolve_submitted_torrent_hash(
+                                                                    &dl,
+                                                                    &r.info_hash,
+                                                                    &meta.info_hash,
+                                                                    &effective_url,
+                                                                    candidate_info_hash.as_deref(),
+                                                                    &[
+                                                                        &r.name,
+                                                                        &meta.name,
+                                                                        &scored.input.title,
+                                                                    ],
+                                                                )
+                                                                .await;
+                                                            if paused_for_selection
+                                                                || (already_exists
+                                                                    && !selected_i64.is_empty())
+                                                            {
+                                                                let sel_usize: Vec<usize> =
+                                                                    selected_i64
+                                                                        .iter()
+                                                                        .filter_map(|&i| {
+                                                                            usize::try_from(i).ok()
+                                                                        })
+                                                                        .collect();
+                                                                match apply_pt_file_selection_with_retry(
                                                             &dl,
                                                             &ih,
                                                             &sel_usize,
@@ -16868,159 +17432,167 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                             ),
                                                             Err(e) => PtExecResult::Err(e),
                                                         }
-                                                    } else {
-                                                        PtExecResult::Delivered(PtExecOutcome {
-                                                            info_hash: ih,
-                                                            selected_files: selected_i64,
-                                                            selected_file_names: selected_names,
-                                                            matched_wanted_ids,
-                                                            already_exists,
-                                                        })
-                                                    }
-                                                }
-                                                Err(e) => PtExecResult::Err(e),
-                                            }
-                                            }
-                                        }
-                                    }
-                                    Ok(FetchedTorrentPayload::Magnet {
-                                        url: mag,
-                                        info_hash,
-                                    }) => match dl.add_url_with_options(&mag, &opts).await {
-                                        Ok(r) => {
-                                            let resolved_ih = resolve_submitted_torrent_hash(
-                                                &dl,
-                                                &r.info_hash,
-                                                &info_hash,
-                                                &mag,
-                                                candidate_info_hash.as_deref(),
-                                                &[&r.name, &scored.input.title],
-                                            )
-                                            .await;
-                                            let ih = if resolved_ih.is_empty() {
-                                                "queued".to_owned()
-                                            } else {
-                                                resolved_ih
-                                            };
-                                            PtExecResult::Delivered(PtExecOutcome {
-                                                info_hash: ih,
-                                                selected_files: Vec::new(),
-                                                selected_file_names: Vec::new(),
-                                                matched_wanted_ids: None,
-                                                already_exists: r.already_exists,
-                                            })
-                                        }
-                                        Err(e) => PtExecResult::Err(e.to_string()),
-                                    },
-                                    Err(e) => {
-                                        PtExecResult::Err(format!("拉取种子二进制载荷失败: {e}"))
-                                    }
-                                }
-                            };
-                            let submitted = match submitted {
-                                PtExecResult::Delivered(mut out) => {
-                                    // If torrent metadata didn't yield files (e.g. magnet), inspect live
-                                    // downloader file list when available and apply selective file selection!
-                                    if out.selected_files.is_empty()
-                                        && !out.info_hash.trim().is_empty()
-                                        && !out.info_hash.eq_ignore_ascii_case("queued")
-                                        && let Some(ref media_row) = media_opt
-                                        && !batch_wanted.is_empty()
-                                        && let Ok(Some(detail)) = dl
-                                            .get_task_detail(&out.info_hash, true, false, false)
-                                            .await
-                                        && !detail.files.is_empty()
-                                    {
-                                        let pt_files: Vec<PtTorrentFile> = detail
-                                            .files
-                                            .iter()
-                                            .map(|f| PtTorrentFile {
-                                                index: f.index as i64,
-                                                name: f.name.clone(),
-                                                size: f.size,
-                                                selected: f.selected,
-                                                progress: f.progress,
-                                            })
-                                            .collect();
-                                        let has_video_files = detail
-                                            .files
-                                            .iter()
-                                            .any(|f| is_video_file(&f.name));
-                                        match select_pt_torrent_files_for_wanted(
-                                            media_row,
-                                            &seasons,
-                                            &batch_wanted,
-                                            &pt_files,
-                                        ) {
-                                            Ok(plan) if !plan.selected_file_indexes.is_empty() => {
-                                                let total_live_files = detail.files.len();
-                                                let needs_partial_selection = total_live_files == 0
-                                                    || plan.selected_file_indexes.len()
-                                                        < total_live_files;
-                                                let sel_usize: Vec<usize> = plan
-                                                    .selected_file_indexes
-                                                    .iter()
-                                                    .filter_map(|&i| usize::try_from(i).ok())
-                                                    .collect();
-                                                let sel_res = if (needs_partial_selection
-                                                    || out.already_exists)
-                                                    && !sel_usize.is_empty()
-                                                {
-                                                    apply_pt_file_selection_with_retry(
-                                                        &dl,
-                                                        &out.info_hash,
-                                                        &sel_usize,
-                                                        out.already_exists,
-                                                        false,
-                                                    )
-                                                    .await
-                                                } else {
-                                                    Ok(())
-                                                };
-                                                match sel_res {
-                                                    Ok(()) => {
-                                                        let sel_set: HashSet<i64> = plan
-                                                            .selected_file_indexes
-                                                            .iter()
-                                                            .copied()
-                                                            .collect();
-                                                        out.selected_file_names = detail
-                                                            .files
-                                                            .iter()
-                                                            .filter(|f| {
-                                                                sel_set.contains(&(f.index as i64))
-                                                            })
-                                                            .map(|f| f.name.clone())
-                                                            .collect();
-                                                        out.selected_files =
-                                                            plan.selected_file_indexes;
-                                                        if !plan.matched_wanted_ids.is_empty() {
-                                                            out.matched_wanted_ids = Some(
-                                                                plan.matched_wanted_ids
-                                                                    .into_iter()
-                                                                    .collect(),
-                                                            );
+                                                            } else {
+                                                                PtExecResult::Delivered(
+                                                                    PtExecOutcome {
+                                                                        info_hash: ih,
+                                                                        selected_files:
+                                                                            selected_i64,
+                                                                        selected_file_names:
+                                                                            selected_names,
+                                                                        matched_wanted_ids,
+                                                                        already_exists,
+                                                                    },
+                                                                )
+                                                            }
                                                         }
-                                                        PtExecResult::Delivered(out)
+                                                        Err(e) => PtExecResult::Err(e),
                                                     }
-                                                    Err(e) => PtExecResult::Err(e),
                                                 }
                                             }
-                                            Ok(_) if has_video_files => {
-                                                if !out.already_exists {
-                                                    let _ = dl
-                                                        .delete(
-                                                            std::slice::from_ref(&out.info_hash),
-                                                            true,
+                                        }
+                                        Ok(FetchedTorrentPayload::Magnet {
+                                            url: mag,
+                                            info_hash,
+                                        }) => match dl.add_url_with_options(&mag, &opts).await {
+                                            Ok(r) => {
+                                                let resolved_ih = resolve_submitted_torrent_hash(
+                                                    &dl,
+                                                    &r.info_hash,
+                                                    &info_hash,
+                                                    &mag,
+                                                    candidate_info_hash.as_deref(),
+                                                    &[&r.name, &scored.input.title],
+                                                )
+                                                .await;
+                                                let ih = if resolved_ih.is_empty() {
+                                                    "queued".to_owned()
+                                                } else {
+                                                    resolved_ih
+                                                };
+                                                PtExecResult::Delivered(PtExecOutcome {
+                                                    info_hash: ih,
+                                                    selected_files: Vec::new(),
+                                                    selected_file_names: Vec::new(),
+                                                    matched_wanted_ids: None,
+                                                    already_exists: r.already_exists,
+                                                })
+                                            }
+                                            Err(e) => PtExecResult::Err(e.to_string()),
+                                        },
+                                        Err(e) => PtExecResult::Err(format!(
+                                            "拉取种子二进制载荷失败: {e}"
+                                        )),
+                                    }
+                                };
+                                let submitted = match submitted {
+                                    PtExecResult::Delivered(mut out) => {
+                                        // If torrent metadata didn't yield files (e.g. magnet), inspect live
+                                        // downloader file list when available and apply selective file selection!
+                                        if out.selected_files.is_empty()
+                                            && !out.info_hash.trim().is_empty()
+                                            && !out.info_hash.eq_ignore_ascii_case("queued")
+                                            && let Some(ref media_row) = media_opt
+                                            && !batch_wanted.is_empty()
+                                            && let Ok(Some(detail)) = dl
+                                                .get_task_detail(&out.info_hash, true, false, false)
+                                                .await
+                                            && !detail.files.is_empty()
+                                        {
+                                            let pt_files: Vec<PtTorrentFile> = detail
+                                                .files
+                                                .iter()
+                                                .map(|f| PtTorrentFile {
+                                                    index: f.index as i64,
+                                                    name: f.name.clone(),
+                                                    size: f.size,
+                                                    selected: f.selected,
+                                                    progress: f.progress,
+                                                })
+                                                .collect();
+                                            let has_video_files =
+                                                detail.files.iter().any(|f| is_video_file(&f.name));
+                                            match select_pt_torrent_files_for_wanted(
+                                                media_row,
+                                                &seasons,
+                                                &batch_wanted,
+                                                &pt_files,
+                                            ) {
+                                                Ok(plan)
+                                                    if !plan.selected_file_indexes.is_empty() =>
+                                                {
+                                                    let total_live_files = detail.files.len();
+                                                    let needs_partial_selection = total_live_files
+                                                        == 0
+                                                        || plan.selected_file_indexes.len()
+                                                            < total_live_files;
+                                                    let sel_usize: Vec<usize> = plan
+                                                        .selected_file_indexes
+                                                        .iter()
+                                                        .filter_map(|&i| usize::try_from(i).ok())
+                                                        .collect();
+                                                    let sel_res = if (needs_partial_selection
+                                                        || out.already_exists)
+                                                        && !sel_usize.is_empty()
+                                                    {
+                                                        apply_pt_file_selection_with_retry(
+                                                            &dl,
+                                                            &out.info_hash,
+                                                            &sel_usize,
+                                                            out.already_exists,
+                                                            false,
                                                         )
-                                                        .await;
+                                                        .await
+                                                    } else {
+                                                        Ok(())
+                                                    };
+                                                    match sel_res {
+                                                        Ok(()) => {
+                                                            let sel_set: HashSet<i64> = plan
+                                                                .selected_file_indexes
+                                                                .iter()
+                                                                .copied()
+                                                                .collect();
+                                                            out.selected_file_names = detail
+                                                                .files
+                                                                .iter()
+                                                                .filter(|f| {
+                                                                    sel_set
+                                                                        .contains(&(f.index as i64))
+                                                                })
+                                                                .map(|f| f.name.clone())
+                                                                .collect();
+                                                            out.selected_files =
+                                                                plan.selected_file_indexes;
+                                                            if !plan.matched_wanted_ids.is_empty() {
+                                                                out.matched_wanted_ids = Some(
+                                                                    plan.matched_wanted_ids
+                                                                        .into_iter()
+                                                                        .collect(),
+                                                                );
+                                                            }
+                                                            PtExecResult::Delivered(out)
+                                                        }
+                                                        Err(e) => PtExecResult::Err(e),
+                                                    }
                                                 }
-                                                tracing::warn!(
-                                                    subscription_id = sub_id,
-                                                    title = %scored.input.title,
-                                                    "pt_file_mismatch: live magnet files contain video but matched 0 wanted units; cleaned up"
-                                                );
-                                                let _ = state
+                                                Ok(_) if has_video_files => {
+                                                    if !out.already_exists {
+                                                        let _ = dl
+                                                            .delete(
+                                                                std::slice::from_ref(
+                                                                    &out.info_hash,
+                                                                ),
+                                                                true,
+                                                            )
+                                                            .await;
+                                                    }
+                                                    tracing::warn!(
+                                                        subscription_id = sub_id,
+                                                        title = %scored.input.title,
+                                                        "pt_file_mismatch: live magnet files contain video but matched 0 wanted units; cleaned up"
+                                                    );
+                                                    let _ = state
                                                     .store
                                                     .record_subscription_activity(
                                                         &SubscriptionActivityRow {
@@ -17037,70 +17609,70 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                         },
                                                     )
                                                     .await;
-                                                PtExecResult::Skipped(
+                                                    PtExecResult::Skipped(
                                                     "pt_file_mismatch: 磁力种子内视频文件与当前缺失剧集不匹配，已拦截禁止全包下载".into(),
                                                 )
+                                                }
+                                                _ => PtExecResult::Delivered(out),
                                             }
-                                            _ => PtExecResult::Delivered(out),
+                                        } else {
+                                            PtExecResult::Delivered(out)
                                         }
-                                    } else {
-                                        PtExecResult::Delivered(out)
                                     }
-                                }
-                                other => other,
+                                    other => other,
+                                };
+                                dl_cache.insert(cache_key, submitted.clone());
+                                submitted
                             };
-                            dl_cache.insert(cache_key, submitted.clone());
-                            submitted
-                        };
-                        (
-                            m,
-                            match res {
-                                PtExecResult::Delivered(out) => {
-                                    let unit_wanted_id = if decision.wanted_id > 0 {
-                                        decision.wanted_id
-                                    } else {
-                                        all_wanted_rows
-                                            .iter()
-                                            .find(|w| {
-                                                w.season_number == season
-                                                    && w.episode_number == episode
+                            (
+                                m,
+                                match res {
+                                    PtExecResult::Delivered(out) => {
+                                        let unit_wanted_id = if decision.wanted_id > 0 {
+                                            decision.wanted_id
+                                        } else {
+                                            all_wanted_rows
+                                                .iter()
+                                                .find(|w| {
+                                                    w.season_number == season
+                                                        && w.episode_number == episode
+                                                })
+                                                .map(|w| w.id)
+                                                .unwrap_or(0)
+                                        };
+                                        if let Some(ref matched_set) = out.matched_wanted_ids
+                                            && unit_wanted_id > 0
+                                            && !matched_set.contains(&unit_wanted_id)
+                                        {
+                                            DispatchUnitResult::Skipped(
+                                                "该集未出现在本次 PT 种子的匹配文件列表中".into(),
+                                            )
+                                        } else {
+                                            DispatchUnitResult::Delivered(DeliveredChannelInfo {
+                                                channel: "pt_upload".into(),
+                                                downloader_id: dl_id,
+                                                download_hash: out.info_hash,
+                                                offline_task_id: String::new(),
+                                                offline_url: String::new(),
+                                                snapshot_id: 0,
+                                                selected_files: out.selected_files,
+                                                selected_file_names: out.selected_file_names,
+                                                owned_by_hexgate: !out.already_exists,
+                                                attempt_fingerprint: None,
                                             })
-                                            .map(|w| w.id)
-                                            .unwrap_or(0)
-                                    };
-                                    if let Some(ref matched_set) = out.matched_wanted_ids
-                                        && unit_wanted_id > 0
-                                        && !matched_set.contains(&unit_wanted_id)
-                                    {
-                                        DispatchUnitResult::Skipped(
-                                            "该集未出现在本次 PT 种子的匹配文件列表中".into(),
-                                        )
-                                    } else {
-                                        DispatchUnitResult::Delivered(DeliveredChannelInfo {
-                                            channel: "pt_upload".into(),
-                                            downloader_id: dl_id,
-                                            download_hash: out.info_hash,
-                                            offline_task_id: String::new(),
-                                            offline_url: String::new(),
-                                            snapshot_id: 0,
-                                            selected_files: out.selected_files,
-                                            selected_file_names: out.selected_file_names,
-                                            owned_by_hexgate: !out.already_exists,
-                                            attempt_fingerprint: None,
-                                        })
+                                        }
                                     }
-                                }
-                                PtExecResult::Skipped(reason) => {
-                                    DispatchUnitResult::Skipped(reason)
-                                }
-                                PtExecResult::Err(err) => DispatchUnitResult::Failed {
-                                    attempt_channel: "pt_upload".into(),
-                                    err,
-                                    force_blacklist: false,
-                                    attempt_fingerprint: None,
+                                    PtExecResult::Skipped(reason) => {
+                                        DispatchUnitResult::Skipped(reason)
+                                    }
+                                    PtExecResult::Err(err) => DispatchUnitResult::Failed {
+                                        attempt_channel: "pt_upload".into(),
+                                        err,
+                                        force_blacklist: false,
+                                        attempt_fingerprint: None,
+                                    },
                                 },
-                            },
-                        )
+                            )
                         }
                     }
                     PlannedDelivery::ImmediateErr { method, err } => {
@@ -17141,11 +17713,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     let eff_fingerprint = attempt_fingerprint
                         .filter(|fp| !fp.trim().is_empty())
                         .unwrap_or_else(|| scored.input.fingerprint.clone());
-                    let batch_key = (
-                        eff_fingerprint.clone(),
-                        channel.clone(),
-                        detail.clone(),
-                    );
+                    let batch_key = (eff_fingerprint.clone(), channel.clone(), detail.clone());
                     let is_upgrade = decision.action == UnitEvalAction::UpgradeWash;
                     let wash = decision.wash_target.as_ref();
                     let unit_upgrade_meta = hexgate_subscription::orchestrator::UnitUpgradeMeta {
@@ -17197,41 +17765,47 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             series_key(&parsed_fb),
                         )
                     };
-                    let entry = record_batches.entry(batch_key).or_insert_with(|| RecordedBatch {
-                        channel: channel.clone(),
-                        downloader_id: dl_id.clone(),
-                        download_hash: dl_hash.clone(),
-                        offline_task_id: off_tid.clone(),
-                        snapshot_id: snap_id,
-                        selected_files: selected_files.clone(),
-                        selected_file_names: selected_file_names.clone(),
-                        files_hint: scored.input.files_hint.clone(),
-                        remote_path: if channel == "pt_upload" {
-                            String::new()
-                        } else if channel == "cloud_offline" {
-                            offline_url.trim().to_owned()
-                        } else {
-                            effective_inbox_path.clone()
-                        },
-                        save_path: if channel == "pt_upload" {
-                            dl_save_dir_opt.unwrap_or("").to_owned()
-                        } else {
-                            String::new()
-                        },
-                        fingerprint: eff_fingerprint,
-                        title: scored.input.title.clone(),
-                        units: Vec::new(),
-                        wanted_ids: Vec::new(),
-                        wanted_units: Vec::new(),
-                        target_quality: eff_target_quality,
-                        locked_series_key: eff_locked_series_key,
-                        is_upgrade,
-                        upgrade_from_storage_id: unit_upgrade_meta.upgrade_from_storage_id.clone(),
-                        upgrade_from_file_path: unit_upgrade_meta.upgrade_from_file_path.clone(),
-                        upgrade_from_quality: unit_upgrade_meta.upgrade_from_quality.clone(),
-                        per_unit_upgrade: HashMap::new(),
-                        owned_by_hexgate,
-                    });
+                    let entry = record_batches
+                        .entry(batch_key)
+                        .or_insert_with(|| RecordedBatch {
+                            channel: channel.clone(),
+                            downloader_id: dl_id.clone(),
+                            download_hash: dl_hash.clone(),
+                            offline_task_id: off_tid.clone(),
+                            snapshot_id: snap_id,
+                            selected_files: selected_files.clone(),
+                            selected_file_names: selected_file_names.clone(),
+                            files_hint: scored.input.files_hint.clone(),
+                            remote_path: if channel == "pt_upload" {
+                                String::new()
+                            } else if channel == "cloud_offline" {
+                                offline_url.trim().to_owned()
+                            } else {
+                                effective_inbox_path.clone()
+                            },
+                            save_path: if channel == "pt_upload" {
+                                dl_save_dir_opt.unwrap_or("").to_owned()
+                            } else {
+                                String::new()
+                            },
+                            fingerprint: eff_fingerprint,
+                            title: scored.input.title.clone(),
+                            units: Vec::new(),
+                            wanted_ids: Vec::new(),
+                            wanted_units: Vec::new(),
+                            target_quality: eff_target_quality,
+                            locked_series_key: eff_locked_series_key,
+                            is_upgrade,
+                            upgrade_from_storage_id: unit_upgrade_meta
+                                .upgrade_from_storage_id
+                                .clone(),
+                            upgrade_from_file_path: unit_upgrade_meta
+                                .upgrade_from_file_path
+                                .clone(),
+                            upgrade_from_quality: unit_upgrade_meta.upgrade_from_quality.clone(),
+                            per_unit_upgrade: HashMap::new(),
+                            owned_by_hexgate,
+                        });
                     entry.is_upgrade |= is_upgrade;
                     entry.owned_by_hexgate &= owned_by_hexgate;
                     entry.units.push((season, episode));
@@ -17428,9 +18002,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                 .await
                 .ok()
                 .flatten();
-            let prev_followup_pending = prev_sel
-                .as_ref()
-                .is_some_and(|s| s.part_followup_pending);
+            let prev_followup_pending = prev_sel.as_ref().is_some_and(|s| s.part_followup_pending);
             let mut parts = per_wanted_parts.get(&wid).cloned().unwrap_or_default();
             let mut followup_pending = false;
             if !parts.is_empty() {
@@ -17526,8 +18098,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             .unwrap_or_default();
                         if !parts.is_empty() {
                             sel.part_followup_pending = *followup_pending;
-                            sel.active_part_nums =
-                                merge_unique_parts(&sel.active_part_nums, parts);
+                            sel.active_part_nums = merge_unique_parts(&sel.active_part_nums, parts);
                         } else {
                             sel.part_followup_pending = *prev_followup_pending;
                         }
@@ -17579,7 +18150,8 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         }
     }
 
-    for (_, (cand_title, submitted_tasks, total_units, skipped_lines)) in multiline_offline_dispatched
+    for (_, (cand_title, submitted_tasks, total_units, skipped_lines)) in
+        multiline_offline_dispatched
     {
         if submitted_tasks > 0 {
             let _ = state
@@ -17660,9 +18232,10 @@ async fn update_smart_memory(
         };
         return match save_smart_memory_optimistic(&state.store, &view).await {
             Ok(updated) => api_ok(updated),
-            Err(e) if hexgate_db::is_smart_memory_conflict(&e) => {
-                api_err(StatusCode::CONFLICT, "智能记忆已被其他会话更新，请刷新后重试")
-            }
+            Err(e) if hexgate_db::is_smart_memory_conflict(&e) => api_err(
+                StatusCode::CONFLICT,
+                "智能记忆已被其他会话更新，请刷新后重试",
+            ),
             Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
         };
     }
@@ -17991,13 +18564,11 @@ fn encode_rule_set_view(row: &SubscriptionRuleSetRow) -> Value {
     let (scope, spec, upgrade_ladder, cutoff) = match decode_rule_set_row(row) {
         Ok(dec) => (dec.scope, dec.spec, dec.upgrade_ladder, dec.cutoff),
         Err(_) => {
-            let scope: RuleScope =
-                serde_json::from_str(&row.match_rules_json).unwrap_or_default();
+            let scope: RuleScope = serde_json::from_str(&row.match_rules_json).unwrap_or_default();
             let spec: RuleSetSpec = serde_json::from_str(&row.spec_json).unwrap_or_default();
             let ladder: Vec<String> =
                 serde_json::from_str(&row.upgrade_ladder_json).unwrap_or_default();
-            let cutoff: Option<QualitySnapshot> =
-                serde_json::from_str(&row.cutoff_json).ok();
+            let cutoff: Option<QualitySnapshot> = serde_json::from_str(&row.cutoff_json).ok();
             (scope, spec, ladder, cutoff)
         }
     };
@@ -18172,7 +18743,7 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{Request, header};
     use hexgate_core::config::StrmTaskConfig;
     use hexgate_core::{
         BehaviorEvent, DownloadInfo, Result as HexResult, SpaceInfo, UploadOutcome, VfsFile,
@@ -18304,7 +18875,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -18330,11 +18905,7 @@ mod tests {
                 .clone()
                 .ok_or_else(|| HexError::Unsupported("mock".into()))
         }
-        async fn add_offline_download(
-            &self,
-            url: &str,
-            target_dir_id: &str,
-        ) -> HexResult<String> {
+        async fn add_offline_download(&self, url: &str, target_dir_id: &str) -> HexResult<String> {
             self.offline_calls
                 .lock()
                 .unwrap()
@@ -18425,7 +18996,11 @@ mod tests {
         } else {
             Body::empty()
         };
-        let resp = app.clone().oneshot(req.body(req_body).unwrap()).await.unwrap();
+        let resp = app
+            .clone()
+            .oneshot(req.body(req_body).unwrap())
+            .await
+            .unwrap();
         let st = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
@@ -18650,7 +19225,10 @@ mod tests {
         .await;
         assert_eq!(st_ed, StatusCode::OK, "ed_res={ed_res}");
         assert_eq!(ed_res["files"].as_array().unwrap().len(), 1);
-        assert_eq!(ed_res["files"][0]["name"], "Severance.S02E01.2160p.WEB-DL.mkv");
+        assert_eq!(
+            ed_res["files"][0]["name"],
+            "Severance.S02E01.2160p.WEB-DL.mkv"
+        );
         assert!(ed_res["episode_plan"]["items"].as_array().unwrap().len() == 1);
 
         // 2. Submit share with selected_file_ids & media_hint -> uses /HexGate收件箱 & creates pipeline job
@@ -18706,7 +19284,9 @@ mod tests {
     #[tokio::test]
     async fn active_source_search_sanitizes_pt_passkey_and_blocks_pt_115_offline() {
         let (_dir, state, app, tok) = setup().await;
-        state.sources.insert("pt-mock".into(), Arc::new(MockPtSource));
+        state
+            .sources
+            .insert("pt-mock".into(), Arc::new(MockPtSource));
 
         let (st, res) = call_api(
             &app,
@@ -18805,8 +19385,7 @@ mod tests {
         assert!(prep["smart_policy"].is_object());
         assert_eq!(prep["selection_mode"], "smart");
 
-        let (st_s, sched) =
-            call_api(&app, "GET", "/api/subscriptions/schedule", &tok, None).await;
+        let (st_s, sched) = call_api(&app, "GET", "/api/subscriptions/schedule", &tok, None).await;
         assert_eq!(st_s, StatusCode::OK);
         assert_eq!(sched["items"][0]["title"], "Dune: Part Two");
         assert_eq!(sched["items"][0]["air_date"], "2024-03-01");
@@ -19136,16 +19715,18 @@ mod tests {
         // HexPool ranks first
         assert_eq!(items[0]["source_kind"], "hexpool");
         assert_eq!(items[0]["parsed"]["resolution"], "2160p");
-        assert!(items[0]["parsed"]["video_codec"]
-            .as_str()
-            .unwrap_or("")
-            .to_ascii_uppercase()
-            .contains("HEVC")
-            || items[0]["parsed"]["video_codec"]
+        assert!(
+            items[0]["parsed"]["video_codec"]
                 .as_str()
                 .unwrap_or("")
                 .to_ascii_uppercase()
-                .contains("265"));
+                .contains("HEVC")
+                || items[0]["parsed"]["video_codec"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_uppercase()
+                    .contains("265")
+        );
 
         let share_item = items
             .iter()
@@ -19153,10 +19734,12 @@ mod tests {
             .unwrap();
         assert_eq!(share_item["source_names"].as_array().unwrap().len(), 2);
         assert_eq!(share_item["parsed"]["resolution"], "2160p");
-        assert!(!share_item["parsed"]["release_group"]
-            .as_str()
-            .unwrap_or("")
-            .is_empty());
+        assert!(
+            !share_item["parsed"]["release_group"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -19223,14 +19806,8 @@ mod tests {
         let sub_id = created["id"].as_i64().unwrap();
 
         // 1. GET /api/subscriptions/feed-demand computes real active demand
-        let (st_dem, dem) = call_api(
-            &app,
-            "GET",
-            "/api/subscriptions/feed-demand",
-            &tok,
-            None,
-        )
-        .await;
+        let (st_dem, dem) =
+            call_api(&app, "GET", "/api/subscriptions/feed-demand", &tok, None).await;
         assert_eq!(st_dem, StatusCode::OK, "dem={dem}");
         assert_eq!(dem["total_active_subscriptions"], 1);
         assert_eq!(dem["total_wanted_count"], 2);
@@ -19240,14 +19817,7 @@ mod tests {
         assert_eq!(dem["sources"][0]["wanted_count"], 2);
 
         // 2. POST /api/subscriptions/poll-feeds polls non-PT source & dispatches S01E01
-        let (st_pf, pf) = call_api(
-            &app,
-            "POST",
-            "/api/subscriptions/poll-feeds",
-            &tok,
-            None,
-        )
-        .await;
+        let (st_pf, pf) = call_api(&app, "POST", "/api/subscriptions/poll-feeds", &tok, None).await;
         assert_eq!(st_pf, StatusCode::OK, "pf={pf}");
         assert_eq!(pf["polled_sources"], 1);
         assert_eq!(pf["fetched_items"], 1);
@@ -19387,8 +19957,8 @@ mod tests {
             }];
         }
 
-        let mk_rec = |name: &str, path: &StdPath, tmdb_id: i64, title: &str, year: i64| {
-            OrganizerRecordRow {
+        let mk_rec =
+            |name: &str, path: &StdPath, tmdb_id: i64, title: &str, year: i64| OrganizerRecordRow {
                 id: 0,
                 pipeline_job_id: 0,
                 task_index: 0,
@@ -19416,12 +19986,17 @@ mod tests {
                 manual_override: false,
                 created_at: String::new(),
                 updated_at: String::new(),
-            }
-        };
+            };
 
         let id_a = state
             .store
-            .insert_organizer_record(&mk_rec("Dune.2021.1080p.mkv", &file_a, 438631, "Dune", 2021))
+            .insert_organizer_record(&mk_rec(
+                "Dune.2021.1080p.mkv",
+                &file_a,
+                438631,
+                "Dune",
+                2021,
+            ))
             .await
             .unwrap();
         let id_b = state
@@ -19488,7 +20063,12 @@ mod tests {
         .await;
         assert_eq!(st_bd, StatusCode::OK, "bd_res={bd_res}");
         assert_eq!(bd_res["succeeded"], 1);
-        let rec_c = state.store.get_organizer_record(id_c).await.unwrap().unwrap();
+        let rec_c = state
+            .store
+            .get_organizer_record(id_c)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(rec_c.status, "skipped");
         assert_eq!(rec_c.message, "样片无需整理");
     }
@@ -19498,9 +20078,15 @@ mod tests {
         assert!(is_locked_dian115_reference("dian115:5566:7788"));
         assert!(is_locked_dian115_reference("https://m.dian115.com/s/12345"));
         assert!(is_locked_dian115_reference("https://dian115.com/r/abcXYZ"));
-        assert!(is_locked_dian115_reference("https://madreel.example.com/resource/999"));
-        assert!(!is_locked_dian115_reference("https://115cdn.com/s/sw12345?password=abcd"));
-        assert!(!is_locked_dian115_reference("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(is_locked_dian115_reference(
+            "https://madreel.example.com/resource/999"
+        ));
+        assert!(!is_locked_dian115_reference(
+            "https://115cdn.com/s/sw12345?password=abcd"
+        ));
+        assert!(!is_locked_dian115_reference(
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
     }
 
     struct MockSelectiveDownloader {
@@ -19584,7 +20170,11 @@ mod tests {
         ) -> HexResult<Option<hexgate_sources::DownloaderTask>> {
             Ok(self.detail_task.lock().unwrap().clone())
         }
-        async fn set_file_selection(&self, info_hash: &str, selected_indices: &[usize]) -> HexResult<bool> {
+        async fn set_file_selection(
+            &self,
+            info_hash: &str,
+            selected_indices: &[usize],
+        ) -> HexResult<bool> {
             self.selected_files
                 .lock()
                 .unwrap()
@@ -19632,9 +20222,11 @@ mod tests {
         .await;
         assert_eq!(st1, StatusCode::OK, "r1={r1}");
         assert_eq!(r1["pipeline_job_id"], 0);
-        assert!(state
-            .manual_offline_tracker
-            .contains_key("1111222233334444555566667777888899990000"));
+        assert!(
+            state
+                .manual_offline_tracker
+                .contains_key("1111222233334444555566667777888899990000")
+        );
 
         // 2. POST /api/link/submit (downloader) -> NO pipeline job created, registers downloader_media_hints
         let magnet2 = "magnet:?xt=urn:btih:aaaa22223333444455556666777788889999bbbb&dn=Severance";
@@ -19653,10 +20245,9 @@ mod tests {
         .await;
         assert_eq!(st2, StatusCode::OK, "r2={r2}");
         assert_eq!(r2["pipeline_job_id"], 0);
-        assert!(state.has_downloader_media_hint(
-            "qb-main",
-            "aaaa22223333444455556666777788889999bbbb"
-        ));
+        assert!(
+            state.has_downloader_media_hint("qb-main", "aaaa22223333444455556666777788889999bbbb")
+        );
 
         // 3. POST /api/sources/dispatch (cloud_offline & downloader_submit) -> NO pipeline jobs, registers trackers
         let magnet3 = "magnet:?xt=urn:btih:cccc22223333444455556666777788889999dddd&dn=Inception";
@@ -19674,9 +20265,11 @@ mod tests {
         )
         .await;
         assert_eq!(st3, StatusCode::OK, "r3={r3}");
-        assert!(state
-            .manual_offline_tracker
-            .contains_key("cccc22223333444455556666777788889999dddd"));
+        assert!(
+            state
+                .manual_offline_tracker
+                .contains_key("cccc22223333444455556666777788889999dddd")
+        );
 
         let magnet4 = "magnet:?xt=urn:btih:eeee22223333444455556666777788889999ffff&dn=Andor";
         let (st4, r4) = call_api(
@@ -19693,10 +20286,9 @@ mod tests {
         )
         .await;
         assert_eq!(st4, StatusCode::OK, "r4={r4}");
-        assert!(state.has_downloader_media_hint(
-            "qb-main",
-            "eeee22223333444455556666777788889999ffff"
-        ));
+        assert!(
+            state.has_downloader_media_hint("qb-main", "eeee22223333444455556666777788889999ffff")
+        );
 
         // Zero pipeline jobs were pre-enqueued across all 4 offline/downloader submissions!
         let jobs = state.store.list_media_pipeline_jobs(20).await.unwrap();
@@ -19725,7 +20317,12 @@ mod tests {
         .await;
         assert_eq!(st5, StatusCode::OK, "r5={r5}");
         let jid = r5["pipeline_job_id"].as_i64().unwrap();
-        let job = state.store.get_media_pipeline_job(jid).await.unwrap().unwrap();
+        let job = state
+            .store
+            .get_media_pipeline_job(jid)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(job.snapshot_id, 0);
         assert_eq!(job.status, "needs_review");
         assert_eq!(job.error_code, MEDIA_ERROR_SNAPSHOT_MISSING);
@@ -19769,7 +20366,10 @@ mod tests {
         assert_eq!(created["rule"]["scope"]["origin_countries"], json!(["JP"]));
         assert_eq!(created["rule"]["scope"]["genre_ids"], json!([16, 10765]));
         assert_eq!(created["rule"]["spec"]["resolutions"], json!(["1080p"]));
-        assert_eq!(created["rule"]["upgrade_ladder"], json!(["resolution", "source"]));
+        assert_eq!(
+            created["rule"]["upgrade_ladder"],
+            json!(["resolution", "source"])
+        );
         assert_eq!(created["rule"]["cutoff"]["resolution"], "1080p");
 
         // GET /api/subscription-rules returns structured decoded objects (NEVER raw JSON strings!)
@@ -19929,7 +20529,9 @@ mod tests {
                         name: "Specials".into(),
                         air_date: "2022-01-01".into(),
                         episode_count: 1,
-                        episodes_json: json!([{"number":1,"name":"Behind the Scenes","air_date":"2022-01-01"}]).to_string(),
+                        episodes_json:
+                            json!([{"number":1,"name":"Behind the Scenes","air_date":"2022-01-01"}])
+                                .to_string(),
                         created_at: String::new(),
                         updated_at: String::new(),
                     },
@@ -20027,7 +20629,10 @@ mod tests {
         let sub_obj = &created["subscription"];
         assert_eq!(sub_obj["seasons"], json!([0, 1]));
         assert_eq!(sub_obj["source_ids"], json!(["slow-src"]));
-        assert_eq!(sub_obj["delivery_order"], json!(["cloud_share", "pt_upload"]));
+        assert_eq!(
+            sub_obj["delivery_order"],
+            json!(["cloud_share", "pt_upload"])
+        );
         assert_eq!(sub_obj["rule_set_name"], "4K 剧集规则");
         assert!(sub_obj["available_seasons"].as_array().unwrap().len() >= 3);
         let w_items = sub_obj["wanted_items"].as_array().unwrap();
@@ -20076,9 +20681,9 @@ mod tests {
         assert_eq!(upd["subscription"]["seasons"], json!([1, 2]));
         let upd_wanted = upd["subscription"]["wanted_items"].as_array().unwrap();
         assert!(
-            upd_wanted
-                .iter()
-                .any(|w| w["season_number"] == 2 && w["episode_number"] == 1 && w["in_scope"] == true),
+            upd_wanted.iter().any(|w| w["season_number"] == 2
+                && w["episode_number"] == 1
+                && w["in_scope"] == true),
             "Season 2 wanted items must be generated on PUT seasons edit"
         );
         let s0_after = upd_wanted
@@ -20107,8 +20712,14 @@ mod tests {
         let (st_list, list_res) = call_api(&app, "GET", "/api/subscriptions", &tok, None).await;
         assert_eq!(st_list, StatusCode::OK);
         assert_eq!(list_res["searching_ids"], json!([sub_id]));
-        let (st_det, det_res) =
-            call_api(&app, "GET", &format!("/api/subscriptions/{sub_id}"), &tok, None).await;
+        let (st_det, det_res) = call_api(
+            &app,
+            "GET",
+            &format!("/api/subscriptions/{sub_id}"),
+            &tok,
+            None,
+        )
+        .await;
         assert_eq!(st_det, StatusCode::OK);
         assert_eq!(det_res["searching"], true);
         assert_eq!(det_res["subscription"]["searching"], true);
@@ -20159,7 +20770,9 @@ mod tests {
             ..Default::default()
         });
         state.downloaders.insert("qb-pt".into(), dl);
-        state.sources.insert("pt-rss".into(), Arc::new(MockPtSource));
+        state
+            .sources
+            .insert("pt-rss".into(), Arc::new(MockPtSource));
 
         // Seed subscription + active `pt_upload` attempt
         let media = test_media_row("movie", 693134, "Dune: Part Two", 2024, "2024-03-01");
@@ -20323,14 +20936,20 @@ mod tests {
         // Force pt_upload via delivery_order override
         state
             .store
-            .put_user_preference("sub_delivery_order", &sub_tv.to_string(), r#"["pt_upload"]"#)
+            .put_user_preference(
+                "sub_delivery_order",
+                &sub_tv.to_string(),
+                r#"["pt_upload"]"#,
+            )
             .await
             .unwrap();
         let pt_pack = vec![CandidateInput {
             fingerprint: "fp-pt-pack".into(),
             source_kind: "pt".into(),
             title: "Severance.S01.2022.Complete.2160p.WEB-DL.HEVC.CHS".into(),
-            download_url: "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Severance.S01".into(),
+            download_url:
+                "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Severance.S01"
+                    .into(),
             receive_code: String::new(),
             size_bytes: 8_000_000_000,
             seeders: Some(50),
@@ -20349,8 +20968,16 @@ mod tests {
         .unwrap();
         assert_eq!(out_pt.delivered_count, 1);
         let selections = dl.selected_files.lock().unwrap().clone();
-        assert_eq!(selections.len(), 1, "PT pack must invoke selective file selection");
-        assert_eq!(selections[0].1, vec![1], "only wanted S01E02 (index 1) should be selected");
+        assert_eq!(
+            selections.len(),
+            1,
+            "PT pack must invoke selective file selection"
+        );
+        assert_eq!(
+            selections[0].1,
+            vec![1],
+            "only wanted S01E02 (index 1) should be selected"
+        );
         let attempts = state
             .store
             .list_subscription_attempts(sub_tv, 10)
@@ -20407,10 +21034,7 @@ mod tests {
                 .unwrap_or("")
                 .contains("Emby")
         );
-        let embedded_tmdb = embedded_checks
-            .iter()
-            .find(|c| c["key"] == "tmdb")
-            .unwrap();
+        let embedded_tmdb = embedded_checks.iter().find(|c| c["key"] == "tmdb").unwrap();
         assert_eq!(embedded_tmdb["status"], "ok");
         state.set_embedded_in_lux(false);
         state.set_host_tmdb_api_key(String::new());
@@ -20469,8 +21093,7 @@ mod tests {
         assert!(pf.get("dispatched").is_some());
 
         // 4. /api/subscriptions/feed-demand -> includes exact Go SourceFeedDemand keys
-        let (st_fd, fd) =
-            call_api(&app, "GET", "/api/subscriptions/feed-demand", &tok, None).await;
+        let (st_fd, fd) = call_api(&app, "GET", "/api/subscriptions/feed-demand", &tok, None).await;
         assert_eq!(st_fd, StatusCode::OK, "fd={fd}");
         let src0 = &fd["sources"][0];
         assert!(src0.get("should_poll").is_some());
@@ -20559,20 +21182,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave15_p1_24_and_p2_08_09_10_named_115_meta_organizer_cancel_hooks_and_settings_name() {
+    async fn wave15_p1_24_and_p2_08_09_10_named_115_meta_organizer_cancel_hooks_and_settings_name()
+    {
         let (_dir, state, app, tok) = setup().await;
         // Named 115 account (NOT literal "115"!)
         state.drivers.register(
             "115-vip",
             Arc::new(MockShareDriver::with_options("115-vip", false, false)),
         );
-        state.config.write().plugins.instances.push(PluginInstanceConfig {
-            id: "ps_inst_1".into(),
-            plugin_type: "pansou".into(),
-            name: "我的 PanSou 聚合源".into(),
-            enabled: true,
-            ..Default::default()
-        });
+        state
+            .config
+            .write()
+            .plugins
+            .instances
+            .push(PluginInstanceConfig {
+                id: "ps_inst_1".into(),
+                plugin_type: "pansou".into(),
+                name: "我的 PanSou 聚合源".into(),
+                enabled: true,
+                ..Default::default()
+            });
         state.sources.insert(
             "ps_inst_1".into(),
             Arc::new(MockFeedAndSearchSource {
@@ -20705,8 +21334,16 @@ mod tests {
             !is_local_organizer_record("", Some(&default_cloud_task), &scheme_b_row),
             "empty task_type (cloud default) must NOT be classified as local"
         );
-        assert!(is_local_organizer_record("", Some(&local_task), &scheme_b_row));
-        assert!(is_local_organizer_record("local", Some(&cloud_task), &scheme_b_row));
+        assert!(is_local_organizer_record(
+            "",
+            Some(&local_task),
+            &scheme_b_row
+        ));
+        assert!(is_local_organizer_record(
+            "local",
+            Some(&cloud_task),
+            &scheme_b_row
+        ));
     }
 
     #[tokio::test]
@@ -20809,9 +21446,14 @@ mod tests {
         assert_eq!(st2, StatusCode::OK);
         let sub2 = state.store.get_subscription(sub_id).await.unwrap().unwrap();
         assert_eq!(sub2.selection_mode, "smart");
-        assert_eq!(sub2.rule_set_id, None, "switching to smart must clear rule_set_id to NULL");
+        assert_eq!(
+            sub2.rule_set_id, None,
+            "switching to smart must clear rule_set_id to NULL"
+        );
         assert!(
-            load_sub_delivery_order_override(&state, sub_id).await.is_empty(),
+            load_sub_delivery_order_override(&state, sub_id)
+                .await
+                .is_empty(),
             "delivery_order: [] must clear user preference override"
         );
 
@@ -20826,7 +21468,13 @@ mod tests {
         .await;
         assert_eq!(st3, StatusCode::OK);
         assert_eq!(
-            state.store.get_subscription(sub_id).await.unwrap().unwrap().rule_set_id,
+            state
+                .store
+                .get_subscription(sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .rule_set_id,
             Some(rule_id)
         );
         let (st4, _) = call_api(
@@ -20839,14 +21487,21 @@ mod tests {
         .await;
         assert_eq!(st4, StatusCode::OK);
         assert_eq!(
-            state.store.get_subscription(sub_id).await.unwrap().unwrap().rule_set_id,
+            state
+                .store
+                .get_subscription(sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .rule_set_id,
             None,
             "rule_set_id: 0 must clear rule_set_id to NULL"
         );
     }
 
     #[tokio::test]
-    async fn wave17_p1_19_p1_20_p1_22_p1_24_and_p2_targeted_grab_s00_poll_feeds_pt_lock_and_cancel_guard() {
+    async fn wave17_p1_19_p1_20_p1_22_p1_24_and_p2_targeted_grab_s00_poll_feeds_pt_lock_and_cancel_guard()
+     {
         let (_dir, state, app, tok) = setup().await;
 
         // 1. P1-22: find_matching_cloud_organizer_task skips local task 0 and returns -1 when no cloud task exists
@@ -20858,7 +21513,10 @@ mod tests {
             source_path: "/dl".into(),
             ..Default::default()
         });
-        assert_eq!(find_matching_cloud_organizer_task(&cfg, "/HexGate收件箱").0, -1);
+        assert_eq!(
+            find_matching_cloud_organizer_task(&cfg, "/HexGate收件箱").0,
+            -1
+        );
         cfg.organizer.tasks.push(OrganizerTaskConfig {
             name: "Cloud 115".into(),
             enabled: true,
@@ -20866,11 +21524,15 @@ mod tests {
             source_path: "/HexGate收件箱".into(),
             ..Default::default()
         });
-        assert_eq!(find_matching_cloud_organizer_task(&cfg, "/HexGate收件箱").0, 1);
+        assert_eq!(
+            find_matching_cloud_organizer_task(&cfg, "/HexGate收件箱").0,
+            1
+        );
 
         // 2. P1-20: Manual POST /api/subscriptions/poll-pt must NOT be blocked by scheduled `state.pt_rss_lock`!
         let _rss_guard = state.pt_rss_lock.lock().await;
-        let (st_pt, pt_res) = call_api(&app, "POST", "/api/subscriptions/poll-pt", &tok, None).await;
+        let (st_pt, pt_res) =
+            call_api(&app, "POST", "/api/subscriptions/poll-pt", &tok, None).await;
         assert_eq!(
             st_pt,
             StatusCode::OK,
@@ -20990,11 +21652,13 @@ mod tests {
             .execute(state.store.pool())
             .await
             .unwrap();
-        sqlx::query("UPDATE subscription_wanted_items SET status = 'waiting' WHERE subscription_id = ?")
-            .bind(sub_wait)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'waiting' WHERE subscription_id = ?",
+        )
+        .bind(sub_wait)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
 
         let movie_upg = test_media_row("movie", 10102, "Upgrade Movie", 2024, "2024-01-01");
         let sub_upg = state
@@ -21002,16 +21666,20 @@ mod tests {
             .subscribe_media(&movie_upg, &[], "115")
             .await
             .unwrap();
-        sqlx::query("UPDATE subscriptions SET status = 'completed', upgrade_enabled = 1 WHERE id = ?")
-            .bind(sub_upg)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
-        sqlx::query("UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE subscription_id = ?")
-            .bind(sub_upg)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE subscriptions SET status = 'completed', upgrade_enabled = 1 WHERE id = ?",
+        )
+        .bind(sub_upg)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'fulfilled' WHERE subscription_id = ?",
+        )
+        .bind(sub_upg)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
 
         // Pause the earlier TV subscription so only waiting + upgrade_enabled subscriptions demand feeds!
         sqlx::query("UPDATE subscriptions SET status = 'paused' WHERE id = ?")
@@ -21020,19 +21688,20 @@ mod tests {
             .await
             .unwrap();
 
-        let feed_src: Arc<dyn hexgate_sources::ResourceSource> = Arc::new(MockFeedAndSearchSource {
-            id: "tg-demand".into(),
-            kind: "tg".into(),
-            delay_ms: 0,
-            items: vec![SourceItem {
-                title: "Waiting.Movie.2024.2160p.WEB-DL.mkv".into(),
-                download_url: "https://115cdn.com/s/sw_wait?password=abcd".into(),
-                receive_code: "abcd".into(),
-                source_kind: "tg".into(),
-                tmdb_id: 10101,
-                ..Default::default()
-            }],
-        });
+        let feed_src: Arc<dyn hexgate_sources::ResourceSource> =
+            Arc::new(MockFeedAndSearchSource {
+                id: "tg-demand".into(),
+                kind: "tg".into(),
+                delay_ms: 0,
+                items: vec![SourceItem {
+                    title: "Waiting.Movie.2024.2160p.WEB-DL.mkv".into(),
+                    download_url: "https://115cdn.com/s/sw_wait?password=abcd".into(),
+                    receive_code: "abcd".into(),
+                    source_kind: "tg".into(),
+                    tmdb_id: 10101,
+                    ..Default::default()
+                }],
+            });
         let poll_summary = poll_sources_and_match_active_subscriptions(
             &state,
             vec![("tg-demand".into(), feed_src)],
@@ -21125,7 +21794,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -21139,11 +21812,7 @@ mod tests {
         async fn space_info(&self) -> HexResult<SpaceInfo> {
             Ok(SpaceInfo::default())
         }
-        async fn add_offline_download(
-            &self,
-            url: &str,
-            target_dir_id: &str,
-        ) -> HexResult<String> {
+        async fn add_offline_download(&self, url: &str, target_dir_id: &str) -> HexResult<String> {
             self.offline_calls
                 .lock()
                 .unwrap()
@@ -21262,7 +21931,9 @@ mod tests {
                     tmdb_id: 693134,
                     imdb_id: "tt15239678".into(),
                     douban_id: "35490167".into(),
-                    download_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune2".into(),
+                    download_url:
+                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune2"
+                            .into(),
                     receive_code: String::new(),
                     ed2k: "ed2k://|file|dune2.mkv|100|abcdef|/".into(),
                     info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -21276,16 +21947,25 @@ mod tests {
                 }])
             }
         }
-        state.sources.insert("rich-src".into(), Arc::new(RichMetaSource));
+        state
+            .sources
+            .insert("rich-src".into(), Arc::new(RichMetaSource));
         let movie = test_media_row("movie", 693134, "Dune: Part Two", 2024, "2024-03-01");
         let sub_movie = state
             .subscription
             .subscribe_media(&movie, &[], "115")
             .await
             .unwrap();
-        let _ = run_targeted_subscription_grab(&state, sub_movie, None, None, None, &["rich-src".into()])
-            .await
-            .unwrap();
+        let _ = run_targeted_subscription_grab(
+            &state,
+            sub_movie,
+            None,
+            None,
+            None,
+            &["rich-src".into()],
+        )
+        .await
+        .unwrap();
         let persisted = state
             .store
             .list_resource_candidates(None, None, None, 20)
@@ -21399,9 +22079,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave18_d3_p1_8_d3_p2_2_d3_p2_4_d4_p1_5_and_d4_p2_1_route_fixes() {
-        use hexgate_db::{
-            MovieSearchScheduleRow, SubscriptionScheduleObligationRow,
-        };
+        use hexgate_db::{MovieSearchScheduleRow, SubscriptionScheduleObligationRow};
         use hexgate_subscription::WantedSelectionState;
 
         let (_dir, state, app, tok) = setup().await;
@@ -21444,7 +22122,9 @@ mod tests {
                 ])
             }
         }
-        state.sources.insert("tg-multi".into(), Arc::new(MultiEpSource));
+        state
+            .sources
+            .insert("tg-multi".into(), Arc::new(MultiEpSource));
 
         let tv = test_media_row("tv", 95396, "Severance", 2022, "2022-02-18");
         let sub_id = state
@@ -21453,8 +22133,16 @@ mod tests {
             .await
             .unwrap();
         let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
-        let w_e1 = wanted.iter().find(|w| w.season_number == 0 && w.episode_number == 1).unwrap().id;
-        let w_e2 = wanted.iter().find(|w| w.season_number == 0 && w.episode_number == 2).unwrap().id;
+        let w_e1 = wanted
+            .iter()
+            .find(|w| w.season_number == 0 && w.episode_number == 1)
+            .unwrap()
+            .id;
+        let w_e2 = wanted
+            .iter()
+            .find(|w| w.season_number == 0 && w.episode_number == 2)
+            .unwrap()
+            .id;
 
         // Put w_e1 into waiting with a WantedSelectionState + smart policy requiring 2160p
         save_wanted_selection_state(
@@ -21470,12 +22158,14 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE subscription_wanted_items SET status = 'waiting', air_date = ? WHERE id = ?")
-            .bind(Utc::now().format("%Y-%m-%d").to_string())
-            .bind(w_e1)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'waiting', air_date = ? WHERE id = ?",
+        )
+        .bind(Utc::now().format("%Y-%m-%d").to_string())
+        .bind(w_e1)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
 
         let (st_grab, body_grab) = call_api(
             &app,
@@ -21505,11 +22195,13 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE subscription_wanted_items SET status = 'awaiting_subtitles' WHERE id = ?")
-            .bind(w_e2)
-            .execute(state.store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'awaiting_subtitles' WHERE id = ?",
+        )
+        .bind(w_e2)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
         let (st_upd, body_upd) = call_api(
             &app,
             "PUT",
@@ -21558,12 +22250,13 @@ mod tests {
             .execute(state.store.pool())
             .await
             .unwrap();
-        let future_src: Arc<dyn hexgate_sources::ResourceSource> = Arc::new(MockFeedAndSearchSource {
-            id: "tg-future".into(),
-            kind: "tg".into(),
-            delay_ms: 0,
-            items: vec![],
-        });
+        let future_src: Arc<dyn hexgate_sources::ResourceSource> =
+            Arc::new(MockFeedAndSearchSource {
+                id: "tg-future".into(),
+                kind: "tg".into(),
+                delay_ms: 0,
+                items: vec![],
+            });
         let poll_future = poll_sources_and_match_active_subscriptions(
             &state,
             vec![("tg-future".into(), future_src)],
@@ -21606,7 +22299,11 @@ mod tests {
         .await;
         let _ = state
             .store
-            .put_user_preference("sub_delivery_order", &sub_id.to_string(), r#"["cloud_share"]"#)
+            .put_user_preference(
+                "sub_delivery_order",
+                &sub_id.to_string(),
+                r#"["cloud_share"]"#,
+            )
             .await;
         let _ = state
             .store
@@ -21713,8 +22410,7 @@ mod tests {
         let off_calls = drv.offline_calls.lock().unwrap().clone();
         assert_eq!(off_calls.len(), 1);
         assert_eq!(
-            off_calls[0].0,
-            "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01",
+            off_calls[0].0, "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01",
             "public anime torrent must synthesize magnet:?xt=urn:btih:<hash> instead of raw .torrent URL"
         );
 
@@ -21814,7 +22510,11 @@ mod tests {
             async fn batch_rename(&self, _renames: &HashMap<String, String>) -> HexResult<()> {
                 Ok(())
             }
-            async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
+            async fn move_files(
+                &self,
+                _target_dir_id: &str,
+                _file_ids: &[String],
+            ) -> HexResult<()> {
                 Ok(())
             }
             async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
@@ -21847,7 +22547,9 @@ mod tests {
                 if share_code == "sw_expired_1" {
                     return Err(HexError::Other("115 share link expired".into()));
                 }
-                Err(HexError::Unsupported("fallback driver uses direct transfer".into()))
+                Err(HexError::Unsupported(
+                    "fallback driver uses direct transfer".into(),
+                ))
             }
             async fn receive_share(
                 &self,
@@ -21963,9 +22665,7 @@ mod tests {
         let mock_app = axum::Router::new()
             .route(
                 "/api/portal/auth/browser-challenge",
-                get(|| async {
-                    Json(json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 }))
-                }),
+                get(|| async { Json(json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 })) }),
             )
             .route(
                 "/api/portal/auth/browser-session",
@@ -22111,14 +22811,12 @@ mod tests {
             .id;
 
         // Pre-populate w_e2 with an existing Part1 ("上") file path to verify part_followup_pending
-        sqlx::query(
-            "UPDATE subscription_wanted_items SET current_file_path = ? WHERE id = ?",
-        )
-        .bind("/Variety/Hello.Saturday.S01E02.上.1080p.mkv")
-        .bind(w_e2)
-        .execute(state.store.pool())
-        .await
-        .unwrap();
+        sqlx::query("UPDATE subscription_wanted_items SET current_file_path = ? WHERE id = ?")
+            .bind("/Variety/Hello.Saturday.S01E02.上.1080p.mkv")
+            .bind(w_e2)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
 
         let cand_e1_p1 = CandidateInput {
             fingerprint: "fp-var-e1-p1".into(),
@@ -22212,13 +22910,9 @@ mod tests {
             cfg.organizer.region = "CN".into();
             cfg.system.proxy.clear();
         }
-        let client = hexgate_organizer::TmdbClient::with_options(
-            "test-tmdb-twin-key",
-            "zh-CN",
-            "CN",
-            None,
-        )
-        .with_base_urls(vec![format!("{mock_base}/3")]);
+        let client =
+            hexgate_organizer::TmdbClient::with_options("test-tmdb-twin-key", "zh-CN", "CN", None)
+                .with_base_urls(vec![format!("{mock_base}/3")]);
         state.set_test_tmdb_client(Arc::new(client));
 
         let movie = test_media_row("movie", 50001, "Shadow City", 2024, "2024-05-01");
@@ -22459,7 +23153,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -22473,11 +23171,7 @@ mod tests {
         async fn space_info(&self) -> HexResult<SpaceInfo> {
             Ok(SpaceInfo::default())
         }
-        async fn add_offline_download(
-            &self,
-            url: &str,
-            _target_dir_id: &str,
-        ) -> HexResult<String> {
+        async fn add_offline_download(&self, url: &str, _target_dir_id: &str) -> HexResult<String> {
             self.offline_urls.lock().unwrap().push(url.to_owned());
             match self.offline_result.lock().unwrap().as_ref() {
                 Ok(s) => Ok(s.clone()),
@@ -22541,12 +23235,16 @@ mod tests {
     #[tokio::test]
     async fn wave20_d3_p1_1_cloud_offline_ed2k_hash_fallback_and_raw_url_persistence() {
         // Verify pure ED2K hash extractor
-        let ed2k_url = "ed2k://|file|Dune.2021.2160p.WEB-DL.mkv|1234567890|ABCDEF0123456789ABCDEF0123456789|/";
+        let ed2k_url =
+            "ed2k://|file|Dune.2021.2160p.WEB-DL.mkv|1234567890|ABCDEF0123456789ABCDEF0123456789|/";
         assert_eq!(
             extract_ed2k_info_hash(ed2k_url).as_deref(),
             Some("abcdef0123456789abcdef0123456789")
         );
-        assert_eq!(extract_ed2k_info_hash("ed2k://|file|bad|123|nothex|/"), None);
+        assert_eq!(
+            extract_ed2k_info_hash("ed2k://|file|bad|123|nothex|/"),
+            None
+        );
         assert_eq!(extract_ed2k_info_hash("https://example.com/file.mkv"), None);
 
         let (_dir, state, _app, _tok) = setup().await;
@@ -22586,7 +23284,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.delivered_count, 1, "deliveries={:?}", out.deliveries);
-        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        let attempts = state
+            .store
+            .list_subscription_attempts(sub_id, 10)
+            .await
+            .unwrap();
         assert_eq!(attempts.len(), 1);
         let att = &attempts[0];
         assert_eq!(att.delivery_method, "cloud_offline");
@@ -22750,7 +23452,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.delivered_count, 0);
-        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        let attempts = state
+            .store
+            .list_subscription_attempts(sub_id, 10)
+            .await
+            .unwrap();
         let unlock_att = attempts
             .iter()
             .find(|a| a.candidate_fingerprint == "fp-w20-unlock-budget")
@@ -22811,7 +23517,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out2.delivered_count, 0);
-        let atts2 = state2.store.list_subscription_attempts(sub2, 10).await.unwrap();
+        let atts2 = state2
+            .store
+            .list_subscription_attempts(sub2, 10)
+            .await
+            .unwrap();
         let off_att = atts2
             .iter()
             .find(|a| a.candidate_fingerprint == "fp-w20-offline-rejected")
@@ -22894,7 +23604,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out3.delivered_count, 0);
-        let atts3 = state3.store.list_subscription_attempts(sub3, 10).await.unwrap();
+        let atts3 = state3
+            .store
+            .list_subscription_attempts(sub3, 10)
+            .await
+            .unwrap();
         let pt_att = atts3
             .iter()
             .find(|a| a.candidate_fingerprint == "fp-w20-pt-dl-offline")
@@ -22916,7 +23630,8 @@ mod tests {
             "Variety.Show.S09E01(上).1080p.mkv".to_owned(),
             "Variety.Show.S09E02.1080p.mkv".to_owned(),
         ];
-        let map_a = resolve_batch_active_part_nums("Variety Show S09", &files_a, &[], &units_a, &opts);
+        let map_a =
+            resolve_batch_active_part_nums("Variety Show S09", &files_a, &[], &units_a, &opts);
         assert_eq!(map_a.get(&101).cloned().unwrap_or_default(), vec![1]);
         assert!(
             map_a.get(&102).cloned().unwrap_or_default().is_empty(),
@@ -22928,7 +23643,8 @@ mod tests {
             "Variety.Show.S09E01(上).1080p.mkv".to_owned(),
             "Variety.Show.S09E02(下).1080p.mkv".to_owned(),
         ];
-        let map_b = resolve_batch_active_part_nums("Variety Show S09", &files_b, &[], &units_a, &opts);
+        let map_b =
+            resolve_batch_active_part_nums("Variety Show S09", &files_b, &[], &units_a, &opts);
         assert_eq!(map_b.get(&101).cloned().unwrap_or_default(), vec![1]);
         assert_eq!(map_b.get(&102).cloned().unwrap_or_default(), vec![3]);
 
@@ -23069,10 +23785,30 @@ mod tests {
 
         // 1. Pre-recognition helpers must accept both `resource:<rid>` and legacy `dian115-res:<rid>`
         assert!(is_115_share_source("cloud_share", "", "", "resource:500"));
-        assert!(is_115_share_source("cloud_share", "nullbr", "", "resource:500"));
-        assert!(is_115_share_source("cloud_share", "", "", "dian115-res:500"));
-        assert!(is_115_share_source("cloud_share", "nullbr", "", "DIAN115-RES:500"));
-        assert!(!is_115_share_source("cloud_share", "quark", "https://pan.quark.cn/s/abc", "quark:500"));
+        assert!(is_115_share_source(
+            "cloud_share",
+            "nullbr",
+            "",
+            "resource:500"
+        ));
+        assert!(is_115_share_source(
+            "cloud_share",
+            "",
+            "",
+            "dian115-res:500"
+        ));
+        assert!(is_115_share_source(
+            "cloud_share",
+            "nullbr",
+            "",
+            "DIAN115-RES:500"
+        ));
+        assert!(!is_115_share_source(
+            "cloud_share",
+            "quark",
+            "https://pan.quark.cn/s/abc",
+            "quark:500"
+        ));
 
         let raw_res = SourceItem {
             external_id: "resource:500".into(),
@@ -23082,8 +23818,14 @@ mod tests {
             external_id: "dian115-res:500".into(),
             ..Default::default()
         };
-        assert_eq!(normalize_active_source_kind(&raw_res, "dian115"), "cloud_share");
-        assert_eq!(normalize_active_source_kind(&raw_legacy, "dian115"), "cloud_share");
+        assert_eq!(
+            normalize_active_source_kind(&raw_res, "dian115"),
+            "cloud_share"
+        );
+        assert_eq!(
+            normalize_active_source_kind(&raw_legacy, "dian115"),
+            "cloud_share"
+        );
 
         // 2. End-to-end preview (/api/sources/share-preview) & transfer (/api/sources/dispatch)
         //    with empty download_url and external_id = "resource:500" / "dian115-res:500"
@@ -23249,14 +23991,22 @@ mod tests {
             "lazy unlock endpoint must have been invoked"
         );
         let rx = drv.received.lock().unwrap().clone();
-        assert_eq!(rx.len(), 2, "both resource:500 and dian115-res:500 must transfer");
-        assert!(rx.iter().all(|(sc, rc)| sc == "sw_res500_ok" && rc == "abcd"));
+        assert_eq!(
+            rx.len(),
+            2,
+            "both resource:500 and dian115-res:500 must transfer"
+        );
+        assert!(
+            rx.iter()
+                .all(|(sc, rc)| sc == "sw_res500_ok" && rc == "abcd")
+        );
 
         srv_handle.abort();
     }
 
     #[tokio::test]
-    async fn wave21_b3_d3_p1_1_dispatch_claims_write_wanted_id_and_reselect_or_release_allows_redelivery() {
+    async fn wave21_b3_d3_p1_1_dispatch_claims_write_wanted_id_and_reselect_or_release_allows_redelivery()
+     {
         let (_dir, state, app, tok) = setup().await;
         let drv = Arc::new(MockShareDriver::new(false));
         state.drivers.register("115", drv.clone());
@@ -23380,7 +24130,10 @@ mod tests {
             .release_episode_claims_by_wanted_ids(&[wid2])
             .await
             .unwrap();
-        assert_eq!(released, 1, "release_episode_claims_by_wanted_ids must delete E02 claim");
+        assert_eq!(
+            released, 1,
+            "release_episode_claims_by_wanted_ids must delete E02 claim"
+        );
 
         // E02 can now be re-claimed immediately within 24h!
         let reclaimed = state
@@ -23395,7 +24148,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(reclaimed, "E02 must be re-claimable immediately after release_episode_claims_by_wanted_ids");
+        assert!(
+            reclaimed,
+            "E02 must be re-claimable immediately after release_episode_claims_by_wanted_ids"
+        );
     }
 
     #[tokio::test]
@@ -23497,7 +24253,11 @@ mod tests {
         // 1. `cloud_offline` must use `/CloudInbox` (`cid_cloud_inbox`), NOT `/downloads`
         let sub_off = state
             .subscription
-            .subscribe_media(&mk_movie(210302, "Cloud Offline Inbox Isolation"), &[], "115")
+            .subscribe_media(
+                &mk_movie(210302, "Cloud Offline Inbox Isolation"),
+                &[],
+                "115",
+            )
             .await
             .unwrap();
         let off_cand = vec![CandidateInput {
@@ -23609,7 +24369,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave21_b3_d4_p2_2_fetch_torrent_payload_prefers_external_uds_and_falls_back_on_unsupported() {
+    async fn wave21_b3_d4_p2_2_fetch_torrent_payload_prefers_external_uds_and_falls_back_on_unsupported()
+     {
         fn b64_encode(data: &[u8]) -> String {
             const TABLE: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -23653,7 +24414,11 @@ mod tests {
             16 * 1024,
             &[hexgate_sources::bencode::ProbeTorrentFile {
                 name: "fallback.mkv".into(),
-                payload: hexgate_sources::bencode::build_probe_file_payload("w21http", 0, 16 * 1024),
+                payload: hexgate_sources::bencode::build_probe_file_payload(
+                    "w21http",
+                    0,
+                    16 * 1024,
+                ),
             }],
         );
         let http_torrent_srv = http_torrent_bytes.clone();
@@ -23792,7 +24557,10 @@ mod tests {
         match res_tor {
             FetchedTorrentPayload::Torrent { bytes, meta } => {
                 assert_eq!(bytes, uds_torrent_bytes);
-                assert_eq!(meta.info_hash.to_ascii_lowercase(), uds_hash.to_ascii_lowercase());
+                assert_eq!(
+                    meta.info_hash.to_ascii_lowercase(),
+                    uds_hash.to_ascii_lowercase()
+                );
             }
             FetchedTorrentPayload::Magnet { .. } => panic!("expected Torrent payload"),
         }
@@ -23808,26 +24576,31 @@ mod tests {
         .expect("UDS magnet payload must succeed");
         match res_mag {
             FetchedTorrentPayload::Magnet { url, info_hash } => {
-                assert_eq!(url, "magnet:?xt=urn:btih:7777777777777777777777777777777777777777");
-                assert_eq!(info_hash.to_ascii_lowercase(), "7777777777777777777777777777777777777777");
+                assert_eq!(
+                    url,
+                    "magnet:?xt=urn:btih:7777777777777777777777777777777777777777"
+                );
+                assert_eq!(
+                    info_hash.to_ascii_lowercase(),
+                    "7777777777777777777777777777777777777777"
+                );
             }
             FetchedTorrentPayload::Torrent { .. } => panic!("expected Magnet payload"),
         }
 
         // 3. `HexError::Unsupported` from UDS plugin must fall back to HTTP GET
         let fallback_url = format!("{http_base}/fallback.torrent");
-        let res_fb = fetch_torrent_payload_bytes(
-            &state,
-            "w21-ext-src",
-            "ext-unsupported",
-            &fallback_url,
-        )
-        .await
-        .expect("Unsupported from UDS must fall back to HTTP GET");
+        let res_fb =
+            fetch_torrent_payload_bytes(&state, "w21-ext-src", "ext-unsupported", &fallback_url)
+                .await
+                .expect("Unsupported from UDS must fall back to HTTP GET");
         match res_fb {
             FetchedTorrentPayload::Torrent { bytes, meta } => {
                 assert_eq!(bytes, http_torrent_bytes);
-                assert_eq!(meta.info_hash.to_ascii_lowercase(), http_hash.to_ascii_lowercase());
+                assert_eq!(
+                    meta.info_hash.to_ascii_lowercase(),
+                    http_hash.to_ascii_lowercase()
+                );
             }
             FetchedTorrentPayload::Magnet { .. } => panic!("expected fallback Torrent payload"),
         }
@@ -24149,12 +24922,7 @@ mod tests {
         async fn list_changes(&self, _l: usize, _p: usize) -> HexResult<Vec<BehaviorEvent>> {
             Ok(vec![])
         }
-        async fn upload_file(
-            &self,
-            _l: &StdPath,
-            _r: &str,
-            _n: &str,
-        ) -> HexResult<UploadOutcome> {
+        async fn upload_file(&self, _l: &StdPath, _r: &str, _n: &str) -> HexResult<UploadOutcome> {
             Err(HexError::Unsupported("mock".into()))
         }
         async fn space_info(&self) -> HexResult<SpaceInfo> {
@@ -24536,7 +25304,10 @@ mod tests {
             old_other_strm.exists(),
             "Backup115 .strm must NOT be deleted when reorganizing Main115"
         );
-        let added = res["added_strm_paths"].as_array().cloned().unwrap_or_default();
+        let added = res["added_strm_paths"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(
             added.len(),
             1,
@@ -24688,7 +25459,12 @@ mod tests {
         )
         .await;
         assert_eq!(st1, StatusCode::OK, "body={body1}");
-        let row_fulfilled = state.store.get_wanted_item(w_fulfilled).await.unwrap().unwrap();
+        let row_fulfilled = state
+            .store
+            .get_wanted_item(w_fulfilled)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             row_fulfilled.status, "fulfilled",
             "grab_wanted_now must NOT downgrade fulfilled unit to wanted on no-match"
@@ -24717,12 +25493,19 @@ mod tests {
         )
         .await;
         assert_eq!(st1b, StatusCode::OK, "body={body1b}");
-        let row_fulfilled_b = state.store.get_wanted_item(w_fulfilled).await.unwrap().unwrap();
+        let row_fulfilled_b = state
+            .store
+            .get_wanted_item(w_fulfilled)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_fulfilled_b.status, "fulfilled");
         let sel_fulfilled_b = load_wanted_selection_state(&state.store, w_fulfilled)
             .await
             .unwrap()
-            .expect("grab_subscription_now(wanted_id) must preserve fulfilled WantedSelectionState");
+            .expect(
+                "grab_subscription_now(wanted_id) must preserve fulfilled WantedSelectionState",
+            );
         assert_eq!(sel_fulfilled_b.locked_series_key, "grp-alpha");
 
         // Trigger grab_wanted_now on waiting -> must preserve status and locked_series_key
@@ -24735,7 +25518,12 @@ mod tests {
         )
         .await;
         assert_eq!(st2, StatusCode::OK, "body={body2}");
-        let row_waiting = state.store.get_wanted_item(w_waiting).await.unwrap().unwrap();
+        let row_waiting = state
+            .store
+            .get_wanted_item(w_waiting)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_waiting.status, "waiting");
         let sel_waiting = load_wanted_selection_state(&state.store, w_waiting)
             .await
@@ -24753,7 +25541,12 @@ mod tests {
         )
         .await;
         assert_eq!(st3, StatusCode::OK, "body={body3}");
-        let row_failed = state.store.get_wanted_item(w_failed).await.unwrap().unwrap();
+        let row_failed = state
+            .store
+            .get_wanted_item(w_failed)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             row_failed.status, "wanted",
             "failed unit must be reset to wanted by grab_wanted_now"
@@ -24777,7 +25570,12 @@ mod tests {
         )
         .await;
         assert_eq!(st4, StatusCode::OK, "body={body4}");
-        let row_grabbed = state.store.get_wanted_item(w_grabbed).await.unwrap().unwrap();
+        let row_grabbed = state
+            .store
+            .get_wanted_item(w_grabbed)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row_grabbed.status, "grabbed");
         assert_eq!(row_grabbed.active_info_hash, "livehash");
     }
@@ -24904,9 +25702,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave24_b4_mixed_season_pack_upgrade_isolates_per_unit_meta_and_preserves_already_exists() {
+    async fn wave24_b4_mixed_season_pack_upgrade_isolates_per_unit_meta_and_preserves_already_exists()
+     {
         use hexgate_sources::bencode::{
-            build_probe_file_payload, build_probe_torrent, ProbeTorrentFile,
+            ProbeTorrentFile, build_probe_file_payload, build_probe_torrent,
         };
         use hexgate_subscription::WantedSelectionState;
 
@@ -25015,7 +25814,11 @@ mod tests {
             .unwrap();
         state
             .store
-            .put_user_preference("sub_delivery_order", &sub_id.to_string(), r#"["pt_upload"]"#)
+            .put_user_preference(
+                "sub_delivery_order",
+                &sub_id.to_string(),
+                r#"["pt_upload"]"#,
+            )
             .await
             .unwrap();
 
@@ -25114,7 +25917,10 @@ mod tests {
         .unwrap();
         srv_handle.abort();
 
-        assert_eq!(out.delivered_count, 3, "all 3 units must be delivered: {out:?}");
+        assert_eq!(
+            out.delivered_count, 3,
+            "all 3 units must be delivered: {out:?}"
+        );
         let attempts = state
             .store
             .list_subscription_attempts(sub_id, 10)
@@ -25180,7 +25986,7 @@ mod tests {
     #[tokio::test]
     async fn wave24_b4_pt_file_mismatch_intercepted_and_selection_failure_never_resumes() {
         use hexgate_sources::bencode::{
-            build_probe_file_payload, build_probe_torrent, ProbeTorrentFile,
+            ProbeTorrentFile, build_probe_file_payload, build_probe_torrent,
         };
 
         let (_dir, state, _app, _tok) = setup().await;
@@ -25293,7 +26099,11 @@ mod tests {
         .unwrap();
         state
             .store
-            .put_user_preference("sub_delivery_order", &sub_id.to_string(), r#"["pt_upload"]"#)
+            .put_user_preference(
+                "sub_delivery_order",
+                &sub_id.to_string(),
+                r#"["pt_upload"]"#,
+            )
             .await
             .unwrap();
 
@@ -25534,9 +26344,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave26_d3_partial_pt_season_pack_skips_unmatched_episodes_for_fallback_and_cloud_snapshot_zero_marks_organizing() {
+    async fn wave26_d3_partial_pt_season_pack_skips_unmatched_episodes_for_fallback_and_cloud_snapshot_zero_marks_organizing()
+     {
         use hexgate_sources::bencode::{
-            build_probe_file_payload, build_probe_torrent, ProbeTorrentFile,
+            ProbeTorrentFile, build_probe_file_payload, build_probe_torrent,
         };
 
         let (_dir, state, _app, _tok) = setup().await;
@@ -25616,7 +26427,9 @@ mod tests {
             ],
             ..Default::default()
         });
-        state.downloaders.insert("qb-w26-partial".into(), dl.clone());
+        state
+            .downloaders
+            .insert("qb-w26-partial".into(), dl.clone());
 
         let tv = test_media_row("tv", 942601, "Wave26Partial", 2024, "2024-01-01");
         let sub_id = state
@@ -25626,7 +26439,11 @@ mod tests {
             .unwrap();
         state
             .store
-            .put_user_preference("sub_delivery_order", &sub_id.to_string(), r#"["pt_upload"]"#)
+            .put_user_preference(
+                "sub_delivery_order",
+                &sub_id.to_string(),
+                r#"["pt_upload"]"#,
+            )
             .await
             .unwrap();
 
@@ -26289,8 +27106,7 @@ mod tests {
             extra: local_extra,
             ..Default::default()
         };
-        let local_cfg =
-            build_pt_source_config_from_instance(&local_inst, dir.path(), global_proxy);
+        let local_cfg = build_pt_source_config_from_instance(&local_inst, dir.path(), global_proxy);
         assert_eq!(local_cfg.auth_type, "api_key");
         assert_eq!(local_cfg.proxy_url, "direct");
 
@@ -26421,10 +27237,7 @@ mod tests {
             let mut next = state.config.read().clone();
             next.organizer.share_transfer.save_path = "/CloudInbox".into();
             let mut hdhive_extra = std::collections::BTreeMap::new();
-            hdhive_extra.insert(
-                "auto_unlock_paid".into(),
-                serde_yaml_ng::Value::Bool(true),
-            );
+            hdhive_extra.insert("auto_unlock_paid".into(), serde_yaml_ng::Value::Bool(true));
             next.plugins.instances.push(PluginInstanceConfig {
                 id: "hdhive-re0-hdhive".into(),
                 plugin_type: "hdhive".into(),
@@ -26489,7 +27302,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out.delivered_count, 1, "hdhive locked delivery failed: {out:?}");
+        assert_eq!(
+            out.delivered_count, 1,
+            "hdhive locked delivery failed: {out:?}"
+        );
         assert_eq!(drv.received.lock().unwrap().len(), 1);
         assert_eq!(drv.received.lock().unwrap()[0].0, "swhdhive99");
         assert_eq!(drv.received.lock().unwrap()[0].1, "hd99");
@@ -26526,7 +27342,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out2.delivered_count, 1, "already-unlocked hdhive delivery failed: {out2:?}");
+        assert_eq!(
+            out2.delivered_count, 1,
+            "already-unlocked hdhive delivery failed: {out2:?}"
+        );
 
         // 2. Active Search payload_token + `/api/sources/share-preview` + `/api/sources/dispatch`
         *drv.share_files.lock().unwrap() = Some(vec![VfsFile {
@@ -26592,10 +27411,38 @@ mod tests {
         // Verify exact UDS source/payload call sequence & allow_paid_unlock flags
         let calls = payload_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 4, "calls={calls:?}");
-        assert_eq!(calls[0], ("hdhive-re0-hdhive".into(), "hdhive:34a5d174b9ce4d5a86da638544ff4f58".into(), false));
-        assert_eq!(calls[1], ("hdhive-re0-hdhive".into(), "hdhive:alreadyunlocked00000000000000000000".into(), false));
-        assert_eq!(calls[2], ("hdhive-re0-hdhive".into(), "hdhive:previewdispatch1234567890abcdef".into(), true));
-        assert_eq!(calls[3], ("hdhive-re0-hdhive".into(), "hdhive:previewdispatch1234567890abcdef".into(), true));
+        assert_eq!(
+            calls[0],
+            (
+                "hdhive-re0-hdhive".into(),
+                "hdhive:34a5d174b9ce4d5a86da638544ff4f58".into(),
+                false
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "hdhive-re0-hdhive".into(),
+                "hdhive:alreadyunlocked00000000000000000000".into(),
+                false
+            )
+        );
+        assert_eq!(
+            calls[2],
+            (
+                "hdhive-re0-hdhive".into(),
+                "hdhive:previewdispatch1234567890abcdef".into(),
+                true
+            )
+        );
+        assert_eq!(
+            calls[3],
+            (
+                "hdhive-re0-hdhive".into(),
+                "hdhive:previewdispatch1234567890abcdef".into(),
+                true
+            )
+        );
 
         uds_handle.abort();
     }
@@ -26613,14 +27460,9 @@ mod tests {
         );
 
         // 1. Direct helper returns Ok with extracted magnet hash instead of error.
-        let ids = submit_cloud_offline_batch_idempotent(
-            &state,
-            "115",
-            &[magnet.to_string()],
-            "0",
-        )
-        .await
-        .expect("115 task-already-exists must be treated as idempotent success");
+        let ids = submit_cloud_offline_batch_idempotent(&state, "115", &[magnet.to_string()], "0")
+            .await
+            .expect("115 task-already-exists must be treated as idempotent success");
         assert_eq!(ids, vec!["0123456789abcdef0123456789abcdef01234567"]);
 
         // 2. End-to-end subscription dispatch delivers instead of failing & blacklisting.
@@ -26653,7 +27495,11 @@ mod tests {
         .unwrap();
         assert_eq!(out.delivered_count, 1, "deliveries={:?}", out.deliveries);
         assert_eq!(out.failed_count, 0, "deliveries={:?}", out.deliveries);
-        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        let attempts = state
+            .store
+            .list_subscription_attempts(sub_id, 10)
+            .await
+            .unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(
             attempts[0].offline_task_id,
@@ -26667,14 +27513,9 @@ mod tests {
                 "115 offline quota exceeded (errcode=10004)",
             )))),
         );
-        let err = submit_cloud_offline_batch_idempotent(
-            &state,
-            "115",
-            &[magnet.to_string()],
-            "0",
-        )
-        .await
-        .expect_err("non-existed 115 offline error must still return Err");
+        let err = submit_cloud_offline_batch_idempotent(&state, "115", &[magnet.to_string()], "0")
+            .await
+            .expect_err("non-existed 115 offline error must still return Err");
         assert!(err.to_string().contains("quota exceeded"), "err={err}");
     }
 
@@ -26742,7 +27583,11 @@ mod tests {
             "115 offline must receive ONLY the matched single S01E06 line, not E01 or multi-line payload"
         );
 
-        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        let attempts = state
+            .store
+            .list_subscription_attempts(sub_id, 10)
+            .await
+            .unwrap();
         assert_eq!(attempts.len(), 1);
         let att = &attempts[0];
         assert_eq!(att.delivery_method, "cloud_offline");
@@ -26759,9 +27604,11 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            activities.iter().any(|a| a.event_type == "cloud_offline_submitted"
-                && a.summary.contains("已拆分多行离线链接并提交 1 个子任务")
-                && a.summary.contains("跳过 5 条无关子链接")),
+            activities
+                .iter()
+                .any(|a| a.event_type == "cloud_offline_submitted"
+                    && a.summary.contains("已拆分多行离线链接并提交 1 个子任务")
+                    && a.summary.contains("跳过 5 条无关子链接")),
             "expected cloud_offline_submitted split summary activity, got: {activities:?}"
         );
     }
@@ -26848,8 +27695,10 @@ mod tests {
         let drv = Arc::new(Wave20MockDriver::new(Ok("queued".into())));
         state.drivers.register("115", drv.clone());
 
-        let e01 = "ed2k://|file|Show.S01E01.2160p.mkv|1000000000|11111111111111111111111111111111|/";
-        let e02 = "ed2k://|file|Show.S01E02.2160p.mkv|1000000000|22222222222222222222222222222222|/";
+        let e01 =
+            "ed2k://|file|Show.S01E01.2160p.mkv|1000000000|11111111111111111111111111111111|/";
+        let e02 =
+            "ed2k://|file|Show.S01E02.2160p.mkv|1000000000|22222222222222222222222222222222|/";
         let multiline = format!("{e01}\n{e02}");
 
         let (st, body) = call_api(
@@ -26955,8 +27804,20 @@ mod tests {
         )
         .await;
         assert_eq!(st_det, StatusCode::OK, "det_res={det_res}");
-        assert_eq!(det_res["subscription"]["wanted_items"].as_array().unwrap().len(), 2);
-        assert_eq!(det_res["subscription"]["season_details"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            det_res["subscription"]["wanted_items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            det_res["subscription"]["season_details"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -27116,19 +27977,19 @@ mod tests {
         });
 
         let magnet = "magnet:?xt=urn:btih:329b03f5d44606b65e6b9228bf3a3e1345706150";
-        let hashes = submit_cloud_offline_batch_idempotent(
-            &state,
-            "115-main",
-            &[magnet.to_owned()],
-            "8888",
-        )
-        .await
-        .unwrap();
+        let hashes =
+            submit_cloud_offline_batch_idempotent(&state, "115-main", &[magnet.to_owned()], "8888")
+                .await
+                .unwrap();
         srv.abort();
 
         assert_eq!(hashes, vec!["329b03f5d44606b65e6b9228bf3a3e1345706150"]);
         let dels = del_bodies.lock().unwrap().clone();
-        assert_eq!(dels.len(), 1, "stale 10008 task must be deleted once: {dels:?}");
+        assert_eq!(
+            dels.len(),
+            1,
+            "stale 10008 task must be deleted once: {dels:?}"
+        );
         assert!(
             dels[0].contains("flag=0"),
             "offline_delete MUST strictly use flag=0 (never delete user cloud files): {}",
@@ -27140,7 +28001,11 @@ mod tests {
             dels[0]
         );
         let adds = add_bodies.lock().unwrap().clone();
-        assert_eq!(adds.len(), 2, "must resubmit after clearing stale 10008 history");
+        assert_eq!(
+            adds.len(),
+            2,
+            "must resubmit after clearing stale 10008 history"
+        );
         assert!(
             adds[1].contains("wp_path_id=8888"),
             "resubmitted task must target current inbox dir_id 8888: {}",

@@ -2135,7 +2135,8 @@ fn spawn_scheduled_organizer_task_inner(
                 state.events.clone(),
                 tmdb_client,
                 douban_client,
-            );
+            )
+            .with_naming_policy(cfg.organizer.naming.clone());
             let opts = LocalOrganizerOptions {
                 cancel: Some(cancel_token.clone()),
                 skip_metadata_scrape: state.should_skip_duplicate_metadata_scrape(),
@@ -6486,7 +6487,8 @@ async fn execute_single_media_pipeline_job(
                 state.events.clone(),
                 tmdb_client,
                 douban_client,
-            );
+            )
+            .with_naming_policy(cfg.organizer.naming.clone());
             let opts = LocalOrganizerOptions {
                 overwrite_existing: job.overwrite_existing,
                 cancel: Some(cancel_token.clone()),
@@ -8616,6 +8618,7 @@ async fn try_plan_pt_scheme_b(
     let proxy_url = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
     let input = DirectTargetInput {
         task: org_task.clone(),
+        naming_policy: cfg.organizer.naming.clone(),
         movie_policy: cfg.movie.clone(),
         tv_policy: cfg.tv.clone(),
         tmdb_api_key: cfg.organizer.tmdb_api_key.clone(),

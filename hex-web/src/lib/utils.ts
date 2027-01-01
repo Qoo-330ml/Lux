@@ -84,6 +84,7 @@ export function hexRoute(path: string): string {
     const t = params.get("tab")
     return withQuery("/admin/cloud", { tab: t === "organizer" || t === "upload" ? t : "strm" })
   }
+  if (pathname === "/rules") return withQuery("/admin/rules")
   if (pathname === "/playback/strm") return withQuery("/admin/cloud", { tab: "strm" })
   if (pathname === "/files/organizer") return withQuery("/admin/cloud", { tab: "organizer" })
   if (pathname === "/upload") return withQuery("/admin/cloud", { tab: "upload" })

@@ -8,39 +8,35 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header as http_header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header as http_header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::{DashMap, DashSet};
 use hexgate_core::config::{
-    extract_cookie_field, normalize_rapid_cooldown_minutes, parse_user_id_from_uid,
-    OpenPlatformAccount, DEFAULT_TRANSFER_INBOX_DIR,
+    DEFAULT_TRANSFER_INBOX_DIR, OpenPlatformAccount, extract_cookie_field,
+    normalize_rapid_cooldown_minutes, parse_user_id_from_uid,
 };
 use hexgate_core::{
-    normalize_cloud_path, HexError, StorageDriver, StrmConfig, StrmTaskConfig, VfsKind,
+    HexError, StorageDriver, StrmConfig, StrmTaskConfig, VfsKind, normalize_cloud_path,
 };
-use hexgate_db::{
-    binding_scope_for_account, binding_scope_for_strm_task, UploadRecordQuery,
-};
+use hexgate_db::{UploadRecordQuery, binding_scope_for_account, binding_scope_for_strm_task};
 use hexgate_organizer::{
     LocalOrganizer, LocalOrganizerOptions, OrganizeRunOptions, OrganizerEngine, TmdbClient,
 };
-use hexgate_p115::{
-    AccountInfo, Driver115, Open115Client, Pan115Client, QRCodeSession,
-};
-use hexgate_services::{normalize_storage_id, HexPoolStmCandidate};
+use hexgate_p115::{AccountInfo, Driver115, Open115Client, Pan115Client, QRCodeSession};
+use hexgate_services::{HexPoolStmCandidate, normalize_storage_id};
 use hexgate_sources::extract_magnet_info_hash;
 use hexgate_strm::{
-    resolve_effective_task_for_driver, scoped_baseline_task_key_for_task, AccountSyncTarget,
-    StrmRunOptions, StrmRunReport,
+    AccountSyncTarget, StrmRunOptions, StrmRunReport, resolve_effective_task_for_driver,
+    scoped_baseline_task_key_for_task,
 };
 use hexgate_upload::{
-    is_retryable_upload_record, TaskKind, TaskStatus, UploadRetryOptions, UploadRunOptions,
+    TaskKind, TaskStatus, UploadRetryOptions, UploadRunOptions, is_retryable_upload_record,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::AdminAuth;
@@ -170,7 +166,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/115/signin", post(p115_signin))
         .route("/api/115/folders", get(p115_folders))
-        .route("/api/115/binding-generations", get(p115_binding_generations))
+        .route(
+            "/api/115/binding-generations",
+            get(p115_binding_generations),
+        )
         // 115 Recycle Bin & Offline Downloads (Stage 2A Driver115)
         .route("/api/115/recycle/list", get(p115_recycle_list))
         .route("/api/115/recycle/clean", post(p115_recycle_clean))
@@ -209,7 +208,10 @@ pub fn routes() -> Router<AppState> {
             "/api/tasks/{task_type}/{index}/cancel",
             post(cancel_indexed_task),
         )
-        .route("/api/tasks/{task_type}/{index}", delete(delete_indexed_task))
+        .route(
+            "/api/tasks/{task_type}/{index}",
+            delete(delete_indexed_task),
+        )
         // STRM Records, Readiness Check & Incremental Life Events
         .route("/api/strm/check", get(check_strm_ready_endpoint))
         .route("/api/strm/records", get(list_strm_records))
@@ -338,11 +340,7 @@ fn default_app() -> String {
     "web".into()
 }
 
-async fn qr_start(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Response {
+async fn qr_start(_auth: AdminAuth, State(state): State<AppState>, body: Bytes) -> Response {
     let req: QrStartReq = serde_json::from_slice(&body).unwrap_or_default();
     let app = if req.app.trim().is_empty() {
         default_app()
@@ -510,11 +508,7 @@ async fn qr_result_get(
     qr_result_inner(state, q).await
 }
 
-async fn qr_result_post(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Response {
+async fn qr_result_post(_auth: AdminAuth, State(state): State<AppState>, body: Bytes) -> Response {
     let req: QrResultReq = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -758,7 +752,12 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
     Json(build_account_info_json(driver.account_name(), &info)).into_response()
 }
 
-fn sync_account_vip_expire(state: &AppState, label: &str, requested_name: &str, info: &AccountInfo) {
+fn sync_account_vip_expire(
+    state: &AppState,
+    label: &str,
+    requested_name: &str,
+    info: &AccountInfo,
+) {
     let vip_exp = info.effective_vip_expire_at();
     if !label.trim().is_empty() {
         let _ = state.pool115.update_account_vip_expire(label, vip_exp);
@@ -862,11 +861,7 @@ fn extract_points_from_signin(val: &Value) -> i64 {
         .unwrap_or(0)
 }
 
-async fn p115_signin(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Response {
+async fn p115_signin(_auth: AdminAuth, State(state): State<AppState>, body: Bytes) -> Response {
     let req: SignInReq = if body.is_empty() {
         SignInReq::default()
     } else {
@@ -881,8 +876,14 @@ async fn p115_signin(
         let mut list: Vec<(String, String, String)> = Vec::new(); // (label, cookie, kind)
         let mut seen_uids: HashSet<String> = HashSet::new();
 
-        let include_main = want_type.is_empty() || want_type == "all" || want_type == "main_cookies" || want_type == "main";
-        let include_guest = want_type.is_empty() || want_type == "all" || want_type == "guest_cookies" || want_type == "guest";
+        let include_main = want_type.is_empty()
+            || want_type == "all"
+            || want_type == "main_cookies"
+            || want_type == "main";
+        let include_guest = want_type.is_empty()
+            || want_type == "all"
+            || want_type == "guest_cookies"
+            || want_type == "guest";
 
         if include_main {
             for (idx, acc) in cfg.cookies.main_cookies.iter().enumerate() {
@@ -897,8 +898,8 @@ async fn p115_signin(
                 if !want_name.is_empty() && !label.eq_ignore_ascii_case(&want_name) {
                     continue;
                 }
-                let dedup = extract_115_uid_key(&acc.cookie)
-                    .unwrap_or_else(|| format!("main:{label}"));
+                let dedup =
+                    extract_115_uid_key(&acc.cookie).unwrap_or_else(|| format!("main:{label}"));
                 if seen_uids.insert(dedup) {
                     list.push((label, acc.cookie.clone(), "main".into()));
                 }
@@ -917,8 +918,8 @@ async fn p115_signin(
                 if !want_name.is_empty() && !label.eq_ignore_ascii_case(&want_name) {
                     continue;
                 }
-                let dedup = extract_115_uid_key(&acc.cookie)
-                    .unwrap_or_else(|| format!("guest:{label}"));
+                let dedup =
+                    extract_115_uid_key(&acc.cookie).unwrap_or_else(|| format!("guest:{label}"));
                 if seen_uids.insert(dedup) {
                     list.push((label, acc.cookie.clone(), "guest".into()));
                 }
@@ -1079,7 +1080,11 @@ fn resolve_folder_browser_storage(
                 };
                 return Ok((key, label, "115".to_owned()));
             }
-            if let Some(drv) = state.drivers.get("115").or_else(|| state.drivers.default_115()) {
+            if let Some(drv) = state
+                .drivers
+                .get("115")
+                .or_else(|| state.drivers.default_115())
+            {
                 return Ok((
                     "115".to_owned(),
                     drv.account_name().to_owned(),
@@ -1106,13 +1111,14 @@ fn resolve_folder_browser_storage(
                 continue;
             }
             if inst.id.eq_ignore_ascii_case(norm) || inst.name.eq_ignore_ascii_case(norm) {
-                let lookup_key = if !inst.id.trim().is_empty() && state.drivers.get(&inst.id).is_some() {
-                    inst.id.trim().to_owned()
-                } else if state.drivers.get(&inst.name).is_some() {
-                    inst.name.trim().to_owned()
-                } else {
-                    continue;
-                };
+                let lookup_key =
+                    if !inst.id.trim().is_empty() && state.drivers.get(&inst.id).is_some() {
+                        inst.id.trim().to_owned()
+                    } else if state.drivers.get(&inst.name).is_some() {
+                        inst.name.trim().to_owned()
+                    } else {
+                        continue;
+                    };
                 if let Some(drv) = state.drivers.get(&lookup_key) {
                     let display = if !inst.name.trim().is_empty() {
                         inst.name.trim().to_owned()
@@ -1151,7 +1157,11 @@ fn resolve_folder_browser_storage(
         };
         return Ok((key, label, "115".to_owned()));
     }
-    if let Some(drv) = state.drivers.get("115").or_else(|| state.drivers.default_115()) {
+    if let Some(drv) = state
+        .drivers
+        .get("115")
+        .or_else(|| state.drivers.default_115())
+    {
         return Ok((
             "115".to_owned(),
             drv.account_name().to_owned(),
@@ -1199,7 +1209,11 @@ fn resolve_folder_browser_storage(
         }
     }
     if let Some(drv) = state.drivers.get("local") {
-        return Ok(("local".to_owned(), "local".to_owned(), driver_kind_label(drv.kind()).to_owned()));
+        return Ok((
+            "local".to_owned(),
+            "local".to_owned(),
+            driver_kind_label(drv.kind()).to_owned(),
+        ));
     }
     Err(api_err(
         StatusCode::NOT_FOUND,
@@ -1268,7 +1282,10 @@ async fn p115_folders(
                 })
                 .collect();
 
-            let dir_id = if listing.dir_id.trim().is_empty() && trimmed_path.is_empty() && driver_type == "115" {
+            let dir_id = if listing.dir_id.trim().is_empty()
+                && trimmed_path.is_empty()
+                && driver_type == "115"
+            {
                 "0".to_owned()
             } else {
                 listing.dir_id
@@ -1293,10 +1310,7 @@ async fn p115_folders(
     }
 }
 
-async fn p115_binding_generations(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-) -> Response {
+async fn p115_binding_generations(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let high_water = state
         .store
         .get_binding_generation_high_water()
@@ -2123,7 +2137,10 @@ async fn open115_qr_status(
         };
     }
 
-    match client.poll_qrcode_status(uid, req.time, req.sign.trim()).await {
+    match client
+        .poll_qrcode_status(uid, req.time, req.sign.trim())
+        .await
+    {
         Ok(st) => Json(json!({
             "state": true,
             "status": st.status,
@@ -2280,9 +2297,7 @@ async fn open115_account_info(
                 .unwrap_or_default()
         };
         let rt = if req_refresh_token.is_empty() || req_refresh_token.contains("***") {
-            matched
-                .map(|a| a.refresh_token.clone())
-                .unwrap_or_default()
+            matched.map(|a| a.refresh_token.clone()).unwrap_or_default()
         } else {
             req_refresh_token.clone()
         };
@@ -2367,7 +2382,10 @@ async fn open115_account_info(
     }
 
     if access_token.is_empty() && refresh_token.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "缺少 access_token 或 refresh_token");
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "缺少 access_token 或 refresh_token",
+        );
     }
 
     let client = if let Some((acc, cfg)) = matched_configured {
@@ -2377,13 +2395,8 @@ async fn open115_account_info(
         }
     } else {
         let acct_opt = (!acct_name.is_empty()).then_some(acct_name.clone());
-        match build_open115_client_with_hook(
-            &state,
-            &access_token,
-            &refresh_token,
-            acct_opt,
-            None,
-        ) {
+        match build_open115_client_with_hook(&state, &access_token, &refresh_token, acct_opt, None)
+        {
             Ok(c) => Arc::new(c.with_expiry(expires_in, token_obtained_at)),
             Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
@@ -2593,13 +2606,7 @@ async fn open115_authorize_url(
         },
     );
 
-    let client = match build_open115_client_with_hook(
-        &app_state,
-        "",
-        "",
-        None,
-        Some(&client_id),
-    ) {
+    let client = match build_open115_client_with_hook(&app_state, "", "", None, Some(&client_id)) {
         Ok(c) => c,
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -2712,13 +2719,7 @@ async fn open115_oauth_callback(
         );
     }
 
-    let client = match build_open115_client_with_hook(
-        &app_state,
-        "",
-        "",
-        None,
-        Some(&client_id),
-    ) {
+    let client = match build_open115_client_with_hook(&app_state, "", "", None, Some(&client_id)) {
         Ok(c) => c,
         Err(e) => {
             let msg = escape_html(&e.to_string());
@@ -3323,7 +3324,9 @@ async fn direct_cache_list(
 
         let elapsed = now_inst.saturating_duration_since(cached.created_at);
         let remaining = cached.expires_at.saturating_duration_since(now_inst);
-        let total_ttl = cached.expires_at.saturating_duration_since(cached.created_at);
+        let total_ttl = cached
+            .expires_at
+            .saturating_duration_since(cached.created_at);
         let created_at_dt = now_utc - chrono::Duration::from_std(elapsed).unwrap_or_default();
         let expires_at_dt = now_utc + chrono::Duration::from_std(remaining).unwrap_or_default();
         let ttl_seconds = total_ttl.as_secs() as i64;
@@ -3670,9 +3673,12 @@ async fn get_task_status(
         .iter()
         .find(|s| s.status == TaskStatus::Running)
         .cloned();
-    let latest_snap = running_snap
-        .clone()
-        .or_else(|| snapshots.iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at)).cloned());
+    let latest_snap = running_snap.clone().or_else(|| {
+        snapshots
+            .iter()
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .cloned()
+    });
     let running = running_snap.is_some();
     let task_index: i64 = running_snap
         .as_ref()
@@ -3680,33 +3686,43 @@ async fn get_task_status(
         .map(|i| i as i64)
         .unwrap_or(-1);
 
-    let (status_str, processed, total, bytes_done, bytes_total, current_item, message, started_at, finished_at, error) =
-        match &latest_snap {
-            Some(s) => (
-                s.status.as_str(),
-                s.processed,
-                s.total,
-                s.bytes_done,
-                s.bytes_total,
-                s.current_item.clone(),
-                s.message.clone(),
-                s.started_at.clone(),
-                s.finished_at.clone(),
-                s.error.clone(),
-            ),
-            None => (
-                "idle",
-                0,
-                0,
-                0,
-                0,
-                String::new(),
-                String::new(),
-                None,
-                None,
-                None,
-            ),
-        };
+    let (
+        status_str,
+        processed,
+        total,
+        bytes_done,
+        bytes_total,
+        current_item,
+        message,
+        started_at,
+        finished_at,
+        error,
+    ) = match &latest_snap {
+        Some(s) => (
+            s.status.as_str(),
+            s.processed,
+            s.total,
+            s.bytes_done,
+            s.bytes_total,
+            s.current_item.clone(),
+            s.message.clone(),
+            s.started_at.clone(),
+            s.finished_at.clone(),
+            s.error.clone(),
+        ),
+        None => (
+            "idle",
+            0,
+            0,
+            0,
+            0,
+            String::new(),
+            String::new(),
+            None,
+            None,
+            None,
+        ),
+    };
 
     Json(json!({
         "type": task_type,
@@ -3751,10 +3767,7 @@ async fn check_strm_ready_inner(state: &AppState, task_index: Option<usize>) -> 
     let cfg = state.config.read().clone();
     if let Some(idx) = task_index {
         let Some(task) = cfg.strm.tasks.get(idx).cloned() else {
-            return api_err(
-                StatusCode::NOT_FOUND,
-                format!("strm task #{idx} not found"),
-            );
+            return api_err(StatusCode::NOT_FOUND, format!("strm task #{idx} not found"));
         };
         let storage_key = if !task.storage_name.trim().is_empty() {
             task.storage_name.trim()
@@ -3791,11 +3804,8 @@ async fn check_strm_ready_inner(state: &AppState, task_index: Option<usize>) -> 
     }
 
     let has_driver = has_active_cloud_driver(state);
-    let readiness = hexgate_strm::check_strm_ready_with_mode(
-        &cfg,
-        has_driver,
-        state.is_embedded_in_lux(),
-    );
+    let readiness =
+        hexgate_strm::check_strm_ready_with_mode(&cfg, has_driver, state.is_embedded_in_lux());
     Json(json!({
         "type": "strm",
         "ready": readiness.ready,
@@ -3876,9 +3886,12 @@ async fn get_task_progress(
         .iter()
         .find(|s| s.status == TaskStatus::Running)
         .cloned();
-    let latest = running_snap
-        .clone()
-        .or_else(|| snapshots.iter().max_by(|a, b| a.updated_at.cmp(&b.updated_at)).cloned());
+    let latest = running_snap.clone().or_else(|| {
+        snapshots
+            .iter()
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .cloned()
+    });
 
     let (processed, total, bytes_done, bytes_total, status, current_item, message) = match &latest {
         Some(s) => (
@@ -3932,11 +3945,7 @@ async fn cancel_task_by_type(
     };
     let mut organizer_token_cancelled: usize = 0;
     if kind == TaskKind::Organize {
-        let active_indices: Vec<usize> = state
-            .organizer_cancels
-            .iter()
-            .map(|e| *e.key())
-            .collect();
+        let active_indices: Vec<usize> = state.organizer_cancels.iter().map(|e| *e.key()).collect();
         for idx in active_indices {
             if state.cancel_organizer_task(idx) {
                 organizer_token_cancelled += 1;
@@ -4214,12 +4223,8 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
     };
 
     let effective_output_dir = effective_strm_output_dir(&effective_task, &strm_cfg);
-    let account_key = crate::state::resolve_strm_account_key(
-        &state,
-        &cfg,
-        &effective_task,
-        driver.as_ref(),
-    );
+    let account_key =
+        crate::state::resolve_strm_account_key(&state, &cfg, &effective_task, driver.as_ref());
     let scoped_key = scoped_baseline_task_key_for_task(
         &account_key,
         &effective_task.name,
@@ -4274,10 +4279,7 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                         std::slice::from_ref(&report),
                     )
                     .await;
-                    spawn_strm_hexpool_ingest_if_enabled(
-                        &bg_state,
-                        std::slice::from_ref(&report),
-                    );
+                    spawn_strm_hexpool_ingest_if_enabled(&bg_state, std::slice::from_ref(&report));
                     let summary = format!(
                         "STRM 任务「{bg_task_name}」完成：新增 {}，未变 {}，清理孤儿 {}",
                         report.strm_written, report.strm_unchanged, report.orphans_deleted
@@ -4311,7 +4313,8 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                     format!("STRM 任务「{bg_task_name}」失败: {err_str}"),
                     Some(json!({ "task_id": bg_task_id, "error": err_str })),
                 );
-                bg_state.emit_topic_event("strm", json!({ "task_id": bg_task_id, "error": err_str }));
+                bg_state
+                    .emit_topic_event("strm", json!({ "task_id": bg_task_id, "error": err_str }));
             }
         }
     });
@@ -4366,13 +4369,14 @@ async fn spawn_upload_task_inner(state: AppState, index: usize) -> Response {
     } else {
         task.name.clone()
     };
-    let handle = match state
-        .runtime_tasks
-        .start(&task_id, TaskKind::Upload, &task_name, Some(index))
-    {
-        Ok(h) => h,
-        Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
-    };
+    let handle =
+        match state
+            .runtime_tasks
+            .start(&task_id, TaskKind::Upload, &task_name, Some(index))
+        {
+            Ok(h) => h,
+            Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
+        };
 
     let bg_state = state.clone();
     let bg_task_name = task_name.clone();
@@ -4417,10 +4421,8 @@ async fn spawn_upload_task_inner(state: AppState, index: usize) -> Response {
                         "failed": summary.failed,
                     })),
                 );
-                bg_state.emit_topic_event(
-                    "downloads",
-                    json!({ "task_id": bg_task_id, "done": true }),
-                );
+                bg_state
+                    .emit_topic_event("downloads", json!({ "task_id": bg_task_id, "done": true }));
             }
             Err(e) => {
                 let err_str = e.to_string();
@@ -4511,16 +4513,24 @@ fn matching_strm_tasks_for_organizer(
                 && path_is_under_root(&task.movie_dest_path, &st.path))
                 || (!task.tv_dest_path.trim().is_empty()
                     && path_is_under_root(&task.tv_dest_path, &st.path))
-                || strm_paths
-                    .iter()
-                    .any(|p| path_is_under_root(p, &st.path))
+                || strm_paths.iter().any(|p| path_is_under_root(p, &st.path))
         })
         .map(|(i, st)| (i, st.clone()))
         .collect()
 }
 
 async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
-    let (task, org_cfg, movie_policy, tv_policy, proxy_url, strm_cfg, system_host, _emby_cfg, _lux_cfg) = {
+    let (
+        task,
+        org_cfg,
+        movie_policy,
+        tv_policy,
+        proxy_url,
+        strm_cfg,
+        system_host,
+        _emby_cfg,
+        _lux_cfg,
+    ) = {
         let cfg = state.config.read();
         let Some(t) = cfg.organizer.tasks.get(index).cloned() else {
             return api_err(
@@ -4568,13 +4578,14 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
     } else {
         task.name.clone()
     };
-    let handle = match state
-        .runtime_tasks
-        .start(&task_id, TaskKind::Organize, &task_name, Some(index))
-    {
-        Ok(h) => h,
-        Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
-    };
+    let handle =
+        match state
+            .runtime_tasks
+            .start(&task_id, TaskKind::Organize, &task_name, Some(index))
+        {
+            Ok(h) => h,
+            Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
+        };
     let cancel_token = state.start_organizer_cancel_token(index);
 
     let bg_state = state.clone();
@@ -4602,7 +4613,8 @@ async fn spawn_organizer_task_inner(state: AppState, index: usize) -> Response {
                 bg_state.events.clone(),
                 tmdb,
                 douban,
-            );
+            )
+            .with_naming_policy(org_cfg.naming.clone());
             let opts = LocalOrganizerOptions {
                 cancel: Some(cancel_token.clone()),
                 skip_metadata_scrape: bg_state.should_skip_duplicate_metadata_scrape(),
@@ -5018,7 +5030,8 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
                 .unwrap_or(0)
                 .max(high_water)
                 .max(1);
-            let aliases = crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
+            let aliases =
+                crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
                 account_name,
@@ -5046,7 +5059,8 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
                 .unwrap_or(0)
                 .max(high_water)
                 .max(1);
-            let aliases = crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
+            let aliases =
+                crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
                 account_name,
@@ -5474,7 +5488,12 @@ async fn retry_upload_record(
 ) -> Response {
     let record = match state.store.get_upload_record(id).await {
         Ok(Some(r)) => r,
-        Ok(None) => return api_err(StatusCode::NOT_FOUND, format!("upload record #{id} not found")),
+        Ok(None) => {
+            return api_err(
+                StatusCode::NOT_FOUND,
+                format!("upload record #{id} not found"),
+            );
+        }
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
@@ -5561,10 +5580,7 @@ async fn retry_upload_record(
     }
 
     let Some(inflight_guard) = UploadRetryInflightGuard::try_acquire(&state, id) else {
-        return api_err(
-            StatusCode::CONFLICT,
-            format!("上传记录 #{id} 正在重试中"),
-        );
+        return api_err(StatusCode::CONFLICT, format!("上传记录 #{id} 正在重试中"));
     };
 
     let retry_opts = match matched_task {
@@ -5666,12 +5682,12 @@ async fn run_upload_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{Request, header};
     use hexgate_core::{
         BehaviorEvent, DownloadInfo, HexgateConfig, Result as HexResult, SpaceInfo, UploadOutcome,
         VfsFile, VfsKind,
@@ -5766,7 +5782,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -5816,7 +5836,11 @@ mod tests {
         } else {
             Body::empty()
         };
-        let resp = app.clone().oneshot(req.body(req_body).unwrap()).await.unwrap();
+        let resp = app
+            .clone()
+            .oneshot(req.body(req_body).unwrap())
+            .await
+            .unwrap();
         let st = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
@@ -5834,7 +5858,9 @@ mod tests {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     if auth == "Bearer expired-token" {
-                        Json(json!({ "state": false, "code": 40140125, "message": "token expired" }))
+                        Json(
+                            json!({ "state": false, "code": 40140125, "message": "token expired" }),
+                        )
                     } else {
                         Json(json!({
                             "state": true,
@@ -5946,14 +5972,8 @@ mod tests {
         assert_eq!(st_forged, StatusCode::BAD_REQUEST);
 
         // 3. Issue legitimate state via /api/115/open/authorize_url -> callback succeeds once, replay fails
-        let (st_auth, auth_raw) = call_api_raw(
-            &app,
-            "GET",
-            "/api/115/open/authorize_url",
-            Some(&tok),
-            None,
-        )
-        .await;
+        let (st_auth, auth_raw) =
+            call_api_raw(&app, "GET", "/api/115/open/authorize_url", Some(&tok), None).await;
         assert_eq!(st_auth, StatusCode::OK, "auth_raw={auth_raw}");
         let auth_json: Value = serde_json::from_str(&auth_raw).unwrap();
         let oauth_state = auth_json["oauth_state"].as_str().unwrap().to_owned();
@@ -6112,14 +6132,8 @@ mod tests {
             .unwrap();
         assert_eq!(state.store.list_strm_baselines().await.unwrap().len(), 1);
 
-        let (st_poll, poll_raw) = call_api_raw(
-            &app,
-            "POST",
-            "/api/strm/life-events/poll",
-            Some(&tok),
-            None,
-        )
-        .await;
+        let (st_poll, poll_raw) =
+            call_api_raw(&app, "POST", "/api/strm/life-events/poll", Some(&tok), None).await;
         assert_eq!(st_poll, StatusCode::OK, "poll_raw={poll_raw}");
         let poll_json: Value = serde_json::from_str(&poll_raw).unwrap();
         assert!(poll_json["results"].is_array());
@@ -6439,7 +6453,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -6448,7 +6466,9 @@ mod tests {
             remote_dir_id: &str,
             remote_name: &str,
         ) -> HexResult<UploadOutcome> {
-            let size = std::fs::metadata(local_path).map(|m| m.len() as i64).unwrap_or(0);
+            let size = std::fs::metadata(local_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
             Ok(UploadOutcome {
                 rapid: false,
                 file_name: remote_name.to_owned(),
@@ -6595,7 +6615,10 @@ mod tests {
             !sub_dir.exists(),
             "empty parent subdir under local_root must be pruned after delete_after_upload"
         );
-        assert!(local_root.exists(), "local_root boundary itself must remain");
+        assert!(
+            local_root.exists(),
+            "local_root boundary itself must remain"
+        );
 
         let events = hook.events.lock().unwrap();
         assert_eq!(events.len(), 1, "PostUploadHook must fire on retry");
@@ -6605,7 +6628,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_strm_run_uses_effective_output_dir_and_scoped_baseline_and_idle_cancel_is_409() {
+    async fn manual_strm_run_uses_effective_output_dir_and_scoped_baseline_and_idle_cancel_is_409()
+    {
         let (dir, state, app, tok) = setup().await;
 
         // 1. Idle cancel for STRM & Upload returns 409 Conflict matching Go
@@ -6619,14 +6643,8 @@ mod tests {
         let j_sc: Value = serde_json::from_str(&raw_strm_cancel).unwrap();
         assert!(j_sc["error"].as_str().unwrap_or("").contains("STRM"));
 
-        let (st_up_cancel, raw_up_cancel) = call_api_raw(
-            &app,
-            "POST",
-            "/api/tasks/upload/0/cancel",
-            Some(&tok),
-            None,
-        )
-        .await;
+        let (st_up_cancel, raw_up_cancel) =
+            call_api_raw(&app, "POST", "/api/tasks/upload/0/cancel", Some(&tok), None).await;
         assert_eq!(st_up_cancel, StatusCode::CONFLICT, "raw={raw_up_cancel}");
         let j_uc: Value = serde_json::from_str(&raw_up_cancel).unwrap();
         assert_eq!(j_uc["error"], "任务未在运行");
@@ -6636,14 +6654,8 @@ mod tests {
             .runtime_tasks
             .start("upload:0", TaskKind::Upload, "RunningUpload", Some(0))
             .unwrap();
-        let (st_up_active, raw_up_active) = call_api_raw(
-            &app,
-            "POST",
-            "/api/tasks/upload/0/cancel",
-            Some(&tok),
-            None,
-        )
-        .await;
+        let (st_up_active, raw_up_active) =
+            call_api_raw(&app, "POST", "/api/tasks/upload/0/cancel", Some(&tok), None).await;
         assert_eq!(st_up_active, StatusCode::OK, "raw={raw_up_active}");
         let j_ua: Value = serde_json::from_str(&raw_up_active).unwrap();
         assert_eq!(j_ua["cancelled"], true);
@@ -6781,7 +6793,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -6852,7 +6868,11 @@ mod tests {
         assert!(!state.runtime_tasks.is_kind_running(TaskKind::Strm));
 
         let strm_file = global_out.join("Dune.2021.strm");
-        assert!(strm_file.exists(), "expected STRM at {}", strm_file.display());
+        assert!(
+            strm_file.exists(),
+            "expected STRM at {}",
+            strm_file.display()
+        );
         let content = std::fs::read_to_string(&strm_file).unwrap();
         assert!(
             content.contains("/strm/api/302?storage=nas-webdav&path=%2FMovies%2FDune.2021.mkv"),
@@ -6866,7 +6886,7 @@ mod tests {
 
     #[tokio::test]
     async fn p115_folders_and_resolve_storage_driver_support_uid_and_stripped_names_without_primary_fallback()
-    {
+     {
         let (_dir, state, app, tok) = setup().await;
         {
             let mut cfg = state.config.write();
@@ -6915,11 +6935,16 @@ mod tests {
         assert!(resolve_storage_driver(&state, "不存在的账号").is_none());
 
         // 2. resolve_folder_browser_storage supports cookie:uid:<uid> and stripped names
-        let (k1, lbl1, t1) =
-            resolve_folder_browser_storage(&state, "cookie:uid:333444").unwrap();
-        assert_eq!((k1.as_str(), lbl1.as_str(), t1.as_str()), ("李四 TV", "李四 TV", "115"));
+        let (k1, lbl1, t1) = resolve_folder_browser_storage(&state, "cookie:uid:333444").unwrap();
+        assert_eq!(
+            (k1.as_str(), lbl1.as_str(), t1.as_str()),
+            ("李四 TV", "李四 TV", "115")
+        );
         let (k2, lbl2, t2) = resolve_folder_browser_storage(&state, "李四").unwrap();
-        assert_eq!((k2.as_str(), lbl2.as_str(), t2.as_str()), ("李四 TV", "李四 TV", "115"));
+        assert_eq!(
+            (k2.as_str(), lbl2.as_str(), t2.as_str()),
+            ("李四 TV", "李四 TV", "115")
+        );
 
         // 3. GET /api/115/folders with unknown explicit account returns 404 (never primary fallback)
         let (st_404, raw_404) = call_api_raw(
@@ -7178,7 +7203,11 @@ mod tests {
         state.sync_runtime_from_config().unwrap();
 
         let targets = collect_eligible_115_sync_targets(&state).await;
-        assert_eq!(targets.len(), 2, "both unnamed main cookies must be collected");
+        assert_eq!(
+            targets.len(),
+            2,
+            "both unnamed main cookies must be collected"
+        );
         assert_eq!(targets[0].account_key, "uid:111001");
         assert_eq!(targets[0].account_name, "主账号 #1");
         assert_eq!(targets[0].driver.account_name(), "主账号 #1");
@@ -7209,7 +7238,10 @@ mod tests {
             open115_account_lock_key("", "refresh-tok-2")
         );
         assert_eq!(open115_account_lock_key("", ""), "__default__");
-        assert_eq!(open115_account_lock_key("", "masked***token"), "__default__");
+        assert_eq!(
+            open115_account_lock_key("", "masked***token"),
+            "__default__"
+        );
 
         let lock_a1 = open115_account_lock("LockTestAcctA", "");
         let lock_a2 = open115_account_lock("locktestaccta", "");
@@ -7259,7 +7291,9 @@ mod tests {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("");
                     if auth == "Bearer expired-race-token" {
-                        Json(json!({ "state": false, "code": 40140125, "message": "token expired" }))
+                        Json(
+                            json!({ "state": false, "code": 40140125, "message": "token expired" }),
+                        )
                     } else {
                         Json(json!({
                             "state": true,
@@ -7310,10 +7344,9 @@ mod tests {
                 "api_base".into(),
                 serde_yaml_ng::Value::String(mock_base.clone()),
             );
-            cfg.open_platform.extra.insert(
-                "auth_base".into(),
-                serde_yaml_ng::Value::String(mock_base),
-            );
+            cfg.open_platform
+                .extra
+                .insert("auth_base".into(), serde_yaml_ng::Value::String(mock_base));
             cfg.open_platform.accounts = vec![OpenPlatformAccount {
                 name: "open-concurrent-race".into(),
                 enabled: true,
@@ -7638,10 +7671,9 @@ mod tests {
         let key_a = scoped_baseline_task_key_for_task(acct, "TaskA", "/Movies", "/out/a");
         let key_b = scoped_baseline_task_key_for_task(acct, "TaskB", "/TV", "/out/b");
 
-        for (task_key, root_path, out_dir) in [
-            (&key_a, "/Movies", "/out/a"),
-            (&key_b, "/TV", "/out/b"),
-        ] {
+        for (task_key, root_path, out_dir) in
+            [(&key_a, "/Movies", "/out/a"), (&key_b, "/TV", "/out/b")]
+        {
             state
                 .store
                 .save_strm_baseline(&StrmIncrementalBaselineRow {
@@ -7708,9 +7740,21 @@ mod tests {
         assert_eq!(st1, StatusCode::OK, "raw1={raw1}");
         let j1: Value = serde_json::from_str(&raw1).unwrap();
         assert_eq!(j1["baselines_cleared"], 1);
-        assert_eq!(count_for(scoped_a.clone()).await, 0, "TaskA scoped dedup key must be cleared");
-        assert_eq!(count_for(scoped_b.clone()).await, 1, "TaskB scoped dedup key must stay intact");
-        assert_eq!(count_for(acct.to_owned()).await, 1, "Account-level dedup key must stay intact");
+        assert_eq!(
+            count_for(scoped_a.clone()).await,
+            0,
+            "TaskA scoped dedup key must be cleared"
+        );
+        assert_eq!(
+            count_for(scoped_b.clone()).await,
+            1,
+            "TaskB scoped dedup key must stay intact"
+        );
+        assert_eq!(
+            count_for(acct.to_owned()).await,
+            1,
+            "Account-level dedup key must stay intact"
+        );
 
         // 2. Reset single task by exact `task_key` (`key_b`) -> clears baseline + scoped dedup key for TaskB
         let (st2, raw2) = call_api_raw(
@@ -7724,19 +7768,32 @@ mod tests {
         assert_eq!(st2, StatusCode::OK, "raw2={raw2}");
         let j2: Value = serde_json::from_str(&raw2).unwrap();
         assert_eq!(j2["baselines_cleared"], 1);
-        assert_eq!(count_for(scoped_b.clone()).await, 0, "TaskB scoped dedup key must be cleared");
-        assert_eq!(count_for(acct.to_owned()).await, 1, "Account-level dedup key must still stay intact");
+        assert_eq!(
+            count_for(scoped_b.clone()).await,
+            0,
+            "TaskB scoped dedup key must be cleared"
+        );
+        assert_eq!(
+            count_for(acct.to_owned()).await,
+            1,
+            "Account-level dedup key must still stay intact"
+        );
     }
 
     #[tokio::test]
     async fn wave24_b3_open115_oauth_callback_escapes_script_and_sets_no_store() {
         // 1. Helper unit checks for `<`, `>`, U+2028, U+2029 escaping
-        let escaped = escape_inline_script_json("{\"u\":\"</script><script>alert(1)</script>\u{2028}\u{2029}\"}");
+        let escaped = escape_inline_script_json(
+            "{\"u\":\"</script><script>alert(1)</script>\u{2028}\u{2029}\"}",
+        );
         assert!(!escaped.contains('<'));
         assert!(!escaped.contains('>'));
         assert!(!escaped.contains('\u{2028}'));
         assert!(!escaped.contains('\u{2029}'));
-        assert!(escaped.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+        assert!(
+            escaped
+                .contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e")
+        );
         assert!(escaped.contains("\\u2028\\u2029"));
 
         // 2. Mock Open115 server returning a hostile nickname containing `</script>` and line separators
@@ -7782,10 +7839,9 @@ mod tests {
             cfg.open_platform.client_secret = "test-secret".into();
             cfg.open_platform.redirect_uri = "http://localhost:2084/api/115/open/callback".into();
             for key in ["api_base", "auth_base", "qrcode_base"] {
-                cfg.open_platform.extra.insert(
-                    key.into(),
-                    serde_yaml_ng::Value::String(mock_base.clone()),
-                );
+                cfg.open_platform
+                    .extra
+                    .insert(key.into(), serde_yaml_ng::Value::String(mock_base.clone()));
             }
         }
 
@@ -7818,14 +7874,8 @@ mod tests {
         );
 
         // 4. Success HTML response must escape inline <script> JSON payload & set no-store headers
-        let (st_auth, raw_auth) = call_api_raw(
-            &app,
-            "GET",
-            "/api/115/open/authorize_url",
-            Some(&tok),
-            None,
-        )
-        .await;
+        let (st_auth, raw_auth) =
+            call_api_raw(&app, "GET", "/api/115/open/authorize_url", Some(&tok), None).await;
         assert_eq!(st_auth, StatusCode::OK, "raw_auth={raw_auth}");
         let j_auth: Value = serde_json::from_str(&raw_auth).unwrap();
         let oauth_state = j_auth["oauth_state"].as_str().unwrap().to_owned();
@@ -7835,7 +7885,9 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/api/115/open/callback?code=goodcode&state={oauth_state}"))
+                    .uri(format!(
+                        "/api/115/open/callback?code=goodcode&state={oauth_state}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )

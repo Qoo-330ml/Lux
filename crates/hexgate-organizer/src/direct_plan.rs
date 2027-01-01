@@ -4,22 +4,21 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use hexgate_core::{
-    normalize_cloud_path, CategoryPolicyConfig, HexError, OrganizerTaskConfig, Result,
+    CategoryPolicyConfig, HexError, NamingPolicyConfig, OrganizerTaskConfig, Result,
+    normalize_cloud_path,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::confidence::CONFIDENCE_LOCKED;
-use crate::episode_plan::{enrich_episode_plan_meta, EpisodePlanEnrichedMeta};
+use crate::episode_plan::{EpisodePlanEnrichedMeta, enrich_episode_plan_meta};
 use crate::media_context::normalized_media_type;
 use crate::naming::{
-    category_dest_path, category_policy_needs_tmdb_metadata, format_episode_filename_with_fields,
-    format_extra_filename_with_fields, format_movie_filename_with_fields, movie_base_name,
-    season_dir_name,
+    category_policy_needs_tmdb_metadata, movie_base_name, resolve_task_target_path_with_naming,
 };
 use crate::parser::{
-    apply_tv_path_context, has_explicit_season_marker, is_extra_or_sample_video,
+    ParsedMedia, apply_tv_path_context, has_explicit_season_marker, is_extra_or_sample_video,
     is_hard_sample_or_trailer, is_parsed_episode, parse_media_filename, should_archive_to_extras,
-    should_skip_episode, ParsedMedia,
+    should_skip_episode,
 };
 use crate::tmdb::{TmdbClient, TmdbMatch};
 use crate::variety::{needs_variety_tmdb_profile, normalize_episode_sequence_for_match};
@@ -27,6 +26,8 @@ use crate::variety::{needs_variety_tmdb_profile, normalize_episode_sequence_for_
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DirectTargetInput {
     pub task: OrganizerTaskConfig,
+    #[serde(default)]
+    pub naming_policy: NamingPolicyConfig,
     pub movie_policy: CategoryPolicyConfig,
     pub tv_policy: CategoryPolicyConfig,
     pub tmdb_api_key: String,
@@ -169,11 +170,6 @@ pub async fn plan_direct_targets(
     if base_name.trim().is_empty() {
         return Err(HexError::InvalidInput("无法生成有效的媒体目录名".into()));
     }
-    let category_path = normalize_cloud_path(&category_dest_path(
-        &dest_root,
-        Some(&tmdb_match),
-        policy,
-    ));
 
     let mut seen_targets = HashSet::with_capacity(input.files.len());
     let mut plan = DirectTargetPlan {
@@ -190,20 +186,19 @@ pub async fn plan_direct_targets(
                 .and_then(|s| s.to_str())
                 .unwrap_or(src.as_str());
             let parsed = parse_media_filename(file_name);
-            let ext = Path::new(file_name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| format!(".{s}"))
-                .unwrap_or_else(|| parsed.ext.clone());
-            let new_name = format_movie_filename_with_fields(
-                &tmdb_match.title,
-                tmdb_match.year,
+            let target_plan = resolve_task_target_path_with_naming(
+                &input.task,
+                &input.naming_policy,
+                &input.movie_policy,
+                &input.tv_policy,
+                "movie",
                 &parsed,
-                &ext,
-                &input.task.movie_naming_fields,
-            );
-            let remote_dir = normalize_cloud_path(&format!("{category_path}/{base_name}"));
-            let remote_target = normalize_cloud_path(&format!("{remote_dir}/{new_name}"));
+                Some(&tmdb_match),
+                file_name,
+            )?;
+            let remote_dir = target_plan.target_dir;
+            let new_name = target_plan.target_name;
+            let remote_target = target_plan.target_path;
             if !seen_targets.insert(remote_target.to_lowercase()) {
                 return Err(HexError::InvalidInput(format!(
                     "多文件目标路径冲突: {remote_target}"
@@ -257,7 +252,9 @@ pub async fn plan_direct_targets(
 
     if needs_variety_tmdb_profile(&tmdb_match, &parsed_list) {
         if let Some(client) = tmdb_client {
-            client.enrich_variety_seasons(&mut tmdb_match, &parsed_list).await;
+            client
+                .enrich_variety_seasons(&mut tmdb_match, &parsed_list)
+                .await;
         } else if !input.tmdb_api_key.trim().is_empty() {
             let tmp = TmdbClient::with_options(
                 &input.tmdb_api_key,
@@ -265,7 +262,8 @@ pub async fn plan_direct_targets(
                 &input.region,
                 input.proxy_url.as_deref(),
             );
-            tmp.enrich_variety_seasons(&mut tmdb_match, &parsed_list).await;
+            tmp.enrich_variety_seasons(&mut tmdb_match, &parsed_list)
+                .await;
         }
     }
 
@@ -316,37 +314,21 @@ pub async fn plan_direct_targets(
             continue;
         }
 
-        let ext = Path::new(file_name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| format!(".{s}"))
-            .unwrap_or_else(|| ep.ext.clone());
-
-        let (new_name, target_dir) = if archive_extra {
-            (
-                format_extra_filename_with_fields(
-                    &tmdb_match.title,
-                    ep,
-                    &ext,
-                    &input.task.tv_naming_fields,
-                ),
-                normalize_cloud_path(&format!("{category_path}/{base_name}/extras")),
-            )
-        } else {
-            (
-                format_episode_filename_with_fields(
-                    &tmdb_match.title,
-                    ep,
-                    &ext,
-                    &input.task.tv_naming_fields,
-                ),
-                normalize_cloud_path(&format!(
-                    "{category_path}/{base_name}/{}",
-                    season_dir_name(ep.season.unwrap_or(1))
-                )),
-            )
-        };
-        let remote_target = normalize_cloud_path(&format!("{target_dir}/{new_name}"));
+        let target_plan = resolve_task_target_path_with_naming(
+            &input.task,
+            &input.naming_policy,
+            &input.movie_policy,
+            &input.tv_policy,
+            "tv",
+            ep,
+            Some(&tmdb_match),
+            file_name,
+        )?;
+        let (new_name, target_dir, remote_target) = (
+            target_plan.target_name,
+            target_plan.target_dir,
+            target_plan.target_path,
+        );
         if !seen_targets.insert(remote_target.to_lowercase()) {
             return Err(HexError::InvalidInput(format!(
                 "剧集目标路径冲突: {remote_target}"
@@ -537,11 +519,11 @@ mod tests {
         assert_eq!(plan.files.len(), 4);
         assert_eq!(
             plan.files[0].remote_target_path,
-            "/Media/TV/欧美剧/人生切割术 (2022)/Season 2/人生切割术 - S02E01 - 2160p - HEVC.mkv"
+            "/Media/TV/美剧/人生切割术 (2022)/Season 2/人生切割术 - S02E01 - 2160p - HEVC.mkv"
         );
         assert_eq!(
             plan.files[1].remote_target_path,
-            "/Media/TV/欧美剧/人生切割术 (2022)/Season 2/人生切割术 - S02E02 - 2160p - HEVC.mkv"
+            "/Media/TV/美剧/人生切割术 (2022)/Season 2/人生切割术 - S02E02 - 2160p - HEVC.mkv"
         );
         assert!(plan.files[2].remote_target_path.contains("/extras/"));
         assert!(plan.files[3].skip);

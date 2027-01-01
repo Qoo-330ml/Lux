@@ -15,37 +15,37 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
-use hexgate_core::config::{
-    OpenPlatformAccount, PluginInstanceConfig, DEFAULT_TRANSFER_INBOX_DIR,
+use hexgate_core::config::{DEFAULT_TRANSFER_INBOX_DIR, OpenPlatformAccount, PluginInstanceConfig};
+use hexgate_core::{
+    HexError, HexgateConfig, StorageDriver, VfsFile, VfsKind, normalize_cloud_path,
 };
-use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver, VfsFile, VfsKind};
 use hexgate_db::{
-    binding_scope_for_strm_task, MediaPipelineJobRow, PendingDeletionRow,
-    ShareTransferOriginalNameRow, ShareTransferSnapshotRow, TransferLogQuery, TransferLogRow,
+    MediaPipelineJobRow, PendingDeletionRow, ShareTransferOriginalNameRow,
+    ShareTransferSnapshotRow, TransferLogQuery, TransferLogRow, binding_scope_for_strm_task,
 };
 use hexgate_organizer::{
     LocalOrganizer, LocalOrganizerOptions, OrganizeRunOptions, OrganizerEngine,
 };
-use hexgate_p115::{sha1_range_from_download_url, Driver115};
+use hexgate_p115::{Driver115, sha1_range_from_download_url};
 use hexgate_services::{
-    normalize_storage_id, P115RapidTransferRequest, TransferCancelToken, TransferEndpoint,
-    TransferProgress,
+    P115RapidTransferRequest, TransferCancelToken, TransferEndpoint, TransferProgress,
+    normalize_storage_id,
 };
 use hexgate_strm::{
-    resolve_effective_task_for_driver, resolve_strm_output_path,
-    scoped_baseline_task_key_for_task, StrmRunOptions,
+    StrmRunOptions, resolve_effective_task_for_driver, resolve_strm_output_path,
+    scoped_baseline_task_key_for_task,
 };
 use hexgate_subscription::{extract_115_share_code, inspect_resource_links};
 use hexgate_upload::TaskKind;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::AdminAuth;
 use crate::pluginhost::RemoteVfsDriver;
 use crate::routes::{api_err, api_ok, verify_scoped_token_or_admin};
 use crate::state::{
-    collect_allowed_local_deletion_roots, resolve_safe_local_deletion_path, AppState,
+    AppState, collect_allowed_local_deletion_roots, resolve_safe_local_deletion_path,
 };
 
 // =============================================================================
@@ -434,7 +434,10 @@ fn json_extra_str(extra: &BTreeMap<String, Value>, key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn build_plugin_instance_from_test_req(req: &TestStorageReq, canonical_type: &str) -> PluginInstanceConfig {
+fn build_plugin_instance_from_test_req(
+    req: &TestStorageReq,
+    canonical_type: &str,
+) -> PluginInstanceConfig {
     let mut yaml_extra: BTreeMap<String, serde_yaml_ng::Value> = BTreeMap::new();
     for (k, v) in &req.extra {
         if let Ok(yv) = serde_yaml_ng::to_value(v) {
@@ -563,8 +566,8 @@ async fn test_storage(
             other => other,
         };
         let inst = build_plugin_instance_from_test_req(&req, canonical_type);
-        let state_dir = (!req.id.trim().is_empty())
-            .then(|| state.data_dir().join("plugins").join("state"));
+        let state_dir =
+            (!req.id.trim().is_empty()).then(|| state.data_dir().join("plugins").join("state"));
 
         // External UDS storage plugin override if known for this type (supports self-healing
         // restart via RemoteVfsDriver -> PluginHost::ensure_client even if process crashed/stopped).
@@ -591,10 +594,8 @@ async fn test_storage(
         }
 
         let cfg = state.config_snapshot();
-        let global_proxy = (!cfg.system.proxy.trim().is_empty())
-            .then_some(cfg.system.proxy.trim());
-        let plugin_proxy =
-            crate::state::resolve_plugin_effective_proxy(&inst, global_proxy);
+        let global_proxy = (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.trim());
+        let plugin_proxy = crate::state::resolve_plugin_effective_proxy(&inst, global_proxy);
         let plugin_proxy_opt = plugin_proxy.as_deref();
 
         match canonical_type {
@@ -633,39 +634,35 @@ async fn test_storage(
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
             }
             "123pan" => {
-                let drv: Arc<dyn StorageDriver> = Arc::new(
-                    hexgate_drivers::Pan123Driver::new_with_config(
+                let drv: Arc<dyn StorageDriver> =
+                    Arc::new(hexgate_drivers::Pan123Driver::new_with_config(
                         hexgate_drivers::Pan123Config::from_plugin_instance(&inst, state_dir)
                             .with_proxy_fallback(plugin_proxy_opt),
-                    ),
-                );
+                    ));
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
             }
             "alipan" => {
-                let drv: Arc<dyn StorageDriver> = Arc::new(
-                    hexgate_drivers::AlipanDriver::new_with_config(
+                let drv: Arc<dyn StorageDriver> =
+                    Arc::new(hexgate_drivers::AlipanDriver::new_with_config(
                         hexgate_drivers::AlipanConfig::from_plugin_instance(&inst, state_dir)
                             .with_proxy_fallback(plugin_proxy_opt),
-                    ),
-                );
+                    ));
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
             }
             "cloud189" => {
-                let drv: Arc<dyn StorageDriver> = Arc::new(
-                    hexgate_drivers::Cloud189Driver::new_with_config(
+                let drv: Arc<dyn StorageDriver> =
+                    Arc::new(hexgate_drivers::Cloud189Driver::new_with_config(
                         hexgate_drivers::Cloud189Config::from_plugin_instance(&inst, state_dir)
                             .with_proxy_fallback(plugin_proxy_opt),
-                    ),
-                );
+                    ));
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
             }
             "guangyapan" => {
-                let drv: Arc<dyn StorageDriver> = Arc::new(
-                    hexgate_drivers::GuangyaDriver::new_with_config(
+                let drv: Arc<dyn StorageDriver> =
+                    Arc::new(hexgate_drivers::GuangyaDriver::new_with_config(
                         hexgate_drivers::GuangyaConfig::from_plugin_instance(&inst, state_dir)
                             .with_proxy_fallback(plugin_proxy_opt),
-                    ),
-                );
+                    ));
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
             }
             "local" => {
@@ -797,7 +794,8 @@ async fn test_storage(
                 }
 
                 // Fallback to an already-registered 115 driver if no ad-hoc credential was passed
-                let target_name = resolve_managed_cloud_storage(&state, "115", &req.storage, &req.id);
+                let target_name =
+                    resolve_managed_cloud_storage(&state, "115", &req.storage, &req.id);
                 if let Some(drv) = resolve_cloud_driver(&state, &target_name) {
                     return test_ephemeral_driver(drv, &display_name, canonical_type).await;
                 }
@@ -852,7 +850,12 @@ async fn list_storage_folders(
         format!("/{clean_path}")
     };
 
-    let current = match state.services.filemanager.stat(&storage, &lookup_path).await {
+    let current = match state
+        .services
+        .filemanager
+        .stat(&storage, &lookup_path)
+        .await
+    {
         Ok(f) => f,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("目录不存在: {e}")),
     };
@@ -982,10 +985,7 @@ async fn delete_storage(
 // =============================================================================
 
 fn clean_rel_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_owned()
+    raw.trim().replace('\\', "/").trim_matches('/').to_owned()
 }
 
 fn format_managed_cloud_file(f: VfsFile, parent_rel: &str, parent_id: &str) -> Value {
@@ -1409,8 +1409,8 @@ async fn files_roots(_auth: AdminAuth, State(state): State<AppState>) -> Respons
         if drv.kind == VfsKind::Local {
             continue;
         }
-        let is_115 = matches!(drv.kind, VfsKind::P115 | VfsKind::P115Open)
-            || is_115_storage_type(&drv.name);
+        let is_115 =
+            matches!(drv.kind, VfsKind::P115 | VfsKind::P115Open) || is_115_storage_type(&drv.name);
         if is_115 {
             if has_115_entry {
                 continue;
@@ -1680,7 +1680,9 @@ async fn files_list(
             .search_all_drivers(&q.query, 50)
             .await
         {
-            Ok(hits) => api_ok(json!({ "hits": hits, "files": hits.iter().map(|h| &h.entry).collect::<Vec<_>>() })),
+            Ok(hits) => api_ok(
+                json!({ "hits": hits, "files": hits.iter().map(|h| &h.entry).collect::<Vec<_>>() }),
+            ),
             Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
         };
     }
@@ -1819,9 +1821,11 @@ async fn files_list_scoped(
             .collect()
     };
     files.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
 
     let formatted: Vec<Value> = files
@@ -1876,7 +1880,12 @@ async fn files_clear_cache(
         .filemanager
         .resolve_canonical_driver_key(&storage);
 
-    match state.services.filemanager.clear_remote_cache(&storage).await {
+    match state
+        .services
+        .filemanager
+        .clear_remote_cache(&storage)
+        .await
+    {
         Ok(cleared) => api_ok(json!({
             "ok": true,
             "storage": canonical_storage,
@@ -1907,13 +1916,8 @@ async fn list_file_transfer_logs(
     Query(q): Query<TransferLogsQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    let has_filter = q
-        .path
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || q.status
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+    let has_filter = q.path.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || q.status.as_deref().is_some_and(|s| !s.trim().is_empty());
 
     if has_filter {
         let page = q.page.unwrap_or(1).max(1);
@@ -2023,7 +2027,12 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
                 None => (String::new(), clean),
             }
         };
-        return match state.services.filemanager.local().mkdir(&root, &parent, &name) {
+        return match state
+            .services
+            .filemanager
+            .local()
+            .mkdir(&root, &parent, &name)
+        {
             Ok(()) => {
                 state.emit_system_log(
                     "info",
@@ -2072,7 +2081,11 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
         };
         return match driver.mkdir(&parent_id, req.name.trim()).await {
             Ok(id) => {
-                let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+                let _ = state
+                    .services
+                    .filemanager
+                    .clear_remote_cache(&storage)
+                    .await;
                 state.emit_system_log(
                     "info",
                     "file",
@@ -2096,9 +2109,18 @@ async fn files_mkdir_inner(state: &AppState, source: &str, req: MkdirReq) -> Res
         normalize_cloud_path(&req.path)
     };
 
-    match state.services.filemanager.mkdir(&storage, &target_path).await {
+    match state
+        .services
+        .filemanager
+        .mkdir(&storage, &target_path)
+        .await
+    {
         Ok(id) => {
-            let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+            let _ = state
+                .services
+                .filemanager
+                .clear_remote_cache(&storage)
+                .await;
             state.emit_system_log(
                 "info",
                 "file",
@@ -2195,7 +2217,11 @@ async fn files_rename_inner(state: &AppState, source: &str, req: RenameReq) -> R
         .await
     {
         Ok(()) => {
-            let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+            let _ = state
+                .services
+                .filemanager
+                .clear_remote_cache(&storage)
+                .await;
             state.emit_system_log(
                 "info",
                 "file",
@@ -2328,7 +2354,11 @@ async fn files_transfer_inner(
                 state.emit_system_log(
                     "info",
                     "file",
-                    format!("已将本地 {} 个项目{action_cn}至「{}」", paths.len(), req.target_dir_id),
+                    format!(
+                        "已将本地 {} 个项目{action_cn}至「{}」",
+                        paths.len(),
+                        req.target_dir_id
+                    ),
                     None,
                 );
                 api_ok(json!({ "ok": true, "message": format!("{action_cn}完成") }))
@@ -2387,11 +2417,18 @@ async fn files_transfer_inner(
     };
     match res {
         Ok(()) => {
-            let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+            let _ = state
+                .services
+                .filemanager
+                .clear_remote_cache(&storage)
+                .await;
             state.emit_system_log(
                 "info",
                 "file",
-                format!("已将存储「{storage}」中的 {} 个项目{action_cn}至「{target_dir}」", refs.len()),
+                format!(
+                    "已将存储「{storage}」中的 {} 个项目{action_cn}至「{target_dir}」",
+                    refs.len()
+                ),
                 None,
             );
             api_ok(json!({ "ok": true, "message": format!("{action_cn}完成") }))
@@ -2510,7 +2547,11 @@ async fn files_delete_inner(
             .await
         {
             Ok(()) => {
-                let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+                let _ = state
+                    .services
+                    .filemanager
+                    .clear_remote_cache(&storage)
+                    .await;
                 state.emit_system_log(
                     "info",
                     "file",
@@ -2613,9 +2654,7 @@ struct BridgePair {
 
 fn endpoint_label(ep: &TransferEndpoint) -> (String, String, Option<String>) {
     match ep {
-        TransferEndpoint::Local { root, path } => {
-            (format!("local:{root}"), path.clone(), None)
-        }
+        TransferEndpoint::Local { root, path } => (format!("local:{root}"), path.clone(), None),
         TransferEndpoint::Cloud {
             storage,
             path,
@@ -2632,14 +2671,14 @@ fn endpoint_label(ep: &TransferEndpoint) -> (String, String, Option<String>) {
     }
 }
 
-fn build_bridge_pairs(
-    state: &AppState,
-    req: &BridgeCopyReq,
-) -> Result<Vec<BridgePair>, String> {
+fn build_bridge_pairs(state: &AppState, req: &BridgeCopyReq) -> Result<Vec<BridgePair>, String> {
     if let (Some(src), Some(dst)) = (req.src.clone(), req.dst.clone()) {
         let is_download = matches!(
             (&src, &dst),
-            (TransferEndpoint::Cloud { .. }, TransferEndpoint::Local { .. })
+            (
+                TransferEndpoint::Cloud { .. },
+                TransferEndpoint::Local { .. }
+            )
         );
         let (src_label, item_path, src_cloud_storage) = endpoint_label(&src);
         let (dst_label, _, dst_cloud_storage) = endpoint_label(&dst);
@@ -2999,7 +3038,8 @@ async fn execute_bridge_copy_batch(
                 if let Some(dst_st) = pair.dst_cloud_storage {
                     invalidated_storages.insert(dst_st);
                 }
-                if move_source && r.source_deleted
+                if move_source
+                    && r.source_deleted
                     && let Some(src_st) = pair.src_cloud_storage
                 {
                     invalidated_storages.insert(src_st);
@@ -3007,7 +3047,11 @@ async fn execute_bridge_copy_batch(
 
                 let log_status = if r.cancelled {
                     "cancelled"
-                } else if r.failed > 0 && item_transferred == 0 && r.existed == 0 && r.dirs_created == 0 {
+                } else if r.failed > 0
+                    && item_transferred == 0
+                    && r.existed == 0
+                    && r.dirs_created == 0
+                {
                     "failed"
                 } else if r.failed > 0 {
                     "partial"
@@ -3057,7 +3101,11 @@ async fn execute_bridge_copy_batch(
         let _ = state.services.filemanager.clear_remote_cache(&st).await;
     }
 
-    let op_cn = if move_source { "跨来源移动" } else { "跨来源复制" };
+    let op_cn = if move_source {
+        "跨来源移动"
+    } else {
+        "跨来源复制"
+    };
     let ended_at = Utc::now().to_rfc3339();
     let any_success = downloaded + uploaded + copied + rapid + existed + dirs_created > 0;
     let msg = if cancelled {
@@ -3152,7 +3200,11 @@ async fn run_bridge_transfer(state: AppState, req: BridgeCopyReq) -> Response {
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e),
     };
     let move_source = req.move_source;
-    let label = if move_source { "bridge-move" } else { "bridge-copy" };
+    let label = if move_source {
+        "bridge-move"
+    } else {
+        "bridge-copy"
+    };
 
     let task_id = format!("bridge_{}", &Uuid::now_v7().simple().to_string()[..12]);
     let handle = match state
@@ -3205,9 +3257,15 @@ async fn run_bridge_transfer(state: AppState, req: BridgeCopyReq) -> Response {
         }));
     }
 
-    let result =
-        execute_bridge_copy_batch(state, task_id.clone(), pairs, move_source, cancel_tok, handle)
-            .await;
+    let result = execute_bridge_copy_batch(
+        state,
+        task_id.clone(),
+        pairs,
+        move_source,
+        cancel_tok,
+        handle,
+    )
+    .await;
     let any_success = result.downloaded
         + result.uploaded
         + result.copied
@@ -3280,10 +3338,7 @@ async fn files_bridge_copy_status_latest(_auth: AdminAuth) -> Response {
     }
 }
 
-async fn files_bridge_copy_status_by_id(
-    _auth: AdminAuth,
-    Path(task_id): Path<String>,
-) -> Response {
+async fn files_bridge_copy_status_by_id(_auth: AdminAuth, Path(task_id): Path<String>) -> Response {
     match bridge_tasks().get(&task_id) {
         Some(entry) => api_ok(entry.status.clone()),
         None => api_err(StatusCode::NOT_FOUND, "bridge copy task not found"),
@@ -3647,21 +3702,15 @@ async fn files_organize(
             state.events.clone(),
             shared_tmdb,
             shared_douban,
-        );
+        )
+        .with_naming_policy(cfg.organizer.naming.clone());
         let local_opts = LocalOrganizerOptions {
             only_source_paths: Some(only_paths),
             skip_metadata_scrape: state.should_skip_duplicate_metadata_scrape(),
             ..Default::default()
         };
         return match local_org
-            .run_task(
-                task_index,
-                &task,
-                &cfg.movie,
-                &cfg.tv,
-                None,
-                &local_opts,
-            )
+            .run_task(task_index, &task, &cfg.movie, &cfg.tv, None, &local_opts)
             .await
         {
             Ok(rep) => {
@@ -3822,10 +3871,7 @@ async fn files_organize(
         task_config: task_opt.clone(),
         movie_policy: Some(cfg.movie.clone()),
         tv_policy: Some(cfg.tv.clone()),
-        min_video_size_mb: task_opt
-            .as_ref()
-            .map(|t| t.min_video_size_mb)
-            .unwrap_or(0),
+        min_video_size_mb: task_opt.as_ref().map(|t| t.min_video_size_mb).unwrap_or(0),
         only_source_paths: (!only_paths.is_empty()).then_some(only_paths),
         only_source_ids: (!only_ids.is_empty()).then_some(only_ids),
         ..Default::default()
@@ -3837,7 +3883,11 @@ async fn files_organize(
     {
         Ok(rep) => {
             if !dry_run && rep.succeeded > 0 {
-                let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+                let _ = state
+                    .services
+                    .filemanager
+                    .clear_remote_cache(&storage)
+                    .await;
             }
             let should_auto_strm = req
                 .auto_generate_strm
@@ -4121,10 +4171,7 @@ async fn rapid_transfer_single_file_sha1(
     if let Some(existing) = target_children.iter().find(|c| c.name == file.name) {
         if !existing.is_dir
             && !file.sha1.trim().is_empty()
-            && existing
-                .sha1
-                .trim()
-                .eq_ignore_ascii_case(file.sha1.trim())
+            && existing.sha1.trim().eq_ignore_ascii_case(file.sha1.trim())
         {
             return Ok(true); // existed
         }
@@ -4563,7 +4610,11 @@ async fn execute_rapid_transfer_job(
                 })
                 .await;
             state.emit_system_log(
-                if outcome.failed > 0 { "warn" } else { "success" },
+                if outcome.failed > 0 {
+                    "warn"
+                } else {
+                    "success"
+                },
                 "file",
                 outcome.message.clone(),
                 None,
@@ -4653,13 +4704,14 @@ async fn files_rapid_transfer(
     };
 
     let task_id = "p115_rapid_transfer".to_owned();
-    let handle = match state
-        .runtime_tasks
-        .start(&task_id, TaskKind::Upload, "115-rapid-transfer", None)
-    {
-        Ok(h) => h,
-        Err(_) => return api_err(StatusCode::CONFLICT, "已有跨账号秒传任务正在运行"),
-    };
+    let handle =
+        match state
+            .runtime_tasks
+            .start(&task_id, TaskKind::Upload, "115-rapid-transfer", None)
+        {
+            Ok(h) => h,
+            Err(_) => return api_err(StatusCode::CONFLICT, "已有跨账号秒传任务正在运行"),
+        };
 
     let cancel_tok = TransferCancelToken::new();
     let now_iso = Utc::now().to_rfc3339();
@@ -4821,7 +4873,10 @@ struct ShareTransferReq {
     file_names: Vec<String>,
 }
 
-fn merge_share_transfer_req(mut base: ShareTransferReq, body: ShareTransferReq) -> ShareTransferReq {
+fn merge_share_transfer_req(
+    mut base: ShareTransferReq,
+    body: ShareTransferReq,
+) -> ShareTransferReq {
     if !body.storage.trim().is_empty() {
         base.storage = body.storage;
     }
@@ -4921,7 +4976,8 @@ fn parse_form_urlencoded_share_req(body: &[u8]) -> Option<ShareTransferReq> {
             "origin" => req.origin = val,
             "correlation_id" => req.correlation_id = val,
             "overwrite_existing" => {
-                req.overwrite_existing = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                req.overwrite_existing =
+                    matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             }
             _ => {}
         }
@@ -5398,9 +5454,7 @@ async fn execute_share_transfer_pipeline(
             "分享资源（{share_code}）已存在于「{save_path}」，已跳过重复转存并创建流水线 #{pipeline_job_id}"
         )
     } else {
-        format!(
-            "分享转存（{share_code}）已入库至「{save_path}」，已创建流水线 #{pipeline_job_id}"
-        )
+        format!("分享转存（{share_code}）已入库至「{save_path}」，已创建流水线 #{pipeline_job_id}")
     };
     state.emit_system_log(
         "success",
@@ -6218,10 +6272,8 @@ async fn purge_due_deletions(
             Ok(rows) => rows,
             Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         };
-        let batch: Vec<PendingDeletionRow> = due
-            .into_iter()
-            .filter(|r| seen_ids.insert(r.id))
-            .collect();
+        let batch: Vec<PendingDeletionRow> =
+            due.into_iter().filter(|r| seen_ids.insert(r.id)).collect();
         if batch.is_empty() {
             break;
         }
@@ -6400,8 +6452,7 @@ async fn purge_due_deletions(
                                             .or_insert_with(|| Arc::clone(&driver));
                                     }
                                     let outcome =
-                                        cleanup_purged_deletion_artifacts(&state, &cfg, item)
-                                            .await;
+                                        cleanup_purged_deletion_artifacts(&state, &cfg, item).await;
                                     if !outcome.explicit_local_errors.is_empty() {
                                         tracing::warn!(
                                             id = item.id,
@@ -6487,7 +6538,12 @@ async fn restore_pending_deletion(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    match state.services.filemanager.restore_pending_deletion(id).await {
+    match state
+        .services
+        .filemanager
+        .restore_pending_deletion(id)
+        .await
+    {
         Ok(()) => api_ok(json!({ "restored": true, "id": id })),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
@@ -6591,7 +6647,7 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{Request, header};
     use hexgate_core::config::{LocalRootConfig, OrganizerTaskConfig, StrmTaskConfig};
     use hexgate_core::{
         BehaviorEvent, DownloadInfo, HexError, Result as HexResult, SpaceInfo, UploadOutcome,
@@ -6662,7 +6718,10 @@ mod tests {
         async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> HexResult<DownloadInfo> {
             Err(HexError::Unsupported("mock".into()))
         }
-        async fn batch_rename(&self, _renames: &std::collections::HashMap<String, String>) -> HexResult<()> {
+        async fn batch_rename(
+            &self,
+            _renames: &std::collections::HashMap<String, String>,
+        ) -> HexResult<()> {
             Ok(())
         }
         async fn move_files(&self, _target_dir_id: &str, _file_ids: &[String]) -> HexResult<()> {
@@ -6678,7 +6737,11 @@ mod tests {
                 .extend(file_ids.iter().cloned());
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -7095,7 +7158,11 @@ mod tests {
             self.deleted.lock().unwrap().push(file_ids.to_vec());
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(Vec::new())
         }
         async fn upload_file(
@@ -7106,10 +7173,11 @@ mod tests {
         ) -> HexResult<UploadOutcome> {
             let bytes = std::fs::read(local_path).unwrap();
             let size = bytes.len() as i64;
-            self.uploaded
-                .lock()
-                .unwrap()
-                .push((remote_dir_id.to_owned(), remote_name.to_owned(), bytes));
+            self.uploaded.lock().unwrap().push((
+                remote_dir_id.to_owned(),
+                remote_name.to_owned(),
+                bytes,
+            ));
             self.dirs
                 .lock()
                 .unwrap()
@@ -7311,7 +7379,10 @@ mod tests {
         assert_eq!(res_cp["rapid"], 1);
         assert_eq!(res_cp["copied"], 1);
         assert!(res_cp["dirs_created"].as_u64().unwrap_or(0) >= 2);
-        assert!(pack_dir.exists(), "bridge-copy must preserve local source dir");
+        assert!(
+            pack_dir.exists(),
+            "bridge-copy must preserve local source dir"
+        );
 
         // 2. Recursive directory bridge-move (Local dir -> Cloud dir) deletes source on clean completion
         let move_dir = local_root.join("MovePack");
@@ -7336,13 +7407,21 @@ mod tests {
         assert_eq!(res_mv["failed"], 0);
         assert_eq!(res_mv["copied"], 1);
         assert_eq!(res_mv["source_deleted"], true);
-        assert!(!move_dir.exists(), "bridge-move must delete local source dir when failed == 0");
+        assert!(
+            !move_dir.exists(),
+            "bridge-move must delete local source dir when failed == 0"
+        );
 
         // 3. Transfer logs persisted and queryable via GET /api/files/transfer-logs
-        let (st_logs, res_logs) = get_json(&app, "/api/files/transfer-logs?limit=10&offset=0", &tok).await;
+        let (st_logs, res_logs) =
+            get_json(&app, "/api/files/transfer-logs?limit=10&offset=0", &tok).await;
         assert_eq!(st_logs, StatusCode::OK, "res_logs={res_logs}");
         let logs = res_logs["logs"].as_array().unwrap();
-        assert!(logs.len() >= 2, "expected >= 2 transfer_logs, got {}", logs.len());
+        assert!(
+            logs.len() >= 2,
+            "expected >= 2 transfer_logs, got {}",
+            logs.len()
+        );
         assert_eq!(logs[0]["status"], "completed");
     }
 
@@ -7439,9 +7518,10 @@ mod tests {
     async fn files_roots_groups_115_by_uid_and_never_duplicates_115_plugin() {
         let (_dir, state, app, tok) = test_app_and_token().await;
         // Register runtime 115 + openlist drivers alongside configured plugins & multi-terminal cookies
-        state
-            .drivers
-            .register("115", Arc::new(StatefulTreeDriver::new(VfsKind::P115, "115")));
+        state.drivers.register(
+            "115",
+            Arc::new(StatefulTreeDriver::new(VfsKind::P115, "115")),
+        );
         state.drivers.register(
             "家里NAS",
             Arc::new(StatefulTreeDriver::new(VfsKind::OpenList, "家里NAS")),
@@ -7519,7 +7599,11 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "body={body}");
 
         let accounts = body["accounts_115"].as_array().unwrap();
-        assert_eq!(accounts.len(), 2, "expected 2 UID-grouped 115 accounts: {accounts:?}");
+        assert_eq!(
+            accounts.len(),
+            2,
+            "expected 2 UID-grouped 115 accounts: {accounts:?}"
+        );
         assert_eq!(accounts[0]["id"], "cookie:uid:89231102");
         assert_eq!(accounts[0]["name"], "Qoo");
         assert_eq!(accounts[0]["role"], "admin");
@@ -7530,7 +7614,10 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(aliases0.contains(&"Qoo 115 iOS"), "disabled sibling alias missing: {aliases0:?}");
+        assert!(
+            aliases0.contains(&"Qoo 115 iOS"),
+            "disabled sibling alias missing: {aliases0:?}"
+        );
 
         assert_eq!(accounts[1]["id"], "cookie:uid:4012988");
         assert_eq!(accounts[1]["name"], "小号A");
@@ -7844,7 +7931,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(vec![])
         }
         async fn upload_file(
@@ -7868,7 +7959,11 @@ mod tests {
         let guangya_uuid = "550e8400-e29b-41d4-a716-446655440000";
         let c189_root = "-11";
 
-        let ali = Arc::new(RecordingCloudDriver::new(VfsKind::Alipan, "alipan-main", "root"));
+        let ali = Arc::new(RecordingCloudDriver::new(
+            VfsKind::Alipan,
+            "alipan-main",
+            "root",
+        ));
         let gy = Arc::new(RecordingCloudDriver::new(
             VfsKind::Guangya,
             "guangya-main",
@@ -8053,7 +8148,11 @@ mod tests {
         async fn delete_files(&self, _file_ids: &[String]) -> HexResult<()> {
             Ok(())
         }
-        async fn list_changes(&self, _limit: usize, _pages: usize) -> HexResult<Vec<BehaviorEvent>> {
+        async fn list_changes(
+            &self,
+            _limit: usize,
+            _pages: usize,
+        ) -> HexResult<Vec<BehaviorEvent>> {
             Ok(vec![])
         }
         async fn upload_file(
@@ -8091,7 +8190,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn share_transfer_tolerates_already_received_and_enforces_enabled_switch_on_authed_routes() {
+    async fn share_transfer_tolerates_already_received_and_enforces_enabled_switch_on_authed_routes()
+     {
         let (_dir, state, app, tok) = test_app_and_token().await;
         state
             .drivers
@@ -8186,7 +8286,12 @@ mod tests {
         )
         .await;
         assert_eq!(st_src_bad, StatusCode::BAD_REQUEST, "body={body_src_bad}");
-        assert!(body_src_bad["error"].as_str().unwrap_or("").contains("999999"));
+        assert!(
+            body_src_bad["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("999999")
+        );
 
         let (st_dst_bad, body_dst_bad) = post_json(
             &app,
@@ -8364,7 +8469,10 @@ mod tests {
             !outcome.explicit_local_errors.is_empty(),
             "blocked traversal/outside/symlink explicit local paths must be reported as errors"
         );
-        assert!(!good_strm.exists(), "file inside allowed root should be deleted");
+        assert!(
+            !good_strm.exists(),
+            "file inside allowed root should be deleted"
+        );
         assert!(
             outside_secret.exists(),
             "file outside allowed root must NEVER be deleted via direct path, .. traversal, or symlink escape"
@@ -9002,7 +9110,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_ol, StatusCode::OK, "openlist proxy fallback failed: {body_ol}");
+        assert_eq!(
+            st_ol,
+            StatusCode::OK,
+            "openlist proxy fallback failed: {body_ol}"
+        );
         assert_eq!(body_ol["ok"], true);
 
         // 2. WebDAV test with unresolvable host and use_proxy=true routes via `system.proxy`
@@ -9018,7 +9130,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_wd, StatusCode::OK, "webdav proxy fallback failed: {body_wd}");
+        assert_eq!(
+            st_wd,
+            StatusCode::OK,
+            "webdav proxy fallback failed: {body_wd}"
+        );
         assert_eq!(body_wd["ok"], true);
 
         let recorded = seen_requests.lock().unwrap().clone();
@@ -9083,9 +9199,16 @@ mod tests {
         let resolvable_strm = strm_root.join("Resolvable.strm");
         let missing_strm = strm_root.join("Missing.strm");
         let local_only_strm = strm_root.join("LocalOnly.strm");
-        std::fs::write(&resolvable_strm, "http://127.0.0.1:2083/d/115/Movies/Resolvable.mkv")
-            .unwrap();
-        std::fs::write(&missing_strm, "http://127.0.0.1:2083/d/115/Movies/Missing.mkv").unwrap();
+        std::fs::write(
+            &resolvable_strm,
+            "http://127.0.0.1:2083/d/115/Movies/Resolvable.mkv",
+        )
+        .unwrap();
+        std::fs::write(
+            &missing_strm,
+            "http://127.0.0.1:2083/d/115/Movies/Missing.mkv",
+        )
+        .unwrap();
         std::fs::write(&local_only_strm, "http://127.0.0.1:2083/d/local").unwrap();
 
         {
@@ -9349,7 +9472,9 @@ mod tests {
             }
             async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
                 self.dir_lookups.lock().unwrap().push(path.to_owned());
-                Err(HexError::NotFound(format!("unexpected path lookup: {path}")))
+                Err(HexError::NotFound(format!(
+                    "unexpected path lookup: {path}"
+                )))
             }
             async fn mkdir(&self, _p: &str, _n: &str) -> HexResult<String> {
                 Err(HexError::Unsupported("mock".into()))
@@ -9631,7 +9756,12 @@ mod tests {
         // Verify path_pickcode entries were cleaned for all purged pickcodes
         for pc in ["pc_due_1", "pc_due_2", "a0xxxx"] {
             assert!(
-                state.store.get_path_by_pickcode(pc).await.unwrap().is_none(),
+                state
+                    .store
+                    .get_path_by_pickcode(pc)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "expected path_pickcode entry for {pc} to be purged"
             );
         }
@@ -9663,7 +9793,11 @@ mod tests {
             json!({}),
         )
         .await;
-        assert_eq!(st_single, StatusCode::OK, "single purge failed: {res_single}");
+        assert_eq!(
+            st_single,
+            StatusCode::OK,
+            "single purge failed: {res_single}"
+        );
         assert_eq!(res_single["purged"], true);
         assert_eq!(res_single["removed_strm_count"], 1, "res={res_single}");
         assert!(
@@ -9917,7 +10051,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_ol_local, StatusCode::OK, "local openlist failed: {body_ol_local}");
+        assert_eq!(
+            st_ol_local,
+            StatusCode::OK,
+            "local openlist failed: {body_ol_local}"
+        );
         assert_eq!(body_ol_local["ok"], true);
         assert!(!direct_ol_hits.lock().unwrap().is_empty());
 
@@ -9932,7 +10070,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_wd_local, StatusCode::OK, "local webdav failed: {body_wd_local}");
+        assert_eq!(
+            st_wd_local,
+            StatusCode::OK,
+            "local webdav failed: {body_wd_local}"
+        );
         assert_eq!(body_wd_local["ok"], true);
         assert!(!direct_wd_hits.lock().unwrap().is_empty());
 
@@ -9956,7 +10098,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_ol_pub, StatusCode::OK, "public openlist failed: {body_ol_pub}");
+        assert_eq!(
+            st_ol_pub,
+            StatusCode::OK,
+            "public openlist failed: {body_ol_pub}"
+        );
         assert_eq!(body_ol_pub["ok"], true);
 
         let (st_wd_pub, body_wd_pub) = post_json(
@@ -9971,12 +10117,24 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_wd_pub, StatusCode::OK, "public webdav failed: {body_wd_pub}");
+        assert_eq!(
+            st_wd_pub,
+            StatusCode::OK,
+            "public webdav failed: {body_wd_pub}"
+        );
         assert_eq!(body_wd_pub["ok"], true);
 
         let recorded = proxy_hits.lock().unwrap().clone();
-        assert!(recorded.iter().any(|l| l.contains("openlist.proxy-test.invalid")));
-        assert!(recorded.iter().any(|l| l.contains("webdav.proxy-test.invalid")));
+        assert!(
+            recorded
+                .iter()
+                .any(|l| l.contains("openlist.proxy-test.invalid"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|l| l.contains("webdav.proxy-test.invalid"))
+        );
     }
 
     #[tokio::test]
@@ -10524,7 +10682,9 @@ mod tests {
             }
             async fn get_dir_by_path(&self, path: &str) -> HexResult<VfsFile> {
                 self.dir_lookups.lock().unwrap().push(path.to_owned());
-                Err(HexError::NotFound(format!("unexpected remote lookup: {path}")))
+                Err(HexError::NotFound(format!(
+                    "unexpected remote lookup: {path}"
+                )))
             }
             async fn mkdir(&self, _p: &str, _n: &str) -> HexResult<String> {
                 Err(HexError::Unsupported("mock".into()))
@@ -10864,7 +11024,10 @@ mod tests {
             .unwrap();
         let id_valid_symlink = state
             .store
-            .enqueue_pending_deletion(&mk_row(valid_symlink_missing.clone(), "symlink-root-missing"))
+            .enqueue_pending_deletion(&mk_row(
+                valid_symlink_missing.clone(),
+                "symlink-root-missing",
+            ))
             .await
             .unwrap();
 
@@ -11123,7 +11286,10 @@ mod tests {
         let tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
 
         let dav_drv = Arc::new(StatefulTreeDriver::new(VfsKind::WebDav, "dav-canonical"));
-        let alist_drv = Arc::new(StatefulTreeDriver::new(VfsKind::OpenList, "alist-canonical"));
+        let alist_drv = Arc::new(StatefulTreeDriver::new(
+            VfsKind::OpenList,
+            "alist-canonical",
+        ));
         let p115_drv = Arc::new(StatefulTreeDriver::new(VfsKind::P115, "main115"));
         state.drivers.register("dav-alias", dav_drv.clone());
         state.drivers.register("alist-alias", alist_drv.clone());
@@ -11188,23 +11354,37 @@ mod tests {
             json!({}),
         )
         .await;
-        assert_eq!(st_single, StatusCode::OK, "single purge failed: {res_single}");
+        assert_eq!(
+            st_single,
+            StatusCode::OK,
+            "single purge failed: {res_single}"
+        );
         assert_eq!(res_single["purged"], true, "res_single={res_single}");
-        assert!(!state
-            .non115_url_cache
-            .contains_key("dav-alias|/Movies/Single.mkv|EmbyUA"));
-        assert!(!state
-            .non115_url_cache
-            .contains_key("dav-canonical|/Movies/Single.mkv|EmbyUA"));
-        assert!(state
-            .non115_url_cache
-            .contains_key("alist-alias|/TV/Due.mkv|EmbyUA"));
-        assert!(state
-            .non115_url_cache
-            .contains_key("alist-canonical|/TV/Due.mkv|EmbyUA"));
-        assert!(state
-            .non115_url_cache
-            .contains_key("other-cloud|/Movies/Keep.mkv|EmbyUA"));
+        assert!(
+            !state
+                .non115_url_cache
+                .contains_key("dav-alias|/Movies/Single.mkv|EmbyUA")
+        );
+        assert!(
+            !state
+                .non115_url_cache
+                .contains_key("dav-canonical|/Movies/Single.mkv|EmbyUA")
+        );
+        assert!(
+            state
+                .non115_url_cache
+                .contains_key("alist-alias|/TV/Due.mkv|EmbyUA")
+        );
+        assert!(
+            state
+                .non115_url_cache
+                .contains_key("alist-canonical|/TV/Due.mkv|EmbyUA")
+        );
+        assert!(
+            state
+                .non115_url_cache
+                .contains_key("other-cloud|/Movies/Keep.mkv|EmbyUA")
+        );
 
         // 2. Batch due purge (`POST /api/deletions/pending/purge-due`) evicts purged non-115 driver
         //    entries while preserving unrelated non-115 entries (and ignoring 115 drivers).
@@ -11257,17 +11437,26 @@ mod tests {
         assert_eq!(st_due, StatusCode::OK, "purge-due failed: {res_due}");
         assert_eq!(res_due["purged"], 2, "res_due={res_due}");
         assert_eq!(res_due["failed"], 0, "res_due={res_due}");
-        assert!(!state
-            .non115_url_cache
-            .contains_key("alist-alias|/TV/Due.mkv|EmbyUA"));
-        assert!(!state
-            .non115_url_cache
-            .contains_key("alist-canonical|/TV/Due.mkv|EmbyUA"));
-        assert!(state
-            .non115_url_cache
-            .contains_key("other-cloud|/Movies/Keep.mkv|EmbyUA"));
+        assert!(
+            !state
+                .non115_url_cache
+                .contains_key("alist-alias|/TV/Due.mkv|EmbyUA")
+        );
+        assert!(
+            !state
+                .non115_url_cache
+                .contains_key("alist-canonical|/TV/Due.mkv|EmbyUA")
+        );
+        assert!(
+            state
+                .non115_url_cache
+                .contains_key("other-cloud|/Movies/Keep.mkv|EmbyUA")
+        );
         assert_eq!(state.non115_url_cache.len(), 1);
-        assert_eq!(*dav_drv.deleted.lock().unwrap(), vec![vec!["fid_dav_1".to_owned()]]);
+        assert_eq!(
+            *dav_drv.deleted.lock().unwrap(),
+            vec![vec!["fid_dav_1".to_owned()]]
+        );
         assert_eq!(
             *alist_drv.deleted.lock().unwrap(),
             vec![vec!["fid_alist_1".to_owned()]]

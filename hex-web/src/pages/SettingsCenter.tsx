@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Cloud,
   Download,
+  FolderTree,
   Globe,
   Pin,
   Puzzle,
@@ -87,6 +88,13 @@ const OPS_ENTRIES: OpsEntry[] = [
     subtitle: "STRM 生成 · 识别整理 · 上传监控",
     icon: Workflow,
     keywords: "pipeline strm 生成 识别 整理 上传 监控 刮削",
+  },
+  {
+    to: "/rules",
+    label: "分类与命名",
+    subtitle: "电影/剧集地区分类 · 多级目录 · 重命名规则与模板预览",
+    icon: FolderTree,
+    keywords: "rules 分类 命名 重命名 文件夹 模板 国产剧 港台剧 美剧 英剧 日番 国漫 4k tmdb",
   },
   {
     to: "/downloaders",

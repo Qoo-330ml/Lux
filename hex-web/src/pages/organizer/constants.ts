@@ -33,6 +33,7 @@ export const defaultTask: OrganizerTask = {
   cron_expr: "*/10 * * * *",
   dry_run: true,
   min_video_size_mb: 100,
+  naming_mode: "global",
   movie_naming_fields: [],
   tv_naming_fields: [],
 }

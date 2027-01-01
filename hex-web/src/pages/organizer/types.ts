@@ -20,6 +20,7 @@ export interface OrganizerTask {
   cron_expr: string
   dry_run: boolean
   min_video_size_mb: number
+  naming_mode?: "" | "global" | "custom"
   movie_naming_fields: string[]
   tv_naming_fields: string[]
 }

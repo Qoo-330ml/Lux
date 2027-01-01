@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, useCallback } from "react"
-import { Clock, Layers, Pencil, Play, Plus, Square } from "lucide-react"
+import { useNavigate } from "react-router-dom"
+import { Clock, FolderTree, Layers, Pencil, Play, Plus, Square } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -8,7 +9,7 @@ import SlidePanel from "@/components/SlidePanel"
 import EpisodePlanDrawer from "@/components/EpisodePlanDrawer"
 import { AutoSaveStatus } from "@/components/AutoSaveStatus"
 import { useToast } from "@/lib/toast"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, hexRoute } from "@/lib/utils"
 import { formatCloudDriverDisplayName, getErrorMessage, hasActiveCloudStorage, listCloudDriverOptions } from "@/lib/config"
 import { useAutoSave } from "@/lib/autoSave"
 import { usePolling } from "@/lib/usePolling"
@@ -28,6 +29,7 @@ function localModeLabel(mode?: string) {
 }
 
 export default function OrganizerPage({ embedded = false, configVersion = 0 }: { embedded?: boolean; configVersion?: number } = {}) {
+  const navigate = useNavigate()
   const [config, setConfig] = useState<OrganizerConfig | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [configResetKey, setConfigResetKey] = useState(0)
@@ -267,6 +269,15 @@ export default function OrganizerPage({ embedded = false, configVersion = 0 }: {
         )}
         <div className="flex flex-wrap items-center gap-2">
           <AutoSaveStatus status={autoSaveStatus} />
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => navigate(hexRoute("/rules"))}
+            title="独立配置电影/剧集精细分类目录、全局重命名结构与自定义模板"
+          >
+            <FolderTree className="h-3.5 w-3.5" />
+            分类与命名
+          </Button>
           {planCount > 0 && (
             <Button
               size="xs"

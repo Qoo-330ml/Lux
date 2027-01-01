@@ -6,6 +6,7 @@ export const loadAdminDashboardPage = () => import("./AdminDashboardPage").then(
 export const loadAdminLibrariesPage = () => import("./AdminLibrariesPage").then(({ AdminLibrariesPage }) => ({ default: AdminLibrariesPage }));
 export const loadAdminDiscoverPage = () => import("../hex/AdminDiscoverPage").then(({ AdminDiscoverPage }) => ({ default: AdminDiscoverPage }));
 export const loadAdminCloudHubPage = () => import("../hex/AdminCloudHubPage").then(({ AdminCloudHubPage }) => ({ default: AdminCloudHubPage }));
+export const loadAdminRulesPage = () => import("../hex/AdminRulesPage").then(({ AdminRulesPage }) => ({ default: AdminRulesPage }));
 export const loadAdminSubscriptionEnginePage = () => import("../hex/AdminSubscriptionEnginePage").then(({ AdminSubscriptionEnginePage }) => ({ default: AdminSubscriptionEnginePage }));
 export const loadAdminPlaybackPage = () => import("../hex/AdminPlaybackPage").then(({ AdminPlaybackPage }) => ({ default: AdminPlaybackPage }));
 export const loadAdminPluginsPage = () => import("./AdminPluginsPage").then(({ AdminPluginsPage }) => ({ default: AdminPluginsPage }));
@@ -20,6 +21,7 @@ const adminPageLoaders: Record<string, () => Promise<unknown>> = {
   "/admin/libraries": loadAdminLibrariesPage,
   "/admin/discover": loadAdminDiscoverPage,
   "/admin/cloud": loadAdminCloudHubPage,
+  "/admin/rules": loadAdminRulesPage,
   "/admin/sources": loadAdminSubscriptionEnginePage,
   "/admin/playback": loadAdminPlaybackPage,
   "/admin/plugins": loadAdminPluginsPage,

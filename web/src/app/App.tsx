@@ -15,6 +15,7 @@ import {
   prefetchAdminPage,
   loadAdminChangelogPage,
   loadAdminCloudHubPage,
+  loadAdminRulesPage,
   loadAdminDashboardPage,
   loadAdminDiscoverPage,
   loadAdminLibrariesPage,
@@ -53,6 +54,7 @@ const AdminDashboardPage = lazy(loadAdminDashboardPage);
 const AdminLibrariesPage = lazy(loadAdminLibrariesPage);
 const AdminDiscoverPage = lazy(loadAdminDiscoverPage);
 const AdminCloudHubPage = lazy(loadAdminCloudHubPage);
+const AdminRulesPage = lazy(loadAdminRulesPage);
 const AdminSubscriptionEnginePage = lazy(loadAdminSubscriptionEnginePage);
 const AdminPlaybackPage = lazy(loadAdminPlaybackPage);
 const AdminPluginsPage = lazy(loadAdminPluginsPage);
@@ -278,6 +280,7 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
                 <Route path="discover" element={<AdminDiscoverPage />} />
                 <Route path="cloud" element={<AdminCloudHubPage />} />
                 <Route path="cloud/downloaders/:instanceId" element={<AdminCloudHubPage />} />
+                <Route path="rules" element={<AdminRulesPage />} />
                 <Route path="sources" element={<AdminSubscriptionEnginePage />} />
                 <Route path="playback" element={<AdminPlaybackPage />} />
                 <Route path="plugins" element={<AdminPluginsPage />} />

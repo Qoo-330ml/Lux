@@ -19,15 +19,20 @@ export function normalizeOrganizerConfig(data: unknown): OrganizerConfig {
   return {
     ...raw,
     organizer: {
+      ...organizer,
       tmdb_api_key: typeof organizer.tmdb_api_key === "string" ? organizer.tmdb_api_key : "",
       language: typeof organizer.language === "string" ? organizer.language : "zh-CN",
       region: typeof organizer.region === "string" ? organizer.region : "CN",
       share_transfer: { ...defaultShareTransfer, ...shareTransfer },
       tasks: tasks.map(t => {
         const task = isRecord(t) ? t : {}
+        const rawNamingMode = typeof task.naming_mode === "string" ? task.naming_mode.trim().toLowerCase() : ""
+        const naming_mode: "" | "global" | "custom" =
+          rawNamingMode === "global" || rawNamingMode === "custom" ? rawNamingMode : ""
         return {
           ...defaultTask,
           ...task,
+          naming_mode,
           metadata: {
             ...defaultTask.metadata,
             ...(isRecord(task.metadata) ? task.metadata : {}),

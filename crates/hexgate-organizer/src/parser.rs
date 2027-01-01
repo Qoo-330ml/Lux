@@ -294,8 +294,14 @@ const GENERIC_CONTAINER_DIRS: &[&str] = &[
     "国产电影",
     "欧美电影",
     "日韩电影",
+    "亚洲电影",
     "动画电影",
+    "日本动画电影",
+    "华语动画电影",
+    "欧美动画电影",
+    "其他动画电影",
     "纪录电影",
+    "4K电影",
     "院线电影",
     "剧集",
     "电视剧",
@@ -311,10 +317,13 @@ const GENERIC_CONTAINER_DIRS: &[&str] = &[
     "日韩剧",
     "美剧",
     "英剧",
+    "欧洲剧",
     "欧美剧",
     "泰剧",
+    "东南亚剧",
     "海外剧",
     "外语剧",
+    "4K剧集",
     "短剧",
     "网剧",
     "动画",
@@ -324,6 +333,8 @@ const GENERIC_CONTAINER_DIRS: &[&str] = &[
     "国番",
     "国漫",
     "日漫",
+    "欧美动画",
+    "其他动画",
     "新番",
     "儿童",
     "少儿",
@@ -394,7 +405,12 @@ pub fn should_ignore_local_entry_name(name: &str) -> bool {
     }
     matches!(
         trimmed.to_ascii_lowercase().as_str(),
-        "@eadir" | "#recycle" | "@recycle" | "$recycle.bin" | "system volume information" | "thumbs.db"
+        "@eadir"
+            | "#recycle"
+            | "@recycle"
+            | "$recycle.bin"
+            | "system volume information"
+            | "thumbs.db"
     )
 }
 
@@ -412,9 +428,8 @@ pub fn normalize_extension_set(exts: &[String]) -> HashSet<String> {
         .collect()
 }
 
-const DEFAULT_NON_SUBTITLE_SIDECAR_EXTS: &[&str] = &[
-    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bmp",
-];
+const DEFAULT_NON_SUBTITLE_SIDECAR_EXTS: &[&str] =
+    &[".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".bmp"];
 
 pub fn is_video_file(name: &str) -> bool {
     let ext = lowercase_ext(name);
@@ -597,10 +612,8 @@ fn re_season_episode_no_e() -> &'static Regex {
 fn re_season_x_episode() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:^|[\s._\-\[\(（【])(\d{1,2})x(\d{2,3})(?:[\s._\-\[\]\(\)（）【】x]|$)",
-        )
-        .unwrap()
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])(\d{1,2})x(\d{2,3})(?:[\s._\-\[\]\(\)（）【】x]|$)")
+            .unwrap()
     })
 }
 
@@ -673,8 +686,7 @@ fn find_explicit_episode(s: &str) -> Option<(usize, usize, i32)> {
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphabetic());
-            let is_four_digit_year =
-                num_m.as_str().len() == 4 && (1900..=max_year).contains(&ep);
+            let is_four_digit_year = num_m.as_str().len() == 4 && (1900..=max_year).contains(&ep);
             if has_sep_after_e && (is_four_digit_year || preceded_by_alpha_hyphen) {
                 continue;
             }
@@ -748,8 +760,10 @@ fn re_cjk_bare_episode() -> &'static Regex {
 fn re_season_dir_name() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)^(?:s|season|saison|staffel|temporada|stagione|시즌|シーズン)[\s._-]*(\d{1,4})$")
-            .unwrap()
+        Regex::new(
+            r"(?i)^(?:s|season|saison|staffel|temporada|stagione|시즌|シーズン)[\s._-]*(\d{1,4})$",
+        )
+        .unwrap()
     })
 }
 
@@ -800,38 +814,29 @@ fn re_dotted_acronym() -> &'static Regex {
 
 fn re_honorific_abbr() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"(?i)(^|[\s._\-\(\[&])(mr|mrs|ms|dr|prof|st|jr|sr)\.").unwrap()
-    })
+    R.get_or_init(|| Regex::new(r"(?i)(^|[\s._\-\(\[&])(mr|mrs|ms|dr|prof|st|jr|sr)\.").unwrap())
 }
 
 fn re_single_letter_hyphen_word() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(
-            r"(?i)(^|[\s._\(\[])([a-z]-[a-z]{2,}|[a-z]{2,}-[a-z])($|[\s._\-\)\],!！?？:;])",
-        )
-        .unwrap()
+        Regex::new(r"(?i)(^|[\s._\(\[])([a-z]-[a-z]{2,}|[a-z]{2,}-[a-z])($|[\s._\-\)\],!！?？:;])")
+            .unwrap()
     })
 }
 
 fn re_multi_letter_hyphen_word() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(
-            r"(?i)(^|[\s._\(\[])([a-z]{2,}(?:-[a-z]{2,})+)($|[\s._\)\],!！?？:;])",
-        )
-        .unwrap()
+        Regex::new(r"(?i)(^|[\s._\(\[])([a-z]{2,}(?:-[a-z]{2,})+)($|[\s._\)\],!！?？:;])").unwrap()
     })
 }
 
 fn re_ascii_word_bang() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(
-            r"(?i)(^|[\s._\(\[])([a-z][a-z0-9\u{E001}\u{E002}]*)(!+)($|[\s._\-\)\],?:;])",
-        )
-        .unwrap()
+        Regex::new(r"(?i)(^|[\s._\(\[])([a-z][a-z0-9\u{E001}\u{E002}]*)(!+)($|[\s._\-\)\],?:;])")
+            .unwrap()
     })
 }
 
@@ -928,8 +933,10 @@ fn re_episode_suffix() -> &'static Regex {
 fn re_complete_season_pack() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[\(（【])(?:complete|全集|全\d+集|共\d+集)(?:$|[\s._\-\]\)）】])")
-            .unwrap()
+        Regex::new(
+            r"(?i)(?:^|[\s._\-\[\(（【])(?:complete|全集|全\d+集|共\d+集)(?:$|[\s._\-\]\)）】])",
+        )
+        .unwrap()
     })
 }
 
@@ -953,10 +960,8 @@ fn re_air_date_cjk() -> &'static Regex {
 fn re_air_date_8() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(
-            r"(?:^|[\s._\-\[\(（【])((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])期?",
-        )
-        .unwrap()
+        Regex::new(r"(?:^|[\s._\-\[\(（【])((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])期?")
+            .unwrap()
     })
 }
 
@@ -1166,9 +1171,7 @@ fn re_cn_sub() -> &'static Regex {
 
 fn re_leading_promo() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"^[★☆✦✧◆◇●○※]+[^★☆✦✧◆◇●○※\s._-]*[★☆✦✧◆◇●○※]*[\s._-]*").unwrap()
-    })
+    R.get_or_init(|| Regex::new(r"^[★☆✦✧◆◇●○※]+[^★☆✦✧◆◇●○※\s._-]*[★☆✦✧◆◇●○※]*[\s._-]*").unwrap())
 }
 
 fn re_leading_site() -> &'static Regex {
@@ -1250,7 +1253,10 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
     out.resolution = parse_quality(&technical);
     out.source = parse_source(&technical);
     out.release_type = parse_release_type(&technical);
-    if out.source.is_empty() && !out.release_type.is_empty() && out.release_type.eq_ignore_ascii_case("remux") {
+    if out.source.is_empty()
+        && !out.release_type.is_empty()
+        && out.release_type.eq_ignore_ascii_case("remux")
+    {
         out.source = "REMUX".to_owned();
     }
     out.video_codec = parse_video_codec(&technical);
@@ -1262,8 +1268,14 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
     out.audio_languages = parse_audio_languages(&base);
     out.subtitles = parse_subtitles(&base, &technical);
     if !out.has_chinese_sub
-        && (out.subtitles.iter().any(|s| matches!(s.as_str(), "CHS" | "CHT" | "官方中字"))
-            || out.audio_languages.iter().any(|l| l == "国语" || l == "粤语"))
+        && (out
+            .subtitles
+            .iter()
+            .any(|s| matches!(s.as_str(), "CHS" | "CHT" | "官方中字"))
+            || out
+                .audio_languages
+                .iter()
+                .any(|l| l == "国语" || l == "粤语"))
     {
         out.has_chinese_sub = true;
     }
@@ -1306,7 +1318,8 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             }
             out.episode = Some(ep);
             out.kind = Some(MediaKind::Anime);
-            let cleaned_t = extract_primary_title(raw_title, out.year).unwrap_or_else(|| clean_title(raw_title));
+            let cleaned_t = extract_primary_title(raw_title, out.year)
+                .unwrap_or_else(|| clean_title(raw_title));
             if !cleaned_t.is_empty() {
                 out.title = cleaned_t;
             }
@@ -1334,7 +1347,8 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
             }
             out.episode = Some(ep);
             out.kind = Some(MediaKind::Anime);
-            let cleaned_t = extract_primary_title(raw_title, out.year).unwrap_or_else(|| clean_title(raw_title));
+            let cleaned_t = extract_primary_title(raw_title, out.year)
+                .unwrap_or_else(|| clean_title(raw_title));
             if !cleaned_t.is_empty() {
                 out.title = cleaned_t;
             }
@@ -1394,17 +1408,24 @@ pub fn parse_media_filename(name_or_path: &str) -> ParsedMedia {
     // Title extraction
     if out.title.is_empty() {
         if let Some(ref primary) = dual_primary {
-            out.title = extract_primary_title(primary, out.year)
-                .unwrap_or_else(|| clean_title(primary));
+            out.title =
+                extract_primary_title(primary, out.year).unwrap_or_else(|| clean_title(primary));
         }
         if out.title.is_empty() {
-            out.title = extract_title(&base, &clean, out.season.unwrap_or(0), out.episode.unwrap_or(0), out.year);
+            out.title = extract_title(
+                &base,
+                &clean,
+                out.season.unwrap_or(0),
+                out.episode.unwrap_or(0),
+                out.year,
+            );
         }
     }
 
     // Alternate title (from bilingual slash or Latin suffix after CJK title)
     if let Some(alt) = dual_alternate {
-        let cleaned_alt = extract_primary_title(&alt, out.year).unwrap_or_else(|| clean_title(&alt));
+        let cleaned_alt =
+            extract_primary_title(&alt, out.year).unwrap_or_else(|| clean_title(&alt));
         if !cleaned_alt.is_empty() && cleaned_alt != out.title {
             out.alternate_title = cleaned_alt;
         }
@@ -1585,10 +1606,16 @@ fn is_season_dir_suffix(raw_suffix: &str) -> bool {
     if has_explicit_episode_marker(trimmed) {
         return false;
     }
-    let mut cleaned = re_cjk_total_or_range_ep().replace_all(trimmed, " ").into_owned();
-    cleaned = re_complete_season_pack().replace_all(&cleaned, " ").into_owned();
+    let mut cleaned = re_cjk_total_or_range_ep()
+        .replace_all(trimmed, " ")
+        .into_owned();
+    cleaned = re_complete_season_pack()
+        .replace_all(&cleaned, " ")
+        .into_owned();
     cleaned = re_audio_channel().replace_all(&cleaned, " ").into_owned();
-    cleaned = re_audio_channel_compact().replace_all(&cleaned, " ").into_owned();
+    cleaned = re_audio_channel_compact()
+        .replace_all(&cleaned, " ")
+        .into_owned();
     cleaned = re_color_bit_12().replace_all(&cleaned, " ").into_owned();
     cleaned = re_color_bit_10().replace_all(&cleaned, " ").into_owned();
     cleaned = re_color_bit_8().replace_all(&cleaned, " ").into_owned();
@@ -1619,7 +1646,10 @@ fn is_season_dir_suffix(raw_suffix: &str) -> bool {
             prev_part_label = false;
             continue;
         }
-        if matches!(lower.as_str(), "part" | "pt" | "cour" | "vol" | "disc" | "disk" | "cd") {
+        if matches!(
+            lower.as_str(),
+            "part" | "pt" | "cour" | "vol" | "disc" | "disk" | "cd"
+        ) {
             prev_part_label = true;
             continue;
         }
@@ -1692,7 +1722,9 @@ pub fn parse_season_from_path_dirs(clean_path: &str) -> Option<i32> {
             return Some(n);
         }
         let p = parse_media_filename(&seg);
-        if p.season_explicit && let Some(s) = p.season {
+        if p.season_explicit
+            && let Some(s) = p.season
+        {
             return Some(s);
         }
     }
@@ -1848,7 +1880,9 @@ pub(crate) fn cjk_part_to_num(s: &str) -> i32 {
     match s.trim() {
         "上" | "前" | "前篇" | "前編" | "前部" => 1,
         "中" | "中篇" | "中編" | "中部" => 2,
-        "下" | "后" | "後" | "后篇" | "後篇" | "后編" | "後編" | "后部" | "後部" => 3,
+        "下" | "后" | "後" | "后篇" | "後篇" | "后編" | "後編" | "后部" | "後部" => {
+            3
+        }
         _ => 0,
     }
 }
@@ -2462,11 +2496,33 @@ fn is_valid_air_date_right_boundary(rest: &str) -> bool {
     };
     matches!(
         ch,
-        ' ' | '\t' | '.' | '_' | '-' | ']' | ')' | '）' | '】' | '(' | '（' | '[' | '【' | '上' | '中' | '下' | '+' | '＋' | '&' | '/' | '|'
+        ' ' | '\t'
+            | '.'
+            | '_'
+            | '-'
+            | ']'
+            | ')'
+            | '）'
+            | '】'
+            | '('
+            | '（'
+            | '['
+            | '【'
+            | '上'
+            | '中'
+            | '下'
+            | '+'
+            | '＋'
+            | '&'
+            | '/'
+            | '|'
     )
 }
 
-fn extract_air_date(base: &str, has_ep_hint: bool) -> (Option<String>, i32, Option<(usize, usize)>) {
+fn extract_air_date(
+    base: &str,
+    has_ep_hint: bool,
+) -> (Option<String>, i32, Option<(usize, usize)>) {
     if let Some(caps) = re_air_date_sep().captures(base) {
         let y = caps[1].parse::<i32>().unwrap_or(0);
         let m = caps[2].parse::<u32>().unwrap_or(0);
@@ -2606,7 +2662,11 @@ fn normalize_episode_suffix(kind: &str, number: &str) -> String {
     format!("{prefix}{}", number.to_ascii_uppercase())
 }
 
-fn extract_variety_markers(base: &str, parsed: &mut ParsedMedia, air_date_loc: Option<(usize, usize)>) {
+fn extract_variety_markers(
+    base: &str,
+    parsed: &mut ParsedMedia,
+    air_date_loc: Option<(usize, usize)>,
+) {
     if re_hard_skip_sample().is_match(base) {
         parsed.content_kind = CONTENT_KIND_SAMPLE.to_owned();
         parsed.episode_part = "sample".to_owned();
@@ -2618,7 +2678,10 @@ fn extract_variety_markers(base: &str, parsed: &mut ParsedMedia, air_date_loc: O
         || has_explicit_episode_marker(base)
         || has_explicit_season_marker(base);
 
-    if parsed.episode.unwrap_or(0) == 0 && parsed.air_date.is_none() && re_complete_season_pack().is_match(base) {
+    if parsed.episode.unwrap_or(0) == 0
+        && parsed.air_date.is_none()
+        && re_complete_season_pack().is_match(base)
+    {
         if has_tv_context {
             parsed.content_kind = CONTENT_KIND_MAIN.to_owned();
         }
@@ -2694,10 +2757,15 @@ fn extract_variety_markers(base: &str, parsed: &mut ParsedMedia, air_date_loc: O
             && let Some(caps) = re_ova_oad().captures(base)
         {
             let (kind_raw, num_raw) = if let Some(m) = caps.get(1) {
-                (m.as_str().to_ascii_uppercase(), caps.get(2).map(|n| n.as_str()).unwrap_or(""))
+                (
+                    m.as_str().to_ascii_uppercase(),
+                    caps.get(2).map(|n| n.as_str()).unwrap_or(""),
+                )
             } else {
                 (
-                    caps.get(3).map(|m| m.as_str().to_ascii_uppercase()).unwrap_or_default(),
+                    caps.get(3)
+                        .map(|m| m.as_str().to_ascii_uppercase())
+                        .unwrap_or_default(),
                     caps.get(4).map(|n| n.as_str()).unwrap_or(""),
                 )
             };
@@ -2716,7 +2784,9 @@ fn extract_variety_markers(base: &str, parsed: &mut ParsedMedia, air_date_loc: O
             && !has_explicit_episode_marker(base)
             && let Some(caps) = re_standalone_sp().captures(base)
             && let Some(m) = caps.get(0)
-            && !remove_decorative_brackets(&base[..m.start()]).trim().is_empty()
+            && !remove_decorative_brackets(&base[..m.start()])
+                .trim()
+                .is_empty()
         {
             parsed.content_kind = CONTENT_KIND_EXTRA.to_owned();
             parsed.episode_part = "special".to_owned();
@@ -2746,7 +2816,8 @@ fn extract_variety_markers(base: &str, parsed: &mut ParsedMedia, air_date_loc: O
                     } else {
                         let mut chars = kind_lc.chars();
                         if let Some(first) = chars.next() {
-                            parsed.variant_label = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+                            parsed.variant_label =
+                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
                         }
                     }
                 }
@@ -2876,7 +2947,8 @@ fn extract_title(base: &str, clean: &str, _season: i32, episode: i32, year: Opti
 
     let stripped = re_bracket().replace_all(clean, |caps: &regex::Captures<'_>| {
         let m = caps.get(0).map(|x| x.as_str()).unwrap_or("");
-        let inner = m.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | '（' | '）' | '【' | '】'));
+        let inner =
+            m.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | '（' | '）' | '【' | '】'));
         if contains_cjk(inner) && !is_decorative_bracket_content(inner) {
             format!(" {inner} ")
         } else {
@@ -3355,10 +3427,7 @@ fn leading_numeric_title(s: &str, year: Option<i32>) -> Option<String> {
         return None;
     }
     let first = trim_token_punct(fields[0]);
-    if first.is_empty()
-        || !is_all_digits(first)
-        || year.is_some_and(|y| first == y.to_string())
-    {
+    if first.is_empty() || !is_all_digits(first) || year.is_some_and(|y| first == y.to_string()) {
         return None;
     }
     if fields[1..].iter().any(|f| contains_cjk(f)) {
@@ -3581,10 +3650,7 @@ fn is_title_noise_token(token: &str) -> bool {
         return true;
     }
     let lower = t.to_lowercase();
-    if is_quality_or_codec_token(&lower)
-        || lower.ends_with("audio")
-        || lower.ends_with("audios")
-    {
+    if is_quality_or_codec_token(&lower) || lower.ends_with("audio") || lower.ends_with("audios") {
         return true;
     }
     if is_all_digits(t) || lower == "x" {
@@ -3714,8 +3780,19 @@ fn is_quality_or_codec_token(token: &str) -> bool {
 fn is_subtitle_or_language_token(token: &str) -> bool {
     let lower = token.to_lowercase();
     for t in [
-        "字幕", "中字", "英字", "双语", "国语", "粤语", "英语", "韩语", "日语", "内嵌", "外挂",
-        "硬字幕", "软字幕",
+        "字幕",
+        "中字",
+        "英字",
+        "双语",
+        "国语",
+        "粤语",
+        "英语",
+        "韩语",
+        "日语",
+        "内嵌",
+        "外挂",
+        "硬字幕",
+        "软字幕",
     ] {
         if lower.contains(t) {
             return true;
@@ -4085,8 +4162,7 @@ fn parse_hdr_formats(lower: &str) -> Vec<String> {
 fn parse_audio_codecs(lower: &str) -> Vec<String> {
     let mut codecs = Vec::new();
     let has_atmos = contains_word_lower(lower, "atmos") || lower.contains("全景声");
-    let has_dtsx =
-        lower.contains("dts:x") || lower.contains("dts-x") || lower.contains("dts x");
+    let has_dtsx = lower.contains("dts:x") || lower.contains("dts-x") || lower.contains("dts x");
     let has_dtshd = !has_dtsx
         && (lower.contains("dts hd ma")
             || lower.contains("dts-hd ma")
@@ -4395,7 +4471,11 @@ pub(crate) fn contains_word_lower(ls: &str, lw: &str) -> bool {
         };
         let start = offset + idx;
         let end = start + lw.len();
-        let left_ok = start == 0 || ls[..start].chars().next_back().is_some_and(is_word_delimiter);
+        let left_ok = start == 0
+            || ls[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_word_delimiter);
         let right_ok = end == ls.len() || ls[end..].chars().next().is_some_and(is_word_delimiter);
         if left_ok && right_ok {
             return true;
@@ -4615,7 +4695,8 @@ mod tests {
         assert!(is_generic_container_dir("国产剧"));
         assert!(!is_generic_container_dir("Severance (2022)"));
 
-        let ctx_ep = parse_media_with_context("/Downloads/TV/漫长的季节 (2023)/Season 1/05.2160p.mkv");
+        let ctx_ep =
+            parse_media_with_context("/Downloads/TV/漫长的季节 (2023)/Season 1/05.2160p.mkv");
         assert_eq!(ctx_ep.title, "漫长的季节");
         assert_eq!(ctx_ep.year, Some(2023));
         assert_eq!(ctx_ep.season, Some(1));
@@ -4630,7 +4711,9 @@ mod tests {
         assert!(is_ignored_sample_or_extra("Show.NCOP01.mkv"));
         assert!(is_ignored_sample_or_extra("Show.PV02.mp4"));
         assert!(is_ignored_sample_or_extra("subtitle.srt"));
-        assert!(!is_ignored_sample_or_extra("The.Menu.2022.1080p.BluRay.mkv"));
+        assert!(!is_ignored_sample_or_extra(
+            "The.Menu.2022.1080p.BluRay.mkv"
+        ));
     }
 
     #[test]
@@ -4785,8 +4868,9 @@ mod tests {
             );
         }
 
-        let ctx1 =
-            parse_media_with_context("/TV/Agents of S.H.I.E.L.D. (2013)/Season 1 (2024)/05.1080p.mkv");
+        let ctx1 = parse_media_with_context(
+            "/TV/Agents of S.H.I.E.L.D. (2013)/Season 1 (2024)/05.1080p.mkv",
+        );
         assert_eq!(ctx1.title, "Agents of S.H.I.E.L.D.");
         assert_eq!(ctx1.year, Some(2013));
         assert_eq!(ctx1.season, Some(1));
