@@ -445,8 +445,7 @@ impl ScanJobService {
             .list_recent_library_added_items(&job.library_id, since, query_limit)
             .await
             .unwrap_or_default();
-        let public_base_url =
-            crate::application::settings::read_public_base_url(&self.database, None).await;
+        let public_base_url = webhooks.public_base_url().await;
         let sample_titles = added_items
             .iter()
             .filter_map(|item| item.display_label.clone())

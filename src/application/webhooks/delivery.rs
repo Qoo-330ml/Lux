@@ -328,17 +328,16 @@ impl WebhookService {
     }
 
     /// Enriches a queued Lux-format media/playback delivery payload in the background delivery
-    /// worker via embedded Hexgate's TMDB client (filling missing/non-public cover artwork,
-    /// year, rating, overview, and detail URL) without blocking user HTTP requests or mutating
-    /// Emby-format payloads.
+    /// worker using Lux's local image index (for missing/non-public artwork and detail links,
+    /// strictly resolving episodes/seasons from their parent series) and, when attached, embedded
+    /// Hexgate's TMDB client (filling remaining missing/non-public cover artwork, year, rating,
+    /// overview, and detail URL) without blocking user HTTP requests or mutating Emby-format
+    /// payloads.
     pub(super) async fn enrich_delivery_payload_if_needed<'a>(
         &self,
         event_type: &str,
         payload_json: &'a str,
     ) -> std::borrow::Cow<'a, str> {
-        let Some(hexgate) = self.hexgate.read().ok().and_then(|guard| guard.clone()) else {
-            return std::borrow::Cow::Borrowed(payload_json);
-        };
         if !matches!(
             event_type,
             "MEDIA_ADDED"
@@ -360,58 +359,128 @@ impl WebhookService {
             return std::borrow::Cow::Borrowed(payload_json);
         };
 
+        let hexgate = self.hexgate.read().ok().and_then(|guard| guard.clone());
+        let existing_image = payload
+            .get("imageUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let needs_image_from_db =
+            existing_image.is_empty() || !is_public_notification_url(&existing_image);
+        let needs_detail_from_db = payload
+            .get("detailUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+
+        if hexgate.is_none() && !needs_image_from_db && !needs_detail_from_db {
+            return std::borrow::Cow::Borrowed(payload_json);
+        }
+
         let before_image = payload.get("imageUrl").cloned();
         let before_detail = payload.get("detailUrl").cloned();
         let before_year = payload.get("productionYear").cloned();
         let before_rating = payload.get("rating").cloned();
         let before_overview = payload.get("overview").cloned();
 
-        // Transiently hydrate local provider IDs from the database so TMDB lookup resolves by
-        // exact ID when available, then strip them before re-rendering/serializing so outbound
-        // Lux webhook payloads keep their existing allow-list contract.
+        // Normalize decimal Emby item IDs (emitted by playback webhooks) back to internal UUIDs
+        // before querying Lux's database.
+        let internal_item_id = payload
+            .get("itemId")
+            .and_then(Value::as_str)
+            .map(normalize_lux_item_id)
+            .filter(|value| !value.is_empty());
         let mut resolved_series_id = payload
             .get("seriesId")
+            .and_then(Value::as_str)
+            .map(normalize_lux_item_id)
+            .filter(|value| !value.is_empty());
+        let mut resolved_item_type = payload
+            .get("itemType")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        if let Some(item_id) = payload
-            .get("itemId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+
+        // Transiently hydrate local provider IDs and series linkage from the database so Lux
+        // artwork resolution and TMDB lookup resolve accurately, then strip transient provider IDs
+        // before re-rendering/serializing so outbound Lux payloads keep their allow-list contract.
+        if let Some(item_id) = internal_item_id.as_deref()
+            && (hexgate.is_some() || resolved_series_id.is_none() || resolved_item_type.is_none())
             && let Ok(Some((meta, _))) = self
                 .database
                 .find_media_item_metadata_with_active_state(item_id)
                 .await
         {
-            if let Some(provider_ids) = meta
-                .provider_ids_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
-                .filter(|map| !map.is_empty())
+            if hexgate.is_some()
+                && let Some(provider_ids) = meta
+                    .provider_ids_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
+                    .filter(|map| !map.is_empty())
             {
                 payload.insert("providerIds".to_owned(), Value::Object(provider_ids));
             }
             if resolved_series_id.is_none() {
                 resolved_series_id = meta.series_item_id;
             }
-        }
-        if let Some(series_id) = resolved_series_id.as_deref()
-            && let Ok(Some(raw)) = self
-                .database
-                .find_media_item_provider_ids_json(series_id)
-                .await
-            && let Ok(provider_ids) = serde_json::from_str::<Map<String, Value>>(&raw)
-            && !provider_ids.is_empty()
-        {
-            payload.insert("seriesProviderIds".to_owned(), Value::Object(provider_ids));
+            if resolved_item_type.is_none() && !meta.item_type.trim().is_empty() {
+                resolved_item_type = Some(meta.item_type);
+            }
         }
 
-        hexgate
-            .state()
-            .enrich_lux_notification_data(event_type, &mut payload)
+        let public_base_url = self.public_base_url().await;
+        if needs_image_from_db || needs_detail_from_db {
+            let is_episode_or_season = resolved_item_type.as_deref().is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("EPISODE") || kind.eq_ignore_ascii_case("SEASON")
+            });
+            let artwork_item_id = if resolved_series_id.is_some() || is_episode_or_season {
+                ""
+            } else {
+                internal_item_id.as_deref().unwrap_or("")
+            };
+            let detail_item_id = internal_item_id
+                .as_deref()
+                .or(resolved_series_id.as_deref())
+                .unwrap_or("");
+            let (db_image, db_detail) = resolve_notification_media_urls(
+                &self.database,
+                public_base_url.as_deref(),
+                artwork_item_id,
+                resolved_series_id.as_deref(),
+                detail_item_id,
+            )
             .await;
+            if let Some(resolved_image) = db_image
+                && (existing_image.is_empty()
+                    || (!is_public_notification_url(&existing_image)
+                        && is_public_notification_url(&resolved_image)))
+            {
+                payload.insert("imageUrl".to_owned(), json!(resolved_image));
+            }
+            if needs_detail_from_db && let Some(resolved_detail) = db_detail {
+                payload.insert("detailUrl".to_owned(), json!(resolved_detail));
+            }
+        }
+
+        if let Some(hexgate) = hexgate {
+            if let Some(series_id) = resolved_series_id.as_deref()
+                && let Ok(Some(raw)) = self
+                    .database
+                    .find_media_item_provider_ids_json(series_id)
+                    .await
+                && let Ok(provider_ids) = serde_json::from_str::<Map<String, Value>>(&raw)
+                && !provider_ids.is_empty()
+            {
+                payload.insert("seriesProviderIds".to_owned(), Value::Object(provider_ids));
+            }
+
+            hexgate
+                .state()
+                .enrich_lux_notification_data(event_type, &mut payload)
+                .await;
+        }
         payload.remove("providerIds");
         payload.remove("seriesProviderIds");
 
@@ -420,13 +489,7 @@ impl WebhookService {
             .and_then(Value::as_str)
             .map(str::trim)
             .is_none_or(str::is_empty);
-        if detail_missing
-            && let Some(public_base_url) =
-                crate::application::settings::read_public_base_url(&self.database, None)
-                    .await
-                    .map(|url| url.trim().trim_end_matches('/').to_owned())
-                    .filter(|url| !url.is_empty())
-        {
+        if detail_missing && let Some(public_base_url) = public_base_url {
             payload.insert("detailUrl".to_owned(), json!(public_base_url));
         }
 
@@ -593,6 +656,19 @@ impl WebhookService {
     }
 }
 
+/// Converts a 128-bit decimal Emby item ID back to Lux's canonical UUID string; leaves UUIDs and
+/// non-numeric identifiers unchanged.
+fn normalize_lux_item_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if !trimmed.is_empty()
+        && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(value) = trimmed.parse::<u128>()
+    {
+        return uuid::Uuid::from_u128(value).to_string();
+    }
+    trimmed.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +778,309 @@ mod tests {
             .await;
         assert!(matches!(scan_out, std::borrow::Cow::Borrowed(_)));
 
+        Ok(())
+    }
+
+    async fn seed_test_library_and_items(
+        database: &Database,
+    ) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+        let library = crate::application::libraries::LibraryService::new(database.clone())
+            .create_library("Shows", crate::library::LibraryKind::Series, false)
+            .await?;
+        let library_id = library.id.to_string();
+        let series_id = uuid::Uuid::now_v7().to_string();
+        let episode_id = uuid::Uuid::now_v7().to_string();
+        let movie_id = uuid::Uuid::now_v7().to_string();
+        for (id, item_type, title, series_id_col) in [
+            (&series_id, "SERIES", "三体", None),
+            (&episode_id, "EPISODE", "第 1 集", Some(series_id.as_str())),
+            (&movie_id, "MOVIE", "盗梦空间", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title, series_id,
+                    identification_status
+                 ) VALUES (?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED')",
+            )
+            .bind(id)
+            .bind(&library_id)
+            .bind(item_type)
+            .bind(title)
+            .bind(title)
+            .bind(series_id_col)
+            .execute(database.pool())
+            .await?;
+        }
+        Ok((series_id, episode_id, movie_id))
+    }
+
+    async fn insert_test_image(
+        database: &Database,
+        image_id: &str,
+        item_id: &str,
+        image_type: &str,
+        image_index: i64,
+        local_path: &str,
+        source_url: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        sqlx::query(
+            "INSERT INTO item_images (
+                id, item_id, image_type, image_index, local_path, file_size,
+                content_tag, source, source_url, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 128, 'tag', 'TMDB', ?, 1700000000)",
+        )
+        .bind(image_id)
+        .bind(item_id)
+        .bind(image_type)
+        .bind(image_index)
+        .bind(local_path)
+        .bind(source_url)
+        .execute(database.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_notification_media_urls_uses_series_only_artwork_with_tags_and_source_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let database = crate::storage::Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir,
+        })
+        .await?;
+        let (series_id, episode_id, movie_id) = seed_test_library_and_items(&database).await?;
+
+        // Episode has its own FANART still, while series has no artwork yet -> must NOT use
+        // episode still ("剧集统一用剧的图片").
+        insert_test_image(
+            &database,
+            "img-ep-fanart",
+            &episode_id,
+            "FANART",
+            0,
+            "/media/ep_still.jpg",
+            Some("https://image.tmdb.org/t/p/original/ep_still.jpg"),
+        )
+        .await?;
+        let (image, detail) = resolve_notification_media_urls(
+            &database,
+            Some("https://lux.example.com/"),
+            &episode_id,
+            Some(&series_id),
+            &episode_id,
+        )
+        .await;
+        assert_eq!(image, None);
+        assert_eq!(
+            detail.as_deref(),
+            Some(format!("https://lux.example.com/item/{episode_id}").as_str())
+        );
+
+        // Once series has a POSTER, episode uses series POSTER (never episode FANART).
+        insert_test_image(
+            &database,
+            "img-series-poster",
+            &series_id,
+            "POSTER",
+            0,
+            "/media/series_poster.jpg",
+            Some("https://image.tmdb.org/t/p/original/series_poster.jpg"),
+        )
+        .await?;
+        let (image, _) = resolve_notification_media_urls(
+            &database,
+            Some("https://lux.example.com"),
+            &episode_id,
+            Some(&series_id),
+            &episode_id,
+        )
+        .await;
+        assert_eq!(
+            image.as_deref(),
+            Some(
+                format!(
+                    "https://lux.example.com/emby/Items/{series_id}/Images/Primary?tag=img-series-poster&maxWidth=720"
+                )
+                .as_str()
+            )
+        );
+
+        // When public_base_url is unset or LAN-only, prefer public source_url (downsizing TMDB
+        // original -> w500 for POSTER, w780 for FANART).
+        let (lan_poster, lan_detail) = resolve_notification_media_urls(
+            &database,
+            Some("http://192.168.1.10:8096"),
+            &episode_id,
+            Some(&series_id),
+            &episode_id,
+        )
+        .await;
+        assert_eq!(
+            lan_poster.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/series_poster.jpg")
+        );
+        assert_eq!(
+            lan_detail.as_deref(),
+            Some(format!("http://192.168.1.10:8096/item/{episode_id}").as_str())
+        );
+        let (no_base_poster, no_base_detail) = resolve_notification_media_urls(
+            &database,
+            None,
+            &episode_id,
+            Some(&series_id),
+            &episode_id,
+        )
+        .await;
+        assert_eq!(
+            no_base_poster.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/series_poster.jpg")
+        );
+        assert_eq!(no_base_detail, None);
+
+        // Series FANART takes priority over series POSTER and includes non-zero image_index when needed.
+        insert_test_image(
+            &database,
+            "img-series-fanart-2",
+            &series_id,
+            "FANART",
+            2,
+            "/media/series_backdrop_2.jpg",
+            Some("https://image.tmdb.org/t/p/original/series_bg.jpg"),
+        )
+        .await?;
+        let (public_fanart, _) = resolve_notification_media_urls(
+            &database,
+            Some("https://lux.example.com"),
+            &episode_id,
+            Some(&series_id),
+            &episode_id,
+        )
+        .await;
+        assert_eq!(
+            public_fanart.as_deref(),
+            Some(
+                format!(
+                    "https://lux.example.com/emby/Items/{series_id}/Images/Backdrop/2?tag=img-series-fanart-2&maxWidth=960"
+                )
+                .as_str()
+            )
+        );
+        let (lan_fanart, _) = resolve_notification_media_urls(
+            &database,
+            Some("http://192.168.1.10:8096"),
+            &episode_id,
+            Some(&series_id),
+            &episode_id,
+        )
+        .await;
+        assert_eq!(
+            lan_fanart.as_deref(),
+            Some("https://image.tmdb.org/t/p/w780/series_bg.jpg")
+        );
+
+        // Movie without source_url falls back to tagged LAN URL when LAN base is set.
+        insert_test_image(
+            &database,
+            "img-movie-thumb",
+            &movie_id,
+            "THUMB",
+            0,
+            "/media/movie_thumb.jpg",
+            None,
+        )
+        .await?;
+        let (movie_lan, _) = resolve_notification_media_urls(
+            &database,
+            Some("http://192.168.1.10:8096"),
+            &movie_id,
+            None,
+            &movie_id,
+        )
+        .await;
+        assert_eq!(
+            movie_lan.as_deref(),
+            Some(
+                format!(
+                    "http://192.168.1.10:8096/emby/Items/{movie_id}/Images/Thumb?tag=img-movie-thumb&maxWidth=960"
+                )
+                .as_str()
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delivery_enrichment_hydrates_series_image_without_hexgate_for_decimal_playback_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let database = crate::storage::Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        })
+        .await?;
+        let (series_id, episode_id, _) = seed_test_library_and_items(&database).await?;
+        database
+            .set_public_base_url(Some("https://lux.example.com"))
+            .await?;
+        insert_test_image(
+            &database,
+            "img-series-bg",
+            &series_id,
+            "FANART",
+            0,
+            "/media/series_bg.jpg",
+            None,
+        )
+        .await?;
+        insert_test_image(
+            &database,
+            "img-ep-still",
+            &episode_id,
+            "FANART",
+            0,
+            "/media/ep_still.jpg",
+            None,
+        )
+        .await?;
+
+        let service = WebhookService::new(database, config_dir)?;
+        let decimal_episode_id = episode_id.parse::<uuid::Uuid>()?.as_u128().to_string();
+        let playback_payload = payloads::external_event_payload(
+            "server-1",
+            "evt-play-1",
+            WebhookEventType::PlaybackStarted,
+            1_700_000_000,
+            json!({
+                "itemId": decimal_episode_id,
+                "itemType": "EPISODE",
+                "itemTitle": "第 1 集",
+                "seriesTitle": "三体",
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "userName": "Admin",
+                "playMethod": "DirectPlay",
+            }),
+        )?;
+        let playback_json = serde_json::to_string(&playback_payload)?;
+
+        // Even without Hexgate attached, delivery enrichment resolves decimal Emby itemId -> UUID
+        // -> parent series_item_id -> tagged series Backdrop URL and re-renders `image` / `link`.
+        let enriched = service
+            .enrich_delivery_payload_if_needed("PLAYBACK_STARTED", &playback_json)
+            .await;
+        assert!(matches!(enriched, std::borrow::Cow::Owned(_)));
+        let parsed: Value = serde_json::from_str(&enriched)?;
+        let expected_image = format!(
+            "https://lux.example.com/emby/Items/{series_id}/Images/Backdrop?tag=img-series-bg&maxWidth=960"
+        );
+        let expected_detail = format!("https://lux.example.com/item/{episode_id}");
+        assert_eq!(parsed["imageUrl"], expected_image);
+        assert_eq!(parsed["image"], expected_image);
+        assert_eq!(parsed["detailUrl"], expected_detail);
+        assert_eq!(parsed["link"], expected_detail);
         Ok(())
     }
 }

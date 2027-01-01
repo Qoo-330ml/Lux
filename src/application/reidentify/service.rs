@@ -1387,20 +1387,18 @@ impl MetadataReidentifyService {
                         .filter(|value| value.is_object());
                     let provider_summary =
                         provider_ids.as_ref().and_then(format_provider_ids_summary);
-                    let (image_url, detail_url) = webhooks
-                        .resolve_item_media_urls(
-                            item_id,
-                            metadata
-                                .as_ref()
-                                .and_then(|item| item.series_item_id.as_deref()),
-                        )
-                        .await;
+                    let series_id = metadata
+                        .as_ref()
+                        .and_then(|item| item.series_item_id.as_deref());
+                    let (image_url, detail_url) =
+                        webhooks.resolve_item_media_urls(item_id, series_id).await;
                     self.publish_webhook(
                         WebhookEventType::MetadataUpdated,
                         &format!("metadata-updated:{job_id}:{item_id}"),
                         json!({
                             "jobId": job_id,
                             "itemId": item_id,
+                            "seriesId": series_id,
                             "itemTitle": item_title,
                             "itemType": item_type,
                             "productionYear": production_year,

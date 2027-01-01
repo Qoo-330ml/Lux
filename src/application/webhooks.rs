@@ -348,15 +348,15 @@ impl WebhookService {
         Ok(snapshot)
     }
 
-    /// Resolves cover image URL (preferring series/item Backdrop, then Primary) and item detail URL
-    /// for notification payloads.
+    /// Resolves cover image URL (preferring Backdrop, then Primary, then Thumb; strictly using
+    /// the parent series artwork when `series_id` is present) and item detail URL for notification
+    /// payloads.
     pub(crate) async fn resolve_item_media_urls(
         &self,
         item_id: &str,
         series_id: Option<&str>,
     ) -> (Option<String>, Option<String>) {
-        let public_base_url =
-            crate::application::settings::read_public_base_url(&self.database, None).await;
+        let public_base_url = self.public_base_url().await;
         resolve_notification_media_urls(
             &self.database,
             public_base_url.as_deref(),
@@ -853,12 +853,7 @@ impl WebhookService {
         }
         if let Some(link) = detail_url.map(str::trim).filter(|value| !value.is_empty()) {
             data.insert("detailUrl".to_owned(), json!(link));
-        } else if let Some(public_base_url) =
-            crate::application::settings::read_public_base_url(&self.database, None)
-                .await
-                .map(|url| url.trim().trim_end_matches('/').to_owned())
-                .filter(|url| !url.is_empty())
-        {
+        } else if let Some(public_base_url) = self.public_base_url().await {
             data.insert("detailUrl".to_owned(), json!(public_base_url));
         }
         if let Some(source) = source_event
@@ -1224,7 +1219,7 @@ impl WebhookService {
     }
 
     pub async fn public_base_url(&self) -> Option<String> {
-        crate::application::settings::read_public_base_url(&self.database, None)
+        crate::application::settings::read_public_base_url(&self.database, Some(&self.config_dir))
             .await
             .map(|url| url.trim().trim_end_matches('/').to_owned())
             .filter(|url| !url.is_empty())
@@ -1715,8 +1710,111 @@ impl WebhookEventType {
     }
 }
 
-/// Resolves the best cover image URL (preferring series/item Backdrop, then Primary) and
-/// clickable item detail URL for Lux notification payloads.
+/// Returns `true` when `raw` is a syntactically valid `http(s)` URL whose host is publicly
+/// routable (not loopback, private/RFC1918, CGNAT, link-local, or single-label/local-only).
+pub(crate) fn is_public_notification_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let d = domain.trim_end_matches('.').to_ascii_lowercase();
+            !d.is_empty()
+                && d.contains('.')
+                && d != "localhost"
+                && !d.ends_with(".localhost")
+                && !d.ends_with(".local")
+                && !d.ends_with(".lan")
+                && !d.ends_with(".internal")
+                && !d.ends_with(".home.arpa")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let octets = ip.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || is_cgnat)
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(ip.is_loopback() || ip.is_unspecified() || is_unique_local || is_link_local)
+        }
+        None => false,
+    }
+}
+
+fn notification_image_route(image_type: &str) -> Option<(&'static str, u32)> {
+    match image_type.trim().to_ascii_uppercase().as_str() {
+        "FANART" | "BACKDROP" => Some(("Backdrop", 960)),
+        "POSTER" | "PRIMARY" => Some(("Primary", 720)),
+        "THUMB" => Some(("Thumb", 960)),
+        _ => None,
+    }
+}
+
+fn build_tagged_emby_image_url(
+    base: &str,
+    item_id: &str,
+    image: &crate::storage::StoredItemImage,
+) -> Option<String> {
+    if image.local_path.trim().is_empty() || image.id.trim().is_empty() {
+        return None;
+    }
+    let (emby_type, max_width) = notification_image_route(&image.image_type)?;
+    if image.image_index == 0 {
+        Some(format!(
+            "{base}/emby/Items/{item_id}/Images/{emby_type}?tag={}&maxWidth={max_width}",
+            image.id
+        ))
+    } else {
+        Some(format!(
+            "{base}/emby/Items/{item_id}/Images/{emby_type}/{}?tag={}&maxWidth={max_width}",
+            image.image_index, image.id
+        ))
+    }
+}
+
+fn normalize_notification_source_url(raw: &str, image_type: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !is_public_notification_url(trimmed) {
+        return None;
+    }
+    let size = match image_type.trim().to_ascii_uppercase().as_str() {
+        "POSTER" | "PRIMARY" => "w500",
+        _ => "w780",
+    };
+    for prefix in [
+        "https://image.tmdb.org/t/p/original/",
+        "http://image.tmdb.org/t/p/original/",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return Some(format!("https://image.tmdb.org/t/p/{size}/{rest}"));
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Resolves the best cover image URL and clickable item detail URL for Lux notification payloads.
+///
+/// Artwork rules:
+/// - Episodes and seasons (when `series_id` is present) strictly resolve artwork from the parent
+///   series only (`FANART` → `POSTER` → `THUMB`), never falling back to episode stills.
+/// - When `public_base_url` is configured and publicly reachable, prefer Lux's unauthenticated
+///   tagged image URL (`/emby/Items/{id}/Images/{Type}[/{index}]?tag={image.id}&maxWidth=...`) so
+///   both local and scraped artwork load reliably without requiring third-party CDN access.
+/// - When `public_base_url` is unset or private/LAN, prefer a public `source_url` from
+///   `item_images` (downsizing TMDB `/t/p/original/` to `w780`/`w500`), falling back to the tagged
+///   LAN URL when `public_base_url` is set.
 pub(crate) async fn resolve_notification_media_urls(
     database: &Database,
     public_base_url: Option<&str>,
@@ -1724,51 +1822,72 @@ pub(crate) async fn resolve_notification_media_urls(
     series_id: Option<&str>,
     detail_item_id: &str,
 ) -> (Option<String>, Option<String>) {
-    let Some(base) = public_base_url
+    let base = public_base_url
         .map(str::trim)
         .map(|value| value.trim_end_matches('/'))
-        .filter(|value| !value.is_empty())
-    else {
-        return (None, None);
+        .filter(|value| !value.is_empty());
+    let detail_item_id = detail_item_id.trim();
+    let detail_url = base
+        .filter(|_| !detail_item_id.is_empty())
+        .map(|base| format!("{base}/item/{detail_item_id}"));
+
+    // Strictly use parent series artwork for episodes/seasons so all series notifications share
+    // the series cover instead of mixing episode stills.
+    let series_target = series_id.map(str::trim).filter(|id| !id.is_empty());
+    let item_target = (!item_id.trim().is_empty()).then_some(item_id.trim());
+    let Some(artwork_item_id) = series_target.or(item_target) else {
+        return (None, detail_url);
     };
-    let detail_url = Some(format!("{base}/item/{detail_item_id}"));
-    let mut lookup_ids = Vec::with_capacity(2);
-    if let Some(series_id) = series_id.filter(|id| !id.trim().is_empty()) {
-        lookup_ids.push(series_id.to_owned());
-    }
-    if !item_id.trim().is_empty() && !lookup_ids.iter().any(|existing| existing == item_id) {
-        lookup_ids.push(item_id.to_owned());
-    }
-    let images_by_item = if lookup_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        database
-            .list_item_images_by_ids(&lookup_ids)
-            .await
-            .unwrap_or_default()
+
+    let lookup_ids = vec![artwork_item_id.to_owned()];
+    let images_by_item = database
+        .list_item_images_with_metadata_by_ids(&lookup_ids)
+        .await
+        .unwrap_or_default();
+    let Some(rows) = images_by_item.get(artwork_item_id) else {
+        return (None, detail_url);
     };
-    let has_image = |id: &str, kind: &str| {
-        images_by_item.get(id).is_some_and(|rows| {
+
+    const PRIORITY_GROUPS: &[&[&str]] =
+        &[&["FANART", "BACKDROP"], &["POSTER", "PRIMARY"], &["THUMB"]];
+
+    let base_is_public = base.is_some_and(is_public_notification_url);
+    let pick_tagged_url = |base_url: &str| {
+        PRIORITY_GROUPS.iter().find_map(|group| {
             rows.iter()
-                .any(|row| row.image_type.eq_ignore_ascii_case(kind))
+                .filter(|(img, _, _, _, _)| {
+                    group
+                        .iter()
+                        .any(|kind| img.image_type.eq_ignore_ascii_case(kind))
+                })
+                .find_map(|(img, _, _, _, _)| {
+                    build_tagged_emby_image_url(base_url, artwork_item_id, img)
+                })
         })
     };
-    let image_url = series_id
-        .filter(|id| has_image(id, "BACKDROP"))
-        .map(|id| format!("{base}/emby/Items/{id}/Images/Backdrop?maxWidth=960"))
-        .or_else(|| {
-            has_image(item_id, "BACKDROP")
-                .then(|| format!("{base}/emby/Items/{item_id}/Images/Backdrop?maxWidth=960"))
+    let pick_public_source_url = || {
+        PRIORITY_GROUPS.iter().find_map(|group| {
+            rows.iter()
+                .filter(|(img, _, _, _, _)| {
+                    group
+                        .iter()
+                        .any(|kind| img.image_type.eq_ignore_ascii_case(kind))
+                })
+                .find_map(|(img, _, _, source_url, _)| {
+                    source_url
+                        .as_deref()
+                        .and_then(|url| normalize_notification_source_url(url, &img.image_type))
+                })
         })
-        .or_else(|| {
-            series_id
-                .filter(|id| has_image(id, "PRIMARY"))
-                .map(|id| format!("{base}/emby/Items/{id}/Images/Primary?maxWidth=720"))
-        })
-        .or_else(|| {
-            has_image(item_id, "PRIMARY")
-                .then(|| format!("{base}/emby/Items/{item_id}/Images/Primary?maxWidth=720"))
-        });
+    };
+
+    let image_url = if base_is_public {
+        base.and_then(pick_tagged_url)
+            .or_else(pick_public_source_url)
+    } else {
+        pick_public_source_url().or_else(|| base.and_then(pick_tagged_url))
+    };
+
     (image_url, detail_url)
 }
 

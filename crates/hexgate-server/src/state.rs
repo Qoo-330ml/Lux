@@ -5198,6 +5198,8 @@ impl AppState {
             .filter(|y| *y > 1800 && *y < 2200)
             .and_then(|y| i32::try_from(y).ok());
 
+        let is_episode_or_season =
+            item_type.eq_ignore_ascii_case("EPISODE") || item_type.eq_ignore_ascii_case("SEASON");
         let matched = if is_tv {
             let mut found = None;
             if let Some(id) = series_tmdb_id
@@ -5207,6 +5209,7 @@ impl AppState {
                 found = Some(m);
             }
             if found.is_none()
+                && !is_episode_or_season
                 && let Some(id) = item_tmdb_id
                 && series_tmdb_id != Some(id)
                 && let Ok(Ok(Some(m))) =
@@ -5214,8 +5217,10 @@ impl AppState {
             {
                 found = Some(m);
             }
+            let search_title =
+                series_title.or_else(|| (!is_episode_or_season).then_some(item_title).flatten());
             if found.is_none()
-                && let Some(title) = series_title.or(item_title)
+                && let Some(title) = search_title
                 && let Ok(Ok(Some(m))) =
                     tokio::time::timeout(Duration::from_secs(3), tmdb.search_tv(title, query_year))
                         .await
@@ -12614,6 +12619,21 @@ UnixServer(sock, Handler).serve_forever()
                 }),
             )
             .route(
+                "/3/tv/777777",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": 777777,
+                        "name": "错误剧集",
+                        "original_name": "Wrong Show",
+                        "first_air_date": "2020-01-01",
+                        "backdrop_path": "/wrong_show_bg.jpg",
+                        "poster_path": "/wrong_show_poster.jpg",
+                        "vote_average": 5.0,
+                        "overview": "不应该通过单集 TMDB ID 命中。"
+                    }))
+                }),
+            )
+            .route(
                 "/3/tv/88002",
                 get(|| async {
                     axum::Json(serde_json::json!({
@@ -12728,6 +12748,27 @@ UnixServer(sock, Handler).serve_forever()
         assert_eq!(
             playback_public.get("imageUrl").and_then(|v| v.as_str()),
             Some("https://lux.example.com/emby/Items/s2/Images/Backdrop?maxWidth=960")
+        );
+
+        // 4. Episode with episode-level providerIds.Tmdb (and no seriesProviderIds) must NOT pass
+        //    the episode TMDB ID to /tv/{id}; it falls back to searching by seriesTitle.
+        let mut episode_with_own_tmdb = serde_json::json!({
+            "itemType": "EPISODE",
+            "seriesTitle": "心诉",
+            "itemTitle": "第1集",
+            "providerIds": { "Tmdb": "777777" },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        state
+            .enrich_lux_notification_data("PLAYBACK_STARTED", &mut episode_with_own_tmdb)
+            .await;
+        assert_eq!(
+            episode_with_own_tmdb
+                .get("imageUrl")
+                .and_then(|v| v.as_str()),
+            Some("https://image.tmdb.org/t/p/w780/xinsu_bg.jpg")
         );
 
         srv.abort();

@@ -1575,6 +1575,9 @@ pub(in super::super) async fn publish_playback_webhook(
     });
     let mut data_map = serde_json::Map::new();
     data_map.insert("itemId".to_owned(), json!(emby_public_id(item_id)));
+    if let Some(series_id) = context.series_id.as_deref() {
+        data_map.insert("seriesId".to_owned(), json!(emby_public_id(series_id)));
+    }
     data_map.insert("itemType".to_owned(), json!(context.item_type));
     data_map.insert("itemName".to_owned(), json!(context.item_title));
     data_map.insert("itemNameParent".to_owned(), json!(item_name_parent));
