@@ -811,56 +811,93 @@ fn is_allowed_plugin_webhook_request_header(name: &str) -> bool {
         || name.starts_with("wechatpay-")
 }
 
-fn plugin_ui_mount_json(entry: &crate::application::plugins::ActivePluginUiMount) -> Value {
-    let raw_entry = entry.mount.entry_path.trim();
-    let ui_url = if raw_entry.is_empty() || raw_entry == "/" {
-        format!("{}/", entry.ui_base_url)
-    } else {
-        format!("{}{}", entry.ui_base_url, raw_entry)
-    };
-    json!({
-        "pluginId": entry.plugin_id,
-        "pluginName": entry.plugin_name,
-        "id": entry.mount.id,
-        "placement": entry.mount.placement,
-        "label": entry.mount.label,
-        "icon": entry.mount.icon,
-        "entryPath": entry.mount.entry_path,
-        "order": entry.mount.order,
-        "publicSlug": entry.mount.public_slug,
-        "uiBaseUrl": entry.ui_base_url,
-        "uiUrl": ui_url,
-    })
+/// One active plugin UI mount returned by the admin, user, and public `ui-mounts` endpoints.
+///
+/// The Web client builds its dynamic routes from `pluginId` + `mountId` and its same-origin
+/// iframe URL from `proxyBasePath` + `entryPath`, so this shape is exported to TypeScript to keep
+/// both sides on one contract.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginUiMountView {
+    pub(crate) plugin_id: String,
+    pub(crate) plugin_name: String,
+    pub(crate) mount_id: String,
+    pub(crate) placement: String,
+    pub(crate) label: String,
+    pub(crate) icon: Option<String>,
+    pub(crate) order: Option<i32>,
+    pub(crate) entry_path: String,
+    pub(crate) public_slug: Option<String>,
+    /// Scope-specific same-origin proxy base, e.g. `/api/v1/admin/plugins/{pluginId}/ui`.
+    pub(crate) proxy_base_path: String,
+}
+
+/// Response of `GET /api/v1/{admin,user,public}/plugins/ui-mounts`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-bindings",
+    ts(export, export_to = "web/src/lib/api/generated/")
+)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginUiMountsResponse {
+    pub(crate) mounts: Vec<PluginUiMountView>,
+}
+
+fn plugin_ui_mounts_response(
+    mounts: &[crate::application::plugins::ActivePluginUiMount],
+) -> PluginUiMountsResponse {
+    PluginUiMountsResponse {
+        mounts: mounts.iter().map(plugin_ui_mount_view).collect(),
+    }
+}
+
+fn plugin_ui_mount_view(
+    entry: &crate::application::plugins::ActivePluginUiMount,
+) -> PluginUiMountView {
+    PluginUiMountView {
+        plugin_id: entry.plugin_id.clone(),
+        plugin_name: entry.plugin_name.clone(),
+        mount_id: entry.mount.id.clone(),
+        placement: entry.mount.placement.clone(),
+        label: entry.mount.label.clone(),
+        icon: entry.mount.icon.clone(),
+        order: entry.mount.order,
+        entry_path: entry.mount.entry_path.clone(),
+        public_slug: entry.mount.public_slug.clone(),
+        proxy_base_path: entry.ui_base_url.clone(),
+    }
 }
 
 pub(crate) async fn admin_list_plugin_ui_mounts(
     _admin: AdminUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> JsonResult<PluginUiMountsResponse> {
     let mounts = state
         .plugins()
         .list_active_ui_mounts(crate::application::plugins::PluginUiMountScope::Admin)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
-    Ok(Json(json!({
-        "mounts": mounts.iter().map(plugin_ui_mount_json).collect::<Vec<_>>(),
-    })))
+    Ok(Json(plugin_ui_mounts_response(&mounts)))
 }
 
 pub(crate) async fn user_list_plugin_ui_mounts(
     _user: WebUser,
     headers: HeaderMap,
     State(state): State<ReadyAppState>,
-) -> JsonResult {
+) -> JsonResult<PluginUiMountsResponse> {
     let mounts = state
         .plugins()
         .list_active_ui_mounts(crate::application::plugins::PluginUiMountScope::User)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
-    Ok(Json(json!({
-        "mounts": mounts.iter().map(plugin_ui_mount_json).collect::<Vec<_>>(),
-    })))
+    Ok(Json(plugin_ui_mounts_response(&mounts)))
 }
 
 pub(crate) async fn public_list_plugin_ui_mounts(
@@ -891,10 +928,7 @@ pub(crate) async fn public_list_plugin_ui_mounts(
         .list_active_ui_mounts(crate::application::plugins::PluginUiMountScope::Public)
         .await
     {
-        Ok(mounts) => Json(json!({
-            "mounts": mounts.iter().map(plugin_ui_mount_json).collect::<Vec<_>>(),
-        }))
-        .into_response(),
+        Ok(mounts) => Json(plugin_ui_mounts_response(&mounts)).into_response(),
         Err(error) => plugin_error(&headers, error),
     }
 }

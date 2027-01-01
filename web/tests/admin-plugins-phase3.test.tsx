@@ -3,6 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PluginCard } from "../src/features/admin/plugins/PluginCard";
 import { hostApiPermissionInfo } from "../src/features/admin/plugins/configHelpers";
@@ -51,6 +52,7 @@ function makeV2Plugin(overrides: Partial<AdminPlugin> = {}): AdminPlugin {
 function mountCard(
   plugin: AdminPlugin,
   onToggleEnabled: (enabled: boolean, approveHostApi?: string[]) => void = vi.fn(),
+  { withRouter = false }: { withRouter?: boolean } = {},
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -58,21 +60,24 @@ function mountCard(
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
+  const card = (
+    <PluginCard
+      plugin={plugin}
+      installing={false}
+      installedManagement={true}
+      toggling={false}
+      uninstalling={false}
+      updating={false}
+      onInstall={vi.fn()}
+      onToggleEnabled={onToggleEnabled}
+      onUninstall={vi.fn()}
+      onUpdate={vi.fn()}
+    />
+  );
   act(() => {
     root?.render(
       <QueryClientProvider client={queryClient}>
-        <PluginCard
-          plugin={plugin}
-          installing={false}
-          installedManagement={true}
-          toggling={false}
-          uninstalling={false}
-          updating={false}
-          onInstall={vi.fn()}
-          onToggleEnabled={onToggleEnabled}
-          onUninstall={vi.fn()}
-          onUpdate={vi.fn()}
-        />
+        {withRouter ? <MemoryRouter>{card}</MemoryRouter> : card}
       </QueryClientProvider>,
     );
   });
@@ -413,6 +418,31 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(document.body.style.overflow).toBe("");
+  });
+
+  it("links ui.panel plugins with an admin_nav mount to the Lux console page instead of the modal workbench", () => {
+    const consolePlugin = makeV2Plugin({
+      id: "org.lux.payment-economy",
+      name: "支付与积分体系",
+      apiVersion: 3,
+      installed: true,
+      enabled: true,
+      capabilities: ["ui.panel"],
+      hasUiPanel: true,
+      uiPanel: { title: "支付与积分", entryPath: "/admin" },
+      uiMounts: [
+        { id: "user-detail", placement: "admin_user_detail_section", label: "会员与积分", entryPath: "/admin/user" },
+        { id: "console", placement: "admin_nav", label: "支付与积分", entryPath: "/admin" },
+      ],
+      requiresPermissionApproval: false,
+    });
+
+    const { container } = mountCard(consolePlugin, vi.fn(), { withRouter: true });
+    const consoleLink = container.querySelector<HTMLAnchorElement>(
+      '[aria-label="在控制台打开 支付与积分体系"]',
+    );
+    expect(consoleLink?.getAttribute("href")).toBe("/admin/p/org.lux.payment-economy/console");
+    expect(container.querySelector('[aria-label="打开 支付与积分体系 工作台"]')).toBeNull();
   });
 
   it("hides workbench button when a ui.panel plugin is disabled", () => {

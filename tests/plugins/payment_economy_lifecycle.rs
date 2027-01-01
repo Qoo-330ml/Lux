@@ -737,6 +737,19 @@ srv.serve_forever()
                 .iter()
                 .any(|m| m["placement"] == "admin_nav" && m["entryPath"] == "/admin")
         );
+        // The Web client routes by `pluginId` + `mountId` and frames `proxyBasePath` + `entryPath`
+        // (see `PluginUiMountView`); a missing field leaves the console entry unusable.
+        let console_mount = admin_mount_arr
+            .iter()
+            .find(|m| m["placement"] == "admin_nav")
+            .expect("admin_nav mount");
+        assert_eq!(console_mount["pluginId"], PLUGIN_ID);
+        assert_eq!(console_mount["mountId"], "console");
+        assert_eq!(console_mount["label"], "支付与积分");
+        assert_eq!(
+            console_mount["proxyBasePath"],
+            format!("/api/v1/admin/plugins/{PLUGIN_ID}/ui")
+        );
         assert!(
             admin_mount_arr
                 .iter()
@@ -759,6 +772,11 @@ srv.serve_forever()
         );
         assert_eq!(user_mount_arr[0]["placement"], "user_portal_nav");
         assert_eq!(user_mount_arr[0]["entryPath"], "/portal");
+        assert_eq!(user_mount_arr[0]["mountId"], "member-portal");
+        assert_eq!(
+            user_mount_arr[0]["proxyBasePath"],
+            format!("/api/v1/user/plugins/{PLUGIN_ID}/ui")
+        );
 
         let public_mounts: Value = client
             .get(format!("{base_url}/api/v1/public/plugins/ui-mounts"))
@@ -777,6 +795,10 @@ srv.serve_forever()
         assert_eq!(public_mount_arr[0]["placement"], "public_page");
         assert_eq!(public_mount_arr[0]["publicSlug"], "pay");
         assert_eq!(public_mount_arr[0]["entryPath"], "/public/pay");
+        assert_eq!(
+            public_mount_arr[0]["proxyBasePath"],
+            format!("/api/v1/public/plugins/{PLUGIN_ID}/ui")
+        );
 
         // B3. UI proxy enforces admin/user/public role isolation and allowedPathPrefixes.
         let viewer_on_admin_ui = client

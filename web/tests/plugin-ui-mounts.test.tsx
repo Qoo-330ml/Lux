@@ -8,6 +8,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShellContext } from "../src/components/layout/shell-context";
 import { AdminLayout } from "../src/features/admin/AdminLayout";
+import { AdminPluginMountPage } from "../src/features/plugins/PluginMountPages";
 import { PluginUiFrame } from "../src/features/plugins/PluginUiFrame";
 import { resolvePluginMountIcon } from "../src/features/plugins/plugin-mount-icons";
 import {
@@ -94,6 +95,7 @@ describe("PluginUiFrame", () => {
     icon: "wallet",
     order: 20,
     entryPath: "/admin/overview",
+    publicSlug: null,
     proxyBasePath: "/api/v1/admin/plugins/org.example.ext/ui",
   };
 
@@ -205,5 +207,44 @@ describe("AdminLayout dynamic plugin navigation", () => {
     expect(pluginLink?.textContent).toContain("扩展控制台");
     // User detail section mounts must not leak into top-level admin_nav.
     expect(subnavLinks.some((a) => a.textContent?.includes("用户扩展卡"))).toBe(false);
+  });
+
+  it("opens an admin_nav console page from the server ui-mounts response", async () => {
+    // Mirrors the JSON emitted by `GET /api/v1/admin/plugins/ui-mounts` (Rust `PluginUiMountView`).
+    vi.spyOn(api, "adminPluginUiMounts").mockResolvedValue({
+      mounts: [
+        {
+          pluginId: "org.lux.payment-economy",
+          pluginName: "支付与积分体系",
+          mountId: "console",
+          placement: "admin_nav",
+          label: "支付与积分",
+          icon: "credit-card",
+          order: 60,
+          entryPath: "/admin",
+          publicSlug: null,
+          proxyBasePath: "/api/v1/admin/plugins/org.lux.payment-economy/ui",
+        },
+      ],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/admin/p/org.lux.payment-economy/console"]}>
+            <Routes>
+              <Route path="/admin/p/:pluginId/:mountId" element={<AdminPluginMountPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    expect(container.textContent).not.toContain("插件页面不可用");
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe(
+      "/api/v1/admin/plugins/org.lux.payment-economy/ui/admin",
+    );
   });
 });

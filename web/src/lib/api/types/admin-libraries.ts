@@ -124,18 +124,10 @@ export type PluginUiMountPlacement =
   | "user_portal_nav"
   | "public_page";
 
-export type PluginUiMountView = {
-  pluginId: string;
-  pluginName: string;
-  mountId: string;
-  placement: PluginUiMountPlacement | string;
-  label: string;
-  icon?: string | null;
-  order: number;
-  entryPath: string;
-  publicSlug?: string | null;
-  proxyBasePath: string;
-};
+// Generated from the Rust `PluginUiMountView` DTO so route (`mountId`) and iframe
+// (`proxyBasePath`) fields cannot drift from the server response again.
+export type { PluginUiMountView } from "../generated/PluginUiMountView";
+export type { PluginUiMountsResponse } from "../generated/PluginUiMountsResponse";
 
 export type AdminPluginLogEntry = {
   timestamp: number;

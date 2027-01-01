@@ -1,6 +1,7 @@
 import { CheckCircle2, Download, LayoutPanelTop, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Link } from "react-router-dom";
 import type { AdminPlugin } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton } from "../../../components/ui";
 import { EmbyMigrationPluginConfig } from "../EmbyMigrationPluginConfig";
@@ -10,6 +11,7 @@ import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
 import { LuxPluginIcon } from "./PluginIcon";
 import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
 import { PluginWorkbenchDialog } from "./PluginWorkbenchDialog";
+import { adminPluginMountRoute } from "../../plugins/plugin-mount-url";
 
 let pluginDialogScrollLockCount = 0;
 let savedPluginDialogBodyOverflow: string | null = null;
@@ -68,6 +70,12 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
   const canConfigure = plugin.installed && plugin.configurable && !isNotification && plugin.configFields.length > 0;
   const hasUiPanel = plugin.hasUiPanel === true || plugin.capabilities?.includes("ui.panel") === true;
   const canOpenWorkbench = plugin.installed && plugin.enabled && hasUiPanel;
+  // Plugins that declare an `admin_nav` mount live inside the Lux console itself, so the card
+  // links there instead of opening the modal workbench.
+  const consoleMount = canOpenWorkbench
+    ? plugin.uiMounts?.find((mount) => mount.placement === "admin_nav")
+    : undefined;
+  const consoleRoute = consoleMount ? adminPluginMountRoute(plugin.id, consoleMount.id) : null;
   const configDialogOpen = open && canConfigure;
   const approvalSubmitting = toggling || permissionSubmitting;
   const toggleBlockedByProvider = plugin.unavailableReason === "OTHER_IP_LOCATION_PLUGIN_INSTALLED";
@@ -246,7 +254,15 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
             <div className="lux-admin-plugin-actions-secondary">
               {canUninstall ? <button ref={uninstallTriggerRef} className="lux-admin-plugin-uninstall-button" type="button" aria-label={`卸载 ${plugin.name}`} disabled={uninstalling} onClick={() => setUninstallDialogOpen(true)}><Trash2 size={14} /> 卸载</button> : null}
               <button ref={diagnosticsTriggerRef} className="lux-admin-plugin-config-button" type="button" aria-label={`查看 ${plugin.name} 日志`} onClick={() => setDiagnosticsOpen(true)}><Terminal size={14} /> 日志</button>
-              {canOpenWorkbench ? (
+              {consoleRoute ? (
+                <Link
+                  className="lux-admin-plugin-config-button"
+                  to={consoleRoute}
+                  aria-label={`在控制台打开 ${plugin.name}`}
+                >
+                  <LayoutPanelTop size={14} /> 控制台打开
+                </Link>
+              ) : canOpenWorkbench ? (
                 <button
                   ref={workbenchTriggerRef}
                   className="lux-admin-plugin-config-button"
