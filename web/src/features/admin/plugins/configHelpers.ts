@@ -299,6 +299,16 @@ export const HOST_API_PERMISSION_META: Record<string, HostApiPermissionMeta> = {
     description: "通过宿主已配置的刮削器与缓存搜索影视元数据，不暴露第三方刮削器凭据或 API Key。",
     tier: "read",
   },
+  "organizer.naming.read": {
+    label: "宿主整理命名模板只读调用",
+    description: "读取宿主（Hexgate）已配置的电影/剧集命名模板与刮削语言地区设置，保持命名规范一致。",
+    tier: "read",
+  },
+  "p115.proxy": {
+    label: "宿主 115 账号池受控代理",
+    description: "通过宿主 115 账号池执行目录浏览、分享读取/接收/创建、直链解析与受限清理操作，不暴露 Cookie 或密码。",
+    tier: "write",
+  },
 };
 
 export function hostApiPermissionInfo(permission: string): HostApiPermissionMeta {

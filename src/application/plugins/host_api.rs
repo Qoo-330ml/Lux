@@ -26,11 +26,17 @@ use crate::{
             HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD,
             HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD,
             HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_NOTIFICATIONS_SEND_METHOD,
-            HOST_PERMISSION_DENIED_CODE, HOST_PLAYBACK_MARK_PLAYED_METHOD,
-            HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
-            HOST_QUOTA_EXCEEDED_CODE, HOST_RUNTIME_PUBLIC_BASE_URL_METHOD,
-            HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
-            HOST_STRM_DELETE_METHOD, HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD,
+            HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD, HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
+            HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
+            HOST_P115_GET_ACCOUNT_PROFILE_METHOD, HOST_P115_LIST_ACCOUNTS_METHOD,
+            HOST_P115_LIST_DIR_FILES_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
+            HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD, HOST_P115_SHARE_RECEIVE_METHOD,
+            HOST_P115_SHARE_SEND_METHOD, HOST_PERMISSION_DENIED_CODE,
+            HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
+            HOST_PLAYBACK_USER_STATE_METHOD, HOST_QUOTA_EXCEEDED_CODE,
+            HOST_RUNTIME_PUBLIC_BASE_URL_METHOD, HOST_SIDECAR_WRITE_DANMAKU_METHOD,
+            HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_STRM_DELETE_METHOD,
+            HOST_STRM_TRIGGER_SCAN_METHOD, HOST_STRM_UPSERT_METHOD,
             HOST_TASK_REPORT_PROGRESS_METHOD, HOST_USERS_CREATE_METHOD, HOST_USERS_GET_METHOD,
             HOST_USERS_LIST_METHOD, HOST_USERS_RESOLVE_BY_USERNAME_METHOD,
             HOST_USERS_SET_BAN_STATE_METHOD, HOST_USERS_SET_EXPIRATION_METHOD,
@@ -42,7 +48,16 @@ use crate::{
             HostKvListRequest, HostKvListResult, HostKvSetRequest, HostKvSetResult,
             HostLibraryListResult, HostLibrarySummary, HostMetadataSearchItem,
             HostMetadataSearchRequest, HostMetadataSearchResult, HostNotificationsSendRequest,
-            HostNotificationsSendResult, HostPlaybackMarkPlayedRequest,
+            HostNotificationsSendResult, HostOrganizerNamingConfigResult,
+            HostP115AccountProfileResult, HostP115AccountSummary, HostP115CleanRecycleBinRequest,
+            HostP115CleanRecycleBinResult, HostP115CreateDirRequest, HostP115CreateDirResult,
+            HostP115DeleteFilesRequest, HostP115DeleteFilesResult, HostP115DriveFileEntry,
+            HostP115GetAccountProfileRequest, HostP115ListAccountsResult,
+            HostP115ListDirFilesRequest, HostP115ListDirFilesResult,
+            HostP115ListShareRecursiveRequest, HostP115ListShareRecursiveResult,
+            HostP115ResolveDownloadUrlRequest, HostP115ResolveDownloadUrlResult,
+            HostP115ShareFileEntry, HostP115ShareReceiveRequest, HostP115ShareReceiveResult,
+            HostP115ShareSendRequest, HostP115ShareSendResult, HostPlaybackMarkPlayedRequest,
             HostPlaybackUpdateProgressRequest, HostPlaybackUserStateEntry,
             HostPlaybackUserStateRequest, HostPlaybackUserStateResult, HostPlaybackWriteResult,
             HostRuntimePublicBaseUrlResult, HostSidecarWriteDanmakuRequest,
@@ -1015,6 +1030,7 @@ pub(crate) struct PluginHostApiHandler {
     user_lifecycle: Arc<std::sync::RwLock<Option<Arc<dyn HostUserLifecycleBridge>>>>,
     notification_dispatcher: Arc<std::sync::RwLock<Option<Arc<dyn HostNotificationDispatcher>>>>,
     runtime_config_reader: Arc<std::sync::RwLock<Option<Arc<dyn HostRuntimeConfigReader>>>>,
+    hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
 }
 
 impl PluginHostApiHandler {
@@ -1034,6 +1050,7 @@ impl PluginHostApiHandler {
             user_lifecycle: Arc::new(std::sync::RwLock::new(None)),
             notification_dispatcher: Arc::new(std::sync::RwLock::new(None)),
             runtime_config_reader: Arc::new(std::sync::RwLock::new(None)),
+            hexgate: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -1071,6 +1088,30 @@ impl PluginHostApiHandler {
         if let Ok(mut guard) = self.runtime_config_reader.write() {
             *guard = reader;
         }
+    }
+
+    pub(crate) fn set_hexgate(
+        &self,
+        hexgate: Option<crate::application::hexgate::EmbeddedHexgateHandle>,
+    ) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
+        }
+    }
+
+    fn require_hexgate(
+        &self,
+    ) -> Result<crate::application::hexgate::EmbeddedHexgateHandle, PluginRpcError> {
+        self.hexgate
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                rpc_error(
+                    "HOST_UNAVAILABLE",
+                    "embedded Hexgate runtime is not available on this edition",
+                )
+            })
     }
 
     async fn cached_granted_host_api(&self, plugin_id: &str) -> Arc<[String]> {
@@ -1194,6 +1235,17 @@ impl PluginHostApiHandler {
             HOST_USERS_SET_GROUP_METHOD => self.users_set_group(plugin_id, params).await,
             HOST_NOTIFICATIONS_SEND_METHOD => self.notifications_send(plugin_id, params).await,
             HOST_RUNTIME_PUBLIC_BASE_URL_METHOD => self.runtime_get_public_base_url().await,
+            HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD => self.organizer_get_naming_config().await,
+            HOST_P115_LIST_ACCOUNTS_METHOD => self.p115_list_accounts().await,
+            HOST_P115_GET_ACCOUNT_PROFILE_METHOD => self.p115_get_account_profile(params).await,
+            HOST_P115_CREATE_DIR_METHOD => self.p115_create_dir(params).await,
+            HOST_P115_LIST_SHARE_RECURSIVE_METHOD => self.p115_list_share_recursive(params).await,
+            HOST_P115_SHARE_RECEIVE_METHOD => self.p115_share_receive(params).await,
+            HOST_P115_SHARE_SEND_METHOD => self.p115_share_send(params).await,
+            HOST_P115_LIST_DIR_FILES_METHOD => self.p115_list_dir_files(params).await,
+            HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD => self.p115_resolve_download_url(params).await,
+            HOST_P115_DELETE_FILES_METHOD => self.p115_delete_files(params).await,
+            HOST_P115_CLEAN_RECYCLE_BIN_METHOD => self.p115_clean_recycle_bin(params).await,
             _ => Err(rpc_error(
                 "METHOD_NOT_FOUND",
                 format!("unknown host RPC method: {method}"),
@@ -2414,6 +2466,495 @@ impl PluginHostApiHandler {
         };
         to_result_value(HostRuntimePublicBaseUrlResult { public_base_url })
     }
+
+    async fn organizer_get_naming_config(&self) -> Result<Value, PluginRpcError> {
+        let hexgate = self.require_hexgate()?;
+        let cfg = hexgate.state().config_snapshot();
+        let movie_raw = cfg.organizer.movie_template.trim();
+        let movie_template = if movie_raw.is_empty() {
+            hexgate_server::hexgate_organizer::DEFAULT_MOVIE_TEMPLATE.to_owned()
+        } else {
+            movie_raw.to_owned()
+        };
+        let tv_raw = cfg.organizer.tv_template.trim();
+        let tv_template = if tv_raw.is_empty() {
+            hexgate_server::hexgate_organizer::DEFAULT_TV_TEMPLATE.to_owned()
+        } else {
+            hexgate_server::hexgate_organizer::normalize_default_tv_template(tv_raw).to_owned()
+        };
+        let language = if cfg.organizer.tmdb_language.trim().is_empty() {
+            "zh-CN".to_owned()
+        } else {
+            cfg.organizer.tmdb_language.trim().to_owned()
+        };
+        let region = if cfg.organizer.region.trim().is_empty() {
+            "CN".to_owned()
+        } else {
+            cfg.organizer.region.trim().to_owned()
+        };
+        to_result_value(HostOrganizerNamingConfigResult {
+            available: true,
+            movie_template,
+            tv_template,
+            language,
+            region,
+        })
+    }
+
+    fn resolve_p115_driver(
+        &self,
+        account_name: Option<&str>,
+    ) -> Result<(String, Arc<hexgate_server::hexgate_p115::Driver115>), PluginRpcError> {
+        let clean_name = validate_p115_optional_account_name(account_name)?;
+        let hexgate = self.require_hexgate()?;
+        let pool = &hexgate.state().pool115;
+        pool.resolve_driver_with_name(clean_name.as_deref())
+            .ok_or_else(|| {
+                if clean_name.is_some() {
+                    rpc_error(
+                        "P115_ACCOUNT_NOT_FOUND",
+                        "requested 115 account was not found in host pool",
+                    )
+                } else {
+                    rpc_error(
+                        "P115_ACCOUNT_UNAVAILABLE",
+                        "no configured 115 account is available in host pool",
+                    )
+                }
+            })
+    }
+
+    async fn p115_list_accounts(&self) -> Result<Value, PluginRpcError> {
+        let hexgate = self.require_hexgate()?;
+        let pool = &hexgate.state().pool115;
+        let primary_name = pool.resolve_driver_with_name(None).map(|(name, _)| name);
+        let now_ts = crate::clock::unix_timestamp();
+        let accounts = pool
+            .list_account_summaries()
+            .into_iter()
+            .map(|summary| HostP115AccountSummary {
+                is_primary: primary_name.as_deref() == Some(summary.name.as_str()),
+                name: summary.name,
+                uid_masked: summary.uid_masked.unwrap_or_default(),
+                enabled: summary.enabled && summary.available,
+                is_guest: summary.is_guest,
+                vip_active: summary
+                    .vip_expire_at
+                    .is_some_and(|exp| exp == i64::MAX || exp > now_ts),
+            })
+            .collect();
+        to_result_value(HostP115ListAccountsResult { accounts })
+    }
+
+    async fn p115_get_account_profile(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115GetAccountProfileRequest = parse_params(params)?;
+        let (account_name, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let info = driver
+            .get_account_info()
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        to_result_value(HostP115AccountProfileResult {
+            account_name,
+            user_id: info.user_id,
+            user_name: info.user_name,
+            is_vip: info.is_vip || info.forever,
+            space_total: info.total_size,
+            space_used: info.used_size,
+        })
+    }
+
+    async fn p115_create_dir(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115CreateDirRequest = parse_params(params)?;
+        let parent_cid = validate_p115_numeric_id(&request.parent_cid, "parentCid", true)?;
+        let name = validate_p115_dir_name(&request.name)?;
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let cid = driver
+            .mkdir_paced(&parent_cid, &name)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        to_result_value(HostP115CreateDirResult { cid })
+    }
+
+    async fn p115_list_share_recursive(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ListShareRecursiveRequest = parse_params(params)?;
+        let share_code = validate_p115_share_code(&request.share_code)?;
+        let receive_code = validate_p115_receive_code(&request.receive_code, false)?;
+        let max_depth = usize::try_from(request.max_depth.unwrap_or(4).clamp(1, 8)).unwrap_or(4);
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let (share_title, files) = driver
+            .list_share_files_recursive_with_title(&share_code, &receive_code, max_depth)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        let entries = files
+            .into_iter()
+            .map(|file| HostP115ShareFileEntry {
+                file_id: file.id,
+                rel_dir: rel_dir_from_share_path(&file.path),
+                name: file.name,
+                size: u64::try_from(file.size.max(0)).unwrap_or(0),
+                sha1: file.sha1,
+                is_dir: file.is_dir,
+            })
+            .collect();
+        to_result_value(HostP115ListShareRecursiveResult {
+            share_title,
+            files: entries,
+        })
+    }
+
+    async fn p115_share_receive(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ShareReceiveRequest = parse_params(params)?;
+        let share_code = validate_p115_share_code(&request.share_code)?;
+        let receive_code = validate_p115_receive_code(&request.receive_code, false)?;
+        let dst_dir_id = validate_p115_numeric_id(&request.dst_dir_id, "dstDirId", false)?;
+        let file_ids = validate_p115_file_ids(&request.file_ids, "fileIds")?;
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        driver
+            .receive_share_selective_paced(&share_code, &receive_code, &dst_dir_id, &file_ids)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        to_result_value(HostP115ShareReceiveResult { ok: true })
+    }
+
+    async fn p115_share_send(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ShareSendRequest = parse_params(params)?;
+        let file_ids = validate_p115_file_ids(&request.file_ids, "fileIds")?;
+        let receive_code = match request.receive_code.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_p115_receive_code(raw, true)?),
+            _ => None,
+        };
+        let share_duration_days = match request.share_duration_days {
+            None => None,
+            Some(-1) => Some(-1_i32),
+            Some(days) if (1..=3650).contains(&days) => Some(i32::try_from(days).unwrap_or(7)),
+            Some(_) => {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "shareDurationDays must be -1 (permanent) or between 1 and 3650",
+                ));
+            }
+        };
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let opts = hexgate_server::hexgate_p115::ShareSendOptions {
+            user_id: None,
+            receive_code,
+            share_duration_days,
+        };
+        let info = driver
+            .share_send(&file_ids, Some(&opts))
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        to_result_value(HostP115ShareSendResult {
+            share_code: info.share_code,
+            receive_code: info.receive_code,
+            share_url: info.share_url,
+            share_id: info.share_id,
+        })
+    }
+
+    async fn p115_list_dir_files(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ListDirFilesRequest = parse_params(params)?;
+        let cid = validate_p115_numeric_id(&request.cid, "cid", false)?;
+        let limit = usize::try_from(request.limit.unwrap_or(200).clamp(1, 500)).unwrap_or(200);
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let files = driver
+            .list_flat_files_in_dir(&cid)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        let entries = files
+            .into_iter()
+            .take(limit)
+            .map(|file| HostP115DriveFileEntry {
+                fid: file.id,
+                pick_code: file.pick_code,
+                name: file.name,
+                size: u64::try_from(file.size.max(0)).unwrap_or(0),
+                sha1: file.sha1,
+                updated_at: file.modified_at.map(|dt| dt.timestamp()).unwrap_or(0),
+            })
+            .collect();
+        to_result_value(HostP115ListDirFilesResult { files: entries })
+    }
+
+    async fn p115_resolve_download_url(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ResolveDownloadUrlRequest = parse_params(params)?;
+        let pick_code = validate_p115_pick_code(&request.pick_code)?;
+        let user_agent = validate_p115_user_agent(request.user_agent.as_deref())?;
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let info = driver
+            .resolve_download_paced(&pick_code, &user_agent)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        let url = info.url.trim().to_owned();
+        if !super::validate_strm_resolver_url(&url) {
+            return Err(rpc_error(
+                "P115_UPSTREAM_ERROR",
+                "115 download endpoint returned an invalid URL",
+            ));
+        }
+        to_result_value(HostP115ResolveDownloadUrlResult { url })
+    }
+
+    async fn p115_delete_files(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115DeleteFilesRequest = parse_params(params)?;
+        let file_ids = validate_p115_file_ids(&request.file_ids, "fileIds")?;
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        driver
+            .delete_files_paced(&file_ids)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        to_result_value(HostP115DeleteFilesResult {
+            ok: true,
+            deleted_count: file_ids.len(),
+        })
+    }
+
+    async fn p115_clean_recycle_bin(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115CleanRecycleBinRequest = parse_params(params)?;
+        let password = match request.password.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+                    return Err(rpc_error(
+                        "INVALID_PARAMS",
+                        "password must be at most 64 non-control characters",
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => String::new(),
+        };
+        let explicit_rids = match request.rids {
+            Some(ids) if !ids.is_empty() => {
+                if ids.len() > 200 {
+                    return Err(rpc_error(
+                        "INVALID_PARAMS",
+                        "rids must contain at most 200 entries",
+                    ));
+                }
+                let mut clean = Vec::with_capacity(ids.len());
+                for id in ids {
+                    clean.push(validate_p115_rid(&id)?);
+                }
+                Some(clean)
+            }
+            _ => None,
+        };
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let target_rids = match explicit_rids {
+            Some(ids) => ids,
+            None => driver
+                .rb_list(0, 200)
+                .await
+                .map_err(map_hexgate_p115_error)?
+                .into_iter()
+                .map(|item| item.file_id)
+                .filter(|id| !id.trim().is_empty())
+                .take(200)
+                .collect(),
+        };
+        if target_rids.is_empty() {
+            return to_result_value(HostP115CleanRecycleBinResult {
+                ok: true,
+                cleaned_count: 0,
+            });
+        }
+        driver
+            .rb_clean(&password, &target_rids)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        to_result_value(HostP115CleanRecycleBinResult {
+            ok: true,
+            cleaned_count: target_rids.len(),
+        })
+    }
+}
+
+fn map_hexgate_p115_error(error: hexgate_core::HexError) -> PluginRpcError {
+    match error {
+        hexgate_core::HexError::Auth(_) => rpc_error(
+            "P115_AUTH_ERROR",
+            "115 account authentication failed or cookie expired",
+        ),
+        hexgate_core::HexError::RateLimited(_)
+        | hexgate_core::HexError::RiskBlocked(_)
+        | hexgate_core::HexError::RateLimitCooldown { .. }
+        | hexgate_core::HexError::DailyBudgetExceeded { .. } => {
+            rpc_error("P115_RISK_LIMITED", error.to_string())
+        }
+        hexgate_core::HexError::NotFound(_) => rpc_error("P115_NOT_FOUND", error.to_string()),
+        hexgate_core::HexError::InvalidInput(_) => rpc_error("INVALID_PARAMS", error.to_string()),
+        other => rpc_error("P115_UPSTREAM_ERROR", other.to_string()),
+    }
+}
+
+fn rel_dir_from_share_path(path: &str) -> String {
+    let trimmed = path.trim().trim_start_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((dir, _)) => dir.to_owned(),
+        None => String::new(),
+    }
+}
+
+fn validate_p115_optional_account_name(
+    raw: Option<&str>,
+) -> Result<Option<String>, PluginRpcError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "accountName must be at most 128 non-control characters",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_p115_numeric_id(
+    raw: &str,
+    field: &str,
+    allow_zero: bool,
+) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!("{field} must be a 1-64 digit numeric 115 ID"),
+        ));
+    }
+    if !allow_zero && trimmed == "0" {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!("{field} must not target root directory '0'"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_p115_file_ids(ids: &[String], field: &str) -> Result<Vec<String>, PluginRpcError> {
+    if ids.is_empty() || ids.len() > 200 {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!("{field} must contain between 1 and 200 numeric file IDs"),
+        ));
+    }
+    let mut clean = Vec::with_capacity(ids.len());
+    for id in ids {
+        clean.push(validate_p115_numeric_id(id, field, false)?);
+    }
+    Ok(clean)
+}
+
+fn validate_p115_share_code(raw: &str) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "shareCode must be 1-64 ASCII alphanumeric characters",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_p115_receive_code(raw: &str, strict_len_4: bool) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let valid_len = if strict_len_4 {
+        trimmed.len() == 4
+    } else {
+        trimmed.len() <= 16
+    };
+    if !valid_len || !trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            if strict_len_4 {
+                "receiveCode must be 4 ASCII alphanumeric characters"
+            } else {
+                "receiveCode must be at most 16 ASCII alphanumeric characters"
+            },
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_p115_dir_name(raw: &str) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 128
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "name must be a safe 1-128 character directory name",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_p115_pick_code(raw: &str) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "pickCode must be 1-64 ASCII alphanumeric characters",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_p115_user_agent(raw: Option<&str>) -> Result<String, PluginRpcError> {
+    let Some(raw) = raw else {
+        return Ok("Mozilla/5.0".to_owned());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("Mozilla/5.0".to_owned());
+    }
+    if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "userAgent must be at most 512 non-control bytes",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_p115_rid(raw: &str) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "rids must contain valid 1-64 character recycle bin IDs",
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn validate_host_identifier(
@@ -3752,6 +4293,129 @@ mod strm_and_metadata_host_api_tests {
             url_res.public_base_url.as_deref(),
             Some("https://media.example.com")
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adr060_organizer_naming_and_p115_proxy_enforce_permissions_and_guardrails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::plugin_protocol::{
+            HOST_API_ORGANIZER_NAMING_READ, HOST_API_P115_PROXY,
+        };
+
+        // 1. Missing permission must fail closed with HOST_PERMISSION_DENIED.
+        let denied_plugin = "org.example.p115.denied";
+        let (_tmp1, _, _, denied_handler, _, _) =
+            setup_host_api_fixture(denied_plugin, &[HOST_API_ORGANIZER_NAMING_READ], &[]).await?;
+        let err = denied_handler
+            .dispatch(
+                denied_plugin,
+                HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD,
+                json!({}),
+            )
+            .await
+            .expect_err("unapproved organizer.naming.read must be rejected");
+        assert_eq!(err.code, HOST_PERMISSION_DENIED_CODE);
+
+        let p115_err = denied_handler
+            .dispatch(denied_plugin, HOST_P115_LIST_ACCOUNTS_METHOD, json!({}))
+            .await
+            .expect_err("undeclared p115.proxy must be rejected");
+        assert_eq!(p115_err.code, HOST_PERMISSION_DENIED_CODE);
+
+        // 2. Approved plugin on pure Lux (no embedded Hexgate) gets HOST_UNAVAILABLE,
+        //    while dangerous parameters fail validation before touching upstream.
+        let plugin_id = "org.example.p115.void";
+        let (_tmp2, _, _, handler, _, _) = setup_host_api_fixture(
+            plugin_id,
+            &[HOST_API_ORGANIZER_NAMING_READ, HOST_API_P115_PROXY],
+            &[HOST_API_ORGANIZER_NAMING_READ, HOST_API_P115_PROXY],
+        )
+        .await?;
+
+        let unavailable_naming = handler
+            .dispatch(
+                plugin_id,
+                HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD,
+                json!({}),
+            )
+            .await
+            .expect_err("pure Lux without Hexgate should return HOST_UNAVAILABLE");
+        assert_eq!(unavailable_naming.code, "HOST_UNAVAILABLE");
+
+        let unavailable_accounts = handler
+            .dispatch(plugin_id, HOST_P115_LIST_ACCOUNTS_METHOD, json!({}))
+            .await
+            .expect_err("pure Lux without Hexgate should return HOST_UNAVAILABLE");
+        assert_eq!(unavailable_accounts.code, "HOST_UNAVAILABLE");
+
+        // Root directory '0' must be rejected for receive, listDirFiles, and deleteFiles.
+        let root_receive = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_SHARE_RECEIVE_METHOD,
+                json!({
+                    "shareCode": "sw123",
+                    "receiveCode": "abcd",
+                    "dstDirId": "0",
+                    "fileIds": ["12345"]
+                }),
+            )
+            .await
+            .expect_err("dstDirId=0 must be rejected");
+        assert_eq!(root_receive.code, "INVALID_PARAMS");
+
+        let root_list = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_LIST_DIR_FILES_METHOD,
+                json!({ "cid": "0", "limit": 50 }),
+            )
+            .await
+            .expect_err("cid=0 must be rejected");
+        assert_eq!(root_list.code, "INVALID_PARAMS");
+
+        let root_delete = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_DELETE_FILES_METHOD,
+                json!({ "fileIds": ["0"] }),
+            )
+            .await
+            .expect_err("deleting cid 0 must be rejected");
+        assert_eq!(root_delete.code, "INVALID_PARAMS");
+
+        let bad_receive_code = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_SHARE_SEND_METHOD,
+                json!({ "fileIds": ["12345"], "receiveCode": "abc" }),
+            )
+            .await
+            .expect_err("3-char shareSend receiveCode must be rejected");
+        assert_eq!(bad_receive_code.code, "INVALID_PARAMS");
+
+        let bad_duration = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_SHARE_SEND_METHOD,
+                json!({ "fileIds": ["12345"], "shareDurationDays": 0 }),
+            )
+            .await
+            .expect_err("shareDurationDays=0 must be rejected");
+        assert_eq!(bad_duration.code, "INVALID_PARAMS");
+
+        let oversized_ids: Vec<String> = (1..=201).map(|i| i.to_string()).collect();
+        let oversized_delete = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_DELETE_FILES_METHOD,
+                json!({ "fileIds": oversized_ids }),
+            )
+            .await
+            .expect_err("more than 200 fileIds must be rejected");
+        assert_eq!(oversized_delete.code, "INVALID_PARAMS");
 
         Ok(())
     }

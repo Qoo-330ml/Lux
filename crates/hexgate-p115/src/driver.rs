@@ -19,8 +19,8 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::crypto::digest;
-use crate::oss::{CALLBACK_203_RETRY_DELAYS, OSS_MULTIPART_THRESHOLD, OssUploader};
 use crate::debug::{Debug115Event, is_debug_115_enabled, record_debug_115_event};
+use crate::oss::{CALLBACK_203_RETRY_DELAYS, OSS_MULTIPART_THRESHOLD, OssUploader};
 use crate::sdk::{
     AccountInfo, CookieFailureHook, DownFolderItem, MAX_DIR_PAGE_LIMIT, OfflineTaskListResponse,
     Pan115Client, RecycleBinItem, ShareSendInfo, ShareSendOptions, UploadInitResult, UserInfo,
@@ -212,9 +212,7 @@ pub fn is_115_network_timeout(err: &HexError) -> bool {
         return false;
     }
     let lower = err.to_string().to_ascii_lowercase();
-    lower.contains("timeout")
-        || lower.contains("timed out")
-        || lower.contains("deadline elapsed")
+    lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline elapsed")
 }
 
 type ShareSnapCacheEntry = (std::result::Result<Vec<VfsFile>, String>, Instant);
@@ -437,7 +435,9 @@ impl Driver115 {
         self.pace_and_charge(priority).await?;
         self.handle_upstream_error(
             self.client
-                .rapid_upload_init_single(file_size, file_name, dir_id, sha1_hex, sign_key, sign_val)
+                .rapid_upload_init_single(
+                    file_size, file_name, dir_id, sha1_hex, sign_key, sign_val,
+                )
                 .await,
         )
     }
@@ -706,6 +706,39 @@ impl Driver115 {
         self.handle_upstream_error(self.client.share_send(file_ids, opts).await)
     }
 
+    pub async fn mkdir_paced(&self, parent_id: &str, name: &str) -> Result<String> {
+        <Self as StorageDriver>::mkdir(self, parent_id, name).await
+    }
+
+    pub async fn delete_files_paced(&self, file_ids: &[String]) -> Result<()> {
+        <Self as StorageDriver>::delete_files(self, file_ids).await
+    }
+
+    pub async fn receive_share_selective_paced(
+        &self,
+        share_code: &str,
+        receive_code: &str,
+        target_dir_id: &str,
+        file_ids: &[String],
+    ) -> Result<()> {
+        <Self as StorageDriver>::receive_share_selective(
+            self,
+            share_code,
+            receive_code,
+            target_dir_id,
+            Some(file_ids),
+        )
+        .await
+    }
+
+    pub async fn resolve_download_paced(
+        &self,
+        pick_code: &str,
+        user_agent: &str,
+    ) -> Result<DownloadInfo> {
+        <Self as StorageDriver>::resolve_download(self, pick_code, user_agent).await
+    }
+
     /// Recursively browse a 115 share link with depth, directory-visit, and page-count guards,
     /// pacing and budgeting every page through the Wave 5 per-UID limiter, and returning
     /// `(share_title, files)`.
@@ -891,7 +924,8 @@ impl Driver115 {
         self.pace_and_charge(RequestPriority::Foreground).await?;
         let info = self.handle_upstream_error(self.client.get_user().await)?;
         *self.latest_vip_expire_at.lock() = info.effective_vip_expire_at();
-        *self.user_info_cache.lock() = Some((info.clone(), Instant::now() + ACCOUNT_INFO_CACHE_TTL));
+        *self.user_info_cache.lock() =
+            Some((info.clone(), Instant::now() + ACCOUNT_INFO_CACHE_TTL));
         Ok(info)
     }
 
@@ -936,7 +970,13 @@ impl Driver115 {
         self.pace_and_charge(RequestPriority::Foreground).await?;
         let (items, total, _) = self.handle_upstream_error(
             self.client
-                .list_page_raw(dir_id, offset, limit.clamp(1, MAX_DIR_PAGE_LIMIT), true, None)
+                .list_page_raw(
+                    dir_id,
+                    offset,
+                    limit.clamp(1, MAX_DIR_PAGE_LIMIT),
+                    true,
+                    None,
+                )
                 .await,
         )?;
         Ok((items, total))
@@ -958,7 +998,9 @@ impl Driver115 {
             Some((p, n)) => (format!("/{p}"), n),
             None => ("/".to_owned(), trimmed),
         };
-        let parent_dir = self.get_dir_by_path_with_priority(&parent, priority).await?;
+        let parent_dir = self
+            .get_dir_by_path_with_priority(&parent, priority)
+            .await?;
         if let Some(mut found) = self
             .search_file_in_dir_with_priority(&parent_dir.id, name, priority)
             .await?
@@ -1017,7 +1059,14 @@ impl Driver115 {
         }
         match self.get_dir_by_path(&norm).await {
             Ok(file) => return Ok(file.id),
-            Err(e) if e.is_rate_limited_or_risk() || e.is_auth() || matches!(e, HexError::RateLimitCooldown { .. } | HexError::DailyBudgetExceeded { .. }) => {
+            Err(e)
+                if e.is_rate_limited_or_risk()
+                    || e.is_auth()
+                    || matches!(
+                        e,
+                        HexError::RateLimitCooldown { .. } | HexError::DailyBudgetExceeded { .. }
+                    ) =>
+            {
                 return Err(e);
             }
             Err(_) => {}
@@ -1026,7 +1075,11 @@ impl Driver115 {
         let mut current_path = String::from("/");
         let mut current_id = String::from("0");
         let mut parent_just_created = false;
-        for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+        for seg in norm
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+        {
             let next_path = join_cloud_path(&current_path, seg);
             if let Some(cached) = self.get_cached_dir_id(&next_path) {
                 current_id = cached;
@@ -1152,11 +1205,16 @@ impl Driver115 {
     }
 
     pub async fn resolve_dir_pickcode(&self, dir_id: &str) -> Result<String> {
-        self.resolve_dir_pickcode_inner(dir_id).await.map(|(pc, _)| pc)
+        self.resolve_dir_pickcode_inner(dir_id)
+            .await
+            .map(|(pc, _)| pc)
     }
 
     /// Pull all pages of `proapi/downfolders`, pacing & budgeting EVERY page individually.
-    async fn download_dir_folders_paced(&self, root_pick_code: &str) -> Result<Vec<DownFolderItem>> {
+    async fn download_dir_folders_paced(
+        &self,
+        root_pick_code: &str,
+    ) -> Result<Vec<DownFolderItem>> {
         let mut all = Vec::new();
         let mut page = 1usize;
         loop {
@@ -1321,7 +1379,9 @@ impl StorageDriver for Driver115 {
             if dir_pickcode.is_empty() {
                 return Err(HexError::Upstream {
                     code: -1,
-                    message: format!("115 directory {dir_id} returned empty pick_code for downfolders"),
+                    message: format!(
+                        "115 directory {dir_id} returned empty pick_code for downfolders"
+                    ),
                 });
             }
             match self.download_dir_folders_paced(&dir_pickcode).await {
@@ -1408,13 +1468,18 @@ impl StorageDriver for Driver115 {
             },
             || async {
                 self.pace_and_charge(priority).await?;
-                self.handle_upstream_error(self.client.download_with_ua(pick_code, user_agent).await)
+                self.handle_upstream_error(
+                    self.client.download_with_ua(pick_code, user_agent).await,
+                )
             },
         )
         .await;
         if is_debug_115_enabled() {
             let (ok, detail) = match &res {
-                Ok(info) => (true, format!("file={} size={}", info.file_name, info.file_size)),
+                Ok(info) => (
+                    true,
+                    format!("file={} size={}", info.file_name, info.file_size),
+                ),
                 Err(e) => (false, e.to_string()),
             };
             record_debug_115_event(Debug115Event::new(
@@ -1485,7 +1550,11 @@ impl StorageDriver for Driver115 {
         receive_code: &str,
         cid: &str,
     ) -> Result<Vec<VfsFile>> {
-        let req_cid = if cid.trim().is_empty() { "0" } else { cid.trim() };
+        let req_cid = if cid.trim().is_empty() {
+            "0"
+        } else {
+            cid.trim()
+        };
         let cache_key = format!("{}|{}|{}", share_code.trim(), receive_code.trim(), req_cid);
         let now = Instant::now();
         if let Some(entry) = self.share_snap_cache.get(&cache_key) {
@@ -1506,7 +1575,13 @@ impl StorageDriver for Driver115 {
             self.pace_and_charge(RequestPriority::Background).await?;
             match self.handle_upstream_error(
                 self.client
-                    .share_snap(share_code, receive_code, active_cid, offset, SHARE_SNAP_PAGE_LIMIT)
+                    .share_snap(
+                        share_code,
+                        receive_code,
+                        active_cid,
+                        offset,
+                        SHARE_SNAP_PAGE_LIMIT,
+                    )
                     .await,
             ) {
                 Ok(mut items) => {
@@ -1713,7 +1788,8 @@ impl StorageDriver for Driver115 {
             self.pace_and_charge(RequestPriority::Background).await?;
         }
         let resolved_ep = self.handle_upstream_error(self.client.resolve_oss_endpoint().await)?;
-        let uploader = OssUploader::new(self.client.oss_http_client().clone(), &resolved_ep.endpoint);
+        let uploader =
+            OssUploader::new(self.client.oss_http_client().clone(), &resolved_ep.endpoint);
 
         let verify_driver = self.clone();
         let verify_dir_id = remote_dir_id.to_owned();
@@ -1829,7 +1905,10 @@ mod tests {
         let map = Driver115::build_dir_path_map("1", "/媒体库", &folders);
         assert_eq!(map.get("1").map(String::as_str), Some("/媒体库"));
         assert_eq!(map.get("10").map(String::as_str), Some("/媒体库/Movies"));
-        assert_eq!(map.get("30").map(String::as_str), Some("/媒体库/Movies/2025/Sci-Fi"));
+        assert_eq!(
+            map.get("30").map(String::as_str),
+            Some("/媒体库/Movies/2025/Sci-Fi")
+        );
     }
 
     fn ok_download(url: &str) -> DownloadInfo {
@@ -2042,7 +2121,10 @@ mod tests {
         let off = drv.offline_list(1).await.unwrap();
         assert_eq!(off.quota_total, 100);
         assert_eq!(off.quota_remain, 99);
-        let share_files = drv.list_share_files_recursive("sc1", "pw1", 2).await.unwrap();
+        let share_files = drv
+            .list_share_files_recursive("sc1", "pw1", 2)
+            .await
+            .unwrap();
         assert_eq!(share_files.len(), 1);
         assert_eq!(share_files[0].path, "/ep1.mkv");
 

@@ -48,9 +48,9 @@ pub use oss::{
 };
 pub use pool::{
     DirectCacheEntry, DisabledAccountEvent, LAST_ISSUED_PROTECTION_TTL, PlaybackRouteContext,
-    PlaybackRouteDecision, PlaybackRoutePlan, Pool115, PoolCacheStats, PoolConfig, PoolEntryConfig,
-    PoolGuestCleanupTarget, SWR_WINDOW_RATIO_PCT, account_binding_fingerprint,
-    cookie_binding_fingerprint, direct_cache_key, is_within_swr_window,
+    PlaybackRouteDecision, PlaybackRoutePlan, Pool115, PoolAccountSummary, PoolCacheStats,
+    PoolConfig, PoolEntryConfig, PoolGuestCleanupTarget, SWR_WINDOW_RATIO_PCT,
+    account_binding_fingerprint, cookie_binding_fingerprint, direct_cache_key, is_within_swr_window,
     open115_binding_fingerprint, strip_115_terminal_suffix,
 };
 pub use sdk::{

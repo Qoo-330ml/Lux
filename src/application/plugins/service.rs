@@ -551,8 +551,9 @@ impl PluginService {
         hexgate: Option<crate::application::hexgate::EmbeddedHexgateHandle>,
     ) {
         if let Ok(mut guard) = self.hexgate.write() {
-            *guard = hexgate;
+            *guard = hexgate.clone();
         }
+        self.host_api_handler.set_hexgate(hexgate);
     }
 
     pub(crate) fn hexgate(&self) -> Option<crate::application::hexgate::EmbeddedHexgateHandle> {

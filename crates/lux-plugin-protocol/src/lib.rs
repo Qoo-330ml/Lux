@@ -91,7 +91,9 @@ pub const HOST_API_USERS_READ: &str = "users.read";
 pub const HOST_API_USERS_LIFECYCLE: &str = "users.lifecycle";
 pub const HOST_API_NOTIFICATIONS_SEND: &str = "notifications.send";
 pub const HOST_API_RUNTIME_PUBLIC_URL: &str = "runtime.public_url";
-pub const ALL_HOST_API_PERMISSIONS: [&str; 15] = [
+pub const HOST_API_ORGANIZER_NAMING_READ: &str = "organizer.naming.read";
+pub const HOST_API_P115_PROXY: &str = "p115.proxy";
+pub const ALL_HOST_API_PERMISSIONS: [&str; 17] = [
     HOST_API_KV_SELF,
     HOST_API_CATALOG_READ,
     HOST_API_PLAYBACK_READ,
@@ -107,6 +109,8 @@ pub const ALL_HOST_API_PERMISSIONS: [&str; 15] = [
     HOST_API_USERS_LIFECYCLE,
     HOST_API_NOTIFICATIONS_SEND,
     HOST_API_RUNTIME_PUBLIC_URL,
+    HOST_API_ORGANIZER_NAMING_READ,
+    HOST_API_P115_PROXY,
 ];
 pub const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_PLUGIN_STRM_CONTENT_BYTES: usize = 8 * 1024;
@@ -179,6 +183,17 @@ pub const HOST_USERS_SET_BAN_STATE_METHOD: &str = "host.users.setBanState";
 pub const HOST_USERS_SET_GROUP_METHOD: &str = "host.users.setGroup";
 pub const HOST_NOTIFICATIONS_SEND_METHOD: &str = "host.notifications.send";
 pub const HOST_RUNTIME_PUBLIC_BASE_URL_METHOD: &str = "host.runtime.getPublicBaseUrl";
+pub const HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD: &str = "host.organizer.getNamingConfig";
+pub const HOST_P115_LIST_ACCOUNTS_METHOD: &str = "host.p115.listAccounts";
+pub const HOST_P115_GET_ACCOUNT_PROFILE_METHOD: &str = "host.p115.getAccountProfile";
+pub const HOST_P115_CREATE_DIR_METHOD: &str = "host.p115.createDir";
+pub const HOST_P115_LIST_SHARE_RECURSIVE_METHOD: &str = "host.p115.listShareRecursive";
+pub const HOST_P115_SHARE_RECEIVE_METHOD: &str = "host.p115.shareReceive";
+pub const HOST_P115_SHARE_SEND_METHOD: &str = "host.p115.shareSend";
+pub const HOST_P115_LIST_DIR_FILES_METHOD: &str = "host.p115.listDirFiles";
+pub const HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD: &str = "host.p115.resolveDownloadUrl";
+pub const HOST_P115_DELETE_FILES_METHOD: &str = "host.p115.deleteFiles";
+pub const HOST_P115_CLEAN_RECYCLE_BIN_METHOD: &str = "host.p115.cleanRecycleBin";
 pub const QUOTA_RESERVE_METHOD: &str = "quota.reserve";
 pub const QUOTA_COMMIT_METHOD: &str = "quota.commit";
 pub const QUOTA_REFUND_METHOD: &str = "quota.refund";
@@ -1527,6 +1542,17 @@ pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
         | HOST_USERS_SET_GROUP_METHOD => Some(HOST_API_USERS_LIFECYCLE),
         HOST_NOTIFICATIONS_SEND_METHOD => Some(HOST_API_NOTIFICATIONS_SEND),
         HOST_RUNTIME_PUBLIC_BASE_URL_METHOD => Some(HOST_API_RUNTIME_PUBLIC_URL),
+        HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD => Some(HOST_API_ORGANIZER_NAMING_READ),
+        HOST_P115_LIST_ACCOUNTS_METHOD
+        | HOST_P115_GET_ACCOUNT_PROFILE_METHOD
+        | HOST_P115_CREATE_DIR_METHOD
+        | HOST_P115_LIST_SHARE_RECURSIVE_METHOD
+        | HOST_P115_SHARE_RECEIVE_METHOD
+        | HOST_P115_SHARE_SEND_METHOD
+        | HOST_P115_LIST_DIR_FILES_METHOD
+        | HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD
+        | HOST_P115_DELETE_FILES_METHOD
+        | HOST_P115_CLEAN_RECYCLE_BIN_METHOD => Some(HOST_API_P115_PROXY),
         _ => None,
     }
 }
@@ -3160,6 +3186,215 @@ pub struct HostNotificationsSendResult {
 pub struct HostRuntimePublicBaseUrlResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_base_url: Option<String>,
+}
+
+/// Host RPC DTOs for `organizer.naming.read` and `p115.proxy` (ADR-060).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostOrganizerNamingConfigResult {
+    pub available: bool,
+    pub movie_template: String,
+    pub tv_template: String,
+    pub language: String,
+    pub region: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115AccountSummary {
+    pub name: String,
+    pub uid_masked: String,
+    pub enabled: bool,
+    pub is_primary: bool,
+    pub is_guest: bool,
+    pub vip_active: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListAccountsResult {
+    #[serde(default)]
+    pub accounts: Vec<HostP115AccountSummary>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115GetAccountProfileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115AccountProfileResult {
+    pub account_name: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub is_vip: bool,
+    pub space_total: u64,
+    pub space_used: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115CreateDirRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub parent_cid: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115CreateDirResult {
+    pub cid: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ListShareRecursiveRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub share_code: String,
+    #[serde(default)]
+    pub receive_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ShareFileEntry {
+    pub file_id: String,
+    pub name: String,
+    pub rel_dir: String,
+    pub size: u64,
+    pub sha1: String,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListShareRecursiveResult {
+    pub share_title: String,
+    #[serde(default)]
+    pub files: Vec<HostP115ShareFileEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ShareReceiveRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub share_code: String,
+    #[serde(default)]
+    pub receive_code: String,
+    pub dst_dir_id: String,
+    pub file_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ShareReceiveResult {
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ShareSendRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub file_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_duration_days: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ShareSendResult {
+    pub share_code: String,
+    pub receive_code: String,
+    pub share_url: String,
+    pub share_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ListDirFilesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115DriveFileEntry {
+    pub fid: String,
+    pub pick_code: String,
+    pub name: String,
+    pub size: u64,
+    pub sha1: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirFilesResult {
+    #[serde(default)]
+    pub files: Vec<HostP115DriveFileEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ResolveDownloadUrlRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub pick_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ResolveDownloadUrlResult {
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115DeleteFilesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub file_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115DeleteFilesResult {
+    pub ok: bool,
+    pub deleted_count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115CleanRecycleBinRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rids: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115CleanRecycleBinResult {
+    pub ok: bool,
+    pub cleaned_count: usize,
 }
 
 /// Host -> plugin RPC requests/results for `capabilities: ["quota.charge_hook"]` (ADR-059).
@@ -5203,5 +5438,84 @@ mod tests {
         }))
         .expect("quota reserve request should deserialize");
         assert_eq!(quota_req.quantity, 1);
+    }
+
+    #[test]
+    fn adr060_organizer_naming_and_p115_proxy_permissions_and_dtos_validate() {
+        use crate::{
+            HOST_API_ORGANIZER_NAMING_READ, HOST_API_P115_PROXY,
+            HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD, HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
+            HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
+            HOST_P115_GET_ACCOUNT_PROFILE_METHOD, HOST_P115_LIST_ACCOUNTS_METHOD,
+            HOST_P115_LIST_DIR_FILES_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
+            HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD, HOST_P115_SHARE_RECEIVE_METHOD,
+            HOST_P115_SHARE_SEND_METHOD, HostP115ShareSendRequest, required_host_api_permission,
+        };
+
+        assert_eq!(
+            required_host_api_permission(HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD),
+            Some(HOST_API_ORGANIZER_NAMING_READ)
+        );
+        for method in [
+            HOST_P115_LIST_ACCOUNTS_METHOD,
+            HOST_P115_GET_ACCOUNT_PROFILE_METHOD,
+            HOST_P115_CREATE_DIR_METHOD,
+            HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
+            HOST_P115_SHARE_RECEIVE_METHOD,
+            HOST_P115_SHARE_SEND_METHOD,
+            HOST_P115_LIST_DIR_FILES_METHOD,
+            HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD,
+            HOST_P115_DELETE_FILES_METHOD,
+            HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
+        ] {
+            assert_eq!(
+                required_host_api_permission(method),
+                Some(HOST_API_P115_PROXY)
+            );
+        }
+
+        let manifest = PluginManifest::from_value(json!({
+            "formatVersion": 1,
+            "id": "org.lux.p115-void",
+            "name": "115 虚空库工作台",
+            "version": "0.2.0",
+            "apiVersion": 3,
+            "runtime": { "kind": "process", "transport": "uds-http", "entrypoint": "bin/plugin" },
+            "type": "general",
+            "category": "INTEGRATION",
+            "compatibleEditions": ["lux", "lux-hexgate"],
+            "capabilities": ["strm.resolve", "ui.panel"],
+            "permissions": {
+                "hostApi": [
+                    "catalog.read",
+                    "metadata.read",
+                    "strm.write",
+                    "organizer.naming.read",
+                    "p115.proxy"
+                ]
+            }
+        }))
+        .expect("ADR-060 manifest with organizer.naming.read and p115.proxy should validate");
+        assert!(
+            manifest
+                .permissions
+                .host_api
+                .contains(&HOST_API_ORGANIZER_NAMING_READ.to_owned())
+        );
+        assert!(
+            manifest
+                .permissions
+                .host_api
+                .contains(&HOST_API_P115_PROXY.to_owned())
+        );
+
+        let send_req: HostP115ShareSendRequest = serde_json::from_value(json!({
+            "accountName": "main",
+            "fileIds": ["1001", "1002"],
+            "shareDurationDays": -1
+        }))
+        .expect("shareSend request should deserialize");
+        assert_eq!(send_req.file_ids.len(), 2);
+        assert_eq!(send_req.share_duration_days, Some(-1));
     }
 }
