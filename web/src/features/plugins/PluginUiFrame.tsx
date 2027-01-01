@@ -1,6 +1,6 @@
 import "./plugin-mounts.css";
 import { ExternalLink, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { LuxButton } from "../../components/ui";
 import type { PluginUiMountView } from "../../lib/api/types";
 import { resolvePluginMountIcon } from "./plugin-mount-icons";
@@ -32,6 +32,7 @@ export function PluginUiFrame({
   const [reloadNonce, setReloadNonce] = useState(0);
   const frameUrl = buildPluginMountFrameUrl(mount, { subPath, query, extraSearch });
   const Icon = resolvePluginMountIcon(mount.icon);
+  const { frameRef, frameHeight, handleFrameLoad } = usePluginFrameAutoHeight(`${frameUrl}:${reloadNonce}`);
 
   if (!frameUrl) {
     return (
@@ -82,14 +83,73 @@ export function PluginUiFrame({
           </div>
         </header>
       ) : null}
-      <div className={compact ? "lux-plugin-mount-frame-wrap is-compact" : "lux-plugin-mount-frame-wrap"}>
+      <div
+        className={[
+          "lux-plugin-mount-frame-wrap",
+          compact ? "is-compact" : "",
+          frameHeight !== null ? "is-auto-height" : "",
+        ].filter(Boolean).join(" ")}
+      >
         <iframe
           key={`${frameUrl}:${reloadNonce}`}
+          ref={frameRef}
           className="lux-plugin-mount-frame"
           title={mount.label}
           src={frameUrl}
+          data-lux-autosize="true"
+          style={frameHeight !== null ? { height: `${frameHeight}px` } : undefined}
+          onLoad={handleFrameLoad}
         />
       </div>
     </section>
   );
+}
+
+/**
+ * Sizes a same-origin plugin frame to its document height when the plugin page opted in through
+ * the Lux Plugin UI Kit (`<html data-lux-autosize="true">`), so plugin surfaces scroll with the
+ * console instead of inside a nested viewport. Other pages keep the fixed-height frame.
+ */
+function usePluginFrameAutoHeight(frameKey: string) {
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const [frameHeight, setFrameHeight] = useState<number | null>(null);
+
+  const disconnect = useCallback(() => {
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    setFrameHeight(null);
+    return disconnect;
+  }, [frameKey, disconnect]);
+
+  const handleFrameLoad = useCallback(() => {
+    disconnect();
+    let doc: Document | null = null;
+    try {
+      doc = frameRef.current?.contentDocument ?? null;
+    } catch {
+      doc = null;
+    }
+    const body = doc?.body;
+    if (!doc || !body || doc.documentElement.dataset.luxAutosize !== "true") {
+      setFrameHeight(null);
+      return;
+    }
+    const measure = () => {
+      const next = Math.ceil(body.getBoundingClientRect().height);
+      if (next > 0) setFrameHeight((current) => (current === next ? current : next));
+    };
+    measure();
+    const FrameResizeObserver = doc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
+    if (typeof FrameResizeObserver === "function") {
+      const observer = new FrameResizeObserver(measure);
+      observer.observe(body);
+      observerRef.current = observer;
+    }
+  }, [disconnect]);
+
+  return { frameRef, frameHeight, handleFrameLoad };
 }

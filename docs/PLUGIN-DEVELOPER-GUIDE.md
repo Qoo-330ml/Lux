@@ -388,6 +388,37 @@ Content-Type: application/json
 - **安全清洗**：宿主剥离所有宿主 `Cookie`、`Authorization`、`X-Emby-Token`、`X-Api-Key` 与 hop-by-hop 头；响应强制附加 `X-Frame-Options: SAMEORIGIN`、`Content-Security-Policy: frame-ancestors 'self'`、`X-Content-Type-Options: nosniff`，禁止透传 `Set-Cookie`。
 - **体积上限**：UI 代理请求体 ≤ **4 MiB**，响应体 ≤ **16 MiB**。
 
+#### 7.4.1 Lux 插件 UI 套件 v1（统一视觉与主题）
+
+插件页面应使用宿主提供的公共样式与主题桥，让界面和 Lux 控制台保持同一套 Apple Podcasts × Apple 系统设置风格，并自动跟随用户的深色/浅色主题和强调色：
+
+```html
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <link rel="stylesheet" href="/api/v1/public/plugins/ui-kit/v1.css">
+  <script src="/api/v1/public/plugins/ui-kit/v1.js"></script>
+</head>
+<body>
+  <main class="lux-kit-page">
+    <section class="lux-kit-section">
+      <h2 class="lux-kit-section-title">通用</h2>
+      <div class="lux-kit-group">
+        <div class="lux-kit-row">
+          <div class="lux-kit-row-main"><span class="lux-kit-row-label">状态</span></div>
+          <span class="lux-kit-badge is-success">运行中</span>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+```
+
+- **公开、免登录、版本化**：`GET /api/v1/public/plugins/ui-kit/v1.css` / `v1.js`，`Cache-Control: public, max-age=3600`，`nosniff`，不包含任何用户数据。`v1` 表示类名与全局 API 的兼容承诺，视觉细节会随 Lux 升级同步演进。
+- **令牌单一来源**：`v1.css` 开头原样嵌入 Lux 前端令牌 `web/src/styles/01-tokens.css`（`--lux-*`：深色默认、`html[data-lux-theme="light"]`、`html[data-lux-accent=silver|podcast|berry|ocean|amber|mint]`），后接组件层 `assets/plugin-ui-kit/lux-ui-kit.css`。插件自定义样式只允许使用 `var(--lux-*)`，不得硬编码配色。
+- **组件类**（全部以 `lux-kit-` 开头，元素基础样式用 `:where()` 包裹，插件样式总能覆盖）：页面 `lux-kit-page`(`is-narrow`)、标题 `lux-kit-header` / `lux-kit-large-title` / `lux-kit-subtitle`、分组 `lux-kit-section` + `lux-kit-group` + `lux-kit-row`、卡片 `lux-kit-card`、统计 `lux-kit-stats` / `lux-kit-stat`、按钮 `lux-kit-button`(`is-primary|is-accent|is-tinted|is-danger|is-plain|is-compact|is-large|is-block`)、分段 `lux-kit-segmented`、表单 `lux-kit-field` / `lux-kit-form-grid` / `lux-kit-switch`、选择卡 `lux-kit-option`、表格 `lux-kit-table`(`is-stacked`：移动端按 `data-label` 转卡片)、徽标 `lux-kit-badge`、提示 `lux-kit-callout`、空态 `lux-kit-empty`、二维码 `lux-kit-qr`、Toast `lux-kit-toast`；断点 720px。
+- **主题桥 `v1.js`**（需在 `<head>` 同步加载，避免首帧闪烁）：依次从同源父页面（嵌入控制台时实时监听 `data-lux-theme` / `data-lux-accent`）、`?luxTheme=&luxAccent=` 查询参数、Lux 本地保存的主题、默认值（深色 + silver）解析主题，并写入插件 `<html>`。嵌入时设置 `data-lux-embedded="true"`（背景透明，和控制台画布无缝衔接）。同时暴露 `window.LuxUiKit = { version, theme, accent, embedded, autosize, onThemeChange(cb), toast(text, tone) }`。脚本不发网络请求，也不读取凭据。
+- **自动高度**：宿主 `PluginUiFrame` 的 iframe 带 `data-lux-autosize="true"`。加载了 `v1.js` 的页面会写入 `<html data-lux-autosize="true">`，宿主随后按文档高度撑开 iframe，页面跟随控制台整体滚动（不再出现嵌套滚动区域）。因此套件页面不要依赖 `100vh` 全屏布局或内部滚动容器，关键流程也不要使用模态 `<dialog>`。未加载套件的页面保持原有固定高度 iframe。
+
 ### 7.5 受控公网 Webhook 网关（`http.public_webhook`）
 
 仅限 `apiVersion: 3` + `uds-http`。声明 `capabilities: ["http.public_webhook"]` 与 `publicWebhooks` 后，宿主暴露：

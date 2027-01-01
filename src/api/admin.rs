@@ -36,6 +36,8 @@ mod admin_metadata;
 mod admin_people;
 #[path = "admin/admin_plugins.rs"]
 mod admin_plugins;
+#[path = "admin/plugin_ui_kit.rs"]
+mod plugin_ui_kit;
 pub(super) use admin_metadata::{
     ItemImageSearchRequest, ItemImageSelectRequest, MetadataCandidateQuery, image_candidate_error,
     image_candidate_json, image_write_error, item_image_json, metadata_reidentify_job_json,
@@ -89,6 +91,7 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
         .merge(admin_people::api_routes())
         .merge(admin_metadata::api_routes())
         .merge(admin_plugins::api_routes())
+        .merge(plugin_ui_kit::api_routes())
         .merge(admin_emby_migration::api_routes())
         .merge(admin_scheduled_tasks::api_routes())
         .merge(admin_jobs::api_routes())

@@ -112,6 +112,11 @@ ADR-057 当前的 `ui.panel` 仅支持在插件管理卡片点击弹窗工作台
      - `GET /api/v1/public/plugins/ui-mounts`（公开页外壳 `/p/{plugin_id}/{slug}/*` 使用）
    - 前端渲染通用 `PluginUiFrame` 容器（同源 `iframe` + `X-Frame-Options: SAMEORIGIN` + `frame-ancestors 'self'` + 无 `Set-Cookie` 透传），按挂载点动态注入侧边栏菜单与通用路由 `/admin/p/:pluginId/:mountId`、`/portal/p/:pluginId/:mountId`、`/p/:pluginId/:slug/*`。
    - 未安装或停用插件时，上述清单为空，界面与路由完全不可见。
+3. **插件 UI 套件 v1（2027-01-01 补充，Owner 已选定「宿主提供公共样式与主题参数」方案）**：
+   - 宿主新增通用、与业务无关的公开静态资源：`GET /api/v1/public/plugins/ui-kit/v1.css`（原样嵌入 `web/src/styles/01-tokens.css` 令牌 + `assets/plugin-ui-kit/lux-ui-kit.css` 的 `lux-kit-*` 组件层）和 `GET /api/v1/public/plugins/ui-kit/v1.js`（主题桥）。两者都在编译期嵌入，不含用户数据，不要求登录。
+   - 主题参数：插件页通过同源父页面的 `data-lux-theme` / `data-lux-accent`（实时监听）或 `?luxTheme=&luxAccent=` 获取深色/浅色与强调色。宿主不向插件注入 JS，也不在主 SPA 中执行插件代码，是否采用由插件页自行引用决定。
+   - `PluginUiFrame` 对写入 `<html data-lux-autosize="true">` 的同源套件页按文档高度撑开 iframe，并去掉边框，使插件页在控制台中直接、无缝地呈现；其余页面维持固定高度 iframe。安全头（`SAMEORIGIN`、`frame-ancestors 'self'`、`nosniff`）不变。
+   - 开发约定见 `docs/PLUGIN-DEVELOPER-GUIDE.md` §7.4.1。
 
 ### 原语 2：受控公网 Webhook / 回调网关（`http.public_webhook`）
 

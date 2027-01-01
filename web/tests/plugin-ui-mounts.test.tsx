@@ -118,6 +118,43 @@ describe("PluginUiFrame", () => {
     expect(container.querySelector("iframe")).not.toBeNull();
   });
 
+  it("sizes Plugin UI Kit pages to their content and blends the frame into the console", () => {
+    act(() => {
+      root.render(<PluginUiFrame mount={sampleMount} />);
+    });
+    const iframe = container.querySelector("iframe") as HTMLIFrameElement;
+    expect(iframe.getAttribute("data-lux-autosize")).toBe("true");
+    const frameDoc = document.implementation.createHTMLDocument("plugin");
+    frameDoc.documentElement.dataset.luxAutosize = "true";
+    Object.defineProperty(iframe, "contentDocument", { configurable: true, get: () => frameDoc });
+    vi.spyOn(frameDoc.body, "getBoundingClientRect").mockReturnValue({
+      height: 987.2,
+    } as DOMRect);
+    act(() => {
+      iframe.dispatchEvent(new Event("load"));
+    });
+    expect(iframe.style.height).toBe("988px");
+    expect(container.querySelector(".lux-plugin-mount-frame-wrap")?.className).toContain(
+      "is-auto-height",
+    );
+  });
+
+  it("keeps the fixed-height frame for pages that did not opt into auto height", () => {
+    act(() => {
+      root.render(<PluginUiFrame mount={sampleMount} />);
+    });
+    const iframe = container.querySelector("iframe") as HTMLIFrameElement;
+    const frameDoc = document.implementation.createHTMLDocument("plugin");
+    Object.defineProperty(iframe, "contentDocument", { configurable: true, get: () => frameDoc });
+    act(() => {
+      iframe.dispatchEvent(new Event("load"));
+    });
+    expect(iframe.style.height).toBe("");
+    expect(container.querySelector(".lux-plugin-mount-frame-wrap")?.className).not.toContain(
+      "is-auto-height",
+    );
+  });
+
   it("renders an alert instead of iframe when proxyBasePath is invalid", () => {
     act(() => {
       root.render(

@@ -35,7 +35,7 @@
 
 .lux-plugin-mount-meta {
   font-size: 0.82rem;
-  color: var(--lux-text-muted, #9aa0a6);
+  color: var(--lux-muted);
 }
 
 .lux-plugin-mount-tools {
@@ -48,16 +48,20 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--lux-border, rgba(255, 255, 255, 0.12));
-  color: inherit;
+  min-height: var(--lux-button-height-compact);
+  padding: 0 14px;
+  border-radius: var(--lux-radius-pill);
+  border: 1px solid var(--lux-glass-border);
+  color: var(--lux-text);
+  background: var(--lux-glass-surface);
   text-decoration: none;
-  font-size: 0.82rem;
+  font-size: 0.76rem;
+  font-weight: 620;
 }
 
 .lux-plugin-mount-open-link:hover {
-  background: var(--lux-surface-hover, rgba(255, 255, 255, 0.06));
+  border-color: var(--lux-line);
+  background: var(--lux-glass-surface-strong);
 }
 
 .lux-plugin-mount-frame-wrap {
@@ -80,6 +84,20 @@
   min-height: 420px;
 }
 
+/* Plugin UI Kit pages are sized to their content and blend into the console canvas. */
+.lux-plugin-mount-frame-wrap.is-auto-height {
+  flex: 0 0 auto;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+.lux-plugin-mount-frame-wrap.is-auto-height .lux-plugin-mount-frame {
+  min-height: 120px;
+}
+
 .lux-plugin-mount-frame {
   display: block;
   width: 100%;
@@ -94,7 +112,7 @@
   text-align: center;
   border-radius: 12px;
   border: 1px dashed var(--lux-border, rgba(255, 255, 255, 0.14));
-  color: var(--lux-text-muted, #9aa0a6);
+  color: var(--lux-muted);
 }
 
 .lux-plugin-mount-empty h2 {

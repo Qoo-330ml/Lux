@@ -1302,3 +1302,72 @@ async fn builtin_strm_media_info_plugin_api_exposes_flags_blocks_uninstall_and_s
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn plugin_ui_kit_assets_are_public_versioned_and_tokenized()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let (base_url, server) = start_server(config).await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client");
+
+    let css = client
+        .get(format!("{base_url}/api/v1/public/plugins/ui-kit/v1.css"))
+        .send()
+        .await?;
+    assert_eq!(css.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        css.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/css; charset=utf-8")
+    );
+    assert_eq!(
+        css.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        css.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=3600")
+    );
+    let css_body = css.text().await?;
+    let tokens = include_str!("../../web/src/styles/01-tokens.css");
+    assert!(
+        css_body.contains(tokens),
+        "plugin UI kit must embed the Lux design tokens verbatim"
+    );
+    assert!(css_body.contains(".lux-kit-group"));
+    assert!(css_body.contains(".lux-kit-segmented"));
+
+    let js = client
+        .get(format!("{base_url}/api/v1/public/plugins/ui-kit/v1.js"))
+        .send()
+        .await?;
+    assert_eq!(js.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        js.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert!(js.text().await?.contains("window.LuxUiKit"));
+
+    let missing = client
+        .get(format!("{base_url}/api/v1/public/plugins/ui-kit/v2.css"))
+        .send()
+        .await?;
+    assert_ne!(missing.status(), reqwest::StatusCode::OK);
+
+    server.abort();
+    Ok(())
+}

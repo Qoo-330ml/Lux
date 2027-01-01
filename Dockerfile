@@ -160,6 +160,8 @@ RUN find crates/hexgate-server -type f -name '*.rs' -exec touch {} + \
 COPY build.rs ./build.rs
 COPY src ./src
 COPY assets ./assets
+# Plugin UI kit embeds the Lux design tokens verbatim (single source of truth, see plugin_ui_kit.rs).
+COPY web/src/styles/01-tokens.css ./web/src/styles/01-tokens.css
 COPY migrations ./migrations
 COPY migrations-postgres ./migrations-postgres
 COPY logo.svg ./logo.svg
