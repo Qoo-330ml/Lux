@@ -6,6 +6,36 @@ Lux 的版本变更记录，按版本倒序排列；`0.0.1~1.0.0` 汇总了迈�
 > 类型包括 `feat`（新功能）、`fix`（修复）、`perf`（性能）、`refactor`（重构）、`docs`（文档）、`build`（构建）、`test`（测试）、`chore`（杂项），`💥 BREAKING CHANGES` 表示破坏性变更。
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v1-0.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [1.0.3] - 2027-01-01
+
+1.0.3 新增独立的分类与命名规则控制台（含精细化预设与实时预览模拟器），将支付与积分经济体系从核心剥离为可选 v3 插件（ADR-059），落地 Lux Plugin UI Kit v1 与整理命名/115 账号池代理 Host RPC（ADR-060），补齐官网用户 Wiki 与 API/插件开发文档，并修复通知外网剧集封面解析、插件降级启动被误杀及 115 本地二维码等问题（无数据库迁移）。
+
+### ✨ feat
+
+* **organizer,web:** 新增独立的分类与命名规则控制台，内置精细化分类预设、可视化分类/命名规则编辑器与规则预览模拟器，同步增强整理引擎的解析与命名能力。
+
+* **plugins:** 插件平台 v3 能力扩展与统一 UI 体验（ADR-059、ADR-060）
+
+  - 协议新增 v3 UI 挂载、公开 Webhook、用户生命周期 API 与配额钩子，配套支付与经济插件四态生命周期 E2E 测试。
+  - 新增宿主整理命名与 115 账号池代理 Host RPC（ADR-060）。
+  - 提供 Lux Plugin UI Kit v1（`/api/v1/public/plugins/ui-kit/v1.css` 复用站点 Design Token、`v1.js` 主题桥接与 `window.LuxUiKit`），支持 `html[data-lux-autosize]` 插件页无框自适应高度无缝嵌入控制台。
+
+* **hex-web:** STRM 页面开放 115 远端删除联动开关。
+
+* **site,docs:** 官网上线 11 章 Lux 用户手册 Wiki（含 17 张脱敏截图）与完整 API 参考文档，插件开发指南同步升级至 Platform v2/v3。
+
+### ♻️ refactor
+
+* **core,web:** 将内嵌支付与积分经济模块从核心与 Web 剥离为可选 v3 插件（ADR-059），新增控制台插件挂载点并将「我的求片」调整至独立入口；清理扫描器 STRM 对账路径中的 `expect()`。
+
+### 🐛 fix
+
+* **notifications:** 修复通知封面解析与外网回退——按真实 `item_images` 类型（`FANART`/`POSTER`/`THUMB`）附带 `?tag={image.id}` 使企业微信等外部通道免鉴权拉图；季/集统一取剧集封面；`public_base_url` 未配置或为内网时优先回退公开 `source_url`（TMDB 缩至 `w780`/`w500`），并支持无 Hexgate 时从 Lux DB 直接补齐封面、链接与 `seriesId`。
+
+* **plugins,plugin-supervisor:** 启动健康检查将 UDS 插件的 `degraded` 状态视为就绪（避免未配置凭据等降级状态启动被误杀导致工作台 502）；对齐 `ui-mounts` 前后端 DTO 契约，插件卡片为 `admin_nav` 挂载提供「控制台打开」直达入口。
+
+* **115,auth:** 115 登录二维码改为本地渲染为 data URL；新建管理员账号默认开启远程访问权限。
+
 ## [1.0.2] - 2026-12-31
 
 1.0.2 推出虚拟 TMDB 目录搜索与「收藏即求片」工作流（ADR-058，覆盖 Emby 与 Lux `/api/v1`）、Lux 与内嵌 Hexgate 统一通知中心（含企业微信图文卡片、双向回调与自定义菜单）、多作用域 API Token 体系以及插件图标与三区卡片改版，并修复定向 STRM 生成回退与分类策略顺序等关键问题。

@@ -2,6 +2,24 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases10: ChangelogRelease[] = [
   {
+    version: "1.0.3",
+    date: "2027-01-01",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(organizer,web): 新增独立的分类与命名规则控制台 — 提供精细化分类预设、可视化分类/命名规则编辑器与实时规则预览模拟器，同步增强整理引擎解析与命名能力。",
+        "✨ feat(plugins): 插件平台 v3 能力与 UI Kit v1（ADR-059 / ADR-060） — 新增 v3 UI 挂载、公开 Webhook、用户生命周期 API 与配额钩子，开放宿主整理命名与 115 账号池代理 RPC；推出 Plugin UI Kit v1（复用站点 Design Token 与主题桥接），支持插件页无框自适应高度融入控制台。",
+        "✨ feat(hex-web,site): STRM 页面开放 115 远端删除联动开关；官网上线 11 章用户手册 Wiki、完整 API 参考与 Platform v2/v3 插件开发指南。",
+      ] },
+      { kind: "changed", items: [
+        "♻️ refactor(core,web): 内嵌支付与积分经济模块从核心与 Web 剥离为可选 v3 插件（ADR-059），新增控制台插件挂载点并将「我的求片」迁至独立入口。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(notifications): 修复外部通知拉图鉴权与剧集封面解析 — 按真实图片类型附带 ?tag 参数，季/集统一使用剧集封面，无公网地址时自动回退公开 source_url 并在无 Hexgate 时从 Lux DB 补齐封面、链接与 seriesId。",
+        "🐛 fix(plugins,115,auth): UDS 插件启动健康检查放行 degraded 状态避免工作台 502，对齐 ui-mounts DTO 并在插件卡片提供控制台直达入口；115 登录二维码改为本地 data URL 渲染；新建管理员默认开启远程访问。",
+      ] },
+    ],
+  },
+  {
     version: "1.0.2",
     date: "2026-12-31",
     sections: [
