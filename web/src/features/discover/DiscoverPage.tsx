@@ -251,7 +251,19 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
     tmdbId: number,
     kind: DiscoverChartItem["kind"],
     subscriptionId?: number,
+    matchedItem?: { id: string; title: string },
   ) => {
+    const normalizedMatchedTitle = matchedItem?.title.trim().toLowerCase();
+    const matchesEntry = (entry: DiscoverChartItem): boolean => {
+      if (entry.kind !== kind) return false;
+      if (entry.tmdbId != null && entry.tmdbId === tmdbId) return true;
+      if (!matchedItem) return false;
+      if (entry.id === matchedItem.id) return true;
+      return entry.tmdbId == null
+        && Boolean(normalizedMatchedTitle)
+        && entry.title.trim().toLowerCase() === normalizedMatchedTitle;
+    };
+
     queryClient.setQueryData<DiscoverChartsResponse | undefined>(
       queryKeys.discoverCharts("zh-CN"),
       (current) => {
@@ -261,8 +273,13 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
           lists: current.lists.map((list) => ({
             ...list,
             items: list.items.map((entry) =>
-              entry.tmdbId === tmdbId && entry.kind === kind
-                ? { ...entry, subscribed: true, subscriptionId: subscriptionId ?? entry.subscriptionId }
+              matchesEntry(entry)
+                ? {
+                    ...entry,
+                    tmdbId: entry.tmdbId ?? tmdbId,
+                    subscribed: true,
+                    subscriptionId: subscriptionId ?? entry.subscriptionId,
+                  }
                 : entry,
             ),
           })),
@@ -270,8 +287,13 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
       },
     );
     setSelectedItem((current) =>
-      current && current.tmdbId === tmdbId && current.kind === kind
-        ? { ...current, subscribed: true, subscriptionId: subscriptionId ?? current.subscriptionId }
+      current && matchesEntry(current)
+        ? {
+            ...current,
+            tmdbId: current.tmdbId ?? tmdbId,
+            subscribed: true,
+            subscriptionId: subscriptionId ?? current.subscriptionId,
+          }
         : current,
     );
   };

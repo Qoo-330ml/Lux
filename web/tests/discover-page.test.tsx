@@ -192,7 +192,36 @@ function buildMockCharts(): DiscoverChartsResponse {
       },
       { id: "cn_iqiyi", title: "爱奇艺热播", category: "cn", source: "cn_iqiyi", items: [] },
       { id: "cn_tencent", title: "腾讯视频热播", category: "cn", source: "cn_tencent", items: [] },
-      { id: "cn_youku", title: "优酷热播", category: "cn", source: "cn_youku", items: [] },
+      {
+        id: "cn_youku",
+        title: "优酷热播",
+        category: "cn",
+        source: "cn_youku",
+        items: [
+          {
+            id: "cn_youku:series:我们生活在南京",
+            tmdbId: null,
+            kind: "series",
+            title: "我们生活在南京",
+            originalTitle: null,
+            year: null,
+            rating: null,
+            votes: null,
+            overview: null,
+            genres: [],
+            releaseDate: null,
+            posterUrl: null,
+            backdropUrl: null,
+            rank: 1,
+            heatScore: null,
+            heatLabel: null,
+            platforms: ["youku"],
+            localItemId: null,
+            subscribed: false,
+            subscriptionId: null,
+          },
+        ],
+      },
       { id: "cn_bilibili", title: "B站热播", category: "cn", source: "cn_bilibili", items: [] },
       { id: "cn_mgtv", title: "芒果TV热播", category: "cn", source: "cn_mgtv", items: [] },
     ],
@@ -500,6 +529,217 @@ describe("DiscoverPage", () => {
       const db = Number.parseInt(darkTop.slice(5, 7), 16);
       expect(Math.max(dr, dg, db)).toBeLessThan(120);
     });
+
+    queryClient.clear();
+  });
+
+  it("shows one-click subscribe for domestic chart items without tmdbId and resolves TMDB on demand", async () => {
+    vi.spyOn(api, "discoverCharts").mockResolvedValue(buildMockCharts());
+    const searchSpy = vi.spyOn(api, "searchHexDiscover").mockResolvedValue({
+      source: "tmdb",
+      results: [
+        {
+          kind: "tv",
+          tmdb_id: 245678,
+          title: "我们生活在南京",
+          year: 2026,
+          subscribed: false,
+        },
+      ],
+    });
+    const prepareSpy = vi.spyOn(api, "prepareHexSubscription").mockResolvedValue({
+      kind: "tv",
+      tmdb_id: 245678,
+      title: "我们生活在南京",
+      selection_mode: "smart",
+      matched_rule_set_id: 7,
+      default_storage_id: "115",
+      seasons: [{ season_number: 0 }, { season_number: 1 }],
+    });
+    const createSpy = vi.spyOn(api, "createHexSubscription").mockResolvedValue({
+      reused: false,
+      search_running: true,
+      subscription: { id: 188 },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/discover"]}>
+            <Routes>
+              <Route
+                path="/discover"
+                element={
+                  <DiscoverPage
+                    user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }}
+                  />
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const youkuTab = [...container.querySelectorAll('button[role="tab"]')].find((btn) =>
+      btn.textContent?.includes("优酷"),
+    ) as HTMLButtonElement | undefined;
+    expect(youkuTab).toBeDefined();
+    await act(async () => {
+      youkuTab!.click();
+    });
+
+    const youkuCard = [...container.querySelectorAll("button.lux-discover-card")].find((btn) =>
+      btn.textContent?.includes("我们生活在南京"),
+    ) as HTMLButtonElement | undefined;
+    expect(youkuCard).toBeDefined();
+    await act(async () => {
+      youkuCard!.click();
+    });
+
+    const subscribeBtn = [...container.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("一键订阅追更"),
+    ) as HTMLButtonElement | undefined;
+    expect(subscribeBtn).toBeDefined();
+
+    await act(async () => {
+      subscribeBtn!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    await vi.waitFor(() => {
+      expect(container?.textContent).toContain("已加入订阅追更《我们生活在南京》");
+    });
+
+    expect(searchSpy).toHaveBeenCalledWith("我们生活在南京", "tv", undefined);
+    expect(prepareSpy).toHaveBeenCalledWith("tv", 245678);
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "tv",
+        tmdb_id: 245678,
+        selection_mode: "smart",
+        rule_set_id: 7,
+        target_storage_id: "115",
+        seasons: [1],
+        follow_future: true,
+        search_immediately: true,
+      }),
+    );
+    expect(container.textContent).toContain("已订阅 · 前往管理");
+
+    const closeBtn = container.querySelector('button[aria-label="关闭详情"]') as HTMLButtonElement | null;
+    await act(async () => {
+      closeBtn?.click();
+    });
+    expect(container.textContent).toContain("已订阅");
+
+    queryClient.clear();
+  });
+
+  it("shows fallback action when on-demand TMDB match fails and reuses existing_subscription_id from prepare", async () => {
+    vi.spyOn(api, "discoverCharts").mockResolvedValue(buildMockCharts());
+    const searchSpy = vi.spyOn(api, "searchHexDiscover").mockResolvedValue({
+      source: "douban",
+      results: [{ kind: "tv", tmdb_id: 0, douban_id: "123", title: "我们生活在南京" }],
+    });
+    const prepareSpy = vi.spyOn(api, "prepareHexSubscription").mockResolvedValue({
+      kind: "tv",
+      tmdb_id: 88801,
+      title: "山花烂漫时",
+      existing_subscription_id: 303,
+      seasons: [{ season_number: 1 }],
+    });
+    const createSpy = vi.spyOn(api, "createHexSubscription");
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/discover"]}>
+            <Routes>
+              <Route
+                path="/discover"
+                element={
+                  <DiscoverPage
+                    user={{ id: "admin-1", usernameNormalized: "admin", canManageServer: true }}
+                  />
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // 1. Existing subscription detected via backend `existing_subscription_id`
+    const cnCard = [...container.querySelectorAll("button.lux-discover-card")].find((btn) =>
+      btn.textContent?.includes("山花烂漫时"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      cnCard!.click();
+    });
+    const subscribeMatchedBtn = [...container.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("一键订阅追更"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      subscribeMatchedBtn!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await vi.waitFor(() => {
+      expect(container?.textContent).toContain("《山花烂漫时》已在订阅列表中。");
+    });
+    expect(prepareSpy).toHaveBeenCalledWith("tv", 88801);
+    expect(createSpy).not.toHaveBeenCalled();
+
+    const closeBtn = container.querySelector('button[aria-label="关闭详情"]') as HTMLButtonElement | null;
+    await act(async () => {
+      closeBtn?.click();
+    });
+
+    // 2. Unmatched item without TMDB result shows actionable error + fallback link
+    const youkuTab = [...container.querySelectorAll('button[role="tab"]')].find((btn) =>
+      btn.textContent?.includes("优酷"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      youkuTab!.click();
+    });
+    const youkuCard = [...container.querySelectorAll("button.lux-discover-card")].find((btn) =>
+      btn.textContent?.includes("我们生活在南京"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      youkuCard!.click();
+    });
+    const subscribeUnmatchedBtn = [...container.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("一键订阅追更"),
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      subscribeUnmatchedBtn!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await vi.waitFor(() => {
+      expect(container?.textContent).toContain("未能从 TMDB 匹配《我们生活在南京》");
+    });
+    expect(searchSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("前往订阅管理");
 
     queryClient.clear();
   });

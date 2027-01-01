@@ -47,16 +47,41 @@ export class CatalogApiClient extends AuthApiClient {
     });
   }
 
+  searchHexDiscover(query: string, kind: "movie" | "tv" | "multi" = "multi", year?: number) {
+    const params = new URLSearchParams({ q: query, kind });
+    if (year != null && year > 0) params.set("year", String(year));
+    return this.request<{
+      results?: Array<{
+        kind?: string;
+        tmdb_id?: number;
+        douban_id?: string;
+        title?: string;
+        original_title?: string;
+        year?: number;
+        subscribed?: boolean;
+        subscription_id?: number;
+      }>;
+      source?: string;
+      tmdb_warning?: string | null;
+      warning?: string | null;
+    }>(`/api/hex/discover/search?${params}`);
+  }
+
   prepareHexSubscription(kind: "movie" | "tv", tmdbId: number) {
     return this.request<{
       kind: "movie" | "tv";
       tmdb_id: number;
       title: string;
+      existing_subscription_id?: number | null;
       existing_subscription?: { id: number } | null;
+      selection_mode?: string;
       default_selection_mode?: string;
+      matched_rule_set_id?: number | null;
       default_rule_set_id?: number | null;
+      default_storage_id?: string;
       default_target_storage_id?: string;
       default_source_ids?: string[];
+      seasons?: Array<{ season_number: number }>;
       available_seasons?: Array<{ season_number: number }>;
     }>("/api/hex/subscriptions/prepare", {
       method: "POST",

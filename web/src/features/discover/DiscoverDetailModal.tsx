@@ -17,8 +17,83 @@ type DiscoverDetailModalProps = {
   item: DiscoverChartItem | null;
   canManageServer: boolean;
   onClose: () => void;
-  onSubscribed: (tmdbId: number, kind: DiscoverChartItem["kind"], subscriptionId?: number) => void;
+  onSubscribed: (
+    tmdbId: number,
+    kind: DiscoverChartItem["kind"],
+    subscriptionId?: number,
+    matchedItem?: { id: string; title: string },
+  ) => void;
 };
+
+type HexDiscoverCandidate = {
+  kind?: string;
+  tmdb_id?: number;
+  title?: string;
+  original_title?: string;
+  year?: number;
+  subscribed?: boolean;
+  subscription_id?: number;
+};
+
+function normalizeTitleForMatch(value: string | null | undefined): string {
+  return (value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·:：\-—_《》【】()（）'"“”‘’,.，。!?！？/]+/g, "");
+}
+
+function pickBestHexDiscoverCandidate(
+  candidates: readonly HexDiscoverCandidate[] | undefined,
+  item: DiscoverChartItem,
+  hexKind: "movie" | "tv",
+): (HexDiscoverCandidate & { tmdb_id: number }) | null {
+  if (!candidates || candidates.length === 0) return null;
+  const targetTitle = normalizeTitleForMatch(item.title);
+  const targetOrig = normalizeTitleForMatch(item.originalTitle);
+
+  let best: (HexDiscoverCandidate & { tmdb_id: number }) | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const candidate of candidates) {
+    const tmdbId = candidate.tmdb_id;
+    if (typeof tmdbId !== "number" || !Number.isFinite(tmdbId) || tmdbId <= 0) continue;
+
+    const candKind = (candidate.kind ?? "").trim().toLowerCase();
+    const normalizedCandKind = candKind === "series" ? "tv" : candKind;
+    if (normalizedCandKind && normalizedCandKind !== hexKind) continue;
+
+    let score = 0;
+    const candTitle = normalizeTitleForMatch(candidate.title);
+    const candOrig = normalizeTitleForMatch(candidate.original_title);
+
+    if (
+      (targetTitle && (candTitle === targetTitle || candOrig === targetTitle))
+      || (targetOrig && (candTitle === targetOrig || candOrig === targetOrig))
+    ) {
+      score += 100;
+    } else if (
+      targetTitle
+      && ((candTitle && (candTitle.includes(targetTitle) || targetTitle.includes(candTitle)))
+        || (candOrig && (candOrig.includes(targetTitle) || targetTitle.includes(candOrig))))
+    ) {
+      score += 40;
+    }
+
+    if (item.year && candidate.year && candidate.year > 0) {
+      const diff = Math.abs(item.year - candidate.year);
+      if (diff === 0) score += 30;
+      else if (diff === 1) score += 15;
+      else if (diff > 3) score -= 20;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = { ...candidate, tmdb_id: tmdbId };
+    }
+  }
+
+  return best;
+}
 
 export function DiscoverDetailModal({
   item,
@@ -51,35 +126,65 @@ export function DiscoverDetailModal({
   const KindIcon = item.kind === "movie" ? Film : Tv;
 
   const handleQuickSubscribe = async () => {
-    if (!item.tmdbId || submitting) return;
+    if (submitting) return;
     setSubmitting(true);
     setFeedback(null);
     try {
       const hexKind: "movie" | "tv" = item.kind === "movie" ? "movie" : "tv";
-      const prepared = await api.prepareHexSubscription(hexKind, item.tmdbId);
-      if (prepared.existing_subscription?.id) {
-        onSubscribed(item.tmdbId, item.kind, prepared.existing_subscription.id);
+      const matchedItemRef = { id: item.id, title: item.title };
+      let resolvedTmdbId = item.tmdbId && item.tmdbId > 0 ? item.tmdbId : null;
+
+      if (!resolvedTmdbId) {
+        let searchResp = await api.searchHexDiscover(item.title, hexKind, item.year ?? undefined);
+        let matched = pickBestHexDiscoverCandidate(searchResp.results, item, hexKind);
+        if (!matched && item.year) {
+          searchResp = await api.searchHexDiscover(item.title, hexKind);
+          matched = pickBestHexDiscoverCandidate(searchResp.results, item, hexKind);
+        }
+        if (!matched) {
+          const tmdbUnavailable = Boolean(searchResp.tmdb_warning) || searchResp.source === "douban";
+          setFeedback({
+            tone: "error",
+            text: tmdbUnavailable
+              ? `未能从 TMDB 匹配《${item.title}》，请检查 TMDB API Key 配置或前往订阅管理手动检索。`
+              : `未能在 TMDB 匹配到《${item.title}》，可点击「前往订阅管理」手动检索。`,
+          });
+          return;
+        }
+        resolvedTmdbId = matched.tmdb_id;
+        if (matched.subscribed && matched.subscription_id && matched.subscription_id > 0) {
+          onSubscribed(resolvedTmdbId, item.kind, matched.subscription_id, matchedItemRef);
+          setFeedback({ tone: "success", text: `《${item.title}》已在订阅列表中。` });
+          return;
+        }
+      }
+
+      const prepared = await api.prepareHexSubscription(hexKind, resolvedTmdbId);
+      const existingSubId = prepared.existing_subscription_id || prepared.existing_subscription?.id;
+      if (existingSubId && existingSubId > 0) {
+        onSubscribed(resolvedTmdbId, item.kind, existingSubId, matchedItemRef);
         setFeedback({ tone: "success", text: `《${item.title}》已在订阅列表中。` });
         return;
       }
+      const rawSeasons = prepared.seasons ?? prepared.available_seasons ?? [];
       const seasons = hexKind === "tv"
-        ? (prepared.available_seasons ?? [])
+        ? rawSeasons
           .map((season) => season.season_number)
           .filter((n) => n > 0)
         : [];
       const created = await api.createHexSubscription({
         kind: hexKind,
-        tmdb_id: item.tmdbId,
-        selection_mode: prepared.default_selection_mode || "smart",
-        rule_set_id: prepared.default_rule_set_id ?? null,
+        tmdb_id: resolvedTmdbId,
+        selection_mode: prepared.selection_mode || prepared.default_selection_mode || "smart",
+        rule_set_id: prepared.matched_rule_set_id ?? prepared.default_rule_set_id ?? null,
         seasons,
         follow_future: hexKind === "tv",
-        target_storage_id: prepared.default_target_storage_id || "",
+        target_storage_id: prepared.default_storage_id || prepared.default_target_storage_id || "",
         source_ids: prepared.default_source_ids ?? [],
         upgrade_enabled: false,
         search_immediately: true,
       });
-      onSubscribed(item.tmdbId, item.kind, created.subscription?.id);
+      onSubscribed(resolvedTmdbId, item.kind, created.subscription?.id, matchedItemRef);
       setFeedback({
         tone: "success",
         text: created.reused
@@ -205,7 +310,7 @@ export function DiscoverDetailModal({
               </button>
             ) : null}
 
-            {canManageServer && item.tmdbId ? (
+            {canManageServer ? (
               item.subscribed ? (
                 <button
                   type="button"
@@ -233,7 +338,9 @@ export function DiscoverDetailModal({
                   <span>{submitting ? "正在加入订阅..." : "一键订阅追更"}</span>
                 </button>
               )
-            ) : canManageServer ? (
+            ) : null}
+
+            {canManageServer && !item.subscribed && feedback?.tone === "error" ? (
               <button
                 type="button"
                 className="lux-discover-hero-btn lux-discover-hero-btn--glass"
