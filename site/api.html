@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API 接口文档 — Lux 轻量媒体服务器</title>
+  <meta name="description" content="Lux 服务端完整 HTTP / WebSocket 接口总览：共 778 个路由路径（932 个操作），清晰区分 273 个 Lux 原生核心接口、415 个云盘与 302 扩展接口（共 688 个独立接口）与 90 个 Emby 双前缀兼容接口。">
+  <meta name="theme-color" content="#0a0a0b">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <meta property="og:title" content="API 接口文档 — Lux 轻量媒体服务器">
+  <meta property="og:description" content="源码级整理的 Lux 全部 778 个路由（688 独立接口 + 90 Emby 兼容接口），支持按体系、HTTP 方法、鉴权级别与关键词实时检索。">
+  <meta property="og:type" content="website">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="api.css">
+</head>
+<body>
+  <header class="nav">
+    <a class="brand" href="./"><img src="assets/logo-white.svg" alt="" width="26" height="26"><span>Lux</span></a>
+    <nav>
+      <a href="./">首页</a>
+      <a href="./#client">客户端</a>
+      <a href="docs.html">配置教程</a>
+      <a href="wiki.html">使用 Wiki</a>
+      <a href="api.html" aria-current="page">API 接口</a>
+      <a href="plugin-dev.html">插件开发</a>
+      <a class="gh" href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main class="api-page">
+    <section class="api-hero-box">
+      <span class="api-kicker">API Reference · 源码级全量盘点 · 31 个功能分组</span>
+      <h1>Lux 服务端 API 接口总览</h1>
+      <p class="api-hero-lead">
+        基于 Lux 实时 Rust Axum 路由源码（<code>src/api/</code> 与内嵌 <code>hexgate-server</code>）自动提取并校对，覆盖全部 <strong>778 个路由路径 / 932 个 HTTP &amp; WebSocket 操作</strong>。清晰区分 <strong>Lux 独立接口</strong>（原生核心 + 云盘与 302 扩展）与 <strong>Emby 兼容接口</strong>，支持按体系、HTTP 方法、鉴权级别与多关键词实时检索并一键复制路径。
+      </p>
+    </section>
+
+    <section class="api-kpi-grid" aria-label="接口数量统计">
+      <div class="api-kpi">
+        <span class="api-kpi-label">全部接口合计</span>
+        <span class="api-kpi-num">778</span>
+        <span class="api-kpi-sub">932 个 HTTP/WS 操作 · 31 个分组</span>
+      </div>
+      <div class="api-kpi kpi-core">
+        <span class="api-kpi-label">Lux 原生核心（独立）</span>
+        <span class="api-kpi-num">273</span>
+        <span class="api-kpi-sub">326 操作 · /api/v1/* 与探针</span>
+      </div>
+      <div class="api-kpi kpi-hex">
+        <span class="api-kpi-label">云盘与 302 扩展（独立）</span>
+        <span class="api-kpi-num">415</span>
+        <span class="api-kpi-sub">483 操作 · /api/hex/* 与 302 直链</span>
+      </div>
+      <div class="api-kpi kpi-emby">
+        <span class="api-kpi-label">Emby 协议兼容层</span>
+        <span class="api-kpi-num">90</span>
+        <span class="api-kpi-sub">123 操作 · / 与 /emby 双前缀</span>
+      </div>
+    </section>
+
+    <section class="api-arch-grid" aria-label="三大接口体系与鉴权说明">
+      <article class="api-arch-card">
+        <div class="api-arch-head">
+          <h2>1. Lux 原生核心（独立接口）</h2>
+          <span class="api-cat-pill cat-core">273 路径 / 326 操作</span>
+        </div>
+        <p>供 Lux Web 端、原生客户端与控制台调用的独立接口，与 Emby 路由和 DTO 完全解耦。</p>
+        <ul class="api-arch-list">
+          <li><strong>前缀与通道</strong>：<code>/api/v1/*</code>、<code>/health/*</code> 及实时通道 <code>/api/v1/ws</code>。</li>
+          <li><strong>鉴权方式</strong>：支持 HttpOnly Session Cookie、<code>Authorization: Bearer &lt;token&gt;</code> 及作用域 API Token。</li>
+          <li><strong>涵盖能力</strong>：初始化向导、首页/发现、人物合集、0–4 档 fMP4/CMAF HLS 播放、管理后台、扫库迁移与 Plugin Platform v2。</li>
+        </ul>
+      </article>
+
+      <article class="api-arch-card">
+        <div class="api-arch-head">
+          <h2>2. Emby 协议兼容层</h2>
+          <span class="api-cat-pill cat-emby">90 路径 / 123 操作</span>
+        </div>
+        <p>面向已验证第三方客户端（Infuse、VidHub、SenPlayer、Yamby、Hills 等）与外部工具回调。</p>
+        <ul class="api-arch-list">
+          <li><strong>双前缀挂载</strong>：全部 90 个端点同时支持根路径 <code>/</code> 与 <code>/emby</code> 前缀，且路由匹配大小写不敏感。</li>
+          <li><strong>鉴权方式</strong>：<code>X-Emby-Token</code>、<code>X-MediaBrowser-Token</code>、<code>Authorization: MediaBrowser ...</code> 或查询参数 <code>api_key</code>。</li>
+          <li><strong>扩展增强</strong>：保持 <code>.strm</code> 0 档直连与 302 跳转，提供 <code>MediaSegments</code> 与弹幕兼容接口。</li>
+        </ul>
+      </article>
+
+      <article class="api-arch-card">
+        <div class="api-arch-head">
+          <h2>3. 云盘与 302 扩展（独立接口）</h2>
+          <span class="api-cat-pill cat-hex">415 路径 / 483 操作</span>
+        </div>
+        <p>内嵌云盘管线、115 多号池、自动化整理与订阅引擎能力，属于 Lux 独立扩展路由。</p>
+        <ul class="api-arch-list">
+          <li><strong>播放直链（8 路径）</strong>：挂载在根路径 <code>/d/pickcode/*</code>、<code>/d/{storage}/*</code>、<code>/strm/api/302</code>、<code>/api/v1/resolve</code>、<code>/api/v1/hls/*</code>。</li>
+          <li><strong>扩展管理（407 路径）</strong>：统一挂载在 <code>/api/hex/*</code>，覆盖 115 号池、STRM 流水线、订阅追更、多云存储、PT/下载器与 MCP。</li>
+          <li><strong>鉴权方式</strong>：管理端复用管理员会话/令牌；解析与快捷指令使用作用域或签名令牌。</li>
+        </ul>
+      </article>
+    </section>
+
+    <section aria-label="交互式接口浏览器">
+      <div class="api-toolbar" role="region" aria-label="接口筛选工具栏">
+        <div class="api-tabs" role="group" aria-label="按接口体系筛选">
+          <button class="api-tab is-active" type="button" data-api-cat="all" aria-pressed="true">
+            全部接口 <span class="tab-count">778</span>
+          </button>
+          <button class="api-tab" type="button" data-api-cat="independent" aria-pressed="false">
+            全部独立接口 <span class="tab-count">688</span>
+          </button>
+          <button class="api-tab" type="button" data-api-cat="lux_core" aria-pressed="false">
+            Lux 原生核心 <span class="tab-count">273</span>
+          </button>
+          <button class="api-tab" type="button" data-api-cat="lux_hex" aria-pressed="false">
+            云盘与 302 扩展 <span class="tab-count">415</span>
+          </button>
+          <button class="api-tab" type="button" data-api-cat="emby" aria-pressed="false">
+            Emby 兼容接口 <span class="tab-count">90</span>
+          </button>
+        </div>
+
+        <div class="api-controls-row">
+          <div class="api-search-box">
+            <label for="apiSearchInput" class="sr-only">搜索接口路径、中文功能说明或分组</label>
+            <input id="apiSearchInput" type="search" placeholder="搜索路径或关键词，如 /PlaybackInfo、302、弹幕、webhook、115…" autocomplete="off">
+            <button id="apiSearchClear" class="api-search-clear" type="button" hidden aria-label="清除搜索条件">清除</button>
+          </div>
+
+          <div class="api-method-bar" role="group" aria-label="按 HTTP 方法筛选">
+            <button class="api-method-chip is-active" type="button" data-api-method="ALL" aria-pressed="true">ALL</button>
+            <button class="api-method-chip" type="button" data-api-method="GET" aria-pressed="false">GET</button>
+            <button class="api-method-chip" type="button" data-api-method="POST" aria-pressed="false">POST</button>
+            <button class="api-method-chip" type="button" data-api-method="PUT" aria-pressed="false">PUT</button>
+            <button class="api-method-chip" type="button" data-api-method="PATCH" aria-pressed="false">PATCH</button>
+            <button class="api-method-chip" type="button" data-api-method="DELETE" aria-pressed="false">DELETE</button>
+            <button class="api-method-chip" type="button" data-api-method="HEAD" aria-pressed="false">HEAD</button>
+            <button class="api-method-chip" type="button" data-api-method="WS" aria-pressed="false">WS</button>
+            <button class="api-method-chip" type="button" data-api-method="ANY" aria-pressed="false">ANY</button>
+          </div>
+
+          <div class="api-right-controls">
+            <label for="apiAuthFilter" class="sr-only">按鉴权级别筛选</label>
+            <select id="apiAuthFilter" class="api-select" aria-label="按鉴权级别筛选">
+              <option value="all">全部鉴权 (778)</option>
+              <option value="public">公开免鉴权 (42)</option>
+              <option value="setup">首次初始化 (6)</option>
+              <option value="user">登录用户 (73)</option>
+              <option value="emby">Emby 令牌 (68)</option>
+              <option value="admin">管理员权限 (575)</option>
+              <option value="token">作用域/回调令牌 (14)</option>
+            </select>
+            <button id="apiToggleAll" class="api-toggle-all" type="button" aria-expanded="false">全部展开</button>
+          </div>
+        </div>
+
+        <div id="apiFilterStats" class="api-stats-line" aria-live="polite">
+          当前显示 778 / 778 个路由路径 · 932 个 HTTP 操作 · 31 个功能分组
+        </div>
+      </div>
+
+      <div class="api-layout">
+        <aside class="api-sidebar" aria-label="功能分组快速跳转">
+          <h2 class="api-sidebar-title">功能分组目录</h2>
+          <nav id="apiGroupNav" class="api-nav-list" aria-label="接口分组跳转"></nav>
+        </aside>
+
+        <div>
+          <div id="apiGroupsContainer" class="api-groups"></div>
+          <div id="apiEmptyState" class="api-empty" hidden role="status">
+            <p>没有找到符合当前筛选条件的接口，请尝试放宽方法/鉴权条件或更换搜索关键词。</p>
+            <button id="apiResetFilters" class="api-toggle-all" type="button">重置全部筛选条件</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>© Lux</span>
+    <a href="./">返回首页</a>
+    <a href="docs.html">配置教程</a>
+    <a href="wiki.html">使用 Wiki</a>
+    <a href="plugin-dev.html">插件开发</a>
+    <a href="https://github.com/Qoo-330ml/Lux" rel="noopener">GitHub</a>
+  </footer>
+
+  <script src="main.js" defer></script>
+  <script src="api-catalog.js" defer></script>
+  <script src="api-docs.js" defer></script>
+</body>
+</html>

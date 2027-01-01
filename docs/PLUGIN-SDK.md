@@ -1,6 +1,9 @@
-# Lux Plugin SDK v1
+# Lux Plugin SDK v1（历史首版字段参考）
 
-> 面向第三方开发者的上手指南（示例、打包、协议要点、各类插件接口）见 [PLUGIN-DEVELOPER-GUIDE.md](PLUGIN-DEVELOPER-GUIDE.md)。本文件是字段级合同。
+> **版本提示（Plugin Platform v2 / v3 已上线）**：当前现行插件平台已升级至 **Plugin Platform v2 / v3**（支持 `stdio-jsonrpc` v1/v2 与 `uds-http` v3 双传输、反向 Host Callback、14 种插件类型、15 项最小权限、4 类内嵌 UI 挂载、公开 Webhook 网关、`lux-plugin://` STRM 与 `lux-plugin` CLI 脚手架）。
+> - 面向第三方开发者的完整最新文档见 [PLUGIN-DEVELOPER-GUIDE.md](PLUGIN-DEVELOPER-GUIDE.md)
+> - 架构决策与协议源码见 [ADR-055](decisions/055-plugin-platform-v2.md)、[ADR-057](decisions/057-plugin-strm-and-ui-panel-primitives.md)、[ADR-059](decisions/059-payment-and-economy-plugin-decoupling.md) 与 `crates/lux-plugin-protocol`
+> - 本文件保留作为 SDK v1 字段级兼容合同参考。
 
 ## 目标
 
