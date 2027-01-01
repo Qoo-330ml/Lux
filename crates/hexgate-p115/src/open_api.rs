@@ -1185,12 +1185,12 @@ impl Open115Client {
             .pointer("/rt_space_info/all_remain/size")
             .and_then(Value::as_u64)
             .unwrap_or_else(|| total.saturating_sub(used));
-        let face = json_str(
+        let face = normalize_face_url(&json_str(
             data.get("user_face_l")
                 .or_else(|| data.get("user_face_m"))
                 .or_else(|| data.get("user_face_s"))
                 .or_else(|| data.get("face")),
-        );
+        ));
         let level_name = json_str(
             data.pointer("/vip_info/level_name")
                 .or_else(|| data.get("level_name")),
@@ -1585,6 +1585,18 @@ fn json_str(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
+    }
+}
+
+fn normalize_face_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
     }
 }
 

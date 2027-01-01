@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import Account115Avatar from "@/features/account/Account115Avatar"
 import type { AccountInfoData } from "@/features/account/types"
 import { formatSize, type ConfigData, type CookieEntry } from "@/lib/config"
 import GuestCleanupRange from "./GuestCleanupRange"
@@ -167,13 +168,16 @@ export default function CredentialsDialog({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-border/80 px-4 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
-            {info?.face ? (
-              <img src={info.face} alt="" loading="lazy" decoding="async" className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover" />
-            ) : (
-              <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary text-xs font-bold text-primary-foreground">
-                {target.type === "main_cookies" ? "115" : accountTitle.slice(0, 1)}
-              </div>
-            )}
+            <Account115Avatar
+              face={info?.face}
+              uid={info?.user_id || slotItems.map(item => extract115UserID(item.entry.cookie)).find(Boolean)}
+              className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover"
+              fallback={
+                <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary text-xs font-bold text-primary-foreground">
+                  {target.type === "main_cookies" ? "115" : accountTitle.slice(0, 1)}
+                </div>
+              }
+            />
             <div className="min-w-0">
               <div className="truncate text-[14.5px] font-semibold text-foreground">{accountTitle}</div>
               <div className="text-[11px] text-muted-foreground tabular-nums">

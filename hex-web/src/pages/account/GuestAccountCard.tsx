@@ -7,6 +7,7 @@ import { AlertTriangle, Loader2, Plus, QrCode, RefreshCw, Settings, Trash2, X } 
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { formatSize, type CookieEntry } from "@/lib/config"
+import Account115Avatar from "@/features/account/Account115Avatar"
 import type { AccountInfoData } from "@/features/account/types"
 import {
   detectDuplicateSSOEntConflicts,
@@ -135,13 +136,16 @@ const GuestAccountCard = memo(function GuestAccountCard({
       {/* Row 1: Identity + Compact Actions */}
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          {info?.face ? (
-            <img src={info.face} alt="" loading="lazy" decoding="async" className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover" />
-          ) : (
-            <div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg text-xs font-bold text-white ${avatarBg}`}>
-              {displayName.slice(0, 1)}
-            </div>
-          )}
+          <Account115Avatar
+            face={info?.face}
+            uid={group.uid || info?.user_id}
+            className="h-8 w-8 shrink-0 rounded-lg border border-border/60 object-cover"
+            fallback={
+              <div className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg text-xs font-bold text-white ${avatarBg}`}>
+                {displayName.slice(0, 1)}
+              </div>
+            }
+          />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               {editingName ? (

@@ -3,6 +3,7 @@ import { HardDrive, Loader2, RefreshCw, RotateCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatSize } from "@/lib/config"
+import Account115Avatar from "./Account115Avatar"
 import type { AccountInfoData } from "./types"
 
 function getVipBadge(levelName: string) {
@@ -53,13 +54,16 @@ export default function AccountInfoBlock({ info, loading, onRefresh, tokenRefres
   return (
     <div className="rounded-lg bg-muted/30 p-2.5 space-y-1.5">
       <div className="flex items-center gap-2">
-        {info.face ? (
-          <img src={info.face} alt="" loading="lazy" decoding="async" className="h-7 w-7 shrink-0 rounded-full object-cover border" />
-        ) : (
-          <div className="h-7 w-7 rounded-full bg-muted flex items-center justify-center border shrink-0">
-            <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />
-          </div>
-        )}
+        <Account115Avatar
+          face={info.face}
+          uid={info.user_id}
+          className="h-7 w-7 shrink-0 rounded-full object-cover border"
+          fallback={
+            <div className="h-7 w-7 rounded-full bg-muted flex items-center justify-center border shrink-0">
+              <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />
+            </div>
+          }
+        />
         <div className="flex flex-col min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span className="min-w-0 flex-1 text-sm font-medium leading-tight truncate">{info.user_name || "未知用户"}</span>

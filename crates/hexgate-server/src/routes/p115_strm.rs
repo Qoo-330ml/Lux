@@ -37,12 +37,13 @@ use hexgate_upload::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::auth::AdminAuth;
 use crate::redirect302;
 use crate::routes::api_err;
-use crate::state::{AppState, ManualOfflineTrackEntry};
+use crate::state::{AppState, CachedP115Avatar, ManualOfflineTrackEntry};
 
 /// Short-lived OAuth state cache for `/api/115/open/authorize_url` -> `/api/115/open/callback`.
 #[derive(Clone)]
@@ -164,6 +165,7 @@ pub fn routes() -> Router<AppState> {
             "/api/115/cookie/account/info",
             get(p115_account_info_get).post(p115_account_info_post),
         )
+        .route("/api/115/avatar/{uid}", get(p115_account_avatar))
         .route("/api/115/signin", post(p115_signin))
         .route("/api/115/folders", get(p115_folders))
         .route(
@@ -700,7 +702,7 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
         };
 
         sync_account_vip_expire(&state, &label, acct_name, &info);
-        return Json(build_account_info_json(&label, &info)).into_response();
+        return Json(build_account_info_json(&state, &label, &info)).into_response();
     }
 
     // 2. Named account lookup in Pool115 or configured cookies (handles masked cookies cleanly)
@@ -712,7 +714,12 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
                 Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             };
             sync_account_vip_expire(&state, driver.account_name(), acct_name, &info);
-            return Json(build_account_info_json(driver.account_name(), &info)).into_response();
+            return Json(build_account_info_json(
+                &state,
+                driver.account_name(),
+                &info,
+            ))
+            .into_response();
         }
         // Fallback: check configured main/guest cookies matching `account_name` or index label
         let found_cookie = {
@@ -729,7 +736,7 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
                 Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             };
             sync_account_vip_expire(&state, &label, acct_name, &info);
-            return Json(build_account_info_json(&label, &info)).into_response();
+            return Json(build_account_info_json(&state, &label, &info)).into_response();
         }
         if !is_generic_115_ref(norm_acct) {
             return api_err(
@@ -749,7 +756,12 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     sync_account_vip_expire(&state, driver.account_name(), acct_name, &info);
-    Json(build_account_info_json(driver.account_name(), &info)).into_response()
+    Json(build_account_info_json(
+        &state,
+        driver.account_name(),
+        &info,
+    ))
+    .into_response()
 }
 
 fn sync_account_vip_expire(
@@ -801,13 +813,412 @@ fn find_configured_cookie_by_name(
     None
 }
 
-fn build_account_info_json(account_name: &str, info: &AccountInfo) -> Value {
+const MAX_P115_AVATAR_BYTES: usize = 1024 * 1024;
+const MAX_P115_AVATAR_REDIRECTS: usize = 3;
+const P115_AVATAR_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const P115_AVATAR_NEGATIVE_TTL: Duration = Duration::from_secs(5 * 60);
+const P115_AVATAR_BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn is_valid_115_uid(uid: &str) -> bool {
+    let clean = uid.trim();
+    !clean.is_empty() && clean.len() <= 20 && clean.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn normalize_remote_avatar_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    if normalized.starts_with("http://") || normalized.starts_with("https://") {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+fn build_p115_avatar_proxy_url(state: &AppState, uid: &str, raw_face_url: &str) -> String {
+    let trimmed = raw_face_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("data:image/") {
+        return trimmed.to_owned();
+    }
+    let clean_uid = uid.trim();
+    let Some(normalized) = normalize_remote_avatar_url(trimmed) else {
+        return String::new();
+    };
+    if !is_valid_115_uid(clean_uid) {
+        return String::new();
+    }
+    state.remember_p115_avatar_url(clean_uid, &normalized);
+    let digest = Sha256::digest(normalized.as_bytes());
+    let version = hex::encode(&digest[..6]);
+    format!("/api/115/avatar/{clean_uid}?v={version}")
+}
+
+fn detect_safe_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 4 && bytes.starts_with(b"\x00\x00\x01\x00") {
+        return Some("image/x-icon");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return Some("image/avif");
+    }
+    None
+}
+
+fn build_avatar_image_response(bytes: Bytes, content_type: &str) -> Response {
+    let ct_val = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("image/jpeg"));
+    (
+        StatusCode::OK,
+        [
+            (http_header::CONTENT_TYPE, ct_val),
+            (
+                http_header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            ),
+            (
+                http_header::HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                http_header::HeaderName::from_static("content-security-policy"),
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn find_configured_cookie_by_uid(
+    cookies: &hexgate_core::CookiesConfig,
+    target_uid: &str,
+) -> Option<String> {
+    for acc in cookies
+        .main_cookies
+        .iter()
+        .chain(cookies.guest_cookies.iter())
+    {
+        if !acc.cookie.trim().is_empty()
+            && extract_115_uid_key(&acc.cookie).as_deref() == Some(target_uid)
+        {
+            return Some(acc.cookie.clone());
+        }
+    }
+    None
+}
+
+enum ResolvedAvatarSource {
+    Found(String),
+    KnownAccountNoAvatar,
+    UnknownAccount,
+}
+
+async fn resolve_configured_p115_face_url(state: &AppState, uid: &str) -> ResolvedAvatarSource {
+    if let Some(driver) = state.pool115.driver_by_name(&format!("uid:{uid}")) {
+        return match driver.get_user_info_cached(false).await {
+            Ok(user) => match normalize_remote_avatar_url(&user.face) {
+                Some(url) => ResolvedAvatarSource::Found(url),
+                None => ResolvedAvatarSource::KnownAccountNoAvatar,
+            },
+            Err(_) => ResolvedAvatarSource::KnownAccountNoAvatar,
+        };
+    }
+
+    let cookie_match = {
+        let cfg = state.config.read();
+        find_configured_cookie_by_uid(&cfg.cookies, uid)
+    };
+    if let Some(cookie) = cookie_match {
+        if let Ok(client) = Pan115Client::from_cookie(&cookie, None)
+            && let Ok(user) = client.get_user().await
+            && let Some(url) = normalize_remote_avatar_url(&user.face)
+        {
+            return ResolvedAvatarSource::Found(url);
+        }
+        return ResolvedAvatarSource::KnownAccountNoAvatar;
+    }
+
+    let open_match = {
+        let cfg = state.config.read();
+        cfg.open_platform
+            .accounts
+            .iter()
+            .find(|acc| {
+                acc.user_id.trim() == uid
+                    && (!acc.access_token.trim().is_empty() || !acc.refresh_token.trim().is_empty())
+            })
+            .cloned()
+            .map(|acc| (acc, cfg.clone()))
+    };
+    if let Some((acc, full_cfg)) = open_match {
+        if let Ok(client) = state.get_or_build_open115_client(&acc, &full_cfg)
+            && let Ok(info) = client.get_user_info().await
+            && let Some(url) = normalize_remote_avatar_url(&info.face)
+        {
+            return ResolvedAvatarSource::Found(url);
+        }
+        return ResolvedAvatarSource::KnownAccountNoAvatar;
+    }
+
+    ResolvedAvatarSource::UnknownAccount
+}
+
+async fn fetch_safe_remote_avatar(raw_url: &str) -> Result<(Bytes, &'static str), StatusCode> {
+    fetch_safe_remote_avatar_inner(raw_url, false).await
+}
+
+async fn fetch_safe_remote_avatar_inner(
+    raw_url: &str,
+    allow_private_for_test: bool,
+) -> Result<(Bytes, &'static str), StatusCode> {
+    let initial = normalize_remote_avatar_url(raw_url).ok_or(StatusCode::BAD_GATEWAY)?;
+    let mut current_url = url::Url::parse(&initial).map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    for hop in 0..=MAX_P115_AVATAR_REDIRECTS {
+        if !matches!(current_url.scheme(), "http" | "https") {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        if !allow_private_for_test && hexgate_core::is_private_or_local_url(current_url.as_str()) {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let host = current_url.host_str().ok_or(StatusCode::BAD_GATEWAY)?;
+        let port = current_url
+            .port_or_known_default()
+            .ok_or(StatusCode::BAD_GATEWAY)?;
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+        if addrs.is_empty() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        if !allow_private_for_test
+            && addrs
+                .iter()
+                .any(|addr| hexgate_core::is_private_or_local_ip(addr.ip()))
+        {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .no_proxy()
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+        let mut resp = send_avatar_get(&client, current_url.as_str(), None).await?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            resp = send_avatar_get(&client, current_url.as_str(), Some("https://115.com/")).await?;
+        }
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_P115_AVATAR_REDIRECTS {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            let location = resp
+                .headers()
+                .get(http_header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            current_url = current_url
+                .join(location)
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            continue;
+        }
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if !resp.status().is_success() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_P115_AVATAR_BYTES as u64)
+        {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+            if buf.len().saturating_add(chunk.len()) > MAX_P115_AVATAR_BYTES {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.is_empty() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let mime = detect_safe_image_mime(&buf).ok_or(StatusCode::BAD_GATEWAY)?;
+        return Ok((Bytes::from(buf), mime));
+    }
+
+    Err(StatusCode::BAD_GATEWAY)
+}
+
+async fn send_avatar_get(
+    client: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+) -> Result<reqwest::Response, StatusCode> {
+    let mut req = client
+        .get(url)
+        .header(http_header::USER_AGENT, P115_AVATAR_BROWSER_UA)
+        .header(
+            http_header::ACCEPT,
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        );
+    if let Some(ref_val) = referer {
+        req = req.header(http_header::REFERER, ref_val);
+    }
+    req.send().await.map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+/// Authenticated same-origin proxy for configured 115 account avatars (`GET /api/115/avatar/{uid}`).
+///
+/// Prevents browser CSP (`img-src 'self' data: blob:`) and mixed-content / hotlink blocks on
+/// external 115 & WeChat avatar CDNs without opening an arbitrary-URL SSRF proxy.
+async fn p115_account_avatar(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Response {
+    let clean_uid = uid.trim();
+    if !is_valid_115_uid(clean_uid) {
+        return api_err(StatusCode::BAD_REQUEST, "invalid 115 uid");
+    }
+
+    let mut cached_url = None;
+    if let Some(mut entry) = state.p115_avatar_cache.get_mut(clean_uid) {
+        entry.touched_at = Instant::now();
+        if let (Some(bytes), Some(ct), Some(fetched_at)) =
+            (&entry.bytes, &entry.content_type, entry.fetched_at)
+            && fetched_at.elapsed() < P115_AVATAR_CACHE_TTL
+        {
+            return build_avatar_image_response(bytes.clone(), ct);
+        }
+        if let Some(failed_at) = entry.failed_at
+            && failed_at.elapsed() < P115_AVATAR_NEGATIVE_TTL
+        {
+            return api_err(StatusCode::NOT_FOUND, "115 avatar temporarily unavailable");
+        }
+        if !entry.upstream_url.is_empty() {
+            cached_url = Some(entry.upstream_url.clone());
+        }
+    }
+
+    let upstream_url = match cached_url {
+        Some(url) => url,
+        None => match resolve_configured_p115_face_url(&state, clean_uid).await {
+            ResolvedAvatarSource::Found(url) => {
+                state.remember_p115_avatar_url(clean_uid, &url);
+                url
+            }
+            ResolvedAvatarSource::KnownAccountNoAvatar => {
+                let now = Instant::now();
+                state
+                    .p115_avatar_cache
+                    .entry(clean_uid.to_owned())
+                    .and_modify(|e| {
+                        e.failed_at = Some(now);
+                        e.touched_at = now;
+                    })
+                    .or_insert_with(|| CachedP115Avatar {
+                        upstream_url: String::new(),
+                        bytes: None,
+                        content_type: None,
+                        fetched_at: None,
+                        failed_at: Some(now),
+                        touched_at: now,
+                    });
+                return api_err(StatusCode::NOT_FOUND, "115 avatar not available");
+            }
+            ResolvedAvatarSource::UnknownAccount => {
+                return api_err(StatusCode::NOT_FOUND, "115 account not found");
+            }
+        },
+    };
+
+    match fetch_safe_remote_avatar(&upstream_url).await {
+        Ok((bytes, mime)) => {
+            let now = Instant::now();
+            state
+                .p115_avatar_cache
+                .entry(clean_uid.to_owned())
+                .and_modify(|e| {
+                    e.bytes = Some(bytes.clone());
+                    e.content_type = Some(mime.to_owned());
+                    e.fetched_at = Some(now);
+                    e.failed_at = None;
+                    e.touched_at = now;
+                })
+                .or_insert_with(|| CachedP115Avatar {
+                    upstream_url,
+                    bytes: Some(bytes.clone()),
+                    content_type: Some(mime.to_owned()),
+                    fetched_at: Some(now),
+                    failed_at: None,
+                    touched_at: now,
+                });
+            build_avatar_image_response(bytes, mime)
+        }
+        Err(status) => {
+            let now = Instant::now();
+            state
+                .p115_avatar_cache
+                .entry(clean_uid.to_owned())
+                .and_modify(|e| {
+                    e.failed_at = Some(now);
+                    e.touched_at = now;
+                });
+            api_err(status, "failed to load 115 avatar")
+        }
+    }
+}
+
+fn build_account_info_json(state: &AppState, account_name: &str, info: &AccountInfo) -> Value {
+    let face = build_p115_avatar_proxy_url(state, &info.user_id, &info.face);
     json!({
         "account_name": account_name,
         "user_id": info.user_id,
         "user_name": info.user_name,
-        "face": info.face,
-        "avatar": info.face,
+        "face": face,
+        "avatar": face,
         "level_name": info.level_name,
         "is_vip": info.is_vip,
         "forever": info.forever,
@@ -2431,11 +2842,12 @@ async fn open115_account_info(
                     "token_refreshed": info.token_refreshed,
                 })),
             );
+            let face = build_p115_avatar_proxy_url(&state, &info.user_id, &info.face);
             Json(json!({
                 "account_name": acct_name,
                 "user_id": info.user_id,
                 "user_name": info.user_name,
-                "face": info.face,
+                "face": face,
                 "level_name": info.level_name,
                 "expire": info.expire,
                 "total_size": info.total_size,
@@ -6005,6 +6417,13 @@ mod tests {
         assert_eq!(st_info, StatusCode::OK, "info_raw={info_raw}");
         let info_json: Value = serde_json::from_str(&info_raw).unwrap();
         assert_eq!(info_json["user_name"], "Open115Tester");
+        assert!(
+            info_json["face"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("/api/115/avatar/115007?v=")),
+            "expected same-origin avatar proxy URL, got: {:?}",
+            info_json["face"]
+        );
         assert_eq!(info_json["token_refreshed"], true);
         assert_eq!(info_json["access_token"], "rotated-access-token");
 
@@ -7975,6 +8394,191 @@ mod tests {
             embedded_status,
             StatusCode::OK,
             "embedded STRM run should succeed without public host, got: {embedded_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p115_avatar_proxy_auth_ssrf_and_cache_contract() {
+        let (_dir, state, app, tok) = setup().await;
+
+        // 1. Requires AdminAuth (401 without token)
+        let (st_unauth, _) = call_api_raw(&app, "GET", "/api/115/avatar/4577361", None, None).await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        // 2. Rejects invalid non-numeric UIDs
+        let (st_bad, _) =
+            call_api_raw(&app, "GET", "/api/115/avatar/not-numeric", Some(&tok), None).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+        // 3. Unknown UID returns 404 without polluting cache
+        let (st_missing, _) =
+            call_api_raw(&app, "GET", "/api/115/avatar/999999999", Some(&tok), None).await;
+        assert_eq!(st_missing, StatusCode::NOT_FOUND);
+        assert!(state.p115_avatar_cache.get("999999999").is_none());
+
+        // 4. Proxy URL builder remembers URL and invalidates stale bytes when URL changes
+        let png_bytes = Bytes::from_static(b"\x89PNG\r\n\x1a\nfake-png-body");
+        let jpeg_bytes = Bytes::from_static(b"\xFF\xD8\xFF\xE0fake-jpeg-body");
+
+        let v1 = build_p115_avatar_proxy_url(&state, "4577361", "https://photo.115.com/a.png");
+        assert!(v1.starts_with("/api/115/avatar/4577361?v="), "v1={v1}");
+        state
+            .p115_avatar_cache
+            .entry("4577361".to_owned())
+            .and_modify(|e| {
+                e.bytes = Some(png_bytes.clone());
+                e.content_type = Some("image/png".to_owned());
+                e.fetched_at = Some(Instant::now());
+            });
+
+        // Serve cached avatar with strict security headers
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/115/avatar/4577361")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; sandbox")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body, png_bytes);
+
+        // Changing upstream URL changes version hash & invalidates cached bytes
+        let v2 = build_p115_avatar_proxy_url(&state, "4577361", "//thirdwx.qlogo.cn/mmopen/b.jpg");
+        assert!(v2.starts_with("/api/115/avatar/4577361?v="), "v2={v2}");
+        assert_ne!(v1, v2);
+        let cached_after = state.p115_avatar_cache.get("4577361").unwrap();
+        assert_eq!(
+            cached_after.upstream_url,
+            "https://thirdwx.qlogo.cn/mmopen/b.jpg"
+        );
+        assert!(cached_after.bytes.is_none());
+        drop(cached_after);
+
+        // 5. Production SSRF policy strictly blocks loopback, private, link-local & non-HTTP schemes
+        for blocked in [
+            "http://127.0.0.1:8080/a.png",
+            "http://localhost/a.png",
+            "http://10.0.0.1/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                fetch_safe_remote_avatar(blocked).await,
+                Err(StatusCode::BAD_GATEWAY),
+                "expected SSRF guard to block {blocked}"
+            );
+        }
+
+        // 6. Remote fetch behavior: octet-stream magic sniff, 403 Referer retry, redirect, SVG/oversize reject
+        let png_for_mock = png_bytes.clone();
+        let jpeg_for_mock = jpeg_bytes.clone();
+        let mock = Router::new()
+            .route(
+                "/octet.png",
+                get(move || {
+                    let b = png_for_mock.clone();
+                    async move { ([(header::CONTENT_TYPE, "application/octet-stream")], b) }
+                }),
+            )
+            .route(
+                "/referer-check.jpg",
+                get(move |headers: HeaderMap| {
+                    let b = jpeg_for_mock.clone();
+                    async move {
+                        let ref_hdr = headers
+                            .get(header::REFERER)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if ref_hdr == "https://115.com/" {
+                            (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], b)
+                                .into_response()
+                        } else {
+                            StatusCode::FORBIDDEN.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/referer-check.jpg")],
+                    )
+                }),
+            )
+            .route(
+                "/evil.svg",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "image/svg+xml")],
+                        "<svg onload=alert(1)/>",
+                    )
+                }),
+            )
+            .route(
+                "/huge.png",
+                get(|| async {
+                    let mut big = Vec::with_capacity(MAX_P115_AVATAR_BYTES + 16);
+                    big.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+                    big.resize(MAX_P115_AVATAR_BYTES + 16, b'a');
+                    ([(header::CONTENT_TYPE, "image/png")], big)
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let base = format!("http://{addr}");
+
+        // Production fetch against local mock must still fail closed
+        assert_eq!(
+            fetch_safe_remote_avatar(&format!("{base}/octet.png")).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+
+        // Allow-private test hook validates sniffing, Referer retry, redirects, SVG & size rejection
+        let (got_png, mime_png) =
+            fetch_safe_remote_avatar_inner(&format!("{base}/octet.png"), true)
+                .await
+                .unwrap();
+        assert_eq!(got_png, png_bytes);
+        assert_eq!(mime_png, "image/png");
+
+        let (got_jpeg, mime_jpeg) =
+            fetch_safe_remote_avatar_inner(&format!("{base}/redirect"), true)
+                .await
+                .unwrap();
+        assert_eq!(got_jpeg, jpeg_bytes);
+        assert_eq!(mime_jpeg, "image/jpeg");
+
+        assert_eq!(
+            fetch_safe_remote_avatar_inner(&format!("{base}/evil.svg"), true).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+        assert_eq!(
+            fetch_safe_remote_avatar_inner(&format!("{base}/huge.png"), true).await,
+            Err(StatusCode::BAD_GATEWAY)
         );
     }
 }

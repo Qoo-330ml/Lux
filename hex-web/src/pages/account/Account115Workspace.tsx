@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { Plus, ShieldAlert, User, Users, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import {
   formatSize,
@@ -232,9 +233,9 @@ export function Account115Workspace({
       {/* Left Column: Slim Main Strip + Compact Guest List */}
       <div className="@container min-w-0 space-y-4">
         {/* Main Account Slim Strip */}
-        <section className="space-y-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
+        <section className="space-y-2">
+          <div className="flex flex-col gap-0.5 @[540px]:flex-row @[540px]:items-baseline @[540px]:justify-between @[540px]:gap-2">
+            <div className="flex flex-col gap-0.5 @[540px]:flex-row @[540px]:items-baseline @[540px]:gap-2">
               <h3 className="text-[13px] font-bold text-foreground">管理员主账号</h3>
               <span className="text-[11px] text-muted-foreground">
                 源盘直连与大转小秒传母源，点击卡片可浏览文件夹
@@ -283,17 +284,17 @@ export function Account115Workspace({
 
         {/* Guest Pool Compact Single-Row List (No Card View Toggle) */}
         <section className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-[13px] font-bold text-foreground">访客转存号池</h3>
-              <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-col gap-2 @[640px]:flex-row @[640px]:items-center @[640px]:justify-between">
+            <div className="flex min-w-0 flex-col gap-2 @[640px]:flex-row @[640px]:items-center">
+              <h3 className="shrink-0 text-[13px] font-bold text-foreground">访客转存号池</h3>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar @[640px]:flex-wrap @[640px]:overflow-visible @[640px]:pb-0">
                 <button
                   type="button"
                   onClick={() => onGuestFilterChange("all")}
-                  className={`h-6 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  className={`h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors @[640px]:h-6 @[640px]:text-[11px] ${
                     guestFilter === "all"
-                      ? "border-primary/30 bg-primary/10 font-semibold text-primary"
-                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      ? "border-primary/35 bg-primary/12 font-semibold text-primary"
+                      : "border-transparent bg-muted/45 text-muted-foreground hover:bg-muted hover:text-foreground @[640px]:bg-transparent"
                   }`}
                 >
                   全部 ({guestGroups.length})
@@ -301,10 +302,10 @@ export function Account115Workspace({
                 <button
                   type="button"
                   onClick={() => onGuestFilterChange("playable")}
-                  className={`h-6 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  className={`h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors @[640px]:h-6 @[640px]:text-[11px] ${
                     guestFilter === "playable"
                       ? "border-success/35 bg-success/12 font-semibold text-success"
-                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      : "border-transparent bg-muted/45 text-muted-foreground hover:bg-muted hover:text-foreground @[640px]:bg-transparent"
                   }`}
                 >
                   可播 VIP ({playableCount})
@@ -312,10 +313,10 @@ export function Account115Workspace({
                 <button
                   type="button"
                   onClick={() => onGuestFilterChange("pool")}
-                  className={`h-6 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  className={`h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors @[640px]:h-6 @[640px]:text-[11px] ${
                     guestFilter === "pool"
-                      ? "border-primary/30 bg-primary/10 font-semibold text-primary"
-                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      ? "border-primary/35 bg-primary/12 font-semibold text-primary"
+                      : "border-transparent bg-muted/45 text-muted-foreground hover:bg-muted hover:text-foreground @[640px]:bg-transparent"
                   }`}
                 >
                   公共池 ({publicPoolFilterCount})
@@ -323,10 +324,10 @@ export function Account115Workspace({
                 <button
                   type="button"
                   onClick={() => onGuestFilterChange("bound")}
-                  className={`h-6 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  className={`h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors @[640px]:h-6 @[640px]:text-[11px] ${
                     guestFilter === "bound"
-                      ? "border-primary/30 bg-primary/10 font-semibold text-primary"
-                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      ? "border-primary/35 bg-primary/12 font-semibold text-primary"
+                      : "border-transparent bg-muted/45 text-muted-foreground hover:bg-muted hover:text-foreground @[640px]:bg-transparent"
                   }`}
                 >
                   专属绑定 ({boundFilterCount})
@@ -335,10 +336,10 @@ export function Account115Workspace({
                   <button
                     type="button"
                     onClick={() => onGuestFilterChange("issue")}
-                    className={`h-6 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                    className={`h-7 shrink-0 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors @[640px]:h-6 @[640px]:text-[11px] ${
                       guestFilter === "issue"
                         ? "border-destructive/35 bg-destructive/12 font-semibold text-destructive"
-                        : "border-destructive/20 bg-destructive/5 text-destructive hover:bg-destructive/10"
+                        : "border-destructive/20 bg-destructive/8 text-destructive hover:bg-destructive/12"
                     }`}
                   >
                     不可播 / 待处理 ({guestIssueCount})
@@ -534,14 +535,18 @@ export function Account115Workspace({
                   </span>
                 )}
               </div>
-              <select
+              <Select
                 value={cookies.transfer_fallback_policy || "fallback_main"}
-                onChange={e => onUpdateConfig(["cookies", "transfer_fallback_policy"], e.target.value)}
-                className="h-7 w-full rounded-md border border-border bg-background/70 px-2 text-[11.5px] text-foreground outline-none focus:border-primary"
+                onValueChange={v => onUpdateConfig(["cookies", "transfer_fallback_policy"], v)}
               >
-                <option value="fallback_main">自动回退管理员主号（推荐）</option>
-                <option value="strict_no_main">严禁回退主号（直接拦截播放）</option>
-              </select>
+                <SelectTrigger aria-label="无可用 VIP 小号时的回退策略" className="h-8 w-full rounded-lg px-2.5 py-0 text-[12px] xl:h-7 xl:text-[11.5px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="fallback_main" className="text-[12px]">自动回退管理员主号（推荐）</SelectItem>
+                  <SelectItem value="strict_no_main" className="text-[12px]">严禁回退主号（直接拦截播放）</SelectItem>
+                </SelectContent>
+              </Select>
 
               {/* On-demand per-group fallback overrides */}
               <div className="flex flex-wrap items-center gap-1 pt-0.5">
@@ -588,16 +593,20 @@ export function Account115Workspace({
                   </button>
 
                   {overridePopoverOpen && (
-                    <div className="absolute right-0 top-6 z-30 w-56 rounded-xl border border-border bg-popover p-2 shadow-lg">
+                    <div className="absolute left-0 top-7 z-30 w-56 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-popover p-2 shadow-lg xl:left-auto xl:right-0 xl:top-6">
                       <div className="mb-1.5 text-[10.5px] font-semibold text-muted-foreground">选择覆盖策略与 Emby 用户组</div>
-                      <select
+                      <Select
                         value={overridePolicyDraft}
-                        onChange={e => setOverridePolicyDraft(e.target.value as TransferFallbackPolicy)}
-                        className="mb-1.5 h-7 w-full rounded-md border border-border bg-background px-2 text-[11px] text-foreground outline-none"
+                        onValueChange={v => setOverridePolicyDraft(v as TransferFallbackPolicy)}
                       >
-                        <option value="strict_no_main">严禁回退主号</option>
-                        <option value="fallback_main">允许回退主号</option>
-                      </select>
+                        <SelectTrigger aria-label="按组覆盖回退策略" className="mb-1.5 h-8 w-full rounded-lg px-2 py-0 text-[11.5px] xl:h-7 xl:text-[11px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="strict_no_main" className="text-[12px]">严禁回退主号</SelectItem>
+                          <SelectItem value="fallback_main" className="text-[12px]">允许回退主号</SelectItem>
+                        </SelectContent>
+                      </Select>
                       {availableOverrideGroups.length === 0 ? (
                         <div className="px-1 py-1.5 text-[11px] text-muted-foreground">
                           {embyGroups.length === 0 ? "暂无 Emby 用户组" : "全部用户组已配置覆盖"}
@@ -671,7 +680,7 @@ export function Account115Workspace({
                     添加
                   </button>
                   {directPopoverOpen && (
-                    <div className="absolute right-0 top-6 z-30 w-56 rounded-xl border border-border bg-popover p-1.5 shadow-lg">
+                    <div className="absolute left-0 top-7 z-30 w-56 max-w-[calc(100vw-3rem)] rounded-xl border border-border bg-popover p-1.5 shadow-lg xl:left-auto xl:right-0 xl:top-6">
                       <div className="mb-1.5 grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-0.5 text-[10.5px] font-medium">
                         <button
                           type="button"

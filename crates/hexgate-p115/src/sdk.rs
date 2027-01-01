@@ -1312,7 +1312,7 @@ impl Pan115Client {
         } else {
             ("普通用户".to_owned(), 0, false)
         };
-        let face = json_str(data, &["face"]).unwrap_or_default();
+        let face = extract_user_face_url(data);
         Ok(UserInfo {
             user_id,
             user_name: json_str(data, &["user_name", "name"]).unwrap_or_default(),
@@ -3526,6 +3526,52 @@ fn json_str(v: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+fn normalize_face_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn extract_user_face_url(data: &Value) -> String {
+    if let Some(direct) = json_str(
+        data,
+        &[
+            "face",
+            "face_l",
+            "face_m",
+            "face_s",
+            "user_face_l",
+            "user_face_m",
+            "user_face_s",
+        ],
+    ) {
+        return normalize_face_url(&direct);
+    }
+    if let Some(face_obj) = data.get("face").filter(|v| v.is_object())
+        && let Some(nested) = json_str(
+            face_obj,
+            &[
+                "face_l",
+                "face_m",
+                "face_s",
+                "user_face_l",
+                "user_face_m",
+                "user_face_s",
+                "url",
+            ],
+        )
+    {
+        return normalize_face_url(&nested);
+    }
+    String::new()
+}
+
 fn json_status_i32(v: &Value) -> i32 {
     if let Some(val) = v.get("status") {
         match val {
@@ -4004,6 +4050,35 @@ mod tests {
         assert_eq!(free_user.vip_expire, 0);
         assert_eq!(free_user.effective_vip_expire_at(), Some(0));
         assert_eq!(parse_sso_ent_from_cookie("UID=10086_d1_123; CID=c; SEID=s"), "D1");
+    }
+
+    #[test]
+    fn extract_user_face_url_normalizes_protocol_relative_and_fallback_shapes() {
+        let direct = serde_json::json!({ "face": "  //photo.115.com/avatar/1.jpg  " });
+        assert_eq!(
+            extract_user_face_url(&direct),
+            "https://photo.115.com/avatar/1.jpg"
+        );
+
+        let open_style = serde_json::json!({ "user_face_m": "http://thirdwx.qlogo.cn/mmopen/abc" });
+        assert_eq!(
+            extract_user_face_url(&open_style),
+            "http://thirdwx.qlogo.cn/mmopen/abc"
+        );
+
+        let nested = serde_json::json!({
+            "face": {
+                "face_s": "//face.115.com/s.png",
+                "face_l": "//face.115.com/l.png"
+            }
+        });
+        assert_eq!(
+            extract_user_face_url(&nested),
+            "https://face.115.com/l.png"
+        );
+
+        let empty = serde_json::json!({ "face": "   " });
+        assert_eq!(extract_user_face_url(&empty), "");
     }
 
     #[tokio::test]

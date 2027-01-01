@@ -6,6 +6,7 @@ import { memo, useState } from "react"
 import { AlertTriangle, FolderOpen, Loader2, Plus, QrCode, RefreshCw, Settings } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { formatSize, type CookieEntry } from "@/lib/config"
+import Account115Avatar from "@/features/account/Account115Avatar"
 import type { AccountInfoData } from "@/features/account/types"
 import { shouldIgnoreCardClick } from "./cardClickUtils"
 import {
@@ -77,6 +78,16 @@ const MainAccountCard = memo(function MainAccountCard({
     setEditingName(false)
   }
 
+  const metaSegments = info
+    ? [
+        info.user_name || "已登录",
+        uid ? `UID ${uid}` : null,
+        expireStr ? `到期 ${expireStr}` : null,
+      ].filter((seg): seg is string => Boolean(seg))
+    : [
+        uid ? `UID ${uid}` : (hasAnyCookie ? "Cookie 已配置，未拉取信息" : "尚未配置主账号 Cookie"),
+      ]
+
   return (
     <div
       onClick={e => {
@@ -84,23 +95,26 @@ const MainAccountCard = memo(function MainAccountCard({
         if (shouldIgnoreCardClick(e.target, e.currentTarget)) return
         onOpenFiles()
       }}
-      className={`overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all ${
+      className={`@container overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all ${
         hasAnyCookie && onOpenFiles
           ? "cursor-pointer hover:border-primary/45 hover:shadow-sm"
           : "hover:border-border"
       }`}
     >
-      <div className="space-y-2.5 px-3.5 py-3">
-        {/* Top Row: Identity + Quick Actions (never clipped) */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            {info?.face ? (
-              <img src={info.face} alt="" loading="lazy" decoding="async" className="h-9 w-9 shrink-0 rounded-lg border border-border/60 object-cover" />
-            ) : (
-              <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-primary text-[12px] font-bold tracking-tight text-primary-foreground">
-                115
-              </div>
-            )}
+      <div className="space-y-3 px-3.5 py-3.5 @[540px]:space-y-2.5 @[540px]:py-3">
+        {/* Top Row: Identity + Quick Actions (stacked on narrow containers, inline on wide) */}
+        <div className="flex flex-col gap-2.5 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
+          <div className="flex min-w-0 flex-1 items-start gap-3 @[540px]:items-center @[540px]:gap-2.5">
+            <Account115Avatar
+              face={info?.face}
+              uid={uid}
+              className="h-10 w-10 shrink-0 rounded-xl border border-border/60 object-cover @[540px]:h-9 @[540px]:w-9 @[540px]:rounded-lg"
+              fallback={
+                <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-primary text-[12px] font-bold tracking-tight text-primary-foreground @[540px]:h-9 @[540px]:w-9 @[540px]:rounded-lg">
+                  115
+                </div>
+              }
+            />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 {editingName ? (
@@ -123,73 +137,94 @@ const MainAccountCard = memo(function MainAccountCard({
                       setDraftName(primary?.name || displayName)
                       setEditingName(true)
                     }}
-                    className="-ml-1 max-w-full truncate rounded px-1 text-left text-[14px] font-semibold text-foreground transition-colors hover:bg-muted/70"
+                    className="-ml-1 max-w-full truncate rounded px-1 text-left text-[14.5px] font-semibold text-foreground transition-colors hover:bg-muted/70 @[540px]:text-[14px]"
                   >
                     {displayName}
                   </button>
                 )}
                 {info?.level_name && (
-                  <span className="inline-flex h-[18px] shrink-0 items-center rounded-full bg-primary/10 px-2 text-[10.5px] font-semibold text-primary">
+                  <span className="inline-flex h-[18px] shrink-0 items-center rounded-full bg-primary/12 px-2 text-[10.5px] font-semibold text-primary">
                     {info.level_name}
                   </span>
                 )}
                 <span className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-2 text-[10.5px] font-semibold tabular-nums ${
-                  activeCount > 0 ? "bg-success/10 text-success" : "bg-destructive/10 text-destructive"
+                  activeCount > 0 ? "bg-success/12 text-success" : "bg-destructive/12 text-destructive"
                 }`}>
                   {activeCount}/{totalCount} 在线
                 </span>
                 {directMainCount > 0 && (
-                  <span className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-primary/25 bg-primary/8 px-2 text-[10px] font-semibold text-primary tabular-nums">
+                  <span className="inline-flex h-[18px] shrink-0 items-center rounded-full border border-primary/25 bg-primary/10 px-2 text-[10px] font-semibold text-primary tabular-nums">
                     P0 直连 {directMainCount}
                   </span>
                 )}
               </div>
-              <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-muted-foreground tabular-nums">
-                <span>
-                  {info
-                    ? `${info.user_name || "已登录"}${uid ? ` · UID ${uid}` : ""}`
-                    : (uid ? `UID ${uid}` : (hasAnyCookie ? "Cookie 已配置，未拉取信息" : "尚未配置主账号 Cookie"))}
-                </span>
-                {expireStr && <span className="shrink-0">· 到期 {expireStr}</span>}
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground tabular-nums @[540px]:mt-0.5">
+                {metaSegments.map((seg, idx) => (
+                  <span key={`${idx}-${seg}`} className="inline-flex items-center gap-2 whitespace-nowrap">
+                    {idx > 0 && <span aria-hidden="true" className="text-muted-foreground/45">·</span>}
+                    <span>{seg}</span>
+                  </span>
+                ))}
               </div>
             </div>
           </div>
 
           {/* Quick Actions */}
-          <div className="flex shrink-0 items-center gap-1.5">
-            {hasAnyCookie && onOpenFiles && (
-              <Button variant="ghost" size="icon-sm" onClick={onOpenFiles} title="浏览主账号文件夹" className="h-7 w-7 text-muted-foreground hover:text-primary">
-                <FolderOpen className="h-3.5 w-3.5" />
+          <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/50 pt-2.5 @[540px]:shrink-0 @[540px]:justify-end @[540px]:border-t-0 @[540px]:pt-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="xs" onClick={onAddAndScan} className="h-8 border-primary/30 bg-primary/10 px-3 text-[12px] font-medium text-primary hover:bg-primary/15 @[540px]:h-7 @[540px]:px-2.5 @[540px]:text-[11.5px]">
+                <QrCode className="h-3.5 w-3.5" />
+                扫码加端
               </Button>
-            )}
+              <Button variant="outline" size="xs" onClick={() => onOpenCredentials(0)} className="h-8 bg-background/60 px-3 text-[12px] @[540px]:h-7 @[540px]:px-2.5 @[540px]:text-[11.5px]">
+                <Settings className="h-3.5 w-3.5" />
+                管理凭据 ({totalCount})
+              </Button>
+            </div>
             {hasAnyCookie && (
-              <Button variant="ghost" size="icon-sm" onClick={onRefreshInfo} disabled={loading} title="刷新主账号容量" className="h-7 w-7">
-                {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              </Button>
+              <div className="flex items-center gap-1">
+                {onOpenFiles && (
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={onOpenFiles}
+                    title="浏览主账号文件夹"
+                    aria-label="浏览主账号文件夹"
+                    className="h-8 w-8 text-muted-foreground hover:text-primary @[540px]:h-7 @[540px]:w-7"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onRefreshInfo}
+                  disabled={loading}
+                  title="刷新主账号容量"
+                  aria-label="刷新主账号容量"
+                  className="h-8 w-8 @[540px]:h-7 @[540px]:w-7"
+                >
+                  {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                </Button>
+              </div>
             )}
-            <Button variant="outline" size="xs" onClick={onAddAndScan} className="h-7 border-primary/30 bg-primary/10 px-2.5 text-[11.5px] font-medium text-primary hover:bg-primary/15">
-              <QrCode className="h-3.5 w-3.5" />
-              扫码加端
-            </Button>
-            <Button variant="outline" size="xs" onClick={() => onOpenCredentials(0)} className="h-7 bg-background/60 px-2.5 text-[11.5px]">
-              <Settings className="h-3.5 w-3.5" />
-              管理凭据 ({totalCount})
-            </Button>
           </div>
         </div>
 
-        {/* Inline Sleek Capacity Bar */}
+        {/* Capacity Bar: 2-row grid on narrow cards, 3-col inline on wider cards */}
         {hasAnyCookie ? (
           info ? (
-            <div className="flex items-center gap-3 text-[11.5px] tabular-nums">
-              <span className="shrink-0">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 text-[11.5px] tabular-nums @[420px]:grid-cols-[auto_minmax(60px,1fr)_auto] @[420px]:gap-x-3">
+              <span className="truncate">
                 <span className="font-semibold text-foreground">{formatSize(info.used_size)}</span>
                 <span className="ml-1 text-[11px] text-muted-foreground">/ {formatSize(info.total_size)}</span>
               </span>
-              <div className="h-1.5 min-w-[60px] flex-1 overflow-hidden rounded-full bg-muted">
+              <div className="col-span-2 row-start-2 h-1.5 w-full overflow-hidden rounded-full bg-muted @[420px]:col-span-1 @[420px]:col-start-2 @[420px]:row-start-1">
                 <div className={`h-full rounded-full transition-all duration-300 ${barToneClass}`} style={{ width: `${pct}%` }} />
               </div>
-              <span className={`shrink-0 text-[11px] font-semibold ${pctToneClass}`}>{pct.toFixed(1)}%</span>
+              <span className={`justify-self-end text-[11px] font-semibold @[420px]:col-start-3 @[420px]:row-start-1 ${pctToneClass}`}>
+                {pct.toFixed(1)}%
+              </span>
             </div>
           ) : (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11.5px] text-muted-foreground">
@@ -236,9 +271,9 @@ const MainAccountCard = memo(function MainAccountCard({
       )}
 
       {/* Bottom Multi-Cookie Slot Strip (Full Width, No Half-Width Squeeze) */}
-      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 bg-muted/30 px-3.5 py-2">
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 bg-muted/35 px-3.5 py-2.5 @[540px]:py-2">
         <span
-          className="mr-0.5 text-[10.5px] font-semibold text-muted-foreground"
+          className="w-full text-[11px] font-semibold text-muted-foreground @[540px]:mr-0.5 @[540px]:w-auto @[540px]:text-[10.5px]"
           title="同账号多端共享限流配额与风控冷却，用于并发播放分担与单端掉线热备"
         >
           多端槽位
@@ -264,7 +299,7 @@ const MainAccountCard = memo(function MainAccountCard({
               type="button"
               title={`${slot.name || `Cookie #${si + 1}`}${slotUID ? ` · UID ${slotUID}` : ""}${slotSSOEnt ? ` (${slotSSOEnt})` : ""} · ${!hasVal ? "待填写" : slot.enabled ? "已启用" : "已禁用"}${isConflictingSlot ? " · 同终端类型冲突" : ""} · 点击管理`}
               onClick={() => onOpenCredentials(si)}
-              className={`inline-flex h-[22px] max-w-[180px] items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-all ${pillClass}`}
+              className={`inline-flex h-6 max-w-[180px] items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-all @[540px]:h-[22px] ${pillClass}`}
             >
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
               <span className="truncate">{appLabel}</span>
@@ -282,7 +317,7 @@ const MainAccountCard = memo(function MainAccountCard({
         <button
           type="button"
           onClick={onAddAndScan}
-          className="inline-flex h-[22px] items-center gap-1 rounded-md border border-dashed border-border px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+          className="inline-flex h-6 items-center gap-1 rounded-md border border-dashed border-border px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary @[540px]:h-[22px]"
         >
           <Plus className="h-3 w-3" />
           添加 Cookie

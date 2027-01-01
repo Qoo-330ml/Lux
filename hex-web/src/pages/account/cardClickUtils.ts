@@ -7,8 +7,11 @@ export function shouldIgnoreCardClick(
   currentTarget: EventTarget | null,
 ): boolean {
   if (!(target instanceof Element)) return false
+  if (currentTarget instanceof Element && !currentTarget.contains(target)) {
+    return true
+  }
   const interactive = target.closest(
-    'button, a, input, select, textarea, label, [role="button"], [role="switch"], [role="menu"], [role="menuitem"], [data-stop-card-click="true"]',
+    'button, a, input, select, textarea, label, [role="button"], [role="combobox"], [role="listbox"], [role="option"], [role="switch"], [role="menu"], [role="menuitem"], [data-stop-card-click="true"]',
   )
   return Boolean(interactive && interactive !== currentTarget)
 }

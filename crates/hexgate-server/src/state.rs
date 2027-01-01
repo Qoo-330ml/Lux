@@ -94,6 +94,17 @@ pub struct CachedNon115Url {
     pub expires_at: Instant,
 }
 
+/// Bounded in-memory cache entry for same-origin proxied 115 account avatars (`GET /api/115/avatar/{uid}`).
+#[derive(Debug, Clone)]
+pub struct CachedP115Avatar {
+    pub upstream_url: String,
+    pub bytes: Option<bytes::Bytes>,
+    pub content_type: Option<String>,
+    pub fetched_at: Option<Instant>,
+    pub failed_at: Option<Instant>,
+    pub touched_at: Instant,
+}
+
 /// Runtime tracking entry for manually submitted 115 offline downloads awaiting completion & organize.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ManualOfflineTrackEntry {
@@ -732,6 +743,7 @@ pub struct AppState {
     pub(crate) emby_source_cache: Arc<DashMap<String, (String, Instant)>>,
     pub(crate) emby_item_user_cache: Arc<DashMap<String, (String, Instant)>>,
     pub(crate) emby_host_dns_cache: Arc<DashMap<String, (Vec<std::net::IpAddr>, Instant)>>,
+    pub(crate) p115_avatar_cache: Arc<DashMap<String, CachedP115Avatar>>,
     pub(crate) plugin_stream_modes: Arc<DashMap<String, String>>,
     pub(crate) proxy_http: reqwest::Client,
     pub(crate) cdn_http: reqwest::Client,
@@ -3394,6 +3406,7 @@ impl AppState {
             emby_source_cache: Arc::new(DashMap::new()),
             emby_item_user_cache: Arc::new(DashMap::new()),
             emby_host_dns_cache: Arc::new(DashMap::new()),
+            p115_avatar_cache: Arc::new(DashMap::new()),
             plugin_stream_modes: Arc::new(DashMap::new()),
             proxy_http,
             cdn_http,
@@ -4541,6 +4554,64 @@ impl AppState {
         let count = self.non115_url_cache.len();
         self.non115_url_cache.clear();
         count
+    }
+
+    /// Record the authoritative upstream avatar URL for a 115 UID in the bounded in-memory cache.
+    ///
+    /// Invalidates cached image bytes when the upstream URL changes so avatar updates propagate
+    /// immediately without waiting for TTL expiry.
+    pub(crate) fn remember_p115_avatar_url(&self, uid: &str, raw_face_url: &str) {
+        const MAX_P115_AVATAR_CACHE_ENTRIES: usize = 128;
+
+        let clean_uid = uid.trim();
+        if clean_uid.is_empty()
+            || clean_uid.len() > 20
+            || !clean_uid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return;
+        }
+        let trimmed_url = raw_face_url.trim();
+        let normalized_url = if trimmed_url.starts_with("//") {
+            format!("https:{trimmed_url}")
+        } else {
+            trimmed_url.to_owned()
+        };
+        if !(normalized_url.starts_with("http://") || normalized_url.starts_with("https://")) {
+            return;
+        }
+
+        let now = Instant::now();
+        if !self.p115_avatar_cache.contains_key(clean_uid)
+            && self.p115_avatar_cache.len() >= MAX_P115_AVATAR_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .p115_avatar_cache
+                .iter()
+                .min_by_key(|entry| entry.value().touched_at)
+                .map(|entry| entry.key().clone())
+        {
+            self.p115_avatar_cache.remove(&oldest_key);
+        }
+
+        self.p115_avatar_cache
+            .entry(clean_uid.to_owned())
+            .and_modify(|existing| {
+                if existing.upstream_url != normalized_url {
+                    existing.upstream_url = normalized_url.clone();
+                    existing.bytes = None;
+                    existing.content_type = None;
+                    existing.fetched_at = None;
+                }
+                existing.failed_at = None;
+                existing.touched_at = now;
+            })
+            .or_insert_with(|| CachedP115Avatar {
+                upstream_url: normalized_url,
+                bytes: None,
+                content_type: None,
+                fetched_at: None,
+                failed_at: None,
+                touched_at: now,
+            });
     }
 
     /// Check whether `msg_id` was already handled within the 10-minute WeCom dedupe window.
