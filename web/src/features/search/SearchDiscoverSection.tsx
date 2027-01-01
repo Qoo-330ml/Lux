@@ -11,7 +11,7 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, us
 import { Link, useNavigate } from "react-router-dom";
 import { apiFetch } from "@/lib/utils";
 import { getErrorMessage } from "@/lib/config";
-import { TMDB_POSTER_BASE } from "@/lib/tmdbImage";
+import { resolveTmdbPosterUrl } from "@/lib/tmdbImage";
 import { ToastContext } from "@/lib/toast";
 import type {
   DiscoverCard,
@@ -22,6 +22,7 @@ import type {
   StorageOption,
 } from "@/pages/subscriptions/types";
 import type { MediaItem } from "../../lib/api/types";
+import { posterUrlWithFallback } from "../../lib/media/display";
 
 const PrepareSubscriptionDialog = lazy(() => import("@/pages/subscriptions/PrepareSubscriptionDialog"));
 const MediaResourceSearchDrawer = lazy(() => import("@/pages/subscriptions/MediaResourceSearchDrawer"));
@@ -30,6 +31,7 @@ export type ReconciledDiscoverEntry = {
   item: DiscoverCard;
   inLibrary: boolean;
   localItemId?: string;
+  localPosterUrl?: string;
 };
 
 type SubscriptionMetaCache = {
@@ -70,24 +72,24 @@ export function partitionDiscoverItems(
   discoverItems: readonly DiscoverCard[],
   localMediaItems: readonly MediaItem[],
 ): ReconciledDiscoverEntry[] {
-  const localByKindTmdb = new Map<string, string>();
-  const localByKindTitleYear = new Map<string, string>();
+  const localByKindTmdb = new Map<string, MediaItem>();
+  const localByKindTitleYear = new Map<string, MediaItem>();
 
   for (const local of localMediaItems) {
     const kind = localKindOf(local);
     if (!kind) continue;
     const tmdbId = readLocalTmdbId(local);
     if (tmdbId) {
-      localByKindTmdb.set(`${kind}:${tmdbId}`, local.id);
+      localByKindTmdb.set(`${kind}:${tmdbId}`, local);
     }
     const year = local.productionYear ?? 0;
     const title = normalizeTitle(local.title ?? local.name);
     if (title) {
-      localByKindTitleYear.set(`${kind}:${title}:${year}`, local.id);
+      localByKindTitleYear.set(`${kind}:${title}:${year}`, local);
     }
     const originalTitle = normalizeTitle(local.originalTitle);
     if (originalTitle) {
-      localByKindTitleYear.set(`${kind}:${originalTitle}:${year}`, local.id);
+      localByKindTitleYear.set(`${kind}:${originalTitle}:${year}`, local);
     }
   }
 
@@ -98,13 +100,58 @@ export function partitionDiscoverItems(
       (item.original_title
         ? localByKindTitleYear.get(`${item.kind}:${normalizeTitle(item.original_title)}:${item.year || 0}`)
         : undefined);
-    const localItemId = byTmdb ?? byTitle;
+    const localItem = byTmdb ?? byTitle;
+    const localItemId = localItem?.id;
+    const localPosterUrl = localItem ? posterUrlWithFallback(localItem, undefined, 360) : undefined;
     const inLibrary = Boolean(localItemId) || Boolean(item.emby_episode_count && item.emby_episode_count > 0);
-    return { item, inLibrary, localItemId };
+    return { item, inLibrary, localItemId, localPosterUrl };
   });
 
   // Prioritize items missing from the library while keeping original relevance order within each group.
   return entries.sort((a, b) => Number(a.inLibrary) - Number(b.inLibrary));
+}
+
+function DiscoverPosterImage({
+  item,
+  localPosterUrl,
+}: {
+  item: DiscoverCard;
+  localPosterUrl?: string;
+}) {
+  const candidates = useMemo(() => {
+    const list: string[] = [];
+    if (localPosterUrl) list.push(localPosterUrl);
+    const tmdbPoster = resolveTmdbPosterUrl(item.poster_path, "w342");
+    if (tmdbPoster && !list.includes(tmdbPoster)) list.push(tmdbPoster);
+    return list;
+  }, [item.poster_path, localPosterUrl]);
+
+  const candidateKey = candidates.join("|");
+  const [candidateIndex, setCandidateIndex] = useState(0);
+
+  useEffect(() => {
+    setCandidateIndex(0);
+  }, [candidateKey]);
+
+  const activeSrc = candidates[candidateIndex];
+  if (!activeSrc) {
+    return (
+      <div className="lux-search-discover-poster-fallback" aria-hidden="true">
+        {item.kind === "movie" ? <Film size={26} /> : <Tv size={26} />}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={activeSrc}
+      alt={item.title}
+      loading="lazy"
+      decoding="async"
+      className="lux-search-discover-poster-img"
+      onError={() => setCandidateIndex((current) => current + 1)}
+    />
+  );
 }
 
 export function buildKeywordResourceCard(keyword: string): DiscoverCard {
@@ -408,22 +455,10 @@ export function SearchDiscoverSection({
         {visibleEntries.length > 0 ? (
           <>
             <div className="lux-search-discover-grid">
-              {visibleEntries.map(({ item, inLibrary, localItemId }) => {
+              {visibleEntries.map(({ item, inLibrary, localItemId, localPosterUrl }) => {
                 const posterContent = (
                   <>
-                    {item.poster_path ? (
-                      <img
-                        src={`${TMDB_POSTER_BASE}${item.poster_path}`}
-                        alt={item.title}
-                        loading="lazy"
-                        decoding="async"
-                        className="lux-search-discover-poster-img"
-                      />
-                    ) : (
-                      <div className="lux-search-discover-poster-fallback" aria-hidden="true">
-                        {item.kind === "movie" ? <Film size={26} /> : <Tv size={26} />}
-                      </div>
-                    )}
+                    <DiscoverPosterImage item={item} localPosterUrl={localPosterUrl} />
                     <span className="lux-search-discover-kind">
                       {item.kind === "movie" ? "电影" : "剧集"}
                     </span>

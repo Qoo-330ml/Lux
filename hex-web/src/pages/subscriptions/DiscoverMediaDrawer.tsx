@@ -5,7 +5,7 @@ import { getErrorMessage } from "@/lib/config"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import SlidePanel from "@/components/SlidePanel"
-import { TMDB_IMAGE_BASE } from "./constants"
+import { resolveTmdbPosterUrl } from "@/lib/tmdbImage"
 import type { DiscoverCard } from "./types"
 
 type Props = {
@@ -31,11 +31,13 @@ export default function DiscoverMediaDrawer({
   const [searchKind, setSearchKind] = useState<string>("multi")
   const [searching, setSearching] = useState(false)
   const [results, setResults] = useState<DiscoverCard[]>([])
+  const [failedPosterKeys, setFailedPosterKeys] = useState<Record<string, boolean>>({})
   const [showAll, setShowAll] = useState(false)
 
   useEffect(() => {
     if (clearSignal > 0) {
       setResults([])
+      setFailedPosterKeys({})
     }
   }, [clearSignal])
 
@@ -50,6 +52,7 @@ export default function DiscoverMediaDrawer({
       )
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || "检索失败")
+      setFailedPosterKeys({})
       setResults(Array.isArray(data.results) ? data.results : [])
     } catch (err: unknown) {
       onError(getErrorMessage(err))
@@ -151,16 +154,20 @@ export default function DiscoverMediaDrawer({
               )}
             </div>
             <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 sm:gap-3">
-              {visibleResults.map(item => (
+              {visibleResults.map(item => {
+                const cardKey = `${item.kind}-${item.tmdb_id}-${item.poster_path ?? ""}`
+                const posterUrl = !failedPosterKeys[cardKey] ? resolveTmdbPosterUrl(item.poster_path, "w342") : null
+                return (
                 <div key={`${item.kind}-${item.tmdb_id}`} className="group flex flex-col">
                   <div className="hg-poster-frame relative aspect-[2/3] w-full overflow-hidden rounded-[10px] bg-secondary transition-transform duration-200 group-hover:-translate-y-0.5">
-                    {item.poster_path ? (
+                    {posterUrl ? (
                       <img
-                        src={`${TMDB_IMAGE_BASE}${item.poster_path}`}
+                        src={posterUrl}
                         alt={item.title}
                         loading="lazy"
                         decoding="async"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        onError={() => setFailedPosterKeys(prev => ({ ...prev, [cardKey]: true }))}
                       />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center bg-secondary text-muted-foreground">
@@ -226,7 +233,8 @@ export default function DiscoverMediaDrawer({
                     </div>
                   </div>
                 </div>
-              ))}
+                )
+              })}
             </div>
           </div>
         ) : (

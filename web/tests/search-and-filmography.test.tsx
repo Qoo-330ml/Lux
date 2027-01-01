@@ -8,6 +8,8 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { PersonDetailPage } from "../src/features/detail/PersonDetailPage";
 import { isValidPeopleSearchQuery, SearchPage } from "../src/features/search/SearchPage";
 import { partitionDiscoverItems } from "../src/features/search/SearchDiscoverSection";
+import { resolveTmdbPosterUrl, TMDB_POSTER_BASE, TMDB_THUMB_BASE } from "@/lib/tmdbImage";
+import { TMDB_IMAGE_BASE } from "@/pages/subscriptions/constants";
 import { addRecentSearch, loadRecentSearches } from "../src/features/search/recent-searches";
 import { api, ApiError } from "../src/lib/api/client";
 import { queryKeys } from "../src/lib/api/query-keys";
@@ -696,5 +698,106 @@ describe("actor search and filmography", () => {
     await flushReact();
 
     expect(fetchSpy.mock.calls.some(([req]) => String(req).includes("/subscriptions/prepare"))).toBe(true);
+  });
+
+  it("routes discover posters through Lux's TMDB image proxy, prefers local library posters when owned, and falls back cleanly on image error", async () => {
+    expect(TMDB_THUMB_BASE).toBe("/api/v1/discover/images/tmdb/w185");
+    expect(TMDB_POSTER_BASE).toBe("/api/v1/discover/images/tmdb/w342");
+    expect(TMDB_IMAGE_BASE).toBe("/api/v1/discover/images/tmdb/w342");
+    expect(resolveTmdbPosterUrl("/nanjing.jpg", "w342")).toBe("/api/v1/discover/images/tmdb/w342/nanjing.jpg");
+    expect(resolveTmdbPosterUrl("nanjing.jpg", "w185")).toBe("/api/v1/discover/images/tmdb/w185/nanjing.jpg");
+    expect(resolveTmdbPosterUrl("https://image.tmdb.org/t/p/w500/nanjing.jpg", "w342")).toBe(
+      "/api/v1/discover/images/tmdb/w342/nanjing.jpg",
+    );
+    expect(resolveTmdbPosterUrl("https://img1.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg")).toBe(
+      "https://img1.doubanio.com/view/photo/s_ratio_poster/public/p1.jpg",
+    );
+    expect(resolveTmdbPosterUrl("../etc/passwd")).toBeNull();
+
+    vi.spyOn(api, "search").mockResolvedValue({
+      items: [
+        {
+          id: "series-nanjing",
+          title: "我们生活在南京",
+          itemType: "SERIES",
+          productionYear: 2026,
+          providerIds: { Tmdb: "301" },
+          imageTags: { poster: "tag-local-1" },
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 24,
+    });
+    vi.spyOn(api, "searchPeople").mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 12 });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/discover/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                kind: "tv",
+                tmdb_id: 301,
+                title: "我们生活在南京",
+                year: 2026,
+                original_language: "zh",
+                poster_path: "/tv_nanjing.jpg",
+                subscribed: false,
+              },
+              {
+                kind: "movie",
+                tmdb_id: 302,
+                title: "我们生活在南京",
+                year: 0,
+                original_language: "zh",
+                poster_path: "/movie_nanjing.jpg",
+                subscribed: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.me, {
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true },
+    });
+    root = createRoot(container!);
+
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/search?q=我们生活在南京"]}>
+            <Routes><Route path="search" element={<SearchPage />} /></Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    const discoverImgs = [...(container?.querySelectorAll<HTMLImageElement>(".lux-search-discover-poster-img") ?? [])];
+    expect(discoverImgs).toHaveLength(2);
+    // Out-of-library card appears first and uses Lux's server-side TMDB proxy instead of direct image.tmdb.org.
+    expect(discoverImgs[0]?.getAttribute("src")).toBe("/api/v1/discover/images/tmdb/w342/movie_nanjing.jpg");
+    // In-library reconciled card reuses the local Lux poster first.
+    expect(discoverImgs[1]?.getAttribute("src")).toBe("/api/v1/items/series-nanjing/images/poster?tag=tag-local-1&w=360");
+
+    // If the local poster fails, it falls back to Lux's TMDB proxy; if that also fails, it renders the fallback icon cleanly.
+    await act(async () => {
+      discoverImgs[1]?.dispatchEvent(new Event("error"));
+    });
+    expect(discoverImgs[1]?.getAttribute("src")).toBe("/api/v1/discover/images/tmdb/w342/tv_nanjing.jpg");
+
+    await act(async () => {
+      discoverImgs[0]?.dispatchEvent(new Event("error"));
+      discoverImgs[1]?.dispatchEvent(new Event("error"));
+    });
+    expect(container?.querySelectorAll(".lux-search-discover-poster-img")).toHaveLength(0);
+    expect(container?.querySelectorAll(".lux-search-discover-poster-fallback")).toHaveLength(2);
   });
 });

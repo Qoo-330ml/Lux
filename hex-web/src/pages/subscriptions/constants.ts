@@ -84,7 +84,7 @@ export function formatActivityEventLabel(eventType: string): string {
   return ACTIVITY_EVENT_LABELS[eventType] || eventType
 }
 
-export const TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
+export { TMDB_POSTER_BASE as TMDB_IMAGE_BASE } from "@/lib/tmdbImage"
 
 export const COUNTRY_PRESETS = [
   { value: "CN", label: "中国大陆 (CN)" },
