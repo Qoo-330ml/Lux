@@ -232,10 +232,10 @@ impl Database {
             .iter()
             .copied()
             .filter(|entry| {
-                entry.strm_target.is_some()
-                    && (discovery_format_version != 3
-                        || successfully_seen_paths.contains(entry.relative_path.as_str()))
+                discovery_format_version != 3
+                    || successfully_seen_paths.contains(entry.relative_path.as_str())
             })
+            .filter_map(|entry| entry.strm_target.as_ref().map(|target| (entry, target)))
             .collect::<Vec<_>>();
         if strm_entries.is_empty() {
             return Ok(0);
@@ -266,8 +266,7 @@ impl Database {
                        )"
                 );
                 let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
-                for entry in chunk {
-                    let target = entry.strm_target.as_ref().expect("filtered Some");
+                for (entry, target) in chunk {
                     statement = statement
                         .bind(&entry.filesystem_entry_id)
                         .bind(target.external_url.as_deref())
@@ -315,8 +314,7 @@ impl Database {
                        )"
                 );
                 let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
-                for entry in chunk {
-                    let target = entry.strm_target.as_ref().expect("filtered Some");
+                for (entry, target) in chunk {
                     statement = statement
                         .bind(&entry.filesystem_entry_id)
                         .bind(&entry.relative_path)
