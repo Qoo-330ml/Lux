@@ -465,8 +465,21 @@ impl LibraryCoverService {
         let mut canonical_roots = HashMap::<PathBuf, Option<PathBuf>>::new();
         let mut poster_paths = Vec::with_capacity(AUTO_LIBRARY_COVER_PATH_PREFETCH);
         let mut seen_items = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        let mut seen_content_tags = HashSet::new();
         for candidate in candidates {
             if !seen_items.insert(candidate.item_id) {
+                continue;
+            }
+            let content_tag = candidate
+                .content_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned);
+            if let Some(tag) = content_tag.as_ref()
+                && seen_content_tags.contains(tag)
+            {
                 continue;
             }
             let raw_root = PathBuf::from(&candidate.root_path);
@@ -480,6 +493,9 @@ impl LibraryCoverService {
             let Ok(poster_path) = fs::canonicalize(&candidate.local_path).await else {
                 continue;
             };
+            if seen_paths.contains(&poster_path) {
+                continue;
+            }
             let in_media_root = canonical_root
                 .as_ref()
                 .is_some_and(|root| poster_path != *root && poster_path.starts_with(root));
@@ -511,6 +527,10 @@ impl LibraryCoverService {
                 || metadata.len() > MAX_COVER_SOURCE_POSTER_BYTES
             {
                 continue;
+            }
+            seen_paths.insert(poster_path.clone());
+            if let Some(tag) = content_tag {
+                seen_content_tags.insert(tag);
             }
             poster_paths.push(poster_path);
             if poster_paths.len() == AUTO_LIBRARY_COVER_PATH_PREFETCH {

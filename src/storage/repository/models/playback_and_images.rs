@@ -428,6 +428,7 @@ pub(crate) struct StoredLibraryPoster {
     pub(crate) item_id: String,
     pub(crate) local_path: String,
     pub(crate) root_path: String,
+    pub(crate) content_tag: Option<String>,
 }
 
 pub(crate) fn stored_item_image(row: sqlx::any::AnyRow) -> Result<StoredItemImage, sqlx::Error> {

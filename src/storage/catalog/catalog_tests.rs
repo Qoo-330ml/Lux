@@ -3632,14 +3632,17 @@ mod item_image_row_decoding_tests {
                  INSERT INTO media_items (
                      id, library_id, item_type, title, sort_title, identification_status,
                      has_available_source
-                 ) VALUES (
-                     'img-episode', 'img-lib', 'EPISODE', 'Episode', 'episode',
-                     'LOCAL_CONFIRMED', 1
-                 );
+                 ) VALUES
+                     ('img-series', 'img-lib', 'SERIES', 'Series', 'series',
+                      'LOCAL_CONFIRMED', 0),
+                     ('img-episode', 'img-lib', 'EPISODE', 'Episode', 'episode',
+                      'LOCAL_CONFIRMED', 1);
                  INSERT INTO item_images (
                      id, item_id, image_type, image_index, local_path, content_tag,
                      source, width, height
                  ) VALUES
+                     ('img-series-poster', 'img-series', 'POSTER', 0, '/img/series-poster.jpg',
+                      'series-tag', 'LOCAL', 600, 900),
                      ('img-poster', 'img-episode', 'POSTER', 0, '/img/poster.jpg', 'tag',
                       'LOCAL', 800, 600),
                      ('img-fanart', 'img-episode', 'FANART', 0, '/img/shared.jpg', NULL,
@@ -3721,9 +3724,10 @@ mod item_image_row_decoding_tests {
             .list_random_library_poster_paths("img-lib", 10)
             .await?;
         assert_eq!(posters.len(), 1);
-        assert_eq!(posters[0].item_id, "img-episode");
-        assert_eq!(posters[0].local_path, "/img/poster.jpg");
+        assert_eq!(posters[0].item_id, "img-series");
+        assert_eq!(posters[0].local_path, "/img/series-poster.jpg");
         assert_eq!(posters[0].root_path, "/img");
+        assert_eq!(posters[0].content_tag.as_deref(), Some("series-tag"));
         Ok(())
     }
 

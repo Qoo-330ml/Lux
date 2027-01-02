@@ -31,9 +31,10 @@ fn config(root: &Path) -> Config {
     }
 }
 
-async fn add_posters(
+async fn add_typed_posters(
     database: &Database,
     library_id: &str,
+    item_type: &str,
     directory: &Path,
     count: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,17 +42,18 @@ async fn add_posters(
     let png = png_1x1()?;
     for index in 0..count {
         let item_id = Uuid::now_v7().to_string();
-        let poster_path = directory.join(format!("poster-{index}.png"));
+        let poster_path = directory.join(format!("{item_type}-poster-{index}-{item_id}.png"));
         fs::write(&poster_path, &png)?;
         sqlx::query(
             "INSERT INTO media_items (
                 id, library_id, item_type, title, sort_title, identification_status
-             ) VALUES (?, ?, 'MOVIE', ?, ?, 'PENDING')",
+             ) VALUES (?, ?, ?, ?, ?, 'PENDING')",
         )
         .bind(&item_id)
         .bind(library_id)
-        .bind(format!("Movie {index}"))
-        .bind(format!("movie {index}"))
+        .bind(item_type)
+        .bind(format!("{item_type} {index}"))
+        .bind(format!("{item_type} {index}"))
         .execute(database.pool())
         .await?;
         sqlx::query(
@@ -67,6 +69,15 @@ async fn add_posters(
         .await?;
     }
     Ok(())
+}
+
+async fn add_posters(
+    database: &Database,
+    library_id: &str,
+    directory: &Path,
+    count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    add_typed_posters(database, library_id, "MOVIE", directory, count).await
 }
 
 #[tokio::test]
@@ -201,9 +212,10 @@ async fn auto_cover_runs_before_unrelated_postprocessing_failure()
     LibraryService::new(database.clone())
         .add_root(library.id, scan_root.to_str().ok_or("non-utf8 path")?)
         .await?;
-    add_posters(
+    add_typed_posters(
         &database,
         &library.id.to_string(),
+        "SERIES",
         &scan_root.join("posters"),
         AUTO_LIBRARY_COVER_POSTER_COUNT,
     )
@@ -280,9 +292,10 @@ async fn auto_cover_reconciles_existing_eligible_libraries()
     libraries
         .add_root(library.id, scan_root.to_str().ok_or("non-utf8 path")?)
         .await?;
-    add_posters(
+    add_typed_posters(
         &database,
         &library.id.to_string(),
+        "SERIES",
         &scan_root.join("posters"),
         AUTO_LIBRARY_COVER_POSTER_COUNT,
     )
@@ -383,5 +396,303 @@ async fn uploaded_cover_prevents_auto_registration_and_replacement()
     .fetch_one(database.pool())
     .await?;
     assert_eq!(registered, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn series_auto_cover_uses_only_unique_series_posters_not_seasons_or_episodes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let database = Database::connect(&config(temp_dir.path())).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("动漫", LibraryKind::Series, true)
+        .await?;
+    let scan_root = temp_dir.path().join("Anime");
+    fs::create_dir_all(&scan_root)?;
+    libraries
+        .add_root(library.id, scan_root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+    let poster_dir = scan_root.join("posters");
+    fs::create_dir_all(&poster_dir)?;
+    let png = png_1x1()?;
+    let library_id = library.id.to_string();
+
+    // 1 series with 5 seasons and 20 episodes (all with POSTER rows) must count as only 1 show.
+    let first_series_id = Uuid::now_v7().to_string();
+    let first_series_poster = poster_dir.join("series-0.png");
+    fs::write(&first_series_poster, &png)?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (?, ?, 'SERIES', 'Show 0', 'show 0', 'LOCAL_CONFIRMED')",
+    )
+    .bind(&first_series_id)
+    .bind(&library_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_images (
+            id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+         ) VALUES (?, ?, 'POSTER', 0, ?, ?, 'series-tag-0', 'LOCAL')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&first_series_id)
+    .bind(first_series_poster.to_string_lossy().as_ref())
+    .bind(i64::try_from(png.len())?)
+    .execute(database.pool())
+    .await?;
+
+    for season_index in 1..=5_i64 {
+        let season_id = Uuid::now_v7().to_string();
+        let season_poster = poster_dir.join(format!("season-{season_index}.png"));
+        fs::write(&season_poster, &png)?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, parent_id, series_id, season_number,
+                title, sort_title, identification_status
+             ) VALUES (?, ?, 'SEASON', ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED')",
+        )
+        .bind(&season_id)
+        .bind(&library_id)
+        .bind(&first_series_id)
+        .bind(&first_series_id)
+        .bind(season_index)
+        .bind(format!("Season {season_index}"))
+        .bind(format!("season {season_index}"))
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO item_images (
+                id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+             ) VALUES (?, ?, 'POSTER', 0, ?, ?, ?, 'LOCAL')",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&season_id)
+        .bind(season_poster.to_string_lossy().as_ref())
+        .bind(i64::try_from(png.len())?)
+        .bind(format!("season-tag-{season_index}"))
+        .execute(database.pool())
+        .await?;
+
+        for ep_index in 1..=4_i64 {
+            let ep_id = Uuid::now_v7().to_string();
+            let ep_poster = poster_dir.join(format!("ep-{season_index}-{ep_index}.png"));
+            fs::write(&ep_poster, &png)?;
+            sqlx::query(
+                "INSERT INTO media_items (
+                    id, library_id, item_type, parent_id, series_id, season_number, episode_number,
+                    title, sort_title, identification_status
+                 ) VALUES (?, ?, 'EPISODE', ?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED')",
+            )
+            .bind(&ep_id)
+            .bind(&library_id)
+            .bind(&season_id)
+            .bind(&first_series_id)
+            .bind(season_index)
+            .bind(ep_index)
+            .bind(format!("Ep {season_index}-{ep_index}"))
+            .bind(format!("ep {season_index}-{ep_index}"))
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO item_images (
+                    id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+                 ) VALUES (?, ?, 'POSTER', 0, ?, ?, ?, 'LOCAL')",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(&ep_id)
+            .bind(ep_poster.to_string_lossy().as_ref())
+            .bind(i64::try_from(png.len())?)
+            .bind(format!("ep-tag-{season_index}-{ep_index}"))
+            .execute(database.pool())
+            .await?;
+        }
+    }
+
+    // Add 7 more unique series (total 8 unique series so far).
+    for index in 1..8_usize {
+        let series_id = Uuid::now_v7().to_string();
+        let poster_path = poster_dir.join(format!("series-{index}.png"));
+        fs::write(&poster_path, &png)?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, identification_status
+             ) VALUES (?, ?, 'SERIES', ?, ?, 'LOCAL_CONFIRMED')",
+        )
+        .bind(&series_id)
+        .bind(&library_id)
+        .bind(format!("Show {index}"))
+        .bind(format!("show {index}"))
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO item_images (
+                id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+             ) VALUES (?, ?, 'POSTER', 0, ?, ?, ?, 'LOCAL')",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&series_id)
+        .bind(poster_path.to_string_lossy().as_ref())
+        .bind(i64::try_from(png.len())?)
+        .bind(format!("series-tag-{index}"))
+        .execute(database.pool())
+        .await?;
+    }
+
+    // Add 3 duplicate candidates that must NOT count as a 9th unique show:
+    // 1) A merged duplicate series row (`merged_into_item_id` set)
+    let merged_series_id = Uuid::now_v7().to_string();
+    let merged_poster = poster_dir.join("series-merged.png");
+    fs::write(&merged_poster, &png)?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, identification_status, merged_into_item_id
+         ) VALUES (?, ?, 'SERIES', 'Show 0 Merged', 'show 0 merged', 'LOCAL_CONFIRMED', ?)",
+    )
+    .bind(&merged_series_id)
+    .bind(&library_id)
+    .bind(&first_series_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_images (
+            id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+         ) VALUES (?, ?, 'POSTER', 0, ?, ?, 'series-merged-tag', 'LOCAL')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&merged_series_id)
+    .bind(merged_poster.to_string_lossy().as_ref())
+    .bind(i64::try_from(png.len())?)
+    .execute(database.pool())
+    .await?;
+
+    // 2) An unmerged series pointing to the exact same poster file path as Show 0
+    let shared_path_series_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (?, ?, 'SERIES', 'Show Shared Path', 'show shared path', 'LOCAL_CONFIRMED')",
+    )
+    .bind(&shared_path_series_id)
+    .bind(&library_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_images (
+            id, item_id, image_type, image_index, local_path, file_size, source
+         ) VALUES (?, ?, 'POSTER', 0, ?, ?, 'LOCAL')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&shared_path_series_id)
+    .bind(first_series_poster.to_string_lossy().as_ref())
+    .bind(i64::try_from(png.len())?)
+    .execute(database.pool())
+    .await?;
+
+    // 3) An unmerged series with a separate file that has the same content_tag as Show 0
+    let same_tag_series_id = Uuid::now_v7().to_string();
+    let same_tag_poster = poster_dir.join("series-same-tag.png");
+    fs::write(&same_tag_poster, &png)?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (?, ?, 'SERIES', 'Show Same Tag', 'show same tag', 'LOCAL_CONFIRMED')",
+    )
+    .bind(&same_tag_series_id)
+    .bind(&library_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_images (
+            id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+         ) VALUES (?, ?, 'POSTER', 0, ?, ?, 'series-tag-0', 'LOCAL')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&same_tag_series_id)
+    .bind(same_tag_poster.to_string_lossy().as_ref())
+    .bind(i64::try_from(png.len())?)
+    .execute(database.pool())
+    .await?;
+
+    let covers = LibraryCoverService::new(
+        database.clone(),
+        temp_dir.path().join("config/library-covers"),
+    );
+    assert_eq!(
+        covers.generate_if_eligible(library.id).await?,
+        AutoLibraryCoverResult::BelowThreshold,
+        "seasons, episodes, merged duplicates, shared paths, and duplicate content_tags must not reach the 9-poster threshold"
+    );
+
+    // Adding the 9th unique series reaches the threshold and generates the cover.
+    let ninth_series_id = Uuid::now_v7().to_string();
+    let ninth_poster = poster_dir.join("series-8.png");
+    fs::write(&ninth_poster, &png)?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (?, ?, 'SERIES', 'Show 8', 'show 8', 'LOCAL_CONFIRMED')",
+    )
+    .bind(&ninth_series_id)
+    .bind(&library_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO item_images (
+            id, item_id, image_type, image_index, local_path, file_size, content_tag, source
+         ) VALUES (?, ?, 'POSTER', 0, ?, ?, 'series-tag-8', 'LOCAL')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&ninth_series_id)
+    .bind(ninth_poster.to_string_lossy().as_ref())
+    .bind(i64::try_from(png.len())?)
+    .execute(database.pool())
+    .await?;
+
+    assert_eq!(
+        covers.generate_if_eligible(library.id).await?,
+        AutoLibraryCoverResult::Generated
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_auto_cover_uses_movie_and_series_posters_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let database = Database::connect(&config(temp_dir.path())).await?;
+    let libraries = LibraryService::new(database.clone());
+    let library = libraries
+        .create_library("综艺、纪录片", LibraryKind::Mixed, true)
+        .await?;
+    let scan_root = temp_dir.path().join("Mixed");
+    fs::create_dir_all(&scan_root)?;
+    libraries
+        .add_root(library.id, scan_root.to_str().ok_or("non-utf8 path")?)
+        .await?;
+    let poster_dir = scan_root.join("posters");
+    let library_id = library.id.to_string();
+
+    add_typed_posters(&database, &library_id, "MOVIE", &poster_dir, 4).await?;
+    add_typed_posters(&database, &library_id, "SERIES", &poster_dir, 4).await?;
+    add_typed_posters(&database, &library_id, "SEASON", &poster_dir, 6).await?;
+    add_typed_posters(&database, &library_id, "EPISODE", &poster_dir, 12).await?;
+
+    let covers = LibraryCoverService::new(
+        database.clone(),
+        temp_dir.path().join("config/library-covers"),
+    );
+    assert_eq!(
+        covers.generate_if_eligible(library.id).await?,
+        AutoLibraryCoverResult::BelowThreshold,
+        "4 movies + 4 series = 8 top-level posters; seasons and episodes must not count"
+    );
+
+    add_typed_posters(&database, &library_id, "SERIES", &poster_dir, 1).await?;
+    assert_eq!(
+        covers.generate_if_eligible(library.id).await?,
+        AutoLibraryCoverResult::Generated
+    );
     Ok(())
 }
