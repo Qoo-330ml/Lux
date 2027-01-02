@@ -2,6 +2,25 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases10: ChangelogRelease[] = [
   {
+    version: "1.0.6",
+    date: "2027-01-02",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(emby): 实现 P1 播放列表（迁移 SQLite 0269 / PostgreSQL 0273）与 P2 全 5 切片兼容端点 — 支持播放列表 CRUD/容器展开/拖拽重排与虚拟视图，以及 /Items 完整筛选闭环、多版本合并拆分、外链/分类详情、管理员脱敏日志、活动日志、定时任务控制与 API 密钥管理。",
+        "✨ feat(metadata): 落地 ADR-061 Phase 2 — 弹幕 XML 与插件外挂字幕同步支持独立元数据目录（LUX_METADATA_DIR）与 METADATA_ONLY 写入策略。",
+        "✨ feat(notifications): 无公网封面链接时，为 Telegram 通知插件安全读取并压缩本地海报（≤512 KiB，校验库根/元数据根边界）通过 inlineImage 直接上传。",
+      ] },
+      { kind: "changed", items: [
+        "⚡ perf(core,storage,web): 落地全栈 73 项性能审计优化（索引迁移 SQLite 0270 / PostgreSQL 0274） — 新增双后端查询索引与批量写入、并行化 Emby 相似与虚拟目录查询、复用扫描/插件/客户端缓存并优化前端分块（Web index.css −53%、冷加载 −27.6%，hex-web 入口 −79.4%）。",
+        "🔧 chore(postgres): 默认 PostgreSQL Compose 与 CI 镜像升级至 postgres:18（挂载路径 /var/lib/postgresql），同步补充 PG 16 → 18 逻辑备份迁移指南。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(access): 在 Web 与 Emby 客户端端点严格执行管理员账户的媒体库访问范围（ALL / SELECTED / NONE），同时保持管理后台与服务器管理接口全局访问不受限。",
+        "🐛 fix(web): 修复 iOS 长按卡片菜单时原生图片拖拽浮起遮挡菜单的问题；触控与移动端隐藏横向滚动箭头、桌面端悬停时显示。",
+      ] },
+    ],
+  },
+  {
     version: "1.0.5",
     date: "2027-01-02",
     sections: [

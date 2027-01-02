@@ -6,6 +6,38 @@ Lux 的版本变更记录，按版本倒序排列；`0.0.1~1.0.0` 汇总了迈�
 > 类型包括 `feat`（新功能）、`fix`（修复）、`perf`（性能）、`refactor`（重构）、`docs`（文档）、`build`（构建）、`test`（测试）、`chore`（杂项），`💥 BREAKING CHANGES` 表示破坏性变更。
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v1-0.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [1.0.6] - 2027-01-02
+
+1.0.6 完成 Emby P1 播放列表与 P2 全 5 个切片兼容端点、落地 ADR-061 Phase 2（弹幕与外挂字幕支持独立元数据目录）、实现全栈 73 项性能审计优化（含 2 组双后端迁移：SQLite `0269`–`0270` / PostgreSQL `0273`–`0274`）、支持 Telegram 通知内联本地海报上传、将默认 PostgreSQL 部署镜像升级至 `18`，并修复了管理员客户端媒体库访问范围、iOS 长按菜单遮挡与触控滚轴箭头等问题。
+
+### ✨ feat
+
+* **emby:** 实现 P1 播放列表双后端完整兼容面与 P2 全 5 个切片兼容端点
+
+  - **P1 Slice 4 播放列表（迁移 SQLite `0269` / PostgreSQL `0273`）**：新增 `playlists` 与 `playlist_items` 表，支持创建/编辑/增删/拖拽重排、同一条目重复加入（独立 `PlaylistItemId`）、添加剧集/季/合集时自动展开可播放子项、私有/公开权限与查看者 ACL/分级实时过滤，并在 `/Users/{id}/Views` 呈现虚拟「播放列表」视图。
+  - **P2 兼容端点（零迁移）**：补齐 `/Items` 筛选闭环（`Tags`/`TagIds`/`OfficialRatings`/`GenreIds`/`StudioIds`/`PersonIds`/`NameStartsWith` 等）、合集移出与多版本合并/拆分（`/Videos/MergeVersions`、`/Videos/{id}/AlternateSources`）、外部链接模板与单分类详情（`/ExternalIdInfos`、`/Genres|/Studios|/Tags|/Years`）、管理员脱敏只读系统日志与活动日志（`/System/Logs` 含 `embyserver.txt`、`/System/ActivityLog/Entries`），以及定时任务控制与管理员 API 密钥管理（`/ScheduledTasks`、`/Auth/Keys`）。
+
+* **metadata:** 落地 ADR-061 Phase 2 — 弹幕 XML 与插件外挂字幕同步支持 `LUX_METADATA_DIR` 与 `METADATA_ONLY` 写入策略，覆盖自动/手动弹幕拉取、插件字幕写入与播放流式读取。
+
+* **notifications:** 当通知事件无公网 `imageUrl` 时，为 Telegram 通知插件安全读取并压缩本地海报（≤512 KiB，严格校验库根与元数据根边界并在阻塞线程池处理），经 `target.inlineImage` 直接附带封面上传。
+
+### ⚡ perf
+
+* **core,storage,web:** 落地 73 项全栈性能审计优化（索引迁移 SQLite `0270` / PostgreSQL `0274`）
+
+  - **存储与接口**：新增双后端高频查询索引、批量 upsert 与级联删除、认证黑名单缓存与变更失效；并行化 Emby 相似条目与虚拟目录扇出、下推分页与过滤并降低热路径分配。
+  - **扫描、插件与前端**：批处理清单扫描、复用插件解包与宿主 API/配置缓存、分页批查用户生命周期；复用 HexGate HTTP/Emby 客户端与并行源搜索，拆分前端样式与 Vite 分块（Web `index.css` 体积 −53%、冷加载 −27.6%；`hex-web` 入口 −79.4%）。
+
+### 🐛 fix
+
+* **access:** 在 Web 与 Emby 客户端端点严格执行用户作用域管理员的媒体库访问范围（`ALL` / `SELECTED` / `NONE`），同时保持管理面板、仪表盘汇总与 Emby 服务器管理文件夹的全局管理员访问不受限；新建管理员默认 `ALL`。
+
+* **web:** 阻止 iOS 长按卡片菜单时触发原生图片拖拽浮起遮挡菜单；触控与移动端隐藏横向滚动箭头、桌面端悬停时显示。
+
+### 🔧 chore
+
+* **postgres:** `compose.yaml` 与 CI 默认 PostgreSQL 镜像升级至 `postgres:18`（容器挂载路径调整为 `/var/lib/postgresql`），同步更新 `docs/DEPLOYMENT.md` 及官网部署/Wiki 文档并补充 PG 16 → 18 逻辑备份升级步骤。
+
 ## [1.0.5] - 2027-01-02
 
 1.0.5 补齐了 Emby P0/P1 核心兼容接口与持久化显示偏好（新增数据库迁移 SQLite `0268` / PostgreSQL `0272`）、支持独立元数据目录 `LUX_METADATA_DIR` 与面向只读挂载/网盘库的 `METADATA_ONLY` 写入策略（ADR-061）、打磨了 Web 端触控长按菜单、移动端导航、追更日历与登录页体验，并集中修复了全仓库 7 大领域审计确认的 79 项缺陷与媒体库封面海报抽样去重问题。
