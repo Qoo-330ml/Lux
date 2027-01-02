@@ -13,6 +13,15 @@ use crate::{parse_compat_timestamp, with_busy_retry};
 
 const DEFAULT_PLAYBACK_STAT_TTL_SECS: i64 = 15 * 60;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeDeletedHostUserOutcome {
+    pub accounts_deleted: u64,
+    pub group_memberships_deleted: u64,
+    pub request_policies_deleted: u64,
+    pub request_votes_deleted: u64,
+    pub requests_cancelled: u64,
+}
+
 fn normalize_playback_stat_ip(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     lower.strip_prefix("::ffff:").unwrap_or(&lower).to_string()
@@ -1295,6 +1304,132 @@ impl Store {
     // Emby User Accounts & Groups Batch Lookups (Wave-2 Host API Support)
     // -------------------------------------------------------------------------
 
+    /// Updates `emby_user_accounts.enabled` for a host-synced user when the host soft-deletes
+    /// or restores the account (returns affected row count).
+    pub async fn set_emby_user_account_enabled(
+        &self,
+        emby_user_id: &str,
+        enabled: bool,
+    ) -> Result<u64> {
+        let trimmed = emby_user_id.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let res = sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = ?, updated_at = ? WHERE emby_user_id = ?",
+        )
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .bind(&now)
+        .bind(trimmed)
+        .execute(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Transactionally purges Hexgate shadow/extension rows owned by a permanently deleted host
+    /// user while keeping multi-voter media requests intact for remaining voters.
+    pub async fn purge_deleted_host_user(
+        &self,
+        user_id: &str,
+    ) -> Result<PurgeDeletedHostUserOutcome> {
+        let trimmed = user_id.trim();
+        if trimmed.is_empty() {
+            return Ok(PurgeDeletedHostUserOutcome::default());
+        }
+        let now = now_iso();
+        let mut tx = self.pool().begin().await.map_err(db_err)?;
+
+        let accounts_deleted = sqlx::query("DELETE FROM emby_user_accounts WHERE emby_user_id = ?")
+            .bind(trimmed)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+
+        let group_memberships_deleted =
+            sqlx::query("DELETE FROM emby_user_group_members WHERE user_id = ?")
+                .bind(trimmed)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+
+        let policy_key = crate::repos_media_requests::user_media_request_policy_key(trimmed);
+        let request_policies_deleted =
+            sqlx::query("DELETE FROM media_request_group_policies WHERE group_id = ?")
+                .bind(&policy_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+
+        let affected_request_ids: Vec<(i64,)> = sqlx::query_as(
+            "SELECT DISTINCT request_id FROM media_request_votes WHERE lux_user_id = ?",
+        )
+        .bind(trimmed)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let request_votes_deleted =
+            sqlx::query("DELETE FROM media_request_votes WHERE lux_user_id = ?")
+                .bind(trimmed)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .rows_affected();
+
+        let mut requests_cancelled = 0_u64;
+        for (request_id,) in affected_request_ids {
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM media_request_votes WHERE request_id = ?")
+                    .bind(request_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM media_requests WHERE id = ?")
+                    .bind(request_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if let Some(status) = status {
+                if status == "pending" && remaining == 0 {
+                    sqlx::query(
+                        "UPDATE media_requests SET status = 'cancelled', requester_count = 0, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(request_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    requests_cancelled += 1;
+                } else {
+                    sqlx::query(
+                        "UPDATE media_requests SET requester_count = ?, updated_at = ? WHERE id = ?",
+                    )
+                    .bind(remaining)
+                    .bind(&now)
+                    .bind(request_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+        }
+
+        tx.commit().await.map_err(db_err)?;
+        Ok(PurgeDeletedHostUserOutcome {
+            accounts_deleted,
+            group_memberships_deleted,
+            request_policies_deleted,
+            request_votes_deleted,
+            requests_cancelled,
+        })
+    }
+
     pub async fn get_emby_users_by_ids(
         &self,
         user_ids: &[String],
@@ -2081,5 +2216,124 @@ mod tests {
             multi_count, 2,
             "multi-episode file crossing 500-row batch boundary must keep all episodes intact"
         );
+    }
+
+    #[tokio::test]
+    async fn set_enabled_and_purge_deleted_host_user_cleans_shadow_and_orphaned_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::connect(&dir.path().join("hex.db"))
+            .await
+            .unwrap();
+        let store = db.store();
+
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, enabled) VALUES ('u-del', 'alice', 1), ('u-keep', 'bob', 1)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_group_members (group_id, user_id) VALUES ('g1', 'u-del'), ('g1', 'u-keep')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media_request_group_policies (group_id, mode) VALUES ('user:u-del', 'auto')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Request 1: only voted by u-del (pending) -> should be cancelled when u-del is purged.
+        sqlx::query(
+            "INSERT INTO media_requests (id, kind, tmdb_id, title, status, first_requester_user_id, requester_count) VALUES (1, 'movie', 101, 'Solo Movie', 'pending', 'u-del', 1)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media_request_votes (request_id, lux_user_id, lux_username) VALUES (1, 'u-del', 'alice')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Request 2: voted by u-del and u-keep (pending) -> stays pending with requester_count = 1.
+        sqlx::query(
+            "INSERT INTO media_requests (id, kind, tmdb_id, title, status, first_requester_user_id, requester_count) VALUES (2, 'movie', 102, 'Shared Movie', 'pending', 'u-del', 2)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media_request_votes (request_id, lux_user_id, lux_username) VALUES (2, 'u-del', 'alice'), (2, 'u-keep', 'bob')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Soft-delete disables account; restore re-enables it.
+        assert_eq!(
+            store
+                .set_emby_user_account_enabled("u-del", false)
+                .await
+                .unwrap(),
+            1
+        );
+        let enabled_after_disable: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-del'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(enabled_after_disable, 0);
+
+        assert_eq!(
+            store
+                .set_emby_user_account_enabled("u-del", true)
+                .await
+                .unwrap(),
+            1
+        );
+        let enabled_after_restore: i64 = sqlx::query_scalar(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-del'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(enabled_after_restore, 1);
+
+        // Permanent purge removes u-del rows without harming u-keep.
+        let outcome = store.purge_deleted_host_user("u-del").await.unwrap();
+        assert_eq!(outcome.accounts_deleted, 1);
+        assert_eq!(outcome.group_memberships_deleted, 1);
+        assert_eq!(outcome.request_policies_deleted, 1);
+        assert_eq!(outcome.request_votes_deleted, 2);
+        assert_eq!(outcome.requests_cancelled, 1);
+
+        let (req1_status, req1_count): (String, i64) =
+            sqlx::query_as("SELECT status, requester_count FROM media_requests WHERE id = 1")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(req1_status, "cancelled");
+        assert_eq!(req1_count, 0);
+
+        let (req2_status, req2_count): (String, i64) =
+            sqlx::query_as("SELECT status, requester_count FROM media_requests WHERE id = 2")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(req2_status, "pending");
+        assert_eq!(req2_count, 1);
+
+        let keep_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM emby_user_accounts WHERE emby_user_id = 'u-keep'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(keep_exists, 1);
     }
 }

@@ -338,6 +338,14 @@ pub(crate) async fn admin_update_plugin(
     Ok(Json(json!({ "plugin": plugin_json(&plugin) })))
 }
 
+async fn sync_hexgate_tmdb_if_needed(state: &ReadyAppState, plugin_id: &str) {
+    if plugin_id == "org.lux.tmdb"
+        && let Some(hexgate) = state.hexgate()
+    {
+        hexgate.state().sync_host_tmdb_api_key().await;
+    }
+}
+
 pub(crate) async fn admin_uninstall_plugin(
     AdminCsrfUser(actor): AdminCsrfUser,
     headers: HeaderMap,
@@ -355,6 +363,7 @@ pub(crate) async fn admin_uninstall_plugin(
         .uninstall(&plugin_id)
         .await
         .map_err(|error| plugin_error(&headers, error))?;
+    sync_hexgate_tmdb_if_needed(&state, &plugin_id).await;
     record_audit_event_for_actor(
         &state,
         &actor,
@@ -398,6 +407,7 @@ pub(crate) async fn admin_update_plugin_enabled(
         )
         .await
         .map_err(|error| plugin_error(&headers, error))?;
+    sync_hexgate_tmdb_if_needed(&state, &plugin_id).await;
     if is_media_probe && request.enabled {
         state.strm_probe().schedule_configured_jobs_when_available();
     }
@@ -448,11 +458,7 @@ pub(crate) async fn admin_update_plugin_config(
         tracing::error!(%error, "STRM probe jobs could not be cancelled after library selection changed");
     }
     plugins.reload_or_restart(&plugin_id).await;
-    if plugin_id == "org.lux.tmdb"
-        && let Some(hexgate) = state.hexgate()
-    {
-        hexgate.state().sync_host_tmdb_api_key().await;
-    }
+    sync_hexgate_tmdb_if_needed(&state, &plugin_id).await;
     if selection_changed
         && plugins
             .enabled_media_info_settings()

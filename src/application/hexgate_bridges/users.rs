@@ -13,7 +13,8 @@ use std::{
 use async_trait::async_trait;
 use hexgate_core::{
     HexError, HostActivePlaybackSession, HostClearDisabledOutcome, HostImagePayload,
-    HostLibrarySummary, HostProvisionUserRequest, HostUserAccessLimits, HostUserLibraryScope,
+    HostLibrarySummary, HostPlaybackSessionQuery, HostPlaybackSessionRecord,
+    HostProvisionUserRequest, HostUserAccessLimits, HostUserLibraryScope,
     HostUserProvisioningBridge, HostUserSummary, Result as HexResult,
 };
 
@@ -23,7 +24,7 @@ use crate::{
     domain::ids::UserId,
     storage::{
         ClearUserDisabledOutcome, Database, PLAYBACK_SESSION_STALE_AFTER_SECONDS,
-        UserPlaybackPolicy,
+        StoredHexgatePlaybackSessionQuery, StoredHexgatePlaybackSessionRow, UserPlaybackPolicy,
     },
 };
 
@@ -43,6 +44,116 @@ pub(crate) async fn sync_lux_user_disabled_state_to_hexgate(
         "emby",
         serde_json::json!({ "user_id": user_id, "disabled": is_disabled }),
     );
+}
+
+/// Marks a soft-deleted Lux user disabled in Hexgate's `emby_user_accounts` shadow table and
+/// notifies Hexgate SSE subscribers so stale `enabled = 1` rows do not linger while the user is
+/// in Lux's recycle bin.
+pub(crate) async fn sync_lux_user_soft_deleted_to_hexgate(
+    hexgate: Option<&EmbeddedHexgateHandle>,
+    user_id: &str,
+) {
+    let Some(hexgate) = hexgate else {
+        return;
+    };
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Err(error) = hexgate
+        .state()
+        .store
+        .set_emby_user_account_enabled(trimmed, false)
+        .await
+    {
+        tracing::warn!(
+            %error,
+            user_id = %trimmed,
+            "failed to disable Hexgate emby_user_accounts row after Lux soft-delete"
+        );
+    }
+    hexgate.state().emit_topic_event(
+        "emby",
+        serde_json::json!({ "user_id": trimmed, "disabled": true, "deleted": true }),
+    );
+}
+
+/// Re-syncs Hexgate's `emby_user_accounts.enabled` flag after a soft-deleted Lux user is restored.
+pub(crate) async fn sync_lux_user_restored_to_hexgate(
+    hexgate: Option<&EmbeddedHexgateHandle>,
+    user_id: &str,
+    is_disabled: bool,
+) {
+    let Some(hexgate) = hexgate else {
+        return;
+    };
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Err(error) = hexgate
+        .state()
+        .store
+        .set_emby_user_account_enabled(trimmed, !is_disabled)
+        .await
+    {
+        tracing::warn!(
+            %error,
+            user_id = %trimmed,
+            is_disabled,
+            "failed to restore Hexgate emby_user_accounts enabled flag after Lux restore"
+        );
+    }
+    hexgate.state().emit_topic_event(
+        "emby",
+        serde_json::json!({ "user_id": trimmed, "disabled": is_disabled, "restored": true }),
+    );
+}
+
+/// Permanently removes Hexgate shadow/extension rows (`emby_user_accounts`,
+/// `emby_user_group_members`, per-user request policies, and `media_request_votes`) after Lux
+/// permanently purges a deleted user.
+pub(crate) async fn purge_lux_user_in_hexgate(
+    hexgate: Option<&EmbeddedHexgateHandle>,
+    user_id: &str,
+) {
+    let Some(hexgate) = hexgate else {
+        return;
+    };
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match hexgate.state().store.purge_deleted_host_user(trimmed).await {
+        Ok(outcome) => {
+            if outcome.accounts_deleted > 0
+                || outcome.group_memberships_deleted > 0
+                || outcome.request_policies_deleted > 0
+                || outcome.request_votes_deleted > 0
+            {
+                tracing::info!(
+                    user_id = %trimmed,
+                    accounts_deleted = outcome.accounts_deleted,
+                    group_memberships_deleted = outcome.group_memberships_deleted,
+                    request_policies_deleted = outcome.request_policies_deleted,
+                    request_votes_deleted = outcome.request_votes_deleted,
+                    requests_cancelled = outcome.requests_cancelled,
+                    "purged Hexgate user shadow records after permanent Lux user deletion"
+                );
+            }
+            hexgate.state().emit_topic_event(
+                "emby",
+                serde_json::json!({ "user_id": trimmed, "purged": true }),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                user_id = %trimmed,
+                "failed to purge Hexgate user shadow records after permanent Lux user deletion"
+            );
+        }
+    }
 }
 
 /// One-time startup migration for existing embedded deployments: backfills any active rows from
@@ -598,6 +709,38 @@ impl HostUserProvisioningBridge for LuxUserProvisioningBridge {
             .collect())
     }
 
+    async fn query_playback_sessions(
+        &self,
+        query: &HostPlaybackSessionQuery,
+    ) -> HexResult<Option<(Vec<HostPlaybackSessionRecord>, i64)>> {
+        let storage_query = StoredHexgatePlaybackSessionQuery {
+            user: query.user.as_deref(),
+            media: query.media.as_deref(),
+            client: query.client.as_deref(),
+            ip: query.ip.as_deref(),
+            from_unix: query.from_unix,
+            to_unix: query.to_unix,
+            active_only: query.active_only,
+            page: query.page.max(1),
+            page_size: query.page_size.clamp(1, 500),
+        };
+        let (rows, total) = self
+            .database
+            .query_playback_sessions_for_hexgate(
+                &storage_query,
+                PLAYBACK_SESSION_STALE_AFTER_SECONDS,
+            )
+            .await
+            .map_err(|err| HexError::Database(err.to_string()))?;
+        let now = current_unix_seconds();
+        let active_cutoff = now.saturating_sub(PLAYBACK_SESSION_STALE_AFTER_SECONDS);
+        let mapped = rows
+            .into_iter()
+            .map(|row| map_playback_session_row_for_hexgate(row, active_cutoff))
+            .collect();
+        Ok(Some((mapped, total)))
+    }
+
     async fn stop_playback_session(&self, session_id: &str, _reason: &str) -> HexResult<bool> {
         let trimmed = session_id.trim();
         if trimmed.is_empty() {
@@ -669,6 +812,71 @@ impl HostUserProvisioningBridge for LuxUserProvisioningBridge {
             }));
         }
         Ok(None)
+    }
+}
+
+fn format_media_label(row: &StoredHexgatePlaybackSessionRow) -> String {
+    let item_title = row.item_name.as_deref().unwrap_or("").trim();
+    let series_name = row.series_name.as_deref().unwrap_or("").trim();
+    if !series_name.is_empty() {
+        if let (Some(season), Some(episode)) = (row.season_number, row.episode_number) {
+            if !item_title.is_empty() {
+                return format!("{series_name} S{season:02}E{episode:02} {item_title}");
+            }
+            return format!("{series_name} S{season:02}E{episode:02}");
+        }
+        if !item_title.is_empty() && item_title != series_name {
+            return format!("{series_name} - {item_title}");
+        }
+        return series_name.to_owned();
+    }
+    if !item_title.is_empty() {
+        item_title.to_owned()
+    } else {
+        row.item_id.clone()
+    }
+}
+
+fn map_playback_session_row_for_hexgate(
+    row: StoredHexgatePlaybackSessionRow,
+    active_cutoff: i64,
+) -> HostPlaybackSessionRecord {
+    let media = format_media_label(&row);
+    let is_active = row.state != "STOPPED" && row.last_event_at > active_cutoff;
+    let ended_at_unix = if is_active {
+        None
+    } else {
+        Some(row.last_event_at.max(row.started_at))
+    };
+    let duration_seconds = row.last_event_at.saturating_sub(row.started_at).max(0);
+    let progress_percent = match row.duration_ticks {
+        Some(dur) if dur > 0 => {
+            let pct = (row.position_ticks.max(0) as f64 / dur as f64) * 100.0;
+            (pct.clamp(0.0, 100.0) * 100.0).round() / 100.0
+        }
+        _ => 0.0,
+    };
+    let source = match row.source_kind.as_str() {
+        "STRM_URL" => "strm".to_owned(),
+        "LOCAL_FILE" => "local".to_owned(),
+        other => other.to_ascii_lowercase(),
+    };
+    HostPlaybackSessionRecord {
+        session_id: row.session_id,
+        user_id: row.user_id,
+        user_name: row.user_name,
+        item_id: row.item_id,
+        media,
+        source,
+        driver: String::new(),
+        ip: row.remote_ip,
+        client: row.client_name,
+        device: row.device_name,
+        started_at_unix: row.started_at,
+        ended_at_unix,
+        duration_seconds,
+        progress_percent,
+        updated_at_unix: row.last_event_at,
     }
 }
 
@@ -1108,5 +1316,133 @@ mod tests {
         assert_eq!(c_after.disabled_message, "管理员手动禁用");
 
         hexgate.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn query_playback_sessions_reads_lux_ssot_with_filters_and_pagination() {
+        let (tmp, db) = test_database().await.expect("test db");
+        let users = UserStore::new(db.clone()).expect("user store");
+        let avatars = UserAvatarService::new(tmp.path().join("avatars"));
+        let bridge = LuxUserProvisioningBridge::new(db.clone(), users.clone(), avatars);
+
+        let alice = users
+            .create_user("alice", "Alice", "StrongPass123!", true)
+            .await
+            .expect("alice");
+        let bob = users
+            .create_user("bob", "Bob", "StrongPass123!", false)
+            .await
+            .expect("bob");
+
+        let lib_id = uuid::Uuid::now_v7().to_string();
+        let movie_id = uuid::Uuid::now_v7().to_string();
+        let series_id = uuid::Uuid::now_v7().to_string();
+        let episode_id = uuid::Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind, is_enabled) VALUES (?, 'Movies', 'MOVIE', 1)",
+        )
+        .bind(&lib_id)
+        .execute(db.pool())
+        .await
+        .expect("library");
+        sqlx::query("INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status) VALUES (?, ?, 'MOVIE', 'Dune', 'dune', 'LOCAL_CONFIRMED')")
+            .bind(&movie_id)
+            .bind(&lib_id)
+            .execute(db.pool())
+            .await
+            .expect("movie");
+        sqlx::query("INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status) VALUES (?, ?, 'SERIES', 'Severance', 'severance', 'LOCAL_CONFIRMED')")
+            .bind(&series_id)
+            .bind(&lib_id)
+            .execute(db.pool())
+            .await
+            .expect("series");
+        sqlx::query("INSERT INTO media_items (id, library_id, item_type, series_id, season_number, episode_number, title, sort_title, identification_status) VALUES (?, ?, 'EPISODE', ?, 1, 2, 'Half Loop', 'half loop', 'LOCAL_CONFIRMED')")
+            .bind(&episode_id)
+            .bind(&lib_id)
+            .bind(&series_id)
+            .execute(db.pool())
+            .await
+            .expect("episode");
+
+        let now = current_unix_seconds();
+        // Session 1: Alice, stopped movie 1 hour ago
+        sqlx::query(
+            "INSERT INTO playback_sessions (id, user_id, item_id, media_source_id, play_session_id, device_id, client, device_name, remote_ip, state, position_ticks, duration_ticks, is_paused, started_at, last_event_at)
+             VALUES ('s1', ?, ?, NULL, 'ps1', 'dev-1', 'Infuse', 'Apple TV', '10.0.0.5', 'STOPPED', 500, 1000, 0, ?, ?)",
+        )
+        .bind(alice.id.to_string())
+        .bind(&movie_id)
+        .bind(now - 3600)
+        .bind(now - 3000)
+        .execute(db.pool())
+        .await
+        .expect("insert s1");
+
+        // Session 2: Bob, active episode now
+        sqlx::query(
+            "INSERT INTO playback_sessions (id, user_id, item_id, media_source_id, play_session_id, device_id, client, device_name, remote_ip, state, position_ticks, duration_ticks, is_paused, started_at, last_event_at)
+             VALUES ('s2', ?, ?, NULL, 'ps2', 'dev-2', 'VidHub', 'iPad Pro', '10.0.0.9', 'PLAYING', 250, 1000, 0, ?, ?)",
+        )
+        .bind(bob.id.to_string())
+        .bind(&episode_id)
+        .bind(now - 60)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("insert s2");
+
+        // Unfiltered query returns both, newest first.
+        let (all, total) = bridge
+            .query_playback_sessions(&HostPlaybackSessionQuery {
+                page: 1,
+                page_size: 20,
+                ..Default::default()
+            })
+            .await
+            .expect("query all")
+            .expect("host returned Some");
+        assert_eq!(total, 2);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].session_id, "s2");
+        assert_eq!(all[0].media, "Severance S01E02 Half Loop");
+        assert!(all[0].ended_at_unix.is_none());
+        assert_eq!(all[0].progress_percent, 25.0);
+        assert_eq!(all[1].session_id, "s1");
+        assert_eq!(all[1].media, "Dune");
+        assert_eq!(all[1].ended_at_unix, Some(now - 3000));
+        assert_eq!(all[1].duration_seconds, 600);
+        assert_eq!(all[1].progress_percent, 50.0);
+
+        // Active-only filter returns only Bob's live session.
+        let (active, active_total) = bridge
+            .query_playback_sessions(&HostPlaybackSessionQuery {
+                active_only: true,
+                page: 1,
+                page_size: 20,
+                ..Default::default()
+            })
+            .await
+            .expect("query active")
+            .expect("host returned Some");
+        assert_eq!(active_total, 1);
+        assert_eq!(active[0].session_id, "s2");
+
+        // User + client + media filter matches Alice's Dune session.
+        let (filtered, filtered_total) = bridge
+            .query_playback_sessions(&HostPlaybackSessionQuery {
+                user: Some("alice".into()),
+                media: Some("dune".into()),
+                client: Some("infuse".into()),
+                ip: Some("10.0.0.5".into()),
+                page: 1,
+                page_size: 20,
+                ..Default::default()
+            })
+            .await
+            .expect("query filtered")
+            .expect("host returned Some");
+        assert_eq!(filtered_total, 1);
+        assert_eq!(filtered[0].session_id, "s1");
     }
 }

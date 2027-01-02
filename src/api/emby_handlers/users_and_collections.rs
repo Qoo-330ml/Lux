@@ -732,6 +732,11 @@ pub(in super::super) async fn emby_delete_user(
                     .stop_server_hls_sessions(&hls_session_ids)
                     .await;
             }
+            crate::application::hexgate_bridges::sync_lux_user_soft_deleted_to_hexgate(
+                state.hexgate(),
+                &user_id,
+            )
+            .await;
             StatusCode::OK.into_response()
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),

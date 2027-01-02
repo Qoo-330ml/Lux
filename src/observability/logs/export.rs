@@ -40,6 +40,12 @@ pub enum LogExport {
     Archive { contents: Vec<u8>, filename: String },
 }
 
+#[derive(Debug, Clone)]
+pub struct ExtraLogExportEntry {
+    pub filename: String,
+    pub jsonl_bytes: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub enum LogExportError {
     InvalidDate,
@@ -203,12 +209,17 @@ fn prepare_streaming_log_export(
     config_dir: &Path,
     range: LogDateRange,
     days: Vec<DayExportSnapshot>,
+    extras: Vec<ExtraLogExportEntry>,
 ) -> Result<PreparedLogExportStream, LogExportError> {
     let mut total_bytes = 0_u64;
     let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut saw_any_source = false;
+    let extras: Vec<ExtraLogExportEntry> = extras
+        .into_iter()
+        .filter(|entry| !entry.filename.trim().is_empty() && !entry.jsonl_bytes.is_empty())
+        .collect();
 
-    if range.from == range.to {
+    if range.from == range.to && extras.is_empty() {
         let Some(mut day) = days.into_iter().next() else {
             return Err(LogExportError::NoLogs);
         };
@@ -264,7 +275,7 @@ fn prepare_streaming_log_export(
         });
     }
 
-    if days.is_empty() {
+    if days.is_empty() && extras.is_empty() {
         return Err(LogExportError::NoLogs);
     }
 
@@ -328,6 +339,20 @@ fn prepare_streaming_log_export(
             )?;
         }
     }
+    for extra in extras {
+        let mut extra_bytes = 0_u64;
+        writer
+            .start_file(&extra.filename, options)
+            .map_err(|error| LogExportError::Archive(error.to_string()))?;
+        saw_any_source = true;
+        stream_redacted_jsonl_to_zip(
+            Cursor::new(extra.jsonl_bytes),
+            &mut writer,
+            &mut line_buf,
+            &mut extra_bytes,
+            &mut total_bytes,
+        )?;
+    }
     if !saw_any_source {
         return Err(LogExportError::NoLogs);
     }
@@ -361,10 +386,28 @@ impl LogExport {
     /// multi-day ZIP exports and multi-segment/redacted daily exports stream through a private
     /// temporary file created inside `config_dir/logs` that is automatically unlinked when the
     /// returned reader completes or is dropped.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) async fn open_stream(
         config_dir: &Path,
         range: LogDateRange,
+    ) -> Result<
+        (
+            &'static str,
+            String,
+            u64,
+            Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        ),
+        LogExportError,
+    > {
+        Self::open_stream_with_extras(config_dir, range, Vec::new()).await
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn open_stream_with_extras(
+        config_dir: &Path,
+        range: LogDateRange,
+        extras: Vec<ExtraLogExportEntry>,
     ) -> Result<
         (
             &'static str,
@@ -380,7 +423,7 @@ impl LogExport {
         let manager = Arc::clone(&store.manager);
         let prepared = tokio::task::spawn_blocking(move || {
             let snapshot = snapshot_export_sources(&manager, &config_dir, range)?;
-            prepare_streaming_log_export(&config_dir, range, snapshot)
+            prepare_streaming_log_export(&config_dir, range, snapshot, extras)
         })
         .await
         .map_err(|error| LogExportError::Worker(error.to_string()))??;

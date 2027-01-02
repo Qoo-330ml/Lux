@@ -71,6 +71,10 @@ pub struct ScanJobService {
     /// Bounded TTL cache of structured STRM ingest hints pushed by embedded Hexgate right before
     /// incremental scan dispatch (ADR-056 Phase 2).
     pub(super) strm_ingest_hints: crate::application::hexgate_bridges::StrmIngestHintCache,
+    /// Optional embedded Hexgate handle for persistent `hex.db` STRM hint fallback when the
+    /// in-memory hint cache misses (e.g. after restarts or during full library scans).
+    pub(super) hexgate:
+        Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
 }
 
 #[derive(Default)]

@@ -16,6 +16,7 @@ mod config;
 mod deletion;
 mod metadata;
 mod notifications;
+mod observability;
 mod playback;
 mod quota;
 mod scan;
@@ -28,8 +29,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::{
     application::{
-        hexgate::EmbeddedHexgateHandle, plugins::PluginService, scanner::ScanJobService,
-        user_avatars::UserAvatarService, webhooks::WebhookService,
+        admin_events::AdminEventHub, hexgate::EmbeddedHexgateHandle, plugins::PluginService,
+        scanner::ScanJobService, user_avatars::UserAvatarService, webhooks::WebhookService,
     },
     auth::{admin_api_key::AdminApiKeyService, users::UserStore},
     observability::resources::ResourceMetrics,
@@ -44,9 +45,12 @@ pub(crate) use config::LuxRuntimeConfigBridge;
 pub(crate) use deletion::{DeletedStrmSource, on_lux_strm_sources_deleted};
 pub(crate) use metadata::{LuxMetadataCacheBridge, record_lux_manual_selection_to_hexgate};
 pub(crate) use notifications::LuxNotificationBridge;
+pub(crate) use observability::{
+    export_hexgate_logs_for_range, hexgate_scheduler_summary, spawn_hexgate_event_bridge,
+};
 pub(crate) use playback::{record_lux_playback_event_to_hexgate, schedule_detail_preheat_for_strm};
 pub(crate) use quota::LuxQuotaChargeBridge;
-pub(crate) use scan::{LuxScanBridge, StrmIngestHintCache};
+pub(crate) use scan::{LuxScanBridge, StrmIngestHintCache, resolve_strm_ingest_hint_from_hexgate};
 #[allow(unused_imports)]
 pub(crate) use segments::{
     EmbyMediaSegmentDto, LuxSegmentsBridge, enqueue_episode_for_segment_backfill,
@@ -56,8 +60,9 @@ pub(crate) use subtitles::{
 };
 pub(crate) use telemetry::LuxTelemetryBridge;
 pub(crate) use users::{
-    LuxUserProvisioningBridge, migrate_legacy_hexgate_ban_states_to_lux,
-    sync_lux_user_disabled_state_to_hexgate,
+    LuxUserProvisioningBridge, migrate_legacy_hexgate_ban_states_to_lux, purge_lux_user_in_hexgate,
+    sync_lux_user_disabled_state_to_hexgate, sync_lux_user_restored_to_hexgate,
+    sync_lux_user_soft_deleted_to_hexgate,
 };
 
 /// Wires all in-process Hexgate bridges onto an initialized (or prepared) [`EmbeddedHexgateHandle`].
@@ -74,9 +79,12 @@ pub(crate) fn wire_hexgate_bridges(
     avatars: UserAvatarService,
     admin_api_key: AdminApiKeyService,
     config_dir: Option<PathBuf>,
+    admin_events: AdminEventHub,
     plugins: Option<&PluginService>,
     webhooks: Option<&WebhookService>,
 ) {
+    spawn_hexgate_event_bridge(hexgate, admin_events);
+    scan_jobs.set_hexgate(Some(hexgate.clone()));
     let hint_cache = scan_jobs.strm_ingest_hints();
     let scan_bridge =
         Arc::new(LuxScanBridge::new(database.clone(), scan_jobs).with_hint_cache(hint_cache));

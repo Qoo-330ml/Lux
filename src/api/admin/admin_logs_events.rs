@@ -502,8 +502,15 @@ pub(crate) async fn admin_export_logs(
         .config_dir
         .as_deref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut extras = Vec::new();
+    if let Some(hexgate) = state.hexgate()
+        && let Some(hex_entry) =
+            crate::application::hexgate_bridges::export_hexgate_logs_for_range(hexgate, range).await
+    {
+        extras.push(hex_entry);
+    }
     let (content_type, filename, content_length, reader) =
-        LogExport::open_stream(config_dir, range)
+        LogExport::open_stream_with_extras(config_dir, range, extras)
             .await
             .api_err(&headers)?;
     Ok(Response::builder()

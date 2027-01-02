@@ -43,6 +43,7 @@ impl ScanJobService {
             lite_manifest_discovery: Arc::new(Mutex::new(HashMap::new())),
             identity_merge_notify: None,
             strm_ingest_hints: crate::application::hexgate_bridges::StrmIngestHintCache::new(),
+            hexgate: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -50,6 +51,21 @@ impl ScanJobService {
         &self,
     ) -> crate::application::hexgate_bridges::StrmIngestHintCache {
         self.strm_ingest_hints.clone()
+    }
+
+    pub(crate) fn set_hexgate(
+        &self,
+        hexgate: Option<crate::application::hexgate::EmbeddedHexgateHandle>,
+    ) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
+        }
+    }
+
+    pub(super) fn hexgate_handle(
+        &self,
+    ) -> Option<crate::application::hexgate::EmbeddedHexgateHandle> {
+        self.hexgate.read().ok().and_then(|guard| guard.clone())
     }
 
     /// Lets scan completion request an immediate duplicate-identity merge pass.

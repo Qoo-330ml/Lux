@@ -328,6 +328,38 @@ pub struct HostActivePlaybackSession {
     pub last_activity_epoch_ms: i64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPlaybackSessionQuery {
+    pub user: Option<String>,
+    pub media: Option<String>,
+    pub client: Option<String>,
+    pub ip: Option<String>,
+    pub from_unix: Option<i64>,
+    pub to_unix: Option<i64>,
+    pub active_only: bool,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostPlaybackSessionRecord {
+    pub session_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub item_id: String,
+    pub media: String,
+    pub source: String,
+    pub driver: String,
+    pub ip: String,
+    pub client: String,
+    pub device: String,
+    pub started_at_unix: i64,
+    pub ended_at_unix: Option<i64>,
+    pub duration_seconds: i64,
+    pub progress_percent: f64,
+    pub updated_at_unix: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostImagePayload {
     pub content_type: String,
@@ -431,6 +463,15 @@ pub trait HostUserProvisioningBridge: Send + Sync {
         limits: HostUserAccessLimits,
     ) -> Result<()>;
     async fn list_active_playback_sessions(&self) -> Result<Vec<HostActivePlaybackSession>>;
+    /// Queries historical and active playback sessions directly from the host's canonical
+    /// playback session store. Returning `Ok(None)` signals standalone/mock fallback to Hexgate's
+    /// local `emby_playback_sessions` table.
+    async fn query_playback_sessions(
+        &self,
+        _query: &HostPlaybackSessionQuery,
+    ) -> Result<Option<(Vec<HostPlaybackSessionRecord>, i64)>> {
+        Ok(None)
+    }
     async fn stop_playback_session(&self, session_id: &str, reason: &str) -> Result<bool>;
     async fn get_user_avatar(&self, _user_id: &str) -> Result<Option<HostImagePayload>> {
         Ok(None)

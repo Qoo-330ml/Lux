@@ -1342,6 +1342,23 @@ impl ScanJobService {
                     .map_or(&[][..], Vec::as_slice),
             };
             let (confirmed, inserted) = self.commit_reconciliation_root_batch(&batch).await?;
+            let strm_paths: Vec<String> = batch
+                .movie_files
+                .iter()
+                .map(|f| f.relative_path.as_str())
+                .chain(batch.episode_files.iter().map(|f| f.relative_path.as_str()))
+                .filter(|rel| {
+                    Path::new(rel)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+                })
+                .map(str::to_owned)
+                .collect();
+            if !strm_paths.is_empty() {
+                self.apply_strm_ingest_hints_for_paths(root, &strm_paths)
+                    .await;
+            }
             // Keep the root-level confirmation count authoritative when the storage batch skips stale entries.
             state.processed = state
                 .processed
@@ -2094,6 +2111,22 @@ impl ScanJobService {
                     .map_or(&[][..], Vec::as_slice),
             };
             let (confirmed, inserted) = self.commit_reconciliation_root_batch(&batch).await?;
+            let strm_paths: Vec<String> = batch
+                .movie_files
+                .iter()
+                .map(|f| f.relative_path.as_str())
+                .filter(|rel| {
+                    Path::new(rel)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+                })
+                .map(str::to_owned)
+                .collect();
+            if !strm_paths.is_empty() {
+                self.apply_strm_ingest_hints_for_paths(root, &strm_paths)
+                    .await;
+            }
             state.processed = state
                 .processed
                 .saturating_sub(root_entries.len())

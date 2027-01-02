@@ -1355,6 +1355,7 @@ impl AppState {
         let database = self.core.database.clone();
         let resources = self.core.resources.clone();
         let config_dir = self.core.config_dir.clone();
+        let admin_events = self.core.admin_events.clone();
         if let Some(ready) = self.ready_services_mut() {
             if let Some(database) = database {
                 crate::application::hexgate_bridges::wire_hexgate_bridges(
@@ -1366,6 +1367,7 @@ impl AppState {
                     ready.user_avatars.clone(),
                     ready.admin_api_key.clone(),
                     config_dir,
+                    admin_events,
                     Some(&ready.plugins),
                     ready.webhooks.as_ref(),
                 );
@@ -1374,6 +1376,7 @@ impl AppState {
             ready.discover.set_hexgate(Some(hexgate.clone()));
             ready.virtual_catalog.set_hexgate(Some(hexgate.clone()));
             ready.ip_location.set_hexgate(Some(hexgate.clone()));
+            ready.user_cleanup_worker.set_hexgate(Some(hexgate.clone()));
             if let Some(webhooks) = ready.webhooks.as_ref() {
                 webhooks.set_hexgate(Some(hexgate.clone()));
             }
@@ -1394,6 +1397,7 @@ impl AppState {
         let handle = crate::application::hexgate::EmbeddedHexgateHandle::prepare(config).await?;
         let database = self.core.database.clone();
         let resources = self.core.resources.clone();
+        let admin_events = self.core.admin_events.clone();
         if let Some(ready) = self.ready_services_mut() {
             if let Some(database) = database {
                 crate::application::hexgate_bridges::wire_hexgate_bridges(
@@ -1405,6 +1409,7 @@ impl AppState {
                     ready.user_avatars.clone(),
                     ready.admin_api_key.clone(),
                     Some(config_dir),
+                    admin_events,
                     Some(&ready.plugins),
                     ready.webhooks.as_ref(),
                 );
@@ -1437,6 +1442,7 @@ impl AppState {
             ready.discover.set_hexgate(Some(handle.clone()));
             ready.virtual_catalog.set_hexgate(Some(handle.clone()));
             ready.ip_location.set_hexgate(Some(handle.clone()));
+            ready.user_cleanup_worker.set_hexgate(Some(handle.clone()));
             if let Some(webhooks) = ready.webhooks.as_ref() {
                 webhooks.set_hexgate(Some(handle.clone()));
             }

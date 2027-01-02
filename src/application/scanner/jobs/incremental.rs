@@ -778,11 +778,12 @@ impl ScanJobService {
         Ok(report.created_items)
     }
 
-    async fn apply_strm_ingest_hints_for_paths(
+    pub(super) async fn apply_strm_ingest_hints_for_paths(
         &self,
         root: &StoredLibraryRoot,
         relative_paths: &[String],
     ) {
+        let hexgate = self.hexgate_handle();
         for relative_path in relative_paths {
             if !Path::new(relative_path)
                 .extension()
@@ -795,13 +796,27 @@ impl ScanJobService {
                 .join(relative_path)
                 .to_string_lossy()
                 .into_owned();
-            let hint = self.strm_ingest_hints.get(&canonical_full).or_else(|| {
+            let mut hint = self.strm_ingest_hints.get(&canonical_full).or_else(|| {
                 let display_full = Path::new(&root.display_path)
                     .join(relative_path)
                     .to_string_lossy()
                     .into_owned();
                 self.strm_ingest_hints.get(&display_full)
             });
+            if hint.is_none()
+                && let Some(hexgate) = hexgate.as_ref()
+                && let Ok(Some(external_url)) = self
+                    .database
+                    .load_strm_external_url_for_path(&root.id, relative_path)
+                    .await
+            {
+                hint = crate::application::hexgate_bridges::resolve_strm_ingest_hint_from_hexgate(
+                    hexgate,
+                    &canonical_full,
+                    &external_url,
+                )
+                .await;
+            }
             let Some(hint) = hint else {
                 continue;
             };

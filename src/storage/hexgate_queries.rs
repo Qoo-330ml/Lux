@@ -741,6 +741,39 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    /// Loads the stored `external_url` of an active `STRM_URL` media source under
+    /// `(library_root_id, relative_path)` so embedded Hexgate can reconstruct a persistent
+    /// `StrmIngestHint` from `hex.db` when the in-memory hint cache misses (e.g. after restart
+    /// or during a full library scan).
+    pub(crate) async fn load_strm_external_url_for_path(
+        &self,
+        library_root_id: &str,
+        relative_path: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let row: Option<(Option<String>,)> = self
+            .query_as(
+                "SELECT ms.external_url
+                 FROM media_sources ms
+                 JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+                 JOIN media_items mi ON mi.id = ms.item_id
+                 WHERE fe.library_root_id = ?
+                   AND fe.relative_path = ?
+                   AND ms.source_kind = 'STRM_URL'
+                   AND fe.is_missing = 0
+                   AND mi.removed_at IS NULL
+                 LIMIT 1",
+            )
+            .bind(library_root_id)
+            .bind(relative_path)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok(row
+            .and_then(|(url,)| url)
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty()))
+    }
+
     /// Applies a structured Hexgate STRM ingest hint to the newly indexed Lux STRM source:
     /// 1. Populates `size`, `container`, and `content_sha1`.
     /// 2. When `content_sha1` matches an existing `READY` source, clones its `duration_ticks`,
@@ -1173,6 +1206,189 @@ impl Database {
         .await
         .map_err(self.sqlx_err())
     }
+
+    /// Queries Lux `playback_sessions` directly for embedded Hexgate playback history, watch
+    /// calendar, and client candidate endpoints (dual-backend SQLite + PostgreSQL compatible).
+    pub(crate) async fn query_playback_sessions_for_hexgate(
+        &self,
+        query: &StoredHexgatePlaybackSessionQuery<'_>,
+        stale_after_seconds: i64,
+    ) -> Result<(Vec<StoredHexgatePlaybackSessionRow>, i64), StorageError> {
+        let user_like = query
+            .user
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let media_like = query
+            .media
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let client_like = query
+            .client
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let ip_like = query
+            .ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+
+        let (has_from, from_unix) = match query.from_unix {
+            Some(ts) => (1_i64, ts),
+            None => (0_i64, 0_i64),
+        };
+        let (has_to, to_unix) = match query.to_unix {
+            Some(ts) => (1_i64, ts),
+            None => (0_i64, 0_i64),
+        };
+        let active_only_flag = if query.active_only { 1_i64 } else { 0_i64 };
+        let active_cutoff = current_unix_timestamp().saturating_sub(stale_after_seconds.max(1));
+
+        let page = query.page.max(1);
+        let page_size = query.page_size.clamp(1, 500);
+        let offset = (page - 1).saturating_mul(page_size);
+
+        let (total,): (i64,) = self
+            .query_as(
+                "SELECT COUNT(*)
+                 FROM playback_sessions ps
+                 LEFT JOIN users u ON u.id = ps.user_id
+                 LEFT JOIN media_items mi ON mi.id = ps.item_id
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 WHERE (? = 0 OR (ps.state != 'STOPPED' AND ps.last_event_at > ?))
+                   AND (? = '' OR LOWER(ps.user_id) LIKE ? OR LOWER(COALESCE(NULLIF(u.display_name, ''), u.username_normalized, '')) LIKE ?)
+                   AND (? = '' OR LOWER(COALESCE(mi.title, '')) LIKE ? OR LOWER(COALESCE(series.title, '')) LIKE ?)
+                   AND (? = '' OR LOWER(COALESCE(ps.client, '')) LIKE ? OR LOWER(COALESCE(ps.device_name, '')) LIKE ?)
+                   AND (? = '' OR LOWER(COALESCE(ps.remote_ip, '')) LIKE ?)
+                   AND (? = 0 OR ps.started_at >= ?)
+                   AND (? = 0 OR ps.started_at <= ?)",
+            )
+            .bind(active_only_flag)
+            .bind(active_cutoff)
+            .bind(&user_like)
+            .bind(&user_like)
+            .bind(&user_like)
+            .bind(&media_like)
+            .bind(&media_like)
+            .bind(&media_like)
+            .bind(&client_like)
+            .bind(&client_like)
+            .bind(&client_like)
+            .bind(&ip_like)
+            .bind(&ip_like)
+            .bind(has_from)
+            .bind(from_unix)
+            .bind(has_to)
+            .bind(to_unix)
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+
+        if total == 0 || offset >= total {
+            return Ok((Vec::new(), total));
+        }
+
+        let rows = self
+            .query_as::<StoredHexgatePlaybackSessionRow>(
+                "SELECT ps.id AS session_id,
+                        ps.user_id,
+                        COALESCE(NULLIF(u.display_name, ''), u.username_normalized, '') AS user_name,
+                        ps.item_id,
+                        mi.title AS item_name,
+                        mi.item_type,
+                        series.title AS series_name,
+                        mi.season_number,
+                        mi.episode_number,
+                        COALESCE(ms.source_kind, '') AS source_kind,
+                        ps.client AS client_name,
+                        ps.device_name,
+                        COALESCE(ps.remote_ip, '') AS remote_ip,
+                        ps.state,
+                        ps.position_ticks,
+                        ps.duration_ticks,
+                        ps.started_at,
+                        ps.last_event_at
+                 FROM playback_sessions ps
+                 LEFT JOIN users u ON u.id = ps.user_id
+                 LEFT JOIN media_items mi ON mi.id = ps.item_id
+                 LEFT JOIN media_items series ON series.id = mi.series_id
+                 LEFT JOIN media_sources ms ON ms.id = ps.media_source_id
+                 WHERE (? = 0 OR (ps.state != 'STOPPED' AND ps.last_event_at > ?))
+                   AND (? = '' OR LOWER(ps.user_id) LIKE ? OR LOWER(COALESCE(NULLIF(u.display_name, ''), u.username_normalized, '')) LIKE ?)
+                   AND (? = '' OR LOWER(COALESCE(mi.title, '')) LIKE ? OR LOWER(COALESCE(series.title, '')) LIKE ?)
+                   AND (? = '' OR LOWER(COALESCE(ps.client, '')) LIKE ? OR LOWER(COALESCE(ps.device_name, '')) LIKE ?)
+                   AND (? = '' OR LOWER(COALESCE(ps.remote_ip, '')) LIKE ?)
+                   AND (? = 0 OR ps.started_at >= ?)
+                   AND (? = 0 OR ps.started_at <= ?)
+                 ORDER BY ps.started_at DESC, ps.last_event_at DESC, ps.id DESC
+                 LIMIT ? OFFSET ?",
+            )
+            .bind(active_only_flag)
+            .bind(active_cutoff)
+            .bind(&user_like)
+            .bind(&user_like)
+            .bind(&user_like)
+            .bind(&media_like)
+            .bind(&media_like)
+            .bind(&media_like)
+            .bind(&client_like)
+            .bind(&client_like)
+            .bind(&client_like)
+            .bind(&ip_like)
+            .bind(&ip_like)
+            .bind(has_from)
+            .bind(from_unix)
+            .bind(has_to)
+            .bind(to_unix)
+            .bind(page_size)
+            .bind(offset)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+
+        Ok((rows, total))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StoredHexgatePlaybackSessionQuery<'a> {
+    pub(crate) user: Option<&'a str>,
+    pub(crate) media: Option<&'a str>,
+    pub(crate) client: Option<&'a str>,
+    pub(crate) ip: Option<&'a str>,
+    pub(crate) from_unix: Option<i64>,
+    pub(crate) to_unix: Option<i64>,
+    pub(crate) active_only: bool,
+    pub(crate) page: i64,
+    pub(crate) page_size: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub(crate) struct StoredHexgatePlaybackSessionRow {
+    pub(crate) session_id: String,
+    pub(crate) user_id: String,
+    pub(crate) user_name: String,
+    pub(crate) item_id: String,
+    pub(crate) item_name: Option<String>,
+    pub(crate) item_type: Option<String>,
+    pub(crate) series_name: Option<String>,
+    pub(crate) season_number: Option<i64>,
+    pub(crate) episode_number: Option<i64>,
+    pub(crate) source_kind: String,
+    pub(crate) client_name: String,
+    pub(crate) device_name: String,
+    pub(crate) remote_ip: String,
+    pub(crate) state: String,
+    pub(crate) position_ticks: i64,
+    pub(crate) duration_ticks: Option<i64>,
+    pub(crate) started_at: i64,
+    pub(crate) last_event_at: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]

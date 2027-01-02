@@ -26,7 +26,7 @@ use tracing::{info, warn};
 
 pub use models::*;
 pub use repos::{INTERNAL_STATE_SCOPE, Store};
-pub use repos_emby::build_playback_stat_dedupe_keys;
+pub use repos_emby::{PurgeDeletedHostUserOutcome, build_playback_stat_dedupe_keys};
 pub use repos_logs::{build_log_anomaly_fingerprint, normalize_log_anomaly_message};
 pub use repos_media_requests::{
     NewMediaRequestInput, ResolvedUserMediaRequestPolicy, USER_MEDIA_REQUEST_POLICY_PREFIX,

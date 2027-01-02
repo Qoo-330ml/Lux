@@ -707,7 +707,8 @@ mod reader;
 mod writer;
 
 pub use export::{
-    LogDateRange, LogExport, LogExportError, archive_dir, export_logs, log_dir, log_file_name,
+    ExtraLogExportEntry, LogDateRange, LogExport, LogExportError, archive_dir, export_logs,
+    log_dir, log_file_name,
 };
 use export::{
     add_days, format_log_date, log_segment_file_name, parse_daily_log_name, parse_date,

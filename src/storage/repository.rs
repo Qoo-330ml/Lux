@@ -60,9 +60,10 @@ mod global_collections;
 #[path = "hexgate_queries.rs"]
 mod hexgate_queries;
 pub(crate) use hexgate_queries::{
-    StoredEnabledLibraryRoot, StoredItemCorrectionContext, StoredItemSegmentContext,
-    StoredLuxLibraryStats, StoredMediaChapterSegment, StoredNextEpisodeSource, StoredWatchActivity,
-    StrmHintApplyResult, StrmIngestHintUpdate,
+    StoredEnabledLibraryRoot, StoredHexgatePlaybackSessionQuery, StoredHexgatePlaybackSessionRow,
+    StoredItemCorrectionContext, StoredItemSegmentContext, StoredLuxLibraryStats,
+    StoredMediaChapterSegment, StoredNextEpisodeSource, StoredWatchActivity, StrmHintApplyResult,
+    StrmIngestHintUpdate,
 };
 #[path = "item_images.rs"]
 mod item_images;

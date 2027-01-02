@@ -622,6 +622,11 @@ pub(crate) async fn admin_delete_user(
         .web_playback()
         .stop_server_hls_sessions(&hls_session_ids)
         .await;
+    crate::application::hexgate_bridges::sync_lux_user_soft_deleted_to_hexgate(
+        state.hexgate(),
+        &user_id,
+    )
+    .await;
     let entry = users
         .find_admin_user_by_id(&user_id)
         .await
@@ -658,17 +663,12 @@ pub(crate) async fn admin_restore_user(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !entry.user.is_disabled
-        && let Some(hexgate) = state.hexgate()
-    {
-        crate::application::hexgate_bridges::sync_lux_user_disabled_state_to_hexgate(
-            hexgate,
-            &entry.user.id.to_string(),
-            &entry.user.username_normalized,
-            false,
-        )
-        .await;
-    }
+    crate::application::hexgate_bridges::sync_lux_user_restored_to_hexgate(
+        state.hexgate(),
+        &entry.user.id.to_string(),
+        entry.user.is_disabled,
+    )
+    .await;
     record_audit_event_for_actor(
         &state,
         &actor,
@@ -704,6 +704,7 @@ pub(crate) async fn admin_purge_user(
     {
         tracing::warn!(%error, "failed to remove purged user avatar");
     }
+    crate::application::hexgate_bridges::purge_lux_user_in_hexgate(state.hexgate(), &user_id).await;
     record_audit_event_for_actor(
         &state,
         &actor,

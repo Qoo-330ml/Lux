@@ -1746,6 +1746,65 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Resolves the latest non-dry-run succeeded organizer record for a STRM target by
+    /// `pick_code`, normalized `remote_path` (`target_path`/`current_path`), or `sha1`.
+    pub async fn find_latest_succeeded_organizer_record_for_strm(
+        &self,
+        pick_code: &str,
+        remote_path: &str,
+        sha1: &str,
+    ) -> Result<Option<OrganizerRecordRow>> {
+        let pick_code = pick_code.trim();
+        if !pick_code.is_empty()
+            && let Some(row) = sqlx::query_as::<_, OrganizerRecordRow>(
+                r#"SELECT * FROM organizer_records
+                   WHERE pick_code = ? AND status IN ('success', 'succeeded') AND message <> 'dry-run'
+                   ORDER BY id DESC LIMIT 1"#,
+            )
+            .bind(pick_code)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(Some(row));
+        }
+
+        let remote_path = remote_path.trim();
+        if !remote_path.is_empty()
+            && let Some(row) = sqlx::query_as::<_, OrganizerRecordRow>(
+                r#"SELECT * FROM organizer_records
+                   WHERE (target_path = ? OR current_path = ?)
+                     AND status IN ('success', 'succeeded') AND message <> 'dry-run'
+                   ORDER BY id DESC LIMIT 1"#,
+            )
+            .bind(remote_path)
+            .bind(remote_path)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(Some(row));
+        }
+
+        let sha1 = sha1.trim();
+        if !sha1.is_empty()
+            && let Some(row) = sqlx::query_as::<_, OrganizerRecordRow>(
+                r#"SELECT * FROM organizer_records
+                   WHERE LOWER(sha1) = LOWER(?)
+                     AND status IN ('success', 'succeeded') AND message <> 'dry-run'
+                   ORDER BY id DESC LIMIT 1"#,
+            )
+            .bind(sha1)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(Some(row));
+        }
+
+        Ok(None)
+    }
+
     // -------------------------------------------------------------------------
     // Share Transfer Snapshots & Original Names
     // -------------------------------------------------------------------------
@@ -2783,5 +2842,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all_noise.len(), 520);
+    }
+
+    #[tokio::test]
+    async fn find_latest_succeeded_organizer_record_for_strm_matches_pick_code_path_and_sha1() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::connect(&dir.path().join("hex.db"))
+            .await
+            .unwrap();
+        let store = db.store();
+
+        sqlx::query(
+            r#"INSERT INTO organizer_records
+               (pipeline_job_id, task_index, media_type, status, current_path, target_path, pick_code, sha1, file_size, tmdb_id, season, episode, message)
+               VALUES
+               (1, 0, 'movie', 'success', '/raw/a.mkv', '/Movies/Inception (2010)/Inception.mkv', 'pc_dry', 'aaa111', 100, 99999, 0, 0, 'dry-run'),
+               (1, 0, 'movie', 'failed', '/raw/b.mkv', '/Movies/Inception (2010)/Inception.mkv', 'pc_ok', 'bbb222', 200, 88888, 0, 0, 'err'),
+               (1, 0, 'movie', 'success', '/raw/c.mkv', '/Movies/Inception (2010)/Inception.mkv', 'pc_ok', 'CCC333', 4096, 27205, 0, 0, 'ok')"#,
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Dry-run record is ignored.
+        assert!(
+            store
+                .find_latest_succeeded_organizer_record_for_strm("pc_dry", "", "")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Matches by pick_code.
+        let by_pc = store
+            .find_latest_succeeded_organizer_record_for_strm("pc_ok", "", "")
+            .await
+            .unwrap()
+            .expect("by pick_code");
+        assert_eq!(by_pc.tmdb_id, 27205);
+
+        // Matches by target_path.
+        let by_path = store
+            .find_latest_succeeded_organizer_record_for_strm(
+                "",
+                "/Movies/Inception (2010)/Inception.mkv",
+                "",
+            )
+            .await
+            .unwrap()
+            .expect("by target_path");
+        assert_eq!(by_path.tmdb_id, 27205);
+
+        // Matches case-insensitively by sha1.
+        let by_sha = store
+            .find_latest_succeeded_organizer_record_for_strm("", "", "ccc333")
+            .await
+            .unwrap()
+            .expect("by sha1");
+        assert_eq!(by_sha.file_size, 4096);
     }
 }

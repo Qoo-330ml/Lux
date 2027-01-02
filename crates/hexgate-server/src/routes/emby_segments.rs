@@ -4919,7 +4919,81 @@ async fn fetch_remote_emby_stats_jellyfin_safe(
     (available, movies, series, users)
 }
 
-/// Build real `watch_calendar` events from `emby_playback_sessions` (Audit 6.12).
+fn format_unix_rfc3339(ts: i64) -> String {
+    chrono::DateTime::<Utc>::from_timestamp(ts, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
+/// Queries playback sessions preferring the embedded host's canonical playback store (Lux
+/// `playback_sessions`) and transparently falling back to Hexgate's local
+/// `emby_playback_sessions` table in standalone mode or when the bridge returns `None`.
+async fn query_playback_sessions_preferring_host(
+    state: &AppState,
+    q: &EmbyPlaybackSessionQuery,
+) -> hexgate_core::Result<(Vec<hexgate_db::EmbyPlaybackSessionRow>, i64)> {
+    if let Some(host_users) = state.host_users() {
+        let page = q.page.unwrap_or(1).max(1);
+        let page_size = q.page_size.unwrap_or(50).clamp(1, 500);
+        let host_q = hexgate_core::HostPlaybackSessionQuery {
+            user: q.user.clone(),
+            media: q.media.clone(),
+            client: q.client.clone(),
+            ip: q.ip.clone(),
+            from_unix: q
+                .from
+                .as_deref()
+                .and_then(hexgate_db::parse_compat_timestamp)
+                .map(|dt| dt.timestamp()),
+            to_unix: q
+                .to
+                .as_deref()
+                .and_then(hexgate_db::parse_compat_timestamp)
+                .map(|dt| dt.timestamp()),
+            active_only: q.active_only,
+            page,
+            page_size,
+        };
+        if let Some((records, total)) = host_users.query_playback_sessions(&host_q).await? {
+            let offset = (page - 1).saturating_mul(page_size);
+            let rows = records
+                .into_iter()
+                .enumerate()
+                .map(|(idx, rec)| {
+                    let started_at = format_unix_rfc3339(rec.started_at_unix);
+                    let ended_at = rec.ended_at_unix.map(format_unix_rfc3339);
+                    let updated_at = format_unix_rfc3339(rec.updated_at_unix);
+                    hexgate_db::EmbyPlaybackSessionRow {
+                        id: offset.saturating_add(idx as i64).saturating_add(1),
+                        session_id: rec.session_id,
+                        emby_user_id: rec.user_id,
+                        emby_user_name: rec.user_name,
+                        item_id: rec.item_id,
+                        media: rec.media,
+                        source: rec.source,
+                        driver: rec.driver,
+                        ip: rec.ip,
+                        network: String::new(),
+                        location: String::new(),
+                        client: rec.client,
+                        device: rec.device,
+                        started_at: started_at.clone(),
+                        ended_at,
+                        duration_seconds: rec.duration_seconds,
+                        last_progress_percent: rec.progress_percent,
+                        created_at: started_at,
+                        updated_at,
+                    }
+                })
+                .collect();
+            return Ok((rows, total));
+        }
+    }
+    state.store.query_playback_sessions(q).await
+}
+
+/// Build real `watch_calendar` events from host playback sessions (or `emby_playback_sessions`
+/// in standalone mode) (Audit 6.12).
 pub(crate) async fn build_watch_calendar_data(
     state: &AppState,
     days: i64,
@@ -4941,7 +5015,7 @@ pub(crate) async fn build_watch_calendar_data(
         page_size: Some(limit.clamp(1, 500)),
         ..Default::default()
     };
-    match state.store.query_playback_sessions(&q).await {
+    match query_playback_sessions_preferring_host(state, &q).await {
         Ok((rows, total)) => {
             let events: Vec<Value> = rows
                 .into_iter()
@@ -5356,7 +5430,7 @@ async fn emby_playback_sessions(
         page: Some(page),
         page_size: Some(page_size),
     };
-    match state.store.query_playback_sessions(&q).await {
+    match query_playback_sessions_preferring_host(&state, &q).await {
         Ok((rows, total)) => Json(json!({
             "data": rows,
             "items": rows,
@@ -5445,18 +5519,52 @@ async fn emby_client_candidates(_auth: AdminAuth, State(state): State<AppState>)
         }
     }
 
-    let sessions: Vec<(String, String, String, String, String)> = match sqlx::query_as(
-        r#"SELECT client, device, started_at, media, emby_user_id
-           FROM emby_playback_sessions
-           WHERE client <> '' OR device <> ''
-           ORDER BY started_at DESC
-           LIMIT 1000"#,
-    )
-    .fetch_all(state.store.pool())
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let sessions: Vec<(String, String, String, String, String)> = {
+        let host_rows = if let Some(host_users) = state.host_users() {
+            let host_q = hexgate_core::HostPlaybackSessionQuery {
+                page: 1,
+                page_size: 500,
+                ..Default::default()
+            };
+            match host_users.query_playback_sessions(&host_q).await {
+                Ok(Some((records, _))) => Some(
+                    records
+                        .into_iter()
+                        .filter(|r| !r.client.trim().is_empty() || !r.device.trim().is_empty())
+                        .map(|r| {
+                            (
+                                r.client,
+                                r.device,
+                                format_unix_rfc3339(r.started_at_unix),
+                                r.media,
+                                r.user_id,
+                            )
+                        })
+                        .collect(),
+                ),
+                Ok(None) => None,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        } else {
+            None
+        };
+        if let Some(rows) = host_rows {
+            rows
+        } else {
+            match sqlx::query_as(
+                r#"SELECT client, device, started_at, media, emby_user_id
+                   FROM emby_playback_sessions
+                   WHERE client <> '' OR device <> ''
+                   ORDER BY started_at DESC
+                   LIMIT 1000"#,
+            )
+            .fetch_all(state.store.pool())
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
     };
 
     struct CandidateAgg {
@@ -12794,5 +12902,137 @@ mod tests {
             ep_notmdb_count.0, 0,
             "full sync must NEVER fall back to episode-level TMDB ID 888777"
         );
+    }
+
+    #[tokio::test]
+    async fn watch_calendar_and_playback_sessions_prefer_host_bridge_ssot() {
+        struct PlaybackHostStub;
+
+        #[async_trait::async_trait]
+        impl hexgate_core::HostUserProvisioningBridge for PlaybackHostStub {
+            async fn list_libraries(
+                &self,
+            ) -> hexgate_core::Result<Vec<hexgate_core::HostLibrarySummary>> {
+                Ok(Vec::new())
+            }
+            async fn list_users(&self) -> hexgate_core::Result<Vec<hexgate_core::HostUserSummary>> {
+                Ok(Vec::new())
+            }
+            async fn get_user(
+                &self,
+                _user_id: &str,
+            ) -> hexgate_core::Result<Option<hexgate_core::HostUserSummary>> {
+                Ok(None)
+            }
+            async fn find_user_by_name(
+                &self,
+                _username: &str,
+            ) -> hexgate_core::Result<Option<hexgate_core::HostUserSummary>> {
+                Ok(None)
+            }
+            async fn create_user(
+                &self,
+                _req: hexgate_core::HostProvisionUserRequest,
+            ) -> hexgate_core::Result<hexgate_core::HostUserSummary> {
+                Err(hexgate_core::HexError::Other("not implemented".into()))
+            }
+            async fn rollback_provisioned_user(&self, _user_id: &str) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn set_user_enabled(
+                &self,
+                _user_id: &str,
+                _enabled: bool,
+                _reason: &str,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn update_user_library_scope(
+                &self,
+                _user_id: &str,
+                _scope: hexgate_core::HostUserLibraryScope,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn update_user_access_limits(
+                &self,
+                _user_id: &str,
+                _limits: hexgate_core::HostUserAccessLimits,
+            ) -> hexgate_core::Result<()> {
+                Ok(())
+            }
+            async fn list_active_playback_sessions(
+                &self,
+            ) -> hexgate_core::Result<Vec<hexgate_core::HostActivePlaybackSession>> {
+                Ok(Vec::new())
+            }
+            async fn query_playback_sessions(
+                &self,
+                _query: &hexgate_core::HostPlaybackSessionQuery,
+            ) -> hexgate_core::Result<Option<(Vec<hexgate_core::HostPlaybackSessionRecord>, i64)>>
+            {
+                Ok(Some((
+                    vec![hexgate_core::HostPlaybackSessionRecord {
+                        session_id: "lux-sess-1".into(),
+                        user_id: "u-lux-1".into(),
+                        user_name: "Alice".into(),
+                        item_id: "item-42".into(),
+                        media: "Interstellar".into(),
+                        source: "strm".into(),
+                        driver: String::new(),
+                        ip: "192.168.1.10".into(),
+                        client: "Infuse".into(),
+                        device: "Apple TV".into(),
+                        started_at_unix: 1_767_225_600,
+                        ended_at_unix: Some(1_767_229_200),
+                        duration_seconds: 3600,
+                        progress_percent: 75.5,
+                        updated_at_unix: 1_767_229_200,
+                    }],
+                    1,
+                )))
+            }
+            async fn stop_playback_session(
+                &self,
+                _session_id: &str,
+                _reason: &str,
+            ) -> hexgate_core::Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::connect(&dir.path().join("hex.db"))
+            .await
+            .unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.set_host_users(Some(std::sync::Arc::new(PlaybackHostStub)));
+
+        // Even with an empty local emby_playback_sessions table, watch calendar reads host SSOT.
+        let (events, total) = build_watch_calendar_data(&state, 30, None, None, None, 50).await;
+        assert_eq!(total, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["session_id"], "lux-sess-1");
+        assert_eq!(events[0]["title"], "Interstellar");
+        assert_eq!(events[0]["user_name"], "Alice");
+        assert_eq!(events[0]["progress_percent"], 75.5);
+
+        let (rows, rows_total) = query_playback_sessions_preferring_host(
+            &state,
+            &EmbyPlaybackSessionQuery {
+                page: Some(1),
+                page_size: Some(20),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows_total, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "lux-sess-1");
+        assert_eq!(rows[0].emby_user_name, "Alice");
+        assert_eq!(rows[0].duration_seconds, 3600);
     }
 }

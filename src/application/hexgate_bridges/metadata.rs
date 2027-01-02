@@ -63,6 +63,14 @@ impl HostMetadataCacheBridge for LuxMetadataCacheBridge {
 
     async fn tmdb_api_key(&self) -> Option<String> {
         let plugins = self.plugins.as_ref()?;
+        if !plugins
+            .plugin_installed_and_enabled(TMDB_PLUGIN_ID)
+            .await
+            .ok()
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let values = plugins.plugin_config_values(TMDB_PLUGIN_ID).await.ok()?;
         for key in ["apiKey", "api_key", "tmdbApiKey", "tmdb_api_key"] {
             if let Some(raw) = values.get(key).and_then(Value::as_str) {

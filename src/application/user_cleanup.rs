@@ -1,8 +1,13 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use crate::{
     application::{
         background_loop::{BackgroundLoopHandle, wait_or_shutdown},
+        hexgate::EmbeddedHexgateHandle,
         user_avatars::UserAvatarService,
     },
     domain::ids::UserId,
@@ -49,6 +54,7 @@ async fn purge_expired_user_activity_batch(
 #[derive(Clone)]
 pub(crate) struct UserCleanupWorker {
     worker: BackgroundLoopHandle,
+    hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
 }
 
 impl UserCleanupWorker {
@@ -74,16 +80,20 @@ impl UserCleanupWorker {
         first_delay: Duration,
         interval: Duration,
     ) -> Self {
+        let hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>> = Arc::new(RwLock::new(None));
+        let worker_hexgate = Arc::clone(&hexgate);
         Self {
             worker: BackgroundLoopHandle::try_spawn("user_cleanup", move |shutdown| {
                 let database = database.clone();
                 let avatars = avatars.clone();
                 let config_dir = config_dir.clone();
+                let hexgate = Arc::clone(&worker_hexgate);
                 async move {
                     run_user_cleanup_worker(
                         database,
                         avatars,
                         config_dir,
+                        hexgate,
                         first_delay,
                         interval,
                         shutdown,
@@ -91,6 +101,13 @@ impl UserCleanupWorker {
                     .await
                 }
             }),
+            hexgate,
+        }
+    }
+
+    pub(crate) fn set_hexgate(&self, hexgate: Option<EmbeddedHexgateHandle>) {
+        if let Ok(mut guard) = self.hexgate.write() {
+            *guard = hexgate;
         }
     }
 
@@ -103,6 +120,7 @@ async fn run_user_cleanup_worker(
     database: Database,
     avatars: UserAvatarService,
     config_dir: Option<PathBuf>,
+    hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
     first_delay: Duration,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -111,7 +129,14 @@ async fn run_user_cleanup_worker(
         return;
     }
     loop {
-        run_user_cleanup_pass(&database, &avatars, config_dir.as_deref()).await;
+        let hexgate_handle = hexgate.read().ok().and_then(|guard| guard.clone());
+        run_user_cleanup_pass(
+            &database,
+            &avatars,
+            config_dir.as_deref(),
+            hexgate_handle.as_ref(),
+        )
+        .await;
         if wait_or_shutdown(&mut shutdown, interval).await {
             return;
         }
@@ -122,9 +147,10 @@ async fn run_user_cleanup_pass(
     database: &Database,
     avatars: &UserAvatarService,
     config_dir: Option<&std::path::Path>,
+    hexgate: Option<&EmbeddedHexgateHandle>,
 ) {
     let now = crate::clock::unix_timestamp();
-    drain_expired_users(database, avatars, now).await;
+    drain_expired_users(database, avatars, hexgate, now).await;
     drain_expired_user_activity(database, now).await;
     drain_expired_session_history(database, now).await;
     drain_expired_emby_direct_playback_tickets(database, now).await;
@@ -137,7 +163,12 @@ async fn yield_between_batches() {
     tokio::task::yield_now().await;
 }
 
-async fn drain_expired_users(database: &Database, avatars: &UserAvatarService, now: i64) {
+async fn drain_expired_users(
+    database: &Database,
+    avatars: &UserAvatarService,
+    hexgate: Option<&EmbeddedHexgateHandle>,
+    now: i64,
+) {
     for _ in 0..USER_CLEANUP_MAX_BATCHES_PER_PASS {
         let deleted_user_ids = match database
             .purge_expired_deleted_users(now, USER_CLEANUP_BATCH_SIZE)
@@ -154,6 +185,7 @@ async fn drain_expired_users(database: &Database, avatars: &UserAvatarService, n
             USER_CLEANUP_BATCH_SIZE,
         );
         for user_id in deleted_user_ids {
+            crate::application::hexgate_bridges::purge_lux_user_in_hexgate(hexgate, &user_id).await;
             let Ok(user_id) = user_id.parse::<UserId>() else {
                 tracing::warn!("purged user has an invalid ID; avatar cleanup was skipped");
                 continue;
@@ -425,7 +457,7 @@ mod tests {
                 .await?;
         }
 
-        run_user_cleanup_pass(&database, &avatars, None).await;
+        run_user_cleanup_pass(&database, &avatars, None, None).await;
 
         let remaining: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE deleted_at IS NOT NULL")
@@ -528,5 +560,82 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), worker.shutdown())
             .await
             .expect("shutdown must stop the idle worker without waiting for the interval");
+    }
+
+    #[tokio::test]
+    async fn cleanup_pass_purges_hexgate_shadow_records_for_expired_deleted_users()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (temp_dir, database, avatars, _config_dir) = worker_fixture().await?;
+        let hex_cfg = crate::application::hexgate::EmbeddedHexgateConfig::from_lux_config_dir(
+            &temp_dir.path().join("config"),
+        );
+        let hexgate = crate::application::hexgate::EmbeddedHexgateHandle::prepare(hex_cfg)
+            .await
+            .expect("prepare embedded hexgate");
+
+        let user_id = uuid::Uuid::now_v7().to_string();
+        let now = crate::clock::unix_timestamp();
+        database
+            .insert_user(&user_id, "expired_hex", "Expired Hex", "hash", false, true)
+            .await?;
+        sqlx::query("UPDATE users SET deleted_at = ?, deletion_purge_at = 0 WHERE id = ?")
+            .bind(now - SECONDS_PER_DAY)
+            .bind(&user_id)
+            .execute(database.pool())
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, enabled) VALUES (?, 'expired_hex', 1)",
+        )
+        .bind(&user_id)
+        .execute(hexgate.state().store.pool())
+        .await?;
+        sqlx::query("INSERT INTO emby_user_group_members (group_id, user_id) VALUES ('vip', ?)")
+            .bind(&user_id)
+            .execute(hexgate.state().store.pool())
+            .await?;
+
+        // Soft-delete helper disables account; restore helper re-enables it.
+        crate::application::hexgate_bridges::sync_lux_user_soft_deleted_to_hexgate(
+            Some(&hexgate),
+            &user_id,
+        )
+        .await;
+        let enabled_after_soft_delete: i64 =
+            sqlx::query_scalar("SELECT enabled FROM emby_user_accounts WHERE emby_user_id = ?")
+                .bind(&user_id)
+                .fetch_one(hexgate.state().store.pool())
+                .await?;
+        assert_eq!(enabled_after_soft_delete, 0);
+
+        crate::application::hexgate_bridges::sync_lux_user_restored_to_hexgate(
+            Some(&hexgate),
+            &user_id,
+            false,
+        )
+        .await;
+        let enabled_after_restore: i64 =
+            sqlx::query_scalar("SELECT enabled FROM emby_user_accounts WHERE emby_user_id = ?")
+                .bind(&user_id)
+                .fetch_one(hexgate.state().store.pool())
+                .await?;
+        assert_eq!(enabled_after_restore, 1);
+
+        // Cleanup pass purges both Lux user and Hexgate shadow rows.
+        run_user_cleanup_pass(&database, &avatars, None, Some(&hexgate)).await;
+
+        let hex_account_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM emby_user_accounts WHERE emby_user_id = ?")
+                .bind(&user_id)
+                .fetch_one(hexgate.state().store.pool())
+                .await?;
+        let hex_group_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM emby_user_group_members WHERE user_id = ?")
+                .bind(&user_id)
+                .fetch_one(hexgate.state().store.pool())
+                .await?;
+        assert_eq!(hex_account_count, 0);
+        assert_eq!(hex_group_count, 0);
+        Ok(())
     }
 }

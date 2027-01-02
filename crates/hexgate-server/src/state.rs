@@ -2602,6 +2602,57 @@ fn related_topics_for_log_category(category: &str) -> &'static [&'static str] {
     }
 }
 
+fn sanitize_hexgate_log_message(message: &str) -> String {
+    const SENSITIVE_KEY_FRAGMENTS: [&str; 7] = [
+        "password",
+        "token",
+        "secret",
+        "cookie",
+        "authorization",
+        "apikey",
+        "credential",
+    ];
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for token in message.split_whitespace() {
+        if redact_next {
+            out.push("[REDACTED]".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower == "bearer" || lower == "bearer:" {
+            out.push(token.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if lower.contains("http://") || lower.contains("https://") {
+            if let Some((prefix, _)) = token.split_once('=') {
+                out.push(format!("{prefix}=[REDACTED_URL]"));
+            } else {
+                out.push("[REDACTED_URL]".to_owned());
+            }
+            continue;
+        }
+        if let Some((key, _)) = token.split_once('=') {
+            let norm_key: String = key
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if SENSITIVE_KEY_FRAGMENTS
+                .iter()
+                .any(|frag| norm_key.contains(frag))
+            {
+                out.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+        out.push(token.to_owned());
+    }
+    out.join(" ")
+}
+
 fn parse_debug_115_flag(raw: &str) -> Option<bool> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4476,6 +4527,27 @@ impl AppState {
             message: msg.clone(),
             metadata: meta_str,
         });
+        if self.is_embedded_in_lux() {
+            let norm_level = level.trim().to_ascii_lowercase();
+            if norm_level == "error" || norm_level == "warn" || norm_level == "warning" {
+                let sanitized = sanitize_hexgate_log_message(&msg);
+                if norm_level == "error" {
+                    tracing::error!(
+                        target: "lux::hexgate",
+                        category = %category,
+                        hexgate_message = %sanitized,
+                        "embedded hexgate system error"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "lux::hexgate",
+                        category = %category,
+                        hexgate_message = %sanitized,
+                        "embedded hexgate system warning"
+                    );
+                }
+            }
+        }
         let payload = json!({
             "level": level,
             "category": category,
@@ -4678,12 +4750,27 @@ impl AppState {
         false
     }
 
+    /// Strip Lux-managed runtime networking SSOT fields before serializing `hex/config.yaml`
+    /// in embedded mode so outbound proxy credentials, trusted proxy CIDRs, and public base URL
+    /// are never duplicated or leaked onto disk while remaining active in memory.
+    fn prepare_config_for_disk(embedded_in_lux: bool, cfg: &HexgateConfig) -> HexgateConfig {
+        let mut disk_cfg = cfg.clone();
+        if embedded_in_lux {
+            disk_cfg.system.proxy.clear();
+            disk_cfg.system.trusted_proxies.clear();
+            disk_cfg.system.public_host.clear();
+        }
+        disk_cfg.normalize_legacy_fields();
+        disk_cfg
+    }
+
     /// Atomically persist `next_cfg` under `config_save_lock` + file `flock`, updating in-memory
     /// config without rebuilding drivers (safe to invoke from token-refresh callbacks).
     pub fn save_config_locked(&self, mut next_cfg: HexgateConfig) -> Result<String> {
         let _guard = self.config_save_lock.lock();
         next_cfg.normalize_legacy_fields();
-        let new_rev = next_cfg.save_to_file_if_match(&self.config_path, None)?;
+        let disk_cfg = Self::prepare_config_for_disk(self.is_embedded_in_lux(), &next_cfg);
+        let new_rev = disk_cfg.save_to_file_if_match(&self.config_path, None)?;
         if !next_cfg.server.jwt_secret.trim().is_empty() {
             *self.jwt_secret.write() = next_cfg.server.jwt_secret.trim().to_owned();
         }
@@ -4704,6 +4791,7 @@ impl AppState {
         let jwt_secret = self.jwt_secret.clone();
         let events = self.events.clone();
         let open115_clients = self.open115_clients.clone();
+        let embedded_in_lux = self.embedded_in_lux.clone();
 
         Arc::new(move |snap: &Open115TokenSnapshot| {
             let _guard = save_lock.lock();
@@ -4844,7 +4932,9 @@ impl AppState {
                 }
             }
             next_cfg.normalize_legacy_fields();
-            match next_cfg.save_to_file_if_match(&config_path, None) {
+            let disk_cfg =
+                Self::prepare_config_for_disk(embedded_in_lux.load(Ordering::Relaxed), &next_cfg);
+            match disk_cfg.save_to_file_if_match(&config_path, None) {
                 Ok(rev) => {
                     if !next_cfg.server.jwt_secret.trim().is_empty() {
                         *jwt_secret.write() = next_cfg.server.jwt_secret.trim().to_owned();
@@ -4916,7 +5006,8 @@ impl AppState {
             let _guard = self.config_save_lock.lock();
             let prev_url = self.config.read().emby.url.clone();
             new_cfg.normalize_legacy_fields();
-            let rev = new_cfg.save_to_file_if_match(&self.config_path, expected_rev)?;
+            let disk_cfg = Self::prepare_config_for_disk(self.is_embedded_in_lux(), &new_cfg);
+            let rev = disk_cfg.save_to_file_if_match(&self.config_path, expected_rev)?;
             if !new_cfg.server.jwt_secret.trim().is_empty() {
                 *self.jwt_secret.write() = new_cfg.server.jwt_secret.trim().to_owned();
             }
@@ -7790,7 +7881,8 @@ impl AppState {
             }
             if count > 0 {
                 next_cfg.normalize_legacy_fields();
-                match next_cfg.save_to_file_if_match(&self.config_path, None) {
+                let disk_cfg = Self::prepare_config_for_disk(self.is_embedded_in_lux(), &next_cfg);
+                match disk_cfg.save_to_file_if_match(&self.config_path, None) {
                     Ok(_) => {
                         *self.config.write() = next_cfg;
                     }
@@ -12838,6 +12930,90 @@ UnixServer(sock, Handler).serve_forever()
             state.shared_tmdb_client().is_none(),
             "clearing host TMDB key must drop cached shared client when local key is empty"
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_config_persistence_strips_host_managed_network_ssot_from_disk() {
+        struct StaticRuntimeBridge;
+
+        #[async_trait::async_trait]
+        impl HostRuntimeConfigBridge for StaticRuntimeBridge {
+            async fn runtime_config(&self) -> hexgate_core::HostRuntimeConfigSnapshot {
+                hexgate_core::HostRuntimeConfigSnapshot {
+                    public_base_url: Some("https://lux.internal.example".into()),
+                    outbound_proxy_url: Some("http://proxyuser:secretpass@127.0.0.1:7890".into()),
+                    trusted_proxy_cidrs: vec!["10.0.0.1/32".into()],
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = hexgate_db::Database::connect(&dir.path().join("hex.db"))
+            .await
+            .unwrap();
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+        state.set_embedded_in_lux(true);
+        state.set_host_runtime_config(Some(Arc::new(StaticRuntimeBridge)));
+        state.sync_host_runtime_config().await;
+
+        let mut next = state.config_snapshot();
+        next.system.host = "127.0.0.1:18080".into();
+        state.persist_config(None, next).unwrap();
+
+        // In-memory config keeps the synced host SSOT fields live.
+        let live = state.config_snapshot();
+        assert_eq!(live.system.host, "127.0.0.1:18080");
+        assert_eq!(
+            live.system.proxy,
+            "http://proxyuser:secretpass@127.0.0.1:7890"
+        );
+        assert_eq!(live.system.public_host, "https://lux.internal.example");
+        assert_eq!(live.system.trusted_proxies, vec!["10.0.0.1/32".to_owned()]);
+
+        // On-disk config.yaml must NEVER persist host-managed proxy credentials / CIDRs / public_host.
+        let on_disk_yaml = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !on_disk_yaml.contains("secretpass") && !on_disk_yaml.contains("proxyuser"),
+            "host outbound proxy credentials must never be written to hex/config.yaml"
+        );
+        assert!(
+            !on_disk_yaml.contains("lux.internal.example"),
+            "host public_base_url must never be written to hex/config.yaml"
+        );
+        assert!(
+            !on_disk_yaml.contains("10.0.0.1/32"),
+            "host trusted_proxies must never be written to hex/config.yaml"
+        );
+        let reloaded = HexgateConfig::load_from_file(&cfg_path).unwrap();
+        assert_eq!(reloaded.system.host, "127.0.0.1:18080");
+        assert!(reloaded.system.proxy.is_empty());
+        assert!(reloaded.system.public_host.is_empty());
+        assert!(reloaded.system.trusted_proxies.is_empty());
+
+        // `save_config_locked` must apply the exact same disk redaction invariant.
+        let mut locked_next = state.config_snapshot();
+        locked_next.system.host = "127.0.0.1:18081".into();
+        state.save_config_locked(locked_next).unwrap();
+        let on_disk_after_locked = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!on_disk_after_locked.contains("secretpass"));
+        assert!(!on_disk_after_locked.contains("lux.internal.example"));
+        assert_eq!(
+            state.config_snapshot().system.proxy,
+            "http://proxyuser:secretpass@127.0.0.1:7890"
+        );
+    }
+
+    #[test]
+    fn sanitize_hexgate_log_message_redacts_urls_and_inline_secrets() {
+        let raw = "upstream failed url=https://cdn.example.com/a?token=abc123 password=hunter2 Bearer xyz999";
+        let sanitized = sanitize_hexgate_log_message(raw);
+        assert!(!sanitized.contains("cdn.example.com"));
+        assert!(!sanitized.contains("abc123"));
+        assert!(!sanitized.contains("hunter2"));
+        assert!(!sanitized.contains("xyz999"));
+        assert!(sanitized.contains("[REDACTED_URL]"));
+        assert!(sanitized.contains("[REDACTED]"));
     }
 
     #[tokio::test]

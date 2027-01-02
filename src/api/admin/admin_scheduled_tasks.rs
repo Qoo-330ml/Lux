@@ -11,6 +11,10 @@ pub(super) fn api_routes() -> Router<ReadyAppState> {
             post(admin_run_scheduled_task),
         )
         .route(
+            "/api/v1/admin/scheduled-tasks/hexgate",
+            get(admin_list_hexgate_scheduled_tasks),
+        )
+        .route(
             "/api/v1/admin/scheduled-task-plans",
             get(admin_list_scheduled_task_plans).post(admin_create_scheduled_task_plan),
         )
@@ -444,10 +448,24 @@ pub(crate) async fn admin_list_scheduled_tasks(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(json!({
         "scheduledTasks": tasks.iter().map(scheduled_task_json).collect::<Vec<_>>(),
+        "hexgateTasks": crate::application::hexgate_bridges::hexgate_scheduler_summary(state.hexgate()),
         "total": total,
         "page": offset / limit + 1,
         "pageSize": limit,
     })))
+}
+
+pub(crate) async fn admin_list_hexgate_scheduled_tasks(
+    _admin: AdminUser,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let mut response =
+        Json(crate::application::hexgate_bridges::hexgate_scheduler_summary(state.hexgate()))
+            .into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 pub(crate) async fn admin_list_scheduled_task_plans(

@@ -926,6 +926,51 @@ impl Store {
             .collect())
     }
 
+    /// Export non-playback-route `system_logs` whose `created_at` falls in `[from_date_prefix,
+    /// to_exclusive_date_prefix)` (ISO-8601 UTC date prefix strings such as `"2026-08-08"` and
+    /// `"2026-08-10"`), ordered chronologically for unified diagnostic archive export.
+    pub async fn export_system_logs_in_utc_range(
+        &self,
+        from_date_prefix: &str,
+        to_exclusive_date_prefix: &str,
+        limit: i64,
+    ) -> Result<Vec<SystemLogItem>> {
+        self.flush_logs().await;
+        let limit = limit.clamp(1, MAX_LOG_EXPORT_LIMIT);
+        let rows: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, created_at, level, category, message, metadata
+             FROM system_logs
+             WHERE category <> 'playback_route'
+               AND created_at >= ?
+               AND created_at < ?
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?",
+        )
+        .bind(from_date_prefix)
+        .bind(to_exclusive_date_prefix)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, created_at, level, category, message, metadata)| {
+                let time = parse_compat_timestamp(&created_at)
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or(created_at);
+                SystemLogItem {
+                    id,
+                    time,
+                    level,
+                    category,
+                    message,
+                    metadata,
+                }
+            })
+            .collect())
+    }
+
     // -------------------------------------------------------------------------
     // API Request Logs Queries & Aggregations
     // -------------------------------------------------------------------------
@@ -1743,5 +1788,47 @@ mod tests {
         assert_eq!(api_und_total, 1);
         assert_eq!(api_und.len(), 1);
         assert!(api_und[0].url.contains("api_key"));
+    }
+
+    #[tokio::test]
+    async fn export_system_logs_in_utc_range_filters_window_and_excludes_playback_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&dir.path().join("logs_range.db"))
+            .await
+            .unwrap();
+        let store = Store::new(db.pool().clone());
+
+        for (ts, level, cat, msg) in [
+            ("2026-08-07T23:59:59Z", "warn", "strm", "before-window"),
+            ("2026-08-08T00:00:01Z", "warn", "strm", "in-window-1"),
+            (
+                "2026-08-08T12:00:00Z",
+                "info",
+                "playback_route",
+                "excluded-route",
+            ),
+            ("2026-08-09 18:30:00", "error", "organizer", "in-window-2"),
+            ("2026-08-10T00:00:00Z", "error", "config", "after-window"),
+        ] {
+            sqlx::query(
+                "INSERT INTO system_logs (level, category, message, metadata, created_at)
+                 VALUES (?, ?, ?, '{}', ?)",
+            )
+            .bind(level)
+            .bind(cat)
+            .bind(msg)
+            .bind(ts)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+
+        let exported = store
+            .export_system_logs_in_utc_range("2026-08-08", "2026-08-10", 100)
+            .await
+            .unwrap();
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0].message, "in-window-1");
+        assert_eq!(exported[1].message, "in-window-2");
     }
 }
