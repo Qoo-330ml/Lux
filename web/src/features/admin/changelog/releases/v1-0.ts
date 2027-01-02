@@ -2,6 +2,20 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases10: ChangelogRelease[] = [
   {
+    version: "1.0.4",
+    date: "2027-01-02",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(plugins): 扩展 ADR-060 115 代理原语 — 新增 host.p115.listDirEntries（支持根目录只读分页浏览）与 host.p115.listDirRecursive（带深度/文件数上限护栏的递归列举）两个 Host RPC 及 JSON Schema。",
+        "✨ feat(discover): 国内榜单中无 tmdbId 的条目支持一键订阅。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(strm,p115): 修复共享目录 STRM 孤儿清理（保护兄弟任务、解除大目录移动 50 文件/20% 限制、自动清理空父目录）与 115 生活事件增量同步（子目录移动/重命名/删除免全扫、移除冷等待、按账号退避并推送 SSE 刷新），hex-web 同步补齐清理开关与共享目录标识。",
+        "🐛 fix(scanner,web,account): 扫描器保留 64 位无符号 device/inode 标识；发现页 TMDB 海报改走 Lux 后端代理并补图片回退；优化移动端 115 账号池布局并代理账号头像。",
+      ] },
+    ],
+  },
+  {
     version: "1.0.3",
     date: "2027-01-01",
     sections: [
