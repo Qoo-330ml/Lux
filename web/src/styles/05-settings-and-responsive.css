@@ -264,7 +264,7 @@
 .lux-library-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; }
 
 @media (max-width: 720px) {
-  
+  .lux-horizontal-scroll-arrow { display: none; }
   
   .lux-library-action-menu {
     position: fixed;
@@ -313,6 +313,8 @@
 }
 
 @media (hover: none), (pointer: coarse) {
+  .lux-horizontal-scroll-arrow,
+  .lux-hero-arrows { display: none; }
   .lux-media-art-shell > .lux-media-actions,
   .lux-media-art-shell:hover > .lux-media-actions,
   .lux-media-art-shell:focus-within > .lux-media-actions,

@@ -1404,7 +1404,6 @@ html[data-lux-theme="light"] .lux-season-episode-list.is-grid .lux-season-episod
 html[data-lux-theme="light"] .lux-rail-more-card { background: var(--lux-bg-pill); }
 
 @media (max-width: 560px) {
-  .lux-season-episode-rail .lux-horizontal-scroll-arrow { display: none; }
   .lux-season-episode-list.is-rail .lux-season-episode-row { flex: 0 0 204px; width: 204px; }
   .lux-source-controls > .lux-source-control { flex: 1 1 100%; max-width: none; }
   .lux-stills-lightbox-nav { width: 38px; height: 38px; }

@@ -156,17 +156,24 @@ test("shared horizontal rails hide native scrollbars while preserving horizontal
 test("shared horizontal scroll arrows use theme-adaptive liquid-glass circles", () => {
   const stylesheet = allStyles;
   const arrowRule = stylesheet.match(/\.lux-horizontal-scroll-arrow\s*\{([^}]*)\}/)?.[1] ?? "";
+  const revealRule = stylesheet.match(/:where\(\.lux-horizontal-scroll-rail:hover\)\s+\.lux-horizontal-scroll-arrow,\s*\.lux-horizontal-scroll-arrow:focus-visible\s*\{([^}]*)\}/)?.[1] ?? "";
   const hoverRule = stylesheet.match(/\.lux-horizontal-scroll-arrow:hover\s*\{([^}]*)\}/)?.[1] ?? "";
   const arrowIconRule = stylesheet.match(/\.lux-horizontal-scroll-arrow\s+svg\s*\{([^}]*)\}/)?.[1] ?? "";
 
   assert.match(arrowRule, /width:\s*42px/);
   assert.match(arrowRule, /height:\s*42px/);
+  assert.match(arrowRule, /opacity:\s*0/);
+  assert.match(arrowRule, /pointer-events:\s*none/);
   assert.match(arrowRule, /background:\s*var\(--lux-glass-surface-strong\)/);
   assert.match(arrowRule, /box-shadow:\s*0 10px 26px rgba\(0,0,0,\.22\)/);
   assert.match(arrowRule, /backdrop-filter:\s*blur\(22px\)/);
+  assert.match(revealRule, /opacity:\s*1/);
+  assert.match(revealRule, /pointer-events:\s*auto/);
   assert.match(arrowIconRule, /width:\s*20px/);
   assert.match(arrowIconRule, /height:\s*20px/);
   assert.match(hoverRule, /scale\(1\.06\)/);
+  assert.match(stylesheet, /@media \(max-width: 720px\) \{[\s\S]*?\.lux-horizontal-scroll-arrow\s*\{\s*display:\s*none;/);
+  assert.match(stylesheet, /@media \(hover: none\), \(pointer: coarse\) \{[\s\S]*?\.lux-horizontal-scroll-arrow,\s*\.lux-hero-arrows\s*\{\s*display:\s*none;/);
 });
 
 test("media cast has no separator line", () => {
