@@ -1392,6 +1392,21 @@ pub(in super::super) async fn emby_list_items(
         )
         .await;
     }
+    if query
+        .parent_id
+        .as_deref()
+        .is_some_and(|parent_id| emby_internal_id(parent_id) == GLOBAL_PLAYLIST_LIBRARY_ID)
+    {
+        return emby_playlist_root_items_response(state, principal, query).await;
+    }
+    if emby_query_requests_only_playlists(query)
+        && query.parent_id.as_deref().is_none_or(|parent_id| {
+            let internal = emby_internal_id(parent_id);
+            internal == root_id || internal == GLOBAL_PLAYLIST_LIBRARY_ID
+        })
+    {
+        return emby_playlist_root_items_response(state, principal, query).await;
+    }
     if let Some(parent_vid) = query
         .parent_id
         .as_deref()
@@ -1523,6 +1538,34 @@ pub(in super::super) async fn emby_list_items(
                     .into_response(),
                     Err(status) => status.into_response(),
                 }
+            }
+        }
+        Err(StatusCode::NOT_FOUND)
+            if query
+                .parent_id
+                .as_deref()
+                .is_some_and(|parent_id| !parent_id.trim().is_empty()) =>
+        {
+            let internal_parent_id =
+                emby_internal_id(query.parent_id.as_deref().unwrap_or_default());
+            match state
+                .playlists()
+                .get_playlist_summary(principal, &internal_parent_id)
+                .await
+            {
+                Ok(Some(_)) => {
+                    emby_playlist_children_response(
+                        state,
+                        principal,
+                        &internal_parent_id,
+                        can_download,
+                        can_delete,
+                        query,
+                    )
+                    .await
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             }
         }
         Err(status) => status.into_response(),
@@ -1663,7 +1706,22 @@ pub(in super::super) async fn emby_single_id_lookup_response(
         }
         Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => (None, None),
     };
-    let mut item = item?;
+    let Some(mut item) = item else {
+        if let Ok(Some(summary)) = state
+            .playlists()
+            .get_playlist_summary(principal, &internal_item_id)
+            .await
+        {
+            return Some(
+                Json(json!({
+                    "Items": [emby_playlist_summary_json(&state.server_id, &summary)],
+                    "TotalRecordCount": 1,
+                }))
+                .into_response(),
+            );
+        }
+        return None;
+    };
     if let Some(hexgate) = state.hexgate() {
         crate::application::hexgate_bridges::enrich_item_cloud_subtitles(hexgate, &mut item).await;
     }

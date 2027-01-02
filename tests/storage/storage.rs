@@ -5789,3 +5789,92 @@ async fn assert_sqlite_registration_request_schema(
     assert_eq!((reviewer, approved, password), (None, None, None));
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_playlists_tables_indexes_and_cascades() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:0".parse()?,
+        config_dir: temp.path().to_path_buf(),
+    };
+    let database = Database::connect(&config).await?;
+    let pool = database.pool();
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('playlists', 'playlist_items') ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(tables, vec!["playlist_items", "playlists"]);
+
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
+            'idx_playlists_owner_updated',
+            'idx_playlists_public_sort',
+            'idx_playlist_items_playlist_pos',
+            'idx_playlist_items_media_item'
+        ) ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        indexes,
+        vec![
+            "idx_playlist_items_media_item",
+            "idx_playlist_items_playlist_pos",
+            "idx_playlists_owner_updated",
+            "idx_playlists_public_sort",
+        ]
+    );
+
+    sqlx::query(
+        "INSERT INTO users (id, username_normalized, display_name, password_hash, is_admin)
+         VALUES ('pl-owner', 'plowner', 'Playlist Owner', 'hash', 0)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES ('pl-lib', 'Movies', 'MOVIE')")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+             id, library_id, item_type, title, sort_title, identification_status,
+             identity_key, has_available_source, added_at
+         ) VALUES ('pl-movie', 'pl-lib', 'MOVIE', 'Cascade Movie', 'cascade movie', 'LOCAL_CONFIRMED', 'pl:cascade', 1, 1735000000)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO playlists (id, owner_user_id, name, sort_name, media_type, is_public, created_at, updated_at)
+         VALUES ('pl-1', 'pl-owner', 'My List', 'my list', 'Video', 0, 100, 100)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO playlist_items (id, playlist_id, media_item_id, position, added_at)
+         VALUES ('ple-1', 'pl-1', 'pl-movie', 0, 100)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Deleting the media item cascades out of playlist_items while keeping the playlist row.
+    sqlx::query("DELETE FROM media_items WHERE id = 'pl-movie'")
+        .execute(pool)
+        .await?;
+    let remaining_entries: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = 'pl-1'")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(remaining_entries, 0);
+
+    // Deleting the owning user cascades out of playlists.
+    sqlx::query("DELETE FROM users WHERE id = 'pl-owner'")
+        .execute(pool)
+        .await?;
+    let remaining_playlists: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playlists WHERE id = 'pl-1'")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(remaining_playlists, 0);
+    Ok(())
+}

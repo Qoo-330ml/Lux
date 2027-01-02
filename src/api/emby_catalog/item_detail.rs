@@ -55,20 +55,37 @@ pub(in super::super) async fn emby_delete_item(
             Ok(principal) => principal,
             Err(status) => return status.into_response(),
         };
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    let is_virtual =
+        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some();
+    let internal_id = emby_internal_id(&item_id);
+    if !is_virtual && query.source_id.is_none() {
+        match state
+            .playlists()
+            .delete_playlist(principal, &internal_id)
+            .await
+        {
+            Ok(true) => return StatusCode::NO_CONTENT.into_response(),
+            Ok(false) => {}
+            Err(crate::application::playlists::PlaylistError::Forbidden) => {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
     if !auth_principal.can_manage_server() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Err(status) = emby_access_principal(&auth_principal, None) {
-        return status.into_response();
-    }
-    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+    if is_virtual {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
     // Emby clients send the public item id (a decimal u128) and the public source id (32 hex for
     // STRM sources); the deletion service needs the stored identifiers.
-    let item_id = emby_internal_id(&item_id);
     let source_id = query.source_id.as_deref().map(emby_internal_source_id);
-    delete_media_item(&headers, &state, &item_id, source_id.as_deref()).await
+    delete_media_item(&headers, &state, &internal_id, source_id.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -128,6 +145,16 @@ pub(in super::super) async fn emby_update_item(
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     }
     let internal_id = emby_internal_id(&item_id);
+    if emby_body_field(&body, "Type", "type")
+        .and_then(Value::as_str)
+        .is_some_and(|item_type| item_type.trim().eq_ignore_ascii_case("Playlist"))
+    {
+        let principal = match emby_access_principal(&auth_principal, None) {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+        return emby_update_playlist_from_item_body(&state, principal, &internal_id, &body).await;
+    }
     match emby_item_update_target(&state, &item_id, &internal_id, &body).await {
         Ok(EmbyItemUpdateTarget::Person) => {}
         Ok(EmbyItemUpdateTarget::Media(current)) => {
@@ -620,6 +647,9 @@ pub(in super::super) async fn emby_item_response(
     if internal_item_id == GLOBAL_COLLECTION_LIBRARY_ID {
         return emby_global_collection_library_detail(state, principal).await;
     }
+    if internal_item_id == GLOBAL_PLAYLIST_LIBRARY_ID {
+        return emby_global_playlist_library_detail(state, principal).await;
+    }
     let response_fields = emby_item_detail_response_fields(fields);
     if let Ok(library_id) = internal_item_id.parse::<crate::domain::ids::LibraryId>() {
         let libraries = state.libraries();
@@ -824,6 +854,14 @@ pub(in super::super) async fn emby_item_response(
             Json(item_view).into_response()
         }
         None => {
+            if let Ok(Some(summary)) = state
+                .playlists()
+                .get_playlist_summary(principal, &internal_item_id)
+                .await
+            {
+                return Json(emby_playlist_summary_json(&state.server_id, &summary))
+                    .into_response();
+            }
             let access = state.access();
             let library_ids = match access.accessible_library_ids(principal).await {
                 Ok(library_ids) => library_ids,

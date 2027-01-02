@@ -125,7 +125,9 @@ mod scan_fingerprint_migration;
 pub(crate) use media_merge::StoredMediaMerge;
 #[path = "catalog_read_model.rs"]
 mod catalog_read_model;
-pub(crate) use catalog::CatalogRowProjection;
+pub(crate) use catalog::{
+    CatalogRowProjection, StoredCatalogItemKindAndParent, StoredRecommendationCandidate,
+};
 #[cfg(test)]
 pub(crate) use catalog_read_model::FullRequeue;
 pub(crate) use catalog_read_model::{
@@ -146,12 +148,20 @@ mod notifications;
 #[path = "people.rs"]
 mod people;
 pub(crate) use people::CanonicalPersonBatch;
+#[path = "playlists.rs"]
+mod playlists;
+pub(crate) use playlists::{
+    GLOBAL_PLAYLIST_LIBRARY_ID, NewPlaylist, PLAYLIST_MAX_ITEMS, PlaylistAppendResult,
+    PlaylistMoveResult, PlaylistUpdate, StoredPlaylist, StoredPlaylistEntry,
+};
 #[path = "sessions.rs"]
 mod sessions;
 #[path = "user_mail_flows.rs"]
 mod user_mail_flows;
 pub(crate) use sessions::{
-    NewTranscodingHistory, StoredTranscodingHistory, StoredTranscodingSessionRow, UserItemDataPatch,
+    NewTranscodingHistory, StoredEmbyDirectPlaybackTicketUser,
+    StoredEmbyDirectPlaybackTicketWithUser, StoredTranscodingHistory, StoredTranscodingSessionRow,
+    UserItemDataPatch,
 };
 #[path = "playback_history_archive.rs"]
 mod playback_history_archive;
@@ -794,6 +804,7 @@ pub struct Database {
     statistics_refresh_lock: Arc<AsyncMutex<()>>,
     recommendation_rating_median_cache: Arc<AsyncMutex<RecommendationRatingMedianCache>>,
     dashboard_stats_cache: Arc<AsyncMutex<Option<CachedDashboardStats>>>,
+    hexgate_library_stats_cache: Arc<AsyncMutex<Option<CachedHexgateLibraryStats>>>,
     write_probe: Arc<AsyncMutex<Option<std::time::Instant>>>,
     filesystem_path_templates: Arc<SqlTemplateCache>,
     /// Change counters for the cached access answers (library access, content restrictions).
@@ -820,6 +831,12 @@ pub struct Database {
 #[derive(Default)]
 struct RecommendationRatingMedianCache {
     values: HashMap<Vec<String>, RecommendationRatingMedianEntry>,
+}
+
+struct CachedHexgateLibraryStats {
+    computed_at: std::time::Instant,
+    cutoff_unix: i64,
+    stats: hexgate_queries::StoredLuxLibraryStats,
 }
 
 struct RecommendationRatingMedianEntry {
@@ -1063,6 +1080,7 @@ impl Database {
                 RecommendationRatingMedianCache::default(),
             )),
             dashboard_stats_cache: Arc::new(AsyncMutex::new(None)),
+            hexgate_library_stats_cache: Arc::new(AsyncMutex::new(None)),
             write_probe: Arc::new(AsyncMutex::new(None)),
             filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
             access_changes: Arc::new(AccessChangeEpochs::default()),

@@ -875,9 +875,14 @@ pub(crate) struct ItemMetadataCompletenessCommit {
     pub(crate) scheduled_job_ids: Vec<String>,
 }
 
-pub(crate) use repository::CatalogRowProjection;
+pub(crate) use repository::{
+    CatalogRowProjection, StoredCatalogItemKindAndParent, StoredEmbyDirectPlaybackTicketUser,
+    StoredEmbyDirectPlaybackTicketWithUser, StoredRecommendationCandidate,
+};
 pub(crate) use repository::GLOBAL_COLLECTION_LIBRARY_ID;
+pub(crate) use repository::GLOBAL_PLAYLIST_LIBRARY_ID;
 pub(crate) use repository::MAX_PLAYBACK_SESSION_WINDOW_SECONDS;
+pub(crate) use repository::PLAYLIST_MAX_ITEMS;
 pub(crate) use repository::{AccessChangeEpochs, AccessEpoch, TrustedProxyCidrCache};
 pub use repository::{
     Database, DatabaseDiagnosticsSnapshot, DatabaseLifecycleCleanupReport,
@@ -912,7 +917,7 @@ pub(crate) use repository::{
     NewFilesystemEntry, NewHierarchyItem, NewLibrary, NewLibraryRoot, NewMailChallenge,
     NewMailOutboxMessage, NewMediaChapterMarker, NewMediaItem, NewMediaSource,
     NewMetadataCandidate, NewMovieFile, NewNotificationDestination, NewNotificationEvent,
-    NewPersonCredit, NewPlaybackAccessToken, NewPlaybackEvent, NewScanManifest,
+    NewPersonCredit, NewPlaybackAccessToken, NewPlaybackEvent, NewPlaylist, NewScanManifest,
     NewScanManifestDelta, NewScanManifestDiscoveryChunk, NewScanManifestEntry,
     NewScanManifestFilesystemEntry, NewScanManifestIndexedFile, NewScanManifestPositiveIndex,
     NewScanManifestRoot, NewScanManifestSeenFilesystemEntry, NewScanManifestSeenStrmTarget,
@@ -920,8 +925,9 @@ pub(crate) use repository::{
     NewTranscodingHistory, NewUserAccessBlacklistRule, NewUserAccountPreferences,
     NewUserActivityEvent, NewUserContentRestrictions, NewUserDeviceObservation, NewUserInvitation,
     NewWebPlaybackEvent, NewWebPlaybackSession, OutboxStream, PLAYBACK_SESSION_STALE_AFTER_SECONDS,
-    PersonMatchCandidateRestore, PlaybackEventEffects, PluginKvSetOutcome, ReadModelPageQuery,
-    ReadModelSort, RecentByLibraryReadModelQuery, RecentReadModelQuery, ReconciliationBatchCommit,
+    PersonMatchCandidateRestore, PlaybackEventEffects, PlaylistAppendResult, PlaylistMoveResult,
+    PlaylistUpdate, PluginKvSetOutcome, ReadModelPageQuery, ReadModelSort,
+    RecentByLibraryReadModelQuery, RecentReadModelQuery, ReconciliationBatchCommit,
     ReconciliationBatchCommitResult, ResumeItemsQuery, ResumePointerQuery, ResumeThresholds,
     SEARCH_OUTBOX, SEARCH_REINDEX_CONSUMER, ScanFingerprintMigrationCommit,
     ScanManifestRemovalCandidateQuery, SelectedMetadataUpdate, StoredAccessTokenDevice,
@@ -953,9 +959,9 @@ pub(crate) use repository::{
     StoredPersonIdentityMove, StoredPersonIndexRebuildJob, StoredPersonMatchCandidate,
     StoredPipelineStageActivity, StoredPipelineStageKind, StoredPipelineStatusCounts,
     StoredPlaybackDurations, StoredPlaybackHistoryEvent, StoredPlaybackSession,
-    StoredPlaybackSource, StoredPluginHostItem, StoredPluginHostMediaSource, StoredPluginKvEntry,
-    StoredPluginKvMeta, StoredRatingsSyncItem, StoredRecentLibraryAddedItem,
-    StoredReconciliationScanEntry, StoredRouteTokenPrincipal,
+    StoredPlaybackSource, StoredPlaylist, StoredPlaylistEntry, StoredPluginHostItem,
+    StoredPluginHostMediaSource, StoredPluginKvEntry, StoredPluginKvMeta, StoredRatingsSyncItem,
+    StoredRecentLibraryAddedItem, StoredReconciliationScanEntry, StoredRouteTokenPrincipal,
     StoredScanFingerprintMigrationCandidate, StoredScanFingerprintMigrationCursor, StoredScanJob,
     StoredScanJobCounts, StoredScanJobMetadataPage, StoredScanJobMetadataSources,
     StoredScanJobPath, StoredScanJobRetryState, StoredScanLocalMetadataBackfillPage,

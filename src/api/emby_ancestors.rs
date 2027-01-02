@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::GLOBAL_COLLECTION_LIBRARY_ID;
+use crate::storage::{GLOBAL_COLLECTION_LIBRARY_ID, GLOBAL_PLAYLIST_LIBRARY_ID};
 
 /// Query parameters of `GET /Items/{item_id}/Ancestors` (and `/emby/Items/{item_id}/Ancestors`).
 #[derive(Deserialize, Default)]
@@ -61,6 +61,13 @@ pub(super) async fn emby_item_ancestors(
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
     }
+    if internal_item_id == GLOBAL_PLAYLIST_LIBRARY_ID {
+        return match state.playlists().count_visible_playlists(principal).await {
+            Ok(count) if count > 0 => Json(Vec::<Value>::new()).into_response(),
+            Ok(_) => StatusCode::NOT_FOUND.into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
 
     if let Ok(library_id) = internal_item_id.parse::<crate::domain::ids::LibraryId>() {
         let libraries = state.libraries();
@@ -88,6 +95,21 @@ pub(super) async fn emby_item_ancestors(
     {
         Ok(Some(result)) => result,
         Ok(None) | Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {
+            if let Ok(Some(_)) = state
+                .playlists()
+                .get_playlist_summary(principal, &internal_item_id)
+                .await
+            {
+                let count = match state.playlists().count_visible_playlists(principal).await {
+                    Ok(count) => count.max(1),
+                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                };
+                return Json(vec![emby_global_playlist_library_json(
+                    &state.server_id,
+                    count,
+                )])
+                .into_response();
+            }
             return StatusCode::NOT_FOUND.into_response();
         }
         Err(CatalogError::Storage(_)) => {

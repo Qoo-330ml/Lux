@@ -2254,3 +2254,14 @@ scripts/check-backend-branches.py`、`scripts/check-proxy-config.sh`、`bash -n 
   - `GET /Items/{item_id}/RemoteSearch/Subtitles/{language}` 与 `POST /Items/{item_id}/RemoteSearch/Subtitles/{subtitle_id}`：严格限制管理员；完全通过 Plugin Platform v2 字幕插件执行搜索/下载与库根目录安全校验写入（核心进程不直连外部字幕站）；未启用字幕插件时搜索返回 `[]`。
   - `POST /Videos/{item_id}/Subtitles`：已在 `/Videos/*` 路由白名单放行，严格限制管理员；解码 Base64 UTF-8 字幕内容并复用 `PluginService::write_item_subtitle_sidecar` 执行格式白名单、大小上限与规范化媒体库根目录边界校验，成功返回 `204`。
   - `GET /FallbackFont/Fonts` 返回 `[]`，`GET /FallbackFont/Fonts/{name}` 返回 `404`。
+
+## Emby P1 Slice 4（Playlists 双后端表与完整兼容面，2027-01-02）
+
+证据等级：**服务端双后端迁移、外键级联、CRUD/容器展开/拖拽重排/权限与 ACL 隔离由本地 macOS `arm64` 进程内真实 HTTP socket 集成测试与存储测试覆盖（`tests/emby/emby_p1_playlists.rs`、`tests/storage/storage.rs`）；PostgreSQL 实库迁移执行与第三方播放器真机联调待部署后验证**。
+
+- **双后端存储与迁移**：新增独立表 `playlists` 与 `playlist_items`（SQLite `0269` / PostgreSQL `0273`，登记于 `docs/migration-map.json`），零后端 SQL 分支；支持同一条目重复加入（每次加入分配独立 UUIDv7 `PlaylistItemId`）、外键级联删除（删除用户自动清理其播放列表，删除媒体条目自动移除对应项）与事务内稠密重排（无单列唯一位置约束冲突）；单列表上限 `2000` 条、单次增删上限 `200` 项。
+- **权限与安全边界**：任意已启用登录用户可创建与管理自己的私有播放列表；仅管理员（`can_manage_server`）可将 `IsPublic` 设为 `true`（普通用户返回 `403`）；读取要求本人、公开或管理员（否则 `404`），编辑/增删/重排/删除要求本人或管理员（否则 `403`）；所有列表与成员计数按**查看者**自身媒体库 ACL 与内容分级实时过滤；所有入参拒绝 ADR-058 `VirtualItemId`（`422`）。
+- **核心路由与 Emby 目录整合**：
+  - `POST /Playlists`（支持 Query 与 JSON Body 合并）、`POST /Playlists/{playlist_id}`、`GET` / `POST` / `DELETE /Playlists/{playlist_id}/Items`、`POST` / `DELETE /Playlists/{playlist_id}/Items/Delete`、`POST /Playlists/{playlist_id}/Items/{item_id}/Move/{new_index}`。
+  - 添加 `Series`/`Season`/`BoxSet` 时自动按顺序展开查看者可见的可播放子条目（`Movie`/`Episode`/`Video`）；每条返回项附加稳定 `PlaylistItemId`。
+  - 虚拟视图 `GLOBAL_PLAYLIST_LIBRARY_ID`（`CollectionType: "playlists"`、`Name: "播放列表"`）在存在可见播放列表时自动出现在 `/Users/{user_id}/Views`，并打通 `/Items?ParentId=...`、`/Items?IncludeItemTypes=Playlist`、`/Items?Ids=...`、`/Items/{playlist_id}`（GET/POST/DELETE）、`/Items/{playlist_id}/Ancestors` 与首条可见项封面图回退（`/Items/{playlist_id}/Images/Primary`）。

@@ -618,6 +618,33 @@ async fn serve_emby_image(
         Some(_) => served.response.status() == StatusCode::NOT_FOUND,
         None => served.response.status() == StatusCode::UNAUTHORIZED,
     };
+    if media_not_found
+        && is_poster
+        && image_index == 0
+        && let Some(principal) = principal
+        && let Ok(Some(summary)) = state
+            .playlists()
+            .get_playlist_summary(principal, &internal_item_id)
+            .await
+        && let Some(cover_item_id) = summary.first_visible_item_id.as_deref()
+    {
+        let fallback = serve_image(
+            images,
+            state.image_variants(),
+            principal,
+            &headers,
+            &method,
+            ServeImageTarget {
+                item_id: cover_item_id,
+                image_type: &image_type,
+                image_index: 0,
+                requested_tag: query.tag.as_deref(),
+            },
+            variant_intent,
+        )
+        .await;
+        return record_served_image(&diagnostics, fallback);
+    }
     if person_eligible
         && prefer_media_over_person
         && media_not_found

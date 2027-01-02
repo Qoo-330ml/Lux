@@ -9,7 +9,7 @@ const EMBY_SHOW_EPISODE_DEFAULT_LIMIT: i64 = EMBY_MAX_PAGE_LIMIT;
 pub(super) const EMBY_MAX_PAGE_LIMIT: i64 = 1_000;
 
 use crate::application::catalog::CatalogItemCounts;
-use crate::storage::{GLOBAL_COLLECTION_LIBRARY_ID, MediaFacetKind};
+use crate::storage::{GLOBAL_COLLECTION_LIBRARY_ID, GLOBAL_PLAYLIST_LIBRARY_ID, MediaFacetKind};
 
 #[path = "emby_catalog/item_detail.rs"]
 mod item_detail;

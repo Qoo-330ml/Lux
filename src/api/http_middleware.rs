@@ -43,6 +43,7 @@ pub(super) fn is_catalog_aggregation_path(path: &str) -> bool {
             | ["Items", "Filters" | "Filters2" | "Prefixes"]
             | ["Search", "Hints"]
             | ["Items", _, "Children"]
+            | ["Playlists", _, "Items"]
     )
 }
 
@@ -548,6 +549,7 @@ pub(super) fn is_api_or_emby_namespace_path(path: &str) -> bool {
                 | "Items"
                 | "Library"
                 | "Persons"
+                | "Playlists"
                 | "Search"
                 | "Sessions"
                 | "Shows"

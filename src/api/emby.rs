@@ -114,6 +114,28 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
             "/Collections/{collection_id}/Items/Delete",
             post(emby_remove_collection_items),
         )
+        .route(
+            "/Playlists",
+            post(emby_create_playlist).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/Playlists/{playlist_id}",
+            post(emby_update_playlist).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/Playlists/{playlist_id}/Items",
+            get(emby_playlist_items)
+                .post(emby_add_playlist_items)
+                .delete(emby_remove_playlist_items),
+        )
+        .route(
+            "/Playlists/{playlist_id}/Items/Delete",
+            post(emby_remove_playlist_items).delete(emby_remove_playlist_items),
+        )
+        .route(
+            "/Playlists/{playlist_id}/Items/{item_id}/Move/{new_index}",
+            post(emby_move_playlist_item),
+        )
         .route("/Library/VirtualFolders", get(emby_library_virtual_folders))
         .route(
             "/Library/SelectableMediaFolders",

@@ -708,10 +708,23 @@ pub(in super::super) async fn emby_visible_library_items(
 ) -> Result<Vec<Value>, StatusCode> {
     let libraries = state.libraries();
     let catalog = state.catalog();
-    let (order_scope, collection_count) = emby_library_order_scope(state, principal).await?;
+    let ((mut order_scope, collection_count), playlist_count) =
+        tokio::try_join!(emby_library_order_scope(state, principal), async {
+            state
+                .playlists()
+                .count_visible_playlists(principal)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },)?;
+    if playlist_count > 0 {
+        order_scope.push(GLOBAL_PLAYLIST_LIBRARY_ID.to_owned());
+    }
     let accessible_library_ids = order_scope
         .iter()
-        .filter(|library_id| library_id.as_str() != GLOBAL_COLLECTION_LIBRARY_ID)
+        .filter(|library_id| {
+            library_id.as_str() != GLOBAL_COLLECTION_LIBRARY_ID
+                && library_id.as_str() != GLOBAL_PLAYLIST_LIBRARY_ID
+        })
         .cloned()
         .collect::<Vec<_>>();
     let user_id = principal.user_id_string();
@@ -766,7 +779,9 @@ pub(in super::super) async fn emby_visible_library_items(
             home_video_counts.insert(library_id, count);
         }
     }
-    let mut items = Vec::with_capacity(views.len() + usize::from(collection_count > 0));
+    let mut items = Vec::with_capacity(
+        views.len() + usize::from(collection_count > 0) + usize::from(playlist_count > 0),
+    );
     for view in views {
         let library_id = view.library.id.to_string();
         let child_count = if view.library.kind == LibraryKind::HomeVideos {
@@ -784,6 +799,12 @@ pub(in super::super) async fn emby_visible_library_items(
         items.push(emby_global_collection_library_json(
             &state.server_id,
             collection_count,
+        ));
+    }
+    if playlist_count > 0 {
+        items.push(emby_global_playlist_library_json(
+            &state.server_id,
+            playlist_count,
         ));
     }
     let order_index = order
