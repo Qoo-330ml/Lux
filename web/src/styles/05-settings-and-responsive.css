@@ -332,7 +332,11 @@
   .lux-library-card img,
   .lux-continue-card-shell,
   .lux-continue-card,
-  .lux-continue-card img { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+  .lux-continue-card img { -webkit-touch-callout: none; -webkit-user-drag: none; -webkit-user-select: none; user-select: none; }
+  /* Prevent iOS Safari UIDragInteraction / Subject Lift from grabbing raw card <img> above the long-press menu while keeping parent link taps & scrolling intact. */
+  .lux-media-card .lux-media-art img,
+  .lux-library-card .lux-library-card-cover img,
+  .lux-continue-card .lux-media-art img { pointer-events: none; }
 }
 
 @media (pointer: coarse) {

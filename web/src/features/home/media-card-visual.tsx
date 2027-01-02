@@ -33,7 +33,7 @@ function MediaCardLink({ item, href, onActivate, selectionToggle, children }: Me
   const isFolder = item.itemType === "FOLDER";
   if (isFolder && !href) return <div className="lux-media-card-link">{children}</div>;
   return (
-    <Link className="lux-media-card-link" to={href ?? `/items/${item.id}`} aria-label={isFolder ? `打开文件夹 ${mediaTitle(item)}` : `查看 ${mediaTitle(item)} 详情`}>
+    <Link className="lux-media-card-link" to={href ?? `/items/${item.id}`} draggable={false} aria-label={isFolder ? `打开文件夹 ${mediaTitle(item)}` : `查看 ${mediaTitle(item)} 详情`}>
       {children}
     </Link>
   );
@@ -67,6 +67,7 @@ export const MediaCardVisual = memo(function MediaCardVisual({
           <img
             src={image}
             alt=""
+            draggable={false}
             loading="lazy"
             decoding="async"
             onError={() => setFailedImageUrl(image ?? null)}

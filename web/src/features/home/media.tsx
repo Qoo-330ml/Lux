@@ -274,12 +274,13 @@ function ContinueWatchingCard({
       onContextMenu={handleContextMenu}
       {...longPress.handlers}
     >
-      <Link className="lux-continue-card" to={`/items/${item.id}`} aria-label={accessibleLabel}>
+      <Link className="lux-continue-card" to={`/items/${item.id}`} draggable={false} aria-label={accessibleLabel}>
         <div className="lux-media-art">
           {showImage ? (
             <img
               src={image}
               alt=""
+              draggable={false}
               loading="lazy"
               decoding="async"
               onError={() => setFailedImageUrl(image ?? null)}
@@ -644,13 +645,14 @@ export function LibraryCard({
       {...longPress.handlers}
     >
       <div className="lux-library-card-cover-shell">
-        <Link className={isGallery ? "lux-library-card-cover-link" : "lux-library-card-cover-link lux-library-card-copy-link"} to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
+        <Link className={isGallery ? "lux-library-card-cover-link" : "lux-library-card-cover-link lux-library-card-copy-link"} to={`/libraries/${library.id}`} draggable={false} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
           <span className="lux-library-card-cover">
             {coverImageUrl ? (
               <img
                 className="lux-library-cover lux-library-cover-full"
                 src={coverImageUrl}
                 alt=""
+                draggable={false}
                 loading="lazy"
                 decoding="async"
                 onError={() => setFailedCoverUrl(coverImageUrl)}
@@ -697,7 +699,7 @@ export function LibraryCard({
         </button> : null}
       </div>
       {isGallery ? (
-        <Link className="lux-library-card-copy-link" to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
+        <Link className="lux-library-card-copy-link" to={`/libraries/${library.id}`} draggable={false} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
           <span className="lux-library-card-copy">
             <strong>{library.name}</strong>
             {subtitle ? <small className="lux-library-card-subtitle">{subtitle}</small> : null}
@@ -787,6 +789,7 @@ function LibraryPosterMosaicCover({
             className={`lux-global-collection-library-poster is-${index}`}
             src={poster.src}
             alt=""
+            draggable={false}
             loading="lazy"
             decoding="async"
             onError={() => {

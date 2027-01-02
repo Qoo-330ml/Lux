@@ -86,6 +86,8 @@ test("touch media cards hide corner overlay buttons in favor of long-press menus
   assert.match(touchStyles, /\.lux-media-art-shell > \.lux-media-actions[\s\S]*?\.lux-library-card-cover-shell \.lux-library-card-menu-trigger[\s\S]*?\.lux-continue-card-shell \.lux-continue-remove[\s\S]*?opacity:\s*0;\s*pointer-events:\s*none;/s);
   assert.match(touchStyles, /\.lux-library-card-cover-shell \.lux-library-card-menu-trigger:focus-visible[\s\S]*?opacity:\s*1;\s*pointer-events:\s*auto;/s);
   assert.match(touchStyles, /-webkit-touch-callout:\s*none/);
+  assert.match(touchStyles, /-webkit-user-drag:\s*none/);
+  assert.match(touchStyles, /\.lux-media-card \.lux-media-art img,[\s\S]*?\.lux-library-card \.lux-library-card-cover img,[\s\S]*?\.lux-continue-card \.lux-media-art img\s*\{\s*pointer-events:\s*none;\s*\}/);
   assert.match(rule(".lux-library-card-menu-trigger-icon"), /z-index:\s*1/);
 });
 

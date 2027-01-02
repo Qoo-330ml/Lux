@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 
 export type TouchLongPressPoint = { x: number; y: number };
 
@@ -140,6 +140,12 @@ export function useTouchLongPress({
         event.preventDefault();
         event.stopPropagation();
         suppressUntilRef.current = 0;
+      }
+    },
+
+    onDragStart(event: ReactDragEvent<HTMLElement>) {
+      if (enabled) {
+        event.preventDefault();
       }
     },
   }), [cancel, clearTimersAndListeners, delayMs, enabled, moveTolerancePx, pressFeedbackDelayMs]);

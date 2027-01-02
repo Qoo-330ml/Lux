@@ -216,4 +216,66 @@ describe("card touch long-press context menus", () => {
     expect(menu).not.toBeNull();
     expect(menu?.textContent).toContain("扫描媒体库文件");
   });
+
+  it("disables native link and image dragging on long-pressable cards to prevent iOS image lift", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.me, {
+      user: { id: "admin-1", usernameNormalized: "admin", canManageServer: true, canDownload: true },
+    });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <ContinueWatchingRail
+              items={[{
+                id: "ep-1",
+                title: "第 1 集",
+                itemType: "EPISODE",
+                seriesName: "雪中悍刀行",
+                imageTags: { thumb: "tag-cw" },
+              }]}
+              onRemove={vi.fn()}
+            />
+            <MediaCard
+              item={{
+                id: "movie-1",
+                title: "凡人修仙传",
+                itemType: "MOVIE",
+                imageTags: { poster: "tag-poster" },
+              }}
+            />
+            <LibraryCard
+              library={{
+                id: "lib-1",
+                name: "华语电影",
+                kind: "MOVIE",
+                coverImageUrl: "/covers/movies.jpg",
+              }}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    for (const selector of [
+      ".lux-continue-card",
+      ".lux-continue-card img",
+      ".lux-media-card-link",
+      ".lux-media-art img",
+      ".lux-library-card-cover-link",
+      ".lux-library-cover",
+    ]) {
+      const element = container.querySelector<HTMLElement>(selector);
+      expect(element, selector).not.toBeNull();
+      expect(element?.getAttribute("draggable"), selector).toBe("false");
+    }
+
+    const mediaCard = container.querySelector<HTMLElement>(".lux-media-card")!;
+    const dragStart = new Event("dragstart", { bubbles: true, cancelable: true });
+    act(() => {
+      mediaCard.dispatchEvent(dragStart);
+    });
+    expect(dragStart.defaultPrevented).toBe(true);
+  });
 });
