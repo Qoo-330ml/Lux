@@ -891,6 +891,13 @@ impl PluginService {
         Ok(saved)
     }
 
+    /// Returns merged Hexgate VFS plugin entries (`vfs_storage` / `vfs_source` / `vfs_downloader`)
+    /// from all configured Lux plugin store sources, sharing the `store_index` cache.
+    pub async fn hexgate_store_entries(&self) -> Vec<hexgate_core::HostHexgateStoreEntry> {
+        let store_index = self.store_index().await;
+        extract_hexgate_store_entries(&store_index)
+    }
+
     pub(super) async fn store_index(&self) -> Arc<PluginStoreIndex> {
         self.store_index_with_refresh(false).await
     }
@@ -1650,6 +1657,121 @@ fn empty_store_index() -> PluginStoreIndex {
     }
 }
 
+fn is_valid_hexgate_short_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn resolve_hexgate_short_id(entry: &PluginStoreEntry) -> Option<String> {
+    for alias in &entry.aliases {
+        let normalized = hexgate_core::normalize_plugin_id(alias);
+        if is_valid_hexgate_short_id(&normalized) {
+            return Some(normalized);
+        }
+    }
+    let normalized = hexgate_core::normalize_plugin_id(&entry.id);
+    if is_valid_hexgate_short_id(&normalized) {
+        return Some(normalized);
+    }
+    None
+}
+
+fn resolve_hexgate_category(entry: &PluginStoreEntry) -> &'static str {
+    let plugin_type = entry.plugin_type.trim();
+    let category = entry.category.trim();
+    if plugin_type.eq_ignore_ascii_case(crate::application::plugin_protocol::PLUGIN_TYPE_VFS_SOURCE)
+        || category
+            .eq_ignore_ascii_case(crate::application::plugin_protocol::PLUGIN_CATEGORY_SOURCE)
+    {
+        "source"
+    } else if plugin_type
+        .eq_ignore_ascii_case(crate::application::plugin_protocol::PLUGIN_TYPE_VFS_DOWNLOADER)
+        || category
+            .eq_ignore_ascii_case(crate::application::plugin_protocol::PLUGIN_CATEGORY_DOWNLOADER)
+    {
+        "downloader"
+    } else {
+        "storage"
+    }
+}
+
+pub(crate) fn extract_hexgate_store_entries(
+    index: &PluginStoreIndex,
+) -> Vec<hexgate_core::HostHexgateStoreEntry> {
+    let mut entries: Vec<hexgate_core::HostHexgateStoreEntry> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+
+    for entry in &index.plugins {
+        if !entry.is_hexgate_vfs() {
+            continue;
+        }
+        let manifest_url = entry
+            .manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if manifest_url.is_none() && entry.packages.is_empty() {
+            continue;
+        }
+        let Some(short_id) = resolve_hexgate_short_id(entry) else {
+            continue;
+        };
+        let display_name = if entry.name.trim().is_empty() {
+            short_id.clone()
+        } else {
+            entry.name.trim().to_owned()
+        };
+        let icon_url = entry
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|_| plugin_icon_endpoint_url(&entry.id, Some(&entry.version)));
+        let packages = entry
+            .packages
+            .iter()
+            .map(|pkg| hexgate_core::HostHexgateStorePackage {
+                platform: pkg.platform.clone(),
+                arch: pkg.arch.clone(),
+                package_url: pkg.package_url.clone(),
+                sha256: pkg.sha256.clone(),
+            })
+            .collect();
+        let converted = hexgate_core::HostHexgateStoreEntry {
+            id: short_id.clone(),
+            unified_id: entry.id.clone(),
+            category: resolve_hexgate_category(entry).to_owned(),
+            display_name,
+            description: entry.description.clone(),
+            version: entry.version.clone(),
+            manifest_url,
+            icon_url,
+            compatible_editions: entry.compatible_editions.clone(),
+            packages,
+        };
+
+        if let Some(&pos) = positions.get(&short_id) {
+            if is_newer_version(&converted.version, &entries[pos].version) {
+                entries[pos] = converted;
+            }
+        } else {
+            positions.insert(short_id, entries.len());
+            entries.push(converted);
+        }
+    }
+
+    entries
+}
+
 async fn promote_validated_archive_plugin(
     plugin_dir: &Path,
     destination: &Path,
@@ -1759,7 +1881,129 @@ fn is_valid_archive_semver(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_plugin_archive_filename;
+    use super::{extract_hexgate_store_entries, is_plugin_archive_filename};
+    use crate::application::plugin_store::{
+        PluginStoreEntry, PluginStoreIndex, PluginStorePackage,
+    };
+
+    #[test]
+    fn extract_hexgate_store_entries_normalizes_and_deduplicates_multi_source_vfs_plugins() {
+        let index = PluginStoreIndex {
+            format_version: 1,
+            hexgate_registry: None,
+            plugins: vec![
+                PluginStoreEntry {
+                    id: "org.lux.tmdb".to_owned(),
+                    name: "TMDb".to_owned(),
+                    description: String::new(),
+                    icon_url: None,
+                    category: "SCRAPER".to_owned(),
+                    plugin_type: "metadata".to_owned(),
+                    version: "0.1.14".to_owned(),
+                    runtime: "process".to_owned(),
+                    transport: String::new(),
+                    manifest_url: None,
+                    provider_key: Some("tmdb".to_owned()),
+                    aliases: vec!["tmdb".to_owned()],
+                    compatible_editions: vec!["lux".to_owned(), "lux-hexgate".to_owned()],
+                    capabilities: Vec::new(),
+                    packages: vec![PluginStorePackage {
+                        platform: "linux".to_owned(),
+                        arch: "x86_64".to_owned(),
+                        package_url: "https://example.com/tmdb.zip".to_owned(),
+                        sha256: "a".repeat(64),
+                    }],
+                    package_url: String::new(),
+                    sha256: String::new(),
+                },
+                PluginStoreEntry {
+                    id: "hdhaven".to_owned(),
+                    name: "HDHaven Old".to_owned(),
+                    description: "older".to_owned(),
+                    icon_url: None,
+                    category: "SOURCE".to_owned(),
+                    plugin_type: "vfs_source".to_owned(),
+                    version: "0.3.0".to_owned(),
+                    runtime: "process".to_owned(),
+                    transport: "uds-http".to_owned(),
+                    manifest_url: Some("https://example.com/old/manifest.json".to_owned()),
+                    provider_key: None,
+                    aliases: Vec::new(),
+                    compatible_editions: vec!["lux-hexgate".to_owned()],
+                    capabilities: Vec::new(),
+                    packages: Vec::new(),
+                    package_url: String::new(),
+                    sha256: String::new(),
+                },
+                PluginStoreEntry {
+                    id: "org.hexgate.hdhaven".to_owned(),
+                    name: "栖影 HDHaven".to_owned(),
+                    description: "HDHaven 资源源".to_owned(),
+                    icon_url: Some("https://example.com/icons/hdhaven.png".to_owned()),
+                    category: "SOURCE".to_owned(),
+                    plugin_type: "vfs_source".to_owned(),
+                    version: "0.3.4".to_owned(),
+                    runtime: "process".to_owned(),
+                    transport: "uds-http".to_owned(),
+                    manifest_url: Some("https://example.com/hdhaven/manifest.json".to_owned()),
+                    provider_key: None,
+                    aliases: vec!["hdhaven".to_owned()],
+                    compatible_editions: vec!["lux-hexgate".to_owned()],
+                    capabilities: Vec::new(),
+                    packages: vec![PluginStorePackage {
+                        platform: "linux".to_owned(),
+                        arch: "x86_64".to_owned(),
+                        package_url: "https://example.com/hdhaven.zip".to_owned(),
+                        sha256: "b".repeat(64),
+                    }],
+                    package_url: String::new(),
+                    sha256: String::new(),
+                },
+                PluginStoreEntry {
+                    id: "org.hexgate.hdhive".to_owned(),
+                    name: "影巢 HDHive".to_owned(),
+                    description: "HDHive 资源源".to_owned(),
+                    icon_url: None,
+                    category: "SOURCE".to_owned(),
+                    plugin_type: "vfs_source".to_owned(),
+                    version: "0.4.3".to_owned(),
+                    runtime: "process".to_owned(),
+                    transport: "uds-http".to_owned(),
+                    manifest_url: Some("https://example.com/hdhive/manifest.json".to_owned()),
+                    provider_key: None,
+                    aliases: vec!["hdhive".to_owned()],
+                    compatible_editions: vec!["lux-hexgate".to_owned()],
+                    capabilities: Vec::new(),
+                    packages: Vec::new(),
+                    package_url: String::new(),
+                    sha256: String::new(),
+                },
+            ],
+        };
+
+        let entries = extract_hexgate_store_entries(&index);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "hdhaven");
+        assert_eq!(entries[0].unified_id, "org.hexgate.hdhaven");
+        assert_eq!(entries[0].category, "source");
+        assert_eq!(entries[0].version, "0.3.4");
+        assert_eq!(entries[0].display_name, "栖影 HDHaven");
+        assert_eq!(
+            entries[0].manifest_url.as_deref(),
+            Some("https://example.com/hdhaven/manifest.json")
+        );
+        assert_eq!(
+            entries[0].icon_url.as_deref(),
+            Some("/api/v1/admin/plugins/org.hexgate.hdhaven/icon?v=0.3.4")
+        );
+        assert_eq!(entries[0].packages.len(), 1);
+
+        assert_eq!(entries[1].id, "hdhive");
+        assert_eq!(entries[1].unified_id, "org.hexgate.hdhive");
+        assert_eq!(entries[1].category, "source");
+        assert_eq!(entries[1].version, "0.4.3");
+        assert_eq!(entries[1].icon_url, None);
+    }
 
     #[test]
     fn plugin_archive_filename_matches_only_exact_plugin_id_and_valid_semver() {

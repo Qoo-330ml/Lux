@@ -633,3 +633,58 @@ pub trait HostQuotaChargeBridge: Send + Sync {
 
     async fn refund(&self, receipt_id: &str, idempotency_key: &str, reason: &str) -> Result<()>;
 }
+
+// =============================================================================
+// 10. Host Plugin Store Bridge (Lux Multi-Source Store -> Embedded Hexgate VFS Catalog)
+// =============================================================================
+
+/// Platform-specific downloadable archive from a Lux multi-source plugin store entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostHexgateStorePackage {
+    pub platform: String,
+    pub arch: String,
+    pub package_url: String,
+    pub sha256: String,
+}
+
+/// Normalized Hexgate VFS plugin entry merged from Lux's configured plugin store sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostHexgateStoreEntry {
+    /// Canonical short Hexgate plugin ID (e.g., `"hdhaven"`, `"hdhive"`, `"dian115"`).
+    pub id: String,
+    /// Unified Lux store ID (e.g., `"org.hexgate.hdhaven"`).
+    pub unified_id: String,
+    /// Normalized Hexgate category (`"storage"`, `"source"`, or `"downloader"`).
+    pub category: String,
+    pub display_name: String,
+    pub description: String,
+    pub version: String,
+    /// Resolved HTTPS `hexgate.plugin.v1` manifest URL, when declared by the store catalog.
+    pub manifest_url: Option<String>,
+    /// Safe same-origin icon proxy URL (e.g., `/api/v1/admin/plugins/{unified_id}/icon?v={ver}`).
+    pub icon_url: Option<String>,
+    pub compatible_editions: Vec<String>,
+    pub packages: Vec<HostHexgateStorePackage>,
+}
+
+/// Optional host-managed multi-source plugin store bridge backed by Lux's `PluginService`.
+/// Lets embedded Hexgate list and install VFS plugins published in any admin-configured store
+/// source while sharing Lux's store index cache and invalidation lifecycle.
+#[async_trait]
+pub trait HostPluginStoreBridge: Send + Sync {
+    async fn list_hexgate_store_entries(&self) -> Vec<HostHexgateStoreEntry>;
+
+    async fn find_hexgate_store_entry(&self, plugin_id: &str) -> Option<HostHexgateStoreEntry> {
+        let target = crate::config::normalize_plugin_id(plugin_id);
+        if target.is_empty() {
+            return None;
+        }
+        self.list_hexgate_store_entries()
+            .await
+            .into_iter()
+            .find(|entry| {
+                crate::config::normalize_plugin_id(&entry.id) == target
+                    || crate::config::normalize_plugin_id(&entry.unified_id) == target
+            })
+    }
+}

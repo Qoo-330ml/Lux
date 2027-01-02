@@ -17,7 +17,7 @@ use hexgate_core::config::{
 use hexgate_core::hexlog::{HEXLOG_SCHEMA_VERSION, HexLogEvent, HexLogFact, parse_hexlog_payload};
 use hexgate_core::{
     EventBus, HexError, HexgateConfig, HostApiTokenBridge, HostCatalogLookup,
-    HostMetadataCacheBridge, HostNotificationBridge, HostQuotaChargeBridge,
+    HostMetadataCacheBridge, HostNotificationBridge, HostPluginStoreBridge, HostQuotaChargeBridge,
     HostRuntimeConfigBridge, HostSegmentsSyncCallback, HostTelemetryBridge,
     HostUserProvisioningBridge, Result, StorageDriver, StreamResolution, StrmIngestHint,
     UploadOutcome, VfsKind, normalize_cloud_path,
@@ -804,6 +804,7 @@ pub struct AppState {
     host_runtime_config: Arc<RwLock<Option<Arc<dyn HostRuntimeConfigBridge>>>>,
     host_api_tokens: Arc<RwLock<Option<Arc<dyn HostApiTokenBridge>>>>,
     host_quota_charge: Arc<RwLock<Option<Arc<dyn HostQuotaChargeBridge>>>>,
+    host_plugin_store: Arc<RwLock<Option<Arc<dyn HostPluginStoreBridge>>>>,
 }
 
 fn resolve_or_persist_secret_file(
@@ -3520,6 +3521,7 @@ impl AppState {
             host_runtime_config: Arc::new(RwLock::new(None)),
             host_api_tokens: Arc::new(RwLock::new(None)),
             host_quota_charge: Arc::new(RwLock::new(None)),
+            host_plugin_store: Arc::new(RwLock::new(None)),
         };
 
         if state.config.read().has_legacy_payment_config() {
@@ -3630,6 +3632,14 @@ impl AppState {
 
     pub fn host_quota_charge(&self) -> Option<Arc<dyn HostQuotaChargeBridge>> {
         self.host_quota_charge.read().clone()
+    }
+
+    pub fn set_host_plugin_store(&self, bridge: Option<Arc<dyn HostPluginStoreBridge>>) {
+        *self.host_plugin_store.write() = bridge;
+    }
+
+    pub fn host_plugin_store(&self) -> Option<Arc<dyn HostPluginStoreBridge>> {
+        self.host_plugin_store.read().clone()
     }
 
     pub fn set_host_metadata_cache(&self, bridge: Option<Arc<dyn HostMetadataCacheBridge>>) {

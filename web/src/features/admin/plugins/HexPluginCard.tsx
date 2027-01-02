@@ -59,6 +59,7 @@ export function HexPluginCard({
 
   const displayName = pkg.display_name || pkg.name || pkg.id;
   const isBuiltin = pkg.builtin === true;
+  const isIncompatible = !pkg.installed && pkg.compatible === false;
   const isExternal = pkg.source === "external" || pkg.source === "override";
   const editionBadge = pluginEditionBadge(pkg.compatible_editions?.length ? pkg.compatible_editions : ["lux-hexgate"]);
   const canUninstall = pkg.removable === true && (!isBuiltin || pkg.source === "override");
@@ -149,6 +150,16 @@ export function HexPluginCard({
             >
               <CheckCircle2 size={14} /> {isBuiltin ? "内置" : "已安装"}
             </span>
+          ) : isIncompatible ? (
+            <button
+              className="lux-admin-plugin-install-status is-incompatible"
+              type="button"
+              aria-label={`${displayName} 与当前版本不兼容`}
+              title="此插件不适用于当前 Lux 版本"
+              disabled
+            >
+              当前版本不适用
+            </button>
           ) : (
             <button
               className="lux-admin-plugin-install-status is-install"

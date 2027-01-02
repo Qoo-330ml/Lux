@@ -524,4 +524,110 @@ describe("Unified AdminPluginsPage (Lux + Hexgate)", () => {
     expect(dianUpgradeBtn).not.toBeNull();
     expect(dianUpgradeBtn?.textContent).toContain("更新至 v0.3.0");
   });
+
+  it("refreshes Hexgate VFS store packages when saving plugin store sources and disables incompatible Hexgate cards", async () => {
+    let storeUrls = ["https://github.com/Qoo-330ml/Lux-plugins"];
+    vi.spyOn(api, "adminPluginStore").mockImplementation(async () => ({
+      urls: storeUrls,
+      url: storeUrls[0] ?? null,
+      defaultUrl: "https://github.com/Qoo-330ml/Lux-plugins",
+    }));
+    vi.spyOn(api, "updateAdminPluginStore").mockImplementation(async (urls) => {
+      storeUrls = urls;
+      hexPackages = [
+        ...hexPackages,
+        makeHexPkg({
+          id: "hdhaven",
+          display_name: "栖影 HDHaven",
+          category: "source",
+          source: "catalog",
+          builtin: false,
+          installed: false,
+          enabled: false,
+          configured: false,
+          status: "not_installed",
+          removable: false,
+          version: "0.3.4",
+          compatible_editions: ["lux-hexgate"],
+          compatible: true,
+        }),
+        makeHexPkg({
+          id: "legacy_vfs",
+          display_name: "仅普通版测试源",
+          category: "source",
+          source: "catalog",
+          builtin: false,
+          installed: false,
+          enabled: false,
+          configured: false,
+          status: "not_installed",
+          removable: false,
+          version: "1.0.0",
+          compatible_editions: ["lux"],
+          compatible: false,
+        }),
+      ];
+      return {
+        urls,
+        url: urls[0] ?? null,
+        defaultUrl: "https://github.com/Qoo-330ml/Lux-plugins",
+      };
+    });
+
+    await renderPage();
+    expect(container.querySelector('[data-plugin-id="hdhaven"]')).toBeNull();
+
+    const storeBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((btn) =>
+      btn.textContent?.includes("商店来源"),
+    );
+    expect(storeBtn).toBeTruthy();
+    await act(async () => {
+      storeBtn?.click();
+    });
+
+    const urlInput = document.querySelector<HTMLInputElement>('input[type="url"]');
+    expect(urlInput).not.toBeNull();
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      nativeInputValueSetter?.call(urlInput, "https://github.com/dysobo/lux-plugins");
+      urlInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+      (btn) => btn.textContent?.trim() === "保存来源",
+    );
+    expect(saveBtn).toBeTruthy();
+    await act(async () => {
+      saveBtn?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(api.updateAdminPluginStore).toHaveBeenCalledWith([
+      "https://github.com/Qoo-330ml/Lux-plugins",
+      "https://github.com/dysobo/lux-plugins",
+    ]);
+
+    const hdhavenCard = container.querySelector<HTMLElement>('[data-plugin-id="hdhaven"]');
+    expect(hdhavenCard).not.toBeNull();
+    expect(hdhavenCard?.textContent).toContain("栖影 HDHaven");
+    expect(hdhavenCard?.textContent).toContain("v0.3.4");
+    const installHdhavenBtn = hdhavenCard?.querySelector<HTMLButtonElement>('button[aria-label="安装 栖影 HDHaven"]');
+    expect(installHdhavenBtn).not.toBeNull();
+    await act(async () => {
+      installHdhavenBtn?.click();
+      await Promise.resolve();
+    });
+    expect(api.installAdminHexPlugin).toHaveBeenCalledWith("hdhaven");
+
+    const incompatCard = container.querySelector<HTMLElement>('[data-plugin-id="legacy_vfs"]');
+    const incompatBtn = incompatCard?.querySelector<HTMLButtonElement>(
+      'button[aria-label="仅普通版测试源 与当前版本不兼容"]',
+    );
+    expect(incompatBtn).not.toBeNull();
+    expect(incompatBtn?.disabled).toBe(true);
+    expect(incompatBtn?.textContent).toContain("当前版本不适用");
+  });
 });

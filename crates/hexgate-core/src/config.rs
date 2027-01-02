@@ -1932,7 +1932,9 @@ pub const EMBEDDED_CORE_BUILTIN_PLUGINS: &[&str] = &["115", "tg", "qbittorrent"]
 
 /// Canonicalize Hexgate plugin type aliases to their primary catalog ID.
 pub fn normalize_plugin_id(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let stripped = lowered.strip_prefix("org.hexgate.").unwrap_or(&lowered);
+    match stripped {
         "p115" | "115" => "115".into(),
         "guangya" | "guangyapan" => "guangyapan".into(),
         "aliyun" | "alipan" => "alipan".into(),

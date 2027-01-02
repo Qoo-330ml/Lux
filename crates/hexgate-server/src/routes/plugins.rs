@@ -9335,6 +9335,101 @@ async fn list_plugin_packages(
         pkg_map.insert(id, pkg_val);
     }
 
+    if let Some(store_bridge) = state.host_plugin_store() {
+        let store_entries = store_bridge.list_hexgate_store_entries().await;
+        for entry in store_entries {
+            let short_id = normalize_plugin_type(&entry.id);
+            if short_id.is_empty() || pkg_map.contains_key(&short_id) {
+                continue;
+            }
+            let category = match entry.category.trim().to_ascii_lowercase().as_str() {
+                "storage" => "storage",
+                "source" => "source",
+                "downloader" => "downloader",
+                _ => "storage",
+            };
+            let display_name = if entry.display_name.trim().is_empty() {
+                short_id.clone()
+            } else {
+                entry.display_name.trim().to_owned()
+            };
+            let compatible = store_entry_compatible_with_hexgate(&entry);
+            let compatible_editions = if entry.compatible_editions.is_empty() {
+                vec![HEXGATE_EDITION_TAG.to_owned()]
+            } else {
+                entry.compatible_editions.clone()
+            };
+            let source_url = entry
+                .manifest_url
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let mut manifest = json!({
+                "id": short_id,
+                "unified_id": entry.unified_id,
+                "category": category,
+                "display_name": display_name,
+                "version": entry.version,
+                "api_version": "vfs.v1",
+                "description": entry.description,
+            });
+            if let Some(raw_icon) = entry
+                .icon_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && let Some(obj) = manifest.as_object_mut()
+            {
+                obj.insert("icon_url".into(), json!(raw_icon));
+            }
+            let icon_url = extract_safe_package_icon_url(&manifest, embedded);
+            let (configured_count, active_count) = cfg.count_plugin_configurations(&short_id);
+            let mut store_pkg = json!({
+                "id": short_id,
+                "category": category,
+                "display_name": display_name,
+                "name": display_name,
+                "version": entry.version,
+                "api_version": "vfs.v1",
+                "description": entry.description,
+                "compatible_editions": compatible_editions,
+                "compatible": compatible,
+                "source": "catalog",
+                "host": mode,
+                "mode": mode,
+                "running": false,
+                "ready": false,
+                "enabled": false,
+                "configured": configured_count > 0,
+                "instance_count": configured_count,
+                "active_instance_count": active_count,
+                "installed": false,
+                "builtin": false,
+                "embedded": false,
+                "removable": false,
+                "has_builtin_fallback": false,
+                "can_upgrade": false,
+                "install_method": "catalog",
+                "source_url": source_url,
+                "sha256": "",
+                "installed_at": "",
+                "updated_at": "",
+                "binary_path": "",
+                "socket_path": "",
+                "status": "not_installed",
+                "manifest": manifest,
+            });
+            if let Some(url) = icon_url
+                && let Some(obj) = store_pkg.as_object_mut()
+            {
+                obj.insert("icon_url".into(), json!(url));
+            }
+            ordered_ids.push(short_id.clone());
+            pkg_map.insert(short_id, store_pkg);
+        }
+    }
+
     let packages: Vec<Value> = ordered_ids
         .into_iter()
         .filter_map(|id| pkg_map.remove(&id))
@@ -9645,6 +9740,53 @@ struct SetPackageEnabledBody {
     enabled: bool,
 }
 
+fn store_entry_compatible_with_hexgate(entry: &hexgate_core::HostHexgateStoreEntry) -> bool {
+    entry.compatible_editions.is_empty()
+        || entry
+            .compatible_editions
+            .iter()
+            .any(|ed| ed.trim().eq_ignore_ascii_case(HEXGATE_EDITION_TAG))
+}
+
+fn select_store_entry_install_target(
+    entry: &hexgate_core::HostHexgateStoreEntry,
+    host_os: &str,
+    host_arch: &str,
+) -> Option<(String, Option<String>)> {
+    if let Some(manifest_url) = entry
+        .manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some((manifest_url.to_owned(), None));
+    }
+    for pkg in &entry.packages {
+        let p_os = pkg.platform.trim();
+        let p_arch = pkg.arch.trim();
+        let os_match = p_os.eq_ignore_ascii_case(host_os) || p_os == "*";
+        let arch_match = match host_arch {
+            "amd64" => matches!(
+                p_arch.to_ascii_lowercase().as_str(),
+                "amd64" | "x86_64" | "*"
+            ),
+            "arm64" => matches!(
+                p_arch.to_ascii_lowercase().as_str(),
+                "arm64" | "aarch64" | "*"
+            ),
+            other => p_arch.eq_ignore_ascii_case(other) || p_arch == "*",
+        };
+        if os_match && arch_match && !pkg.package_url.trim().is_empty() {
+            let sha = pkg.sha256.trim();
+            return Some((
+                pkg.package_url.trim().to_owned(),
+                (!sha.is_empty()).then(|| sha.to_owned()),
+            ));
+        }
+    }
+    None
+}
+
 async fn install_builtin_package(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -9654,44 +9796,91 @@ async fn install_builtin_package(
     if plugin_id.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
     }
-    if find_builtin_manifest(&plugin_id).is_none() {
+    let is_builtin_catalog = find_builtin_manifest(&plugin_id).is_some();
+    let host_store = state.host_plugin_store();
+    let store_entry = if let Some(ref bridge) = host_store {
+        bridge.find_hexgate_store_entry(&plugin_id).await
+    } else {
+        None
+    };
+
+    if !is_builtin_catalog && store_entry.is_none() {
         return api_err(
             StatusCode::NOT_FOUND,
-            format!("插件目录中未找到内置驱动插件: {plugin_id}"),
+            format!("插件目录中未找到插件: {plugin_id}"),
         );
     }
 
+    let host_info = state.plugin_installer.host_info();
     let mut installed_via = "embedded_catalog";
-    if state.is_embedded_in_lux()
-        && !is_embedded_core_builtin(&plugin_id)
-        && state.plugin_installer.host_info().install_enabled
-        && !state.plugin_host.is_known_external_plugin(&plugin_id)
-        && let Some(registry_url) = configured_hexgate_plugin_registry_url()
-    {
-        let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, None, Some(&registry_url));
-        if let Ok(inspect) = state
+    let mut installed_external = false;
+
+    if !is_builtin_catalog {
+        let Some(entry) = store_entry else {
+            return api_err(
+                StatusCode::NOT_FOUND,
+                format!("插件目录中未找到插件: {plugin_id}"),
+            );
+        };
+        if !store_entry_compatible_with_hexgate(&entry) {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("插件「{plugin_id}」不兼容当前融合版（{HEXGATE_EDITION_TAG}）"),
+            );
+        }
+        if !host_info.install_enabled {
+            return api_err(
+                StatusCode::FORBIDDEN,
+                "当前环境已禁用在线插件安装（LUX_ALLOW_PLUGIN_INSTALL=false）",
+            );
+        }
+        let Some((target_url, sha256)) =
+            select_store_entry_install_target(&entry, &host_info.os, &host_info.arch)
+        else {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "插件「{plugin_id}」未提供当前平台（{}）的可用安装包",
+                    host_info.platform
+                ),
+            );
+        };
+        let (use_proxy, proxy_url) = resolve_package_proxy_opts(&state, None, Some(&target_url));
+        if let Err(err) = state
             .plugin_installer
-            .inspect_url(InspectUrlRequest {
-                url: registry_url,
+            .install_from_url(InstallUrlRequest {
+                url: target_url,
+                plugin_id: Some(plugin_id.clone()),
+                sha256,
                 auth_header: None,
                 use_proxy,
-                proxy_url: proxy_url.clone(),
+                proxy_url,
+                allow_overwrite: true,
             })
             .await
-            && let Some(registry) = inspect.registry
-            && let Some(entry) = registry
-                .plugins
-                .into_iter()
-                .find(|entry| normalize_plugin_type(&entry.id) == plugin_id)
-            && !entry.manifest_url.trim().is_empty()
         {
+            return map_install_error_response(err);
+        }
+        installed_via = "store_registry";
+        installed_external = true;
+    } else if state.is_embedded_in_lux()
+        && !is_embedded_core_builtin(&plugin_id)
+        && host_info.install_enabled
+        && !state.plugin_host.is_known_external_plugin(&plugin_id)
+    {
+        if let Some(ref entry) = store_entry
+            && store_entry_compatible_with_hexgate(entry)
+            && let Some((target_url, sha256)) =
+                select_store_entry_install_target(entry, &host_info.os, &host_info.arch)
+        {
+            let (use_proxy, proxy_url) =
+                resolve_package_proxy_opts(&state, None, Some(&target_url));
             match state
                 .plugin_installer
                 .install_from_url(InstallUrlRequest {
-                    url: entry.manifest_url,
+                    url: target_url,
                     plugin_id: Some(plugin_id.clone()),
-                    sha256: (!entry.artifact_sha256.trim().is_empty())
-                        .then_some(entry.artifact_sha256),
+                    sha256,
                     auth_header: None,
                     use_proxy,
                     proxy_url,
@@ -9700,14 +9889,64 @@ async fn install_builtin_package(
                 .await
             {
                 Ok(_) => {
-                    installed_via = "external_registry";
+                    installed_via = "store_registry";
+                    installed_external = true;
                 }
                 Err(err) => {
                     tracing::info!(
                         plugin_id = %plugin_id,
                         error = %err,
-                        "remote Hexgate vfs.v1 package unavailable for current host; activating embedded catalog fallback"
+                        "remote Hexgate vfs.v1 store package unavailable for current host; activating embedded catalog fallback"
                     );
+                }
+            }
+        } else if (host_store.is_none()
+            || std::env::var_os("HEXGATE_PLUGIN_REGISTRY_URL").is_some())
+            && let Some(registry_url) = configured_hexgate_plugin_registry_url()
+        {
+            let (use_proxy, proxy_url) =
+                resolve_package_proxy_opts(&state, None, Some(&registry_url));
+            if let Ok(inspect) = state
+                .plugin_installer
+                .inspect_url(InspectUrlRequest {
+                    url: registry_url,
+                    auth_header: None,
+                    use_proxy,
+                    proxy_url: proxy_url.clone(),
+                })
+                .await
+                && let Some(registry) = inspect.registry
+                && let Some(entry) = registry
+                    .plugins
+                    .into_iter()
+                    .find(|entry| normalize_plugin_type(&entry.id) == plugin_id)
+                && !entry.manifest_url.trim().is_empty()
+            {
+                match state
+                    .plugin_installer
+                    .install_from_url(InstallUrlRequest {
+                        url: entry.manifest_url,
+                        plugin_id: Some(plugin_id.clone()),
+                        sha256: (!entry.artifact_sha256.trim().is_empty())
+                            .then_some(entry.artifact_sha256),
+                        auth_header: None,
+                        use_proxy,
+                        proxy_url,
+                        allow_overwrite: true,
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        installed_via = "external_registry";
+                        installed_external = true;
+                    }
+                    Err(err) => {
+                        tracing::info!(
+                            plugin_id = %plugin_id,
+                            error = %err,
+                            "remote Hexgate vfs.v1 package unavailable for current host; activating embedded catalog fallback"
+                        );
+                    }
                 }
             }
         }
@@ -9720,6 +9959,9 @@ async fn install_builtin_package(
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     state.after_config_saved(&old_cfg, &next).await;
+    if installed_external {
+        let _ = state.sync_runtime_from_config();
+    }
     state.emit_topic_event(
         "plugins",
         json!({
@@ -9913,26 +10155,34 @@ async fn uninstall_package(
     };
 
     let mut deleted_instance_count = 0usize;
-    if delete_instances {
+    let should_mark_uninstalled = state.is_embedded_in_lux() && !res.fallback_builtin;
+    if delete_instances || should_mark_uninstalled {
         let old_cfg = state.config.read().clone();
         let mut next = old_cfg.clone();
-        let mut removed_ids: Vec<String> = Vec::new();
-        next.plugins.instances.retain(|inst| {
-            if normalize_plugin_type(&inst.plugin_type) == plugin_id {
-                removed_ids.push(inst.id.clone());
-                false
-            } else {
-                true
+        if should_mark_uninstalled {
+            next.plugins.mark_plugin_uninstalled(&plugin_id);
+        }
+        if delete_instances {
+            let mut removed_ids: Vec<String> = Vec::new();
+            next.plugins.instances.retain(|inst| {
+                if normalize_plugin_type(&inst.plugin_type) == plugin_id {
+                    removed_ids.push(inst.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            deleted_instance_count = removed_ids.len();
+            if deleted_instance_count > 0 {
+                next.subscription
+                    .source_order
+                    .retain(|sid| !removed_ids.iter().any(|r| r.eq_ignore_ascii_case(sid)));
             }
-        });
-        deleted_instance_count = removed_ids.len();
-        if deleted_instance_count > 0 {
-            next.subscription
-                .source_order
-                .retain(|sid| !removed_ids.iter().any(|r| r.eq_ignore_ascii_case(sid)));
-            if state.save_config(next.clone()).is_ok() {
-                state.after_config_saved(&old_cfg, &next).await;
-            }
+        }
+        if (deleted_instance_count > 0 || should_mark_uninstalled)
+            && state.save_config(next.clone()).is_ok()
+        {
+            state.after_config_saved(&old_cfg, &next).await;
         }
     }
 
@@ -17815,5 +18065,247 @@ srv.serve_forever()
                 "expected {unsafe_val:?} to be rejected"
             );
         }
+    }
+
+    struct StubPluginStoreBridge {
+        entries: Vec<hexgate_core::HostHexgateStoreEntry>,
+    }
+
+    #[async_trait::async_trait]
+    impl hexgate_core::HostPluginStoreBridge for StubPluginStoreBridge {
+        async fn list_hexgate_store_entries(&self) -> Vec<hexgate_core::HostHexgateStoreEntry> {
+            self.entries.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn host_plugin_store_bridge_lists_third_party_vfs_plugins_and_validates_install() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        state.set_embedded_in_lux(true);
+        state.set_host_plugin_store(Some(std::sync::Arc::new(StubPluginStoreBridge {
+            entries: vec![
+                hexgate_core::HostHexgateStoreEntry {
+                    id: "115".to_owned(),
+                    unified_id: "org.hexgate.115".to_owned(),
+                    category: "storage".to_owned(),
+                    display_name: "不应覆盖内置 115".to_owned(),
+                    description: String::new(),
+                    version: "9.9.9".to_owned(),
+                    manifest_url: Some("https://example.invalid/115/manifest.json".to_owned()),
+                    icon_url: None,
+                    compatible_editions: vec!["lux-hexgate".to_owned()],
+                    packages: Vec::new(),
+                },
+                hexgate_core::HostHexgateStoreEntry {
+                    id: "hdhaven".to_owned(),
+                    unified_id: "org.hexgate.hdhaven".to_owned(),
+                    category: "source".to_owned(),
+                    display_name: "栖影 HDHaven".to_owned(),
+                    description: "HDHaven 影视资源源".to_owned(),
+                    version: "0.3.4".to_owned(),
+                    manifest_url: Some("https://example.invalid/hdhaven/manifest.json".to_owned()),
+                    icon_url: Some(
+                        "/api/v1/admin/plugins/org.hexgate.hdhaven/icon?v=0.3.4".to_owned(),
+                    ),
+                    compatible_editions: vec!["lux-hexgate".to_owned()],
+                    packages: Vec::new(),
+                },
+                hexgate_core::HostHexgateStoreEntry {
+                    id: "hdhive".to_owned(),
+                    unified_id: "org.hexgate.hdhive".to_owned(),
+                    category: "source".to_owned(),
+                    display_name: "影巢 HDHive".to_owned(),
+                    description: "HDHive 影视资源源".to_owned(),
+                    version: "0.4.3".to_owned(),
+                    manifest_url: None,
+                    icon_url: None,
+                    compatible_editions: vec!["lux-hexgate".to_owned()],
+                    packages: vec![hexgate_core::HostHexgateStorePackage {
+                        platform: "plan9".to_owned(),
+                        arch: "riscv64".to_owned(),
+                        package_url: "https://example.invalid/hdhive.zip".to_owned(),
+                        sha256: "a".repeat(64),
+                    }],
+                },
+                hexgate_core::HostHexgateStoreEntry {
+                    id: "legacy_only".to_owned(),
+                    unified_id: "org.hexgate.legacy_only".to_owned(),
+                    category: "storage".to_owned(),
+                    display_name: "仅标准版测试".to_owned(),
+                    description: String::new(),
+                    version: "1.0.0".to_owned(),
+                    manifest_url: Some("https://example.invalid/legacy/manifest.json".to_owned()),
+                    icon_url: None,
+                    compatible_editions: vec!["lux".to_owned()],
+                    packages: Vec::new(),
+                },
+            ],
+        })));
+
+        // 1. Listing all packages appends the 3 non-builtin store VFS plugins without clobbering `115`.
+        let (st, _, raw) = send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "raw={raw}");
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        let pkgs = body["packages"].as_array().unwrap();
+        assert_eq!(
+            pkgs.len(),
+            18,
+            "expected 15 builtin + 3 third-party store VFS plugins"
+        );
+
+        let by_id: HashMap<&str, &Value> = pkgs
+            .iter()
+            .map(|p| (p["id"].as_str().unwrap(), p))
+            .collect();
+        assert_eq!(by_id["115"]["builtin"], true);
+        assert_ne!(by_id["115"]["display_name"], "不应覆盖内置 115");
+
+        let hdhaven = by_id["hdhaven"];
+        assert_eq!(hdhaven["display_name"], "栖影 HDHaven");
+        assert_eq!(hdhaven["category"], "source");
+        assert_eq!(hdhaven["version"], "0.3.4");
+        assert_eq!(hdhaven["installed"], false);
+        assert_eq!(hdhaven["builtin"], false);
+        assert_eq!(hdhaven["status"], "not_installed");
+        assert_eq!(hdhaven["compatible"], true);
+        assert_eq!(
+            hdhaven["icon_url"],
+            "/api/v1/admin/plugins/org.hexgate.hdhaven/icon?v=0.3.4"
+        );
+        assert_eq!(
+            hdhaven["source_url"],
+            "https://example.invalid/hdhaven/manifest.json"
+        );
+
+        let hdhive = by_id["hdhive"];
+        assert_eq!(hdhive["display_name"], "影巢 HDHive");
+        assert_eq!(hdhive["category"], "source");
+        assert_eq!(hdhive["version"], "0.4.3");
+        assert_eq!(hdhive["installed"], false);
+
+        assert_eq!(by_id["legacy_only"]["compatible"], false);
+
+        // 2. Category filter returns the third-party source plugins as well.
+        let (st_src, _, raw_src) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/packages?category=source",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_src, StatusCode::OK, "raw_src={raw_src}");
+        let src_body: Value = serde_json::from_str(&raw_src).unwrap();
+        let src_ids: Vec<&str> = src_body["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert!(src_ids.contains(&"hdhaven"), "src_ids={src_ids:?}");
+        assert!(src_ids.contains(&"hdhive"), "src_ids={src_ids:?}");
+        assert!(!src_ids.contains(&"legacy_only"), "src_ids={src_ids:?}");
+
+        // 3. Incompatible edition returns 400 for both short ID and `org.hexgate.` unified ID.
+        for path in [
+            "/api/plugins/packages/legacy_only/install",
+            "/api/plugins/packages/org.hexgate.legacy_only/install",
+        ] {
+            let (st_incompat, _, raw_incompat) =
+                send_req(&app, "POST", path, Some(&tok), Some(json!({}))).await;
+            assert_eq!(
+                st_incompat,
+                StatusCode::BAD_REQUEST,
+                "path={path} raw={raw_incompat}"
+            );
+            assert!(
+                raw_incompat.contains("不兼容"),
+                "path={path} raw={raw_incompat}"
+            );
+        }
+
+        // 4. Platform-mismatched store-only package returns clear 400 error (not 404).
+        let (st_plat, _, raw_plat) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/hdhive/install",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_plat, StatusCode::BAD_REQUEST, "raw_plat={raw_plat}");
+        assert!(raw_plat.contains("当前平台"), "raw_plat={raw_plat}");
+
+        // 5. Unknown plugin still returns 404.
+        let (st_missing, _, raw_missing) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/does_not_exist/install",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            st_missing,
+            StatusCode::NOT_FOUND,
+            "raw_missing={raw_missing}"
+        );
+    }
+
+    #[test]
+    fn select_store_entry_install_target_prefers_manifest_and_matches_arch_aliases() {
+        let with_manifest = hexgate_core::HostHexgateStoreEntry {
+            id: "hdhaven".to_owned(),
+            manifest_url: Some("https://example.com/hdhaven/manifest.json".to_owned()),
+            packages: vec![hexgate_core::HostHexgateStorePackage {
+                platform: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                package_url: "https://example.com/hdhaven.zip".to_owned(),
+                sha256: "a".repeat(64),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            select_store_entry_install_target(&with_manifest, "linux", "amd64"),
+            Some(("https://example.com/hdhaven/manifest.json".to_owned(), None))
+        );
+
+        let packages_only = hexgate_core::HostHexgateStoreEntry {
+            id: "hdhive".to_owned(),
+            manifest_url: None,
+            packages: vec![
+                hexgate_core::HostHexgateStorePackage {
+                    platform: "linux".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    package_url: "https://example.com/hdhive-amd64.zip".to_owned(),
+                    sha256: "a".repeat(64),
+                },
+                hexgate_core::HostHexgateStorePackage {
+                    platform: "linux".to_owned(),
+                    arch: "aarch64".to_owned(),
+                    package_url: "https://example.com/hdhive-arm64.zip".to_owned(),
+                    sha256: "b".repeat(64),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            select_store_entry_install_target(&packages_only, "linux", "amd64"),
+            Some((
+                "https://example.com/hdhive-amd64.zip".to_owned(),
+                Some("a".repeat(64))
+            ))
+        );
+        assert_eq!(
+            select_store_entry_install_target(&packages_only, "linux", "arm64"),
+            Some((
+                "https://example.com/hdhive-arm64.zip".to_owned(),
+                Some("b".repeat(64))
+            ))
+        );
+        assert_eq!(
+            select_store_entry_install_target(&packages_only, "darwin", "arm64"),
+            None
+        );
     }
 }

@@ -18,6 +18,7 @@ mod metadata;
 mod notifications;
 mod observability;
 mod playback;
+mod plugin_store;
 mod quota;
 mod scan;
 mod segments;
@@ -49,6 +50,7 @@ pub(crate) use observability::{
     export_hexgate_logs_for_range, hexgate_scheduler_summary, spawn_hexgate_event_bridge,
 };
 pub(crate) use playback::{record_lux_playback_event_to_hexgate, schedule_detail_preheat_for_strm};
+pub(crate) use plugin_store::LuxPluginStoreBridge;
 pub(crate) use quota::LuxQuotaChargeBridge;
 pub(crate) use scan::{LuxScanBridge, StrmIngestHintCache, resolve_strm_ingest_hint_from_hexgate};
 #[allow(unused_imports)]
@@ -141,6 +143,10 @@ pub(crate) fn wire_hexgate_bridges(
     if let Some(plugins) = plugins {
         let quota_bridge = Arc::new(LuxQuotaChargeBridge::new(plugins.clone()));
         hexgate.state().set_host_quota_charge(Some(quota_bridge));
+        let plugin_store_bridge = Arc::new(LuxPluginStoreBridge::new(plugins.clone()));
+        hexgate
+            .state()
+            .set_host_plugin_store(Some(plugin_store_bridge));
         plugins.set_hexgate(Some(hexgate.clone()));
     }
 }

@@ -310,14 +310,9 @@ impl PluginStore {
         }
         let bytes =
             read_limited_body(response, MAX_INDEX_BYTES, PluginStoreError::InvalidCatalog).await?;
-        let mut index: PluginStoreIndex = serde_json::from_slice(&bytes).map_err(|error| {
-            tracing::warn!(url = %safe_url, %error, "plugin store catalog JSON parse failed");
-            PluginStoreError::InvalidCatalog
-        })?;
-        validate_catalog(&mut index, &catalog_url).inspect_err(|error| {
-            tracing::warn!(url = %safe_url, %error, "plugin store catalog validation failed");
-        })?;
-        Ok(index)
+        parse_catalog_bytes(&bytes, &catalog_url).inspect_err(|error| {
+            tracing::warn!(url = %safe_url, %error, "plugin store catalog parse or validation failed");
+        })
     }
 
     pub async fn download_package(
@@ -784,6 +779,145 @@ pub fn catalog_url(source: &str) -> Result<Url, PluginStoreError> {
     Ok(url)
 }
 
+#[derive(Deserialize)]
+struct HexgateRegistryDocument {
+    schema: String,
+    #[serde(default)]
+    plugins: Vec<HexgateRegistryEntry>,
+}
+
+#[derive(Deserialize)]
+struct HexgateRegistryEntry {
+    id: String,
+    #[serde(default, rename = "unifiedId", alias = "unified_id")]
+    unified_id: Option<String>,
+    #[serde(default)]
+    category: String,
+    #[serde(default, rename = "displayName", alias = "display_name")]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "latestVersion", alias = "latest_version")]
+    latest_version: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default, rename = "iconUrl", alias = "icon_url", alias = "icon")]
+    icon_url: Option<String>,
+    #[serde(default, rename = "manifestUrl", alias = "manifest_url")]
+    manifest_url: Option<String>,
+    #[serde(default, rename = "compatibleEditions", alias = "compatible_editions")]
+    compatible_editions: Vec<String>,
+}
+
+fn parse_catalog_bytes(
+    bytes: &[u8],
+    catalog_url: &Url,
+) -> Result<PluginStoreIndex, PluginStoreError> {
+    if let Ok(mut index) = serde_json::from_slice::<PluginStoreIndex>(bytes) {
+        validate_catalog(&mut index, catalog_url)?;
+        return Ok(index);
+    }
+    if let Ok(registry) = serde_json::from_slice::<HexgateRegistryDocument>(bytes)
+        && registry
+            .schema
+            .trim()
+            .eq_ignore_ascii_case("hexgate.registry.v1")
+    {
+        let mut index = convert_hexgate_registry_document(registry, catalog_url);
+        validate_catalog(&mut index, catalog_url)?;
+        return Ok(index);
+    }
+    Err(PluginStoreError::InvalidCatalog)
+}
+
+fn convert_hexgate_registry_document(
+    registry: HexgateRegistryDocument,
+    catalog_url: &Url,
+) -> PluginStoreIndex {
+    let plugins = registry
+        .plugins
+        .into_iter()
+        .map(|entry| {
+            let short_id = entry.id.trim().to_owned();
+            let unified_id = entry
+                .unified_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if short_id
+                        .get(..12)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("org.hexgate."))
+                    {
+                        short_id.clone()
+                    } else if !short_id.is_empty() {
+                        format!("org.hexgate.{short_id}")
+                    } else {
+                        String::new()
+                    }
+                });
+            let (category, plugin_type) = match entry.category.trim().to_ascii_lowercase().as_str()
+            {
+                "storage" => (PLUGIN_CATEGORY_STORAGE, PLUGIN_TYPE_VFS_STORAGE),
+                "source" => (PLUGIN_CATEGORY_SOURCE, PLUGIN_TYPE_VFS_SOURCE),
+                "downloader" => (PLUGIN_CATEGORY_DOWNLOADER, PLUGIN_TYPE_VFS_DOWNLOADER),
+                _ => (PLUGIN_CATEGORY_STORAGE, PLUGIN_TYPE_VFS_STORAGE),
+            };
+            let display_name = entry
+                .display_name
+                .as_deref()
+                .or(entry.name.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| short_id.clone());
+            let version = entry
+                .latest_version
+                .as_deref()
+                .or(entry.version.as_deref())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let mut aliases = Vec::new();
+            if !short_id.is_empty() && !short_id.eq_ignore_ascii_case(&unified_id) {
+                aliases.push(short_id);
+            }
+            let compatible_editions = if entry.compatible_editions.is_empty() {
+                vec!["lux-hexgate".to_owned()]
+            } else {
+                entry.compatible_editions
+            };
+            PluginStoreEntry {
+                id: unified_id,
+                name: display_name,
+                description: entry.description,
+                icon_url: entry.icon_url,
+                category: category.to_owned(),
+                plugin_type: plugin_type.to_owned(),
+                version,
+                runtime: "process".to_owned(),
+                transport: "uds-http".to_owned(),
+                manifest_url: entry.manifest_url,
+                provider_key: None,
+                aliases,
+                compatible_editions,
+                capabilities: Vec::new(),
+                packages: Vec::new(),
+                package_url: String::new(),
+                sha256: String::new(),
+            }
+        })
+        .collect();
+    PluginStoreIndex {
+        format_version: 1,
+        hexgate_registry: Some(catalog_url.to_string()),
+        plugins,
+    }
+}
+
 fn validate_catalog(
     index: &mut PluginStoreIndex,
     catalog_url: &Url,
@@ -857,6 +991,26 @@ fn validate_catalog(
                 entry.icon_url = Some(icon_url.to_string());
             }
         }
+        if let Some(raw_manifest) = entry.manifest_url.as_deref() {
+            let trimmed = raw_manifest.trim();
+            if trimmed.is_empty() {
+                entry.manifest_url = None;
+            } else {
+                let manifest_url = catalog_url
+                    .join(trimmed)
+                    .map_err(|_| PluginStoreError::InvalidCatalog)?;
+                if manifest_url.scheme() != "https"
+                    || manifest_url.host_str().is_none()
+                    || !manifest_url.username().is_empty()
+                    || manifest_url.password().is_some()
+                    || manifest_url.fragment().is_some()
+                    || manifest_url.as_str().len() > MAX_STORE_URL_LENGTH
+                {
+                    return Err(PluginStoreError::InvalidCatalog);
+                }
+                entry.manifest_url = Some(manifest_url.to_string());
+            }
+        }
         let mut seen_editions = HashSet::new();
         if entry.compatible_editions.len() > 8
             || entry.compatible_editions.iter().any(|edition| {
@@ -871,21 +1025,26 @@ fn validate_catalog(
             return Err(PluginStoreError::InvalidCatalog);
         }
         if entry.packages.is_empty() {
-            if entry.package_url.is_empty()
-                || entry.sha256.len() != 64
-                || !entry
-                    .sha256
-                    .chars()
-                    .all(|character| character.is_ascii_hexdigit())
-            {
-                return Err(PluginStoreError::InvalidCatalog);
+            if entry.package_url.is_empty() {
+                if !(entry.is_hexgate_vfs() && entry.manifest_url.is_some()) {
+                    return Err(PluginStoreError::InvalidCatalog);
+                }
+            } else {
+                if entry.sha256.len() != 64
+                    || !entry
+                        .sha256
+                        .chars()
+                        .all(|character| character.is_ascii_hexdigit())
+                {
+                    return Err(PluginStoreError::InvalidCatalog);
+                }
+                entry.packages.push(PluginStorePackage {
+                    platform: "*".to_owned(),
+                    arch: "*".to_owned(),
+                    package_url: entry.package_url.clone(),
+                    sha256: entry.sha256.clone(),
+                });
             }
-            entry.packages.push(PluginStorePackage {
-                platform: "*".to_owned(),
-                arch: "*".to_owned(),
-                package_url: entry.package_url.clone(),
-                sha256: entry.sha256.clone(),
-            });
         }
         let mut package_targets = std::collections::HashSet::new();
         for package in &mut entry.packages {
@@ -921,11 +1080,13 @@ fn validate_catalog(
             }
             package.package_url = package_url.to_string();
         }
-        if entry.package_url.is_empty() {
-            entry.package_url = entry.packages[0].package_url.clone();
-            entry.sha256 = entry.packages[0].sha256.clone();
-        } else {
-            entry.package_url = entry.packages[0].package_url.clone();
+        if let Some(first_package) = entry.packages.first() {
+            if entry.package_url.is_empty() {
+                entry.package_url = first_package.package_url.clone();
+                entry.sha256 = first_package.sha256.clone();
+            } else {
+                entry.package_url = first_package.package_url.clone();
+            }
         }
     }
     Ok(())
@@ -1318,5 +1479,123 @@ mod tests {
             validate_catalog(&mut bad_index, &base),
             Err(PluginStoreError::InvalidCatalog)
         ));
+    }
+
+    #[test]
+    fn validates_hexgate_vfs_manifest_url_and_allows_manifest_only_entries() {
+        let base =
+            Url::parse("https://raw.githubusercontent.com/dysobo/lux-plugins/main/index.json")
+                .expect("base url");
+        let payload = serde_json::json!({
+            "formatVersion": 1,
+            "plugins": [
+                {
+                    "id": "org.hexgate.hdhaven",
+                    "name": "栖影 HDHaven",
+                    "type": "vfs_source",
+                    "category": "SOURCE",
+                    "version": "0.3.4",
+                    "aliases": ["hdhaven"],
+                    "compatibleEditions": ["lux-hexgate"],
+                    "manifestUrl": "hexgate/hdhaven/manifest.json"
+                }
+            ]
+        });
+        let index = parse_catalog_bytes(payload.to_string().as_bytes(), &base)
+            .expect("manifest-only VFS entry should validate");
+        assert_eq!(index.plugins.len(), 1);
+        assert!(index.plugins[0].is_hexgate_vfs());
+        assert_eq!(
+            index.plugins[0].manifest_url.as_deref(),
+            Some(
+                "https://raw.githubusercontent.com/dysobo/lux-plugins/main/hexgate/hdhaven/manifest.json"
+            )
+        );
+        assert!(index.plugins[0].packages.is_empty());
+
+        let bad_manifest = serde_json::json!({
+            "formatVersion": 1,
+            "plugins": [
+                {
+                    "id": "org.hexgate.hdhaven",
+                    "name": "栖影 HDHaven",
+                    "type": "vfs_source",
+                    "category": "SOURCE",
+                    "version": "0.3.4",
+                    "manifestUrl": "http://insecure.example.com/manifest.json"
+                }
+            ]
+        });
+        assert!(matches!(
+            parse_catalog_bytes(bad_manifest.to_string().as_bytes(), &base),
+            Err(PluginStoreError::InvalidCatalog)
+        ));
+
+        let non_vfs_without_packages = serde_json::json!({
+            "formatVersion": 1,
+            "plugins": [
+                {
+                    "id": "org.lux.example",
+                    "name": "Example",
+                    "category": "UTILITY",
+                    "version": "1.0.0",
+                    "manifestUrl": "https://example.com/manifest.json"
+                }
+            ]
+        });
+        assert!(matches!(
+            parse_catalog_bytes(non_vfs_without_packages.to_string().as_bytes(), &base),
+            Err(PluginStoreError::InvalidCatalog)
+        ));
+    }
+
+    #[test]
+    fn parses_standalone_hexgate_registry_v1_catalogs() {
+        let base = Url::parse(
+            "https://raw.githubusercontent.com/dysobo/lux-plugins/main/hexgate/registry.json",
+        )
+        .expect("base url");
+        let payload = serde_json::json!({
+            "schema": "hexgate.registry.v1",
+            "name": "Dysobo Hexgate Registry",
+            "plugins": [
+                {
+                    "id": "hdhaven",
+                    "unified_id": "org.hexgate.hdhaven",
+                    "category": "source",
+                    "display_name": "栖影 HDHaven",
+                    "latest_version": "0.3.4",
+                    "version": "0.3.4",
+                    "description": "HDHaven 资源源",
+                    "manifest_url": "hdhaven/manifest.json"
+                },
+                {
+                    "id": "hdhive",
+                    "category": "source",
+                    "name": "影巢 HDHive",
+                    "version": "0.4.3",
+                    "description": "HDHive 资源源",
+                    "manifestUrl": "https://raw.githubusercontent.com/dysobo/lux-plugins/main/hexgate/hdhive/manifest.json"
+                }
+            ]
+        });
+        let index = parse_catalog_bytes(payload.to_string().as_bytes(), &base)
+            .expect("hexgate.registry.v1 should parse");
+        assert_eq!(index.plugins.len(), 2);
+        assert_eq!(index.plugins[0].id, "org.hexgate.hdhaven");
+        assert_eq!(index.plugins[0].aliases, vec!["hdhaven"]);
+        assert_eq!(index.plugins[0].category, "SOURCE");
+        assert_eq!(index.plugins[0].plugin_type, "vfs_source");
+        assert_eq!(index.plugins[0].version, "0.3.4");
+        assert_eq!(
+            index.plugins[0].manifest_url.as_deref(),
+            Some(
+                "https://raw.githubusercontent.com/dysobo/lux-plugins/main/hexgate/hdhaven/manifest.json"
+            )
+        );
+        assert_eq!(index.plugins[1].id, "org.hexgate.hdhive");
+        assert_eq!(index.plugins[1].aliases, vec!["hdhive"]);
+        assert_eq!(index.plugins[1].compatible_editions, vec!["lux-hexgate"]);
+        assert!(index.plugins.iter().all(PluginStoreEntry::is_hexgate_vfs));
     }
 }

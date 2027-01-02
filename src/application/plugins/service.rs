@@ -227,18 +227,14 @@ impl PluginService {
         }
 
         let store_index = self.store_index().await;
-        let store_entry = store_index
-            .plugins
-            .iter()
-            .filter(|entry| !entry.is_hexgate_vfs())
-            .find(|entry| {
-                entry.id == canonical_id
-                    || entry.id == requested_id
-                    || entry
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.eq_ignore_ascii_case(requested_id))
-            });
+        let store_entry = store_index.plugins.iter().find(|entry| {
+            entry.id == canonical_id
+                || entry.id == requested_id
+                || entry
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(requested_id))
+        });
         let Some(remote_url) = store_entry.and_then(|entry| entry.icon_url.clone()) else {
             return Ok(None);
         };
