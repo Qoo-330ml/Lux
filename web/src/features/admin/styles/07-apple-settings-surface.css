@@ -698,11 +698,12 @@ html[data-lux-theme="light"] .lux-bento-icon-tile.is-recent {
   flex: 0 0 auto;
   display: grid;
   place-items: center;
-  width: 46px;
-  height: 68px;
-  border-radius: 8px;
+  width: 66px;
+  height: 98px;
+  border-radius: 10px;
   background: var(--lux-bg-pill);
   color: var(--lux-subtle);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
   overflow: hidden;
 }
 
@@ -714,12 +715,12 @@ html[data-lux-theme="light"] .lux-bento-icon-tile.is-recent {
 
 .lux-now-playing-thumb-dot {
   position: absolute;
-  right: 4px;
-  bottom: 4px;
+  right: 5px;
+  bottom: 5px;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 999px;
   background: rgba(48, 209, 88, 0.92);
   color: #fff;
@@ -856,12 +857,13 @@ html[data-lux-theme="light"] .lux-status-pill.is-paused {
 .lux-now-playing-progress-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   margin-top: 2px;
 }
 
 .lux-now-playing-progress-row .lux-now-playing-progress {
   flex: 1 1 auto;
+  min-width: 48px;
   margin-top: 0;
   height: 5px;
   border-radius: 999px;
@@ -880,14 +882,21 @@ html[data-lux-theme="light"] .lux-status-pill.is-paused {
 .lux-now-playing-time {
   flex: 0 0 auto;
   color: var(--lux-subtle);
-  font-size: 0.74rem;
+  font-size: 0.73rem;
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
   white-space: nowrap;
 }
 
-.lux-now-playing-time strong {
+.lux-now-playing-percent {
+  flex: 0 0 auto;
+  min-width: 28px;
+  text-align: right;
   color: var(--lux-text);
+  font-size: 0.74rem;
   font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* ==================== Activity Inset Grouped Rows ==================== */
@@ -980,10 +989,24 @@ html[data-lux-theme="light"] .lux-status-pill.is-paused {
     max-width: none;
   }
 
+  .lux-now-playing-row {
+    gap: 14px;
+    padding: 14px 16px;
+  }
+
+  .lux-now-playing-thumb {
+    width: 58px;
+    height: 86px;
+    border-radius: 9px;
+  }
+
   .lux-now-playing-progress-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
+    gap: 8px;
+  }
+
+  .lux-now-playing-time,
+  .lux-now-playing-percent {
+    font-size: 0.7rem;
   }
 
   .lux-admin-activity-row.lux-inset-row {

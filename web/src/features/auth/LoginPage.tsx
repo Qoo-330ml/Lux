@@ -227,11 +227,13 @@ export function LoginPage() {
         </details>
       ) : null}
 
-      {/* 右侧登录交互面板 */}
+      {/* 右侧 / 居中液态毛玻璃登录浮卡 */}
       <section className="lux-auth-panel">
         <div className="lux-auth-card lux-auth-card-animated">
           <div className="lux-auth-header">
-            <span className="lux-auth-eyebrow">欢迎探索 · WELCOME BACK</span>
+            <div className="lux-auth-card-mark" aria-hidden="true">
+              <img src="/logo-white.svg" alt="" width="26" height="26" />
+            </div>
             <h1 className="lux-auth-title">登录媒体中心</h1>
             <p className="lux-auth-desc">连接至您的私有 Lux 媒体服务器</p>
           </div>

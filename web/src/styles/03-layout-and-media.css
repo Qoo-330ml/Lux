@@ -20,21 +20,27 @@
 
 .lux-mobile-tabbar-wrap { display: none; position: fixed; z-index: 36; right: max(14px, env(safe-area-inset-right)); bottom: max(14px, env(safe-area-inset-bottom)); left: max(14px, env(safe-area-inset-left)); align-items: center; gap: 10px; pointer-events: none; }
 
-.lux-mobile-tabbar-pill { pointer-events: auto; flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 5px 6px; border: 1px solid var(--lux-glass-border); border-radius: 999px; background: var(--lux-glass-surface-strong); box-shadow: 0 12px 34px rgba(0, 0, 0, .28); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
+.lux-mobile-tabbar-wrap::before { content: ""; position: fixed; z-index: -1; right: 0; bottom: 0; left: 0; height: calc(104px + env(safe-area-inset-bottom)); pointer-events: none; background: linear-gradient(to top, var(--lux-dock-fade-bg, var(--lux-bg)) 0%, color-mix(in srgb, var(--lux-dock-fade-bg, var(--lux-bg)) 82%, transparent) 38%, color-mix(in srgb, var(--lux-dock-fade-bg, var(--lux-bg)) 28%, transparent) 72%, transparent 100%); }
+
+.lux-app.is-account-route .lux-mobile-tabbar-wrap { --lux-dock-fade-bg: var(--lux-canvas-grouped); }
+
+.lux-mobile-tabbar-pill { pointer-events: auto; flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); height: 54px; padding: 0 8px; border: 0; border-radius: 999px; background: var(--lux-glass-surface-strong); box-shadow: 0 16px 40px rgba(0, 0, 0, .56), 0 4px 12px rgba(0, 0, 0, .34); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); }
 
 .lux-mobile-tabbar-pill.is-four-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
-.lux-mobile-tab { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 46px; padding: 4px 2px; border-radius: 999px; color: var(--lux-muted); font-size: .64rem; font-weight: 550; transition: color .16s ease, background .16s ease, transform .14s var(--lux-ease); }
+.lux-mobile-tab { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 54px; padding: 0 2px; border-radius: 999px; background: transparent; color: var(--lux-muted); opacity: .64; font-size: .62rem; font-weight: 500; letter-spacing: .01em; transition: color .2s ease, opacity .2s ease, transform .14s var(--lux-ease); }
 
-.lux-mobile-tab:active { transform: scale(.93); }
+.lux-mobile-tab:active { transform: scale(.9); }
 
-.lux-mobile-tab.is-active { color: var(--lux-text); background: color-mix(in srgb, var(--lux-text) 11%, transparent); font-weight: 650; }
+.lux-mobile-tab.is-active { color: var(--lux-text); opacity: 1; background: transparent; font-weight: 600; }
 
-.lux-mobile-search-orb { pointer-events: auto; flex: 0 0 auto; display: grid; place-items: center; width: 56px; height: 56px; border: 1px solid var(--lux-glass-border); border-radius: 50%; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: 0 12px 34px rgba(0, 0, 0, .28); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); transition: color .16s ease, transform .14s var(--lux-ease), border-color .16s ease; }
+.lux-mobile-tab.is-active svg { stroke-width: 2.15; }
 
-.lux-mobile-search-orb:active { transform: scale(.92); }
+.lux-mobile-search-orb { pointer-events: auto; flex: 0 0 auto; display: grid; place-items: center; width: 54px; height: 54px; border: 0; border-radius: 50%; color: var(--lux-text); background: var(--lux-glass-surface-strong); box-shadow: 0 16px 40px rgba(0, 0, 0, .56), 0 4px 12px rgba(0, 0, 0, .34); backdrop-filter: blur(28px) saturate(190%); -webkit-backdrop-filter: blur(28px) saturate(190%); transition: color .18s ease, transform .14s var(--lux-ease); }
 
-.lux-mobile-search-orb.is-active { border-color: color-mix(in srgb, var(--lux-accent) 48%, var(--lux-glass-border)); color: var(--lux-accent); }
+.lux-mobile-search-orb:active { transform: scale(.9); }
+
+.lux-mobile-search-orb.is-active { color: var(--lux-accent); }
 
 .lux-main { min-height: 100vh; min-height: 100dvh; }
 

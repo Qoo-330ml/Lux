@@ -9,6 +9,8 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AdminLayout } from "../src/features/admin/AdminLayout";
 import { ShellContext } from "../src/components/layout/shell-context";
+import { queryKeys } from "../src/lib/api/query-keys";
+import type { PluginUiMountView } from "../src/lib/api/types";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -18,10 +20,14 @@ vi.mock("../src/features/hex/HexAdminEventsBridge", () => ({ HexAdminEventsBridg
 let container: HTMLDivElement;
 let root: Root;
 
-function render(path: string, hasUnifiedSidebar = false) {
+function render(path: string, hasUnifiedSidebar = false, pluginMounts?: PluginUiMountView[]) {
+  const queryClient = new QueryClient();
+  if (pluginMounts) {
+    queryClient.setQueryData(queryKeys.adminPluginUiMounts, { mounts: pluginMounts });
+  }
   act(() => {
     root.render(
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={queryClient}>
         <ShellContext.Provider value={{ hasUnifiedSidebar }}>
           <MemoryRouter key={path} initialEntries={[path]}>
             <Routes>
@@ -75,6 +81,30 @@ describe("admin mobile navigation", () => {
   it("highlights more when a secondary page is active", () => {
     render("/admin/users");
     expect(container.querySelector(".lux-admin-tab-more")?.classList.contains("is-active")).toBe(true);
+  });
+
+  it("renders built-in items in a two-column pill grid and separates plugin extensions", () => {
+    render("/admin/plugins", false, [
+      {
+        pluginId: "p115-pool",
+        mountId: "pool",
+        placement: "admin_nav",
+        label: "115 虚空库",
+        icon: "layers",
+        entryUrl: "/plugins/p115-pool/pool",
+        height: "auto",
+      },
+    ]);
+
+    const more = container.querySelector<HTMLButtonElement>("button.lux-admin-tab-more")!;
+    act(() => more.click());
+
+    const sheet = container.querySelector<HTMLElement>(".lux-admin-more-sheet")!;
+    expect(sheet.querySelector(".lux-admin-more-count")?.textContent).toBe("9 项");
+    expect(sheet.querySelectorAll(".lux-admin-more-grid").length).toBe(2);
+    expect(sheet.querySelector(".lux-admin-more-subhead")?.textContent).toBe("插件扩展");
+    expect(sheet.querySelector('a[href="/admin/plugins"]')?.classList.contains("is-active")).toBe(true);
+    expect(sheet.querySelector(".lux-admin-more-plugins a")?.textContent).toBe("115 虚空库");
   });
 
   it("exposes dialog semantics, traps focus, and dismisses the mobile more sheet on Escape restoring focus", () => {

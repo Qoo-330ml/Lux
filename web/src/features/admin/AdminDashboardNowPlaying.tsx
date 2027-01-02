@@ -70,13 +70,17 @@ function NowPlayingRow({ session }: { session: AdminPlaybackSession }) {
   return (
     <article className="lux-inset-row lux-now-playing-row">
       <div className="lux-now-playing-thumb">
-        {posterUrl ? <img src={posterUrl} alt={`${cardTitle} 海报`} /> : <span aria-hidden="true"><Monitor size={20} /></span>}
+        {posterUrl ? (
+          <img src={posterUrl} alt={`${cardTitle} 海报`} width={66} height={98} loading="lazy" decoding="async" />
+        ) : (
+          <span aria-hidden="true"><Monitor size={22} /></span>
+        )}
         <span
           className={`lux-now-playing-thumb-dot${session.isPaused ? " is-paused" : ""}`}
           title={session.isPaused ? "已暂停" : "正在播放"}
           aria-label={session.isPaused ? "已暂停" : "正在播放"}
         >
-          {session.isPaused ? <Pause size={9} /> : <Play size={9} fill="currentColor" />}
+          {session.isPaused ? <Pause size={10} /> : <Play size={10} fill="currentColor" />}
         </span>
       </div>
 
@@ -124,6 +128,9 @@ function NowPlayingRow({ session }: { session: AdminPlaybackSession }) {
         </div>
 
         <div className="lux-now-playing-progress-row">
+          <span className="lux-now-playing-time">
+            {formatDuration(session.positionTicks)} / {formatDuration(duration)}
+          </span>
           <div
             className="lux-now-playing-progress"
             aria-label={`已播放 ${percent}%`}
@@ -134,9 +141,7 @@ function NowPlayingRow({ session }: { session: AdminPlaybackSession }) {
           >
             <span style={{ "--lux-progress": `${percent}%` } as CSSProperties} />
           </div>
-          <span className="lux-now-playing-time">
-            {formatDuration(session.positionTicks)} / {formatDuration(duration)} · <strong>{percent}%</strong>
-          </span>
+          <strong className="lux-now-playing-percent">{percent}%</strong>
         </div>
       </div>
     </article>

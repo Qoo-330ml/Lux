@@ -1,6 +1,5 @@
 import { ChevronLeft, ChevronRight } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { Button } from "@/components/ui/button"
 import {
   formatEpisodeRangeLabel,
   formatScheduleDayParts,
@@ -9,7 +8,12 @@ import {
   pad2,
   type CalendarDayCell,
 } from "./scheduleUtils"
-import { WEEKDAY_HEADERS } from "./scheduleViewUtils"
+import {
+  summarizeGroupStatus,
+  toneDotClass,
+  WEEKDAY_HEADERS,
+  WEEKDAY_SHORT,
+} from "./scheduleViewUtils"
 import { ScheduleShowCard } from "./ScheduleShowCard"
 import ScheduleReschedulesCard from "./ScheduleReschedulesCard"
 import type { ScheduleEntry } from "./types"
@@ -40,56 +44,62 @@ export function ScheduleMonthView({
   onOpenSubscription,
 }: ScheduleMonthViewProps) {
   const selectedDayItems = itemsByDate.get(selectedDate) || []
+  const selectedShowGroups = groupDayEntriesByShow(selectedDayItems)
   const selectedHeading = formatScheduleDayParts(selectedDate, todayStr)
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_324px] gap-4 items-start">
-      <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-[var(--hg-shadow-card)]">
+    <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_340px] gap-5 items-start">
+      {/* Gridline-Free Borderless Calendar Card */}
+      <div className="rounded-[20px] bg-card p-3.5 sm:p-4">
         {/* Month Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 px-3.5 py-2.5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-1.5">
-            <Button
-              size="icon-sm"
-              variant="outline"
+            <button
+              type="button"
               onClick={() => onShiftMonth(-1)}
               aria-label="上一月"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-secondary/70 text-muted-foreground transition-all duration-150 hover:bg-secondary hover:text-foreground active:scale-95 cursor-pointer"
             >
               <ChevronLeft className="h-4 w-4" />
-            </Button>
-            <span className="min-w-[100px] text-center text-[13.5px] font-semibold text-foreground tabular-nums">
+            </button>
+            <span className="min-w-[96px] text-center text-[14px] font-bold tracking-[-0.015em] text-foreground tabular-nums">
               {calYear} 年 {calMonth} 月
             </span>
-            <Button
-              size="icon-sm"
-              variant="outline"
+            <button
+              type="button"
               onClick={() => onShiftMonth(1)}
               aria-label="下一月"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-secondary/70 text-muted-foreground transition-all duration-150 hover:bg-secondary hover:text-foreground active:scale-95 cursor-pointer"
             >
               <ChevronRight className="h-4 w-4" />
-            </Button>
+            </button>
           </div>
-          <Button size="xs" variant="outline" onClick={onJumpToToday}>
+          <button
+            type="button"
+            onClick={onJumpToToday}
+            className="inline-flex h-7 items-center rounded-full bg-secondary/70 px-3 text-[11.5px] font-medium text-foreground transition-colors hover:bg-secondary cursor-pointer"
+          >
             回到今天
-          </Button>
+          </button>
         </div>
 
         {/* Weekday Header */}
-        <div className="grid grid-cols-7 border-b border-border/75 text-center text-[11px] font-medium text-muted-foreground">
-          {WEEKDAY_HEADERS.map(w => (
-            <div key={w} className="py-1.5">
-              {w}
+        <div className="mb-1.5 grid grid-cols-7 text-center text-[11px] font-medium text-muted-foreground">
+          {WEEKDAY_HEADERS.map((w, idx) => (
+            <div key={w} className="py-1">
+              <span className="sm:hidden">{WEEKDAY_SHORT[idx]}</span>
+              <span className="hidden sm:inline">{w}</span>
             </div>
           ))}
         </div>
 
-        {/* Hairline Day Grid */}
-        <div className="grid grid-cols-7">
-          {calendarCells.map((cell, idx) => {
+        {/* Clean Gridline-Free Day Matrix */}
+        <div className="grid grid-cols-7 gap-1">
+          {calendarCells.map(cell => {
             const dayItems = itemsByDate.get(cell.dateStr) || []
             const dayShows = groupDayEntriesByShow(dayItems)
             const isToday = cell.dateStr === todayStr
             const isSelected = cell.dateStr === selectedDate
-            const isRightEdge = (idx + 1) % 7 === 0
 
             return (
               <button
@@ -97,33 +107,36 @@ export function ScheduleMonthView({
                 type="button"
                 onClick={() => onSelectDate(cell.dateStr)}
                 className={cn(
-                  "flex min-h-[68px] sm:min-h-[90px] flex-col gap-1 border-b border-border/70 p-1 sm:p-1.5 text-left transition-colors cursor-pointer",
-                  !isRightEdge && "border-r border-border/70",
-                  !cell.inCurrentMonth && "bg-muted/20 opacity-40",
+                  "flex h-11 sm:h-auto sm:min-h-[84px] flex-col items-center justify-center sm:items-stretch sm:justify-start gap-1 rounded-[12px] p-1 sm:p-1.5 text-center sm:text-left transition-colors cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground",
+                  !cell.inCurrentMonth && "opacity-35",
                   isSelected
-                    ? "bg-primary/[0.08]"
-                    : "hover:bg-secondary/45",
+                    ? "bg-foreground text-background sm:bg-secondary/90 sm:text-foreground sm:ring-1 sm:ring-foreground/20"
+                    : "hover:bg-secondary/55",
                 )}
               >
-                <div className="flex flex-col items-center gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-1">
+                <div className="flex items-center justify-center sm:justify-between gap-1">
                   <span
                     className={cn(
-                      "inline-flex h-5.5 min-w-5.5 items-center justify-center rounded-full px-1 text-[11px] font-semibold tabular-nums",
-                      isToday
-                        ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)]"
-                        : "text-foreground",
+                      "inline-flex h-5.5 min-w-5.5 items-center justify-center rounded-full px-1 text-[13px] sm:text-[11.5px] font-semibold tabular-nums leading-none",
+                      isToday && !isSelected
+                        ? "text-info font-bold sm:bg-foreground sm:text-background"
+                        : isToday && isSelected
+                          ? "text-background sm:bg-foreground sm:text-background"
+                          : isSelected
+                            ? "text-background sm:text-foreground"
+                            : "text-foreground",
                     )}
                   >
                     {cell.day}
                   </span>
                   {dayItems.length > 0 && (
-                    <span className="text-[9.5px] leading-none text-muted-foreground tabular-nums sm:hidden">
+                    <span className="hidden sm:inline text-[10px] text-muted-foreground tabular-nums">
                       {dayItems.length}集
                     </span>
                   )}
                 </div>
 
-                {/* Desktop: aggregated show pills with accent stripe */}
+                {/* Desktop: clean borderless show rows */}
                 <div className="hidden sm:flex flex-col gap-1 overflow-hidden">
                   {dayShows.slice(0, 2).map(g => {
                     const head = g.items[0]
@@ -136,11 +149,11 @@ export function ScheduleMonthView({
                     return (
                       <div
                         key={g.subscriptionId}
-                        className="flex items-center gap-1 rounded-[5px] bg-secondary/75 px-1.5 py-0.5 text-[10.5px] text-foreground overflow-hidden"
+                        className="flex items-center gap-1 rounded-[6px] bg-secondary/75 px-1.5 py-0.5 text-[10.5px] text-foreground overflow-hidden"
                         title={`${head.title} ${formatEpisodeRangeLabel(g.items)}`}
                       >
                         <span
-                          className="h-2.5 w-[3px] shrink-0 rounded-full"
+                          className="h-2.5 w-[2.5px] shrink-0 rounded-full"
                           style={{ backgroundColor: getShowAccentColor(g.subscriptionId) }}
                         />
                         <span className="min-w-0 flex-1 truncate font-medium">
@@ -159,60 +172,69 @@ export function ScheduleMonthView({
                   )}
                 </div>
 
-                {/* Mobile: compact show dots */}
-                {dayShows.length > 0 && (
-                  <div className="mt-auto flex flex-wrap gap-1 pt-1 sm:hidden">
-                    {dayShows.slice(0, 4).map(g => (
+                {/* Mobile: restrained semantic dots */}
+                <span className="flex h-1 items-center justify-center gap-[2.5px] sm:hidden">
+                  {dayShows.slice(0, 3).map(g => {
+                    const summary = summarizeGroupStatus(g.items)
+                    return (
                       <span
                         key={g.subscriptionId}
-                        className="h-1.5 w-1.5 rounded-full"
-                        style={{ backgroundColor: getShowAccentColor(g.subscriptionId) }}
+                        className={cn(
+                          "h-1 w-1 rounded-full",
+                          isSelected
+                            ? "bg-current opacity-80"
+                            : toneDotClass(summary.tone),
+                        )}
                       />
-                    ))}
-                  </div>
-                )}
+                    )
+                  })}
+                </span>
               </button>
             )
           })}
         </div>
       </div>
 
-      {/* Right Sticky Inspector */}
-      <aside className="space-y-3 xl:sticky xl:top-4">
-        <div className="rounded-2xl border border-border bg-card/90 p-3.5 shadow-[var(--hg-shadow-card)] space-y-2.5">
-          <div className="flex items-baseline justify-between gap-2 border-b border-border/70 pb-2">
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-[14px] font-bold text-foreground">
+      {/* Right / Bottom Day Inspector */}
+      <aside className="space-y-4 xl:sticky xl:top-4">
+        <section className="space-y-2">
+          <div className="flex items-baseline justify-between gap-2 px-1">
+            <div className="flex items-center gap-2 min-w-0">
+              {selectedDate === todayStr && (
+                <span aria-hidden="true" className="h-[7px] w-[7px] shrink-0 rounded-full bg-info" />
+              )}
+              <span className="text-[15px] font-bold tracking-[-0.02em] text-foreground">
                 {selectedHeading.title}
               </span>
               {selectedHeading.subtitle && (
-                <span className="text-[11.5px] text-muted-foreground">
+                <span className="truncate text-[12.5px] font-medium text-muted-foreground">
                   {selectedHeading.subtitle}
                 </span>
               )}
             </div>
-            <span className="text-[11px] text-muted-foreground tabular-nums">
+            <span className="shrink-0 text-[12px] text-muted-foreground tabular-nums">
               {selectedDayItems.length > 0 ? `${selectedDayItems.length} 集` : "无更新"}
             </span>
           </div>
 
-          {selectedDayItems.length > 0 ? (
-            <div className="space-y-2">
-              {groupDayEntriesByShow(selectedDayItems).map(g => (
+          {selectedShowGroups.length > 0 ? (
+            <div className="overflow-hidden rounded-[18px] bg-card">
+              {selectedShowGroups.map((g, idx) => (
                 <ScheduleShowCard
                   key={`${g.subscriptionId}-${selectedDate}`}
                   entries={g.items}
                   highlightToday={selectedDate === todayStr}
+                  showDivider={idx > 0}
                   onOpenSubscription={onOpenSubscription}
                 />
               ))}
             </div>
           ) : (
-            <p className="py-6 text-center text-xs text-muted-foreground">
-              点击左侧带标记的日期查看当日更新
-            </p>
+            <div className="rounded-[18px] bg-card px-4 py-8 text-center text-xs text-muted-foreground">
+              点击带标记的日期查看当日更新
+            </div>
           )}
-        </div>
+        </section>
 
         <ScheduleReschedulesCard variant="compact" onOpenSubscription={onOpenSubscription} />
       </aside>

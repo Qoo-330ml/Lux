@@ -268,7 +268,7 @@ export default function SchedulePanel({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
             <button
               type="button"
               onClick={() => {
@@ -278,13 +278,13 @@ export default function SchedulePanel({
               aria-label="筛选排期剧名"
               title="筛选剧名"
               className={cn(
-                "inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
+                "inline-flex h-8 w-8 items-center justify-center rounded-full transition-all duration-150 active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground",
                 searchOpen || searchQuery
                   ? "bg-foreground text-background"
-                  : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground",
+                  : "bg-transparent text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
               )}
             >
-              <Search className="h-3.5 w-3.5" />
+              <Search className="h-4 w-4" />
             </button>
 
             <div ref={filterMenuRef} className="relative">
@@ -295,22 +295,22 @@ export default function SchedulePanel({
                 aria-expanded={filterOpen}
                 title="筛选条件"
                 className={cn(
-                  "relative inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
+                  "relative inline-flex h-8 w-8 items-center justify-center rounded-full transition-all duration-150 active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground",
                   filterOpen || activeFilterCount > 0
                     ? "bg-foreground text-background"
-                    : "bg-secondary/75 text-muted-foreground hover:bg-secondary hover:text-foreground",
+                    : "bg-transparent text-muted-foreground hover:bg-secondary/70 hover:text-foreground",
                 )}
               >
-                <ListFilter className="h-3.5 w-3.5" />
+                <ListFilter className="h-4 w-4" />
                 {activeFilterCount > 0 && !filterOpen && (
-                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-info" />
                 )}
               </button>
 
               {filterOpen && (
                 <div
                   role="menu"
-                  className="hg-glass absolute right-0 top-10 z-40 w-44 origin-top-right rounded-2xl border border-border/80 p-1.5 shadow-[var(--hg-shadow-elevated)] space-y-0.5"
+                  className="hg-glass absolute right-0 top-10 z-40 w-44 origin-top-right rounded-2xl border-0 p-1.5 shadow-[var(--hg-shadow-elevated)] space-y-0.5"
                 >
                   <button
                     type="button"
@@ -319,11 +319,11 @@ export default function SchedulePanel({
                     onClick={() => setOnlyPending(v => !v)}
                     className={cn(
                       "flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12.5px] transition-colors cursor-pointer",
-                      onlyPending ? "bg-primary/12 font-semibold text-foreground" : "text-foreground/85 hover:bg-secondary/70",
+                      onlyPending ? "bg-secondary font-semibold text-foreground" : "text-foreground/85 hover:bg-secondary/70",
                     )}
                   >
                     <span>仅看未入库</span>
-                    {onlyPending && <Check className="h-3.5 w-3.5 text-primary" />}
+                    {onlyPending && <Check className="h-3.5 w-3.5 text-foreground" />}
                   </button>
                   <button
                     type="button"
@@ -332,11 +332,11 @@ export default function SchedulePanel({
                     onClick={() => setOnlyActiveSubs(v => !v)}
                     className={cn(
                       "flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-[12.5px] transition-colors cursor-pointer",
-                      onlyActiveSubs ? "bg-primary/12 font-semibold text-foreground" : "text-foreground/85 hover:bg-secondary/70",
+                      onlyActiveSubs ? "bg-secondary font-semibold text-foreground" : "text-foreground/85 hover:bg-secondary/70",
                     )}
                   >
                     <span>仅看追更中</span>
-                    {onlyActiveSubs && <Check className="h-3.5 w-3.5 text-primary" />}
+                    {onlyActiveSubs && <Check className="h-3.5 w-3.5 text-foreground" />}
                   </button>
                 </div>
               )}
@@ -348,9 +348,9 @@ export default function SchedulePanel({
               onClick={() => void handleSyncMetadata()}
               title="从 TMDB 拉取最新分集播出日期"
               aria-label="同步 TMDB 播出排期"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-secondary/75 px-2.5 sm:px-3 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-transparent px-2 sm:px-2.5 text-[12px] font-medium text-muted-foreground transition-all duration-150 hover:bg-secondary/70 hover:text-foreground active:scale-95 disabled:opacity-50 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
+              <RefreshCw className={cn("h-4 w-4 sm:h-3.5 sm:w-3.5", syncing && "animate-spin")} />
               <span className="hidden sm:inline">{syncing ? "同步中" : "同步排期"}</span>
             </button>
           </div>
@@ -358,14 +358,14 @@ export default function SchedulePanel({
 
         {searchOpen && (
           <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-muted-foreground" />
+            <Search className="pointer-events-none absolute left-3.5 h-3.5 w-3.5 text-muted-foreground" />
             <input
               ref={searchInputRef}
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder="搜索排期中的剧名或分集..."
-              className="h-9 w-full rounded-full border border-border/70 bg-secondary/55 pl-9 pr-9 text-[13px] text-foreground placeholder:text-muted-foreground/80 outline-none transition-colors focus:border-primary/45 focus:bg-card"
+              className="h-9 w-full rounded-full border-0 bg-secondary/75 pl-9 pr-9 text-[13px] text-foreground placeholder:text-muted-foreground/75 outline-none transition-colors focus:bg-card focus:ring-2 focus:ring-foreground/15"
             />
             <button
               type="button"
@@ -383,7 +383,7 @@ export default function SchedulePanel({
       </div>
 
       {loading ? (
-        <div className="rounded-2xl border border-border bg-card p-10 text-center text-xs text-muted-foreground">
+        <div className="rounded-[18px] bg-card p-10 text-center text-xs text-muted-foreground">
           正在加载订阅更新排期...
         </div>
       ) : viewMode === "agenda" ? (

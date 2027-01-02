@@ -37,13 +37,21 @@ test("the fixed header stays transparent at top and frosts on scroll without a f
   assert.match(scrolledHeader, /-webkit-backdrop-filter:\s*blur\(26px\)/);
 });
 
-test("mobile navigation floats as a liquid-glass bottom tab bar within safe-area insets", () => {
+test("mobile navigation floats as a borderless liquid-glass bottom tab bar with a fade veil within safe-area insets", () => {
   const tabbarWrap = rule(".lux-mobile-tabbar-wrap");
+  const tabbarVeil = rule(".lux-mobile-tabbar-wrap::before");
   const tabbarPill = rule(".lux-mobile-tabbar-pill");
+  const activeTab = rule(".lux-mobile-tab.is-active");
+  const searchOrb = rule(".lux-mobile-search-orb");
 
   assert.match(tabbarWrap, /position:\s*fixed/);
   assert.match(tabbarWrap, /bottom:\s*max\([^)]*safe-area-inset-bottom/);
+  assert.match(tabbarVeil, /pointer-events:\s*none/);
+  assert.match(tabbarVeil, /linear-gradient\(/);
+  assert.match(tabbarPill, /border:\s*0/);
   assert.match(tabbarPill, /backdrop-filter:\s*blur\(/);
+  assert.match(activeTab, /background:\s*transparent/);
+  assert.match(searchOrb, /border:\s*0/);
 });
 
 test("mobile task activity popover stays inside the viewport and wraps its content", () => {

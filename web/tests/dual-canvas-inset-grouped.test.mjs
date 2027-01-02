@@ -47,12 +47,16 @@ test("admin and account headings share the editorial title font while preserving
 test("mobile admin tab bar and more sheet match the v3 liquid glass surface", () => {
   const mobileAdmin = mediaStyles("@media (max-width: 900px)");
   const tabbarRule = [...mobileAdmin.matchAll(/(?:^|\n)\s*\.lux-admin-tabbar\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  const tabbarVeilRule = [...mobileAdmin.matchAll(/(?:^|\n)\s*\.lux-admin-tabbar-veil\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  const tabActiveRule = [...mobileAdmin.matchAll(/(?:^|\n)\s*\.lux-admin-tab\.is-active\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
   const moreSheetRule = [...mobileAdmin.matchAll(/(?:^|\n)\s*\.lux-admin-more-sheet\s*\{([^}]*)\}/g)].map((m) => m[1]).join("\n");
 
-  assert.match(tabbarRule, /border:\s*1px\s+solid\s+var\(--lux-glass-border\)/);
+  assert.match(tabbarRule, /border:\s*0/);
   assert.match(tabbarRule, /border-radius:\s*var\(--lux-radius-pill\)/);
   assert.match(tabbarRule, /background:\s*var\(--lux-glass-surface-strong\)/);
   assert.match(tabbarRule, /backdrop-filter:\s*blur\(28px\)\s*saturate\(190%\)/);
+  assert.match(tabbarVeilRule, /pointer-events:\s*none/);
+  assert.match(tabActiveRule, /background:\s*transparent/);
   assert.match(moreSheetRule, /background:\s*var\(--lux-glass-surface-strong\)/);
   assert.match(moreSheetRule, /backdrop-filter:\s*blur\(28px\)\s*saturate\(180%\)/);
 });

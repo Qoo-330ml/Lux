@@ -119,10 +119,10 @@ export default function ScheduleReschedulesCard({
 
   if (variant === "compact") {
     return (
-      <div className="rounded-2xl border border-border bg-card/90 p-3.5 shadow-[var(--hg-shadow-card)] space-y-3">
+      <div className="rounded-[18px] bg-card p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <CalendarClock className="h-3.5 w-3.5 text-primary" />
+            <CalendarClock className="h-3.5 w-3.5 text-muted-foreground" />
             <h3 className="text-[12.5px] font-semibold text-foreground">排播与调度监控</h3>
           </div>
           <Button

@@ -15,12 +15,13 @@ import type { ScheduleEntry } from "./types"
 type ScheduleShowCardProps = {
   entries: ScheduleEntry[]
   highlightToday?: boolean
+  showDivider?: boolean
   onOpenSubscription: (subscriptionId: number) => void
 }
 
 export function ScheduleShowCard({
   entries,
-  highlightToday = false,
+  showDivider = false,
   onOpenSubscription,
 }: ScheduleShowCardProps) {
   const head = entries[0]
@@ -36,19 +37,23 @@ export function ScheduleShowCard({
     <button
       type="button"
       onClick={() => onOpenSubscription(head.subscription_id)}
-      className={cn(
-        "group flex w-full items-center gap-2.5 rounded-[13px] border p-2.5 pr-3 text-left transition-all duration-150 cursor-pointer",
-        highlightToday
-          ? "border-primary/30 bg-gradient-to-br from-primary/[0.07] via-card to-card shadow-[var(--hg-shadow-card)] hover:border-primary/55 hover:-translate-y-[1px]"
-          : "border-border/85 bg-card/90 shadow-[var(--hg-shadow-card)] hover:border-primary/35 hover:bg-card hover:-translate-y-[1px]",
-      )}
+      className="group relative flex w-full items-center gap-3 px-3.5 py-3 text-left transition-colors duration-150 hover:bg-secondary/45 active:bg-secondary/65 cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground"
     >
-      {/* Compact Poster */}
-      <div className="h-[58px] w-[40px] shrink-0 overflow-hidden rounded-[7px] bg-muted shadow-xs">
+      {showDivider && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute left-[68px] right-3.5 top-0 h-px bg-border/75"
+        />
+      )}
+
+      {/* Borderless Poster */}
+      <div className="h-[60px] w-[42px] shrink-0 overflow-hidden rounded-[8px] bg-secondary/70 shadow-[0_3px_10px_rgba(0,0,0,0.14)]">
         {head.poster_path ? (
           <img
             src={`${TMDB_THUMB_BASE}${head.poster_path}`}
             alt={head.title}
+            width={42}
+            height={60}
             loading="lazy"
             decoding="async"
             className="h-full w-full object-cover"
@@ -61,24 +66,24 @@ export function ScheduleShowCard({
       </div>
 
       {/* Title + Episode(s) */}
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="truncate text-[13.5px] font-semibold text-foreground group-hover:text-primary transition-colors">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex items-baseline gap-1.5 min-w-0">
+          <span className="truncate text-[14px] font-semibold tracking-[-0.015em] text-foreground transition-colors group-hover:text-foreground">
             {head.title}
           </span>
-          <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-primary tabular-nums">
+          <span className="shrink-0 font-mono text-[11.5px] font-semibold text-muted-foreground tabular-nums">
             {rangeCode}
           </span>
           {head.subscription_status === "paused" && (
-            <span className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground">
-              暂停
+            <span className="shrink-0 text-[10.5px] font-medium text-muted-foreground/80">
+              · 已暂停
             </span>
           )}
         </div>
 
         {multi ? (
-          <div className="flex flex-wrap items-center gap-1">
-            {entries.map(ep => {
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11.5px] text-muted-foreground tabular-nums">
+            {entries.map((ep, idx) => {
               const t = entryTone(ep.status)
               const epMeta = wantedStatusMeta(ep.status, ep.in_scope)
               const label =
@@ -91,16 +96,31 @@ export function ScheduleShowCard({
                 <span
                   key={ep.wanted_id}
                   title={`${formatEpisodeLabel(ep.kind, ep.season_number, ep.episode_number)}${ep.episode_name ? ` · ${ep.episode_name}` : ""} · ${epMeta.label}`}
-                  className="inline-flex h-5 items-center gap-1 rounded-[5px] bg-secondary/85 px-1.5 font-mono text-[10.5px] font-medium text-muted-foreground tabular-nums group-hover:bg-secondary"
+                  className={cn(
+                    "inline-flex items-center gap-1.5",
+                    t === "fulfilled" || t === "active" || t === "failed"
+                      ? toneTextClass(t)
+                      : "text-muted-foreground",
+                  )}
                 >
-                  <span className={cn("h-1.5 w-1.5 rounded-full", toneDotClass(t))} />
+                  {idx > 0 && (
+                    <span aria-hidden="true" className="text-muted-foreground/40">
+                      ·
+                    </span>
+                  )}
                   {label}
                 </span>
               )
             })}
+            {hasQualityWait && (
+              <span className="inline-flex items-center gap-0.5 font-sans text-[11px] text-sky-600 dark:text-sky-400">
+                <Clock className="h-3 w-3" />
+                等画质
+              </span>
+            )}
           </div>
         ) : (
-          <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground min-w-0">
+          <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground min-w-0">
             <span className="truncate" title={head.episode_name || undefined}>
               {head.episode_name
                 ? head.episode_name
@@ -109,7 +129,7 @@ export function ScheduleShowCard({
                   : `第 ${head.season_number} 季 · 第 ${head.episode_number} 集`}
             </span>
             {hasQualityWait && (
-              <span className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] text-sky-600 dark:text-sky-400">
+              <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-sky-600 dark:text-sky-400">
                 <Clock className="h-3 w-3" />
                 等画质
               </span>
@@ -119,10 +139,10 @@ export function ScheduleShowCard({
       </div>
 
       {/* Restrained Status Column */}
-      <div className="flex shrink-0 flex-col items-end gap-0.5">
+      <div className="flex shrink-0 flex-col items-end gap-0.5 pl-1">
         <span
           className={cn(
-            "inline-flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap tabular-nums",
+            "inline-flex items-center gap-1.5 text-[11.5px] font-medium whitespace-nowrap tabular-nums",
             toneTextClass(statusSummary.tone),
           )}
         >
@@ -161,36 +181,37 @@ export function ScheduleDaySection({
 
   return (
     <section className="space-y-2">
-      <div className="flex items-center gap-2.5 px-0.5">
-        <div className="flex items-baseline gap-1.5 shrink-0">
+      <div className="flex items-baseline justify-between gap-2 px-1">
+        <div className="flex items-center gap-2 min-w-0">
+          {isToday && (
+            <span aria-hidden="true" className="h-[7px] w-[7px] shrink-0 rounded-full bg-info" />
+          )}
           <span
             className={cn(
-              "text-[13.5px] font-bold tracking-tight",
-              isToday
-                ? "text-primary"
-                : muted
-                  ? "text-muted-foreground"
-                  : "text-foreground",
+              "text-[15px] font-bold tracking-[-0.02em]",
+              muted ? "text-muted-foreground" : "text-foreground",
             )}
           >
             {heading.title}
           </span>
           {heading.subtitle && (
-            <span className="text-[11.5px] text-muted-foreground">{heading.subtitle}</span>
+            <span className="truncate text-[12.5px] font-medium text-muted-foreground">
+              {heading.subtitle}
+            </span>
           )}
         </div>
-        <div className="h-px flex-1 bg-border/80" />
-        <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+        <span className="shrink-0 text-[12px] text-muted-foreground tabular-nums">
           {dayItems.length} 集{isToday ? "更新" : ""}
         </span>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-        {showGroups.map(g => (
+      <div className="overflow-hidden rounded-[18px] bg-card">
+        {showGroups.map((g, idx) => (
           <ScheduleShowCard
             key={`${g.subscriptionId}-${dateStr}`}
             entries={g.items}
             highlightToday={isToday}
+            showDivider={idx > 0}
             onOpenSubscription={onOpenSubscription}
           />
         ))}

@@ -382,8 +382,8 @@
   box-shadow: none;
 }
 
-/* Unify Hexgate SegmentedControl into Apple Settings pill track */
-:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] {
+/* Unify Hexgate SegmentedControl into Apple Settings pill track (except editorial underline variant) */
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"]:not([data-variant="underline"]) {
   border: 0;
   border-radius: 999px;
   padding: 3px;
@@ -391,25 +391,25 @@
   background-color: var(--lux-bg-pill, rgba(118, 118, 128, 0.24));
 }
 
-:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"]:not([data-variant="underline"]) > button {
   border-radius: 999px;
   min-height: 29px;
   padding-inline: 12px;
   color: var(--lux-muted);
 }
 
-:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button:hover:not([data-active="true"]) {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"]:not([data-variant="underline"]) > button:hover:not([data-active="true"]) {
   color: var(--lux-text);
   background-color: color-mix(in oklab, var(--lux-text) 6%, transparent);
 }
 
-:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button[data-active="true"] {
+:where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"]:not([data-variant="underline"]) > button[data-active="true"] {
   background-color: var(--lux-surface-raised, #2c2c2e);
   color: var(--lux-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
-html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"] > button[data-active="true"] {
+html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [data-ui-slot="slide-panel"]) [data-ui-slot="segmented-control"]:not([data-variant="underline"]) > button[data-active="true"] {
   background-color: #ffffff;
   color: var(--lux-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);

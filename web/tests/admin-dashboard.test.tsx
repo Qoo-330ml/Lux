@@ -182,6 +182,12 @@ describe("AdminDashboardPage", () => {
     expect(playbackRow?.querySelector(".lux-now-playing-title")?.textContent).toBe("九门");
     expect(playbackRow?.querySelector(".lux-now-playing-title")?.getAttribute("href")).toBe("/items/series-1");
     expect(playbackRow?.querySelector(".lux-now-playing-sub-inline")?.textContent).toBe("S01E09 · 爱情情节顶红");
+    const progressChildren = [...(playbackRow?.querySelector(".lux-now-playing-progress-row")?.children ?? [])];
+    expect(progressChildren.map((el) => el.className)).toEqual([
+      "lux-now-playing-time",
+      "lux-now-playing-progress",
+      "lux-now-playing-percent",
+    ]);
     expect(container.textContent).toContain("pdz");
     expect(container.textContent).toContain("iPhone");
     expect(container.textContent).toContain("VidHub v3.0.2");

@@ -5,34 +5,38 @@ import { baseRule, mediaStyles, stylesheet as allStyles } from "./style-source.m
 
 const stylesheet = allStyles;
 
-test("login split layout keeps one constant left/right ratio at every desktop width", () => {
-  const splitLayoutRule = stylesheet.match(/\.lux-auth-screen\.lux-auth-split-layout\s*\{([^}]*)\}/)?.[1] ?? "";
-  const visualShare = Number(splitLayoutRule.match(/--lux-auth-split-visual:\s*([\d.]+)%/)?.[1]);
-  const panelShare = Number(splitLayoutRule.match(/--lux-auth-split-panel:\s*([\d.]+)%/)?.[1]);
-
-  assert.ok(Number.isFinite(visualShare), "split layout must declare --lux-auth-split-visual");
-  assert.ok(Number.isFinite(panelShare), "split layout must declare --lux-auth-split-panel");
-  assert.equal(visualShare + panelShare, 100, "visual and panel shares must add up to 100%");
-  assert.ok(panelShare >= 30 && panelShare <= 45, `panel share ${panelShare}% must stay a moderate split`);
-
+test("login page floats a borderless liquid-glass card over a full-bleed cinema visual layer", () => {
   const visualRule = baseRule(".lux-auth-visual");
+  const visualVeilRule = baseRule(".lux-auth-visual::after");
   const panelRule = baseRule(".lux-auth-panel");
+  const cardRule = baseRule(".lux-auth-split-layout .lux-auth-card");
+  const inputRule = baseRule(".lux-auth-split-layout .lux-auth-field input");
+  const brandRule = baseRule(".lux-auth-brand-badge");
 
-  assert.match(visualRule, /flex:\s*0 0 var\(--lux-auth-split-visual/);
-  assert.match(visualRule, /width:\s*var\(--lux-auth-split-visual/);
-  assert.match(panelRule, /flex:\s*0 0 var\(--lux-auth-split-panel/);
-  assert.match(panelRule, /width:\s*var\(--lux-auth-split-panel/);
-  assert.doesNotMatch(panelRule, /width:\s*\d+px/, "panel must not keep a fixed pixel width");
+  assert.match(visualRule, /position:\s*fixed/);
+  assert.match(visualRule, /inset:\s*0/);
+  assert.match(visualRule, /width:\s*100%/);
+  assert.match(visualVeilRule, /pointer-events:\s*none/);
+  assert.match(panelRule, /width:\s*100%/);
+  assert.match(panelRule, /pointer-events:\s*none/);
+  assert.match(cardRule, /border:\s*0/);
+  assert.match(cardRule, /backdrop-filter:\s*blur\(/);
+  assert.match(cardRule, /pointer-events:\s*auto/);
+  assert.match(inputRule, /border:\s*0/);
+  assert.match(brandRule, /border:\s*0/);
+  assert.match(brandRule, /background:\s*transparent/);
 });
 
-test("login split layout collapses to one column on narrow viewports", () => {
+test("login keeps the full-bleed backdrop visible on narrow viewports and folds the brand mark into the card", () => {
   const mobileStyles = mediaStyles("(max-width: 1024px)");
 
-  assert.match(mobileStyles, /\.lux-auth-visual\s*\{\s*display:\s*none/);
+  assert.doesNotMatch(mobileStyles, /\.lux-auth-visual\s*\{\s*display:\s*none/);
+  assert.match(mobileStyles, /\.lux-auth-visual\s*\{\s*display:\s*flex/);
+  assert.match(mobileStyles, /\.lux-auth-brand-badge\s*\{\s*display:\s*none/);
   assert.match(mobileStyles, /\.lux-auth-panel\s*\{[^}]*width:\s*100%/);
 });
 
-test("login background art fills the left visual column edge to edge", () => {
+test("login background art fills the visual backdrop edge to edge", () => {
   const visualRule = baseRule(".lux-auth-visual");
 
   assert.match(visualRule, /min-height:\s*100dvh/);
@@ -62,25 +66,24 @@ test("login background art fills the left visual column edge to edge", () => {
   assert.doesNotMatch(stylesheet, /\.lux-auth-single-image-content/);
 });
 
-test("login poster waterfall keeps the requested scale, inset, and stagger", () => {
+test("login poster waterfall fills the full-bleed canvas edge to edge with 5 staggered borderless columns", () => {
   const waterfallRule = stylesheet.match(/\.lux-auth-poster-waterfall\s*\{([^}]*)\}/)?.[1] ?? "";
   const middleColumnRule = stylesheet.match(/\.lux-auth-poster-waterfall-column:nth-child\(2\)\s*\{([^}]*)\}/)?.[1] ?? "";
   const thirdColumnRule = stylesheet.match(/\.lux-auth-poster-waterfall-column:nth-child\(3\)\s*\{([^}]*)\}/)?.[1] ?? "";
   const fourthColumnRule = stylesheet.match(/\.lux-auth-poster-waterfall-column:nth-child\(4\)\s*\{([^}]*)\}/)?.[1] ?? "";
   const fifthColumnRule = stylesheet.match(/\.lux-auth-poster-waterfall-column:nth-child\(5\)\s*\{([^}]*)\}/)?.[1] ?? "";
 
-  assert.match(waterfallRule, /left:\s*20%/);
-  assert.match(waterfallRule, /right:\s*-4%/);
+  assert.match(waterfallRule, /inset:\s*-16%\s+-10%/);
   assert.match(waterfallRule, /grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*var\(--lux-auth-poster-column-width,\s*26%\)\)\)/);
   assert.match(waterfallRule, /column-gap:\s*14px/);
   assert.match(waterfallRule, /row-gap:\s*14px/);
-  assert.match(waterfallRule, /justify-content:\s*start/);
+  assert.match(waterfallRule, /justify-content:\s*center/);
   assert.match(waterfallRule, /transform:\s*rotate\(9deg\)/);
-  assert.match(waterfallRule, /transform-origin:\s*left center/);
   assert.match(stylesheet, /\.lux-auth-poster-waterfall-column\s*\{[^}]*align-items:\s*flex-end[^}]*gap:\s*14px/);
   assert.match(middleColumnRule, /margin-top:\s*-15%/);
   assert.match(thirdColumnRule, /margin-top:\s*-30%/);
   assert.match(fourthColumnRule, /margin-top:\s*-45%/);
   assert.match(fifthColumnRule, /margin-top:\s*-60%/);
   assert.match(stylesheet, /\.lux-auth-poster-waterfall img\s*\{[^}]*width:\s*100%/);
+  assert.match(stylesheet, /\.lux-auth-poster-waterfall img\s*\{[^}]*border:\s*0/);
 });

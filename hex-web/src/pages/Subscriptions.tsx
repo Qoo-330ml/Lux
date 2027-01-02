@@ -175,19 +175,20 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
             )}
           </div>
 
-          <div className="order-last w-full md:order-none md:ml-auto md:w-auto">
+          <div className="order-last w-full pt-0.5 md:order-none md:ml-auto md:w-auto md:pt-0">
             <SegmentedControl<WorkspaceTab>
+              variant="underline"
               value={activeTab}
               onChange={setActiveTab}
-              className="grid w-full grid-cols-2 md:inline-flex md:w-auto"
+              className="w-full md:w-auto md:border-b-0"
               options={[
                 {
                   value: "subs",
                   label: (
-                    <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-flex items-baseline gap-1.5">
                       追更列表
                       {ws.subscriptions.length > 0 && (
-                        <span className="rounded-full bg-primary/12 px-1.5 text-[10.5px] font-semibold text-primary tabular-nums">
+                        <span className="text-[11.5px] font-medium text-muted-foreground tabular-nums">
                           {ws.subscriptions.length}
                         </span>
                       )}
@@ -196,12 +197,7 @@ export default function SubscriptionsPage({ embedded = false, settingsAction }: 
                 },
                 {
                   value: "schedule",
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      <Calendar className="h-3.5 w-3.5" />
-                      更新日历
-                    </span>
-                  ),
+                  label: "更新日历",
                 },
               ]}
             />

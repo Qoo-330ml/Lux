@@ -227,6 +227,7 @@ export function AdminLayout() {
       </div>
       {!isDiscoverRoute ? (
         <>
+          <div className="lux-admin-tabbar-veil" aria-hidden="true" />
           <nav className="lux-admin-tabbar" aria-label="管理员导航（手机）">
             {primaryNav.map(({ to, label, icon: Icon, end }) => (
               <NavLink
@@ -236,7 +237,7 @@ export function AdminLayout() {
                 className={tabClass}
                 onPointerDown={() => preload(to)}
               >
-                <Icon size={21} strokeWidth={1.8} /><span>{label}</span>
+                <Icon size={19} strokeWidth={1.85} /><span>{label}</span>
               </NavLink>
             ))}
             <button
@@ -248,7 +249,7 @@ export function AdminLayout() {
               aria-haspopup="dialog"
               onClick={() => setMoreOpen((open) => !open)}
             >
-              <MoreHorizontal size={21} strokeWidth={1.8} /><span>更多</span>
+              <MoreHorizontal size={19} strokeWidth={1.85} /><span>更多</span>
             </button>
           </nav>
           {moreOpen ? (
@@ -264,19 +265,47 @@ export function AdminLayout() {
                 tabIndex={-1}
               >
                 <span className="lux-admin-more-grab" aria-hidden="true" />
-                <h2 id="lux-admin-more-sheet-title">更多管理</h2>
+                <div className="lux-admin-more-header">
+                  <h2 id="lux-admin-more-sheet-title">更多管理</h2>
+                  <span className="lux-admin-more-count">{resolvedSecondaryNav.length} 项</span>
+                </div>
                 <div className="lux-admin-more-grid">
-                  {resolvedSecondaryNav.map(({ to, label, icon: Icon }) => (
+                  {secondaryNav.map(({ to, label, icon: Icon }) => (
                     <NavLink
                       key={to}
                       to={to}
                       className={({ isActive }) => (isActive ? "lux-admin-more-item is-active" : "lux-admin-more-item")}
                       onPointerDown={() => preload(to)}
                     >
-                      <Icon size={22} strokeWidth={1.8} /><span>{label}</span>
+                      <span className="lux-admin-more-item-icon" aria-hidden="true">
+                        <Icon size={17} strokeWidth={1.85} />
+                      </span>
+                      <span className="lux-admin-more-item-label">{label}</span>
+                      <span className="lux-admin-more-item-dot" aria-hidden="true" />
                     </NavLink>
                   ))}
                 </div>
+                {dynamicAdminNav.length > 0 ? (
+                  <section className="lux-admin-more-plugins" aria-label="插件扩展">
+                    <h3 className="lux-admin-more-subhead">插件扩展</h3>
+                    <div className="lux-admin-more-grid">
+                      {dynamicAdminNav.map(({ to, label, icon: Icon }) => (
+                        <NavLink
+                          key={to}
+                          to={to}
+                          className={({ isActive }) => (isActive ? "lux-admin-more-item is-active" : "lux-admin-more-item")}
+                          onPointerDown={() => preload(to)}
+                        >
+                          <span className="lux-admin-more-item-icon" aria-hidden="true">
+                            <Icon size={17} strokeWidth={1.85} />
+                          </span>
+                          <span className="lux-admin-more-item-label">{label}</span>
+                          <span className="lux-admin-more-item-dot" aria-hidden="true" />
+                        </NavLink>
+                      ))}
+                    </div>
+                  </section>
+                ) : null}
               </div>
             </>
           ) : null}

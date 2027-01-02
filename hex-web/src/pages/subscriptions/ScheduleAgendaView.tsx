@@ -61,26 +61,25 @@ export function ScheduleAgendaView({
   const focusedHeading = focusedDate ? formatScheduleDayParts(focusedDate, todayStr) : null
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_296px] gap-4 items-start">
+    <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_296px] gap-5 items-start">
       {/* Left Feed */}
-      <div className="space-y-4.5 min-w-0">
+      <div className="space-y-5 min-w-0">
         {focusedDate && focusedHeading && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.08] px-3 py-2 text-xs text-primary">
-            <span className="min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-card px-3.5 py-2.5 text-xs text-foreground">
+            <span className="min-w-0 text-muted-foreground">
               正在查看{" "}
-              <strong>
+              <strong className="font-semibold text-foreground">
                 {focusedHeading.title} {focusedHeading.subtitle}
               </strong>
               （{agendaSourceCount} 集）
             </span>
-            <Button
-              size="xs"
-              variant="outline"
-              className="h-6 shrink-0 bg-background/80"
+            <button
+              type="button"
               onClick={onClearFocusDate}
+              className="shrink-0 rounded-full bg-secondary px-2.5 py-1 text-[11.5px] font-medium text-foreground transition-colors hover:bg-secondary/80 cursor-pointer"
             >
-              查看全部排期
-            </Button>
+              查看全部
+            </button>
           </div>
         )}
 
@@ -90,12 +89,12 @@ export function ScheduleAgendaView({
             title="暂无可展示的更新排期"
             description={
               totalItemsCount === 0
-                ? "当前订阅的分集暂未包含 TMDB 播出日期。可先新建剧集订阅，或点击右上角「同步 TMDB」更新分集日期。"
+                ? "当前订阅的分集暂未包含 TMDB 播出日期。可先新建剧集订阅，或点击右上角「同步排期」更新分集日期。"
                 : "当前筛选条件下没有匹配的分集，可清空搜索或调整筛选条件查看完整排期。"
             }
           />
         ) : agendaSourceCount === 0 ? (
-          <div className="rounded-2xl border border-border bg-card/80 px-4 py-10 text-center text-xs text-muted-foreground">
+          <div className="rounded-[18px] bg-card px-4 py-10 text-center text-xs text-muted-foreground">
             所选日期暂无更新排期
           </div>
         ) : (
@@ -137,24 +136,24 @@ export function ScheduleAgendaView({
 
             {/* Notice when no upcoming entries */}
             {!focusedDate && todayGroups.length === 0 && upcomingGroups.length === 0 && (
-              <div className="rounded-2xl border border-border bg-card/85 p-6 text-center text-xs text-muted-foreground">
+              <div className="rounded-[18px] bg-card p-6 text-center text-xs text-muted-foreground">
                 近期暂无待播新集（可在下方展开最近 30 天已播记录）
               </div>
             )}
 
             {/* Past 30 Days Collapsible */}
             {!focusedDate && pastGroups.length > 0 && (
-              <div className="space-y-3">
+              <div className="space-y-4">
                 <button
                   type="button"
                   onClick={onToggleShowPast}
-                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-border px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground cursor-pointer"
+                  className="flex w-full items-center justify-between gap-2 rounded-2xl bg-card/85 px-4 py-2.5 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                 >
                   <span>
                     近期已播（近 30 天 ·{" "}
                     {pastGroups.reduce((acc, g) => acc + g.items.length, 0)} 集）
                   </span>
-                  <span className="inline-flex items-center gap-1">
+                  <span className="inline-flex items-center gap-1 font-medium">
                     {showPast ? "收起" : "展开查看"}
                     {showPast ? (
                       <ChevronUp className="h-3.5 w-3.5" />
@@ -165,7 +164,7 @@ export function ScheduleAgendaView({
                 </button>
 
                 {showPast && (
-                  <div className="space-y-4">
+                  <div className="space-y-5">
                     {pastGroups.map(group => (
                       <ScheduleDaySection
                         key={group.date}
@@ -185,11 +184,11 @@ export function ScheduleAgendaView({
       </div>
 
       {/* Right Sticky Rail: Mini Calendar + Compact Schedule Ops */}
-      <aside className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-1 gap-3 xl:sticky xl:top-4">
+      <aside className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-1 gap-3.5 xl:sticky xl:top-4">
         {/* Mini Month Calendar */}
-        <div className="rounded-2xl border border-border bg-card/90 p-3.5 shadow-[var(--hg-shadow-card)]">
-          <div className="mb-2.5 flex items-center justify-between gap-2">
-            <span className="text-[13px] font-bold text-foreground tabular-nums">
+        <div className="rounded-[18px] bg-card p-3.5">
+          <div className="mb-2.5 flex items-center justify-between gap-2 px-1">
+            <span className="text-[13.5px] font-bold tracking-[-0.015em] text-foreground tabular-nums">
               {calYear} 年 {calMonth} 月
             </span>
             <div className="flex items-center gap-0.5">
@@ -222,7 +221,7 @@ export function ScheduleAgendaView({
             </div>
           </div>
 
-          <div className="mb-1 grid grid-cols-7 text-center text-[10px] font-medium text-muted-foreground">
+          <div className="mb-1 grid grid-cols-7 text-center text-[10.5px] font-medium text-muted-foreground">
             {WEEKDAY_SHORT.map(w => (
               <div key={w} className="py-0.5">
                 {w}
@@ -248,13 +247,13 @@ export function ScheduleAgendaView({
                       : cell.dateStr
                   }
                   className={cn(
-                    "flex h-8.5 flex-col items-center justify-center gap-0.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer",
+                    "flex h-9 flex-col items-center justify-center gap-0.5 rounded-[10px] text-[12px] font-medium transition-colors cursor-pointer",
                     !cell.inCurrentMonth && "opacity-35",
                     isFocused
-                      ? "bg-[var(--mdy-btn-primary)] text-[var(--mdy-btn-on-primary)] font-bold"
+                      ? "bg-foreground text-background font-semibold"
                       : isToday
-                        ? "bg-primary/12 text-primary font-bold"
-                        : "text-foreground hover:bg-secondary/80",
+                        ? "text-info font-bold hover:bg-secondary/75"
+                        : "text-foreground hover:bg-secondary/75",
                   )}
                 >
                   <span className="leading-none tabular-nums">{cell.day}</span>
@@ -276,13 +275,13 @@ export function ScheduleAgendaView({
             })}
           </div>
 
-          <div className="mt-2.5 flex items-center justify-between border-t border-border/70 pt-2 text-[11px] text-muted-foreground">
+          <div className="mt-2.5 flex items-center justify-between border-t border-border/65 px-1 pt-2 text-[11px] text-muted-foreground">
             <span>点击日期筛选当天</span>
             {focusedDate ? (
               <button
                 type="button"
                 onClick={onClearFocusDate}
-                className="font-medium text-primary hover:underline cursor-pointer"
+                className="font-medium text-foreground hover:underline cursor-pointer"
               >
                 清除
               </button>
