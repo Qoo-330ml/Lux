@@ -41,6 +41,7 @@ use crate::storage::{
 pub const BUILTIN_WEBHOOK_PROVIDER_ID: &str = "builtin.webhook";
 pub const WEBHOOK_PLUGIN_PROVIDER_ID: &str = "org.lux.webhook";
 pub const WECOM_APP_PROVIDER_ID: &str = "org.lux.notifier.wecom-app";
+pub const TELEGRAM_NOTIFIER_PROVIDER_ID: &str = "org.lux.notifier.telegram";
 
 pub const WEBHOOK_SECRET_FILE: &str = "lux_webhook_secrets.json";
 pub const WECOM_CALLBACK_SECRET_FILE: &str = "lux_wecom_callback_secrets.json";

@@ -1,4 +1,15 @@
 use super::*;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use std::io::Cursor;
+
+const MAX_INLINE_IMAGE_SOURCE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_INLINE_IMAGE_DIRECT_BYTES: usize = 450 * 1024;
+const MAX_INLINE_IMAGE_DIRECT_EDGE: u32 = 2_000;
+const MAX_INLINE_IMAGE_TELEGRAM_SUM_DIM: u32 = 10_000;
+const MAX_INLINE_IMAGE_ENCODED_BYTES: usize = 512 * 1024;
+const INLINE_IMAGE_RESIZE_EDGE: u32 = 1_280;
+const INLINE_IMAGE_FALLBACK_EDGE: u32 = 960;
 
 #[derive(Clone, Default)]
 pub(super) struct WebhookHttpClients {
@@ -584,12 +595,20 @@ impl WebhookService {
         }
         let config: Value = serde_json::from_str(provider_config_json)
             .map_err(|error| WebhookError::Serialization(error.to_string()))?;
+        let mut target = json!({
+            "url": destination_url,
+            "allowPrivateNetwork": allow_private_network,
+        });
+        if let Some(inline_image) = self
+            .resolve_inline_image_for_plugin(provider_plugin_id, &event)
+            .await
+            && let Some(target_object) = target.as_object_mut()
+        {
+            target_object.insert("inlineImage".to_owned(), inline_image);
+        }
         let request = NotificationSendRpcRequest {
             event,
-            target: json!({
-                "url": destination_url,
-                "allowPrivateNetwork": allow_private_network,
-            }),
+            target,
             config,
             secret: secret.cloned(),
         };
@@ -682,10 +701,227 @@ impl WebhookService {
         self.http_clients.client_for(target)
     }
 
+    /// Loads and encodes a bounded local artwork image into `target.inlineImage` for notification
+    /// plugins that support direct binary upload (currently Telegram) when the event has no
+    /// publicly reachable `imageUrl`.
+    ///
+    /// Security & compatibility boundaries:
+    /// - Never exposes `local_path` to plugins and requires zero filesystem permissions on plugins.
+    /// - Canonicalizes and enforces containment inside the configured library root or metadata
+    ///   root before reading.
+    /// - Runs all file IO and image decoding/resizing off Tokio core workers via `spawn_blocking`.
+    /// - Keeps encoded bytes ≤ 512 KiB so the base64 payload fits safely inside both stdio (1 MiB)
+    ///   and UDS HTTP (16 MiB) RPC framing.
+    pub(super) async fn resolve_inline_image_for_plugin(
+        &self,
+        provider_plugin_id: &str,
+        event: &Value,
+    ) -> Option<Value> {
+        if provider_plugin_id != TELEGRAM_NOTIFIER_PROVIDER_ID {
+            return None;
+        }
+        let data = event.get("data")?.as_object()?;
+        if data
+            .get("image")
+            .or_else(|| data.get("imageUrl"))
+            .and_then(Value::as_str)
+            .is_some_and(is_public_notification_url)
+        {
+            return None;
+        }
+
+        let internal_item_id = data
+            .get("itemId")
+            .and_then(Value::as_str)
+            .map(normalize_lux_item_id)
+            .filter(|value| !value.is_empty());
+        let mut resolved_series_id = data
+            .get("seriesId")
+            .and_then(Value::as_str)
+            .map(normalize_lux_item_id)
+            .filter(|value| !value.is_empty());
+        let mut resolved_item_type = data
+            .get("itemType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+
+        if let Some(item_id) = internal_item_id.as_deref()
+            && (resolved_series_id.is_none() || resolved_item_type.is_none())
+            && let Ok(Some((meta, _))) = self
+                .database
+                .find_media_item_metadata_with_active_state(item_id)
+                .await
+        {
+            if resolved_series_id.is_none() {
+                resolved_series_id = meta.series_item_id;
+            }
+            if resolved_item_type.is_none() && !meta.item_type.trim().is_empty() {
+                resolved_item_type = Some(meta.item_type);
+            }
+        }
+
+        let is_episode_or_season = resolved_item_type.as_deref().is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("EPISODE") || kind.eq_ignore_ascii_case("SEASON")
+        });
+        let artwork_item_id = if is_episode_or_season {
+            resolved_series_id.as_deref()?
+        } else {
+            resolved_series_id
+                .as_deref()
+                .or(internal_item_id.as_deref())?
+        };
+
+        let images_by_item = self
+            .database
+            .list_item_images_with_metadata_by_ids(&[artwork_item_id.to_owned()])
+            .await
+            .ok()?;
+        let rows = images_by_item.get(artwork_item_id)?;
+
+        const PRIORITY_GROUPS: &[&[&str]] =
+            &[&["FANART", "BACKDROP"], &["POSTER", "PRIMARY"], &["THUMB"]];
+        let mut prioritized = Vec::new();
+        for group in PRIORITY_GROUPS {
+            for (img, _, _, _, _) in rows {
+                if !img.local_path.trim().is_empty()
+                    && group
+                        .iter()
+                        .any(|kind| img.image_type.eq_ignore_ascii_case(kind))
+                {
+                    prioritized.push((img.image_type.clone(), img.image_index));
+                }
+            }
+        }
+        if prioritized.is_empty() {
+            return None;
+        }
+
+        let metadata_dir = crate::application::metadata_paths::metadata_root(&self.config_dir);
+        let canonical_metadata_root = fs::canonicalize(&metadata_dir).await.ok();
+        let mut canonical_roots = HashMap::<PathBuf, Option<PathBuf>>::new();
+
+        for (image_type, image_index) in prioritized {
+            let candidates = self
+                .database
+                .list_item_image_candidates(artwork_item_id, &image_type, image_index)
+                .await
+                .ok()?;
+            for candidate in candidates {
+                let candidate_path = PathBuf::from(&candidate.local_path);
+                let Ok(canonical_path) = fs::canonicalize(&candidate_path).await else {
+                    continue;
+                };
+                let root_path = PathBuf::from(&candidate.root_path);
+                let canonical_root = match canonical_roots.get(&root_path) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let resolved = fs::canonicalize(&root_path).await.ok();
+                        canonical_roots.insert(root_path, resolved.clone());
+                        resolved
+                    }
+                };
+                let in_media_root = canonical_root.as_ref().is_some_and(|root| {
+                    canonical_path.starts_with(root) && canonical_path != *root
+                });
+                let in_metadata_root = !in_media_root
+                    && canonical_metadata_root.as_ref().is_some_and(|root| {
+                        canonical_path.starts_with(root) && canonical_path != *root
+                    });
+                if !in_media_root && !in_metadata_root {
+                    continue;
+                }
+
+                let load_path = canonical_path.clone();
+                let prepared = tokio::task::spawn_blocking(move || {
+                    load_and_encode_inline_notification_image(&load_path)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some((mime_type, filename, encoded_bytes)) = prepared {
+                    return Some(json!({
+                        "mimeType": mime_type,
+                        "filename": filename,
+                        "dataBase64": BASE64_STANDARD.encode(encoded_bytes),
+                    }));
+                }
+            }
+        }
+
+        None
+    }
+
     #[cfg(test)]
     pub(super) fn cached_pinned_client_count(&self) -> usize {
         self.http_clients.pinned_len()
     }
+}
+
+fn load_and_encode_inline_notification_image(
+    canonical_path: &Path,
+) -> Option<(&'static str, &'static str, Vec<u8>)> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(canonical_path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_INLINE_IMAGE_SOURCE_BYTES
+    {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0).min(1_048_576));
+    let mut limited = file.take(MAX_INLINE_IMAGE_SOURCE_BYTES.saturating_add(1));
+    limited.read_to_end(&mut raw).ok()?;
+    if raw.is_empty() || (raw.len() as u64) > MAX_INLINE_IMAGE_SOURCE_BYTES {
+        return None;
+    }
+    encode_inline_notification_image(&raw)
+}
+
+fn encode_inline_notification_image(raw: &[u8]) -> Option<(&'static str, &'static str, Vec<u8>)> {
+    let format = image::guess_format(raw).ok()?;
+    let (direct_mime, direct_name) = match format {
+        ImageFormat::Jpeg => ("image/jpeg", "cover.jpg"),
+        ImageFormat::Png => ("image/png", "cover.png"),
+        ImageFormat::WebP => ("image/webp", "cover.webp"),
+        _ => return None,
+    };
+
+    if raw.len() <= MAX_INLINE_IMAGE_DIRECT_BYTES
+        && let Ok((width, height)) =
+            ImageReader::with_format(Cursor::new(raw), format).into_dimensions()
+        && width > 0
+        && height > 0
+        && width.max(height) <= MAX_INLINE_IMAGE_DIRECT_EDGE
+        && width.saturating_add(height) <= MAX_INLINE_IMAGE_TELEGRAM_SUM_DIM
+    {
+        return Some((direct_mime, direct_name, raw.to_vec()));
+    }
+
+    let decoded = ImageReader::with_format(Cursor::new(raw), format)
+        .decode()
+        .ok()?;
+    for (max_edge, quality) in [
+        (INLINE_IMAGE_RESIZE_EDGE, 82_u8),
+        (INLINE_IMAGE_FALLBACK_EDGE, 70_u8),
+    ] {
+        let resized = if decoded.width().max(decoded.height()) > max_edge {
+            decoded.resize(max_edge, max_edge, FilterType::Triangle)
+        } else {
+            decoded.clone()
+        };
+        let rgb = resized.into_rgb8();
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
+        if encoder.encode_image(&rgb).is_ok()
+            && !out.is_empty()
+            && out.len() <= MAX_INLINE_IMAGE_ENCODED_BYTES
+        {
+            return Some(("image/jpeg", "cover.jpg", out));
+        }
+    }
+    None
 }
 
 /// Converts a 128-bit decimal Emby item ID back to Lux's canonical UUID string; leaves UUIDs and
@@ -1141,6 +1377,163 @@ mod tests {
         let third = service.read_secrets().await?;
         assert!(!Arc::ptr_eq(&first, &third));
         assert_eq!(third.get("dest-1").map(String::as_str), Some("secret-v2"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_inline_image_loads_local_series_artwork_and_enforces_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let media_root = temp_dir.path().join("media");
+        let outside_dir = temp_dir.path().join("outside");
+        std::fs::create_dir_all(&media_root)?;
+        std::fs::create_dir_all(&outside_dir)?;
+
+        let database = crate::storage::Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        })
+        .await?;
+        let library_service = crate::application::libraries::LibraryService::new(database.clone());
+        let library = library_service
+            .create_library("Shows", crate::library::LibraryKind::Series, false)
+            .await?;
+        library_service
+            .add_root(
+                library.id.clone(),
+                media_root.to_str().ok_or("utf8 media root")?,
+            )
+            .await?;
+
+        let series_id = uuid::Uuid::now_v7().to_string();
+        let episode_id = uuid::Uuid::now_v7().to_string();
+        let outside_movie_id = uuid::Uuid::now_v7().to_string();
+        for (id, item_type, title, series_id_col) in [
+            (&series_id, "SERIES", "三体", None),
+            (&episode_id, "EPISODE", "第 1 集", Some(series_id.as_str())),
+            (&outside_movie_id, "MOVIE", "越界测试", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO media_items (
+                    id, library_id, item_type, title, sort_title, series_id,
+                    identification_status
+                 ) VALUES (?, ?, ?, ?, ?, ?, 'LOCAL_CONFIRMED')",
+            )
+            .bind(id)
+            .bind(library.id.to_string())
+            .bind(item_type)
+            .bind(title)
+            .bind(title)
+            .bind(series_id_col)
+            .execute(database.pool())
+            .await?;
+        }
+
+        // Write a real local PNG for the series (oversized dimension so resize/JPEG path runs).
+        let series_fanart_path = media_root.join("fanart.png");
+        let large_img = image::RgbImage::from_fn(2_400, 1_350, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 96])
+        });
+        large_img.save_with_format(&series_fanart_path, ImageFormat::Png)?;
+
+        // Write a real local JPEG outside the media root and metadata root.
+        let outside_poster_path = outside_dir.join("secret.jpg");
+        let small_img = image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30]));
+        small_img.save_with_format(&outside_poster_path, ImageFormat::Jpeg)?;
+
+        insert_test_image(
+            &database,
+            "img-series-local",
+            &series_id,
+            "FANART",
+            0,
+            series_fanart_path.to_str().ok_or("utf8 fanart")?,
+            None,
+        )
+        .await?;
+        insert_test_image(
+            &database,
+            "img-outside-local",
+            &outside_movie_id,
+            "POSTER",
+            0,
+            outside_poster_path.to_str().ok_or("utf8 outside")?,
+            None,
+        )
+        .await?;
+
+        let service = WebhookService::new(database, config_dir)?;
+        let episode_event = json!({
+            "id": "evt-1",
+            "type": "MEDIA_ADDED",
+            "data": {
+                "itemId": episode_id,
+                "itemType": "EPISODE",
+                "seriesId": series_id,
+                "title": "🎬 新剧入库 · 三体"
+            }
+        });
+
+        // Telegram receives resized JPEG inlineImage resolved from parent series local artwork.
+        let inline = service
+            .resolve_inline_image_for_plugin(TELEGRAM_NOTIFIER_PROVIDER_ID, &episode_event)
+            .await
+            .ok_or("expected inline image for Telegram")?;
+        assert_eq!(inline["mimeType"], "image/jpeg");
+        assert_eq!(inline["filename"], "cover.jpg");
+        let decoded_bytes = BASE64_STANDARD.decode(
+            inline["dataBase64"]
+                .as_str()
+                .ok_or("dataBase64 must be string")?,
+        )?;
+        assert!(decoded_bytes.len() <= MAX_INLINE_IMAGE_ENCODED_BYTES);
+        let dims = ImageReader::with_format(Cursor::new(&decoded_bytes), ImageFormat::Jpeg)
+            .into_dimensions()?;
+        assert!(dims.0 <= INLINE_IMAGE_RESIZE_EDGE && dims.1 <= INLINE_IMAGE_RESIZE_EDGE);
+
+        // Non-Telegram providers never receive inline image bytes.
+        assert!(
+            service
+                .resolve_inline_image_for_plugin("org.lux.notifier.bark", &episode_event)
+                .await
+                .is_none()
+        );
+
+        // Events that already carry a public imageUrl skip local disk loading.
+        let public_event = json!({
+            "id": "evt-2",
+            "type": "MEDIA_ADDED",
+            "data": {
+                "itemId": episode_id,
+                "itemType": "EPISODE",
+                "seriesId": series_id,
+                "imageUrl": "https://image.tmdb.org/t/p/w780/poster.jpg"
+            }
+        });
+        assert!(
+            service
+                .resolve_inline_image_for_plugin(TELEGRAM_NOTIFIER_PROVIDER_ID, &public_event)
+                .await
+                .is_none()
+        );
+
+        // Local image outside library root and metadata root is strictly rejected.
+        let outside_event = json!({
+            "id": "evt-3",
+            "type": "MEDIA_ADDED",
+            "data": {
+                "itemId": outside_movie_id,
+                "itemType": "MOVIE"
+            }
+        });
+        assert!(
+            service
+                .resolve_inline_image_for_plugin(TELEGRAM_NOTIFIER_PROVIDER_ID, &outside_event)
+                .await
+                .is_none()
+        );
+
         Ok(())
     }
 }
