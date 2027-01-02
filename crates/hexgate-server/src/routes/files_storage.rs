@@ -1096,6 +1096,7 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
         role: &'static str,
         all_idx: usize,
         main_idx: Option<usize>,
+        guest_idx: Option<usize>,
     }
 
     let mut slots: Vec<Slot<'_>> =
@@ -1110,10 +1111,11 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
             role: "admin",
             all_idx: active_idx,
             main_idx: Some(i),
+            guest_idx: None,
         });
         active_idx += 1;
     }
-    for entry in &cfg.cookies.guest_cookies {
+    for (i, entry) in cfg.cookies.guest_cookies.iter().enumerate() {
         if !entry.enabled || entry.cookie.trim().is_empty() {
             continue;
         }
@@ -1122,6 +1124,7 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
             role: "guest",
             all_idx: active_idx,
             main_idx: None,
+            guest_idx: Some(i),
         });
         active_idx += 1;
     }
@@ -1135,6 +1138,8 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
         role: &'static str,
         uid: String,
         cookie_count: usize,
+        first_main_idx: Option<usize>,
+        first_guest_idx: Option<usize>,
         raw_names: Vec<String>,
         aliases: Vec<String>,
         alias_set: HashSet<String>,
@@ -1183,6 +1188,8 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
             role: slot.role,
             uid: uid.clone(),
             cookie_count: 1,
+            first_main_idx: slot.main_idx,
+            first_guest_idx: slot.guest_idx,
             raw_names: Vec::new(),
             aliases: Vec::new(),
             alias_set: HashSet::new(),
@@ -1198,6 +1205,16 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
             add_alias(&mut gb, &format!("cookie:{midx}"));
             add_alias(&mut gb, &format!("cookie#{}", midx + 1));
             add_alias(&mut gb, &format!("admin#{}", slot.all_idx + 1));
+            if raw.is_empty() {
+                add_alias(&mut gb, &format!("主账号 #{}", midx + 1));
+            }
+        }
+        if let Some(gidx) = slot.guest_idx {
+            add_alias(&mut gb, &format!("guest#{}", gidx + 1));
+            if raw.is_empty() {
+                add_alias(&mut gb, &format!("客号 #{}", gidx + 1));
+                add_alias(&mut gb, &format!("游客账号 #{}", gidx + 1));
+            }
         }
         if !uid.is_empty() {
             add_alias(&mut gb, &format!("uid:{uid}"));
@@ -1238,20 +1255,29 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
     let mut name_role_counts: HashMap<String, usize> = HashMap::new();
     let mut stripped_names: Vec<String> = Vec::with_capacity(groups.len());
     let mut raw_primary_names: Vec<String> = Vec::with_capacity(groups.len());
+    let mut legacy_group_aliases: Vec<Option<String>> = Vec::with_capacity(groups.len());
 
     for gb in &groups {
         let rc = role_counts.entry(gb.role).or_insert(0);
         *rc += 1;
         let role_idx = *rc;
         let raw_primary = gb.raw_names.first().cloned().unwrap_or_default();
-        let candidate = {
+        let (candidate, legacy_alias) = {
             let s = strip_115_cookie_app_suffix(&raw_primary);
             if !s.is_empty() {
-                s
+                (s, None)
             } else if gb.role == "guest" {
-                format!("访客账号 #{role_idx}")
+                let slot_num = gb.first_guest_idx.map(|i| i + 1).unwrap_or(role_idx);
+                (
+                    format!("客号 #{slot_num}"),
+                    Some(format!("访客账号 #{role_idx}")),
+                )
             } else {
-                format!("管理员账号 #{role_idx}")
+                let slot_num = gb.first_main_idx.map(|i| i + 1).unwrap_or(role_idx);
+                (
+                    format!("主账号 #{slot_num}"),
+                    Some(format!("管理员账号 #{role_idx}")),
+                )
             }
         };
         *name_role_counts
@@ -1259,6 +1285,7 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
             .or_insert(0) += 1;
         stripped_names.push(candidate);
         raw_primary_names.push(raw_primary);
+        legacy_group_aliases.push(legacy_alias);
     }
 
     let mut out = Vec::with_capacity(groups.len());
@@ -1281,6 +1308,9 @@ fn logical_all_115_accounts(cfg: &HexgateConfig) -> Vec<Logical115AccountSummary
         };
         add_alias(&mut gb, &display_name);
         add_alias(&mut gb, &primary_raw);
+        if let Some(ref legacy) = legacy_group_aliases[i] {
+            add_alias(&mut gb, legacy);
+        }
         out.push(Logical115AccountSummary {
             id: gb.id,
             name: display_name,
@@ -1584,6 +1614,16 @@ fn resolve_managed_cloud_storage(
                     || state.drivers.get(candidate).is_some()
                 {
                     return candidate.to_owned();
+                }
+            }
+            if !acc.uid.is_empty() {
+                let uid_ref = format!("cookie:uid:{}", acc.uid);
+                if let Some(drv115) = state.pool115.driver_by_name(&uid_ref) {
+                    let acct = drv115.account_name().trim();
+                    if !acct.is_empty() {
+                        return acct.to_owned();
+                    }
+                    return uid_ref;
                 }
             }
             return acc.primary_raw_name;
@@ -4005,18 +4045,24 @@ fn resolve_115_account_uid(state: &AppState, account_name: &str) -> Option<Strin
     // 2. Configured main & guest 115 cookies in config.yaml
     let cfg = state.config.read();
     for (idx, c) in cfg.cookies.main_cookies.iter().enumerate() {
-        let label = if c.name.trim().is_empty() {
+        let is_unnamed = c.name.trim().is_empty();
+        let label = if is_unnamed {
             format!("主账号 #{}", idx + 1)
         } else {
             c.name.trim().to_owned()
         };
         let fallback_id = format!("115-main-{}", idx + 1);
+        let legacy_admin_label = format!("管理员账号 #{}", idx + 1);
+        let legacy_admin_id = format!("admin#{}", idx + 1);
         let uid_str = c
             .uid()
             .map(|u| u.to_string())
             .or_else(|| extract_uid_from_cookie_str(&c.cookie));
         if (label.eq_ignore_ascii_case(&clean)
             || fallback_id.eq_ignore_ascii_case(&clean)
+            || (is_unnamed
+                && (legacy_admin_label.eq_ignore_ascii_case(&clean)
+                    || legacy_admin_id.eq_ignore_ascii_case(&clean)))
             || uid_str.as_deref() == Some(clean.as_str())
             || (explicit_uid_ref.is_some() && uid_str.as_deref() == explicit_uid_ref))
             && let Some(u) = uid_str
@@ -4025,18 +4071,26 @@ fn resolve_115_account_uid(state: &AppState, account_name: &str) -> Option<Strin
         }
     }
     for (idx, c) in cfg.cookies.guest_cookies.iter().enumerate() {
-        let label = if c.name.trim().is_empty() {
-            format!("访客账号 #{}", idx + 1)
+        let is_unnamed = c.name.trim().is_empty();
+        let label = if is_unnamed {
+            format!("客号 #{}", idx + 1)
         } else {
             c.name.trim().to_owned()
         };
         let fallback_id = format!("115-guest-{}", idx + 1);
+        let legacy_guest_label = format!("访客账号 #{}", idx + 1);
+        let legacy_visitor_label = format!("游客账号 #{}", idx + 1);
+        let legacy_guest_id = format!("guest#{}", idx + 1);
         let uid_str = c
             .uid()
             .map(|u| u.to_string())
             .or_else(|| extract_uid_from_cookie_str(&c.cookie));
         if (label.eq_ignore_ascii_case(&clean)
             || fallback_id.eq_ignore_ascii_case(&clean)
+            || (is_unnamed
+                && (legacy_guest_label.eq_ignore_ascii_case(&clean)
+                    || legacy_visitor_label.eq_ignore_ascii_case(&clean)
+                    || legacy_guest_id.eq_ignore_ascii_case(&clean)))
             || uid_str.as_deref() == Some(clean.as_str())
             || (explicit_uid_ref.is_some() && uid_str.as_deref() == explicit_uid_ref))
             && let Some(u) = uid_str
@@ -8341,6 +8395,85 @@ mod tests {
         assert!(resolve_cloud_driver(&state, "cookie:uid:111222").is_some());
         assert!(resolve_cloud_driver(&state, "张三").is_some());
         assert!(resolve_cloud_driver(&state, "cookie:uid:999999").is_none());
+    }
+
+    #[tokio::test]
+    async fn files_roots_and_cloud_driver_resolve_unnamed_115_accounts_and_legacy_aliases() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=900001_A1_1; CID=c0; SEID=s0".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=111222_A1_1; CID=c1; SEID=s1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+            cfg.cookies.guest_cookies = vec![hexgate_core::config::CookieAccount {
+                name: String::new(),
+                cookie: "UID=333444_T1_1; CID=c2; SEID=s2".into(),
+                enabled: true,
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let (st, body) = get_json(&app, "/api/files/roots", &tok).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+
+        let accounts = body["accounts_115"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2, "accounts={accounts:?}");
+        assert_eq!(accounts[0]["name"], "主账号 #2");
+        assert_eq!(accounts[1]["name"], "客号 #1");
+
+        let aliases0: Vec<&str> = accounts[0]["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(aliases0.contains(&"管理员账号 #1"), "aliases0={aliases0:?}");
+
+        let aliases1: Vec<&str> = accounts[1]["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(aliases1.contains(&"访客账号 #1"), "aliases1={aliases1:?}");
+
+        // Both canonical names and legacy labels resolve to the exact underlying drivers
+        assert_eq!(
+            resolve_cloud_driver(&state, "主账号 #2")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("主账号 #2")
+        );
+        assert_eq!(
+            resolve_cloud_driver(&state, "管理员账号 #1")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("主账号 #2")
+        );
+        assert_eq!(
+            resolve_cloud_driver(&state, "客号 #1")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("客号 #1")
+        );
+        assert_eq!(
+            resolve_cloud_driver(&state, "访客账号 #1")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("客号 #1")
+        );
     }
 
     #[tokio::test]

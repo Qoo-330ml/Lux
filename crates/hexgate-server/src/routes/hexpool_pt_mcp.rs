@@ -471,8 +471,9 @@ fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfi
         if !c.enabled || c.cookie.trim().is_empty() {
             continue;
         }
-        let name = if c.name.trim().is_empty() {
-            format!("访客账号 #{}", idx + 1)
+        let is_unnamed = c.name.trim().is_empty();
+        let name = if is_unnamed {
+            format!("客号 #{}", idx + 1)
         } else {
             c.name.trim().to_owned()
         };
@@ -480,13 +481,17 @@ fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfi
         if !seen_ids.insert(name.to_ascii_lowercase()) {
             continue;
         }
+        let mut aliases = vec![name.clone()];
+        if is_unnamed {
+            aliases.push(format!("访客账号 #{}", idx + 1));
+        }
         accounts_115.push(json!({
             "id": name,
             "name": name,
             "role": "guest",
             "uid": uid,
             "cookie_count": 1,
-            "aliases": [name],
+            "aliases": aliases,
         }));
     }
 
@@ -13440,7 +13445,7 @@ async fn dispatch_mcp_tool(
                     continue;
                 }
                 let name = if c.name.trim().is_empty() {
-                    format!("访客账号 #{}", idx + 1)
+                    format!("客号 #{}", idx + 1)
                 } else {
                     c.name.trim().to_owned()
                 };

@@ -5538,7 +5538,7 @@ impl AppState {
                 continue;
             }
             let name = if acct.name.trim().is_empty() {
-                format!("游客账号 #{}", idx + 1)
+                format!("客号 #{}", idx + 1)
             } else {
                 acct.name.trim().to_owned()
             };
@@ -5915,7 +5915,8 @@ impl AppState {
                     || (acct.name.trim().is_empty()
                         && (format!("admin#{}", idx + 1).eq_ignore_ascii_case(target)
                             || format!("main-{}", idx + 1).eq_ignore_ascii_case(target)
-                            || format!("主账号 #{}", idx + 1).eq_ignore_ascii_case(target)));
+                            || format!("主账号 #{}", idx + 1).eq_ignore_ascii_case(target)
+                            || format!("管理员账号 #{}", idx + 1).eq_ignore_ascii_case(target)));
                 if slot_matches {
                     acct.enabled = false;
                     matched = true;

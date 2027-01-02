@@ -1135,6 +1135,7 @@ export function listCloudDriverOptions(config: {
 
   type AccountGroup = {
     uid: string
+    firstMainIndex: number
     rawNames: string[]
     aliases: string[]
     aliasSet: Set<string>
@@ -1173,12 +1174,17 @@ export function listCloudDriverOptions(config: {
     }
     group = {
       uid,
+      firstMainIndex: index,
       rawNames: rawName ? [rawName] : [],
       aliases: [],
       aliasSet: new Set<string>(),
       cookieCount: 1,
     }
-    if (rawName) addAlias(group, rawName)
+    if (rawName) {
+      addAlias(group, rawName)
+    } else {
+      addAlias(group, `主账号 #${index + 1}`)
+    }
     addAlias(group, `cookie:${activeIdx}`)
     addAlias(group, `cookie:${index}`)
     addAlias(group, `cookie#${index + 1}`)
@@ -1206,9 +1212,9 @@ export function listCloudDriverOptions(config: {
     }
   })
 
-  const strippedNames = groups.map((group, idx) => {
+  const strippedNames = groups.map((group) => {
     const rawPrimary = group.rawNames[0] || ""
-    return strip115CookieAppSuffix(rawPrimary) || `管理员账号 #${idx + 1}`
+    return strip115CookieAppSuffix(rawPrimary) || `主账号 #${group.firstMainIndex + 1}`
   })
   const nameCounts = new Map<string, number>()
   strippedNames.forEach(name => {
@@ -1227,6 +1233,10 @@ export function listCloudDriverOptions(config: {
       }
     }
     addAlias(group, displayName)
+    if (!strip115CookieAppSuffix(rawPrimary)) {
+      addAlias(group, `管理员账号 #${idx + 1}`)
+      addAlias(group, `主账号 #${group.firstMainIndex + 1}`)
+    }
     options.push({
       value: displayName,
       label: `${displayName}（115 账号）`,

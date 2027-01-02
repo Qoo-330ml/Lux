@@ -7491,6 +7491,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolve_storage_driver_handles_unnamed_115_account_and_legacy_admin_label() {
+        let (_dir, state, _app, _tok) = setup().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=111222_A1_1700000000; CID=cid1; SEID=seid1; KID=kid1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=333444_A1_1700000001; CID=cid2; SEID=seid2; KID=kid2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        assert_eq!(
+            resolve_storage_driver(&state, "管理员账号 #1")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("主账号 #1")
+        );
+        assert_eq!(
+            resolve_storage_driver(&state, "主账号 #1")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("主账号 #1")
+        );
+        assert_eq!(
+            resolve_storage_driver(&state, "管理员账号 #2")
+                .map(|d| d.account_name().to_owned())
+                .as_deref(),
+            Some("主账号 #2")
+        );
+        assert!(resolve_storage_driver(&state, "管理员账号 #3").is_none());
+
+        let (k1, lbl1, t1) = resolve_folder_browser_storage(&state, "管理员账号 #1").unwrap();
+        assert_eq!(
+            (k1.as_str(), lbl1.as_str(), t1.as_str()),
+            ("主账号 #1", "主账号 #1", "115")
+        );
+    }
+
+    #[tokio::test]
     async fn open115_account_info_and_oauth_callback_persist_user_id_to_config() {
         let (dir, state, app, tok) = setup().await;
         let mock_base = spawn_mock_open115_server().await;

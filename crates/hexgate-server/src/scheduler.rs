@@ -7059,15 +7059,41 @@ pub(crate) fn collect_same_uid_115_aliases(cfg: &HexgateConfig, account_key: &st
         }
     };
 
-    for acct in &cfg.cookies.main_cookies {
+    let mut active_idx = 0usize;
+    let mut seen_groups: HashMap<String, usize> = HashMap::new();
+    let mut next_group_idx = 0usize;
+
+    for (idx, acct) in cfg.cookies.main_cookies.iter().enumerate() {
         if !acct.enabled || acct.cookie.trim().is_empty() {
             continue;
         }
-        if !acct.quota_key().eq_ignore_ascii_case(target_key) {
+        let qk = acct.quota_key();
+        let group_idx = if !qk.trim().is_empty() {
+            let key = qk.to_ascii_lowercase();
+            if let Some(&existing) = seen_groups.get(&key) {
+                existing
+            } else {
+                let assigned = next_group_idx;
+                seen_groups.insert(key, assigned);
+                next_group_idx += 1;
+                assigned
+            }
+        } else {
+            let assigned = next_group_idx;
+            next_group_idx += 1;
+            assigned
+        };
+        let cur_active_idx = active_idx;
+        active_idx += 1;
+
+        if !qk.eq_ignore_ascii_case(target_key) {
             continue;
         }
         let raw_name = acct.name.trim();
         if raw_name.is_empty() {
+            push_alias(&format!("主账号 #{}", idx + 1));
+            push_alias(&format!("管理员账号 #{}", group_idx + 1));
+            push_alias(&format!("admin#{}", cur_active_idx + 1));
             continue;
         }
         push_alias(raw_name);
@@ -20036,6 +20062,41 @@ mod tests {
         assert_eq!(sync_targets[1].account_key, "uid:22222");
         assert_eq!(sync_targets[0].driver.account_name(), "主账号 #1");
         assert_eq!(sync_targets[1].driver.account_name(), "主账号 #2");
+        // Incremental life-event aliases must cover both canonical `主账号 #N` and legacy `管理员账号 #N`
+        assert!(
+            sync_targets[0].aliases.iter().any(|a| a == "管理员账号 #1"),
+            "missing legacy alias in target 0: {:?}",
+            sync_targets[0].aliases
+        );
+        assert!(
+            sync_targets[1].aliases.iter().any(|a| a == "管理员账号 #2"),
+            "missing legacy alias in target 1: {:?}",
+            sync_targets[1].aliases
+        );
+        assert!(
+            hexgate_strm::incremental::task_belongs_to_account_with_aliases(
+                "管理员账号 #1",
+                &sync_targets[0].account_name,
+                &sync_targets[0].account_key,
+                &sync_targets[0].aliases,
+            )
+        );
+        assert!(
+            !hexgate_strm::incremental::task_belongs_to_account_with_aliases(
+                "管理员账号 #2",
+                &sync_targets[0].account_name,
+                &sync_targets[0].account_key,
+                &sync_targets[0].aliases,
+            )
+        );
+        assert!(
+            resolve_storage_driver(&state, "管理员账号 #1", "115")
+                .is_some_and(|d| d.account_name() == "主账号 #1")
+        );
+        assert!(
+            resolve_storage_driver(&state, "访客账号 #1", "115")
+                .is_some_and(|d| d.account_name() == "客号 #1")
+        );
 
         // Sign-in targets must include both unnamed main accounts + unnamed guest with their OWN drivers
         let signin_targets = collect_115_sign_in_targets(&state);

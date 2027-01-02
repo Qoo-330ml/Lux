@@ -64,4 +64,29 @@ describe("listCloudDriverOptions 115 account deduplication", () => {
     assert.equal(options.length, 2)
     assert.notEqual(options[0].value, options[1].value)
   })
+
+  it("uses canonical pool slot names for unnamed 115 cookies and resolves legacy 管理员账号 aliases", () => {
+    const options = listCloudDriverOptions({
+      cookies: {
+        main_cookies: [
+          { name: "", enabled: false, cookie: "UID=9999_A1_0; CID=0" },
+          { name: "", enabled: true, cookie: "UID=1001_A1_1; CID=1" },
+          { name: "", enabled: true, cookie: "UID=1001_W1_2; CID=2" },
+          { name: "", enabled: true, cookie: "UID=2002_A1_3; CID=3" },
+        ],
+      },
+    })
+
+    assert.equal(options.length, 2)
+    assert.equal(options[0].value, "主账号 #2")
+    assert.equal(options[0].label, "主账号 #2（115 账号）")
+    assert.equal(options[1].value, "主账号 #4")
+    assert.equal(options[1].label, "主账号 #4（115 账号）")
+
+    // Legacy saved values (`管理员账号 #1`, `管理员账号 #2`) resolve cleanly to the canonical values
+    assert.equal(resolveCloudDriverOptionValue(options, "管理员账号 #1"), "主账号 #2")
+    assert.equal(resolveCloudDriverOptionValue(options, "管理员账号 #2"), "主账号 #4")
+    assert.equal(resolveCloudDriverOptionValue(options, "主账号 #2"), "主账号 #2")
+    assert.equal(formatCloudDriverDisplayName(options, "管理员账号 #1", "默认存储"), "主账号 #2")
+  })
 })
