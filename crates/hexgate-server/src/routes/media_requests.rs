@@ -625,7 +625,11 @@ pub async fn reject_media_request(
             let note = if review_note.trim().is_empty() {
                 format!("求片未通过退还：{}", updated.title)
             } else {
-                format!("求片未通过退还：{}（{}）", updated.title, review_note.trim())
+                format!(
+                    "求片未通过退还：{}（{}）",
+                    updated.title,
+                    review_note.trim()
+                )
             };
             if refund_quota_receipt(state, &vote.charge_receipt_id, &note).await {
                 refunded_count += 1;
@@ -1369,6 +1373,9 @@ mod tests {
                 .unwrap();
         assert_eq!(rejected.status, "rejected");
         assert_eq!(refunded_count, 1);
-        assert_eq!(bridge.refunded.lock().as_slice(), &[res.vote.charge_receipt_id]);
+        assert_eq!(
+            bridge.refunded.lock().as_slice(),
+            &[res.vote.charge_receipt_id]
+        );
     }
 }

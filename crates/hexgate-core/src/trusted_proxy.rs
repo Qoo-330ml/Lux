@@ -50,10 +50,9 @@ impl IpPrefix {
             .trim()
             .split_once('/')
             .ok_or_else(|| HexError::InvalidInput(format!("invalid CIDR {cidr:?}")))?;
-        let bits: u8 = bits_str
-            .trim()
-            .parse()
-            .map_err(|_| HexError::InvalidInput(format!("invalid CIDR prefix length in {cidr:?}")))?;
+        let bits: u8 = bits_str.trim().parse().map_err(|_| {
+            HexError::InvalidInput(format!("invalid CIDR prefix length in {cidr:?}"))
+        })?;
         let ip: IpAddr = addr_str
             .trim()
             .parse()
@@ -430,11 +429,7 @@ fn extract_url_host(raw: &str) -> Option<String> {
         hostport
     };
     let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+    if host.is_empty() { None } else { Some(host) }
 }
 
 /// Unified private/local URL detection shared across STRM, FileManager, CookieCloud, PT/PanSou
@@ -494,7 +489,12 @@ mod tests {
 
         // 1. Empty trusted ignores XFF & X-Real-Ip
         assert_eq!(
-            resolve_client_ip("192.168.10.6:54321", &["180.164.8.134"], Some("1.2.3.4"), &[]),
+            resolve_client_ip(
+                "192.168.10.6:54321",
+                &["180.164.8.134"],
+                Some("1.2.3.4"),
+                &[]
+            ),
             ("192.168.10.6".into(), false)
         );
         // 2. Untrusted remote ignores XFF

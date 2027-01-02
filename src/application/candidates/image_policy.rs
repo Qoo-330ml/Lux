@@ -234,14 +234,20 @@ pub(crate) struct ImageSelectionPolicy {
     pub(super) thumbnail_scraping_mode: ThumbnailScrapingMode,
     pub(super) max_backdrop_count: i64,
     pub(super) levels: [LevelOverrides; ImageLevel::ALL.len()],
+    pub(crate) metadata_write_target: crate::application::metadata_writeback::MetadataWriteTarget,
 }
 
 impl ImageSelectionPolicy {
     pub(crate) fn from_json(library: Option<&str>, global: Option<&str>) -> Self {
-        library
+        let mut policy = library
             .and_then(parse_image_selection_policy)
             .or_else(|| global.and_then(parse_image_selection_policy))
-            .unwrap_or_else(default_image_selection_policy)
+            .unwrap_or_else(default_image_selection_policy);
+        policy.metadata_write_target =
+            crate::application::metadata_writeback::resolve_metadata_write_target_from_json(
+                library, global,
+            );
+        policy
     }
 
     /// Legacy flat view: the pre-existing type switches, used by callers that
@@ -548,6 +554,8 @@ pub(super) fn policy_from_stored_strategy(strategy: StoredImageStrategy) -> Imag
             .max_backdrop_count
             .unwrap_or(DEFAULT_BACKDROP_MAX_COUNT),
         levels,
+        metadata_write_target:
+            crate::application::metadata_writeback::MetadataWriteTarget::MediaDir,
     }
 }
 

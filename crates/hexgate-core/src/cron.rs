@@ -70,9 +70,7 @@ impl CronSchedule {
         let parts: Vec<&str> = normalized.split_whitespace().collect();
         let (sec_str, min_str, hour_str, dom_str, mon_str, dow_str, has_seconds_field) =
             match parts.len() {
-                5 => (
-                    "0", parts[0], parts[1], parts[2], parts[3], parts[4], false,
-                ),
+                5 => ("0", parts[0], parts[1], parts[2], parts[3], parts[4], false),
                 6 => (
                     parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], true,
                 ),
@@ -134,9 +132,7 @@ impl CronSchedule {
     pub fn matches<Tz: TimeZone>(&self, dt: &DateTime<Tz>) -> bool {
         match &self.kind {
             ScheduleKind::Cron { .. } => self.matches_naive(dt.naive_local()),
-            ScheduleKind::Every { interval_secs } => {
-                dt.timestamp().rem_euclid(*interval_secs) == 0
-            }
+            ScheduleKind::Every { interval_secs } => dt.timestamp().rem_euclid(*interval_secs) == 0,
         }
     }
 
@@ -153,7 +149,12 @@ impl CronSchedule {
             } => {
                 let naive = dt.naive_local();
                 months.contains(naive.month())
-                    && day_matches(dom, dow, naive.day(), naive.weekday().num_days_from_sunday())
+                    && day_matches(
+                        dom,
+                        dow,
+                        naive.day(),
+                        naive.weekday().num_days_from_sunday(),
+                    )
                     && hours.contains(naive.hour())
                     && minutes.contains(naive.minute())
             }
@@ -229,9 +230,7 @@ impl CronSchedule {
                         continue;
                     }
                     if !hours.contains(t.hour()) {
-                        let next_hour = (t + Duration::hours(1))
-                            .with_minute(0)?
-                            .with_second(0)?;
+                        let next_hour = (t + Duration::hours(1)).with_minute(0)?.with_second(0)?;
                         t = next_hour;
                         continue;
                     }

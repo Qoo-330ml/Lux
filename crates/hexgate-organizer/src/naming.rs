@@ -78,7 +78,11 @@ pub fn sanitize_filename(input: &str) -> String {
             c => out.push(c),
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().all(|c| c == '.' || c.is_whitespace()) {
+        return String::new();
+    }
+    collapsed
 }
 
 /// Sanitize a category folder path that may contain nested `/` segments (e.g. `动漫/国漫`).
@@ -1166,7 +1170,7 @@ pub fn cleanup_rendered_path(rendered: &str, ext: &str) -> String {
     let raw_segs: Vec<&str> = normalized
         .split('/')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '.' || c.is_whitespace()))
         .collect();
     let total = raw_segs.len();
     let segs: Vec<String> = raw_segs
@@ -1176,12 +1180,19 @@ pub fn cleanup_rendered_path(rendered: &str, ext: &str) -> String {
             let is_last = idx + 1 == total;
             if is_last && !ext.is_empty() && seg.ends_with(ext) {
                 let stem = &seg[..seg.len() - ext.len()];
-                format!("{}{}", cleanup_segment_delimiters(stem), ext)
+                let cleaned_stem = cleanup_segment_delimiters(stem);
+                if cleaned_stem.is_empty()
+                    || cleaned_stem.chars().all(|c| c == '.' || c.is_whitespace())
+                {
+                    String::new()
+                } else {
+                    format!("{cleaned_stem}{ext}")
+                }
             } else {
                 cleanup_segment_delimiters(seg)
             }
         })
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().all(|c| c == '.' || c.is_whitespace()))
         .collect();
     segs.join("/")
 }
@@ -1214,6 +1225,40 @@ fn cleanup_segment_delimiters(input: &str) -> String {
             return s;
         }
     }
+}
+
+fn ensure_strictly_within_dest_root(
+    dest_root: &str,
+    target_path: &str,
+    target_name: &str,
+) -> Result<()> {
+    let trimmed_name = target_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name == "."
+        || trimmed_name == ".."
+        || trimmed_name.contains('/')
+        || trimmed_name.contains('\\')
+        || trimmed_name.chars().all(|c| c == '.' || c.is_whitespace())
+    {
+        return Err(HexError::InvalidInput(format!(
+            "invalid resolved target filename: {target_name:?}"
+        )));
+    }
+    let norm_root = normalize_cloud_path(dest_root);
+    let norm_target = normalize_cloud_path(target_path);
+    let within = if norm_root == "/" {
+        norm_target != "/" && norm_target.starts_with('/')
+    } else {
+        norm_target
+            .strip_prefix(&norm_root)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    };
+    if !within {
+        return Err(HexError::InvalidInput(format!(
+            "resolved target path {norm_target:?} escapes destination root {norm_root:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn task_uses_custom_fields(task: &OrganizerTaskConfig, is_tv: bool) -> bool {
@@ -1354,15 +1399,18 @@ pub fn resolve_task_target_path_with_naming(
                 .and_then(|s| s.to_str())
                 .unwrap_or(file_name)
                 .to_owned();
-            let target_dir = p
-                .parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_else(|| category_root.clone());
+            let target_dir = normalize_cloud_path(
+                &p.parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| category_root.clone()),
+            );
+            let target_path = normalize_cloud_path(&full);
+            ensure_strictly_within_dest_root(dest_root, &target_path, &target_name)?;
             return Ok(TargetPathPlan {
                 category,
-                target_dir: normalize_cloud_path(&target_dir),
+                target_dir,
                 target_name,
-                target_path: normalize_cloud_path(&full),
+                target_path,
                 is_extra,
             });
         }
@@ -1422,6 +1470,7 @@ pub fn resolve_task_target_path_with_naming(
 
     let target_dir = normalize_cloud_path(&target_dir);
     let target_path = normalize_cloud_path(&format!("{target_dir}/{target_name}"));
+    ensure_strictly_within_dest_root(dest_root, &target_path, &target_name)?;
     Ok(TargetPathPlan {
         category,
         target_dir,
@@ -1933,6 +1982,89 @@ mod tests {
         assert_eq!(
             tpl_plan.target_path,
             "/Media/TV/美剧/人生切割术 (2022) {tmdb-95396}/S02/人生切割术 - S02E05 [2160p - HEVC].mkv"
+        );
+    }
+
+    #[test]
+    fn f29_prevents_dot_dot_and_destination_root_escape() {
+        assert_eq!(sanitize_filename("."), "");
+        assert_eq!(sanitize_filename(".."), "");
+        assert_eq!(sanitize_filename("..."), "");
+        assert_eq!(sanitize_filename(" . . "), "");
+        assert_eq!(sanitize_filename("Mr. Robot"), "Mr. Robot");
+
+        assert_eq!(cleanup_rendered_path("../../etc/passwd", ""), "etc/passwd");
+        assert_eq!(
+            cleanup_rendered_path("show/./../Season 1/ep.mkv", ".mkv"),
+            "show/Season 1/ep.mkv"
+        );
+        assert_eq!(cleanup_rendered_path("../.../..mkv", ".mkv"), "");
+
+        let movie_policy = CategoryPolicyConfig(Vec::new());
+        let tv_policy = CategoryPolicyConfig(Vec::new());
+        let task = OrganizerTaskConfig {
+            name: "escape-test".into(),
+            movie_dest_path: "/Media/Movies".into(),
+            tv_dest_path: "/Media/TV".into(),
+            naming_mode: "global".into(),
+            ..Default::default()
+        };
+
+        // Title consisting solely of ".." must be rejected (empty work_dir)
+        let mut bad_parsed = parse_media_filename("movie.mkv");
+        bad_parsed.title = "..".into();
+        bad_parsed.year = None;
+        let err = resolve_task_target_path_with_naming(
+            &task,
+            &NamingPolicyConfig::default(),
+            &movie_policy,
+            &tv_policy,
+            "movie",
+            &bad_parsed,
+            None,
+            "movie.mkv",
+        )
+        .unwrap_err();
+        assert!(matches!(err, HexError::InvalidInput(_)));
+
+        // Template with `../../` segments cannot escape configured destination root
+        let evil_naming = NamingPolicyConfig {
+            mode: "template".into(),
+            movie_template: "../../escape/{title}/{title}{ext}".into(),
+            ..Default::default()
+        };
+        let good_parsed = parse_media_filename("Dune.2024.2160p.mkv");
+        let plan = resolve_task_target_path_with_naming(
+            &task,
+            &evil_naming,
+            &movie_policy,
+            &tv_policy,
+            "movie",
+            &good_parsed,
+            None,
+            "Dune.2024.2160p.mkv",
+        )
+        .unwrap();
+        assert!(
+            plan.target_path.starts_with("/Media/Movies/"),
+            "target path must remain strictly inside destination root, got: {}",
+            plan.target_path
+        );
+
+        // Direct containment guard rejects sibling prefix / root equality / escaping path
+        assert!(
+            ensure_strictly_within_dest_root(
+                "/Media/Movies",
+                "/Media/Movies2/Dune.mkv",
+                "Dune.mkv"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_strictly_within_dest_root("/Media/Movies", "/Media/Movies", "Movies").is_err()
+        );
+        assert!(
+            ensure_strictly_within_dest_root("/Media/Movies", "/Media/Movies/..", "..").is_err()
         );
     }
 }

@@ -45,19 +45,26 @@ pub(crate) async fn parse_mp4(
         } else {
             header.total_size
         };
-        if box_size < header.payload_offset as u64 - cursor as u64 {
+        let header_len = (header.payload_offset - cursor) as u64;
+        if box_size < header_len {
             break;
         }
         let end_in_file = (cursor as u64).saturating_add(box_size);
         let fits_in_head = end_in_file <= head.data.len() as u64;
 
         if &header.fourcc == b"ftyp" && fits_in_head {
-            if let Some(brand) = parse_ftyp_major_brand(&head.data[header.payload_offset..end_in_file as usize]) {
+            let end = end_in_file as usize;
+            if let Some(payload) = head.data.get(header.payload_offset..end)
+                && let Some(brand) = parse_ftyp_major_brand(payload)
+            {
                 container = brand;
             }
         } else if &header.fourcc == b"moov" {
             if fits_in_head {
-                moov_bytes = Some(head.data[header.payload_offset..end_in_file as usize].to_vec());
+                let end = end_in_file as usize;
+                if let Some(payload) = head.data.get(header.payload_offset..end) {
+                    moov_bytes = Some(payload.to_vec());
+                }
                 break;
             }
             moov_location = Some((cursor as u64, box_size));
@@ -65,7 +72,11 @@ pub(crate) async fn parse_mp4(
         }
 
         if fits_in_head {
-            cursor = end_in_file as usize;
+            let next_cursor = end_in_file as usize;
+            if next_cursor <= cursor {
+                break;
+            }
+            cursor = next_cursor;
         } else {
             // The current box (typically `mdat`) extends beyond the head window; remember where
             // the very next top-level box starts so we can jump straight to it via Range!
@@ -84,8 +95,12 @@ pub(crate) async fn parse_mp4(
             if let Some(header) = read_box_header(&chunk.data, 0)
                 && &header.fourcc == b"moov"
             {
-                let end = (header.total_size as usize).min(chunk.data.len());
-                moov_bytes = Some(chunk.data[header.payload_offset..end].to_vec());
+                let end = box_end(&chunk.data, 0, header);
+                if end >= header.payload_offset
+                    && let Some(payload) = chunk.data.get(header.payload_offset..end)
+                {
+                    moov_bytes = Some(payload.to_vec());
+                }
             }
         } else if let Some(jump_offset) = next_box_file_offset
             && total_file_size.is_none_or(|total| jump_offset < total)
@@ -108,9 +123,10 @@ pub(crate) async fn parse_mp4(
         && total > head.data.len() as u64
     {
         let start = total.saturating_sub(TAIL_MOOV_WINDOW_BYTES as u64);
-        let chunk = source
-            .read_range(start, TAIL_MOOV_WINDOW_BYTES.min(total as usize))
-            .await?;
+        let tail_len = usize::try_from(total)
+            .unwrap_or(TAIL_MOOV_WINDOW_BYTES)
+            .min(TAIL_MOOV_WINDOW_BYTES);
+        let chunk = source.read_range(start, tail_len).await?;
         moov_bytes = find_moov_by_scan(&chunk.data);
     }
 
@@ -128,7 +144,12 @@ pub(crate) async fn parse_mp4(
             break;
         };
         let end = box_end(&moov, offset, header);
-        let payload = &moov[header.payload_offset..end];
+        if end <= offset || end < header.payload_offset {
+            break;
+        }
+        let Some(payload) = moov.get(header.payload_offset..end) else {
+            break;
+        };
         match &header.fourcc {
             b"mvhd" => duration_ticks = parse_mvhd_duration_ticks(payload),
             b"trak" => {
@@ -155,11 +176,11 @@ fn extract_moov_from_buffer(buffer: &[u8]) -> Option<Vec<u8>> {
     while cursor + 8 <= buffer.len() {
         let header = read_box_header(buffer, cursor)?;
         let end = box_end(buffer, cursor, header);
-        if &header.fourcc == b"moov" {
-            return Some(buffer[header.payload_offset..end].to_vec());
-        }
-        if end <= cursor {
+        if end <= cursor || end < header.payload_offset {
             break;
+        }
+        if &header.fourcc == b"moov" {
+            return buffer.get(header.payload_offset..end).map(<[u8]>::to_vec);
         }
         cursor = end;
     }
@@ -176,8 +197,13 @@ fn find_moov_by_scan(buffer: &[u8]) -> Option<Vec<u8>> {
             && header.total_size >= 16
             && (pos as u64).saturating_add(header.total_size) <= buffer.len() as u64
         {
-            let end = pos + header.total_size as usize;
-            return Some(buffer[header.payload_offset..end].to_vec());
+            let end = box_end(buffer, pos, header);
+            if end > pos
+                && end >= header.payload_offset
+                && let Some(payload) = buffer.get(header.payload_offset..end)
+            {
+                return Some(payload.to_vec());
+            }
         }
     }
     None
@@ -231,7 +257,12 @@ fn parse_trak(payload: &[u8], ordinal: usize) -> Option<MediaStreamResult> {
             break;
         };
         let end = box_end(payload, offset, header);
-        let child = &payload[header.payload_offset..end];
+        if end <= offset || end < header.payload_offset {
+            break;
+        }
+        let Some(child) = payload.get(header.payload_offset..end) else {
+            break;
+        };
         match &header.fourcc {
             b"tkhd" => {
                 let (w, h) = parse_tkhd_dimensions(child);
@@ -259,7 +290,12 @@ fn parse_trak(payload: &[u8], ordinal: usize) -> Option<MediaStreamResult> {
             break;
         };
         let end = box_end(mdia, offset, header);
-        let child = &mdia[header.payload_offset..end];
+        if end <= offset || end < header.payload_offset {
+            break;
+        }
+        let Some(child) = mdia.get(header.payload_offset..end) else {
+            break;
+        };
         match &header.fourcc {
             b"mdhd" => {
                 let (ts, dur, lang) = parse_mdhd(child);
@@ -454,7 +490,12 @@ fn parse_stsd(
         return;
     };
     let entry_end = box_end(stsd, 8, entry_header);
-    let entry_payload = &stsd[entry_header.payload_offset..entry_end];
+    if entry_end <= 8 || entry_end < entry_header.payload_offset {
+        return;
+    }
+    let Some(entry_payload) = stsd.get(entry_header.payload_offset..entry_end) else {
+        return;
+    };
     let fourcc = entry_header.fourcc;
 
     *codec = map_mp4_fourcc(&fourcc);
@@ -504,7 +545,12 @@ fn parse_stsd(
                         break;
                     };
                     let cend = box_end(children, cursor, child_header);
-                    let cpayload = &children[child_header.payload_offset..cend];
+                    if cend <= cursor || cend < child_header.payload_offset {
+                        break;
+                    }
+                    let Some(cpayload) = children.get(child_header.payload_offset..cend) else {
+                        break;
+                    };
                     match &child_header.fourcc {
                         b"hvcC" => {
                             let s = parse_hevc_decoder_config(cpayload);
@@ -540,9 +586,7 @@ fn parse_stsd(
                             dovi = parse_dovi_config(cpayload);
                         }
                         b"colr" => {
-                            if cpayload.len() >= 10
-                                && matches!(&cpayload[..4], b"nclx" | b"nclc")
-                            {
+                            if cpayload.len() >= 10 && matches!(&cpayload[..4], b"nclx" | b"nclc") {
                                 let prim = u16::from_be_bytes([cpayload[4], cpayload[5]]);
                                 let trans = u16::from_be_bytes([cpayload[6], cpayload[7]]);
                                 let mat = u16::from_be_bytes([cpayload[8], cpayload[9]]);
@@ -603,7 +647,12 @@ fn parse_stsd(
                             break;
                         };
                         let cend = box_end(children, cursor, child_header);
-                        let cpayload = &children[child_header.payload_offset..cend];
+                        if cend <= cursor || cend < child_header.payload_offset {
+                            break;
+                        }
+                        let Some(cpayload) = children.get(child_header.payload_offset..cend) else {
+                            break;
+                        };
                         match &child_header.fourcc {
                             b"dec3" => {
                                 if let Some(ch) = parse_dec3_channels(cpayload) {
@@ -739,8 +788,10 @@ fn compute_stts_fps(stts: &[u8], timescale: u64) -> Option<f64> {
     let entries = count.min((stts.len() - 8) / 8);
     for i in 0..entries {
         let off = 8 + i * 8;
-        let sample_count = u32::from_be_bytes([stts[off], stts[off + 1], stts[off + 2], stts[off + 3]]) as u64;
-        let sample_delta = u32::from_be_bytes([stts[off + 4], stts[off + 5], stts[off + 6], stts[off + 7]]) as u64;
+        let sample_count =
+            u32::from_be_bytes([stts[off], stts[off + 1], stts[off + 2], stts[off + 3]]) as u64;
+        let sample_delta =
+            u32::from_be_bytes([stts[off + 4], stts[off + 5], stts[off + 6], stts[off + 7]]) as u64;
         total_samples = total_samples.saturating_add(sample_count);
         total_delta = total_delta.saturating_add(sample_count.saturating_mul(sample_delta));
     }
@@ -807,11 +858,11 @@ fn find_child_box<'a>(parent: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
     while offset + 8 <= parent.len() {
         let header = read_box_header(parent, offset)?;
         let end = box_end(parent, offset, header);
-        if &header.fourcc == target {
-            return Some(&parent[header.payload_offset..end]);
-        }
-        if end <= offset {
+        if end <= offset || end < header.payload_offset {
             break;
+        }
+        if &header.fourcc == target {
+            return parent.get(header.payload_offset..end);
         }
         offset = end;
     }
@@ -819,7 +870,8 @@ fn find_child_box<'a>(parent: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
 }
 
 fn read_box_header(bytes: &[u8], offset: usize) -> Option<BoxHeader> {
-    if offset + 8 > bytes.len() {
+    let header_end = offset.checked_add(8)?;
+    if header_end > bytes.len() {
         return None;
     }
     let size32 = u32::from_be_bytes([
@@ -835,19 +887,25 @@ fn read_box_header(bytes: &[u8], offset: usize) -> Option<BoxHeader> {
         bytes[offset + 7],
     ];
     if size32 == 1 {
-        if offset + 16 > bytes.len() {
+        let ext_end = offset.checked_add(16)?;
+        if ext_end > bytes.len() {
             return None;
         }
-        let size64 = u64::from_be_bytes(bytes[offset + 8..offset + 16].try_into().ok()?);
+        let size64 = u64::from_be_bytes(bytes[offset + 8..ext_end].try_into().ok()?);
+        if size64 < 16 {
+            return None;
+        }
         Some(BoxHeader {
             fourcc,
-            payload_offset: offset + 16,
+            payload_offset: ext_end,
             total_size: size64,
         })
+    } else if (2..=7).contains(&size32) {
+        None
     } else {
         Some(BoxHeader {
             fourcc,
-            payload_offset: offset + 8,
+            payload_offset: header_end,
             total_size: u64::from(size32),
         })
     }
@@ -859,4 +917,135 @@ fn box_end(bytes: &[u8], offset: usize, header: BoxHeader) -> usize {
     }
     let len = usize::try_from(header.total_size).unwrap_or(bytes.len());
     offset.saturating_add(len).min(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+
+    use super::*;
+
+    struct MemoryRangeSource {
+        data: Vec<u8>,
+    }
+
+    #[async_trait]
+    impl RangeSource for MemoryRangeSource {
+        async fn read_range(
+            &self,
+            offset: u64,
+            len: usize,
+        ) -> Result<RangeChunk, ContainerProbeError> {
+            let start = usize::try_from(offset).unwrap_or(self.data.len());
+            let end = start.saturating_add(len).min(self.data.len());
+            let data = self.data.get(start..end).unwrap_or(&[]).to_vec();
+            Ok(RangeChunk {
+                data,
+                total_size: Some(self.data.len() as u64),
+            })
+        }
+
+        fn total_size(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+
+        fn hint_extension(&self) -> Option<&str> {
+            Some("mp4")
+        }
+    }
+
+    fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn read_box_header_rejects_malformed_nonzero_sizes() {
+        for bad_size32 in 2_u32..=7 {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&bad_size32.to_be_bytes());
+            buf.extend_from_slice(b"moov");
+            assert!(
+                read_box_header(&buf, 0).is_none(),
+                "size32={bad_size32} must be rejected"
+            );
+        }
+
+        for bad_size64 in [0_u64, 1, 8, 15] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&1_u32.to_be_bytes());
+            buf.extend_from_slice(b"moov");
+            buf.extend_from_slice(&bad_size64.to_be_bytes());
+            assert!(
+                read_box_header(&buf, 0).is_none(),
+                "size32=1 with size64={bad_size64} must be rejected"
+            );
+        }
+
+        let mut valid_eof = Vec::new();
+        valid_eof.extend_from_slice(&0_u32.to_be_bytes());
+        valid_eof.extend_from_slice(b"moov");
+        let eof_header = read_box_header(&valid_eof, 0).expect("size32=0 is valid EOF box");
+        assert_eq!(eof_header.total_size, 0);
+        assert_eq!(eof_header.payload_offset, 8);
+    }
+
+    #[tokio::test]
+    async fn parse_mp4_handles_eof_sized_moov_fetched_via_moov_location_without_panicking() {
+        // Build `ftyp` + EOF-sized `moov` (`size32 == 0`) containing a valid `mvhd`.
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(&0_u32.to_be_bytes());
+        let ftyp = make_box(b"ftyp", &ftyp_payload);
+
+        let mut mvhd_payload = vec![0_u8; 20];
+        mvhd_payload[12..16].copy_from_slice(&1000_u32.to_be_bytes()); // timescale = 1000
+        mvhd_payload[16..20].copy_from_slice(&5000_u32.to_be_bytes()); // duration = 5s
+        let mvhd = make_box(b"mvhd", &mvhd_payload);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&0_u32.to_be_bytes()); // EOF-sized moov
+        file.extend_from_slice(b"moov");
+        file.extend_from_slice(&mvhd);
+
+        // Give a truncated head window that includes `ftyp` and the 8-byte `moov` header,
+        // forcing `parse_mp4` to take the `moov_location` Range fetch branch.
+        let head = RangeChunk {
+            data: file[..ftyp.len() + 8].to_vec(),
+            total_size: Some(file.len() as u64),
+        };
+        let source = MemoryRangeSource { data: file };
+        let parsed = parse_mp4(&source, &head)
+            .await
+            .expect("EOF-sized moov must parse cleanly");
+        assert_eq!(parsed.container.as_deref(), Some("mp4"));
+        assert_eq!(parsed.duration_ticks, Some(5 * 10_000_000));
+    }
+
+    #[tokio::test]
+    async fn parse_mp4_rejects_malformed_box_sizes_inside_moov_without_panicking() {
+        // `moov` containing a child with size32 == 4 and another with size32 == 1, size64 == 8.
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&4_u32.to_be_bytes());
+        moov_payload.extend_from_slice(b"trak");
+        moov_payload.extend_from_slice(&1_u32.to_be_bytes());
+        moov_payload.extend_from_slice(b"mvhd");
+        moov_payload.extend_from_slice(&8_u64.to_be_bytes());
+        let file = make_box(b"moov", &moov_payload);
+
+        let head = RangeChunk {
+            data: file.clone(),
+            total_size: Some(file.len() as u64),
+        };
+        let source = MemoryRangeSource { data: file };
+        let parsed = parse_mp4(&source, &head)
+            .await
+            .expect("malformed child box must stop cleanly without panicking");
+        assert!(parsed.streams.is_empty());
+        assert!(find_child_box(&moov_payload, b"mvhd").is_none());
+    }
 }

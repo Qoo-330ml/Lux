@@ -19,7 +19,8 @@ use lux_plugin_protocol::{
     HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_PLAYBACK_USER_STATE_METHOD,
     HOST_RPC_NOT_ENABLED_CODE, HOST_SIDECAR_WRITE_DANMAKU_METHOD,
     HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HOST_STRM_DELETE_METHOD, HOST_STRM_TRIGGER_SCAN_METHOD,
-    HOST_STRM_UPSERT_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD, PLUGIN_API_VERSION_V2,
+    HOST_STRM_UPSERT_METHOD, HOST_TASK_REPORT_PROGRESS_METHOD, HostMetadataSearchResult,
+    HostStrmDeleteResult, HostStrmTriggerScanResult, HostStrmUpsertResult, PLUGIN_API_VERSION_V2,
     PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD, PluginHealthRpcResult,
     PluginHelloRpcRequest, PluginHelloRpcResult, PluginManifest, PluginRequest, PluginResponse,
     PluginShutdownRpcResult, PluginWireMessage, required_host_api_permission,
@@ -155,6 +156,18 @@ fn validate_plugin_directory(dir: &Path) -> Result<ValidationSummary, String> {
 }
 
 fn validate_plugin_zip(archive_path: &Path) -> Result<ValidationSummary, String> {
+    validate_plugin_zip_with_limits(
+        archive_path,
+        MAX_PLUGIN_MANIFEST_BYTES,
+        MAX_PLUGIN_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn validate_plugin_zip_with_limits(
+    archive_path: &Path,
+    max_manifest_bytes: u64,
+    max_uncompressed_bytes: u64,
+) -> Result<ValidationSummary, String> {
     let metadata = fs::metadata(archive_path)
         .map_err(|error| format!("cannot inspect archive {}: {error}", archive_path.display()))?;
     if metadata.len() > MAX_PLUGIN_ARCHIVE_BYTES {
@@ -180,43 +193,80 @@ fn validate_plugin_zip(archive_path: &Path) -> Result<ValidationSummary, String>
     let mut entry_hashes = std::collections::HashMap::<PathBuf, String>::new();
 
     for index in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(index)
             .map_err(|error| format!("failed reading archive entry {index}: {error}"))?;
         let rel = parse_safe_relative_path(entry.name())?;
         if entry.is_dir() {
             continue;
         }
-        total_uncompressed = total_uncompressed
-            .checked_add(entry.size())
-            .ok_or_else(|| "archive uncompressed size overflow".to_owned())?;
-        if total_uncompressed > MAX_PLUGIN_UNCOMPRESSED_BYTES {
+        let remaining_budget = max_uncompressed_bytes.saturating_sub(total_uncompressed);
+        if entry.size() > remaining_budget {
             return Err(format!(
-                "archive uncompressed size exceeds {} bytes",
-                MAX_PLUGIN_UNCOMPRESSED_BYTES
+                "archive uncompressed size exceeds {max_uncompressed_bytes} bytes"
             ));
         }
         if rel == Path::new("manifest.json") {
-            if entry.size() > MAX_PLUGIN_MANIFEST_BYTES {
-                return Err("manifest.json exceeds 1 MiB limit".to_owned());
+            if manifest_bytes.is_some() {
+                return Err("archive contains duplicate entry 'manifest.json'".to_owned());
             }
+            if entry.size() > max_manifest_bytes {
+                return Err(format!(
+                    "manifest.json exceeds {max_manifest_bytes} byte limit"
+                ));
+            }
+            let manifest_cap = max_manifest_bytes.min(remaining_budget);
             let mut bytes = Vec::new();
             entry
+                .take(manifest_cap.saturating_add(1))
                 .read_to_end(&mut bytes)
                 .map_err(|error| format!("failed reading manifest.json: {error}"))?;
+            let actual_len = bytes.len() as u64;
+            if actual_len > max_manifest_bytes {
+                return Err(format!(
+                    "manifest.json exceeds {max_manifest_bytes} byte limit"
+                ));
+            }
+            if actual_len > remaining_budget {
+                return Err(format!(
+                    "archive uncompressed size exceeds {max_uncompressed_bytes} bytes"
+                ));
+            }
+            total_uncompressed = total_uncompressed
+                .checked_add(actual_len)
+                .ok_or_else(|| "archive uncompressed size overflow".to_owned())?;
             manifest_bytes = Some(bytes);
         } else {
+            if entry_hashes.contains_key(&rel) {
+                return Err(format!(
+                    "archive contains duplicate entry '{}'",
+                    rel.display()
+                ));
+            }
+            let mut limited = entry.take(remaining_budget.saturating_add(1));
             let mut hasher = Sha256::new();
             let mut buf = [0_u8; 8192];
+            let mut entry_bytes = 0_u64;
             loop {
-                let n = entry
+                let n = limited
                     .read(&mut buf)
                     .map_err(|error| format!("failed hashing '{}': {error}", rel.display()))?;
                 if n == 0 {
                     break;
                 }
+                entry_bytes = entry_bytes
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "archive uncompressed size overflow".to_owned())?;
+                if entry_bytes > remaining_budget {
+                    return Err(format!(
+                        "archive uncompressed size exceeds {max_uncompressed_bytes} bytes"
+                    ));
+                }
                 hasher.update(&buf[..n]);
             }
+            total_uncompressed = total_uncompressed
+                .checked_add(entry_bytes)
+                .ok_or_else(|| "archive uncompressed size overflow".to_owned())?;
             entry_hashes.insert(rel, hex_encode(&hasher.finalize()));
         }
     }
@@ -677,51 +727,99 @@ impl MockHostSession {
                 PluginResponse::ok(request.id, json!({ "accepted": true }))
             }
             HOST_STRM_UPSERT_METHOD => {
+                let library_id = request
+                    .params
+                    .get("libraryId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lib-mock-1")
+                    .to_owned();
                 let relative_path = request
                     .params
                     .get("relativePath")
                     .and_then(Value::as_str)
-                    .unwrap_or("Movie/demo.strm");
+                    .unwrap_or("Movie/demo.strm")
+                    .to_owned();
+                let bytes = request
+                    .params
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map_or(42, |content| content.len() + 1);
+                let result = HostStrmUpsertResult {
+                    ok: true,
+                    library_id,
+                    relative_path,
+                    bytes,
+                    created: true,
+                };
                 PluginResponse::ok(
                     request.id,
-                    json!({
-                        "ok": true,
-                        "relativePath": relative_path,
-                        "bytesWritten": 42,
-                        "created": true
-                    }),
+                    serde_json::to_value(result).unwrap_or_else(|_| json!({})),
                 )
             }
-            HOST_STRM_DELETE_METHOD => PluginResponse::ok(
-                request.id,
-                json!({
-                    "ok": true,
-                    "deleted": true,
-                    "prunedDirs": 0
-                }),
-            ),
-            HOST_STRM_TRIGGER_SCAN_METHOD => {
-                let count = request
+            HOST_STRM_DELETE_METHOD => {
+                let library_id = request
                     .params
-                    .get("relativePaths")
+                    .get("libraryId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lib-mock-1")
+                    .to_owned();
+                let relative_path = request
+                    .params
+                    .get("relativePath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Movie/demo.strm")
+                    .to_owned();
+                let result = HostStrmDeleteResult {
+                    ok: true,
+                    deleted: true,
+                    library_id,
+                    relative_path,
+                };
+                PluginResponse::ok(
+                    request.id,
+                    serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+                )
+            }
+            HOST_STRM_TRIGGER_SCAN_METHOD => {
+                let library_id = request
+                    .params
+                    .get("libraryId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lib-mock-1")
+                    .to_owned();
+                let paths_count = request
+                    .params
+                    .get("paths")
                     .and_then(Value::as_array)
                     .map(Vec::len)
                     .unwrap_or(0);
+                let deleted_paths_count = request
+                    .params
+                    .get("deletedPaths")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let result = HostStrmTriggerScanResult {
+                    ok: true,
+                    library_id,
+                    job_id: Some("job-mock-1".to_owned()),
+                    queued_paths: paths_count + deleted_paths_count,
+                };
                 PluginResponse::ok(
                     request.id,
-                    json!({
-                        "ok": true,
-                        "queuedPaths": count,
-                        "jobId": "job-mock-1"
-                    }),
+                    serde_json::to_value(result).unwrap_or_else(|_| json!({})),
                 )
             }
-            HOST_METADATA_SEARCH_METHOD => PluginResponse::ok(
-                request.id,
-                json!({
-                    "items": []
-                }),
-            ),
+            HOST_METADATA_SEARCH_METHOD => {
+                let result = HostMetadataSearchResult {
+                    provider_key: "tmdb".to_owned(),
+                    items: Vec::new(),
+                };
+                PluginResponse::ok(
+                    request.id,
+                    serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+                )
+            }
             _ => PluginResponse::error(request.id, "METHOD_NOT_FOUND", "unknown host RPC method"),
         }
     }
@@ -1288,7 +1386,10 @@ mod tests {
                 .expect("valid json");
         assert_eq!(manifest_v1["properties"]["apiVersion"]["const"], 1);
         assert!(rpc_v1["$defs"]["request"].is_object());
-        assert_eq!(manifest_v2["properties"]["apiVersion"]["const"], 2);
+        assert_eq!(
+            manifest_v2["properties"]["apiVersion"]["enum"],
+            json!([2, 3])
+        );
         assert!(rpc_v2["$defs"]["pluginToHostMethods"].is_object());
     }
 
@@ -1414,8 +1515,264 @@ for line in sys.stdin:
                     let report = run_conformance(&out_dir, None, default_timeout())
                         .expect("python scaffold passes conformance");
                     assert!(report.passed, "conformance failed: {:?}", report.checks);
+
+                    if template == ScaffoldTemplate::Danmaku {
+                        use lux_plugin_protocol::{
+                            DanmakuFetchResult, DanmakuMatchRpcResult, DanmakuMatchStatus,
+                        };
+                        let match_resp = dev_call(
+                            &out_dir,
+                            "danmaku.match",
+                            json!({"fileName": "Demo.mkv"}),
+                            None,
+                            default_timeout(),
+                            false,
+                        )
+                        .expect("danmaku.match succeeds");
+                        let parsed_match: DanmakuMatchRpcResult =
+                            serde_json::from_value(match_resp.result.expect("match result"))
+                                .expect("danmaku.match matches protocol");
+                        assert_eq!(parsed_match.status, DanmakuMatchStatus::NoMatch);
+
+                        let fetch_resp = dev_call(
+                            &out_dir,
+                            "danmaku.fetch",
+                            json!({"episodeId": "ep-1"}),
+                            None,
+                            default_timeout(),
+                            false,
+                        )
+                        .expect("danmaku.fetch succeeds");
+                        let parsed_fetch: DanmakuFetchResult =
+                            serde_json::from_value(fetch_resp.result.expect("fetch result"))
+                                .expect("danmaku.fetch matches protocol");
+                        assert!(!parsed_fetch.xml_base64.is_empty());
+                    }
+                } else if lang == ScaffoldLang::Rust {
+                    let main_rs =
+                        fs::read_to_string(out_dir.join("src/main.rs")).expect("rust main.rs");
+                    assert!(
+                        !main_rs.contains("=> json!("),
+                        "Rust scaffold arms must return (Value, bool) tuples: {main_rs}"
+                    );
+                    if template == ScaffoldTemplate::Danmaku {
+                        assert!(main_rs.contains("\"NO_MATCH\""));
+                        assert!(main_rs.contains("\"xmlBase64\""));
+                    }
+                } else if lang == ScaffoldLang::Go && template == ScaffoldTemplate::Danmaku {
+                    let main_go =
+                        fs::read_to_string(out_dir.join("cmd/plugin/main.go")).expect("go main.go");
+                    assert!(main_go.contains("\"NO_MATCH\""));
+                    assert!(main_go.contains("\"xmlBase64\""));
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_plugin_zip_rejects_duplicate_entries_and_oversized_decompression() {
+        use std::io::Write as _;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        let sample_manifest = serde_json::to_vec(&json!({
+            "formatVersion": 1,
+            "id": "org.example.zip-check",
+            "name": "Zip Check",
+            "version": "0.1.0",
+            "apiVersion": 2,
+            "runtime": { "kind": "process", "entrypoint": "binaries/plugin" },
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["events.subscribe"],
+            "subscribedEvents": ["MEDIA_ADDED"],
+            "files": []
+        }))
+        .expect("manifest bytes");
+
+        let temp = tempdir().expect("tempdir");
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        // 1. Duplicate normalized regular entry must be rejected.
+        let dup_entry_zip = temp.path().join("dup-entry.zip");
+        {
+            let mut writer = ZipWriter::new(fs::File::create(&dup_entry_zip).expect("create zip"));
+            writer
+                .start_file("manifest.json", opts)
+                .expect("start manifest");
+            writer.write_all(&sample_manifest).expect("write manifest");
+            writer
+                .start_file("binaries/plugin", opts)
+                .expect("start bin 1");
+            writer.write_all(b"#!/bin/sh\n").expect("write bin 1");
+            writer
+                .start_file("./binaries/plugin", opts)
+                .expect("start bin 2");
+            writer.write_all(b"#!/bin/sh\nevil\n").expect("write bin 2");
+            writer.finish().expect("finish zip");
+        }
+        let dup_err = validate_plugin_path(&dup_entry_zip).expect_err("duplicate entry must fail");
+        assert!(dup_err.contains("duplicate entry"), "{dup_err}");
+
+        // 2. Duplicate manifest.json must be rejected.
+        let dup_manifest_zip = temp.path().join("dup-manifest.zip");
+        {
+            let mut writer =
+                ZipWriter::new(fs::File::create(&dup_manifest_zip).expect("create zip"));
+            writer
+                .start_file("manifest.json", opts)
+                .expect("start manifest 1");
+            writer
+                .write_all(&sample_manifest)
+                .expect("write manifest 1");
+            writer
+                .start_file("./manifest.json", opts)
+                .expect("start manifest 2");
+            writer
+                .write_all(&sample_manifest)
+                .expect("write manifest 2");
+            writer
+                .start_file("binaries/plugin", opts)
+                .expect("start bin");
+            writer.write_all(b"#!/bin/sh\n").expect("write bin");
+            writer.finish().expect("finish zip");
+        }
+        let dup_manifest_err =
+            validate_plugin_path(&dup_manifest_zip).expect_err("duplicate manifest must fail");
+        assert!(
+            dup_manifest_err.contains("duplicate entry 'manifest.json'"),
+            "{dup_manifest_err}"
+        );
+
+        // 3. Oversized uncompressed payload is rejected against configured byte limit.
+        let big_payload_zip = temp.path().join("big-payload.zip");
+        {
+            let mut writer =
+                ZipWriter::new(fs::File::create(&big_payload_zip).expect("create zip"));
+            writer
+                .start_file("manifest.json", opts)
+                .expect("start manifest");
+            writer.write_all(&sample_manifest).expect("write manifest");
+            writer
+                .start_file("binaries/plugin", opts)
+                .expect("start bin");
+            writer.write_all(&[b'A'; 4096]).expect("write payload");
+            writer.finish().expect("finish zip");
+        }
+        let size_err = super::validate_plugin_zip_with_limits(&big_payload_zip, 4096, 2048)
+            .expect_err("uncompressed limit exceeded must fail");
+        assert!(size_err.contains("uncompressed size exceeds"), "{size_err}");
+
+        let manifest_err = super::validate_plugin_zip_with_limits(&big_payload_zip, 64, 65536)
+            .expect_err("manifest limit exceeded must fail");
+        assert!(
+            manifest_err.contains("manifest.json exceeds"),
+            "{manifest_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_mock_host_strm_and_metadata_responses_match_protocol_dtos() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use lux_plugin_protocol::{
+            HostMetadataSearchResult, HostStrmDeleteResult, HostStrmTriggerScanResult,
+            HostStrmUpsertResult,
+        };
+
+        let temp = tempdir().expect("tempdir");
+        let plugin_dir = temp.path().join("v2-strm-mock");
+        fs::create_dir_all(plugin_dir.join("binaries")).expect("binaries dir");
+        let bin = plugin_dir.join("binaries/plugin");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "method" not in msg:
+        continue
+    req_id = msg["id"]
+    method = msg["method"]
+    if method == "plugin.hello":
+        send({"id": req_id, "result": {"protocolVersion": 2, "supportsBidirectionalRpc": True}})
+    elif method == "task.run":
+        send({"id": "h1", "method": "host.strm.upsert", "params": {"libraryId": "lib-9", "relativePath": "Film/A.strm", "content": "lux-plugin://org.example.mock/1"}})
+        upsert = json.loads(sys.stdin.readline())["result"]
+        send({"id": "h2", "method": "host.strm.delete", "params": {"libraryId": "lib-9", "relativePath": "Film/A.strm"}})
+        deleted = json.loads(sys.stdin.readline())["result"]
+        send({"id": "h3", "method": "host.strm.triggerScan", "params": {"libraryId": "lib-9", "paths": ["Film/A.strm", "Film/B.strm"], "deletedPaths": ["Film/C.strm"]}})
+        scan = json.loads(sys.stdin.readline())["result"]
+        send({"id": "h4", "method": "host.metadata.search", "params": {"query": "Matrix", "itemType": "MOVIE"}})
+        meta = json.loads(sys.stdin.readline())["result"]
+        send({"id": req_id, "result": {"upsert": upsert, "deleted": deleted, "scan": scan, "meta": meta}})
+    elif method == "plugin.shutdown":
+        send({"id": req_id, "result": {"ok": True}})
+        break
+    else:
+        send({"id": req_id, "error": {"code": "METHOD_NOT_FOUND", "message": "unknown"}})
+"#;
+        fs::write(&bin, script).expect("write script");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let manifest = json!({
+            "formatVersion": 1,
+            "id": "org.example.v2-strm-mock",
+            "name": "V2 STRM Mock",
+            "version": "0.1.0",
+            "apiVersion": 2,
+            "runtime": { "kind": "process", "entrypoint": "binaries/plugin" },
+            "type": "general",
+            "category": "AUTOMATION",
+            "capabilities": ["tasks.run"],
+            "scheduledTasks": [{
+                "taskType": "PLUGIN_TASK:sync",
+                "ownerType": "GLOBAL",
+                "name": "Sync",
+                "description": "Sync task",
+                "defaultSchedule": "0 */6 * * *"
+            }],
+            "permissions": { "hostApi": ["strm.write", "metadata.read"] }
+        });
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let response = dev_call(
+            &plugin_dir,
+            "task.run",
+            json!({ "runId": "r1", "taskType": "PLUGIN_TASK:sync" }),
+            None,
+            default_timeout(),
+            false,
+        )
+        .expect("task.run succeeds");
+        let result = response.result.expect("result present");
+        let upsert: HostStrmUpsertResult =
+            serde_json::from_value(result["upsert"].clone()).expect("HostStrmUpsertResult");
+        assert_eq!(upsert.library_id, "lib-9");
+        assert_eq!(upsert.relative_path, "Film/A.strm");
+        assert_eq!(upsert.bytes, "lux-plugin://org.example.mock/1".len() + 1);
+
+        let deleted: HostStrmDeleteResult =
+            serde_json::from_value(result["deleted"].clone()).expect("HostStrmDeleteResult");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.library_id, "lib-9");
+        assert_eq!(deleted.relative_path, "Film/A.strm");
+
+        let scan: HostStrmTriggerScanResult =
+            serde_json::from_value(result["scan"].clone()).expect("HostStrmTriggerScanResult");
+        assert_eq!(scan.library_id, "lib-9");
+        assert_eq!(scan.queued_paths, 3);
+        assert_eq!(scan.job_id.as_deref(), Some("job-mock-1"));
+
+        let meta: HostMetadataSearchResult =
+            serde_json::from_value(result["meta"].clone()).expect("HostMetadataSearchResult");
+        assert_eq!(meta.provider_key, "tmdb");
+        assert!(meta.items.is_empty());
     }
 }

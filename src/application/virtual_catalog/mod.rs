@@ -2276,9 +2276,7 @@ fn project_episode_detail_to_lux_dto(
         .unwrap_or_else(|| format!("第 {en} 集"));
     let series_id = vid.series_parent().map(VirtualItemId::to_emby_id);
     let season_id = vid.season_parent().map(VirtualItemId::to_emby_id);
-    let air_date = sub_ep
-        .map(|e| e.air_date.trim())
-        .filter(|s| !s.is_empty());
+    let air_date = sub_ep.map(|e| e.air_date.trim()).filter(|s| !s.is_empty());
     json!({
         "id": vid.to_emby_id(),
         "libraryId": VIRTUAL_LUX_LIBRARY_ID,

@@ -1304,10 +1304,10 @@ async fn builtin_range_probe_extracts_mkv_hdr_media_info_without_external_plugin
     .concat();
 
     let colour = [
-        ebml_uint(&[0x55, 0xb1], 9), // bt2020nc
-        ebml_uint(&[0x55, 0xb9], 1), // tv
+        ebml_uint(&[0x55, 0xb1], 9),  // bt2020nc
+        ebml_uint(&[0x55, 0xb9], 1),  // tv
         ebml_uint(&[0x55, 0xba], 16), // smpte2084
-        ebml_uint(&[0x55, 0xbb], 9), // bt2020
+        ebml_uint(&[0x55, 0xbb], 9),  // bt2020
     ]
     .concat();
     let video = [
@@ -1387,10 +1387,7 @@ async fn builtin_range_probe_extracts_mkv_hdr_media_info_without_external_plugin
         bytes_sent: Arc<AtomicUsize>,
     }
 
-    async fn serve_mkv(
-        State(state): State<RangeState>,
-        headers: HeaderMap,
-    ) -> impl IntoResponse {
+    async fn serve_mkv(State(state): State<RangeState>, headers: HeaderMap) -> impl IntoResponse {
         let total = state.data.len();
         if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
             && let Some(spec) = range_val.strip_prefix("bytes=")
@@ -1481,14 +1478,16 @@ async fn builtin_range_probe_extracts_mkv_hdr_media_info_without_external_plugin
     assert_eq!(job.status, "COMPLETED");
     assert_eq!(job.processed_count, 1);
     assert_eq!(job.total_count, 1);
-    assert!(job.error.is_none(), "unexpected probe job error: {:?}", job.error);
+    assert!(
+        job.error.is_none(),
+        "unexpected probe job error: {:?}",
+        job.error
+    );
 
     let (container, duration_ticks, size_bytes): (Option<String>, Option<i64>, Option<i64>) =
-        sqlx::query_as(
-            "SELECT container, duration_ticks, size FROM media_sources LIMIT 1",
-        )
-        .fetch_one(database.pool())
-        .await?;
+        sqlx::query_as("SELECT container, duration_ticks, size FROM media_sources LIMIT 1")
+            .fetch_one(database.pool())
+            .await?;
     assert_eq!(container.as_deref(), Some("matroska"));
     assert_eq!(duration_ticks, Some(600_000_000));
     assert_eq!(size_bytes, Some(mkv.len() as i64));

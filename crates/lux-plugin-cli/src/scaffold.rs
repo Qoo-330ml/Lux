@@ -352,11 +352,11 @@ fn build_python_entrypoint(options: &InitOptions) -> String {
         }
         ScaffoldTemplate::Danmaku => {
             r#"    elif method == "danmaku.match":
-        send({"id": req_id, "result": {"status": "UNMATCHED"}})
+        send({"id": req_id, "result": {"status": "NO_MATCH"}})
     elif method == "danmaku.search":
         send({"id": req_id, "result": {"candidates": []}})
     elif method == "danmaku.fetch":
-        send({"id": req_id, "result": {"xml": "<i><d p=\"1.0,1,25,16777215,1700000000,0,0,1\">hello</d></i>"}})"#
+        send({"id": req_id, "result": {"xmlBase64": "PGk+PGQgcD0iMS4wLDEsMjUsMTY3NzcyMTUsMTcwMDAwMDAwMCwwLDAsMSI+aGVsbG88L2Q+PC9pPg=="}})"#
         }
         ScaffoldTemplate::Metadata => {
             r#"    elif method == "metadata.search":
@@ -498,27 +498,62 @@ serde_json = "1"
 fn build_rust_main(options: &InitOptions) -> String {
     let custom_arm = match options.template {
         ScaffoldTemplate::General => {
-            r#"            "event.dispatch" => json!({ "handled": true }),
-            "task.run" => json!({ "status": "COMPLETED", "processed": 0 }),"#
+            r#"            "event.dispatch" => (
+                json!({ "id": id, "result": { "handled": true } }),
+                false,
+            ),
+            "task.run" => (
+                json!({ "id": id, "result": { "status": "COMPLETED", "processed": 0 } }),
+                false,
+            ),"#
         }
         ScaffoldTemplate::Subtitle => {
-            r#"            "subtitle.search" => json!({ "candidates": [] }),
-            "subtitle.download" => json!({
-                "format": "srt",
-                "language": "zh-CN",
-                "content": "1\n00:00:01,000 --> 00:00:03,000\nHello from Lux subtitle plugin\n",
-                "forced": false,
-                "hearingImpaired": false
-            }),"#
+            r#"            "subtitle.search" => (
+                json!({ "id": id, "result": { "candidates": [] } }),
+                false,
+            ),
+            "subtitle.download" => (
+                json!({
+                    "id": id,
+                    "result": {
+                        "format": "srt",
+                        "language": "zh-CN",
+                        "content": "1\n00:00:01,000 --> 00:00:03,000\nHello from Lux subtitle plugin\n",
+                        "forced": false,
+                        "hearingImpaired": false
+                    }
+                }),
+                false,
+            ),"#
         }
         ScaffoldTemplate::Danmaku => {
-            r#"            "danmaku.match" => json!({ "status": "UNMATCHED" }),
-            "danmaku.search" => json!({ "candidates": [] }),
-            "danmaku.fetch" => json!({ "xml": "<i></i>" }),"#
+            r#"            "danmaku.match" => (
+                json!({ "id": id, "result": { "status": "NO_MATCH" } }),
+                false,
+            ),
+            "danmaku.search" => (
+                json!({ "id": id, "result": { "candidates": [] } }),
+                false,
+            ),
+            "danmaku.fetch" => (
+                json!({
+                    "id": id,
+                    "result": {
+                        "xmlBase64": "PGk+PGQgcD0iMS4wLDEsMjUsMTY3NzcyMTUsMTcwMDAwMDAwMCwwLDAsMSI+aGVsbG88L2Q+PC9pPg=="
+                    }
+                }),
+                false,
+            ),"#
         }
         ScaffoldTemplate::Metadata => {
-            r#"            "metadata.search" => json!({ "items": [] }),
-            "metadata.get" => json!({ "item": null }),"#
+            r#"            "metadata.search" => (
+                json!({ "id": id, "result": { "items": [] } }),
+                false,
+            ),
+            "metadata.get" => (
+                json!({ "id": id, "result": { "item": null } }),
+                false,
+            ),"#
         }
     };
 
@@ -631,11 +666,11 @@ fn build_go_main(options: &InitOptions) -> String {
         }
         ScaffoldTemplate::Danmaku => {
             r#"	case "danmaku.match":
-		writeJSON(map[string]any{"id": req.ID, "result": map[string]any{"status": "UNMATCHED"}})
+		writeJSON(map[string]any{"id": req.ID, "result": map[string]any{"status": "NO_MATCH"}})
 	case "danmaku.search":
 		writeJSON(map[string]any{"id": req.ID, "result": map[string]any{"candidates": []any{}}})
 	case "danmaku.fetch":
-		writeJSON(map[string]any{"id": req.ID, "result": map[string]any{"xml": "<i></i>"}})"#
+		writeJSON(map[string]any{"id": req.ID, "result": map[string]any{"xmlBase64": "PGk+PGQgcD0iMS4wLDEsMjUsMTY3NzcyMTUsMTcwMDAwMDAwMCwwLDAsMSI+aGVsbG88L2Q+PC9pPg=="}})"#
         }
         ScaffoldTemplate::Metadata => {
             r#"	case "metadata.search":

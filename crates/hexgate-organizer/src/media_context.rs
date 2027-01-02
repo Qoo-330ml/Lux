@@ -9,9 +9,9 @@ use hexgate_core::{HexError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::parser::{
-    apply_bare_numeric_episode, apply_trailing_tv_episode, apply_tv_miniseries_part,
+    ParsedMedia, apply_bare_numeric_episode, apply_trailing_tv_episode, apply_tv_miniseries_part,
     has_explicit_season_marker, is_episode_name, is_extra_or_sample_video, is_video_file,
-    parse_media_filename, parse_season_from_path_dirs, should_skip_episode, ParsedMedia,
+    parse_media_filename, parse_season_from_path_dirs, should_skip_episode,
 };
 
 pub const MEDIA_ERROR_CONTEXT_INVALID: &str = "MEDIA_CONTEXT_INVALID";
@@ -288,7 +288,9 @@ impl LockedMediaContext {
                 parse_season_from_path_dirs(video).filter(|&s| s >= 0)
             };
 
-            if let (Some(eff_s), Some(lock_s)) = (effective_season, self.season_number.filter(|&s| s >= 0)) {
+            if let (Some(eff_s), Some(lock_s)) =
+                (effective_season, self.season_number.filter(|&s| s >= 0))
+            {
                 if lock_s > 0 && eff_s > 0 && eff_s != lock_s {
                     return Err(HexError::InvalidInput(format!(
                         "{MEDIA_ERROR_IDENTITY}: 文件 {file_name} 的季号 S{eff_s:02} 与订阅季号 S{lock_s:02} 不一致"
@@ -338,36 +340,48 @@ mod tests {
     #[test]
     fn validates_locked_movie_and_tv_contexts_and_preserves_season0() {
         let movie_ctx = LockedMediaContext::locked("movie", 27205, "Inception");
-        assert!(movie_ctx
-            .validate_files(&["/Inbox/Inception.2010.2160p.mkv".into()])
-            .is_ok());
-        assert!(movie_ctx
-            .validate_files(&[
-                "/Inbox/Inception.2010.2160p.mkv".into(),
-                "/Inbox/Inception.2010.Trailer.mkv".into(),
-            ])
-            .is_ok());
-        assert!(movie_ctx
-            .validate_files(&["/Inbox/Severance.S01E01.mkv".into()])
-            .is_err());
+        assert!(
+            movie_ctx
+                .validate_files(&["/Inbox/Inception.2010.2160p.mkv".into()])
+                .is_ok()
+        );
+        assert!(
+            movie_ctx
+                .validate_files(&[
+                    "/Inbox/Inception.2010.2160p.mkv".into(),
+                    "/Inbox/Inception.2010.Trailer.mkv".into(),
+                ])
+                .is_ok()
+        );
+        assert!(
+            movie_ctx
+                .validate_files(&["/Inbox/Severance.S01E01.mkv".into()])
+                .is_err()
+        );
 
         let tv_ctx = LockedMediaContext::locked("tv", 95396, "Severance")
             .with_season(2)
             .with_episode_range(1, 10);
-        assert!(tv_ctx
-            .validate_files(&[
-                "/Inbox/Severance.S02E01.mkv".into(),
-                "/Inbox/Severance.S00E01.Special.mkv".into(),
-            ])
-            .is_ok());
+        assert!(
+            tv_ctx
+                .validate_files(&[
+                    "/Inbox/Severance.S02E01.mkv".into(),
+                    "/Inbox/Severance.S00E01.Special.mkv".into(),
+                ])
+                .is_ok()
+        );
         // Wrong season blocked
-        assert!(tv_ctx
-            .validate_files(&["/Inbox/Severance.S01E01.mkv".into()])
-            .is_err());
+        assert!(
+            tv_ctx
+                .validate_files(&["/Inbox/Severance.S01E01.mkv".into()])
+                .is_err()
+        );
         // Out of episode range blocked
-        assert!(tv_ctx
-            .validate_files(&["/Inbox/Severance.S02E12.mkv".into()])
-            .is_err());
+        assert!(
+            tv_ctx
+                .validate_files(&["/Inbox/Severance.S02E12.mkv".into()])
+                .is_err()
+        );
 
         // Season 0 fallback preserved
         let s0_ctx = LockedMediaContext::locked("tv", 95396, "Severance").with_season(0);

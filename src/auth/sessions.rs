@@ -24,9 +24,6 @@ use super::cache::{ExpiringCache, ParsedIpCidrCache};
 
 const SESSION_LIFETIME_SECONDS: i64 = 30 * 24 * 60 * 60;
 
-/// Upper bound for one access-rule snapshot; the per-user rule list is tiny in practice.
-const ACCESS_RULE_SNAPSHOT_LIMIT: i64 = 400;
-
 /// Device inventory timestamps (`user_devices.last_seen_at`) do not need second-level precision.
 /// Upserting `user_devices` on every authenticated Web request (API calls plus every image load)
 /// turns a single page load into dozens of concurrent SQLite write transactions, so keep an
@@ -433,25 +430,23 @@ impl WebAuthService {
         let Some(principal) = self.web_principal(&token_hash).await? else {
             return Ok(PrincipalResolution::Unauthenticated);
         };
-        let rules = self.rule_snapshot(&principal.user_id).await?;
-        let ip_rule_count = rules
-            .iter()
-            .filter(|(rule_type, _)| rule_type == "IP_CIDR")
-            .count();
-        if ip_rule_count > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+        let (ip_rules, device_or_client_matched) = self
+            .database
+            .evaluate_user_access_blacklist_snapshot(
+                &principal.user_id,
+                principal.session.device_id.as_deref(),
+                Some("lux web"),
+                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+            )
+            .await?;
+        if ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
             return Err(WebAuthError::AccessRulesUnavailable);
         }
-        if ip_rule_count > 0 {
+        if !ip_rules.is_empty() {
             let blocked = match client_ip {
                 Some(client_ip) => self
                     .ip_cidr_cache
-                    .matches_address(
-                        client_ip,
-                        rules
-                            .iter()
-                            .filter(|(rule_type, _)| rule_type == "IP_CIDR")
-                            .map(|(_, value)| value.as_str()),
-                    )
+                    .matches_address(client_ip, ip_rules.iter().map(String::as_str))
                     .map_err(|_| WebAuthError::AccessRulesUnavailable)?,
                 // Without a resolvable client address the rule cannot be proven satisfied.
                 None => true,
@@ -461,15 +456,7 @@ impl WebAuthService {
                 return Ok(PrincipalResolution::Unauthenticated);
             }
         }
-        let device_id = principal.session.device_id.as_deref();
-        let denied = rules
-            .iter()
-            .any(|(rule_type, value)| match rule_type.as_str() {
-                "DEVICE" => device_id == Some(value.as_str()),
-                "CLIENT" => "lux web" == value,
-                _ => false,
-            });
-        if denied {
+        if device_or_client_matched {
             return Ok(PrincipalResolution::AccessDenied);
         }
         Ok(PrincipalResolution::Session(Box::new(
@@ -516,14 +503,6 @@ impl WebAuthService {
             user_id,
             snapshot,
         })))
-    }
-
-    /// Reads the enabled access rules that apply to a user (including global rules).
-    async fn rule_snapshot(&self, user_id: &str) -> Result<Vec<(String, String)>, WebAuthError> {
-        Ok(self
-            .database
-            .user_access_blacklist_rules_for_user(user_id, ACCESS_RULE_SNAPSHOT_LIMIT)
-            .await?)
     }
 
     async fn is_user_ip_blacklisted(
@@ -1345,6 +1324,29 @@ mod principal_tests {
         // Logout invalidates the cached credential immediately.
         service.logout(&token).await?;
         assert!(service.resolve(&token).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_principal_enforces_ip_rules_past_400_device_or_client_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (database, service, token, user_id) = fixture().await?;
+        for index in 0..405 {
+            add_rule(&database, &user_id, "CLIENT", &format!("client-{index:03}")).await;
+        }
+        add_rule(&database, &user_id, "IP_CIDR", "198.51.100.0/24").await;
+
+        let allowed_ip = Some("192.0.2.10".parse()?);
+        assert!(matches!(
+            service.resolve_principal(&token, allowed_ip).await?,
+            PrincipalResolution::Session(_)
+        ));
+
+        let blocked_ip = Some("198.51.100.42".parse()?);
+        assert!(matches!(
+            service.resolve_principal(&token, blocked_ip).await?,
+            PrincipalResolution::Unauthenticated
+        ));
         Ok(())
     }
 }

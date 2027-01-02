@@ -713,8 +713,8 @@ impl Database {
              JOIN media_items mi ON mi.id = ms.item_id
              JOIN libraries l ON l.id = mi.library_id
                                AND l.is_enabled = 1 AND l.system_kind IS NULL
-             WHERE (ms.title ILIKE ? OR ms.original_title ILIKE ? OR ms.sort_title ILIKE ?
-                    OR ms.aliases ILIKE ?)
+             WHERE (ms.title ILIKE ? ESCAPE '!' OR ms.original_title ILIKE ? ESCAPE '!'
+                    OR ms.sort_title ILIKE ? ESCAPE '!' OR ms.aliases ILIKE ? ESCAPE '!')
                AND mi.removed_at IS NULL
                {item_type_filter}{CATALOG_VISIBLE_PREDICATE}{}{parent_scope_filter}{content_restriction_predicate}",
             library_filter.as_deref().unwrap_or_default(),

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use hexgate_core::{EmbyConfig, HexError, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const DEFAULT_STOP_VERIFY_DELAY: Duration = Duration::from_millis(1200);
 const DEFAULT_STOP_BETWEEN_DELAY: Duration = Duration::from_millis(300);
@@ -310,7 +310,10 @@ impl EmbyHttpClient {
         if id.is_empty() || self.base_url.is_empty() {
             return String::new();
         }
-        let mut url = self.endpoint(&format!("/Items/{}/Images/Primary", urlencoding::encode(id)));
+        let mut url = self.endpoint(&format!(
+            "/Items/{}/Images/Primary",
+            urlencoding::encode(id)
+        ));
         if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
             url.push_str("?tag=");
             url.push_str(&urlencoding::encode(t));
@@ -323,7 +326,10 @@ impl EmbyHttpClient {
         if id.is_empty() || self.base_url.is_empty() {
             return String::new();
         }
-        let mut url = self.endpoint(&format!("/Users/{}/Images/Primary", urlencoding::encode(id)));
+        let mut url = self.endpoint(&format!(
+            "/Users/{}/Images/Primary",
+            urlencoding::encode(id)
+        ));
         if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
             url.push_str("?tag=");
             url.push_str(&urlencoding::encode(t));
@@ -335,8 +341,10 @@ impl EmbyHttpClient {
         if self.api_key.is_empty() {
             msg
         } else {
-            msg.replace(&self.api_key, "[REDACTED]")
-                .replace(&urlencoding::encode(&self.api_key).into_owned(), "[REDACTED]")
+            msg.replace(&self.api_key, "[REDACTED]").replace(
+                &urlencoding::encode(&self.api_key).into_owned(),
+                "[REDACTED]",
+            )
         }
     }
 
@@ -373,7 +381,11 @@ impl EmbyHttpClient {
         payload: Option<&Value>,
         label: &str,
     ) -> Result<reqwest::Response> {
-        let client = if use_long { &self.long_http } else { &self.http };
+        let client = if use_long {
+            &self.long_http
+        } else {
+            &self.http
+        };
         let build = |url: String| {
             let mut req = client.request(method.clone(), url);
             if !self.api_key.is_empty() {
@@ -391,10 +403,9 @@ impl EmbyHttpClient {
         match self.use_emby_prefix() {
             Some(true) => {
                 let primary_url = self.url_for_prefix_mode(path, true);
-                let resp = build(primary_url)
-                    .send()
-                    .await
-                    .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))?;
+                let resp = build(primary_url).send().await.map_err(|e| {
+                    HexError::Network(self.redact_err(format!("{label} failed: {e}")))
+                })?;
                 if resp.status().as_u16() == 404 {
                     let fallback_url = self.url_for_prefix_mode(path, false);
                     if let Ok(fb_resp) = build(fallback_url).send().await
@@ -415,10 +426,9 @@ impl EmbyHttpClient {
             }
             None => {
                 let root_url = self.url_for_prefix_mode(path, false);
-                let resp = build(root_url)
-                    .send()
-                    .await
-                    .map_err(|e| HexError::Network(self.redact_err(format!("{label} failed: {e}"))))?;
+                let resp = build(root_url).send().await.map_err(|e| {
+                    HexError::Network(self.redact_err(format!("{label} failed: {e}")))
+                })?;
                 if resp.status().as_u16() != 404 {
                     self.set_detected_prefix(false);
                     return Ok(resp);
@@ -699,13 +709,7 @@ impl EmbyHttpClient {
         }
         let path = format!("/Users/{}", urlencoding::encode(uid));
         let resp = self
-            .send_with_emby_fallback(
-                reqwest::Method::GET,
-                &path,
-                None,
-                None,
-                "emby GET user",
-            )
+            .send_with_emby_fallback(reqwest::Method::GET, &path, None, None, "emby GET user")
             .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
@@ -741,10 +745,7 @@ impl EmbyHttpClient {
         enabled_folder_ids: &[String],
     ) -> Result<()> {
         let mut policy = self.fetch_user_policy(user_id).await?;
-        policy.insert(
-            "EnableAllFolders".into(),
-            Value::Bool(enable_all_folders),
-        );
+        policy.insert("EnableAllFolders".into(), Value::Bool(enable_all_folders));
         if enable_all_folders {
             policy.insert("EnabledFolders".into(), Value::Array(Vec::new()));
         } else {
@@ -1014,7 +1015,10 @@ impl EmbyHttpClient {
         Ok(result)
     }
 
-    pub async fn list_series(&self, min_date_last_saved: Option<&str>) -> Result<Vec<EmbySeriesItem>> {
+    pub async fn list_series(
+        &self,
+        min_date_last_saved: Option<&str>,
+    ) -> Result<Vec<EmbySeriesItem>> {
         let mut out = Vec::new();
         let mut start_index = 0usize;
         let limit = 500usize;
@@ -1164,10 +1168,7 @@ impl EmbyHttpClient {
                         .get("ParentIndexNumber")
                         .and_then(Value::as_i64)
                         .unwrap_or(0),
-                    index_number: it
-                        .get("IndexNumber")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
+                    index_number: it.get("IndexNumber").and_then(Value::as_i64).unwrap_or(0),
                     index_number_end: it
                         .get("IndexNumberEnd")
                         .and_then(Value::as_i64)
@@ -1260,10 +1261,7 @@ impl EmbyHttpClient {
 
     /// Fetch item metadata for MediaSegments resolution. For Episodes, prefers parent Series
     /// IMDb/TMDB/TVDB ProviderIds over episode-level IDs (matching Go `ItemDetailMetadata`).
-    pub async fn item_detail_metadata(
-        &self,
-        item_id: &str,
-    ) -> Result<Option<EmbyItemDetailMeta>> {
+    pub async fn item_detail_metadata(&self, item_id: &str) -> Result<Option<EmbyItemDetailMeta>> {
         let id = item_id.trim();
         if id.is_empty() {
             return Ok(None);
@@ -1273,13 +1271,7 @@ impl EmbyHttpClient {
             urlencoding::encode(id)
         );
         let resp = self
-            .send_with_emby_fallback(
-                reqwest::Method::GET,
-                &path,
-                None,
-                None,
-                "emby item detail",
-            )
+            .send_with_emby_fallback(reqwest::Method::GET, &path, None, None, "emby item detail")
             .await?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
@@ -1334,18 +1326,11 @@ impl EmbyHttpClient {
                 .get("ParentIndexNumber")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
-            episode_number: it
-                .get("IndexNumber")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
+            episode_number: it.get("IndexNumber").and_then(Value::as_i64).unwrap_or(0),
             imdb_id: provider_id_ignore_case(&pids, "Imdb"),
             tmdb_id: parse_i64_safe(&provider_id_ignore_case(&pids, "Tmdb")),
             tvdb_id: parse_i64_safe(&provider_id_ignore_case(&pids, "Tvdb")),
-            run_time_ms: it
-                .get("RunTimeTicks")
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                / 10_000,
+            run_time_ms: it.get("RunTimeTicks").and_then(Value::as_i64).unwrap_or(0) / 10_000,
             primary_image_tag: extract_primary_image_tag(it),
         };
         if meta.item_type.eq_ignore_ascii_case("Episode")
@@ -1381,7 +1366,9 @@ impl EmbyHttpClient {
         let vf_res = self.fetch_virtual_folders().await;
         if let Ok(ref vfolders) = vf_res
             && !vfolders.is_empty()
-            && vfolders.iter().any(|f| !f.path.is_empty() || !f.paths.is_empty())
+            && vfolders
+                .iter()
+                .any(|f| !f.path.is_empty() || !f.paths.is_empty())
         {
             return Ok(vfolders.clone());
         }
@@ -1616,16 +1603,10 @@ impl EmbyHttpClient {
                 .get("ParentIndexNumber")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
-            index_number: it
-                .get("IndexNumber")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
+            index_number: it.get("IndexNumber").and_then(Value::as_i64).unwrap_or(0),
             provider_ids: extract_provider_ids(it),
             primary_image_tag: extract_primary_image_tag(it),
-            run_time_ticks: it
-                .get("RunTimeTicks")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
+            run_time_ticks: it.get("RunTimeTicks").and_then(Value::as_i64).unwrap_or(0),
         }))
     }
 
@@ -1771,7 +1752,12 @@ impl EmbyHttpClient {
 fn parse_media_folder_value(item: &Value) -> EmbyMediaFolder {
     let id = ["ItemId", "Id", "Guid"]
         .iter()
-        .find_map(|k| item.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .find_map(|k| {
+            item.get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
         .to_owned();
     let name = item
@@ -1896,8 +1882,12 @@ mod tests {
 
     #[test]
     fn d6_p0_3_utf8_safe_base_and_path_endpoint_building() {
-        let client_prefixed = EmbyHttpClient::new("http://localhost/影音", "key").with_emby_prefix(true);
-        assert_eq!(client_prefixed.base_without_emby_suffix(), "http://localhost/影音");
+        let client_prefixed =
+            EmbyHttpClient::new("http://localhost/影音", "key").with_emby_prefix(true);
+        assert_eq!(
+            client_prefixed.base_without_emby_suffix(),
+            "http://localhost/影音"
+        );
         assert_eq!(
             client_prefixed.endpoint("/测试"),
             "http://localhost/影音/emby/测试"
@@ -1907,13 +1897,20 @@ mod tests {
             "http://localhost/影音/emby/测试"
         );
 
-        let client_root = EmbyHttpClient::new("http://localhost/影音", "key").with_emby_prefix(false);
+        let client_root =
+            EmbyHttpClient::new("http://localhost/影音", "key").with_emby_prefix(false);
         assert_eq!(client_root.endpoint("/测试"), "http://localhost/影音/测试");
-        assert_eq!(client_root.endpoint("/emby/测试"), "http://localhost/影音/测试");
+        assert_eq!(
+            client_root.endpoint("/emby/测试"),
+            "http://localhost/影音/测试"
+        );
 
         let client_with_suffix =
             EmbyHttpClient::new("http://localhost/影音/Emby", "key").with_emby_prefix(false);
-        assert_eq!(client_with_suffix.base_without_emby_suffix(), "http://localhost/影音");
+        assert_eq!(
+            client_with_suffix.base_without_emby_suffix(),
+            "http://localhost/影音"
+        );
         assert_eq!(
             client_with_suffix.endpoint("/测试"),
             "http://localhost/影音/测试"

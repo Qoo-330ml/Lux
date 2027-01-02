@@ -146,7 +146,7 @@ async fn attach_lux_auth_principal(
             JwtClaims {
                 sub: user.username_normalized,
                 user: display_user,
-                role: if user.is_admin {
+                role: if user.can_manage_server {
                     "admin".to_owned()
                 } else {
                     "user".to_owned()
@@ -182,7 +182,7 @@ async fn attach_lux_auth_principal(
             JwtClaims {
                 sub: session.user.username_normalized,
                 user: display_user,
-                role: if session.user.is_admin {
+                role: if session.user.can_manage_server {
                     "admin".to_owned()
                 } else {
                     "user".to_owned()

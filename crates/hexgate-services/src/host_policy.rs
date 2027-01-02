@@ -80,9 +80,7 @@ impl StorageHostPolicy {
 
         let cache_ttl_sec =
             extract_u64_field(policy_extra_json.as_ref(), &["cache_ttl_sec", "cache_ttl"])
-                .or_else(|| {
-                    extract_u64_field(extra_json.as_ref(), &["cache_ttl_sec", "cache_ttl"])
-                })
+                .or_else(|| extract_u64_field(extra_json.as_ref(), &["cache_ttl_sec", "cache_ttl"]))
                 .filter(|&v| v > 0)
                 .unwrap_or(DEFAULT_POLICY_CACHE_TTL_SEC);
 
@@ -272,11 +270,10 @@ impl HostPolicyRegistry {
         };
 
         let sem_permit = if let Some(ref sem) = entry.semaphore {
-            let p = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| HexError::Other(format!("host policy semaphore closed for {norm}")))?;
+            let p =
+                sem.clone().acquire_owned().await.map_err(|_| {
+                    HexError::Other(format!("host policy semaphore closed for {norm}"))
+                })?;
             Some(p)
         } else {
             None

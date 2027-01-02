@@ -3070,10 +3070,18 @@ fn strip_http_schemes(input: &str) -> (&'static str, &str) {
     let mut scheme = "http://";
     let mut rest = input.trim();
     loop {
-        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+        if rest
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+        {
             scheme = "https://";
             rest = &rest[8..];
-        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+        } else if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+        {
             scheme = "http://";
             rest = &rest[7..];
         } else {
@@ -6993,5 +7001,25 @@ payment:
         assert_eq!(naming.season_dir_format, "season_pad");
         assert_eq!(naming.tmdb_id_format, "tmdbid");
         assert_eq!(naming.extras_dir_name, "extras");
+    }
+
+    #[test]
+    fn m25_strip_http_schemes_is_utf8_safe_on_non_ascii() {
+        assert_eq!(
+            strip_http_schemes("中文域名.测试"),
+            ("http://", "中文域名.测试")
+        );
+        assert_eq!(
+            strip_http_schemes("a中文://host"),
+            ("http://", "a中文://host")
+        );
+        assert_eq!(
+            strip_http_schemes("HTTPS://example.com"),
+            ("https://", "example.com")
+        );
+        assert_eq!(
+            strip_http_schemes("http://HTTPS://example.com"),
+            ("https://", "example.com")
+        );
     }
 }

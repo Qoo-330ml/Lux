@@ -427,7 +427,13 @@ pub fn parse_torrent_metadata(raw: &[u8]) -> Result<TorrentMetadata> {
             }
         };
         let mut prefix: Vec<String> = Vec::new();
-        collect_v2_file_tree(file_tree, safe_root, &mut prefix, &mut files, &mut total_size);
+        collect_v2_file_tree(
+            file_tree,
+            safe_root,
+            &mut prefix,
+            &mut files,
+            &mut total_size,
+        );
     } else if let Some(length) = info_dict
         .get(b"length".as_slice())
         .and_then(BencodeValue::as_int)
@@ -731,8 +737,7 @@ mod tests {
 
     #[test]
     fn normalizes_hex_and_base32_magnet_info_hashes() {
-        let hex_magnet =
-            "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=test";
+        let hex_magnet = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=test";
         assert_eq!(
             extract_magnet_info_hash(hex_magnet).as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567")

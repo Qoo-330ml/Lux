@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use hexgate_core::{normalize_cloud_path, HexError, Result, StorageDriver, VfsFile};
+use hexgate_core::{HexError, Result, StorageDriver, VfsFile, normalize_cloud_path};
 use hexgate_db::{FileRow, OrganizerRecordRow, RemoteFileCacheRow, Store};
 
 /// Reports whether a file ID is path-keyed (e.g. Local / WebDAV / OpenList `/Media/...`)
@@ -482,7 +482,12 @@ mod tests {
                 let key = dir_id.strip_prefix("dir:").unwrap_or(dir_id);
                 Ok(self.entries_by_dir.get(key).cloned().unwrap_or_default())
             }
-            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
             async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -533,7 +538,11 @@ mod tests {
         });
 
         // Without store, stale paths fail with NotFound
-        assert!(resolve_remote_organizer_record_file(&drv, &rec).await.is_err());
+        assert!(
+            resolve_remote_organizer_record_file(&drv, &rec)
+                .await
+                .is_err()
+        );
 
         // Case 1: remote_file_cache has the moved file indexed by remote_file_id
         store
@@ -581,9 +590,10 @@ mod tests {
 
         let mut rec_pc_only = rec.clone();
         rec_pc_only.remote_file_id.clear();
-        let hit2 = resolve_remote_organizer_record_file_with_store(&drv, Some(&store), &rec_pc_only)
-            .await
-            .unwrap();
+        let hit2 =
+            resolve_remote_organizer_record_file_with_store(&drv, Some(&store), &rec_pc_only)
+                .await
+                .unwrap();
         assert_eq!(hit2.id, "fid-100");
         assert_eq!(hit2.pick_code, "pc100");
     }

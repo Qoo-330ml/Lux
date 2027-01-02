@@ -19,8 +19,8 @@ use hexgate_core::budget::AccountBudgetRegistry;
 use hexgate_core::config::{
     BarkNotificationConfig, ClientControlConfig, ClientControlRule, ConcurrentStreamControlConfig,
     EmbyConfig, EmbyMonitorConfig, GoNotificationConfig, HexPoolConfig, IpLocationConfig,
-    LocalRootConfig, MediaSegmentsConfig,
-    ServerChanNotificationConfig, WeChatWorkAppNotificationConfig, WebhookNotificationConfig,
+    LocalRootConfig, MediaSegmentsConfig, ServerChanNotificationConfig,
+    WeChatWorkAppNotificationConfig, WebhookNotificationConfig,
 };
 use hexgate_core::{
     BehaviorEvent, DownloadInfo, Result, SpaceInfo, StorageDriver, UploadOutcome, VfsFile, VfsKind,

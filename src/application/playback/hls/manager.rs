@@ -1,4 +1,4 @@
-use std::sync::{LazyLock, Mutex as StdMutex, atomic::AtomicI64};
+use std::sync::{LazyLock, Mutex as StdMutex, Weak, atomic::AtomicI64};
 
 use super::*;
 
@@ -15,10 +15,29 @@ struct ProcessTrackingState {
     generation: u64,
     latest_produced_segment: Arc<AtomicI64>,
     directory_stats: Option<SessionDirectoryStats>,
+    start_time_ticks: Option<i64>,
 }
 
 static HLS_PROCESS_TRACKING: LazyLock<StdMutex<HashMap<PathBuf, ProcessTrackingState>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+static HLS_SESSION_LIFECYCLE_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn session_lifecycle_lock(directory: &Path) -> Arc<Mutex<()>> {
+    let mut locks = HLS_SESSION_LIFECYCLE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = locks.get(directory).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if locks.len() >= MAX_TRACKED_HLS_PROCESS_CACHE {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(directory.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
 
 fn reset_process_tracking(
     directory: &Path,
@@ -29,12 +48,13 @@ fn reset_process_tracking(
     let mut map = HLS_PROCESS_TRACKING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let preserved_stats = preserve_directory_stats
-        .then(|| {
-            map.get(directory)
-                .and_then(|entry| entry.directory_stats.clone())
-        })
-        .flatten();
+    let (preserved_stats, preserved_start_time_ticks) = if preserve_directory_stats {
+        map.get(directory)
+            .map(|entry| (entry.directory_stats.clone(), entry.start_time_ticks))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
     if !map.contains_key(directory) && map.len() >= MAX_TRACKED_HLS_PROCESS_CACHE {
         map.clear();
     }
@@ -46,8 +66,26 @@ fn reset_process_tracking(
                 segment_start_number.saturating_sub(1),
             )),
             directory_stats: preserved_stats,
+            start_time_ticks: preserved_start_time_ticks,
         },
     );
+}
+
+fn record_process_start_time_ticks(directory: &Path, start_time_ticks: Option<i64>) {
+    let mut map = HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = map.get_mut(directory) {
+        entry.start_time_ticks = start_time_ticks;
+    }
+}
+
+fn tracked_start_time_ticks(directory: &Path) -> Option<i64> {
+    HLS_PROCESS_TRACKING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(directory)
+        .and_then(|entry| entry.start_time_ticks)
 }
 
 fn remove_process_tracking(directory: &Path) {
@@ -95,6 +133,7 @@ fn record_produced_segment(directory: &Path, generation: u64, segment_number: i6
             generation,
             latest_produced_segment: Arc::new(AtomicI64::new(segment_number)),
             directory_stats: None,
+            start_time_ticks: None,
         },
     );
 }
@@ -138,6 +177,7 @@ fn store_directory_stats(
                 segment_start_number.saturating_sub(1),
             )),
             directory_stats: Some(stats),
+            start_time_ticks: None,
         },
     );
 }
@@ -326,29 +366,51 @@ impl HlsManager {
         status
     }
 
+    /// Current transcode tier of a registered HLS session, if one exists.
+    pub(crate) async fn session_tier(&self, session_id: &str) -> Option<ServerTier> {
+        self.processes
+            .read()
+            .await
+            .get(session_id)
+            .map(|process| process.specification.tier)
+    }
+
     /// Restarts a hardware session as software transcoding after a failed start.
     /// Returns the new tier when a hardware session was actually restarted as software.
     pub(crate) async fn downgrade_to_software(
         &self,
         session_id: &str,
     ) -> Result<Option<ServerTier>, HlsError> {
-        let (specification, runtime_ticks) = {
+        let directory = self.validated_session_directory(session_id)?;
+        let lifecycle_lock = session_lifecycle_lock(&directory);
+        let _lifecycle = lifecycle_lock.lock().await;
+        let (specification, runtime_ticks, segment_start_number) = {
             let processes = self.processes.read().await;
             let process = processes.get(session_id).ok_or(HlsError::NotFound)?;
-            (process.specification.clone(), process.runtime_ticks)
+            let segment_start_number = process.state.lock().await.segment_start_number;
+            (
+                process.specification.clone(),
+                process.runtime_ticks,
+                segment_start_number,
+            )
         };
         if specification.tier != ServerTier::HardwareTranscode {
             return Ok(None);
         }
-        self.stop(session_id).await?;
+        let start_time_ticks = tracked_start_time_ticks(&directory).or_else(|| {
+            (segment_start_number > 0)
+                .then(|| segment_start_number.saturating_mul(HLS_SEGMENT_DURATION_TICKS))
+        });
+        self.stop_locked(session_id, &directory).await?;
         let mut specification = specification;
         specification.tier = ServerTier::SoftwareTranscode;
         specification.encoding.hardware_encoder = None;
         let spawn_immediately = !specification.emby_vod;
-        self.start_process(
+        self.start_process_locked(
             session_id,
+            &directory,
             specification,
-            None,
+            start_time_ticks,
             runtime_ticks,
             spawn_immediately,
         )
@@ -449,15 +511,33 @@ impl HlsManager {
         runtime_ticks: Option<i64>,
         spawn_immediately: bool,
     ) -> Result<(), HlsError> {
+        let directory = self.validated_session_directory(session_id)?;
+        let lifecycle_lock = session_lifecycle_lock(&directory);
+        let _lifecycle = lifecycle_lock.lock().await;
+        self.start_process_locked(
+            session_id,
+            &directory,
+            specification,
+            start_time_ticks,
+            runtime_ticks,
+            spawn_immediately,
+        )
+        .await
+    }
+
+    async fn start_process_locked(
+        &self,
+        session_id: &str,
+        directory: &Path,
+        specification: HlsProcessSpecification,
+        start_time_ticks: Option<i64>,
+        runtime_ticks: Option<i64>,
+        spawn_immediately: bool,
+    ) -> Result<(), HlsError> {
         let runtime = self.runtime_snapshot();
         if !runtime.enabled {
             return Err(HlsError::Limit);
         }
-        let permit = if spawn_immediately {
-            Some(self.acquire_permit(specification.tier)?)
-        } else {
-            None
-        };
         fs::create_dir_all(&self.base_directory)
             .await
             .map_err(HlsError::Io)?;
@@ -475,8 +555,18 @@ impl HlsManager {
             );
             return Err(HlsError::Limit);
         }
-        let directory = self.validated_session_directory(session_id)?;
-        fs::create_dir_all(&directory).await.map_err(HlsError::Io)?;
+        // Stop and clean up any previous process for this session BEFORE creating the fresh
+        // directory and spawning the new child so the old cleanup can never delete live output.
+        let previous = self.processes.write().await.remove(session_id);
+        if let Some(previous) = previous {
+            stop_hls_process(previous).await;
+        }
+        let permit = if spawn_immediately {
+            Some(self.acquire_permit(specification.tier)?)
+        } else {
+            None
+        };
+        fs::create_dir_all(directory).await.map_err(HlsError::Io)?;
         let segment_start_number = hls_start_number(start_time_ticks);
         let generation = 0;
         let progress = Arc::new(Mutex::new(HlsProgressSnapshot {
@@ -485,17 +575,17 @@ impl HlsManager {
         }));
         let state_notify = Arc::new(Notify::new());
         let init = hls_init_path(
-            &directory,
+            directory,
             specification.emby_vod,
             generation,
             specification.segment_container,
         );
-        let manifest = hls_manifest_path(&directory, specification.emby_vod, generation);
+        let manifest = hls_manifest_path(directory, specification.emby_vod, generation);
         let child = if spawn_immediately {
             match self.spawn_child(
                 &specification,
                 HlsChildRequest {
-                    directory: &directory,
+                    directory,
                     init: &init,
                     manifest: &manifest,
                     generation,
@@ -506,7 +596,7 @@ impl HlsManager {
             ) {
                 Ok(child) => Some(child),
                 Err(error) => {
-                    let _ = fs::remove_dir_all(&directory).await;
+                    let _ = fs::remove_dir_all(directory).await;
                     return Err(error);
                 }
             }
@@ -514,7 +604,7 @@ impl HlsManager {
             None
         };
         let process = Arc::new(HlsProcess {
-            directory: directory.clone(),
+            directory: directory.to_path_buf(),
             initial_manifest: manifest.clone(),
             runtime_ticks: runtime_ticks.filter(|ticks| *ticks > 0),
             specification,
@@ -536,15 +626,12 @@ impl HlsManager {
             state_notify,
             restarting: Arc::new(AtomicBool::new(false)),
         });
-        let previous = self
-            .processes
+        self.processes
             .write()
             .await
             .insert(session_id.to_owned(), process);
-        if let Some(previous) = previous {
-            stop_hls_process(previous).await;
-        }
-        reset_process_tracking(&directory, generation, segment_start_number, false);
+        reset_process_tracking(directory, generation, segment_start_number, false);
+        record_process_start_time_ticks(directory, start_time_ticks);
         Ok(())
     }
 
@@ -1192,18 +1279,32 @@ impl HlsManager {
         if let Some(bound_gen) = bound_generation
             && bound_gen != generation
         {
+            let bound_segment_path =
+                emby_generation_asset_path(process, bound_gen, requested_segment, false);
             let bound_path =
                 emby_generation_asset_path(process, bound_gen, requested_segment, is_init_asset);
-            if fs::metadata(bound_path)
+            let bound_materialized = fs::metadata(&bound_segment_path)
                 .await
                 .is_ok_and(|metadata| metadata.is_file())
-            {
+                && (!is_init_asset
+                    || fs::metadata(&bound_path)
+                        .await
+                        .is_ok_and(|metadata| metadata.is_file()));
+            if bound_materialized {
                 return Ok(Some(SegmentSchedule {
                     generation: bound_gen,
                     restarted: false,
                 }));
             }
-            return Err(HlsError::Superseded);
+            // The older generation was superseded before materializing this segment; prune
+            // the stale binding so a later seek back to this segment can reschedule cleanly.
+            let mut state = process.state.lock().await;
+            if state.stopping || state.stopped {
+                return Err(HlsError::NotFound);
+            }
+            if state.emby_segment_generations.get(&requested_segment) == Some(&bound_gen) {
+                state.emby_segment_generations.remove(&requested_segment);
+            }
         }
         if requested_segment >= segment_start_number {
             let segment_path = if process.specification.emby_vod {
@@ -1318,28 +1419,35 @@ impl HlsManager {
                 });
             }
             if bound_generation != snapshot.generation {
+                let bound_segment_path =
+                    emby_generation_asset_path(process, bound_generation, requested_segment, false);
                 let bound_path = emby_generation_asset_path(
                     process,
                     bound_generation,
                     requested_segment,
                     is_init_asset,
                 );
-                if fs::metadata(bound_path)
+                let bound_materialized = fs::metadata(&bound_segment_path)
                     .await
                     .is_ok_and(|metadata| metadata.is_file())
-                {
+                    && (!is_init_asset
+                        || fs::metadata(&bound_path)
+                            .await
+                            .is_ok_and(|metadata| metadata.is_file()));
+                if bound_materialized {
                     return Ok(SegmentSchedule {
                         generation: bound_generation,
                         restarted: false,
                     });
                 }
-                return Err(HlsError::Superseded);
             }
             let mut state = process.state.lock().await;
             if state.stopping || state.stopped {
                 return Err(HlsError::NotFound);
             }
-            state.emby_segment_generations.remove(&requested_segment);
+            if state.emby_segment_generations.get(&requested_segment) == Some(&bound_generation) {
+                state.emby_segment_generations.remove(&requested_segment);
+            }
         }
 
         // Check whether the requested media segment is already materialized on disk before
@@ -1820,10 +1928,16 @@ impl HlsManager {
 
     pub(crate) async fn stop(&self, session_id: &str) -> Result<(), HlsError> {
         let directory = self.validated_session_directory(session_id)?;
+        let lifecycle_lock = session_lifecycle_lock(&directory);
+        let _lifecycle = lifecycle_lock.lock().await;
+        self.stop_locked(session_id, &directory).await
+    }
+
+    async fn stop_locked(&self, session_id: &str, directory: &Path) -> Result<(), HlsError> {
         let process = self.processes.write().await.remove(session_id);
         if let Some(process) = process {
             stop_hls_process(process).await;
-        } else if fs::metadata(&directory).await.is_ok() {
+        } else if fs::metadata(directory).await.is_ok() {
             fs::remove_dir_all(directory).await.map_err(HlsError::Io)?;
         }
         Ok(())
@@ -2365,5 +2479,235 @@ mod manager_optimization_tests {
         assert!((fresh_bitrate.expect("fresh segment bitrate") - 4.0).abs() < 1e-6);
 
         manager.stop("pre-first-segment").await.expect("stop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn emby_seek_back_to_previously_interrupted_unmaterialized_segment_is_not_poisoned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let script = temp_dir.path().join("fake-ffmpeg-seek-back");
+        let marker = temp_dir.path().join("seen-100");
+        let script_body = format!(
+            r##"#!/bin/sh
+set -eu
+manifest=""
+segment=""
+init="init.mp4"
+start_number=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -hls_segment_filename) segment="$2"; shift 2 ;;
+    -hls_fmp4_init_filename) init="$2"; shift 2 ;;
+    -start_number) start_number="$2"; shift 2 ;;
+    *.m3u8) manifest="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+directory=$(dirname "$manifest")
+mkdir -p "$directory"
+printf '#EXTM3U\n#EXT-X-MAP:URI="%s"\n#EXTINF:4,\nsegment_%06d.m4s\n' "$init" "$start_number" > "$manifest"
+printf init > "$directory/$init"
+if [ "$start_number" -eq 100 ] && [ ! -f "{marker}" ]; then
+  touch "{marker}"
+  sleep 10
+fi
+segment_path=$(printf '%s' "$segment" | sed "s/%06d/$(printf '%06d' "$start_number")/")
+printf 'segment-%s' "$start_number" > "$segment_path"
+while :; do sleep 1; done
+"##,
+            marker = marker.display(),
+        );
+        tokio::fs::write(&script, script_body)
+            .await
+            .expect("write script");
+        let mut permissions = tokio::fs::metadata(&script)
+            .await
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        tokio::fs::set_permissions(&script, permissions)
+            .await
+            .expect("chmod script");
+
+        let manager = HlsManager::new_for_tests(
+            temp_dir.path().join("config"),
+            script.to_string_lossy().into_owned(),
+        );
+        manager
+            .start_emby_vod(
+                "seek-back-unmaterialized",
+                ServerTier::SoftwareTranscode,
+                Path::new("input.mkv"),
+                Some(1_000_000),
+                HlsStartOptions {
+                    segment_container: HlsSegmentContainer::FragmentedMp4,
+                    start_time_ticks: None,
+                    runtime_ticks: Some(1_000 * 10_000_000),
+                },
+            )
+            .await
+            .expect("start emby vod");
+        manager
+            .wait_for_manifest("seek-back-unmaterialized")
+            .await
+            .expect("initial manifest");
+
+        // Start a seek to segment 100 that stalls before materializing segment 100.
+        let stalled_manager = manager.clone();
+        let stalled = tokio::spawn(async move {
+            stalled_manager
+                .wait_for_asset("seek-back-unmaterialized", "segment_000100.m4s")
+                .await
+        });
+        let session_dir = manager
+            .session_directory("seek-back-unmaterialized")
+            .await
+            .expect("session dir");
+        for _ in 0..100 {
+            if session_dir.join("generation_000001.m3u8").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(session_dir.join("generation_000001.m3u8").exists());
+
+        // Seek away to segment 200: interrupts generation 1 before segment 100 is written.
+        let seg_200 = manager
+            .wait_for_asset("seek-back-unmaterialized", "segment_000200.m4s")
+            .await
+            .expect("seek to segment 200");
+        assert_eq!(
+            tokio::fs::read(seg_200).await.expect("read seg 200"),
+            b"segment-200"
+        );
+        assert!(
+            matches!(stalled.await.expect("join"), Err(HlsError::Superseded)),
+            "in-flight waiter on the superseded generation must still see Superseded"
+        );
+
+        // Seeking BACK to segment 100 must clear the stale generation binding and succeed.
+        let seg_100 = manager
+            .wait_for_asset("seek-back-unmaterialized", "segment_000100.m4s")
+            .await
+            .expect("seek back to previously interrupted unmaterialized segment must succeed");
+        assert_eq!(
+            tokio::fs::read(seg_100).await.expect("read seg 100"),
+            b"segment-100"
+        );
+
+        manager
+            .stop("seek-back-unmaterialized")
+            .await
+            .expect("stop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_downgrade_to_software_is_idempotent_keeps_live_dir_and_preserves_start_time()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let args_log = temp_dir.path().join("args.log");
+        let script = temp_dir.path().join("fake-ffmpeg-downgrade");
+        let script_body = format!(
+            r##"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{args_log}"
+manifest=""
+is_hw=0
+for arg in "$@"; do
+  case "$arg" in
+    *vaapi*|*videotoolbox*) is_hw=1 ;;
+    *.m3u8) manifest="$arg" ;;
+  esac
+done
+if [ "$is_hw" -eq 1 ]; then
+  exit 1
+fi
+directory=$(dirname "$manifest")
+mkdir -p "$directory"
+printf '#EXTM3U\n#EXTINF:4,\nsegment_000003.m4s\n' > "$manifest"
+while :; do sleep 1; done
+"##,
+            args_log = args_log.display(),
+        );
+        tokio::fs::write(&script, script_body)
+            .await
+            .expect("write script");
+        let mut permissions = tokio::fs::metadata(&script)
+            .await
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        tokio::fs::set_permissions(&script, permissions)
+            .await
+            .expect("chmod script");
+
+        let manager = HlsManager::new_for_tests(
+            temp_dir.path().join("config"),
+            script.to_string_lossy().into_owned(),
+        );
+        manager.runtime_write().hardware_encoder = Some("h264_videotoolbox".to_owned());
+        let start_ticks = 12 * 10_000_000 + 5_000_000; // 12.5s -> segment 3
+        manager
+            .start(
+                "concurrent-downgrade",
+                ServerTier::HardwareTranscode,
+                Path::new("input.mkv"),
+                Some(2_000_000),
+                Some(start_ticks),
+                Some(600 * 10_000_000),
+            )
+            .await
+            .expect("start hardware session");
+
+        let (first, second) = tokio::join!(
+            manager.downgrade_to_software("concurrent-downgrade"),
+            manager.downgrade_to_software("concurrent-downgrade"),
+        );
+        let results = [
+            first.expect("first downgrade"),
+            second.expect("second downgrade"),
+        ];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|tier| **tier == Some(ServerTier::SoftwareTranscode))
+                .count(),
+            1,
+            "exactly one concurrent caller must perform the hardware-to-software downgrade"
+        );
+        assert_eq!(
+            results.iter().filter(|tier| tier.is_none()).count(),
+            1,
+            "the second concurrent caller must observe the session already downgraded"
+        );
+
+        let manifest = manager
+            .wait_for_manifest("concurrent-downgrade")
+            .await
+            .expect("live software session directory and manifest must survive");
+        assert!(manifest.is_file());
+
+        let logged_args = tokio::fs::read_to_string(&args_log)
+            .await
+            .expect("read logged args");
+        let software_line = logged_args
+            .lines()
+            .last()
+            .expect("software ffmpeg invocation");
+        assert!(
+            software_line.contains("-ss 12.5"),
+            "downgrade must preserve start_time_ticks (-ss 12.5): {software_line}"
+        );
+        assert!(
+            software_line.contains("-start_number 3"),
+            "downgrade must preserve segment_start_number (-start_number 3): {software_line}"
+        );
+
+        manager.stop("concurrent-downgrade").await.expect("stop");
     }
 }

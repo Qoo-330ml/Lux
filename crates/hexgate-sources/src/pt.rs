@@ -17,24 +17,24 @@ use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, TimeZone as _, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_subscription::CandidateInput;
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::bencode::{extract_magnet_info_hash, parse_torrent_metadata, MAX_TORRENT_BYTES};
+use crate::bencode::{MAX_TORRENT_BYTES, extract_magnet_info_hash, parse_torrent_metadata};
 use crate::ptadapter::{
     self, AdapterCredentials, AdapterItem, AdapterPackage, ExecutionInput, RuntimeOptions,
 };
 use crate::ptcatalog::{
-    load_site_config, SitePreset, AUTH_API_KEY, AUTH_COOKIE, DRIVER_CUSTOM_SCRIPT,
-    DRIVER_MTEAM_API, DRIVER_NEXUSPHP, DRIVER_TORZNAB, KEEPALIVE_MODE_MANUAL_ONLY,
+    AUTH_API_KEY, AUTH_COOKIE, DRIVER_CUSTOM_SCRIPT, DRIVER_MTEAM_API, DRIVER_NEXUSPHP,
+    DRIVER_TORZNAB, KEEPALIVE_MODE_MANUAL_ONLY, SitePreset, load_site_config,
 };
 use crate::{
-    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse,
-    SourceDiagnoseResult, SourceItem, SourceItemsResponse, SourcePayload,
+    DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse, SourceDiagnoseResult,
+    SourceItem, SourceItemsResponse, SourcePayload, configure_http_client,
 };
 
 /// Structured result for PT RSS discovery (`discover_rss` / `discover_passkey` actions),
@@ -139,12 +139,16 @@ fn re_rss_magnet() -> &'static Regex {
 
 fn re_rss_seeders_hint() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(?:seeders?|做种(?:数|人数)?|种子数)\s*[:：]?\s*(\d+)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(?:seeders?|做种(?:数|人数)?|种子数)\s*[:：]?\s*(\d+)").unwrap()
+    })
 }
 
 fn re_rss_leechers_hint() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(?:leechers?|下载(?:中|数|人数)?|吸血)\s*[:：]?\s*(\d+)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(?:leechers?|下载(?:中|数|人数)?|吸血)\s*[:：]?\s*(\d+)").unwrap()
+    })
 }
 
 fn redact_rss_url_credentials(raw: &str) -> String {
@@ -260,7 +264,9 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
                             let v = attr
                                 .unescape_value()
                                 .map(|c| c.into_owned())
-                                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                                .unwrap_or_else(|_| {
+                                    String::from_utf8_lossy(&attr.value).into_owned()
+                                });
                             if k == "url" {
                                 enclosure_url = v;
                             } else if k == "length" {
@@ -268,7 +274,13 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
                             }
                         }
                     } else if is_atom && local_tag == "link" {
-                        apply_atom_link(&e, &mut link, &mut alt_link, &mut enclosure_url, &mut enclosure_len);
+                        apply_atom_link(
+                            &e,
+                            &mut link,
+                            &mut alt_link,
+                            &mut enclosure_url,
+                            &mut enclosure_len,
+                        );
                     } else if is_atom && local_tag == "category" && category.is_empty() {
                         for attr in e.attributes().flatten() {
                             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
@@ -330,7 +342,13 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
                         }
                     }
                 } else if is_atom && local_tag == "link" {
-                    apply_atom_link(&e, &mut link, &mut alt_link, &mut enclosure_url, &mut enclosure_len);
+                    apply_atom_link(
+                        &e,
+                        &mut link,
+                        &mut alt_link,
+                        &mut enclosure_url,
+                        &mut enclosure_len,
+                    );
                 } else if is_atom && local_tag == "category" && category.is_empty() {
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
@@ -481,7 +499,10 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
 
                     // Resolve .torrent URL
                     let torrent_url = if !enclosure_url.trim().is_empty()
-                        && !enclosure_url.trim().to_ascii_lowercase().starts_with("magnet:?")
+                        && !enclosure_url
+                            .trim()
+                            .to_ascii_lowercase()
+                            .starts_with("magnet:?")
                     {
                         enclosure_url.trim().to_owned()
                     } else if !link.trim().is_empty()
@@ -780,7 +801,9 @@ pub async fn fetch_pt_rss_feed_with_auth(
     let parsed = reqwest::Url::parse(target)
         .map_err(|e| HexError::InvalidInput(format!("无效的 PT RSS 地址: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(HexError::InvalidInput("PT RSS 仅支持 http/https 协议".into()));
+        return Err(HexError::InvalidInput(
+            "PT RSS 仅支持 http/https 协议".into(),
+        ));
     }
     let accept =
         "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8";
@@ -827,7 +850,9 @@ pub async fn fetch_pt_rss_feed_with_auth(
         return Err(HexError::RateLimited("PT RSS 触发限流: HTTP 429".into()));
     }
     if status >= 400 {
-        return Err(HexError::upstream(format!("PT RSS 异常状态: HTTP {status}")));
+        return Err(HexError::upstream(format!(
+            "PT RSS 异常状态: HTTP {status}"
+        )));
     }
     let raw = resp
         .bytes()
@@ -922,7 +947,9 @@ fn re_passkey_label() -> &'static Regex {
 
 fn re_detail_seeder() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(\d+)\s*(?:个做种者|个做种|做种者|做种中|seeders?|seeding)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(\d+)\s*(?:个做种者|个做种|做种者|做种中|seeders?|seeding)").unwrap()
+    })
 }
 
 fn re_detail_leech() -> &'static Regex {
@@ -939,7 +966,9 @@ fn re_peer_pair() -> &'static Regex {
 
 fn re_rss_free_tag() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(?:\[(?:2x\s*)?free\]|\[免费\]|\[2x免费\]|pro_free)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(?:\[(?:2x\s*)?free\]|\[免费\]|\[2x免费\]|pro_free)").unwrap()
+    })
 }
 
 fn re_rss_half_tag() -> &'static Regex {
@@ -960,8 +989,10 @@ fn re_html_tags() -> &'static Regex {
 fn re_html_attr() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r#"(?i)([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
-            .unwrap()
+        Regex::new(
+            r#"(?i)([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+        )
+        .unwrap()
     })
 }
 
@@ -1021,7 +1052,9 @@ fn re_js_body_urlparams() -> &'static Regex {
 
 fn re_js_body_json() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?is)\bbody\s*:\s*JSON\.stringify\(\s*\{([^}]{1,400})\}\s*\)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?is)\bbody\s*:\s*JSON\.stringify\(\s*\{([^}]{1,400})\}\s*\)").unwrap()
+    })
 }
 
 fn re_checkin_points() -> &'static Regex {
@@ -1040,7 +1073,9 @@ fn re_checkin_streak() -> &'static Regex {
 
 fn re_checkin_total() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(?:这是您的第|累计签到|total\s*sign)\s*(\d+)\s*(?:次|天)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(?:这是您的第|累计签到|total\s*sign)\s*(\d+)\s*(?:次|天)").unwrap()
+    })
 }
 
 fn re_html_title() -> &'static Regex {
@@ -1085,7 +1120,10 @@ fn resolve_url(base_url: &str, href: &str) -> String {
         return String::new();
     }
     let lower = href.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("magnet:?") {
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("magnet:?")
+    {
         return href.to_owned();
     }
     if let Ok(base) = reqwest::Url::parse(base_url)
@@ -1098,7 +1136,8 @@ fn resolve_url(base_url: &str, href: &str) -> String {
 
 fn same_url_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
-        && a.host_str().map(|s| s.to_ascii_lowercase()) == b.host_str().map(|s| s.to_ascii_lowercase())
+        && a.host_str().map(|s| s.to_ascii_lowercase())
+            == b.host_str().map(|s| s.to_ascii_lowercase())
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
@@ -1663,7 +1702,10 @@ fn infer_torznab_category(cat_text: &str, attr_cats: &[String]) -> String {
         "anime".into()
     } else if low.contains("doc") || low.contains("纪录") {
         "documentary".into()
-    } else if low.contains("tv") || low.contains("series") || low.contains("剧") || low.contains("综艺")
+    } else if low.contains("tv")
+        || low.contains("series")
+        || low.contains("剧")
+        || low.contains("综艺")
     {
         "tv".into()
     } else if !low.is_empty() {
@@ -1748,7 +1790,11 @@ impl PtTorznabSource {
     }
 
     pub async fn search_torznab_items(&self, query: &SearchQuery) -> Result<Vec<SourceItem>> {
-        let sep = if self.endpoint.contains('?') { '&' } else { '?' };
+        let sep = if self.endpoint.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
         let imdb_opt = query
             .imdb_id
             .as_deref()
@@ -1795,10 +1841,14 @@ impl PtTorznabSource {
         .await?;
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(HexError::Auth(format!("Torznab auth failed: HTTP {status}")));
+            return Err(HexError::Auth(format!(
+                "Torznab auth failed: HTTP {status}"
+            )));
         }
         if status.as_u16() == 429 {
-            return Err(HexError::RateLimited("Torznab rate limited (HTTP 429)".into()));
+            return Err(HexError::RateLimited(
+                "Torznab rate limited (HTTP 429)".into(),
+            ));
         }
         let xml = resp
             .error_for_status()
@@ -2116,9 +2166,21 @@ fn inspect_badges(
         }
         let attr_raw = caps.get(2).map(|m| m.as_str()).unwrap_or("");
         let attrs = parse_attrs(attr_raw);
-        let cls = attrs.get("class").map(String::as_str).unwrap_or("").to_ascii_lowercase();
-        let alt = attrs.get("alt").map(String::as_str).unwrap_or("").to_ascii_lowercase();
-        let ttl = attrs.get("title").map(String::as_str).unwrap_or("").to_ascii_lowercase();
+        let cls = attrs
+            .get("class")
+            .map(String::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let alt = attrs
+            .get("alt")
+            .map(String::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ttl = attrs
+            .get("title")
+            .map(String::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
         if download_factor.is_none() {
             for fc in &preset.selectors.free_classes {
@@ -2348,10 +2410,7 @@ fn parse_nexus_row(
         {
             let after_br = &title_cell[br_pos + gt_rel + 1..];
             // Stop at next </td> or </tr>
-            let sub_raw = after_br
-                .split("</td>")
-                .next()
-                .unwrap_or(after_br);
+            let sub_raw = after_br.split("</td>").next().unwrap_or(after_br);
             let sub = strip_html_plain(sub_raw);
             if !sub.is_empty() && sub != title {
                 subtitle = sub;
@@ -2748,8 +2807,12 @@ fn parse_query_kv_string(raw: &str) -> BTreeMap<String, String> {
     let s = raw.trim().trim_start_matches('?');
     for pair in s.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            let k = urlencoding::decode(k.trim()).map(|c| c.into_owned()).unwrap_or_else(|_| k.trim().to_owned());
-            let v = urlencoding::decode(v.trim()).map(|c| c.into_owned()).unwrap_or_else(|_| v.trim().to_owned());
+            let k = urlencoding::decode(k.trim())
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| k.trim().to_owned());
+            let v = urlencoding::decode(v.trim())
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| v.trim().to_owned());
             if !k.is_empty() {
                 map.insert(k, v);
             }
@@ -3295,10 +3358,7 @@ fn parse_adapter_publish_time(raw: &str) -> i64 {
         return ts;
     }
     // Tolerate RFC1123/RFC2822 strings with mismatched weekday names (matching Go time.Parse)
-    let without_wd = s
-        .split_once(", ")
-        .map(|(_, rest)| rest.trim())
-        .unwrap_or(s);
+    let without_wd = s.split_once(", ").map(|(_, rest)| rest.trim()).unwrap_or(s);
     if let Ok(dt) = DateTime::parse_from_str(without_wd, "%d %b %Y %H:%M:%S %z") {
         return dt.timestamp();
     }
@@ -3338,8 +3398,8 @@ impl PtSource {
             cfg.site_id.trim()
         };
         let drv_override = (!cfg.driver.trim().is_empty()).then_some(cfg.driver.as_str());
-        let inline_yaml = (!cfg.site_config_yaml.trim().is_empty())
-            .then_some(cfg.site_config_yaml.as_str());
+        let inline_yaml =
+            (!cfg.site_config_yaml.trim().is_empty()).then_some(cfg.site_config_yaml.as_str());
         let mut preset =
             load_site_config(site_id, drv_override, cfg.state_dir.as_deref(), inline_yaml)?;
 
@@ -3661,11 +3721,7 @@ impl PtSource {
         Ok(self.convert_adapter_items(items))
     }
 
-    async fn feed_custom_script(
-        &self,
-        since_unix: i64,
-        limit: usize,
-    ) -> Result<Vec<SourceItem>> {
+    async fn feed_custom_script(&self, since_unix: i64, limit: usize) -> Result<Vec<SourceItem>> {
         let Some(pkg) = self.custom_adapter.as_ref() else {
             return Err(HexError::InvalidInput("自定义脚本适配包未加载".into()));
         };
@@ -3739,11 +3795,12 @@ impl PtSource {
                     HexError::InvalidInput(format!("脚本返回的 torrent_base64 解码失败: {e}"))
                 })?;
             if raw.len() > ptadapter::MAX_TORRENT_BYTES {
-                return Err(HexError::InvalidInput("种子载荷超过 10 MiB 安全上限".into()));
+                return Err(HexError::InvalidInput(
+                    "种子载荷超过 10 MiB 安全上限".into(),
+                ));
             }
-            let meta = parse_torrent_metadata(&raw).map_err(|e| {
-                HexError::Parse(format!("脚本返回的种子 Bencode 校验失败: {e}"))
-            })?;
+            let meta = parse_torrent_metadata(&raw)
+                .map_err(|e| HexError::Parse(format!("脚本返回的种子 Bencode 校验失败: {e}")))?;
             let file_name = if !res.file_name.trim().is_empty() {
                 res.file_name.trim().to_owned()
             } else {
@@ -3793,7 +3850,11 @@ impl PtSource {
     }
 
     /// Build a NexusPHP search URL using IMDb / Douban / Title `search_area` mapping.
-    pub fn build_nexus_search_url(&self, query: &SearchQuery, douban_id: Option<&str>) -> Result<String> {
+    pub fn build_nexus_search_url(
+        &self,
+        query: &SearchQuery,
+        douban_id: Option<&str>,
+    ) -> Result<String> {
         let path = if self.preset.search_path.starts_with('/') {
             self.preset.search_path.clone()
         } else {
@@ -3843,8 +3904,12 @@ impl PtSource {
         let origin_url = cur_url.clone();
 
         for hop in 0..=10 {
-            let mut req = self.http.get(cur_url.clone()).header("User-Agent", &self.user_agent);
-            let trusted = same_url_origin(&origin_url, &cur_url) && self.is_trusted_origin(cur_url.as_str());
+            let mut req = self
+                .http
+                .get(cur_url.clone())
+                .header("User-Agent", &self.user_agent);
+            let trusted =
+                same_url_origin(&origin_url, &cur_url) && self.is_trusted_origin(cur_url.as_str());
             if include_cookie && trusted && !self.cookie.is_empty() {
                 req = req.header("Cookie", &self.cookie);
             }
@@ -3889,7 +3954,12 @@ impl PtSource {
                 .bytes()
                 .await
                 .map_err(|e| HexError::Network(format!("读取响应失败: {e}")))?;
-            return Ok((status.as_u16(), cur_url.to_string(), headers, bytes.to_vec()));
+            return Ok((
+                status.as_u16(),
+                cur_url.to_string(),
+                headers,
+                bytes.to_vec(),
+            ));
         }
         Err(HexError::Network("stopped after 10 redirects".into()))
     }
@@ -3929,10 +3999,11 @@ impl PtSource {
             return Ok(false);
         }
 
-        let method = reqwest::Method::from_bytes(action.method.as_bytes())
-            .unwrap_or(reqwest::Method::POST);
+        let method =
+            reqwest::Method::from_bytes(action.method.as_bytes()).unwrap_or(reqwest::Method::POST);
         let mut req_url = action.url.clone();
-        if method == reqwest::Method::GET && !action.form_body.is_empty()
+        if method == reqwest::Method::GET
+            && !action.form_body.is_empty()
             && let Ok(mut u) = reqwest::Url::parse(&req_url)
         {
             {
@@ -3985,13 +4056,17 @@ impl PtSource {
         let target = self.build_nexus_search_url(query, douban_id)?;
         let (status, final_url, _hdrs, raw, _) = self.fetch_nexus_page(&target).await?;
         if status == 401 || status == 403 {
-            return Err(HexError::Auth(format!("站点 Cookie/认证失效: HTTP {status}")));
+            return Err(HexError::Auth(format!(
+                "站点 Cookie/认证失效: HTTP {status}"
+            )));
         }
         if status == 429 {
             return Err(HexError::RateLimited("触发站点限流: HTTP 429".into()));
         }
         if status >= 400 {
-            return Err(HexError::upstream(format!("站点返回异常状态: HTTP {status}")));
+            return Err(HexError::upstream(format!(
+                "站点返回异常状态: HTTP {status}"
+            )));
         }
         if final_url.to_ascii_lowercase().contains("login.php") {
             return Err(HexError::Auth("站点已跳转登录页，请更新 Cookie".into()));
@@ -4094,8 +4169,8 @@ impl PtSource {
     /// Discover NexusPHP passkey and compute automatic `torrentrss.php` URL without overwriting
     /// custom `rss_url` (aligned with Go `internal/server/pt_rss_autofill.go`).
     pub async fn discover_rss(&self, force: bool) -> PtRssDiscoverResult {
-        let supported =
-            !self.preset.auto_rss_disabled && self.preset.driver.eq_ignore_ascii_case(DRIVER_NEXUSPHP);
+        let supported = !self.preset.auto_rss_disabled
+            && self.preset.driver.eq_ignore_ascii_case(DRIVER_NEXUSPHP);
         let custom_rss_url = self.rss_url.clone();
         if !supported {
             let effective_rss_url = custom_rss_url.clone();
@@ -4122,7 +4197,8 @@ impl PtSource {
 
         let discovered_pk = self.discover_passkey(force).await.unwrap_or_default();
         let auto_rss_url = if !discovered_pk.is_empty() {
-            self.build_auto_rss_url(&discovered_pk, 50).unwrap_or_default()
+            self.build_auto_rss_url(&discovered_pk, 50)
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -4140,7 +4216,10 @@ impl PtSource {
         };
         let discovered = !discovered_pk.is_empty() || !auto_rss_url.is_empty();
         let message = if discovered {
-            format!("已发现站点 {} Passkey 并生成自动 RSS 订阅链接", self.preset.id)
+            format!(
+                "已发现站点 {} Passkey 并生成自动 RSS 订阅链接",
+                self.preset.id
+            )
         } else {
             format!("未能从站点 {} 提取到 Passkey", self.preset.id)
         };
@@ -4261,10 +4340,8 @@ impl PtSource {
                 extra_hdrs.push(("If-Modified-Since", st.last_modified.clone()));
             }
         }
-        let hdr_refs: Vec<(&str, &str)> = extra_hdrs
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect();
+        let hdr_refs: Vec<(&str, &str)> =
+            extra_hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
         let (mut status, _u, mut hdrs, mut raw) = self.safe_get(rss_url, false, &hdr_refs).await?;
         if (status == 401 || status == 403)
@@ -4321,15 +4398,17 @@ impl PtSource {
                 && self.is_trusted_origin(&it.download_url)
                 && !it.download_url.to_ascii_lowercase().contains("passkey=")
             {
-                let sep = if it.download_url.contains('?') { '&' } else { '?' };
+                let sep = if it.download_url.contains('?') {
+                    '&'
+                } else {
+                    '?'
+                };
                 it.download_url
                     .push_str(&format!("{sep}passkey={}", urlencoding::encode(&pk)));
             }
         }
 
-        if use_conditional_cache
-            && let Ok(mut st) = self.rss_state.lock()
-        {
+        if use_conditional_cache && let Ok(mut st) = self.rss_state.lock() {
             st.cached_url = rss_url.to_owned();
             st.etag = hdrs
                 .get("etag")
@@ -4369,7 +4448,9 @@ impl PtSource {
                 urlencoding::encode(external_id.trim())
             )
         } else {
-            return Err(HexError::InvalidInput("缺少 detail_url 或 external_id".into()));
+            return Err(HexError::InvalidInput(
+                "缺少 detail_url 或 external_id".into(),
+            ));
         };
         if !self.is_trusted_origin(&target) {
             return Err(HexError::InvalidInput(format!(
@@ -4442,7 +4523,11 @@ impl PtSource {
         self.query_mteam_search(payload).await
     }
 
-    async fn send_mteam_post_json(&self, initial_url: &str, payload: &Value) -> Result<reqwest::Response> {
+    async fn send_mteam_post_json(
+        &self,
+        initial_url: &str,
+        payload: &Value,
+    ) -> Result<reqwest::Response> {
         let mut cur_url = reqwest::Url::parse(initial_url)
             .map_err(|e| HexError::InvalidInput(format!("无效 M-Team URL: {e}")))?;
         let origin_url = cur_url.clone();
@@ -4484,7 +4569,11 @@ impl PtSource {
         Err(HexError::Network("M-Team API 重定向次数超过上限".into()))
     }
 
-    async fn send_mteam_post_form(&self, initial_url: &str, form: &[(&str, &str)]) -> Result<reqwest::Response> {
+    async fn send_mteam_post_form(
+        &self,
+        initial_url: &str,
+        form: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
         let mut cur_url = reqwest::Url::parse(initial_url)
             .map_err(|e| HexError::InvalidInput(format!("无效 M-Team URL: {e}")))?;
         let origin_url = cur_url.clone();
@@ -4531,13 +4620,19 @@ impl PtSource {
         let resp = self.send_mteam_post_json(&url, &payload).await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
-            return Err(HexError::Auth(format!("M-Team API Key 失效: HTTP {status}")));
+            return Err(HexError::Auth(format!(
+                "M-Team API Key 失效: HTTP {status}"
+            )));
         }
         if status == 429 {
-            return Err(HexError::RateLimited("触发 M-Team API 限流: HTTP 429".into()));
+            return Err(HexError::RateLimited(
+                "触发 M-Team API 限流: HTTP 429".into(),
+            ));
         }
         if status >= 400 {
-            return Err(HexError::upstream(format!("M-Team API 异常: HTTP {status}")));
+            return Err(HexError::upstream(format!(
+                "M-Team API 异常: HTTP {status}"
+            )));
         }
         let val: Value = resp
             .json()
@@ -4581,10 +4676,14 @@ impl PtSource {
             .await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
-            return Err(HexError::Auth(format!("M-Team API Key 失效: HTTP {status}")));
+            return Err(HexError::Auth(format!(
+                "M-Team API Key 失效: HTTP {status}"
+            )));
         }
         if status == 429 {
-            return Err(HexError::RateLimited("M-Team 详情触发限流: HTTP 429".into()));
+            return Err(HexError::RateLimited(
+                "M-Team 详情触发限流: HTTP 429".into(),
+            ));
         }
         let val: Value = resp
             .error_for_status()
@@ -4615,10 +4714,14 @@ impl PtSource {
             .await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
-            return Err(HexError::Auth(format!("M-Team API Key 失效: HTTP {status}")));
+            return Err(HexError::Auth(format!(
+                "M-Team API Key 失效: HTTP {status}"
+            )));
         }
         if status == 429 {
-            return Err(HexError::RateLimited("M-Team genDlToken 限流: HTTP 429".into()));
+            return Err(HexError::RateLimited(
+                "M-Team genDlToken 限流: HTTP 429".into(),
+            ));
         }
         let val: Value = resp
             .error_for_status()
@@ -4714,7 +4817,10 @@ impl PtSource {
                     let body_str = String::from_utf8_lossy(&raw);
                     if is_mandatory_announcement_page(&final_url, &body_str)
                         && !has_verification_challenge(&body_str)
-                        && self.try_confirm_announcement(&final_url, &body_str).await.unwrap_or(false)
+                        && self
+                            .try_confirm_announcement(&final_url, &body_str)
+                            .await
+                            .unwrap_or(false)
                     {
                         let (s2, u2, _, r2) = self.safe_get(&dl_url, true, &[]).await?;
                         if (300..400).contains(&s2)
@@ -4813,24 +4919,25 @@ impl PtSource {
 
         let keep_path = self.preset.effective_keepalive_path();
         let target_url = format!("{}{keep_path}", self.base_url);
-        let (status, final_url, hdrs, raw, ann_confirmed) = match self.fetch_nexus_page(&target_url).await {
-            Ok(v) => v,
-            Err(e) => {
-                return PtKeepaliveResult {
-                    ok: false,
-                    status: "error".into(),
-                    mode: mode.into(),
-                    site_id: self.preset.id.clone(),
-                    skipped: false,
-                    inactivity_days,
-                    checkin_supported,
-                    http_status: 0,
-                    announcement_confirmed: false,
-                    checked_at: now_rfc,
-                    message: format!("站点 {} 网页保活请求失败: {e}", self.preset.id),
-                };
-            }
-        };
+        let (status, final_url, hdrs, raw, ann_confirmed) =
+            match self.fetch_nexus_page(&target_url).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return PtKeepaliveResult {
+                        ok: false,
+                        status: "error".into(),
+                        mode: mode.into(),
+                        site_id: self.preset.id.clone(),
+                        skipped: false,
+                        inactivity_days,
+                        checkin_supported,
+                        http_status: 0,
+                        announcement_confirmed: false,
+                        checked_at: now_rfc,
+                        message: format!("站点 {} 网页保活请求失败: {e}", self.preset.id),
+                    };
+                }
+            };
 
         let server_hdr = hdrs
             .get("server")
@@ -4962,7 +5069,10 @@ impl PtSource {
             http_status: status,
             announcement_confirmed: ann_confirmed,
             checked_at: now_rfc,
-            message: format!("站点 {} 网页保活成功（访问 {keep_path}，登录态有效）", self.preset.id),
+            message: format!(
+                "站点 {} 网页保活成功（访问 {keep_path}，登录态有效）",
+                self.preset.id
+            ),
         }
     }
 
@@ -5068,7 +5178,10 @@ impl PtSource {
                 consecutive_signin: 0,
                 http_status: status,
                 checked_at: now_rfc,
-                message: format!("站点 {} 签到页触发验证码/人机验证，已立即中止", self.preset.id),
+                message: format!(
+                    "站点 {} 签到页触发验证码/人机验证，已立即中止",
+                    self.preset.id
+                ),
             };
         }
         if status == 401
@@ -5084,7 +5197,10 @@ impl PtSource {
                 consecutive_signin: 0,
                 http_status: status,
                 checked_at: now_rfc,
-                message: format!("站点 {} Cookie 失效（HTTP {status}），签到失败", self.preset.id),
+                message: format!(
+                    "站点 {} Cookie 失效（HTTP {status}），签到失败",
+                    self.preset.id
+                ),
             };
         }
         if status == 429 {
@@ -5235,7 +5351,12 @@ impl PtSource {
             .bytes()
             .await
             .map_err(|e| HexError::Network(format!("读取响应失败: {e}")))?;
-        Ok((status.as_u16(), cur_url.to_string(), headers, bytes.to_vec()))
+        Ok((
+            status.as_u16(),
+            cur_url.to_string(),
+            headers,
+            bytes.to_vec(),
+        ))
     }
 }
 
@@ -5355,8 +5476,9 @@ impl ResourceSource for PtSource {
             DRIVER_CUSTOM_SCRIPT => self.search_custom_script(query, 50).await?,
             DRIVER_MTEAM_API => self.search_mteam_api(query, None, 50).await?,
             DRIVER_TORZNAB => {
-                let tz = PtTorznabSource::new(&self.id, &self.base_url, &self.api_key, &self.cookie)
-                    .with_http_client(self.http.clone());
+                let tz =
+                    PtTorznabSource::new(&self.id, &self.base_url, &self.api_key, &self.cookie)
+                        .with_http_client(self.http.clone());
                 tz.search_torznab_items(query).await?
             }
             _ => self.search_nexusphp(query, None, 50).await?,
@@ -5567,10 +5689,7 @@ impl ResourceSource for PtSource {
                     }
                 }
             } else {
-                let msg = format!(
-                    "适配包 {} 未声明 latest/rss/profile 操作，无法诊断",
-                    pkg.id
-                );
+                let msg = format!("适配包 {} 未声明 latest/rss/profile 操作，无法诊断", pkg.id);
                 checks.push(DiagnoseCheck {
                     name: "site_fetch".into(),
                     ok: false,
@@ -5666,7 +5785,11 @@ fn json_any_bool(v: Option<&Value>) -> Option<bool> {
 pub fn parse_mteam_torrent_row(row: &Value, web_base: &str, provider: &str) -> Option<SourceItem> {
     let id = row
         .get("id")
-        .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
         .unwrap_or_default();
     let name = row.get("name").and_then(Value::as_str).unwrap_or("").trim();
     if id.trim().is_empty() || name.is_empty() {
@@ -5683,13 +5806,14 @@ pub fn parse_mteam_torrent_row(row: &Value, web_base: &str, provider: &str) -> O
     let download_factor = parse_mteam_discount(discount);
     let hit_and_run = json_any_bool(row.get("hr"));
     let size_bytes = json_any_i64(row.get("size")).unwrap_or(0).max(0);
-    let created = row
-        .get("createdDate")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let created = row.get("createdDate").and_then(Value::as_str).unwrap_or("");
     let published_at = parse_rss_pubdate(created);
     let detail_url = if !web_base.is_empty() {
-        format!("{}/detail/{}", web_base.trim_end_matches('/'), urlencoding::encode(id.trim()))
+        format!(
+            "{}/detail/{}",
+            web_base.trim_end_matches('/'),
+            urlencoding::encode(id.trim())
+        )
     } else {
         String::new()
     };
@@ -5698,7 +5822,11 @@ pub fn parse_mteam_torrent_row(row: &Value, web_base: &str, provider: &str) -> O
         .captures(imdb_raw)
         .map(|c| c[1].to_ascii_lowercase())
         .unwrap_or_default();
-    let douban_raw = row.get("douban").and_then(Value::as_str).unwrap_or("").trim();
+    let douban_raw = row
+        .get("douban")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let douban_id = re_douban()
         .captures(douban_raw)
         .map(|c| c[1].to_owned())
@@ -5759,7 +5887,11 @@ pub fn looks_logged_in_nexus_page(lower_body: &str) -> bool {
     MARKERS.iter().filter(|&&m| lower_body.contains(m)).count() >= 2
 }
 
-pub fn looks_like_login_redirect_or_page(final_url: &str, body: &str, auth_hints: &[String]) -> bool {
+pub fn looks_like_login_redirect_or_page(
+    final_url: &str,
+    body: &str,
+    auth_hints: &[String],
+) -> bool {
     let url_low = final_url.to_ascii_lowercase();
     if url_low.contains("login.php") || url_low.contains("/login") {
         return true;
@@ -5812,7 +5944,10 @@ fn classify_checkin_text(plain: &str) -> Option<ParsedCheckin> {
         "signed in today",
         "already attended",
     ];
-    if ALREADY.iter().any(|h| low.contains(&h.to_ascii_lowercase())) {
+    if ALREADY
+        .iter()
+        .any(|h| low.contains(&h.to_ascii_lowercase()))
+    {
         let message = if streak > 0 {
             format!("今日已签到（连续 {streak} 天）")
         } else {
@@ -5839,7 +5974,10 @@ fn classify_checkin_text(plain: &str) -> Option<ParsedCheckin> {
         "successfully checked in",
         "attendance success",
     ];
-    if SUCCESS.iter().any(|h| low.contains(&h.to_ascii_lowercase())) {
+    if SUCCESS
+        .iter()
+        .any(|h| low.contains(&h.to_ascii_lowercase()))
+    {
         let mut parts = vec!["签到成功".to_owned()];
         if points > 0 {
             parts.push(format!("+{points} 魔力"));
@@ -6115,8 +6253,8 @@ mod tests {
         </body></html>"#;
 
         let preset = find_builtin_by_id("hdsky").unwrap();
-        let items = parse_nexusphp_html_list(html, "https://hdsky.me", &preset, "abc123pk", 10)
-            .unwrap();
+        let items =
+            parse_nexusphp_html_list(html, "https://hdsky.me", &preset, "abc123pk", 10).unwrap();
         assert_eq!(items.len(), 2);
 
         // First row: title contains "Free" in <a>, MUST NOT false-trigger Free (badge is 50%!)
@@ -6191,7 +6329,10 @@ mod tests {
 
         let pter = find_builtin_by_id("pter").unwrap();
         let ann_html = "<div>我已知悉以上公告内容</div>";
-        assert!(is_mandatory_announcement_page("https://pterclub.net/index.php", ann_html));
+        assert!(is_mandatory_announcement_page(
+            "https://pterclub.net/index.php",
+            ann_html
+        ));
         let confirm = resolve_announcement_confirm_action(
             &pter,
             "https://pterclub.net",
@@ -6200,7 +6341,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(confirm.method, "POST");
-        assert_eq!(confirm.form_body.get("do").map(String::as_str), Some("confirm-news"));
+        assert_eq!(
+            confirm.form_body.get("do").map(String::as_str),
+            Some("confirm-news")
+        );
     }
 
     #[test]
@@ -6229,7 +6373,10 @@ mod tests {
         assert_eq!(it.site_id, "testpt");
         assert_eq!(it.site_name, "TestPT");
         assert!(it.title.starts_with("Dune.Part.Two.2024.2160p.REMUX"));
-        assert!(it.torrent_url.contains("download.php?id=9001&passkey=secretpk"));
+        assert!(
+            it.torrent_url
+                .contains("download.php?id=9001&passkey=secretpk")
+        );
         assert!(it.guid.contains("details.php?id=9001&passkey=secretpk"));
         assert!(it.magnet.starts_with("magnet:?xt=urn:btih:"));
         assert_eq!(it.info_hash, "0123456789abcdef0123456789abcdef01234567");
@@ -6259,7 +6406,10 @@ mod tests {
         let atom_items = parse_pt_rss_xml(atom_xml, "atompt", "AtomPT").unwrap();
         assert_eq!(atom_items.len(), 1);
         assert_eq!(atom_items[0].guid, "urn:torrent:777");
-        assert_eq!(atom_items[0].detail_url, "https://atom.example.com/details/777");
+        assert_eq!(
+            atom_items[0].detail_url,
+            "https://atom.example.com/details/777"
+        );
         assert_eq!(
             atom_items[0].torrent_url,
             "https://atom.example.com/dl/777.torrent?passkey=abc"
@@ -6324,7 +6474,10 @@ mod tests {
             .unwrap();
         assert_eq!(redacted.len(), 1);
         assert!(!redacted[0].torrent_url.contains("topsecretkey"));
-        assert!(redacted[0].torrent_url.contains("passkey=%2A%2A%2A") || redacted[0].torrent_url.contains("passkey=***"));
+        assert!(
+            redacted[0].torrent_url.contains("passkey=%2A%2A%2A")
+                || redacted[0].torrent_url.contains("passkey=***")
+        );
         assert!(!redacted[0].guid.contains("topsecretkey"));
 
         let unredacted = fetch_pt_rss_feed(&client, &rss_url, "demo", "DemoPT", false)
@@ -6579,7 +6732,11 @@ function download(ctx) {
         let diag = src.diagnose().await.unwrap();
         assert!(diag.ok);
         assert_eq!(diag.sample_count, 1);
-        assert!(diag.checks.iter().any(|c| c.name == "custom_adapter" && c.ok));
+        assert!(
+            diag.checks
+                .iter()
+                .any(|c| c.name == "custom_adapter" && c.ok)
+        );
         assert!(diag.checks.iter().any(|c| c.name == "site_fetch" && c.ok));
 
         // 2. Test auto-loading from `<state_dir>/custom-adapters/<site_id>.json` + `.settings.json`
@@ -6722,7 +6879,8 @@ function download(ctx) {
                     } else if method == "POST" && path == "/checkin_302.php" {
                         "HTTP/1.1 302 Found\r\nLocation: /checkin_done.php\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
                     } else if path == "/checkin_done.php" {
-                        let body = "<html><body>本次签到获得 20 魔力，已连续签到 7 天</body></html>";
+                        let body =
+                            "<html><body>本次签到获得 20 魔力，已连续签到 7 天</body></html>";
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -6749,7 +6907,8 @@ function download(ctx) {
                             body
                         )
                     } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -6787,7 +6946,11 @@ function download(ctx) {
             ..Default::default()
         });
         let r302 = post_src.checkin().await;
-        assert!(r302.ok, "302 redirect POST checkin must succeed: {:?}", r302);
+        assert!(
+            r302.ok,
+            "302 redirect POST checkin must succeed: {:?}",
+            r302
+        );
         assert_eq!(r302.points_delta, 20);
         assert_eq!(r302.consecutive_signin, 7);
 
@@ -6810,7 +6973,11 @@ function download(ctx) {
             ..Default::default()
         });
         let r_form = post_src.checkin().await;
-        assert!(r_form.ok, "GET simple attendance form must auto-submit and succeed: {:?}", r_form);
+        assert!(
+            r_form.ok,
+            "GET simple attendance form must auto-submit and succeed: {:?}",
+            r_form
+        );
         assert_eq!(r_form.points_delta, 10);
 
         srv.abort();
@@ -6874,7 +7041,8 @@ function download(ctx) {
                     } else if path == "/dl/step2" {
                         "HTTP/1.1 302 Found\r\nLocation: MAGNET:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
                     } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
                     };
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
@@ -6970,7 +7138,10 @@ function download(ctx) {
         assert!(nexus_only_key.cookie.is_empty());
         assert!(nexus_only_key.api_key.is_empty());
         let ka = nexus_only_key.keepalive().await;
-        assert!(!ka.ok, "keepalive without cookie must fail instead of sending api_key");
+        assert!(
+            !ka.ok,
+            "keepalive without cookie must fail instead of sending api_key"
+        );
         let _ = nexus_only_key
             .safe_get(&format!("http://{addr}/index.php"), true, &[])
             .await
@@ -7088,12 +7259,27 @@ function download(ctx) {
 
         assert!(is_api_key_pt_config(DRIVER_MTEAM_API, "", false, false));
         assert!(is_api_key_pt_config(DRIVER_TORZNAB, "", true, false));
-        assert!(is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "api_key", false, false));
+        assert!(is_api_key_pt_config(
+            DRIVER_CUSTOM_SCRIPT,
+            "api_key",
+            false,
+            false
+        ));
         assert!(is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "", false, true));
         assert!(is_api_key_pt_config(DRIVER_NEXUSPHP, "token", false, false));
         assert!(!is_api_key_pt_config(DRIVER_NEXUSPHP, "", false, true));
-        assert!(!is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "cookie", false, true));
-        assert!(!is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "", false, false));
+        assert!(!is_api_key_pt_config(
+            DRIVER_CUSTOM_SCRIPT,
+            "cookie",
+            false,
+            true
+        ));
+        assert!(!is_api_key_pt_config(
+            DRIVER_CUSTOM_SCRIPT,
+            "",
+            false,
+            false
+        ));
 
         // 2. Cookie-auth custom_script (unspecified or explicit cookie auth_type):
         //    token populates cookie ONLY, never api_key.
@@ -7161,7 +7347,8 @@ function download(ctx) {
                     cap.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
             }

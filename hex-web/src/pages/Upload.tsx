@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -55,6 +55,8 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
   const [loading, setLoading] = useState(true)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [editingTaskIndex, setEditingTaskIndex] = useState<number | null>(null)
+  const recordsAbortRef = useRef<AbortController | null>(null)
+  const recordsSeqRef = useRef(0)
 
   const fetchTasks = useCallback(async () => {
     try {
@@ -80,19 +82,42 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
     }
   }, [])
 
-  const fetchRecords = useCallback(async (signal?: AbortSignal) => {
+  const fetchRecords = useCallback(async (signal?: AbortSignal, pageOverride?: number) => {
+    const seq = ++recordsSeqRef.current
+    recordsAbortRef.current?.abort()
+    const controller = new AbortController()
+    recordsAbortRef.current = controller
+
+    const onExternalAbort = () => controller.abort()
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort()
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true })
+      }
+    }
+
     try {
+      const targetPage = pageOverride ?? recordsPage
       const params = new URLSearchParams()
-      params.set("page", String(recordsPage))
+      params.set("page", String(targetPage))
       params.set("limit", "50")
       if (statusFilter) params.set("status", statusFilter)
-      const res = await apiFetch(`/api/upload/records?${params}`, { signal })
+      const res = await apiFetch(`/api/upload/records?${params}`, { signal: controller.signal })
       if (!res.ok) return
       const data = await res.json()
+      if (recordsSeqRef.current !== seq || controller.signal.aborted) return
       setRecords(data.records || [])
       setRecordsTotal(data.total || 0)
     } catch {
       // Ignore transient record failures; the next poll can recover.
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", onExternalAbort)
+      }
+      if (recordsAbortRef.current === controller) {
+        recordsAbortRef.current = null
+      }
     }
   }, [recordsPage, statusFilter])
 
@@ -118,7 +143,12 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
     const start = setTimeout(() => {
       void fetchRecords()
     }, 0)
-    return () => clearTimeout(start)
+    return () => {
+      clearTimeout(start)
+      recordsSeqRef.current += 1
+      recordsAbortRef.current?.abort()
+      recordsAbortRef.current = null
+    }
   }, [fetchRecords])
 
   // 有正在运行的上传任务时才轮询上传记录
@@ -171,8 +201,11 @@ export function UploadContent({ embedded = false }: UploadPageProps) {
       const res = await apiFetch(`/api/upload/records?scope=${clearScope}`, { method: "DELETE" })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error)
-      setRecordsPage(1)
-      fetchRecords()
+      if (recordsPage !== 1) {
+        setRecordsPage(1)
+      } else {
+        void fetchRecords(undefined, 1)
+      }
     } catch (err: unknown) {
       alert(getErrorMessage(err, "清空失败"))
     } finally {

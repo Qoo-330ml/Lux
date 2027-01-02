@@ -8,10 +8,10 @@ use chrono::{Duration as ChronoDuration, NaiveDate};
 use regex::Regex;
 
 use crate::parser::{
-    cjk_part_to_num, parse_episode_part_number, re_pilot_keyword, should_skip_episode, ParsedMedia,
-    CONTENT_KIND_EXTRA, CONTENT_KIND_MAIN, CONTENT_KIND_PILOT, CONTENT_KIND_SAMPLE,
+    CONTENT_KIND_EXTRA, CONTENT_KIND_MAIN, CONTENT_KIND_PILOT, CONTENT_KIND_SAMPLE, ParsedMedia,
+    cjk_part_to_num, parse_episode_part_number, re_pilot_keyword, should_skip_episode,
 };
-use crate::tmdb::{parse_year_str, TmdbEpisodeInfo, TmdbMatch, TmdbSeasonSummary};
+use crate::tmdb::{TmdbEpisodeInfo, TmdbMatch, TmdbSeasonSummary, parse_year_str};
 
 fn re_tmdb_split_part() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -55,7 +55,9 @@ fn re_tmdb_explicit_sp() -> &'static Regex {
 
 fn re_trailing_season_num() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?:[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]|\s)(\d{1,2})$").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?:[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]|\s)(\d{1,2})$").unwrap()
+    })
 }
 
 /// Reports whether a TMDB match belongs to variety/reality/talk/news genres (10764, 10767, 10763).
@@ -996,7 +998,11 @@ fn apply_flatten_sequential(normalized: &mut [ParsedMedia], idxs: &[usize]) {
         normalized[a]
             .episode
             .cmp(&normalized[b].episode)
-            .then_with(|| normalized[a].episode_part_num.cmp(&normalized[b].episode_part_num))
+            .then_with(|| {
+                normalized[a]
+                    .episode_part_num
+                    .cmp(&normalized[b].episode_part_num)
+            })
     });
 
     let mut offset = 0;
@@ -1136,7 +1142,11 @@ pub(crate) fn tmdb_season_for_year(
     seasons
         .iter()
         .find(|s| s.number > 0 && s.name.trim() == ys)
-        .or_else(|| seasons.iter().find(|s| s.number > 0 && s.air_date_year == year))
+        .or_else(|| {
+            seasons
+                .iter()
+                .find(|s| s.number > 0 && s.air_date_year == year)
+        })
 }
 
 fn tmdb_regular_seasons(seasons: &[TmdbSeasonSummary]) -> Vec<TmdbSeasonSummary> {
@@ -1147,11 +1157,7 @@ fn tmdb_regular_seasons(seasons: &[TmdbSeasonSummary]) -> Vec<TmdbSeasonSummary>
         .collect()
 }
 
-fn is_complete_episode_batch(
-    seen: &HashSet<i32>,
-    max_ep: i32,
-    target_episode_count: i32,
-) -> bool {
+fn is_complete_episode_batch(seen: &HashSet<i32>, max_ep: i32, target_episode_count: i32) -> bool {
     if max_ep < 10 || max_ep >= target_episode_count || seen.len() != max_ep as usize {
         return false;
     }
@@ -1200,14 +1206,12 @@ mod tests {
                 name: "第 4 季".into(),
                 air_date_year: 2024,
                 episode_count: 12,
-                episodes: vec![
-                    TmdbEpisodeInfo {
-                        season_number: 4,
-                        episode_number: 3,
-                        name: "第3期".into(),
-                        air_date: "2024-11-07".into(),
-                    },
-                ],
+                episodes: vec![TmdbEpisodeInfo {
+                    season_number: 4,
+                    episode_number: 3,
+                    name: "第3期".into(),
+                    air_date: "2024-11-07".into(),
+                }],
             }],
             ..Default::default()
         };

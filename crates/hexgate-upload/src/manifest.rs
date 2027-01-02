@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
-use hexgate_core::ed2k::{format_link, Ed2kHasher};
-use hexgate_core::{normalize_cloud_path, HexError, Result};
+use hexgate_core::ed2k::{Ed2kHasher, format_link};
+use hexgate_core::{HexError, Result, normalize_cloud_path};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use tracing::warn;
@@ -109,9 +109,7 @@ pub fn system_time_to_unix_nanos(t: SystemTime) -> i64 {
 
 /// Extract Unix nanosecond modification timestamp from filesystem metadata (0 if unavailable).
 pub fn metadata_mtime_unix_nanos(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .map(system_time_to_unix_nanos)
-        .unwrap_or(0)
+    meta.modified().map(system_time_to_unix_nanos).unwrap_or(0)
 }
 
 /// Persisted JSON schema of `.hexgate-upload-cache.json` (100% compatible with Go `uploadManifest`).
@@ -197,7 +195,10 @@ pub fn upload_manifest_key(driver_key: &str, remote_root: &str, rel_path: &str) 
     let clean_remote = normalize_cloud_path(remote_root)
         .trim_start_matches('/')
         .to_owned();
-    let clean_rel = rel_path.replace('\\', "/").trim_start_matches('/').to_owned();
+    let clean_rel = rel_path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_owned();
     format!("{}|{}|{}", driver_key.trim(), clean_remote, clean_rel)
 }
 
@@ -257,7 +258,10 @@ impl UploadManifestStore {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.data.entries.get(&key)?;
         if !entry.sha1.trim().is_empty() && entry.matches_stat(size, mtime_unix_nanos) {
-            Some((entry.sha1.to_ascii_uppercase(), entry.ed2k.trim().to_owned()))
+            Some((
+                entry.sha1.to_ascii_uppercase(),
+                entry.ed2k.trim().to_owned(),
+            ))
         } else {
             None
         }
@@ -365,14 +369,18 @@ impl UploadManifestStore {
             .filter(|e| e.file_size == file_size && e.sha1.eq_ignore_ascii_case(sha1))
             .map(|e| (e.status.clone(), e.pick_code.clone()));
 
-        let (status, pick_code) = preserve_status.unwrap_or_else(|| ("hashed".into(), String::new()));
+        let (status, pick_code) =
+            preserve_status.unwrap_or_else(|| ("hashed".into(), String::new()));
         let entry = UploadManifestEntry {
             task_name: task_name.to_owned(),
             driver_name: driver_key.trim().to_owned(),
             remote_path: normalize_cloud_path(remote_root)
                 .trim_start_matches('/')
                 .to_owned(),
-            rel_path: rel_path.replace('\\', "/").trim_start_matches('/').to_owned(),
+            rel_path: rel_path
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_owned(),
             file_size,
             mod_time_unix_nano: mtime_unix_nanos,
             sha1: sha1.to_ascii_uppercase(),
@@ -418,7 +426,10 @@ impl UploadManifestStore {
             remote_path: normalize_cloud_path(remote_root)
                 .trim_start_matches('/')
                 .to_owned(),
-            rel_path: rel_path.replace('\\', "/").trim_start_matches('/').to_owned(),
+            rel_path: rel_path
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_owned(),
             file_size,
             mod_time_unix_nano: mtime_unix_nanos,
             sha1: sha1.trim().to_ascii_uppercase(),
@@ -591,14 +602,20 @@ mod tests {
         assert_eq!(cached.1, ed2k);
 
         // Modified mtime or size invalidates exact hit
-        assert!(store2
-            .get_cached_hashes("acc1", "/Uploads", "movie.mkv", size, mtime + 1)
-            .is_none());
-        assert!(store2
-            .get_cached_hashes("acc1", "/Uploads", "movie.mkv", size + 1, mtime)
-            .is_none());
+        assert!(
+            store2
+                .get_cached_hashes("acc1", "/Uploads", "movie.mkv", size, mtime + 1)
+                .is_none()
+        );
+        assert!(
+            store2
+                .get_cached_hashes("acc1", "/Uploads", "movie.mkv", size + 1, mtime)
+                .is_none()
+        );
 
-        assert!(is_manifest_file(&dir.path().join(UPLOAD_MANIFEST_FILE_NAME)));
+        assert!(is_manifest_file(
+            &dir.path().join(UPLOAD_MANIFEST_FILE_NAME)
+        ));
         assert!(is_manifest_file(
             &dir.path().join(".hexgate-upload-cache.json.123.1.tmp")
         ));

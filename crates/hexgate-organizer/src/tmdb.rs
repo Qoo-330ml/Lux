@@ -9,12 +9,9 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::confidence::infer_match_confidence;
-use crate::parser::{contains_cjk, is_cjk, unique_strings, ParsedMedia};
+use crate::parser::{ParsedMedia, contains_cjk, is_cjk, unique_strings};
 
-const TMDB_ENDPOINTS: &[&str] = &[
-    "https://api.themoviedb.org/3",
-    "https://api.tmdb.org/3",
-];
+const TMDB_ENDPOINTS: &[&str] = &["https://api.themoviedb.org/3", "https://api.tmdb.org/3"];
 const FANART_API_BASE_URL: &str = "https://webservice.fanart.tv/v3";
 const MAX_TMDB_CACHE_ENTRIES: usize = 2048;
 
@@ -539,9 +536,8 @@ impl TmdbClient {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_server_error() {
-                        last_err = Some(HexError::upstream(format!(
-                            "tmdb {base} returned {status}"
-                        )));
+                        last_err =
+                            Some(HexError::upstream(format!("tmdb {base} returned {status}")));
                         continue;
                     }
                     if !status.is_success() {
@@ -643,8 +639,7 @@ impl TmdbClient {
         if let Some(m) = self.search_movie(title, parsed.year).await? {
             return Ok(Some(m));
         }
-        if !alternate.is_empty()
-            && normalized_tmdb_title(alternate) != normalized_tmdb_title(title)
+        if !alternate.is_empty() && normalized_tmdb_title(alternate) != normalized_tmdb_title(title)
         {
             return self.search_movie(alternate, parsed.year).await;
         }
@@ -751,7 +746,10 @@ impl TmdbClient {
         let try_parse = |arr_key: &str, mt: &str| -> Option<TmdbMatch> {
             let arr = val.get(arr_key)?.as_array()?;
             let first = arr.first()?;
-            let id = first.get("id").and_then(|v| v.as_i64()).filter(|&i| i > 0)?;
+            let id = first
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .filter(|&i| i > 0)?;
             let parsed_list = parse_search_results(&serde_json::json!({ "results": [first] }));
             let mut m = parsed_list
                 .first()
@@ -821,8 +819,9 @@ impl TmdbClient {
         let by_id_key = self.by_id_cache_key(media_type, best.id);
         if let Some(cached) = cache_get(&self.by_id_cache, &by_id_key) {
             apply_cached_match(&mut m, &cached);
-        } else if let Some((loc_title, loc_orig, loc_year, details)) =
-            self.localized_title_with_fallback(media_type, best.id).await
+        } else if let Some((loc_title, loc_orig, loc_year, details)) = self
+            .localized_title_with_fallback(media_type, best.id)
+            .await
         {
             if !loc_title.is_empty() {
                 m.title = loc_title;
@@ -1186,7 +1185,10 @@ impl TmdbClient {
                     original_language: str_field(r, "original_language"),
                     origin_countries: str_array_field(r, "origin_country"),
                     genre_ids: i32_array_field(r, "genre_ids"),
-                    vote_average: r.get("vote_average").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    vote_average: r
+                        .get("vote_average")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
                     popularity: r.get("popularity").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 });
             }
@@ -1211,7 +1213,11 @@ impl TmdbClient {
         let kind = match kind.trim().to_ascii_lowercase().as_str() {
             "movie" => "movie",
             "tv" => "tv",
-            other => return Err(HexError::InvalidInput(format!("unsupported media kind: {other}"))),
+            other => {
+                return Err(HexError::InvalidInput(format!(
+                    "unsupported media kind: {other}"
+                )));
+            }
         };
         if tmdb_id <= 0 {
             return Err(HexError::InvalidInput("invalid tmdb id".into()));
@@ -1307,7 +1313,10 @@ impl TmdbClient {
             && let Some(arr) = raw.get("seasons").and_then(|v| v.as_array())
         {
             for s in arr {
-                let s_num = s.get("season_number").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+                let s_num = s
+                    .get("season_number")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1) as i32;
                 let ep_cnt = s.get("episode_count").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 if s_num < 0 || (s_num == 0 && ep_cnt <= 0) {
                     continue;
@@ -1327,7 +1336,10 @@ impl TmdbClient {
                 .collect();
             let fetched: Vec<(usize, Vec<TmdbEpisodeInfo>)> = stream::iter(season_nums)
                 .map(|(idx, s_num)| async move {
-                    let eps = self.season_episodes(tmdb_id, s_num).await.unwrap_or_default();
+                    let eps = self
+                        .season_episodes(tmdb_id, s_num)
+                        .await
+                        .unwrap_or_default();
                     (idx, eps)
                 })
                 .buffer_unordered(5)
@@ -1465,10 +1477,8 @@ impl TmdbClient {
             .map(|arr| {
                 arr.iter()
                     .map(|s| TmdbSeasonArtworkInfo {
-                        season_number: s
-                            .get("season_number")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0) as i32,
+                        season_number: s.get("season_number").and_then(|v| v.as_i64()).unwrap_or(0)
+                            as i32,
                         name: str_field(s, "name"),
                         overview: str_field(s, "overview"),
                         air_date: str_field(s, "air_date"),
@@ -1486,7 +1496,10 @@ impl TmdbClient {
             tagline: str_field(&raw, "tagline"),
             release_date,
             runtime,
-            vote_average: raw.get("vote_average").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            vote_average: raw
+                .get("vote_average")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
             original_language: str_field(&raw, "original_language"),
             poster_path: str_field(&raw, "poster_path"),
             backdrop_path: str_field(&raw, "backdrop_path"),
@@ -1499,7 +1512,12 @@ impl TmdbClient {
             tvdb_id,
             seasons,
         };
-        cache_put(&self.metadata_cache, cache_key, details.clone(), TMDB_METADATA_TTL);
+        cache_put(
+            &self.metadata_cache,
+            cache_key,
+            details.clone(),
+            TMDB_METADATA_TTL,
+        );
         Ok(details)
     }
 
@@ -1526,13 +1544,21 @@ impl TmdbClient {
             name: str_field(&raw, "name"),
             overview: str_field(&raw, "overview"),
             air_date: str_field(&raw, "air_date"),
-            vote_average: raw.get("vote_average").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            vote_average: raw
+                .get("vote_average")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
             still_path: str_field(&raw, "still_path"),
             cast: parse_cast_list(raw.get("credits").and_then(|c| c.get("cast"))),
             guest_stars: parse_cast_list(raw.get("credits").and_then(|c| c.get("guest_stars"))),
             crew: parse_crew_list(raw.get("credits").and_then(|c| c.get("crew"))),
         };
-        cache_put(&self.episode_meta_cache, cache_key, ep.clone(), TMDB_EPISODE_META_TTL);
+        cache_put(
+            &self.episode_meta_cache,
+            cache_key,
+            ep.clone(),
+            TMDB_EPISODE_META_TTL,
+        );
         Ok(ep)
     }
 
@@ -1575,7 +1601,12 @@ impl TmdbClient {
                 }
             }
         }
-        cache_put(&self.person_name_cache, person_id, chosen.clone(), TMDB_PERSON_NAME_TTL);
+        cache_put(
+            &self.person_name_cache,
+            person_id,
+            chosen.clone(),
+            TMDB_PERSON_NAME_TTL,
+        );
         chosen
     }
 
@@ -2003,7 +2034,10 @@ fn extract_latin_title(title: &str) -> String {
 
 fn extract_details_titles(details: &serde_json::Value, media_type: &str) -> (String, String) {
     if media_type == "tv" {
-        (str_field(details, "name"), str_field(details, "original_name"))
+        (
+            str_field(details, "name"),
+            str_field(details, "original_name"),
+        )
     } else {
         (
             str_field(details, "title"),
@@ -2104,11 +2138,35 @@ pub(crate) fn parse_year_str(date: &str) -> Option<i32> {
         .filter(|&y| y > 0)
 }
 
+/// Normalizes a TMDB path+query into a secret-free L2 cache key (`shared:tmdb:v1:<path>?<params>`).
+fn tmdb_host_cache_key(path_and_query: &str) -> String {
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let Some(query) = query else {
+        return format!("shared:tmdb:v1:{path}");
+    };
+    let mut kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let k = pair.split('=').next().unwrap_or("");
+            !k.is_empty() && !k.eq_ignore_ascii_case("api_key")
+        })
+        .collect();
+    kept.sort_unstable();
+    if kept.is_empty() {
+        format!("shared:tmdb:v1:{path}")
+    } else {
+        format!("shared:tmdb:v1:{path}?{}", kept.join("&"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2230,7 +2288,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caches_search_options_discover_subscription_details_external_id_and_exposes_ui_fields() {
+    async fn caches_search_options_discover_subscription_details_external_id_and_exposes_ui_fields()
+    {
         let hits = Arc::new(AtomicUsize::new(0));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2249,7 +2308,8 @@ mod tests {
                         .unwrap_or("");
                     hits_req.fetch_add(1, Ordering::SeqCst);
 
-                    let body = if path.starts_with("/3/search/movie") && path.contains("Inception") {
+                    let body = if path.starts_with("/3/search/movie") && path.contains("Inception")
+                    {
                         serde_json::json!({
                             "results": [{
                                 "id": 27205,
@@ -2367,23 +2427,38 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), after_first);
 
         // Distinct media_type ("tv") must NOT collide with cached "movie"
-        let tv_res = client.search_results("tv", "Severance", None).await.unwrap();
+        let tv_res = client
+            .search_results("tv", "Severance", None)
+            .await
+            .unwrap();
         assert_eq!(tv_res.len(), 1);
         assert_eq!(tv_res[0].id, 95396);
         assert!(hits.load(Ordering::SeqCst) > after_first);
 
         // 2. discover_search, fetch_subscription_details, and find_by_imdb_id all hit TTL caches
-        let disc1 = client.discover_search("movie", "Inception", Some(2010)).await.unwrap();
+        let disc1 = client
+            .discover_search("movie", "Inception", Some(2010))
+            .await
+            .unwrap();
         assert_eq!(disc1.len(), 1);
         let h_disc = hits.load(Ordering::SeqCst);
-        let disc2 = client.discover_search("movie", "Inception", Some(2010)).await.unwrap();
+        let disc2 = client
+            .discover_search("movie", "Inception", Some(2010))
+            .await
+            .unwrap();
         assert_eq!(disc2.len(), 1);
         assert_eq!(hits.load(Ordering::SeqCst), h_disc);
 
-        let sub1 = client.fetch_subscription_details("movie", 27205).await.unwrap();
+        let sub1 = client
+            .fetch_subscription_details("movie", 27205)
+            .await
+            .unwrap();
         assert_eq!(sub1.imdb_id, "tt1375666");
         let h_sub = hits.load(Ordering::SeqCst);
-        let sub2 = client.fetch_subscription_details("movie", 27205).await.unwrap();
+        let sub2 = client
+            .fetch_subscription_details("movie", 27205)
+            .await
+            .unwrap();
         assert_eq!(sub2.imdb_id, "tt1375666");
         assert_eq!(hits.load(Ordering::SeqCst), h_sub);
 
@@ -2404,7 +2479,10 @@ mod tests {
 
         // Clearing caches forces re-fetch
         client.clear_caches();
-        let _ = client.discover_search("movie", "Inception", Some(2010)).await.unwrap();
+        let _ = client
+            .discover_search("movie", "Inception", Some(2010))
+            .await
+            .unwrap();
         assert!(hits.load(Ordering::SeqCst) > h_ext);
 
         handle.abort();
@@ -2459,36 +2537,14 @@ mod tests {
             .with_base_urls(vec!["http://127.0.0.1:1".to_owned()])
             .with_host_cache(Some(host_cache.clone()));
         let val = client
-            .get_json_with_failover("/movie/550?api_key=secret_key_should_not_appear&language=zh-CN")
+            .get_json_with_failover(
+                "/movie/550?api_key=secret_key_should_not_appear&language=zh-CN",
+            )
             .await
             .expect("should hit host L2 cache without making HTTP request");
         assert_eq!(val["id"], 550);
         assert_eq!(val["title"], "Fight Club");
         let seen = host_cache.keys_seen.lock().unwrap();
         assert!(seen.iter().all(|k| !k.contains("secret_key")));
-    }
-}
-
-/// Normalizes a TMDB path+query into a secret-free L2 cache key (`shared:tmdb:v1:<path>?<params>`).
-fn tmdb_host_cache_key(path_and_query: &str) -> String {
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-    let Some(query) = query else {
-        return format!("shared:tmdb:v1:{path}");
-    };
-    let mut kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let k = pair.split('=').next().unwrap_or("");
-            !k.is_empty() && !k.eq_ignore_ascii_case("api_key")
-        })
-        .collect();
-    kept.sort_unstable();
-    if kept.is_empty() {
-        format!("shared:tmdb:v1:{path}")
-    } else {
-        format!("shared:tmdb:v1:{path}?{}", kept.join("&"))
     }
 }

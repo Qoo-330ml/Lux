@@ -30,7 +30,7 @@ pub(super) async fn lux_discover_charts(
 }
 
 pub(super) async fn lux_discover_charts_refresh(
-    WebUser(user): WebUser,
+    WebCsrfUser(user): WebCsrfUser,
     Query(query): Query<LuxDiscoverChartsQuery>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {

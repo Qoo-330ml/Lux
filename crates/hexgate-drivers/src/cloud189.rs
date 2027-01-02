@@ -36,8 +36,7 @@ pub const CLOUD189_QR_CLIENT_TYPE: &str = "1";
 pub const CLOUD189_VERSION: &str = "7.2.4.0";
 pub const CLOUD189_PC: &str = "TELEPC";
 pub const CLOUD189_CHANNEL_ID: &str = "web_cloud.189.cn";
-pub const CLOUD189_RETURN_URL: &str =
-    "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html";
+pub const CLOUD189_RETURN_URL: &str = "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html";
 
 pub const DEFAULT_CLOUD189_WEB_URL: &str = "https://cloud.189.cn";
 pub const DEFAULT_CLOUD189_AUTH_URL: &str = "https://open.e.189.cn";
@@ -261,15 +260,24 @@ impl Cloud189QrSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Cloud189QrPoll {
-    Pending { message: String },
-    Scanned { message: String },
-    Expired { message: String },
+    Pending {
+        message: String,
+    },
+    Scanned {
+        message: String,
+    },
+    Expired {
+        message: String,
+    },
     Completed {
         access_token: String,
         refresh_token: String,
         account_name: String,
     },
-    Failed { status_code: i64, message: String },
+    Failed {
+        status_code: i64,
+        message: String,
+    },
 }
 
 impl Cloud189QrPoll {
@@ -384,8 +392,8 @@ impl Cloud189Driver {
         let name_str = name.into();
         let cred = token_or_cookie.into();
         let trimmed = cred.trim();
-        let looks_like_cookie =
-            (trimmed.contains('=') && trimmed.contains(';')) || trimmed.contains("COOKIE_LOGIN_USER=");
+        let looks_like_cookie = (trimmed.contains('=') && trimmed.contains(';'))
+            || trimmed.contains("COOKIE_LOGIN_USER=");
         let mut cfg = Cloud189Config {
             id: name_str.clone(),
             name: name_str,
@@ -435,7 +443,8 @@ impl Cloud189Driver {
         } else {
             tokens.access_token.as_str()
         };
-        let state_paths = resolve_driver_state_paths(cfg.state_path, cfg.state_dir, "cloud189", key);
+        let state_paths =
+            resolve_driver_state_paths(cfg.state_path, cfg.state_dir, "cloud189", key);
         let state_path = state_paths.as_ref().map(|p| p.primary.clone());
 
         if let Some(ref sp) = state_paths
@@ -652,7 +661,8 @@ impl Cloud189Driver {
             params.insert("returnType".into(), "JSON".into());
             params.insert("appId".into(), CLOUD189_APP_ID.into());
             params.insert("accessToken".into(), access_tok.clone());
-            let req_url = append_query_params(&format!("{}/getSessionForPC.action", self.api_url), &params)?;
+            let req_url =
+                append_query_params(&format!("{}/getSessionForPC.action", self.api_url), &params)?;
 
             let resp = self
                 .http
@@ -888,10 +898,9 @@ impl Cloud189Driver {
                     .send()
                     .await
                     .map_err(|e| HexError::Network(format!("cloud189 exchange session: {e}")))?;
-                let tok_val: Value = s_resp
-                    .json()
-                    .await
-                    .map_err(|e| HexError::Parse(format!("cloud189 exchange session parse: {e}")))?;
+                let tok_val: Value = s_resp.json().await.map_err(|e| {
+                    HexError::Parse(format!("cloud189 exchange session parse: {e}"))
+                })?;
                 let res_code = tok_val.get("res_code").and_then(Value::as_i64).unwrap_or(0);
                 let access_token = json_str(tok_val.get("accessToken"));
                 let refresh_token = json_str(tok_val.get("refreshToken"));
@@ -949,7 +958,9 @@ impl Cloud189Driver {
     ) -> Result<Value> {
         // Legacy web cookie fallback if constructed exclusively with web cookie
         if self.is_legacy_cookie_only() {
-            return self.legacy_cookie_request(method, full_url, query, form).await;
+            return self
+                .legacy_cookie_request(method, full_url, query, form)
+                .await;
         }
 
         for attempt in 0..2 {
@@ -1349,11 +1360,7 @@ impl Cloud189Driver {
         Ok(entry)
     }
 
-    async fn list_dir_paginated(
-        &self,
-        folder_id: &str,
-        parent_path: &str,
-    ) -> Result<Vec<VfsFile>> {
+    async fn list_dir_paginated(&self, folder_id: &str, parent_path: &str) -> Result<Vec<VfsFile>> {
         let fid = self.ensure_family_id().await?;
         let full_url = if self.is_family() {
             format!("{}/family/file/listFiles.action", self.api_url)
@@ -1402,9 +1409,11 @@ impl Cloud189Driver {
             }
         }
         out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(out)
     }
@@ -1428,9 +1437,7 @@ impl Cloud189Driver {
 
         for (idx, seg) in parts.iter().enumerate() {
             let next_path = normalize_cloud_path(&format!("{cur_path}/{seg}"));
-            if use_cache
-                && let Some(cached) = self.path_cache.get(&next_path)
-            {
+            if use_cache && let Some(cached) = self.path_cache.get(&next_path) {
                 if idx < parts.len() - 1 && !cached.is_dir {
                     return Err(HexError::NotFound(format!(
                         "cloud189 intermediate path is not dir: {next_path}"
@@ -1477,8 +1484,8 @@ impl Cloud189Driver {
                 "isFolder": if entry.is_dir { 1 } else { 0 },
             }));
         }
-        let task_json = serde_json::to_string(&tasks)
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
+        let task_json =
+            serde_json::to_string(&tasks).map_err(|e| HexError::Serialization(e.to_string()))?;
         let mut form = vec![
             ("type".to_owned(), task_type.to_owned()),
             ("taskInfos".to_owned(), task_json),
@@ -1523,10 +1530,7 @@ impl Cloud189Driver {
                     false,
                 )
                 .await?;
-            let task_status = state
-                .get("taskStatus")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
+            let task_status = state.get("taskStatus").and_then(Value::as_i64).unwrap_or(0);
             if task_status == 4 {
                 return Ok(());
             }
@@ -2230,7 +2234,11 @@ fn parse_file_list_ao(val: &Value, parent_id: &str, parent_path: &str) -> Vec<Vf
             };
             let pid = {
                 let p = json_str(item.get("parentId"));
-                if p.is_empty() { parent_id.to_owned() } else { p }
+                if p.is_empty() {
+                    parent_id.to_owned()
+                } else {
+                    p
+                }
             };
             out.push(VfsFile {
                 id: id.clone(),
@@ -2474,7 +2482,10 @@ mod tests {
         let enc = aes_ecb_encrypt(plain, key).unwrap();
         // 30 bytes plaintext -> padded to 32 bytes (2 blocks of 0x02) -> 64 uppercase hex chars
         assert_eq!(enc.len(), 64);
-        assert!(enc.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        assert!(
+            enc.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
+        );
 
         // Exact FIPS-197 single-block vector for zero key + zero block (+ 16-byte 0x10 PKCS7 block)
         let fips_key = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
@@ -2510,8 +2521,14 @@ mod tests {
         ]);
         assert_eq!(encode_encrypted_params(&params), "a=1&z=2");
         assert_eq!(cloud189_part_size(1024), 10 * 1024 * 1024);
-        assert_eq!(cloud189_part_size(25 * 1024 * 1024 * 1024), 20 * 1024 * 1024);
-        assert_eq!(cloud189_part_size(50 * 1024 * 1024 * 1024), 50 * 1024 * 1024);
+        assert_eq!(
+            cloud189_part_size(25 * 1024 * 1024 * 1024),
+            20 * 1024 * 1024
+        );
+        assert_eq!(
+            cloud189_part_size(50 * 1024 * 1024 * 1024),
+            50 * 1024 * 1024
+        );
     }
 
     #[tokio::test]

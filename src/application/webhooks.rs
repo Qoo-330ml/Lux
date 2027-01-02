@@ -760,8 +760,7 @@ impl WebhookService {
                         name: validated_name,
                         url: validated_url
                             .as_ref()
-                            .and_then(Option::as_ref)
-                            .map(Url::as_str),
+                            .map(|value| value.as_ref().map(Url::as_str).unwrap_or_default()),
                         enabled,
                         allow_private_network,
                         event_types_json: event_types_json.as_deref(),
@@ -2068,6 +2067,142 @@ mod subscriber_cache_tests {
                 .has_subscribers(WebhookEventType::MetadataUpdated.as_str())
                 .await
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_destination_clears_optional_provider_url_and_blocks_private_network_bypass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PLUGIN_ID: &str = "org.example.optional-url-notifier";
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let plugin_dir = config_dir.join(format!("plugins/{PLUGIN_ID}/binaries"));
+        tokio::fs::create_dir_all(&plugin_dir).await?;
+        tokio::fs::write(plugin_dir.join("plugin"), b"placeholder").await?;
+        tokio::fs::write(
+            config_dir.join(format!("plugins/{PLUGIN_ID}/manifest.json")),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PLUGIN_ID,
+                "name": "Optional URL Notifier",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "notification",
+                "category": "NOTIFICATION",
+                "capabilities": ["notification.send"],
+                "configFields": [
+                    {"key": "serverUrl", "label": "Server", "type": "text", "required": true}
+                ],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        database.install_plugin(PLUGIN_ID).await?;
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+        let service = WebhookService::new(database, config_dir)?.with_plugins(plugins);
+
+        let (created, _) = service
+            .create_destination_with_provider(
+                "Private notifier",
+                "http://192.168.10.50:5401/notify",
+                true,
+                true,
+                &["SCAN_COMPLETED".to_owned()],
+                None,
+                "LUX",
+                PLUGIN_ID,
+                &json!({"serverUrl": "https://api.example.test"}),
+            )
+            .await?;
+        assert_eq!(created.url, "http://192.168.10.50:5401/notify");
+        assert!(created.allow_private_network);
+
+        // Disabling private network without changing the stored private URL must fail.
+        assert!(
+            service
+                .update_destination_with_provider(
+                    &created.id,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .is_err()
+        );
+
+        // Clearing the optional URL while disabling private network must actually clear `url`
+        // to empty string rather than retaining the old private URL.
+        let cleared = service
+            .update_destination_with_provider(
+                &created.id,
+                None,
+                Some(""),
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(cleared.url, "");
+        assert!(!cleared.allow_private_network);
+        let reloaded = service
+            .get_destination(&created.id)
+            .await?
+            .expect("destination must exist");
+        assert_eq!(reloaded.url, "");
+        assert!(!reloaded.allow_private_network);
+
+        // Setting a public URL and then clearing it with whitespace must also clear `url`.
+        let public = service
+            .update_destination_with_provider(
+                &created.id,
+                None,
+                Some("https://notify.example.test/hook"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(public.url, "https://notify.example.test/hook");
+        let cleared_again = service
+            .update_destination_with_provider(
+                &created.id,
+                None,
+                Some("   "),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(cleared_again.url, "");
         Ok(())
     }
 }

@@ -10,7 +10,7 @@ use hexgate_core::{HexError, Result};
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::*;
-use crate::repos::{db_err, now_iso, Store};
+use crate::repos::{Store, db_err, now_iso};
 use crate::{parse_compat_timestamp, with_busy_retry};
 
 pub const SMART_MEMORY_CONFLICT_MSG: &str = "smart subscription memory revision conflict";
@@ -65,7 +65,21 @@ pub fn is_generic_season_keyword(raw: &str) -> bool {
         && !mid.is_empty()
         && mid.chars().all(|c| {
             c.is_ascii_digit()
-                || matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '零' | '两')
+                || matches!(
+                    c,
+                    '一' | '二'
+                        | '三'
+                        | '四'
+                        | '五'
+                        | '六'
+                        | '七'
+                        | '八'
+                        | '九'
+                        | '十'
+                        | '百'
+                        | '零'
+                        | '两'
+                )
         })
     {
         return true;
@@ -347,9 +361,8 @@ impl Store {
                 if eligible.is_empty() {
                     continue;
                 }
-                let mut qb_upd = QueryBuilder::<Sqlite>::new(
-                    "UPDATE subscription_wanted_items SET status = ",
-                );
+                let mut qb_upd =
+                    QueryBuilder::<Sqlite>::new("UPDATE subscription_wanted_items SET status = ");
                 qb_upd.push_bind(next_status);
                 qb_upd.push(", updated_at = ");
                 qb_upd.push_bind(now.as_str());
@@ -463,9 +476,8 @@ impl Store {
             return Ok(out);
         }
         for chunk in media_ids.chunks(400) {
-            let mut qb = QueryBuilder::<Sqlite>::new(
-                "SELECT * FROM media_seasons WHERE media_item_id IN (",
-            );
+            let mut qb =
+                QueryBuilder::<Sqlite>::new("SELECT * FROM media_seasons WHERE media_item_id IN (");
             let mut sep = qb.separated(", ");
             for id in chunk {
                 sep.push_bind(*id);
@@ -814,11 +826,13 @@ impl Store {
     }
 
     pub async fn list_recent_candidates(&self, limit: i64) -> Result<Vec<ResourceCandidateRow>> {
-        sqlx::query_as("SELECT * FROM resource_candidates ORDER BY last_seen_at DESC, id DESC LIMIT ?")
-            .bind(limit.clamp(1, 5000))
-            .fetch_all(self.pool())
-            .await
-            .map_err(db_err)
+        sqlx::query_as(
+            "SELECT * FROM resource_candidates ORDER BY last_seen_at DESC, id DESC LIMIT ?",
+        )
+        .bind(limit.clamp(1, 5000))
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_err)
     }
 
     /// Indexed candidate lookup matching Go `ListCandidatesForMedia`:
@@ -935,8 +949,7 @@ impl Store {
 
         if !kw_patterns.is_empty() {
             has_filter = true;
-            let mut qb =
-                QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE (");
+            let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE (");
             for (idx, pat) in kw_patterns.iter().enumerate() {
                 if idx > 0 {
                     qb.push(" OR ");
@@ -962,11 +975,17 @@ impl Store {
         }
 
         // Recent safety pool (300 rows when filtered, `limit` when unfiltered).
-        let recent_cap = if has_filter { 300_i64.min(limit) } else { limit };
+        let recent_cap = if has_filter {
+            300_i64.min(limit)
+        } else {
+            limit
+        };
         let mut qb_recent =
             QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE 1 = 1");
         if let Some(ref now) = now_str {
-            qb_recent.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
+            qb_recent.push(
+                " AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(",
+            );
             qb_recent.push_bind(now.as_str());
             qb_recent.push("))");
         }
@@ -986,10 +1005,7 @@ impl Store {
     // Subscription Attempts
     // -------------------------------------------------------------------------
 
-    pub async fn create_subscription_attempt(
-        &self,
-        att: &SubscriptionAttemptRow,
-    ) -> Result<i64> {
+    pub async fn create_subscription_attempt(&self, att: &SubscriptionAttemptRow) -> Result<i64> {
         let now = now_iso();
         let info_hash = att.info_hash.trim().to_ascii_lowercase();
         let res = sqlx::query(
@@ -1640,23 +1656,17 @@ impl Store {
         if code.is_empty() {
             return Ok(None);
         }
-        let row: Option<SubscriptionShareListCacheRow> = sqlx::query_as(
-            "SELECT * FROM subscription_share_list_cache WHERE share_code = ?",
-        )
-        .bind(&code)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(db_err)?;
+        let row: Option<SubscriptionShareListCacheRow> =
+            sqlx::query_as("SELECT * FROM subscription_share_list_cache WHERE share_code = ?")
+                .bind(&code)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(db_err)?;
         let now = Utc::now();
-        Ok(row.filter(|r| {
-            parse_compat_timestamp(&r.expires_at).is_some_and(|exp| now < exp)
-        }))
+        Ok(row.filter(|r| parse_compat_timestamp(&r.expires_at).is_some_and(|exp| now < exp)))
     }
 
-    pub async fn upsert_share_list_cache(
-        &self,
-        row: &SubscriptionShareListCacheRow,
-    ) -> Result<()> {
+    pub async fn upsert_share_list_cache(&self, row: &SubscriptionShareListCacheRow) -> Result<()> {
         let code = row.share_code.trim().to_ascii_lowercase();
         if code.is_empty() {
             return Ok(());
@@ -1727,9 +1737,7 @@ impl Store {
         .await
         .map_err(db_err)?;
         let now = Utc::now();
-        Ok(row.filter(|r| {
-            parse_compat_timestamp(&r.expires_at).is_some_and(|exp| now < exp)
-        }))
+        Ok(row.filter(|r| parse_compat_timestamp(&r.expires_at).is_some_and(|exp| now < exp)))
     }
 
     pub async fn merge_share_skip_units(
@@ -1994,13 +2002,12 @@ impl Store {
         subscription_id: i64,
     ) -> Result<u64> {
         let mut tx = self.begin_immediate().await?;
-        let r1 = sqlx::query(
-            "DELETE FROM subscription_schedule_obligations WHERE subscription_id = ?",
-        )
-        .bind(subscription_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let r1 =
+            sqlx::query("DELETE FROM subscription_schedule_obligations WHERE subscription_id = ?")
+                .bind(subscription_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         let r2 = sqlx::query("DELETE FROM movie_search_schedules WHERE subscription_id = ?")
             .bind(subscription_id)
             .execute(&mut *tx)
@@ -2028,7 +2035,11 @@ impl Store {
                 .map_err(db_err)?;
 
                 let release_date = input.release_date.trim().to_string();
-                let grace_days = if input.grace_days <= 0 { 14 } else { input.grace_days };
+                let grace_days = if input.grace_days <= 0 {
+                    14
+                } else {
+                    input.grace_days
+                };
                 let phase = if input.phase.trim().is_empty() {
                     "pending_release"
                 } else {
@@ -2038,7 +2049,8 @@ impl Store {
                 if let Some(mut ex) = existing {
                     let mut rescheduled = false;
                     let old_date = ex.release_date.trim().to_string();
-                    if !old_date.is_empty() && !release_date.is_empty() && old_date != release_date {
+                    if !old_date.is_empty() && !release_date.is_empty() && old_date != release_date
+                    {
                         rescheduled = true;
                         ex.previous_release_date = old_date;
                         ex.rescheduled_count += 1;
@@ -2348,7 +2360,10 @@ impl Store {
         Ok(res.rows_affected())
     }
 
-    pub async fn release_episode_claims_by_subscription(&self, subscription_id: i64) -> Result<u64> {
+    pub async fn release_episode_claims_by_subscription(
+        &self,
+        subscription_id: i64,
+    ) -> Result<u64> {
         if subscription_id <= 0 {
             return Ok(0);
         }
@@ -2562,7 +2577,8 @@ impl Store {
             }
         };
 
-        let mut qb_cnt = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM hexpool_published_files");
+        let mut qb_cnt =
+            QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM hexpool_published_files");
         push_where(&mut qb_cnt);
         let (total,): (i64,) = qb_cnt
             .build_query_as()
@@ -3385,9 +3401,8 @@ impl Store {
         driver_name: Option<&str>,
         origins: &[&str],
     ) -> Result<Vec<HexPoolPublishedFileRow>> {
-        let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT * FROM hexpool_published_files WHERE enabled = 1",
-        );
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM hexpool_published_files WHERE enabled = 1");
         if let Some(d) = driver_name.map(str::trim).filter(|s| !s.is_empty()) {
             qb.push(" AND (driver_name = ");
             qb.push_bind(d);
@@ -3507,7 +3522,6 @@ impl Store {
         .map_err(db_err)?;
         Ok(cnt)
     }
-
 }
 
 #[cfg(test)]
@@ -3739,7 +3753,10 @@ mod tests {
         assert_eq!(rebound, 2);
 
         // No lock vacuum: all 3 claims still active and ep1/ep2 now have task_id = trial_hash_bbb
-        let active = store.list_active_episode_claims(Some(10), 20).await.unwrap();
+        let active = store
+            .list_active_episode_claims(Some(10), 20)
+            .await
+            .unwrap();
         assert_eq!(active.len(), 3);
         for c in &active {
             if c.episode == 1 || c.episode == 2 {
@@ -3750,11 +3767,20 @@ mod tests {
         }
 
         // Old attempt no longer owns any claims
-        assert_eq!(store.release_episode_claims_by_attempt(501).await.unwrap(), 0);
+        assert_eq!(
+            store.release_episode_claims_by_attempt(501).await.unwrap(),
+            0
+        );
         // New attempt owns both rebound claims and releases them cleanly
-        assert_eq!(store.release_episode_claims_by_attempt(502).await.unwrap(), 2);
+        assert_eq!(
+            store.release_episode_claims_by_attempt(502).await.unwrap(),
+            2
+        );
         // Unrelated attempt 999 remains untouched
-        let remaining = store.list_active_episode_claims(Some(10), 20).await.unwrap();
+        let remaining = store
+            .list_active_episode_claims(Some(10), 20)
+            .await
+            .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].episode, 3);
     }
@@ -3769,7 +3795,11 @@ mod tests {
             .map(|i| {
                 let mut r = make_published_row("drv-batch", &format!("sha1_b_{i:04}"), true, false);
                 r.tmdb_id = if i == 0 { 550 } else { 0 };
-                r.tmdb_title = if i == 0 { "Fight Club".into() } else { String::new() };
+                r.tmdb_title = if i == 0 {
+                    "Fight Club".into()
+                } else {
+                    String::new()
+                };
                 r.tmdb_year = if i == 0 { 1999 } else { 0 };
                 r.publish_origin = "STRM".into();
                 r
@@ -3792,11 +3822,13 @@ mod tests {
 
         // 2. Pin updated_at on row 0 and re-upsert an identical row (with incoming tmdb_id=0 and
         //    empty publish_origin); effective columns are unchanged so updated_at must NOT move.
-        sqlx::query("UPDATE hexpool_published_files SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?")
-            .bind(saved[0].id)
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE hexpool_published_files SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?",
+        )
+        .bind(saved[0].id)
+        .execute(store.pool())
+        .await
+        .unwrap();
         let mut noop_row = batch[0].clone();
         noop_row.tmdb_id = 0;
         noop_row.tmdb_title = String::new();
@@ -3860,11 +3892,29 @@ mod tests {
         drivers.sort();
         assert_eq!(drivers, vec!["drv-a".to_owned(), "drv-b".to_owned()]);
 
-        assert_eq!(store.count_hexpool_published_files("", false).await.unwrap(), 4);
-        assert_eq!(store.count_hexpool_published_files("", true).await.unwrap(), 2);
-        assert_eq!(store.count_hexpool_published_files("drv-a", true).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .count_hexpool_published_files("", false)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            store.count_hexpool_published_files("", true).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_hexpool_published_files("drv-a", true)
+                .await
+                .unwrap(),
+            1
+        );
 
-        let keys_a = store.list_hexpool_published_keys("drv-a", false).await.unwrap();
+        let keys_a = store
+            .list_hexpool_published_keys("drv-a", false)
+            .await
+            .unwrap();
         assert_eq!(keys_a.len(), 2);
         let sha_set_a = store
             .list_hexpool_published_sha1_set("drv-a", true)
@@ -3901,8 +3951,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deleted, 1);
-        assert!(store.get_hexpool_published_file(saved[0].id).await.unwrap().is_none());
-        assert!(store.get_hexpool_published_file(saved[1].id).await.unwrap().is_some());
+        assert!(
+            store
+                .get_hexpool_published_file(saved[0].id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_hexpool_published_file(saved[1].id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]

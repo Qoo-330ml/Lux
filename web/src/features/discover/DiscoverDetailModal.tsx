@@ -1,5 +1,5 @@
 import { Check, ExternalLink, Film, Loader2, Play, Plus, Search, Star, Tv, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import type { DiscoverChartItem } from "../../lib/api/types";
@@ -104,10 +104,18 @@ export function DiscoverDetailModal({
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const activeItemIdRef = useRef<string | null>(item?.id ?? null);
+  const subscribeReqIdRef = useRef(0);
 
   useEffect(() => {
+    activeItemIdRef.current = item?.id ?? null;
+    subscribeReqIdRef.current += 1;
     setSubmitting(false);
     setFeedback(null);
+    return () => {
+      activeItemIdRef.current = null;
+      subscribeReqIdRef.current += 1;
+    };
   }, [item?.id]);
 
   useEffect(() => {
@@ -127,43 +135,58 @@ export function DiscoverDetailModal({
 
   const handleQuickSubscribe = async () => {
     if (submitting) return;
+    const targetItem = item;
+    const targetItemId = targetItem.id;
+    const reqId = ++subscribeReqIdRef.current;
+    const isStillCurrent = () =>
+      subscribeReqIdRef.current === reqId && activeItemIdRef.current === targetItemId;
+
     setSubmitting(true);
     setFeedback(null);
     try {
-      const hexKind: "movie" | "tv" = item.kind === "movie" ? "movie" : "tv";
-      const matchedItemRef = { id: item.id, title: item.title };
-      let resolvedTmdbId = item.tmdbId && item.tmdbId > 0 ? item.tmdbId : null;
+      const hexKind: "movie" | "tv" = targetItem.kind === "movie" ? "movie" : "tv";
+      const matchedItemRef = { id: targetItem.id, title: targetItem.title };
+      let resolvedTmdbId = targetItem.tmdbId && targetItem.tmdbId > 0 ? targetItem.tmdbId : null;
 
       if (!resolvedTmdbId) {
-        let searchResp = await api.searchHexDiscover(item.title, hexKind, item.year ?? undefined);
-        let matched = pickBestHexDiscoverCandidate(searchResp.results, item, hexKind);
-        if (!matched && item.year) {
-          searchResp = await api.searchHexDiscover(item.title, hexKind);
-          matched = pickBestHexDiscoverCandidate(searchResp.results, item, hexKind);
+        let searchResp = await api.searchHexDiscover(targetItem.title, hexKind, targetItem.year ?? undefined);
+        if (!isStillCurrent()) return;
+        let matched = pickBestHexDiscoverCandidate(searchResp.results, targetItem, hexKind);
+        if (!matched && targetItem.year) {
+          searchResp = await api.searchHexDiscover(targetItem.title, hexKind);
+          if (!isStillCurrent()) return;
+          matched = pickBestHexDiscoverCandidate(searchResp.results, targetItem, hexKind);
         }
         if (!matched) {
           const tmdbUnavailable = Boolean(searchResp.tmdb_warning) || searchResp.source === "douban";
-          setFeedback({
-            tone: "error",
-            text: tmdbUnavailable
-              ? `未能从 TMDB 匹配《${item.title}》，请检查 TMDB API Key 配置或前往订阅管理手动检索。`
-              : `未能在 TMDB 匹配到《${item.title}》，可点击「前往订阅管理」手动检索。`,
-          });
+          if (isStillCurrent()) {
+            setFeedback({
+              tone: "error",
+              text: tmdbUnavailable
+                ? `未能从 TMDB 匹配《${targetItem.title}》，请检查 TMDB API Key 配置或前往订阅管理手动检索。`
+                : `未能在 TMDB 匹配到《${targetItem.title}》，可点击「前往订阅管理」手动检索。`,
+            });
+          }
           return;
         }
         resolvedTmdbId = matched.tmdb_id;
         if (matched.subscribed && matched.subscription_id && matched.subscription_id > 0) {
-          onSubscribed(resolvedTmdbId, item.kind, matched.subscription_id, matchedItemRef);
-          setFeedback({ tone: "success", text: `《${item.title}》已在订阅列表中。` });
+          onSubscribed(resolvedTmdbId, targetItem.kind, matched.subscription_id, matchedItemRef);
+          if (isStillCurrent()) {
+            setFeedback({ tone: "success", text: `《${targetItem.title}》已在订阅列表中。` });
+          }
           return;
         }
       }
 
       const prepared = await api.prepareHexSubscription(hexKind, resolvedTmdbId);
+      if (!isStillCurrent()) return;
       const existingSubId = prepared.existing_subscription_id || prepared.existing_subscription?.id;
       if (existingSubId && existingSubId > 0) {
-        onSubscribed(resolvedTmdbId, item.kind, existingSubId, matchedItemRef);
-        setFeedback({ tone: "success", text: `《${item.title}》已在订阅列表中。` });
+        onSubscribed(resolvedTmdbId, targetItem.kind, existingSubId, matchedItemRef);
+        if (isStillCurrent()) {
+          setFeedback({ tone: "success", text: `《${targetItem.title}》已在订阅列表中。` });
+        }
         return;
       }
       const rawSeasons = prepared.seasons ?? prepared.available_seasons ?? [];
@@ -184,18 +207,24 @@ export function DiscoverDetailModal({
         upgrade_enabled: false,
         search_immediately: true,
       });
-      onSubscribed(resolvedTmdbId, item.kind, created.subscription?.id, matchedItemRef);
-      setFeedback({
-        tone: "success",
-        text: created.reused
-          ? `已关联现有订阅《${item.title}》，后台正在搜源。`
-          : `已加入订阅追更《${item.title}》，后台正在搜源。`,
-      });
+      onSubscribed(resolvedTmdbId, targetItem.kind, created.subscription?.id, matchedItemRef);
+      if (isStillCurrent()) {
+        setFeedback({
+          tone: "success",
+          text: created.reused
+            ? `已关联现有订阅《${targetItem.title}》，后台正在搜源。`
+            : `已加入订阅追更《${targetItem.title}》，后台正在搜源。`,
+        });
+      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "订阅失败，请前往订阅管理查看配置";
-      setFeedback({ tone: "error", text: message });
+      if (isStillCurrent()) {
+        const message = error instanceof Error ? error.message : "订阅失败，请前往订阅管理查看配置";
+        setFeedback({ tone: "error", text: message });
+      }
     } finally {
-      setSubmitting(false);
+      if (isStillCurrent()) {
+        setSubmitting(false);
+      }
     }
   };
 

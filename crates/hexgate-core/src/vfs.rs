@@ -157,9 +157,7 @@ fn headers_require_proxy_for_ua(headers: &HashMap<String, String>, client_ua: &s
     }
     let client = client_ua.trim();
     headers.iter().any(|(k, v)| {
-        k.trim().eq_ignore_ascii_case("user-agent")
-            && !v.trim().is_empty()
-            && v.trim() != client
+        k.trim().eq_ignore_ascii_case("user-agent") && !v.trim().is_empty() && v.trim() != client
     })
 }
 

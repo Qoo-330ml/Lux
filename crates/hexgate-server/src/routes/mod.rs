@@ -35,8 +35,8 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::json;
-use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
@@ -101,9 +101,10 @@ pub(crate) async fn verify_scoped_token_or_admin(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no API token with required scope is configured",
             )),
-            hexgate_core::HostApiTokenCheck::Unauthorized => {
-                Err(api_err(StatusCode::UNAUTHORIZED, "invalid or missing API key"))
-            }
+            hexgate_core::HostApiTokenCheck::Unauthorized => Err(api_err(
+                StatusCode::UNAUTHORIZED,
+                "invalid or missing API key",
+            )),
         };
     }
 
@@ -117,7 +118,10 @@ pub(crate) async fn verify_scoped_token_or_admin(
 
     match presented {
         Some(k) if crate::auth::constant_time_eq(k.as_bytes(), expected.as_bytes()) => Ok(()),
-        _ => Err(api_err(StatusCode::UNAUTHORIZED, "invalid or missing API key")),
+        _ => Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing API key",
+        )),
     }
 }
 
@@ -171,7 +175,9 @@ async fn spa_cache_control_middleware(req: Request, next: Next) -> Response {
             None
         }
     } else if path.starts_with("/assets/") {
-        Some(HeaderValue::from_static("public, max-age=31536000, immutable"))
+        Some(HeaderValue::from_static(
+            "public, max-age=31536000, immutable",
+        ))
     } else {
         Some(HeaderValue::from_static("public, max-age=86400"))
     };
@@ -216,7 +222,10 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
 
     let hdrs = resp.headers_mut();
     if use_opaque_credentials {
-        hdrs.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("null"));
+        hdrs.insert(
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("null"),
+        );
         hdrs.insert(
             ACCESS_CONTROL_ALLOW_CREDENTIALS,
             HeaderValue::from_static("true"),
@@ -225,7 +234,10 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
             .get_all(VARY)
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .all(|v| !v.split(',').any(|p| p.trim().eq_ignore_ascii_case("origin")));
+            .all(|v| {
+                !v.split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("origin"))
+            });
         if needs_vary_origin {
             hdrs.append(VARY, HeaderValue::from_static("Origin"));
         }
@@ -282,8 +294,8 @@ async fn playback_cors_middleware(req: Request, next: Next) -> Response {
 /// same-origin cookie-authenticated management APIs strictly same-origin.
 async fn embedded_cors_middleware(req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let needs_cors = is_sandboxed_plugin_iframe_path(path)
-        || path.starts_with("/api/pt/extension/");
+    let needs_cors =
+        is_sandboxed_plugin_iframe_path(path) || path.starts_with("/api/pt/extension/");
     if !needs_cors {
         return next.run(req).await;
     }
@@ -392,9 +404,7 @@ pub(crate) fn ensure_avatars_dir(data_dir: &std::path::Path) -> PathBuf {
 }
 
 fn is_safe_single_avatar_filename(raw_uri_path: &str, extracted_path: &str) -> bool {
-    let raw_suffix = raw_uri_path
-        .strip_prefix("/uploads/avatars/")
-        .unwrap_or("");
+    let raw_suffix = raw_uri_path.strip_prefix("/uploads/avatars/").unwrap_or("");
     if raw_suffix.is_empty()
         || raw_suffix == "."
         || raw_suffix == ".."
@@ -527,7 +537,10 @@ fn build_playback_core_routes() -> Router<AppState> {
             "/api/v1/resolve",
             get(redirect302::resolve_json_get).post(redirect302::resolve_json_post),
         )
-        .route("/api/v1/hls/{pick_code}", get(redirect302::resolve_cloud_hls))
+        .route(
+            "/api/v1/hls/{pick_code}",
+            get(redirect302::resolve_cloud_hls),
+        )
 }
 
 /// Build an isolated Playback + Emby Reverse Proxy router targeting either the primary Emby server
@@ -541,7 +554,9 @@ pub fn build_playback_router_for_server(
         // Management `/api/*` routes are NEVER mounted on the playback router; any non-Hexgate
         // `/api/*` request (such as Lux `/api/v1/*` or Emby/Jellyfin plugin endpoints) falls
         // through transparently to the upstream media server reverse proxy, matching Go Caddy.
-        .fallback_service(emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()))
+        .fallback_service(
+            emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()),
+        )
         .layer(middleware::from_fn(playback_cors_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -792,15 +807,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
-        assert_eq!(
-            ok_resp.headers().get(CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
+        assert_eq!(ok_resp.headers().get(CONTENT_TYPE).unwrap(), "image/png");
         assert_eq!(
             ok_resp.headers().get(CACHE_CONTROL).unwrap(),
             "public, max-age=86400"
         );
-        let body = axum::body::to_bytes(ok_resp.into_body(), 1024).await.unwrap();
+        let body = axum::body::to_bytes(ok_resp.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(body.as_ref(), b"\x89PNG\r\n\x1a\navatar");
 
         let head_resp = app
@@ -815,10 +829,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head_resp.status(), StatusCode::OK);
-        assert!(axum::body::to_bytes(head_resp.into_body(), 1024)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            axum::body::to_bytes(head_resp.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // 2. Nested subpath, parent traversal, encoded slashes, and directory MUST return 404 (not SPA 200!)
         for bad_uri in [
@@ -853,10 +869,7 @@ mod tests {
                         .status(StatusCode::OK)
                         .header(ACCESS_CONTROL_ALLOW_ORIGIN, "https://emby.client.example")
                         .header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
-                        .header(
-                            "x-upstream-preflight",
-                            if is_opt { "yes" } else { "no" },
-                        )
+                        .header("x-upstream-preflight", if is_opt { "yes" } else { "no" })
                         .body(Body::from(if is_opt { "preflight-ok" } else { "post-ok" }))
                         .unwrap()
                 }),

@@ -314,10 +314,7 @@ impl HexLogEvent {
                 } else if d.name.is_empty() && !d.from.is_empty() {
                     d.name = path_leaf(&d.from);
                 }
-                if d.name.is_empty()
-                    && d.from.is_empty()
-                    && d.to.is_empty()
-                    && d.file_id.is_empty()
+                if d.name.is_empty() && d.from.is_empty() && d.to.is_empty() && d.file_id.is_empty()
                 {
                     None
                 } else {
@@ -495,7 +492,11 @@ fn redact_offline_links(input: &str) -> String {
             after < bytes.len() && bytes[after].is_ascii_alphanumeric()
         } else if starts_with_ignore_ascii_case(rest, "ed2k://|file|") {
             let after = i + "ed2k://|file|".len();
-            after < bytes.len() && !input[after..].chars().next().is_none_or(char::is_whitespace)
+            after < bytes.len()
+                && !input[after..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
         } else {
             false
         };
@@ -852,7 +853,10 @@ fn format_export_timestamp(raw: &str) -> String {
         return String::new();
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string();
+        return dt
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
         if let Some(local) = Local.from_local_datetime(&naive).earliest() {
@@ -1047,13 +1051,8 @@ mod tests {
         assert_eq!(parsed.schema, HEXLOG_SCHEMA_VERSION);
         assert_eq!(parsed.evidence[0].items.len(), 1);
 
-        let rendered = format_narrative_entry(
-            Local::now(),
-            ev.level(),
-            ev.category(),
-            ev.message(),
-            &json,
-        );
+        let rendered =
+            format_narrative_entry(Local::now(), ev.level(), ev.category(), ev.message(), &json);
         assert!(rendered.contains("整理 [INFO]"));
         assert!(rendered.contains("demo.mkv（1.84 GB）"));
         assert!(rendered.contains("/inbox/demo.mkv ➔ /tv/Show/Season 1/demo.mkv"));

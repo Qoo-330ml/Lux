@@ -145,9 +145,8 @@ mod tests {
     #[test]
     fn matches_go_hash_digest_vectors_bit_for_bit() {
         // Golden vectors generated directly by Go `drivers/115/internal/p115/crypto.Digest`
-        let make_data = |n: usize| -> Vec<u8> {
-            (0..n).map(|i| ((i * 31 + 17) & 0xff) as u8).collect()
-        };
+        let make_data =
+            |n: usize| -> Vec<u8> { (0..n).map(|i| ((i * 31 + 17) & 0xff) as u8).collect() };
         let cases: &[(usize, &str, &str, &str)] = &[
             (
                 0,

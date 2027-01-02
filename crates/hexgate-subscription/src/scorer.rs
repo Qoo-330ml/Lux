@@ -190,10 +190,11 @@ pub fn score_candidate(input: &CandidateInput, pref: &QualityPreference) -> Scor
         reasons.push("H&R (-40)".into());
     }
     if let Some(factor) = input.download_factor
-        && factor == 0.0 {
-            score += 10;
-            reasons.push("FREE (+10)".into());
-        }
+        && factor == 0.0
+    {
+        score += 10;
+        reasons.push("FREE (+10)".into());
+    }
 
     ScoredCandidate {
         input: input.clone(),
@@ -289,8 +290,8 @@ mod tests {
     #[test]
     fn candidate_input_preserves_rich_metadata_for_watchable_and_twin_disambiguation() {
         use crate::identity::{
-            match_prepared_identity, parse_candidate, prepare_media_identity,
-            CandidateIdentityInput, IdentityTwin, MediaIdentity,
+            CandidateIdentityInput, IdentityTwin, MediaIdentity, match_prepared_identity,
+            parse_candidate, prepare_media_identity,
         };
         use crate::smart::watchable;
 

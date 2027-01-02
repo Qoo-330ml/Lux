@@ -57,6 +57,14 @@ impl FileBatchWalker {
         }
     }
 
+    pub(in crate::application::scanner) async fn with_canonical_root(
+        mut self,
+        library_root: &Path,
+    ) -> Self {
+        self.canonical_root = Self::canonical_root(library_root).await;
+        self
+    }
+
     pub(in crate::application::scanner) fn ignoring_extra_directories(
         mut self,
         library_root: PathBuf,
@@ -384,6 +392,44 @@ mod tests {
                 .as_deref(),
             Some("C")
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walker_with_canonical_root_allows_symlinks_within_library_root_outside_start_subdir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = tempfile::tempdir()?;
+        let library_root = temp_dir.path().join("Library");
+        let shared_dir = library_root.join("Shared");
+        let sub_dir = library_root.join("Movies/Collection");
+        let outside_dir = temp_dir.path().join("Outside");
+        tokio::fs::create_dir_all(&shared_dir).await?;
+        tokio::fs::create_dir_all(&sub_dir).await?;
+        tokio::fs::create_dir_all(&outside_dir).await?;
+
+        let in_root_target = shared_dir.join("Real.2024.mkv");
+        let outside_target = outside_dir.join("Escape.2024.mkv");
+        tokio::fs::write(&in_root_target, b"in-root").await?;
+        tokio::fs::write(&outside_target, b"outside").await?;
+
+        let in_root_link = sub_dir.join("Linked.2024.mkv");
+        let outside_link = sub_dir.join("Escape.2024.mkv");
+        symlink(&in_root_target, &in_root_link)?;
+        symlink(&outside_target, &outside_link)?;
+
+        let mut walker = FileBatchWalker::new_with_sidecars(&sub_dir)
+            .await
+            .with_canonical_root(&library_root)
+            .await;
+        let files = walker
+            .next_batch(16)
+            .await?
+            .expect("in-root symlink inside subdirectory must be collected");
+        assert_eq!(files, vec![in_root_link]);
+        assert!(walker.next_batch(16).await?.is_none());
         Ok(())
     }
 }

@@ -15,20 +15,19 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use hexgate_core::{
-    normalize_cloud_path, BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver,
-    UploadOutcome, VfsFile, VfsKind,
+    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
+    VfsFile, VfsKind, normalize_cloud_path,
 };
 use hexgate_services::{HostPolicyPermit, HostPolicyRegistry};
 use hexgate_sources::downloaders::SubmitTorrentResult;
 use hexgate_sources::{
     AddTorrentOptions, DownloaderClient, DownloaderLimits, DownloaderQueueAction,
     DownloaderReplaceTrackerResult, DownloaderShareLimits, DownloaderStatus, DownloaderTask,
-    DownloaderTaskLimits, DownloaderTaskOptions, ResourceSource, SearchQuery,
-    SourceDiagnoseResult, SourceItem, SourceItemsResponse, SourcePayload, TagUpdateMode,
-    TrackerAction,
+    DownloaderTaskLimits, DownloaderTaskOptions, ResourceSource, SearchQuery, SourceDiagnoseResult,
+    SourceItem, SourceItemsResponse, SourcePayload, TagUpdateMode, TrackerAction,
 };
 use hexgate_subscription::CandidateInput;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::client::{
@@ -36,7 +35,7 @@ use super::client::{
     PluginEntry, PluginSourceDetailRequest, PluginSourceFeedRequest, PluginSourcePayloadRequest,
     PluginSourceSearchRequest, PluginStreamRequest, PluginStreamResolution, UdsPluginClient,
 };
-use super::manager::{normalize_plugin_id, PluginHostManager};
+use super::manager::{PluginHostManager, normalize_plugin_id};
 
 // ============================================================================
 // Shared Sync & Permit Helpers
@@ -1494,10 +1493,7 @@ impl DownloaderClient for RemoteDownloaderClient {
                     json!({ "info_hash": hash, "selected_indices": selected_indices }),
                 )
                 .await?;
-            Ok(resp
-                .get("changed")
-                .and_then(Value::as_bool)
-                .unwrap_or(true))
+            Ok(resp.get("changed").and_then(Value::as_bool).unwrap_or(true))
         })
     }
 
@@ -1514,7 +1510,10 @@ impl DownloaderClient for RemoteDownloaderClient {
     {
         Box::pin(async move {
             let _ = self
-                .post_action("category", json!({ "hashes": hashes, "category": category }))
+                .post_action(
+                    "category",
+                    json!({ "hashes": hashes, "category": category }),
+                )
                 .await?;
             Ok(())
         })
@@ -1693,9 +1692,7 @@ impl DownloaderClient for RemoteDownloaderClient {
         hashes: &'life1 [String],
         find: &'life2 str,
         replace: &'life3 str,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<DownloaderReplaceTrackerResult>> + Send + 'async_trait>,
-    >
+    ) -> Pin<Box<dyn Future<Output = Result<DownloaderReplaceTrackerResult>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -1741,7 +1738,7 @@ mod tests {
 
     use axum::body::Bytes;
     use axum::extract::{Path as AxumPath, Query, State};
-    use axum::http::{header, StatusCode};
+    use axum::http::{StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::{get, post, put};
     use axum::{Json, Router};
@@ -1764,7 +1761,9 @@ mod tests {
             .into_response()
     }
 
-    async fn spawn_mock_uds_plugin(sock_path: PathBuf) -> (MockPluginState, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_uds_plugin(
+        sock_path: PathBuf,
+    ) -> (MockPluginState, tokio::task::JoinHandle<()>) {
         let state = MockPluginState::default();
         let router = Router::new()
             .route(
@@ -2147,7 +2146,9 @@ mod tests {
                     } else if first_line.starts_with("PUT /v1/instances/") {
                         u_cnt.fetch_add(1, Ordering::SeqCst);
                         ("200 OK", json!({ "ok": true }).to_string())
-                    } else if first_line.starts_with("POST /v1/instances/") && first_line.contains("/list") {
+                    } else if first_line.starts_with("POST /v1/instances/")
+                        && first_line.contains("/list")
+                    {
                         if req.contains("/rate_limited") {
                             rl_cnt.fetch_add(1, Ordering::SeqCst);
                             (
@@ -2181,7 +2182,11 @@ mod tests {
                             )
                         }
                     } else {
-                        ("404 Not Found", json!({ "error": { "code": "not_found", "message": "nope" } }).to_string())
+                        (
+                            "404 Not Found",
+                            json!({ "error": { "code": "not_found", "message": "nope" } })
+                                .to_string(),
+                        )
                     };
 
                     let resp = format!(

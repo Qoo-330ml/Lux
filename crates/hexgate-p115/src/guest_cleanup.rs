@@ -64,7 +64,11 @@ pub struct GuestFileRecord {
 }
 
 fn ledger_record_key(driver_name: &str, cloud_path: &str) -> String {
-    format!("{}|{}", driver_name.trim(), normalize_cloud_path(cloud_path))
+    format!(
+        "{}|{}",
+        driver_name.trim(),
+        normalize_cloud_path(cloud_path)
+    )
 }
 
 /// Atomic local `guest_files.json` ledger tracking files rapid-transferred onto guest accounts.
@@ -830,8 +834,7 @@ impl GuestCleanupService {
                         already_deleted_ids.insert(f.id.clone());
                         report.deleted_file_ids.push(f.id);
                     }
-                    report.used_bytes_after_est =
-                        report.used_bytes_after_est.saturating_sub(bytes);
+                    report.used_bytes_after_est = report.used_bytes_after_est.saturating_sub(bytes);
                 } else {
                     for chunk in ledger_selected.chunks(batch_size) {
                         let ids: Vec<String> = chunk.iter().map(|f| f.id.clone()).collect();
@@ -891,9 +894,10 @@ impl GuestCleanupService {
                     let bytes: u64 = to_delete.iter().map(|f| f.size.max(0) as u64).sum();
                     report.deleted_files += to_delete.len();
                     report.deleted_bytes += bytes;
-                    report.deleted_file_ids.extend(to_delete.into_iter().map(|f| f.id));
-                    report.used_bytes_after_est =
-                        report.used_bytes_after_est.saturating_sub(bytes);
+                    report
+                        .deleted_file_ids
+                        .extend(to_delete.into_iter().map(|f| f.id));
+                    report.used_bytes_after_est = report.used_bytes_after_est.saturating_sub(bytes);
                 } else {
                     for chunk in to_delete.chunks(batch_size) {
                         let ids: Vec<String> = chunk.iter().map(|f| f.id.clone()).collect();
@@ -1355,20 +1359,33 @@ mod tests {
         assert!(tracker.should_poll_at("uid:1182480", t0, 85, ledger.revision(), false));
 
         // 2. Account is at 40% (< 85% - 10% = 75%), no trigger, no error -> backs off to 60m.
-        tracker.record_result_at("uid:1182480", t0, 85, ledger.revision(), 40.0, 1000, false, false);
-        assert!(
-            !tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(300), 85, ledger.revision(), false),
-            "idle account well below watermark must skip 5-minute poll"
+        tracker.record_result_at(
+            "uid:1182480",
+            t0,
+            85,
+            ledger.revision(),
+            40.0,
+            1000,
+            false,
+            false,
         );
         assert!(
             !tracker.should_poll_at(
                 "uid:1182480",
-                t0 + GUEST_CLEANUP_IDLE_INTERVAL - Duration::from_secs(1),
+                t0 + Duration::from_secs(300),
                 85,
                 ledger.revision(),
                 false
-            )
+            ),
+            "idle account well below watermark must skip 5-minute poll"
         );
+        assert!(!tracker.should_poll_at(
+            "uid:1182480",
+            t0 + GUEST_CLEANUP_IDLE_INTERVAL - Duration::from_secs(1),
+            85,
+            ledger.revision(),
+            false
+        ));
         // After 60 minutes, idle account polls again.
         assert!(tracker.should_poll_at(
             "uid:1182480",
@@ -1379,10 +1396,22 @@ mod tests {
         ));
 
         // 3. Force=true always bypasses idle throttle.
-        assert!(tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(10), 85, ledger.revision(), true));
+        assert!(tracker.should_poll_at(
+            "uid:1182480",
+            t0 + Duration::from_secs(10),
+            85,
+            ledger.revision(),
+            true
+        ));
 
         // 4. Watermark config change wakes immediately.
-        assert!(tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(300), 80, ledger.revision(), false));
+        assert!(tracker.should_poll_at(
+            "uid:1182480",
+            t0 + Duration::from_secs(300),
+            80,
+            ledger.revision(),
+            false
+        ));
 
         // 5. New transferred file in GuestFileLedger bumps revision and wakes immediately.
         let rev_before = ledger.revision();
@@ -1397,20 +1426,71 @@ mod tests {
         });
         assert_eq!(ledger.revision(), rev_before + 1);
         assert!(
-            tracker.should_poll_at("uid:1182480", t0 + Duration::from_secs(300), 85, ledger.revision(), false),
+            tracker.should_poll_at(
+                "uid:1182480",
+                t0 + Duration::from_secs(300),
+                85,
+                ledger.revision(),
+                false
+            ),
             "new ledger transfer must wake idle guest account immediately"
         );
 
         // 6. Usage approaching watermark (>= high - 10%, i.e. 76% >= 75%) stays on active 5-min cadence.
         let t1 = t0 + Duration::from_secs(300);
-        tracker.record_result_at("uid:1182480", t1, 85, ledger.revision(), 76.0, 1000, false, false);
-        assert!(tracker.should_poll_at("uid:1182480", t1 + Duration::from_secs(300), 85, ledger.revision(), false));
+        tracker.record_result_at(
+            "uid:1182480",
+            t1,
+            85,
+            ledger.revision(),
+            76.0,
+            1000,
+            false,
+            false,
+        );
+        assert!(tracker.should_poll_at(
+            "uid:1182480",
+            t1 + Duration::from_secs(300),
+            85,
+            ledger.revision(),
+            false
+        ));
 
         // 7. Prior trigger or error keeps active cadence on next tick.
         let t2 = t1 + Duration::from_secs(300);
-        tracker.record_result_at("uid:1182480", t2, 85, ledger.revision(), 40.0, 1000, true, false);
-        assert!(tracker.should_poll_at("uid:1182480", t2 + Duration::from_secs(300), 85, ledger.revision(), false));
-        tracker.record_result_at("uid:1182480", t2, 85, ledger.revision(), 0.0, 0, false, true);
-        assert!(tracker.should_poll_at("uid:1182480", t2 + Duration::from_secs(300), 85, ledger.revision(), false));
+        tracker.record_result_at(
+            "uid:1182480",
+            t2,
+            85,
+            ledger.revision(),
+            40.0,
+            1000,
+            true,
+            false,
+        );
+        assert!(tracker.should_poll_at(
+            "uid:1182480",
+            t2 + Duration::from_secs(300),
+            85,
+            ledger.revision(),
+            false
+        ));
+        tracker.record_result_at(
+            "uid:1182480",
+            t2,
+            85,
+            ledger.revision(),
+            0.0,
+            0,
+            false,
+            true,
+        );
+        assert!(tracker.should_poll_at(
+            "uid:1182480",
+            t2 + Duration::from_secs(300),
+            85,
+            ledger.revision(),
+            false
+        ));
     }
 }

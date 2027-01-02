@@ -126,6 +126,12 @@ export function Account115Workspace({
   useEffect(() => {
     if (!directPopoverOpen && !overridePopoverOpen) return
     const handleOutside = (e: MouseEvent) => {
+      const targetEl = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement
+      if (
+        targetEl?.closest('[data-ui-slot="select-content"], [data-radix-popper-content-wrapper]')
+      ) {
+        return
+      }
       if (directPopoverOpen && directPopoverRef.current && !directPopoverRef.current.contains(e.target as Node)) {
         setDirectPopoverOpen(false)
       }

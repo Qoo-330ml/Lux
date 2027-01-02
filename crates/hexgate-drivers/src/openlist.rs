@@ -549,9 +549,11 @@ impl StorageDriver for OpenListDriver {
             }
         }
         out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(out)
     }
@@ -559,9 +561,9 @@ impl StorageDriver for OpenListDriver {
     async fn search_file_in_dir(&self, parent_dir_id: &str, name: &str) -> Result<Option<VfsFile>> {
         let rel_parent = normalize_cloud_path(parent_dir_id);
         if let Ok(items) = self.search_files(name, &rel_parent).await
-            && let Some(found) = items
-                .into_iter()
-                .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(name) && e.parent_id == rel_parent)
+            && let Some(found) = items.into_iter().find(|e| {
+                !e.is_dir && e.name.eq_ignore_ascii_case(name) && e.parent_id == rel_parent
+            })
         {
             return Ok(Some(found));
         }
@@ -721,7 +723,10 @@ impl StorageDriver for OpenListDriver {
             if !by_dir.contains_key(&dir) {
                 order.push(dir.clone());
             }
-            by_dir.entry(dir).or_default().push(basename_cloud_path(&target));
+            by_dir
+                .entry(dir)
+                .or_default()
+                .push(basename_cloud_path(&target));
         }
         let mut mutated = false;
         for dir in order {
@@ -826,7 +831,9 @@ impl StorageDriver for OpenListDriver {
                 pick_code: Some(rel),
             });
         }
-        Err(HexError::Auth("openlist upload relogin retry exhausted".into()))
+        Err(HexError::Auth(
+            "openlist upload relogin retry exhausted".into(),
+        ))
     }
 
     async fn list_changes(&self, _offset: usize, _limit: usize) -> Result<Vec<BehaviorEvent>> {
@@ -844,7 +851,11 @@ pub fn encode_openlist_file_path(path: &str) -> String {
 }
 
 fn parse_openlist_item(item: &Value, parent_rel: &str, entry_rel: &str) -> VfsFile {
-    let raw_name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let raw_name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let name = if raw_name.is_empty() {
         basename_cloud_path(entry_rel)
     } else {
@@ -877,8 +888,7 @@ fn parse_openlist_item(item: &Value, parent_rel: &str, entry_rel: &str) -> VfsFi
         pick_code: entry_rel.to_owned(),
         sha1,
         thumb_url,
-        modified_at: parse_flexible_datetime(modified)
-            .or_else(|| parse_flexible_datetime(created)),
+        modified_at: parse_flexible_datetime(modified).or_else(|| parse_flexible_datetime(created)),
     }
 }
 
@@ -1007,10 +1017,7 @@ mod tests {
                     .get("file-path")
                     .is_some_and(|p| p.contains("fail"))
                 {
-                    return MockResponse::json(
-                        200,
-                        json!({ "code": 500, "message": "disk full" }),
-                    );
+                    return MockResponse::json(200, json!({ "code": 500, "message": "disk full" }));
                 }
                 MockResponse::json(200, json!({ "code": 200, "message": "success" }))
             }
@@ -1082,11 +1089,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.file_size, payload.len() as i64);
-        assert_eq!(*seen_file_path.lock().unwrap(), "/media/Movies/space%20file.mkv");
+        assert_eq!(
+            *seen_file_path.lock().unwrap(),
+            "/media/Movies/space%20file.mkv"
+        );
         assert_eq!(seen_upload.lock().unwrap().as_slice(), payload);
 
         // HTTP 200 + JSON code 500 must return Err!
-        assert!(drv.upload_file(&fpath, "/Movies", "fail.mkv").await.is_err());
+        assert!(
+            drv.upload_file(&fpath, "/Movies", "fail.mkv")
+                .await
+                .is_err()
+        );
 
         // 5. Copy & Search strip root_path cleanly
         drv.copy_files("/Dest", &["/Movies/a.mkv".into()])

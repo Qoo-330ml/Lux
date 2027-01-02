@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import type { PluginAuthFlowSpec } from "@/lib/config"
 import { pickAuthQrRawValue, renderQrToDataUrl } from "@/lib/qrcodeImage"
-import { apiFetch, copyText } from "@/lib/utils"
+import { apiFetch, copyText, safeHttpUrl } from "@/lib/utils"
 
 interface PluginAuthModalProps {
   open: boolean
@@ -40,16 +40,43 @@ export default function PluginAuthModal({
   const [submittingCallback, setSubmittingCallback] = useState(false)
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false)
   const [externalRelayOAuth, setExternalRelayOAuth] = useState(false)
-  const activeRef = useRef(false)
+  const runIdRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
+  const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sleepResolveRef = useRef<(() => void) | null>(null)
   const sessionIdRef = useRef("")
   const lastQrRawRef = useRef("")
 
+  const clearSleep = useCallback(() => {
+    if (sleepTimerRef.current !== null) {
+      clearTimeout(sleepTimerRef.current)
+      sleepTimerRef.current = null
+    }
+    if (sleepResolveRef.current) {
+      const resolve = sleepResolveRef.current
+      sleepResolveRef.current = null
+      resolve()
+    }
+  }, [])
+
   const stop = useCallback(() => {
-    activeRef.current = false
+    runIdRef.current += 1
+    clearSleep()
     abortRef.current?.abort()
     abortRef.current = null
-  }, [])
+  }, [clearSleep])
+
+  const waitPollInterval = useCallback((ms: number) => {
+    clearSleep()
+    return new Promise<void>(resolve => {
+      sleepResolveRef.current = resolve
+      sleepTimerRef.current = setTimeout(() => {
+        sleepTimerRef.current = null
+        sleepResolveRef.current = null
+        resolve()
+      }, ms)
+    })
+  }, [clearSleep])
 
   const renderQRImage = async (raw: string) => {
     if (!raw) return ""
@@ -71,7 +98,9 @@ export default function PluginAuthModal({
   const flowId = flow?.id ?? ""
 
   const startFlow = useCallback(async () => {
-    if (!flowId || !activeRef.current) return
+    if (!flowId) return
+    stop()
+    const runId = ++runIdRef.current
     setStatus("loading")
     setErrorMsg("")
     setMessage("")
@@ -97,6 +126,7 @@ export default function PluginAuthModal({
         signal: ac.signal,
       })
       const json = await res.json()
+      if (runIdRef.current !== runId || ac.signal.aborted) return
       if (!res.ok) {
         throw new Error(json.error || "启动认证流程失败")
       }
@@ -112,11 +142,18 @@ export default function PluginAuthModal({
       if (rawQR) {
         lastQrRawRef.current = rawQR
         const img = await renderQRImage(rawQR)
-        if (!activeRef.current) return
+        if (runIdRef.current !== runId) return
         setQrcodeUrl(img)
       }
       if (json.auth_url) {
-        setAuthUrl(String(json.auth_url))
+        const validatedAuthUrl = safeHttpUrl(String(json.auth_url))
+        if (validatedAuthUrl) {
+          setAuthUrl(validatedAuthUrl)
+        } else if (!rawQR) {
+          setStatus("error")
+          setErrorMsg("插件返回了无效或不安全的授权链接")
+          return
+        }
       }
       if (json.result && typeof json.result === "object" && json.result.external_relay_oauth) {
         setExternalRelayOAuth(true)
@@ -132,9 +169,9 @@ export default function PluginAuthModal({
         return
       }
 
-      while (activeRef.current) {
-        await new Promise(r => setTimeout(r, 2000))
-        if (!activeRef.current) return
+      while (runIdRef.current === runId) {
+        await waitPollInterval(2000)
+        if (runIdRef.current !== runId) return
 
         try {
           const pollAc = new AbortController()
@@ -144,6 +181,7 @@ export default function PluginAuthModal({
             { signal: pollAc.signal }
           )
           const pollJson = await pollRes.json()
+          if (runIdRef.current !== runId || pollAc.signal.aborted) return
           if (!pollRes.ok) {
             throw new Error(pollJson.error || "轮询认证状态失败")
           }
@@ -154,7 +192,7 @@ export default function PluginAuthModal({
           if (refreshedQR && refreshedQR !== lastQrRawRef.current) {
             lastQrRawRef.current = refreshedQR
             const img = await renderQRImage(refreshedQR)
-            if (!activeRef.current) return
+            if (runIdRef.current !== runId) return
             setQrcodeUrl(img)
           }
           if (pollJson.result?.need_password) {
@@ -183,25 +221,24 @@ export default function PluginAuthModal({
             setStatus("waiting")
           }
         } catch (err: unknown) {
-          if (err instanceof DOMException && err.name === "AbortError") return
+          if (runIdRef.current !== runId || (err instanceof DOMException && err.name === "AbortError")) return
           setStatus("error")
           setErrorMsg(err instanceof Error ? err.message : "轮询认证状态失败")
           return
         }
       }
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") return
+      if (runIdRef.current !== runId || (err instanceof DOMException && err.name === "AbortError")) return
       setStatus("error")
       setErrorMsg(err instanceof Error ? err.message : "启动认证失败")
     }
-  }, [flowId, pluginId])
+  }, [flowId, pluginId, stop, waitPollInterval])
 
   useEffect(() => {
     if (!open || !flowId) {
       stop()
       return
     }
-    activeRef.current = true
     void startFlow()
     return () => stop()
   }, [flowId, open, startFlow, stop])
@@ -292,6 +329,7 @@ export default function PluginAuthModal({
     error: { text: errorMsg || "认证出错", className: "bg-destructive/10 text-destructive border border-destructive/30" },
   }
   const badge = statusConfig[status]
+  const safeAuthUrl = safeHttpUrl(authUrl)
 
   return createPortal(
     <div className="fixed inset-0 z-[1040] flex items-center justify-center">
@@ -355,7 +393,7 @@ export default function PluginAuthModal({
             </div>
           )}
 
-          {authUrl && flow.kind === "oauth" ? (
+          {safeAuthUrl && flow.kind === "oauth" ? (
             <div className="space-y-3">
               <div className="space-y-2 rounded-xl border border-border bg-muted/30 p-3.5 text-xs text-muted-foreground">
                 <p className="font-medium text-foreground">两步完成登录：</p>
@@ -368,7 +406,7 @@ export default function PluginAuthModal({
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Button asChild className="flex-1">
-                  <a href={authUrl} target="_blank" rel="noopener noreferrer">
+                  <a href={safeAuthUrl} target="_blank" rel="noopener noreferrer">
                     <ExternalLink className="mr-1.5 h-4 w-4" />
                     前往网页授权
                   </a>
@@ -377,7 +415,7 @@ export default function PluginAuthModal({
                   type="button"
                   variant="outline"
                   onClick={() => {
-                    void copyText(authUrl)
+                    void copyText(safeAuthUrl)
                     setCopiedAuthUrl(true)
                     setTimeout(() => setCopiedAuthUrl(false), 1800)
                   }}
@@ -435,15 +473,21 @@ export default function PluginAuthModal({
                 </div>
               )}
             </div>
-          ) : authUrl ? (
+          ) : safeAuthUrl ? (
             <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
-              <div className="text-xs text-muted-foreground break-all">{authUrl}</div>
+              <div className="text-xs text-muted-foreground break-all">{safeAuthUrl}</div>
               <div className="flex items-center justify-end gap-2">
-                <Button variant="outline" size="xs" onClick={() => void copyText(authUrl)}>
+                <Button variant="outline" size="xs" onClick={() => void copyText(safeAuthUrl)}>
                   <Copy className="h-3.5 w-3.5" />
                   复制链接
                 </Button>
-                <Button size="xs" onClick={() => window.open(authUrl, "_blank", "noopener,noreferrer")}>
+                <Button
+                  size="xs"
+                  onClick={() => {
+                    const validated = safeHttpUrl(safeAuthUrl)
+                    if (validated) window.open(validated, "_blank", "noopener,noreferrer")
+                  }}
+                >
                   <ExternalLink className="h-3.5 w-3.5" />
                   前往授权
                 </Button>
@@ -453,7 +497,7 @@ export default function PluginAuthModal({
 
           {(status === "expired" || status === "error") && (
             <div className="flex justify-center">
-              <Button size="sm" onClick={() => { activeRef.current = true; void startFlow() }}>
+              <Button size="sm" onClick={() => { void startFlow() }}>
                 重试
               </Button>
             </div>

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::parser::ParsedMedia;
-use crate::tmdb::{normalized_tmdb_title, TmdbMatch};
+use crate::tmdb::{TmdbMatch, normalized_tmdb_title};
 
 pub const CONFIDENCE_LOCKED: &str = "locked";
 pub const CONFIDENCE_HISTORY: &str = "history";
@@ -54,11 +54,7 @@ pub fn evaluate_match_sanity(
 }
 
 /// Infer match confidence level when not already explicitly assigned (Go `inferMatchConfidence`).
-pub fn infer_match_confidence(
-    tmdb: Option<&TmdbMatch>,
-    query: &str,
-    year: Option<i32>,
-) -> String {
+pub fn infer_match_confidence(tmdb: Option<&TmdbMatch>, query: &str, year: Option<i32>) -> String {
     let Some(m) = tmdb else {
         return String::new();
     };
@@ -77,7 +73,8 @@ pub fn infer_match_confidence(
     }
     if !norm_q.is_empty()
         && ((norm_t.contains(&norm_q) || norm_q.contains(&norm_t)) && !norm_t.is_empty()
-            || (!norm_orig.is_empty() && (norm_orig.contains(&norm_q) || norm_q.contains(&norm_orig))))
+            || (!norm_orig.is_empty()
+                && (norm_orig.contains(&norm_q) || norm_q.contains(&norm_orig))))
     {
         return CONFIDENCE_TMDB_EXACT.to_owned();
     }
@@ -156,9 +153,7 @@ pub fn assess_match_confidence_with_tmdb_configured(
         return MatchReviewAssessment {
             confidence: CONFIDENCE_LOW.to_owned(),
             needs_review: true,
-            review_reason: format!(
-                "解析年份 {py} 与 TMDB 年份 {my} 偏差过大，请人工复核"
-            ),
+            review_reason: format!("解析年份 {py} 与 TMDB 年份 {my} 偏差过大，请人工复核"),
             ambiguous_count,
         };
     }
@@ -200,7 +195,8 @@ mod tests {
             ..Default::default()
         };
         let parsed = parse_media_filename("沙丘.2021.1080p.mkv");
-        let assess = assess_match_confidence(Some(&small_movie), &parsed, "movie", 80 * 1024 * 1024);
+        let assess =
+            assess_match_confidence(Some(&small_movie), &parsed, "movie", 80 * 1024 * 1024);
         assert!(assess.needs_review);
         assert!(assess.review_reason.contains("155"));
 

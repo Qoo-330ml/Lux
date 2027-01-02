@@ -786,7 +786,7 @@ async fn hls_resource_authorization_reads_the_session_row_once()
         Some(PlaybackResourceUserState {
             is_disabled: false,
             is_admin: true,
-            can_remote_access: false,
+            can_remote_access: true,
         })
     );
     assert_eq!(

@@ -605,7 +605,7 @@ async fn serve_emby_transcoding_asset(
     let AuthorizedWebPlaybackResource {
         session,
         policy: admission_policy,
-        user: _,
+        user,
     } = authorized;
     if session.plan != "SERVER_HLS"
         || emby_internal_id(public_item_id) != session.item_id
@@ -615,6 +615,10 @@ async fn serve_emby_transcoding_asset(
             .is_some_and(|source_id| session.media_source_id.as_deref() != Some(source_id))
     {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let is_remote = state.remote_access.is_remote_address(client_ip);
+    if let Err(status) = playback_resource_principal_from_state(&session, user, is_remote) {
+        return status.into_response();
     }
     match service.hls_segment_container(session_id).await {
         Ok(actual) if actual == segment_container => {}

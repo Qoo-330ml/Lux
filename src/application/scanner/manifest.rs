@@ -426,14 +426,16 @@ impl ManifestRootHandle {
             return Ok((directory, self.root_observation.clone()));
         }
 
-        let at_root = !relative_directory.contains('/');
         let mut current: Option<std::fs::File> = None;
-        for component in Path::new(relative_directory).components() {
+        let mut prefix_path = self.root_path.clone();
+        for (component_index, component) in Path::new(relative_directory).components().enumerate() {
             let Component::Normal(name) = component else {
                 return Err(ScannerError::InvalidRelativePath(
                     relative_directory.to_owned(),
                 ));
             };
+            prefix_path.push(name);
+            let is_root_child = component_index == 0;
             let parent_fd = current
                 .as_ref()
                 .map_or_else(|| self.directory.as_raw_fd(), AsRawFd::as_raw_fd);
@@ -446,19 +448,19 @@ impl ManifestRootHandle {
                 Ok(next) => current = Some(next),
                 // A linked directory cannot be opened component by component: Linux
                 // reports ELOOP, macOS reports ENOTDIR for O_DIRECTORY. Fall back to
-                // the canonical target, which the policy must already allow.
+                // the canonical target for this component when the policy allows it,
+                // then continue walking remaining components with O_NOFOLLOW | O_DIRECTORY.
                 Err(error)
-                    if self.policy.follows_directory_at(at_root)
+                    if self.policy.follows_directory_at(is_root_child)
                         && manifest_error_is_link_redirect(&error) =>
                 {
                     match open_allowed_linked_directory_with_canonical_root(
                         &self.canonical_root,
-                        &display_path,
+                        &prefix_path,
                         &self.policy,
                     ) {
                         Some(linked) => {
                             current = Some(linked);
-                            break;
                         }
                         // Keep the original error class: a link that is not allowed
                         // must look like an absent directory, not a fatal scan error.
@@ -2084,19 +2086,21 @@ pub(super) fn read_manifest_strm_target_with_policy_sync(
     let file = if descriptor < 0 {
         let source = std::io::Error::last_os_error();
         let link_path = root_path.join(relative_path);
-        if source.raw_os_error() == Some(libc::ELOOP) && expected_observation.is_symlink {
-            let canonical_root = std::fs::canonicalize(root_path).map_err(|err| {
-                ScannerError::Io {
+        // Persisted manifest deltas do not store `is_symlink`, so allow the
+        // policy-checked symlink fallback whenever `O_NOFOLLOW` reports a link
+        // redirect; target confinement and the stat identity check below still
+        // guard against symlink swaps or root escapes.
+        if matches!(source.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) {
+            let canonical_root =
+                std::fs::canonicalize(root_path).map_err(|err| ScannerError::Io {
                     path: root_path.to_owned(),
                     source: err,
-                }
-            })?;
-            let canonical_target = std::fs::canonicalize(&link_path).map_err(|err| {
-                ScannerError::Io {
+                })?;
+            let canonical_target =
+                std::fs::canonicalize(&link_path).map_err(|err| ScannerError::Io {
                     path: link_path.clone(),
                     source: err,
-                }
-            })?;
+                })?;
             if !policy.allows_target(&canonical_root, &canonical_target) {
                 tracing::warn!(
                     path = %link_path.display(),
@@ -2948,6 +2952,128 @@ mod tests {
             ),
             Err(ScannerError::RootIdentityChanged(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn open_directory_traverses_subdirectories_under_root_child_symlink_but_rejects_nested_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::scanner::symlink::DirectoryLinkPolicy;
+
+        let temp_dir = tempfile::tempdir()?;
+        let root_path = temp_dir.path().join("Library");
+        let external_dir = temp_dir.path().join("ExternalDisk");
+        let sub_dir = external_dir.join("sub_dir");
+        let nested_target = external_dir.join("nested_target");
+        std::fs::create_dir_all(&root_path)?;
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::create_dir_all(&nested_target)?;
+        std::fs::write(sub_dir.join("Film.2024.mkv"), b"movie")?;
+
+        let root = std::fs::canonicalize(&root_path)?;
+        let external = std::fs::canonicalize(&external_dir)?;
+        symlink(&external, root.join("link_dir"))?;
+        symlink(&nested_target, sub_dir.join("nested_link"))?;
+
+        let policy = SymlinkPolicy::new(DirectoryLinkPolicy::RootChildren, vec![external]);
+        let root_handle = ManifestRootHandle::open_with_policy(&root, policy)?;
+
+        let (_dir_file, dir_obs) = root_handle.open_directory("link_dir/sub_dir")?;
+        assert_eq!(dir_obs.relative_path, "link_dir/sub_dir");
+        assert_eq!(dir_obs.entry_kind, "DIRECTORY");
+
+        let reader = ManifestDirectoryReader::open_from_root(&root_handle, "link_dir/sub_dir")?;
+        let (_reader, batch) = reader.next_batch(100)?;
+        assert!(
+            batch
+                .entries
+                .iter()
+                .any(|entry| entry.relative_path == "link_dir/sub_dir/Film.2024.mkv"),
+            "media inside subdirectory under root-child symlink must be readable"
+        );
+
+        assert!(
+            root_handle
+                .open_directory("link_dir/sub_dir/nested_link")
+                .is_err(),
+            "nested directory symlink under root_children policy must still be rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_manifest_strm_target_allows_delta_symlink_with_is_symlink_false_when_policy_and_stat_match()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::scanner::symlink::DirectoryLinkPolicy;
+
+        let temp_dir = tempfile::tempdir()?;
+        let root_path = temp_dir.path().join("Library");
+        let external_dir = temp_dir.path().join("ExternalDisk");
+        let forbidden_dir = temp_dir.path().join("Forbidden");
+        std::fs::create_dir_all(&root_path)?;
+        std::fs::create_dir_all(&external_dir)?;
+        std::fs::create_dir_all(&forbidden_dir)?;
+
+        let root = std::fs::canonicalize(&root_path)?;
+        let external = std::fs::canonicalize(&external_dir)?;
+        let forbidden = std::fs::canonicalize(&forbidden_dir)?;
+
+        let target_strm = external.join("Real.2024.strm");
+        std::fs::write(&target_strm, "https://example.invalid/stream.mkv\n")?;
+        let link_strm = root.join("Linked.2024.strm");
+        symlink(&target_strm, &link_strm)?;
+
+        let forbidden_strm = forbidden.join("Secret.2024.strm");
+        std::fs::write(&forbidden_strm, "https://example.invalid/secret.mkv\n")?;
+        let forbidden_link = root.join("Forbidden.2024.strm");
+        symlink(&forbidden_strm, &forbidden_link)?;
+
+        let policy = SymlinkPolicy::new(DirectoryLinkPolicy::RootChildren, vec![external]);
+        let root_handle = ManifestRootHandle::open_with_policy(&root, policy.clone())?;
+        let target_meta = std::fs::metadata(&target_strm)?;
+        // Simulate a delta-reconstructed observation where `is_symlink` is false.
+        let mut delta_obs = manifest_entry_observation(
+            "Linked.2024.strm".to_owned(),
+            "FILE",
+            &target_meta,
+            &link_strm,
+        )?;
+        delta_obs.is_symlink = false;
+
+        let target = read_manifest_strm_target_with_policy_sync(
+            &root,
+            "Linked.2024.strm",
+            root_handle.root_observation.device,
+            root_handle.root_observation.inode,
+            &delta_obs,
+            &policy,
+        )?;
+        assert_eq!(
+            target.value.as_deref(),
+            Some("https://example.invalid/stream.mkv")
+        );
+
+        // Symlink outside allowed roots must still be rejected even with matching stat.
+        let forbidden_meta = std::fs::metadata(&forbidden_strm)?;
+        let mut forbidden_obs = manifest_entry_observation(
+            "Forbidden.2024.strm".to_owned(),
+            "FILE",
+            &forbidden_meta,
+            &forbidden_link,
+        )?;
+        forbidden_obs.is_symlink = false;
+        assert!(
+            read_manifest_strm_target_with_policy_sync(
+                &root,
+                "Forbidden.2024.strm",
+                root_handle.root_observation.device,
+                root_handle.root_observation.inode,
+                &forbidden_obs,
+                &policy,
+            )
+            .is_err(),
+            "symlinked STRM outside allowed roots must be rejected"
+        );
         Ok(())
     }
 }

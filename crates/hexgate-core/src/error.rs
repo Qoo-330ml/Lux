@@ -70,6 +70,16 @@ impl HexError {
         matches!(self, Self::RateLimited(_) | Self::RiskBlocked(_))
     }
 
+    /// Returns `true` when the error represents local account budget exhaustion or
+    /// rate-limit cooldown (`DailyBudgetExceeded` / `RateLimitCooldown`), which should
+    /// trigger failover to another healthy account without auto-disabling foreground playback.
+    pub fn is_budget_or_cooldown(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimitCooldown { .. } | Self::DailyBudgetExceeded { .. }
+        )
+    }
+
     pub fn is_auth(&self) -> bool {
         matches!(self, Self::Auth(_))
     }

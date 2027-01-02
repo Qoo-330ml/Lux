@@ -30,7 +30,7 @@ use hexgate_core::{
 use hexgate_db::{Database, HexPoolPublishedFileRow, MediaSegmentRow};
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::Pool115;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -38,12 +38,12 @@ use tokio_tungstenite::tungstenite::Message as WsFrame;
 
 use crate::emby_client::{EmbyHttpClient, EmbyItemDetail};
 use crate::filemanager::{
-    FileManagerService, TransferEndpoint, TransferProgress, BRIDGE_COPY_MAX_DEPTH,
+    BRIDGE_COPY_MAX_DEPTH, FileManagerService, TransferEndpoint, TransferProgress,
 };
 use crate::hexpool::{
-    HexPoolPurityFilter, HexPoolService, HexPoolStmCandidate, HexPoolTunnelClient, WsMessage,
-    ERR_CODE_HOLDER_FILE_MISSING, ERR_CODE_NOT_SHARED, WS_TYPE_CHALLENGE_REQ,
-    WS_TYPE_CHALLENGE_RESP,
+    ERR_CODE_HOLDER_FILE_MISSING, ERR_CODE_NOT_SHARED, HexPoolPurityFilter, HexPoolService,
+    HexPoolStmCandidate, HexPoolTunnelClient, WS_TYPE_CHALLENGE_REQ, WS_TYPE_CHALLENGE_RESP,
+    WsMessage,
 };
 use crate::host_policy::{HostPolicyRegistry, StorageHostPolicy};
 use crate::iplocation::IpLocationService;
@@ -58,8 +58,7 @@ struct RecordedReq {
     body: String,
 }
 
-type MockHandler =
-    Arc<dyn Fn(&RecordedReq) -> (u16, String, Vec<(String, String)>) + Send + Sync>;
+type MockHandler = Arc<dyn Fn(&RecordedReq) -> (u16, String, Vec<(String, String)>) + Send + Sync>;
 
 async fn spawn_http_mock(handler: MockHandler) -> (String, Arc<Mutex<Vec<RecordedReq>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -258,7 +257,11 @@ impl StorageDriver for TreeMockDriver {
         if let Some((url, size)) = self.downloads.lock().unwrap().get(pick_code).cloned() {
             return Ok(DownloadInfo {
                 url,
-                file_name: pick_code.rsplit('/').next().unwrap_or("file.bin").to_owned(),
+                file_name: pick_code
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("file.bin")
+                    .to_owned(),
                 file_size: size,
                 pick_code: pick_code.to_owned(),
                 headers: HashMap::new(),
@@ -312,10 +315,11 @@ impl StorageDriver for TreeMockDriver {
             .unwrap()
             .as_deref()
             .is_some_and(|n| n == remote_name);
-        self.uploaded
-            .lock()
-            .unwrap()
-            .push((remote_dir_id.to_owned(), remote_name.to_owned(), bytes));
+        self.uploaded.lock().unwrap().push((
+            remote_dir_id.to_owned(),
+            remote_name.to_owned(),
+            bytes,
+        ));
         Ok(UploadOutcome {
             rapid: is_rapid,
             file_name: remote_name.to_owned(),
@@ -484,7 +488,10 @@ async fn wave13_recursive_directory_bridge_copy_move_dedupe_and_cycle_guard() {
         .await
         .unwrap();
     assert_eq!(res.failed, 0);
-    assert_eq!(res.existed, 1, "matching existing file must count as existed");
+    assert_eq!(
+        res.existed, 1,
+        "matching existing file must count as existed"
+    );
     assert_eq!(res.rapid, 1, "rapid UploadOutcome must count as rapid");
     assert_eq!(res.copied, 1, "ep01.mkv must count as copied");
     assert_eq!(res.files_copied, 2);
@@ -493,15 +500,21 @@ async fn wave13_recursive_directory_bridge_copy_move_dedupe_and_cycle_guard() {
     assert_eq!(res.skipped, 1, "local symlink must be skipped safely");
 
     // 2. Cloud directory -> Cloud directory `bridge_move` with partial failure MUST NOT delete source!
-    src_cloud.dirs.lock().unwrap().get_mut("dir_sub").unwrap().push(VfsFile {
-        id: "f_bad".into(),
-        parent_id: "dir_sub".into(),
-        name: "broken.mkv".into(),
-        path: "/Album/Sub/broken.mkv".into(),
-        size: 10,
-        pick_code: "pc_bad".into(),
-        ..Default::default()
-    });
+    src_cloud
+        .dirs
+        .lock()
+        .unwrap()
+        .get_mut("dir_sub")
+        .unwrap()
+        .push(VfsFile {
+            id: "f_bad".into(),
+            parent_id: "dir_sub".into(),
+            name: "broken.mkv".into(),
+            path: "/Album/Sub/broken.mkv".into(),
+            size: 10,
+            pick_code: "pc_bad".into(),
+            ..Default::default()
+        });
     *src_cloud.fail_download_for.lock().unwrap() = Some("pc_bad".into());
 
     let partial_move = fm
@@ -526,7 +539,10 @@ async fn wave13_recursive_directory_bridge_copy_move_dedupe_and_cycle_guard() {
         .unwrap();
     assert_eq!(partial_move.copied, 2);
     assert_eq!(partial_move.failed, 1);
-    assert_eq!(partial_move.skipped, 1, "cyclic dir reference must be skipped");
+    assert_eq!(
+        partial_move.skipped, 1,
+        "cyclic dir reference must be skipped"
+    );
     assert!(
         !partial_move.source_deleted,
         "bridge_move MUST NOT delete source when any descendant failed"
@@ -670,7 +686,10 @@ async fn wave13_persistent_remote_dir_cache_survives_restart() {
     let fm1 = FileManagerService::new(reg1, store.clone());
 
     // First call: live fetch -> cached = false, persisted to SQLite
-    let first = fm1.list_with_cache("115-main", "/Movies", false).await.unwrap();
+    let first = fm1
+        .list_with_cache("115-main", "/Movies", false)
+        .await
+        .unwrap();
     assert!(!first.cached);
     assert_eq!(first.cache_source, "live");
     assert_eq!(first.entries.len(), 2);
@@ -683,11 +702,13 @@ async fn wave13_persistent_remote_dir_cache_survives_restart() {
     assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
 
     // Verify SQLite `remote_dir_cache` & `remote_folder_cache` were populated!
-    assert!(store
-        .get_remote_dir_cache("115-main", "/Movies")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        store
+            .get_remote_dir_cache("115-main", "/Movies")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         store
             .list_remote_folder_cache("115-main", "/Movies")
@@ -702,8 +723,14 @@ async fn wave13_persistent_remote_dir_cache_survives_restart() {
     reg2.register("115-main", drv.clone());
     let fm2 = FileManagerService::new(reg2, store.clone());
 
-    let after_restart = fm2.list_with_cache("115-main", "/Movies", false).await.unwrap();
-    assert!(after_restart.cached, "must serve from SQLite cache after restart");
+    let after_restart = fm2
+        .list_with_cache("115-main", "/Movies", false)
+        .await
+        .unwrap();
+    assert!(
+        after_restart.cached,
+        "must serve from SQLite cache after restart"
+    );
     assert_eq!(after_restart.cache_source, "sqlite");
     assert_eq!(after_restart.entries.len(), 2);
     assert_eq!(
@@ -713,18 +740,23 @@ async fn wave13_persistent_remote_dir_cache_survives_restart() {
     );
 
     // `force_refresh = true` bypasses both memory and SQLite caches
-    let forced = fm2.list_with_cache("115-main", "/Movies", true).await.unwrap();
+    let forced = fm2
+        .list_with_cache("115-main", "/Movies", true)
+        .await
+        .unwrap();
     assert!(!forced.cached);
     assert_eq!(forced.cache_source, "live");
     assert_eq!(drv.list_calls.load(Ordering::SeqCst), 2);
 
     // `clear_remote_cache` wipes SQLite cache for driver
     fm2.clear_remote_cache("115-main").await.unwrap();
-    assert!(store
-        .get_remote_dir_cache("115-main", "/Movies")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get_remote_dir_cache("115-main", "/Movies")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 // =============================================================================
@@ -800,7 +832,8 @@ async fn wave13_host_policy_registry_concurrency_qps_and_user_routing() {
         "vip-alice".into(),
     ];
     assert_eq!(
-        reg.select_storage_for_user(&candidates, "u-alice").as_deref(),
+        reg.select_storage_for_user(&candidates, "u-alice")
+            .as_deref(),
         Some("vip-alice")
     );
     // - Bob cannot use vip-alice (bound to Alice), so gets highest-priority unbound (shared-high)
@@ -959,7 +992,10 @@ async fn wave13_emby_client_jellyfin_prefix_fallback_and_go_helpers() {
     assert_eq!(detail.parent_index_number, 1);
     assert_eq!(detail.index_number, 1);
     assert_eq!(detail.primary_image_tag, "ep-tag");
-    assert_eq!(detail.provider_ids.get("Tmdb").map(String::as_str), Some("95396"));
+    assert_eq!(
+        detail.provider_ids.get("Tmdb").map(String::as_str),
+        Some("95396")
+    );
 
     client.delete_item("ep-42").await.unwrap();
     client.refresh_library().await.unwrap();
@@ -1060,10 +1096,7 @@ async fn wave13_mediasegments_l1_cache_batch_atomic_circuit_and_parent_series_fa
         .execute(store.pool())
         .await
         .unwrap();
-    let from_l1 = svc
-        .get_segments_batch(&["ep-1".into()])
-        .await
-        .unwrap();
+    let from_l1 = svc.get_segments_batch(&["ep-1".into()]).await.unwrap();
     assert_eq!(
         from_l1.get("ep-1").map(|v| v[0].start_ms),
         Some(10_000),
@@ -1074,17 +1107,11 @@ async fn wave13_mediasegments_l1_cache_batch_atomic_circuit_and_parent_series_fa
     svc.save_manual_marks("ep-1", &[mk_row("ep-1", 20_000, 80_000)])
         .await
         .unwrap();
-    let after_save = svc
-        .get_segments_batch(&["ep-1".into()])
-        .await
-        .unwrap();
+    let after_save = svc.get_segments_batch(&["ep-1".into()]).await.unwrap();
     assert_eq!(after_save["ep-1"][0].start_ms, 20_000);
 
     svc.delete_item_segments("ep-1").await.unwrap();
-    let after_del = svc
-        .get_segments_batch(&["ep-1".into()])
-        .await
-        .unwrap();
+    let after_del = svc.get_segments_batch(&["ep-1".into()]).await.unwrap();
     assert!(!after_del.contains_key("ep-1"));
 
     // Atomic circuit breaker recording via `record_segment_source_circuit_outcome_with_meta`
@@ -1250,13 +1277,15 @@ async fn wave13_hexpool_purity_filter_scanner_strm_ingest_and_404_auto_disable()
     let big = 200 * 1024 * 1024_i64;
 
     // Allow clean media
-    assert!(filter
-        .is_pure_media_file(
-            "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
-            "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
-            big
-        )
-        .is_ok());
+    assert!(
+        filter
+            .is_pure_media_file(
+                "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
+                "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
+                big
+            )
+            .is_ok()
+    );
 
     // Rejections: extension, size, sample/trailer/preview/ncop/nced/extras/hidden/temp
     assert_eq!(
@@ -1565,11 +1594,13 @@ async fn wave13_hexpool_purity_filter_scanner_strm_ingest_and_404_auto_disable()
     server_task.await.unwrap();
 
     // Confirm row is now `enabled = false` in SQLite!
-    assert!(store
-        .find_hexpool_published_by_sha1(&sha_pure)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .find_hexpool_published_by_sha1(&sha_pure)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 // =============================================================================
@@ -1635,10 +1666,12 @@ async fn wave13_rich_notification_wecom_news_telegram_bark_and_webhook() {
     let tg_json: Value = serde_json::from_str(&tg.body).unwrap();
     assert_eq!(tg_json["photo"], "https://img.example.com/poster.jpg");
     assert_eq!(tg_json["parse_mode"], "HTML");
-    assert!(tg_json["caption"]
-        .as_str()
-        .unwrap()
-        .contains("https://emby.example.com/item/42"));
+    assert!(
+        tg_json["caption"]
+            .as_str()
+            .unwrap()
+            .contains("https://emby.example.com/item/42")
+    );
 
     // Bark icon & url
     let bark = recorded.iter().find(|r| r.path == "/bark").unwrap();
@@ -1658,4 +1691,3 @@ async fn wave13_rich_notification_wecom_news_telegram_bark_and_webhook() {
     assert_eq!(wh_json["event_type"], "media_arrival");
     assert_eq!(wh_json["markdown"], true);
 }
-

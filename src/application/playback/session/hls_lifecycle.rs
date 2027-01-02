@@ -240,22 +240,34 @@ impl WebPlaybackSessionService {
             }
             return Err(error);
         }
+        let initial_tier = self.hls.session_tier(session_id).await;
         match self.hls.wait_for_manifest(session_id).await {
             Ok(path) => Ok(path),
             Err(error) => {
                 // A broken hardware encoder must not take playback down: restart the same
                 // session on the software tier and only then report the failure.
-                if error.is_terminal_process_failure()
-                    && let Ok(Some(tier)) = self.hls.downgrade_to_software(session_id).await
-                {
-                    let _ = self.mark_session_tier(session_id, tier).await;
-                    match self.hls.wait_for_manifest(session_id).await {
-                        Ok(path) => return Ok(path),
-                        Err(retry) => {
-                            if retry.is_terminal_process_failure() {
-                                self.stop_failed_hls_session(session_id).await;
+                if error.is_terminal_process_failure() {
+                    let downgraded = match self.hls.downgrade_to_software(session_id).await {
+                        Ok(Some(tier)) => {
+                            let _ = self.mark_session_tier(session_id, tier).await;
+                            true
+                        }
+                        Ok(None) => {
+                            initial_tier == Some(ServerTier::HardwareTranscode)
+                                && self.hls.session_tier(session_id).await
+                                    == Some(ServerTier::SoftwareTranscode)
+                        }
+                        Err(_) => false,
+                    };
+                    if downgraded {
+                        match self.hls.wait_for_manifest(session_id).await {
+                            Ok(path) => return Ok(path),
+                            Err(retry) => {
+                                if retry.is_terminal_process_failure() {
+                                    self.stop_failed_hls_session(session_id).await;
+                                }
+                                return Err(retry.into());
                             }
-                            return Err(retry.into());
                         }
                     }
                 }
@@ -340,13 +352,25 @@ impl WebPlaybackSessionService {
                 self.stop(&active_session.id, &session.user_id).await?;
             }
         }
+        let initial_tier = self.hls.session_tier(session_id).await;
         if let Err(error) = self.hls.start_for_initial_asset(session_id, asset).await {
-            if error.is_terminal_process_failure()
-                && let Ok(Some(tier)) = self.hls.downgrade_to_software(session_id).await
-            {
-                self.mark_known_session_tier(&session, tier).await?;
-                self.hls.start_for_initial_asset(session_id, asset).await?;
-                return Ok(());
+            if error.is_terminal_process_failure() {
+                match self.hls.downgrade_to_software(session_id).await {
+                    Ok(Some(tier)) => {
+                        self.mark_known_session_tier(&session, tier).await?;
+                        self.hls.start_for_initial_asset(session_id, asset).await?;
+                        return Ok(());
+                    }
+                    Ok(None)
+                        if initial_tier == Some(ServerTier::HardwareTranscode)
+                            && self.hls.session_tier(session_id).await
+                                == Some(ServerTier::SoftwareTranscode) =>
+                    {
+                        self.hls.start_for_initial_asset(session_id, asset).await?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
             return Err(error.into());
         }

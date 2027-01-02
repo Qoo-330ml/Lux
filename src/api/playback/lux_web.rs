@@ -7,9 +7,7 @@ pub(in super::super) async fn lux_get_playback(
     State(state): State<ReadyAppState>,
 ) -> JsonResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    if let Some(vid) =
-        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
-    {
+    if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
         let is_favorite = state
             .virtual_catalog()
             .is_virtual_item_favorite(principal, vid)

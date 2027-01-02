@@ -1,8 +1,8 @@
 //! PanSou multi-cloud share aggregator source (aligned with Go `sources/pansou/main.go`).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -11,13 +11,13 @@ use hexgate_core::{HexError, Result};
 use hexgate_subscription::CandidateInput;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::bencode::extract_magnet_info_hash;
 use crate::{
-    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceDiagnoseResult,
-    SourceItem, SourceItemsResponse,
+    DiagnoseCheck, ResourceSource, SearchQuery, SourceDiagnoseResult, SourceItem,
+    SourceItemsResponse, configure_http_client,
 };
 
 fn re_pwd_param() -> &'static Regex {
@@ -32,7 +32,9 @@ fn re_pwd_fragment() -> &'static Regex {
 
 fn re_pwd_label() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(?:提取码|密码|访问码|pwd)\s*[:：]?\s*([a-z0-9]{4,8})").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?i)(?:提取码|密码|访问码|pwd)\s*[:：]?\s*([a-z0-9]{4,8})").unwrap()
+    })
 }
 
 fn re_archive_pwd() -> &'static Regex {
@@ -870,7 +872,11 @@ mod tests {
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let first_line = req.lines().next().unwrap_or("");
-                let method = first_line.split_whitespace().next().unwrap_or("").to_owned();
+                let method = first_line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
                 seen_clone.lock().unwrap().push(method.clone());
 
                 if method == "POST" {

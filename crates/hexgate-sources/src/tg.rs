@@ -37,18 +37,18 @@ use tracing::{debug, info, warn};
 
 use crate::bencode::extract_magnet_info_hash;
 use crate::tg_index::{
+    TgCursorUpdate, TgFeedRingBuffer, TgHistoryIndex, TgHistorySearchOptions, TgHistoryStats,
     build_query_variants, extract_msg_id_from_detail_url, preset_channel_groups,
-    score_tg_search_item, TgCursorUpdate, TgFeedRingBuffer, TgHistoryIndex,
-    TgHistorySearchOptions, TgHistoryStats,
+    score_tg_search_item,
 };
 use crate::tg_mtproto::{
-    normalize_tg_proxy_url, parse_channel_target_list, parse_mtproto_message, JoinedTgChannel,
-    MtprotoManager, NormalizedTgProxy, ResolvedTgPeer, TgChannelKind, TgChannelTarget,
-    TgGlobalSearchHit,
+    JoinedTgChannel, MtprotoManager, NormalizedTgProxy, ResolvedTgPeer, TgChannelKind,
+    TgChannelTarget, TgGlobalSearchHit, normalize_tg_proxy_url, parse_channel_target_list,
+    parse_mtproto_message,
 };
 use crate::{
-    configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse,
-    SourceDiagnoseResult, SourceItem, SourceItemsResponse,
+    DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse, SourceDiagnoseResult,
+    SourceItem, SourceItemsResponse, configure_http_client,
 };
 
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -162,8 +162,10 @@ fn re_tmdb() -> &'static Regex {
 fn re_douban() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:douban|豆瓣)(?:\s*id)?\s*[:：#]?\s*|movie\.douban\.com/subject/)(\d{5,10})")
-            .unwrap()
+        Regex::new(
+            r"(?i)(?:(?:douban|豆瓣)(?:\s*id)?\s*[:：#]?\s*|movie\.douban\.com/subject/)(\d{5,10})",
+        )
+        .unwrap()
     })
 }
 
@@ -1522,7 +1524,8 @@ impl TgChannelSource {
 
         let realtime_enabled = mtproto.is_some() && opts.enable_realtime_monitor;
         let realtime_scope = normalize_realtime_scope(&opts.realtime_scope);
-        let history_backfill_pages = clamp_backfill_pages(opts.history_backfill_pages, DEFAULT_BACKFILL_PAGES);
+        let history_backfill_pages =
+            clamp_backfill_pages(opts.history_backfill_pages, DEFAULT_BACKFILL_PAGES);
         let history_sync_interval_sec = clamp_sync_interval_sec(opts.history_sync_interval_sec);
 
         let realtime = Arc::new(TgRealtimeMonitor::new(
@@ -1563,7 +1566,11 @@ impl TgChannelSource {
             backfill: Arc::new(BackfillRunner::new()),
             sync_latest: Arc::new(SyncLatestRunner::new(
                 sync_enabled,
-                if sync_enabled { history_sync_interval_sec } else { 0 },
+                if sync_enabled {
+                    history_sync_interval_sec
+                } else {
+                    0
+                },
             )),
             shutdown_token: CancellationToken::new(),
             workers_started: AtomicBool::new(false),
@@ -1753,9 +1760,7 @@ impl TgChannelSource {
             }
         }
         if !cancel.is_cancelled() && !self.backfill.is_running() {
-            let _ = self
-                .run_sync_latest("startup", DEFAULT_CATCHUP_PAGES)
-                .await;
+            let _ = self.run_sync_latest("startup", DEFAULT_CATCHUP_PAGES).await;
         }
 
         let mut ticker = tokio::time::interval(Duration::from_secs(self.history_sync_interval_sec));
@@ -2292,9 +2297,7 @@ impl TgChannelSource {
                             .await;
                     }
                     for item in items {
-                        if since_unix > 0
-                            && item.published_at > 0
-                            && item.published_at < since_unix
+                        if since_unix > 0 && item.published_at > 0 && item.published_at < since_unix
                         {
                             continue;
                         }
@@ -2425,7 +2428,9 @@ impl TgChannelSource {
 
     /// Backwards-compatible wrapper returning newly inserted item count.
     pub async fn sync_latest(&self, max_pages_per_channel: usize) -> Result<usize> {
-        let snap = self.run_sync_latest("manual", max_pages_per_channel).await?;
+        let snap = self
+            .run_sync_latest("manual", max_pages_per_channel)
+            .await?;
         Ok(snap.last_new_items)
     }
 
@@ -2588,7 +2593,12 @@ impl TgChannelSource {
         let cancel = self.shutdown_token.child_token();
         if let Ok(Ok(st)) = tokio::time::timeout(
             Duration::from_secs(45),
-            self.catch_up_single_channel(&target, DEFAULT_CATCHUP_PAGES, self.backfill_delay, &cancel),
+            self.catch_up_single_channel(
+                &target,
+                DEFAULT_CATCHUP_PAGES,
+                self.backfill_delay,
+                &cancel,
+            ),
         )
         .await
             && st.items_inserted > 0
@@ -2616,9 +2626,11 @@ impl TgChannelSource {
             && !rp.username.is_empty()
         {
             let want_key = format!("public:{}", rp.username.to_ascii_lowercase());
-            if let Some(t) = self.targets.iter().find(|t| {
-                t.canon_key == want_key || t.username.eq_ignore_ascii_case(&rp.username)
-            }) {
+            if let Some(t) = self
+                .targets
+                .iter()
+                .find(|t| t.canon_key == want_key || t.username.eq_ignore_ascii_case(&rp.username))
+            {
                 return Some(t.clone());
             }
         }
@@ -2925,7 +2937,9 @@ impl TgChannelSource {
                 "当前实例未启用本地历史索引库，请先开启「启用本地历史索引库」并保存".into(),
             ));
         };
-        let sync_snap = self.run_sync_latest("manual", max_pages_per_channel).await?;
+        let sync_snap = self
+            .run_sync_latest("manual", max_pages_per_channel)
+            .await?;
         let stats = hist.stats().await?;
         let mut msg = format!(
             "增量同步完成：检查 {} 个频道，新增 {} 条资源",
@@ -3467,7 +3481,9 @@ impl ResourceSource for TgChannelSource {
                     let g_pages = self.search_pages.clamp(1, 2);
                     let allowed_c = allowed.clone();
                     tokio::spawn(async move {
-                        mgr_c.search_global_grouped(&q, g_pages, 40, &allowed_c).await
+                        mgr_c
+                            .search_global_grouped(&q, g_pages, 40, &allowed_c)
+                            .await
                     })
                 })
             } else {
@@ -3609,7 +3625,9 @@ impl ResourceSource for TgChannelSource {
 
     async fn fetch_feed(&self, since_unix: i64, limit: usize) -> Result<SourceItemsResponse> {
         let cap = if limit == 0 { 60 } else { limit };
-        let mut rt_items = self.realtime.buffered_items(&self.cloud_types, since_unix, cap);
+        let mut rt_items = self
+            .realtime
+            .buffered_items(&self.cloud_types, since_unix, cap);
         let ring_items = self.feed_ring.recent(&self.cloud_types, since_unix, cap);
         if !ring_items.is_empty() {
             let mut seen_pre: HashSet<String> =
@@ -3622,18 +3640,16 @@ impl ResourceSource for TgChannelSource {
         }
 
         let feed_budget = self.timeout.min(Duration::from_secs(22));
-        let online_feed = match tokio::time::timeout(
-            feed_budget,
-            self.collect_channels("", since_unix, cap, 1),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => Err(HexError::Network(format!(
-                "Telegram 频道 Feed 拉取超时（{}s）",
-                feed_budget.as_secs()
-            ))),
-        };
+        let online_feed =
+            match tokio::time::timeout(feed_budget, self.collect_channels("", since_unix, cap, 1))
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(HexError::Network(format!(
+                    "Telegram 频道 Feed 拉取超时（{}s）",
+                    feed_budget.as_secs()
+                ))),
+            };
 
         match online_feed {
             Ok(mut res) => {
@@ -3665,7 +3681,10 @@ impl ResourceSource for TgChannelSource {
                         items: rt_items,
                         warnings: vec![format!(
                             "常规频道拉取失败（已返回 {} 条实时监听缓存）: {e}",
-                            self.realtime.snapshot().buffered_items.max(self.feed_ring.len())
+                            self.realtime
+                                .snapshot()
+                                .buffered_items
+                                .max(self.feed_ring.len())
                         )],
                     })
                 } else {
@@ -3698,7 +3717,11 @@ impl ResourceSource for TgChannelSource {
         for (target, res) in probe_results {
             match res {
                 Ok((items, blocks, _, _, via)) if blocks > 0 => {
-                    let via_label = if via == "mtproto" { "MTProto" } else { "网页" };
+                    let via_label = if via == "mtproto" {
+                        "MTProto"
+                    } else {
+                        "网页"
+                    };
                     ok_count += 1;
                     total_samples += items.len();
                     checks.push(DiagnoseCheck {
@@ -4227,7 +4250,9 @@ mod tests {
         let (stopped, stop_snap) = slow_src.stop_backfill();
         assert!(stopped);
         assert!(stop_snap.canceled);
-        slow_src.stop_backfill_and_wait(Duration::from_secs(2)).await;
+        slow_src
+            .stop_backfill_and_wait(Duration::from_secs(2))
+            .await;
         assert!(!slow_src.backfill_snapshot().running);
         assert!(slow_src.backfill_snapshot().canceled);
 
@@ -4727,7 +4752,9 @@ mod tests {
         assert_eq!(resp.items.len(), 1);
         assert!(resp.items[0].download_url.contains("swlocalhit1"));
         assert!(
-            resp.warnings.iter().any(|w| w.contains("超时") || w.contains("timeout")),
+            resp.warnings
+                .iter()
+                .any(|w| w.contains("超时") || w.contains("timeout")),
             "expected timeout warning, got {:?}",
             resp.warnings
         );

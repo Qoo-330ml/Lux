@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -13,10 +13,10 @@ use futures_util::stream::{self, StreamExt};
 use hexgate_core::{HexError, LocalMetadataConfig, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::parser::{contains_cjk, ParsedMedia};
+use crate::parser::{ParsedMedia, contains_cjk};
 use crate::tmdb::{
-    parse_year_str, FanartPayload, TmdbCastMember, TmdbClient, TmdbEpisodeMetadata, TmdbMatch,
-    TmdbMetadataDetails,
+    FanartPayload, TmdbCastMember, TmdbClient, TmdbEpisodeMetadata, TmdbMatch, TmdbMetadataDetails,
+    parse_year_str,
 };
 
 const DEFAULT_TMDB_IMAGE_BASE_URL: &str = "https://image.tmdb.org/t/p/original";
@@ -185,9 +185,9 @@ impl MetadataScraper {
                         episode_meta = Some(ep_details);
                     }
                     Err(e) => {
-                        report
-                            .warnings
-                            .push(format!("fetch episode metadata S{season_num:02}E{ep_num:02}: {e}"));
+                        report.warnings.push(format!(
+                            "fetch episode metadata S{season_num:02}E{ep_num:02}: {e}"
+                        ));
                     }
                 }
             } else {
@@ -216,22 +216,25 @@ impl MetadataScraper {
         let mut downloads: Vec<(String, PathBuf)> = Vec::new();
         let mut queue_tmdb_img = |enabled: bool, rel_path: &str, target: PathBuf| {
             if enabled && !rel_path.trim().is_empty() && !target.exists() {
-                downloads.push((format!("{}{}", self.image_base_url, rel_path.trim()), target));
+                downloads.push((
+                    format!("{}{}", self.image_base_url, rel_path.trim()),
+                    target,
+                ));
             }
         };
 
-        queue_tmdb_img(cfg.poster, &details.poster_path, root_dir.join("poster.jpg"));
+        queue_tmdb_img(
+            cfg.poster,
+            &details.poster_path,
+            root_dir.join("poster.jpg"),
+        );
         queue_tmdb_img(
             cfg.backdrop,
             &details.backdrop_path,
             root_dir.join("fanart.jpg"),
         );
         if cfg.logo && !details.logo_path.is_empty() && !self.has_existing_logo(root_dir) {
-            queue_tmdb_img(
-                true,
-                &details.logo_path,
-                root_dir.join(&self.logo_filename),
-            );
+            queue_tmdb_img(true, &details.logo_path, root_dir.join(&self.logo_filename));
         }
 
         if is_tv {
@@ -281,8 +284,16 @@ impl MetadataScraper {
         // Fanart.tv artwork (banner.jpg, thumb.jpg, disc.png, clearlogo fallback)
         if cfg.banner || cfg.thumb || cfg.disc || (cfg.logo && details.logo_path.is_empty()) {
             let fanart_choices: Vec<(bool, &[&str], PathBuf)> = vec![
-                (cfg.banner, &["moviebanner", "tvbanner"], root_dir.join("banner.jpg")),
-                (cfg.thumb, &["moviethumb", "tvthumb"], root_dir.join("thumb.jpg")),
+                (
+                    cfg.banner,
+                    &["moviebanner", "tvbanner"],
+                    root_dir.join("banner.jpg"),
+                ),
+                (
+                    cfg.thumb,
+                    &["moviethumb", "tvthumb"],
+                    root_dir.join("thumb.jpg"),
+                ),
                 (cfg.disc, &["moviedisc"], root_dir.join("disc.png")),
                 (
                     cfg.logo && details.logo_path.is_empty() && !self.has_existing_logo(root_dir),
@@ -549,7 +560,10 @@ fn push_actor_xml(xml: &mut String, actor: &NfoActor) {
     }
     xml.push_str(&format!("    <order>{}</order>\n", actor.order));
     if !actor.thumb.trim().is_empty() {
-        xml.push_str(&format!("    <thumb>{}</thumb>\n", escape_xml(&actor.thumb)));
+        xml.push_str(&format!(
+            "    <thumb>{}</thumb>\n",
+            escape_xml(&actor.thumb)
+        ));
     }
     xml.push_str("  </actor>\n");
 }
@@ -845,7 +859,10 @@ mod tests {
         for i in 0..16usize {
             let target = target_nfo.clone();
             handles.push(tokio::spawn(async move {
-                write_text_atomic(&target, &format!("<tvshow><title>Show {i}</title></tvshow>"))
+                write_text_atomic(
+                    &target,
+                    &format!("<tvshow><title>Show {i}</title></tvshow>"),
+                )
             }));
         }
         for h in handles {

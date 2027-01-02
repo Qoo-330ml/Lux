@@ -797,7 +797,9 @@ impl LocalOrganizer {
                 &file_name,
             )?;
             let new_name = plan.target_name;
+            let dest_root = PathBuf::from(task.movie_dest_path.trim());
             let dest_path = PathBuf::from(&plan.target_path);
+            verify_local_dest_within_root(&dest_root, &dest_path)?;
             let dest_claim_key = normalize_local_target_claim_key(&dest_path);
 
             if claimed_targets.contains(&dest_claim_key) {
@@ -911,6 +913,7 @@ impl LocalOrganizer {
             match transfer_local_file_and_sidecars_async(
                 video_path.clone(),
                 dest_path.clone(),
+                dest_root.clone(),
                 mode,
                 opts.cross_device_policy,
                 opts.follow_sidecars,
@@ -1222,7 +1225,9 @@ impl LocalOrganizer {
                     &file_name,
                 )?;
                 let new_name = plan.target_name;
+                let dest_root = PathBuf::from(task.tv_dest_path.trim());
                 let dest_path = PathBuf::from(&plan.target_path);
+                verify_local_dest_within_root(&dest_root, &dest_path)?;
                 let dest_claim_key = normalize_local_target_claim_key(&dest_path);
 
                 if claimed_targets.contains(&dest_claim_key) {
@@ -1336,6 +1341,7 @@ impl LocalOrganizer {
                 match transfer_local_file_and_sidecars_async(
                     video_path.clone(),
                     dest_path.clone(),
+                    dest_root.clone(),
                     mode,
                     opts.cross_device_policy,
                     opts.follow_sidecars,
@@ -1661,7 +1667,13 @@ impl LocalOrganizer {
             Some(&tmdb_match),
             src_name_for_ext,
         )?;
+        let dest_root = PathBuf::from(if media_type == "movie" {
+            task.movie_dest_path.trim()
+        } else {
+            task.tv_dest_path.trim()
+        });
         let (dest_path, new_name) = (PathBuf::from(&plan.target_path), plan.target_name);
+        verify_local_dest_within_root(&dest_root, &dest_path)?;
 
         // Already-organized files in the library are moved (with EXDEV copy+remove fallback) so
         // the old wrongly-named file isn't left behind; untouched original inbox files honor `local_mode`.
@@ -1682,6 +1694,7 @@ impl LocalOrganizer {
         let transfer_res = transfer_local_file_and_sidecars_async(
             src_path.clone(),
             dest_path.clone(),
+            dest_root.clone(),
             effective_mode,
             CrossDevicePolicy::CopyFallback,
             true,
@@ -2124,11 +2137,7 @@ pub fn transfer_local_file(
             if dst.exists() || dst.symlink_metadata().is_ok() {
                 let parent = dst.parent().unwrap_or_else(|| Path::new("."));
                 let seq = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp_name = format!(
-                    ".hexgate-hardlink-{}-{seq}-{}.tmp",
-                    std::process::id(),
-                    dst.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-                );
+                let tmp_name = format!(".hexgate-hl-{}-{seq}.tmp", std::process::id());
                 let tmp_path = parent.join(tmp_name);
                 match std::fs::hard_link(src, &tmp_path) {
                     Ok(()) => std::fs::rename(&tmp_path, dst).map_err(|e| {
@@ -2166,11 +2175,7 @@ pub fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(HexError::Io)?;
     let seq = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".hexgate-copy-{}-{seq}-{}.tmp",
-        std::process::id(),
-        dst.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-    );
+    let tmp_name = format!(".hexgate-cp-{}-{seq}.tmp", std::process::id());
     let tmp_path = parent.join(tmp_name);
     if let Err(e) = std::fs::copy(src, &tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -2182,15 +2187,138 @@ pub fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
     })
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_nearest_existing(path: &Path) -> Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(mut canon) => {
+                for part in tail.into_iter().rev() {
+                    canon.push(part);
+                }
+                return Ok(canon);
+            }
+            Err(_) => {
+                let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                    if path.is_relative()
+                        && let Ok(cwd) = std::env::current_dir()
+                    {
+                        let mut canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                        for part in tail.into_iter().rev() {
+                            canon.push(part);
+                        }
+                        return Ok(canon);
+                    }
+                    return Err(HexError::InvalidInput(format!(
+                        "无法解析目标路径父目录: {}",
+                        path.display()
+                    )));
+                };
+                tail.push(name);
+                if !cur.pop() || cur.as_os_str().is_empty() {
+                    if path.is_relative()
+                        && let Ok(cwd) = std::env::current_dir()
+                    {
+                        let mut canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                        for part in tail.into_iter().rev() {
+                            canon.push(part);
+                        }
+                        return Ok(canon);
+                    }
+                    if let Ok(mut canon) = std::fs::canonicalize(Path::new("/")) {
+                        for part in tail.into_iter().rev() {
+                            canon.push(part);
+                        }
+                        return Ok(canon);
+                    }
+                    return Err(HexError::InvalidInput(format!(
+                        "无法解析目标路径父目录: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// Verify that `dest_path` (both lexically and after canonicalizing its existing ancestor chain
+/// and any symlink) stays strictly inside the configured `dest_root`.
+pub fn verify_local_dest_within_root(dest_root: &Path, dest_path: &Path) -> Result<()> {
+    if dest_root.as_os_str().is_empty() {
+        return Err(HexError::Config("整理任务目标根目录不能为空".into()));
+    }
+    if dest_path.to_string_lossy().contains('\0')
+        || dest_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(HexError::InvalidInput(format!(
+            "目标路径包含非法越界片段: {}",
+            dest_path.display()
+        )));
+    }
+    let norm_root = normalize_lexical_path(dest_root);
+    let norm_dest = normalize_lexical_path(dest_path);
+    if norm_dest == norm_root || !norm_dest.starts_with(&norm_root) {
+        return Err(HexError::InvalidInput(format!(
+            "目标路径超出配置目标目录 {}: {}",
+            dest_root.display(),
+            dest_path.display()
+        )));
+    }
+    let canon_root = canonicalize_nearest_existing(&norm_root)?;
+    let canon_dest = canonicalize_nearest_existing(&norm_dest)?;
+    if canon_dest == canon_root || !canon_dest.starts_with(&canon_root) {
+        return Err(HexError::InvalidInput(format!(
+            "目标路径解析后超出配置目标目录 {}: {}",
+            dest_root.display(),
+            dest_path.display()
+        )));
+    }
+    if let Ok(sym) = std::fs::symlink_metadata(&norm_dest)
+        && sym.file_type().is_symlink()
+    {
+        let canon_link = std::fs::canonicalize(&norm_dest).map_err(|_| {
+            HexError::InvalidInput(format!(
+                "目标路径为无法解析的符号链接，拒绝写入: {}",
+                dest_path.display()
+            ))
+        })?;
+        if canon_link == canon_root || !canon_link.starts_with(&canon_root) {
+            return Err(HexError::InvalidInput(format!(
+                "目标符号链接指向配置目录外，拒绝写入: {}",
+                dest_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_local_target_claim_key(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transfer_local_file_and_sidecars_async(
     src: PathBuf,
     dst: PathBuf,
+    dest_root: PathBuf,
     mode: LocalTransferMode,
     cross_device: CrossDevicePolicy,
     follow_sidecars: bool,
@@ -2198,6 +2326,7 @@ async fn transfer_local_file_and_sidecars_async(
     overwrite_existing: bool,
 ) -> Result<usize> {
     tokio::task::spawn_blocking(move || {
+        verify_local_dest_within_root(&dest_root, &dst)?;
         transfer_local_file(&src, &dst, mode, cross_device)?;
         let sidecars = if follow_sidecars {
             follow_sidecar_files_with_exts(
@@ -3860,12 +3989,12 @@ mod tests {
         assert!(dst.exists(), "existing dst must survive failed hardlink");
         assert_eq!(std::fs::read(&dst).unwrap(), b"precious-original-video");
 
-        // Ensure no stray `.hexgate-hardlink-*.tmp` files were left behind
+        // Ensure no stray `.hexgate-hl-*.tmp` files were left behind
         let leftovers: Vec<String> = std::fs::read_dir(&dst_dir)
             .unwrap()
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with(".hexgate-hardlink-"))
+            .filter(|n| n.starts_with(".hexgate-hl-") || n.starts_with(".hexgate-hardlink-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
 
@@ -3937,6 +4066,82 @@ mod tests {
         );
         assert_eq!(followed_yes, 1);
         assert_eq!(std::fs::read(&existing_sub).unwrap(), b"new-subtitle");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn f29_verify_local_dest_within_root_blocks_traversal_and_symlink_escapes() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-f29-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let dest_root = tmp_root.join("movies");
+        let outside = tmp_root.join("outside");
+        std::fs::create_dir_all(&dest_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Valid nested destination inside root
+        assert!(
+            verify_local_dest_within_root(&dest_root, &dest_root.join("Dune (2024)/Dune.mkv"))
+                .is_ok()
+        );
+
+        // ParentDir traversal rejected
+        assert!(
+            verify_local_dest_within_root(&dest_root, &dest_root.join("../outside/Dune.mkv"))
+                .is_err()
+        );
+
+        // Sibling directory with shared prefix rejected
+        assert!(
+            verify_local_dest_within_root(&dest_root, &tmp_root.join("movies2/Dune.mkv")).is_err()
+        );
+
+        // Symlink parent escaping destination root rejected
+        #[cfg(unix)]
+        {
+            let escape_dir = dest_root.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &escape_dir).unwrap();
+            assert!(
+                verify_local_dest_within_root(&dest_root, &escape_dir.join("Dune.mkv")).is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn m26_atomic_copy_and_hardlink_overwrite_handle_max_length_filenames() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-m26-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let src = tmp_root.join("source.mkv");
+        std::fs::write(&src, b"max-len-video-v1").unwrap();
+
+        // 244-byte filename (close to NAME_MAX=255; embedding full name in `.tmp` would exceed 255)
+        let long_name = format!("{}.mkv", "a".repeat(240));
+        assert_eq!(long_name.len(), 244);
+        let dst = tmp_root.join(&long_name);
+
+        atomic_copy_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"max-len-video-v1");
+
+        let src2 = tmp_root.join("source2.mkv");
+        std::fs::write(&src2, b"max-len-video-v2").unwrap();
+        transfer_local_file(
+            &src2,
+            &dst,
+            LocalTransferMode::Hardlink,
+            CrossDevicePolicy::CopyFallback,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"max-len-video-v2");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

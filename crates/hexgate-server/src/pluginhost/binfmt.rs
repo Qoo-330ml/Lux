@@ -111,10 +111,7 @@ pub fn validate_binary_for_current_platform(data: &[u8]) -> Result<()> {
 /// Reads the header prefix of a file on disk and parses its executable format.
 pub fn inspect_binary_file(path: &Path) -> Result<BinaryInfo> {
     let mut file = File::open(path).map_err(|e| {
-        HexError::InvalidInput(format!(
-            "无法读取插件二进制文件 {}: {e}",
-            path.display()
-        ))
+        HexError::InvalidInput(format!("无法读取插件二进制文件 {}: {e}", path.display()))
     })?;
     let mut buf = Vec::with_capacity(4096);
     file.by_ref()
@@ -126,10 +123,7 @@ pub fn inspect_binary_file(path: &Path) -> Result<BinaryInfo> {
 /// Validates that a file on disk is an executable binary matching the current host platform.
 pub fn validate_binary_file_for_current_platform(path: &Path) -> Result<()> {
     let mut file = File::open(path).map_err(|e| {
-        HexError::InvalidInput(format!(
-            "无法读取插件二进制文件 {}: {e}",
-            path.display()
-        ))
+        HexError::InvalidInput(format!("无法读取插件二进制文件 {}: {e}", path.display()))
     })?;
     let mut buf = Vec::with_capacity(4096);
     file.by_ref()
@@ -181,9 +175,9 @@ fn parse_macho_fat(data: &[u8]) -> Option<BinaryInfo> {
     }
     let magic = &data[0..4];
     let (is_be, entry_size) = match magic {
-        [0xCA, 0xFE, 0xBA, 0xBE] => (true, 20usize),  // FAT_MAGIC (BE)
+        [0xCA, 0xFE, 0xBA, 0xBE] => (true, 20usize), // FAT_MAGIC (BE)
         [0xBE, 0xBA, 0xFE, 0xCA] => (false, 20usize), // FAT_CIGAM (LE)
-        [0xCA, 0xFE, 0xBA, 0xBF] => (true, 32usize),  // FAT_MAGIC_64 (BE)
+        [0xCA, 0xFE, 0xBA, 0xBF] => (true, 32usize), // FAT_MAGIC_64 (BE)
         [0xBF, 0xBA, 0xFE, 0xCA] => (false, 32usize), // FAT_CIGAM_64 (LE)
         _ => return None,
     };
@@ -228,8 +222,7 @@ fn parse_macho_thin(data: &[u8]) -> Option<BinaryInfo> {
         _ => return None,
     };
     let cpu_type = read_u32(data, 4, is_be)?;
-    let arch = macho_cpu_to_go_arch(cpu_type)
-        .unwrap_or_else(|| format!("0x{cpu_type:08x}"));
+    let arch = macho_cpu_to_go_arch(cpu_type).unwrap_or_else(|| format!("0x{cpu_type:08x}"));
     Some(BinaryInfo {
         os: "darwin".to_owned(),
         arches: vec![arch],

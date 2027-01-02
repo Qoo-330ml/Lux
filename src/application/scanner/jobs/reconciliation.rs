@@ -28,6 +28,7 @@ struct ReconciliationFileBatchState {
     next_count: i64,
     created_items: usize,
     completed_entries: Vec<StoredReconciliationScanEntry>,
+    unavailable_root_ids: HashSet<String>,
     existing_entries_by_root: HashMap<String, HashMap<String, StoredFilesystemEntry>>,
     changed_paths_by_root: HashMap<String, Vec<String>>,
     new_paths_by_root: HashMap<String, Vec<String>>,
@@ -56,6 +57,23 @@ impl ReconciliationFileBatchState {
             next_count,
             ..Self::default()
         }
+    }
+
+    fn purge_root(&mut self, root_id: &str) {
+        self.completed_entries
+            .retain(|entry| entry.library_root_id != root_id);
+        self.existing_entries_by_root.remove(root_id);
+        self.changed_paths_by_root.remove(root_id);
+        self.new_paths_by_root.remove(root_id);
+        self.changed_sidecar_paths_by_root.remove(root_id);
+        self.file_change_events_by_root.remove(root_id);
+        self.new_works_by_root.remove(root_id);
+        self.root_has_existing_index.remove(root_id);
+        self.quick_seen_entry_ids.remove(root_id);
+        self.missing_paths_by_root.remove(root_id);
+        self.regular_works.retain(|work| work.root.id != root_id);
+        self.movie_files_by_root.remove(root_id);
+        self.episode_files_by_root.remove(root_id);
     }
 }
 
@@ -104,6 +122,22 @@ impl MovieReconciliationFileBatchState {
             .iter()
             .map(|(_, entry)| entry.clone())
             .collect()
+    }
+
+    fn purge_root(&mut self, root_id: &str) {
+        self.completed_entries
+            .retain(|(_, entry)| entry.library_root_id != root_id);
+        self.existing_entries_by_root.remove(root_id);
+        self.changed_paths_by_root.remove(root_id);
+        self.new_paths_by_root.remove(root_id);
+        self.changed_sidecar_paths_by_root.remove(root_id);
+        self.file_change_events_by_root.remove(root_id);
+        self.quick_seen_entry_ids.remove(root_id);
+        self.missing_paths_by_root.remove(root_id);
+        self.new_files
+            .retain(|(_, entry_root_id, _, _, _)| entry_root_id != root_id);
+        self.regular_works.retain(|work| work.root.id != root_id);
+        self.prepared_files.remove(root_id);
     }
 }
 
@@ -544,13 +578,20 @@ impl ScanJobService {
             return self.cancel_running_job(&job.id).await.map(Some);
         }
         let entry = &batch[entry_index];
+        if state.unavailable_root_ids.contains(&entry.library_root_id) {
+            return Ok(None);
+        }
         let Some(root) = roots.iter().find(|root| root.id == entry.library_root_id) else {
             self.database
                 .discard_reconciliation_root_entries(&job.id, &entry.library_root_id)
                 .await?;
+            state
+                .unavailable_root_ids
+                .insert(entry.library_root_id.clone());
             return Ok(None);
         };
         if !root.is_available {
+            state.unavailable_root_ids.insert(root.id.clone());
             self.discard_unavailable_reconciliation_root(job, root, state, 0)
                 .await?;
             return Ok(None);
@@ -561,6 +602,7 @@ impl ScanJobService {
                 .await
                 .is_ok_and(|metadata| metadata.is_dir());
             if !root_is_available {
+                state.unavailable_root_ids.insert(root.id.clone());
                 let already_processed = state
                     .completed_entries
                     .iter()
@@ -692,8 +734,7 @@ impl ScanJobService {
         state: &mut ReconciliationFileBatchState,
         already_processed: usize,
     ) -> Result<(), ScanJobError> {
-        state.regular_works.retain(|work| work.root.id != root.id);
-        state.new_works_by_root.remove(&root.id);
+        state.purge_root(&root.id);
         self.discard_unavailable_reconciliation_root_entries(
             &job.id,
             &root.id,
@@ -1114,6 +1155,9 @@ impl ScanJobService {
         concurrency: usize,
     ) -> Result<ScanBatchReport, ScanJobError> {
         for root in roots {
+            if state.unavailable_root_ids.contains(&root.id) {
+                continue;
+            }
             let root_entries = state
                 .completed_entries
                 .iter()
@@ -1569,6 +1613,7 @@ impl ScanJobService {
         state: &mut MovieReconciliationFileBatchState,
         already_processed: usize,
     ) -> Result<(), ScanJobError> {
+        state.purge_root(&root.id);
         self.discard_unavailable_reconciliation_root_entries(
             &job.id,
             &root.id,
@@ -1829,6 +1874,9 @@ impl ScanJobService {
             .map(|(_, entry)| entry)
             .collect::<Vec<_>>();
         for root in roots {
+            if state.unavailable_root_ids.contains(&root.id) {
+                continue;
+            }
             let root_entries = completed_entries
                 .iter()
                 .filter(|entry| entry.library_root_id == root.id)
@@ -1944,5 +1992,228 @@ impl ScanJobService {
         self.mark_scan_job_failed(job, error.code(), &error.to_string())
             .await?;
         Err(error.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(id: &str) -> StoredLibraryRoot {
+        StoredLibraryRoot {
+            id: id.to_owned(),
+            library_id: "lib-1".to_owned(),
+            canonical_path: format!("/media/{id}"),
+            display_path: format!("/media/{id}"),
+            is_available: true,
+            is_writable: false,
+            last_checked_at: 0,
+            unavailable_since: None,
+            scan_cursor: None,
+        }
+    }
+
+    fn test_entry(root_id: &str, relative_path: &str) -> StoredReconciliationScanEntry {
+        StoredReconciliationScanEntry {
+            library_root_id: root_id.to_owned(),
+            relative_path: relative_path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn reconciliation_batch_state_purge_root_clears_all_per_root_work_and_missing_paths() {
+        let lost = test_root("root-lost");
+        let live = test_root("root-live");
+        let mut state = ReconciliationFileBatchState::new(0);
+
+        for (root, name) in [(&lost, "lost.mkv"), (&live, "live.mkv")] {
+            let entry = test_entry(&root.id, name);
+            state.completed_entries.push(entry.clone());
+            state
+                .existing_entries_by_root
+                .entry(root.id.clone())
+                .or_default();
+            state
+                .changed_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(name.to_owned());
+            state
+                .new_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(name.to_owned());
+            state
+                .changed_sidecar_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push("poster.jpg".to_owned());
+            state
+                .file_change_events_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(("poster.jpg".to_owned(), "CHANGE".to_owned()));
+            state
+                .new_works_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(ReconciliationScanWork {
+                    entry: entry.clone(),
+                    path: PathBuf::from(format!("/media/{}/{name}", root.id)),
+                    classification: MixedClassification::Episode,
+                });
+            state.root_has_existing_index.insert(root.id.clone(), true);
+            state
+                .quick_seen_entry_ids
+                .entry(root.id.clone())
+                .or_default()
+                .push("entry-1".to_owned());
+            state
+                .missing_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push("missing.mkv".to_owned());
+            state.regular_works.push(ReconciliationRegularWork {
+                index: 0,
+                entry,
+                root: root.clone(),
+                path: PathBuf::from(format!("/media/{}/{name}", root.id)),
+                classification: MixedClassification::Episode,
+            });
+            state
+                .movie_files_by_root
+                .entry(root.id.clone())
+                .or_default();
+            state
+                .episode_files_by_root
+                .entry(root.id.clone())
+                .or_default();
+        }
+
+        state.purge_root(&lost.id);
+
+        assert!(
+            state
+                .completed_entries
+                .iter()
+                .all(|entry| entry.library_root_id == live.id)
+        );
+        assert!(!state.existing_entries_by_root.contains_key(&lost.id));
+        assert!(!state.changed_paths_by_root.contains_key(&lost.id));
+        assert!(!state.new_paths_by_root.contains_key(&lost.id));
+        assert!(!state.changed_sidecar_paths_by_root.contains_key(&lost.id));
+        assert!(!state.file_change_events_by_root.contains_key(&lost.id));
+        assert!(!state.new_works_by_root.contains_key(&lost.id));
+        assert!(!state.root_has_existing_index.contains_key(&lost.id));
+        assert!(!state.quick_seen_entry_ids.contains_key(&lost.id));
+        assert!(!state.missing_paths_by_root.contains_key(&lost.id));
+        assert!(
+            state
+                .regular_works
+                .iter()
+                .all(|work| work.root.id == live.id)
+        );
+        assert!(!state.movie_files_by_root.contains_key(&lost.id));
+        assert!(!state.episode_files_by_root.contains_key(&lost.id));
+
+        assert!(state.missing_paths_by_root.contains_key(&live.id));
+        assert_eq!(state.regular_works.len(), 1);
+    }
+
+    #[test]
+    fn movie_reconciliation_batch_state_purge_root_clears_all_per_root_work_and_missing_paths() {
+        let lost = test_root("root-lost");
+        let live = test_root("root-live");
+        let mut state = MovieReconciliationFileBatchState::new(0);
+
+        for (index, (root, name)) in [(&lost, "lost.mkv"), (&live, "live.mkv")]
+            .into_iter()
+            .enumerate()
+        {
+            let entry = test_entry(&root.id, name);
+            state.completed_entries.push((index, entry.clone()));
+            state
+                .existing_entries_by_root
+                .entry(root.id.clone())
+                .or_default();
+            state
+                .changed_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(name.to_owned());
+            state
+                .new_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(name.to_owned());
+            state
+                .changed_sidecar_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push("poster.jpg".to_owned());
+            state
+                .file_change_events_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(("poster.jpg".to_owned(), "CHANGE".to_owned()));
+            state
+                .quick_seen_entry_ids
+                .entry(root.id.clone())
+                .or_default()
+                .push("entry-1".to_owned());
+            state
+                .missing_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push("missing.mkv".to_owned());
+            state.new_files.push((
+                index,
+                root.id.clone(),
+                PathBuf::from(&root.canonical_path),
+                PathBuf::from(format!("/media/{}/{name}", root.id)),
+                entry.clone(),
+            ));
+            state.regular_works.push(ReconciliationRegularWork {
+                index,
+                entry,
+                root: root.clone(),
+                path: PathBuf::from(format!("/media/{}/{name}", root.id)),
+                classification: MixedClassification::Movie,
+            });
+            state.prepared_files.entry(root.id.clone()).or_default();
+        }
+
+        state.purge_root(&lost.id);
+
+        assert!(
+            state
+                .completed_entries
+                .iter()
+                .all(|(_, entry)| entry.library_root_id == live.id)
+        );
+        assert!(!state.existing_entries_by_root.contains_key(&lost.id));
+        assert!(!state.changed_paths_by_root.contains_key(&lost.id));
+        assert!(!state.new_paths_by_root.contains_key(&lost.id));
+        assert!(!state.changed_sidecar_paths_by_root.contains_key(&lost.id));
+        assert!(!state.file_change_events_by_root.contains_key(&lost.id));
+        assert!(!state.quick_seen_entry_ids.contains_key(&lost.id));
+        assert!(!state.missing_paths_by_root.contains_key(&lost.id));
+        assert!(
+            state
+                .new_files
+                .iter()
+                .all(|(_, root_id, _, _, _)| root_id == &live.id)
+        );
+        assert!(
+            state
+                .regular_works
+                .iter()
+                .all(|work| work.root.id == live.id)
+        );
+        assert!(!state.prepared_files.contains_key(&lost.id));
+
+        assert!(state.missing_paths_by_root.contains_key(&live.id));
+        assert_eq!(state.new_files.len(), 1);
+        assert_eq!(state.regular_works.len(), 1);
     }
 }

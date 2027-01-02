@@ -8,8 +8,8 @@ use hexgate_core::Result;
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::*;
-use crate::repos::{db_err, now_iso, Store};
-use crate::{with_busy_retry, with_busy_retry_policy, BusyRetryPolicy};
+use crate::repos::{Store, db_err, now_iso};
+use crate::{BusyRetryPolicy, with_busy_retry, with_busy_retry_policy};
 
 pub const BINDING_GENERATION_GLOBAL_SCOPE: &str = "115:global";
 
@@ -55,13 +55,12 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub async fn get_binding_generation_high_water(&self) -> Result<i64> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
-        )
-        .bind(BINDING_GENERATION_GLOBAL_SCOPE)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(db_err)?;
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT generation FROM binding_generation_states WHERE scope_key = ?")
+                .bind(BINDING_GENERATION_GLOBAL_SCOPE)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(db_err)?;
         Ok(row.map(|(g,)| g.max(1)).unwrap_or(1))
     }
 
@@ -286,9 +285,8 @@ impl Store {
                         .map_err(db_err)?
                         .rows_affected()
                 } else {
-                    let sql = sqlx::AssertSqlSafe(format!(
-                        "DELETE FROM {table} WHERE driver_name = ?"
-                    ));
+                    let sql =
+                        sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE driver_name = ?"));
                     sqlx::query(sql)
                         .bind(driver)
                         .execute(&mut *tx)
@@ -317,14 +315,12 @@ impl Store {
         if driver.is_empty() {
             return Ok(None);
         }
-        sqlx::query_as(
-            "SELECT * FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1",
-        )
-        .bind(driver)
-        .bind(path)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(db_err)
+        sqlx::query_as("SELECT * FROM remote_dir_cache WHERE driver_name = ? AND path = ? LIMIT 1")
+            .bind(driver)
+            .bind(path)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
     }
 
     pub async fn get_remote_dir_cache_by_folder_id(
@@ -682,11 +678,7 @@ impl Store {
         .map_err(db_err)
     }
 
-    pub async fn delete_remote_file_dir_cache(
-        &self,
-        driver_name: &str,
-        path: &str,
-    ) -> Result<u64> {
+    pub async fn delete_remote_file_dir_cache(&self, driver_name: &str, path: &str) -> Result<u64> {
         let driver = driver_name.trim();
         if driver.is_empty() {
             return Ok(0);
@@ -1019,11 +1011,7 @@ impl Store {
             .await
     }
 
-    pub async fn delete_remote_file_by_path(
-        &self,
-        driver_name: &str,
-        path: &str,
-    ) -> Result<u64> {
+    pub async fn delete_remote_file_by_path(&self, driver_name: &str, path: &str) -> Result<u64> {
         let driver = driver_name.trim();
         let path = path.trim();
         if path.is_empty() {
@@ -1059,15 +1047,13 @@ impl Store {
         let lower = format!("{clean}/");
         let upper = format!("{clean}0");
         let res = if driver.is_empty() {
-            sqlx::query(
-                "DELETE FROM remote_file_cache WHERE path = ? OR (path >= ? AND path < ?)",
-            )
-            .bind(clean)
-            .bind(&lower)
-            .bind(&upper)
-            .execute(self.pool())
-            .await
-            .map_err(db_err)?
+            sqlx::query("DELETE FROM remote_file_cache WHERE path = ? OR (path >= ? AND path < ?)")
+                .bind(clean)
+                .bind(&lower)
+                .bind(&upper)
+                .execute(self.pool())
+                .await
+                .map_err(db_err)?
         } else {
             sqlx::query(
                 "DELETE FROM remote_file_cache WHERE driver_name = ? AND (path = ? OR (path >= ? AND path < ?))",
@@ -1333,11 +1319,7 @@ impl Store {
         .await
     }
 
-    pub async fn list_transfer_logs(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<TransferLogRow>> {
+    pub async fn list_transfer_logs(&self, limit: i64, offset: i64) -> Result<Vec<TransferLogRow>> {
         sqlx::query_as(
             "SELECT * FROM transfer_logs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         )
@@ -1397,11 +1379,21 @@ impl Store {
     ) -> Result<(Vec<UploadRecordRow>, i64)> {
         let push_where = |qb: &mut QueryBuilder<Sqlite>| {
             qb.push(" WHERE 1 = 1");
-            if let Some(t) = q.task_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(t) = q
+                .task_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND task_name = ");
                 qb.push_bind(t.to_string());
             }
-            if let Some(d) = q.driver_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(d) = q
+                .driver_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND driver_name = ");
                 qb.push_bind(d.to_string());
             }
@@ -1476,7 +1468,8 @@ impl Store {
         let want_remote = normalize_upload_remote_path(remote_path);
         let want_driver = driver_name.trim();
         for r in records {
-            if !want_remote.is_empty() && normalize_upload_remote_path(&r.remote_path) != want_remote
+            if !want_remote.is_empty()
+                && normalize_upload_remote_path(&r.remote_path) != want_remote
             {
                 continue;
             }
@@ -1512,9 +1505,8 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT * FROM organizer_corrections WHERE media_type = ",
-        );
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM organizer_corrections WHERE media_type = ");
         qb.push_bind(media_type);
         qb.push(" AND normalized_title IN (");
         let mut sep = qb.separated(", ");
@@ -1632,7 +1624,12 @@ impl Store {
                 qb.push(" AND task_index = ");
                 qb.push_bind(ti);
             }
-            if let Some(mt) = q.media_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mt) = q
+                .media_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND media_type = ");
                 qb.push_bind(mt.to_string());
             }
@@ -1734,9 +1731,8 @@ impl Store {
         if original_paths.is_empty() {
             return Ok(None);
         }
-        let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT * FROM organizer_records WHERE task_index = ",
-        );
+        let mut qb =
+            QueryBuilder::<Sqlite>::new("SELECT * FROM organizer_records WHERE task_index = ");
         qb.push_bind(task_index);
         qb.push(" AND status IN ('success', 'succeeded') AND message <> 'dry-run' AND original_path IN (");
         let mut sep = qb.separated(", ");
@@ -1993,7 +1989,10 @@ impl Store {
         Ok(res.rows_affected())
     }
 
-    pub async fn fail_share_transfer_snapshots_by_pipeline(&self, pipeline_job_id: i64) -> Result<u64> {
+    pub async fn fail_share_transfer_snapshots_by_pipeline(
+        &self,
+        pipeline_job_id: i64,
+    ) -> Result<u64> {
         if pipeline_job_id <= 0 {
             return Ok(0);
         }
@@ -2556,10 +2555,7 @@ mod tests {
             .unwrap();
         assert_eq!(by_key.len(), 2);
 
-        let by_job = store
-            .list_episode_plans_for_target("", 42)
-            .await
-            .unwrap();
+        let by_job = store.list_episode_plans_for_target("", 42).await.unwrap();
         assert_eq!(by_job.len(), 2);
 
         let by_both = store

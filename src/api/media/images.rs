@@ -54,9 +54,7 @@ pub(in super::super) async fn lux_image(
     RawQuery(raw_query): RawQuery,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
-    if let Some(vid) =
-        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
-    {
+    if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
         return Ok(serve_lux_virtual_image(&state, &method, vid, &image_type, 0).await);
     }
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
@@ -94,9 +92,7 @@ pub(in super::super) async fn lux_image_at_index(
     let image_index = image_index
         .parse::<i64>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if let Some(vid) =
-        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
-    {
+    if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
         return Ok(serve_lux_virtual_image(&state, &method, vid, &image_type, image_index).await);
     }
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
@@ -827,6 +823,9 @@ async fn update_emby_person_or_library_image(
         None
     };
     if let Some(person) = person {
+        if !auth_principal.can_manage_server() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         let content_type = headers
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());

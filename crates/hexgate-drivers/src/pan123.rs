@@ -201,7 +201,8 @@ impl Pan123Driver {
         let client_id = cfg.client_id.trim().to_owned();
         let client_secret = cfg.client_secret.trim().to_owned();
         let access_token = cfg.access_token.trim().to_owned();
-        let static_token = !access_token.is_empty() && (client_id.is_empty() || client_secret.is_empty());
+        let static_token =
+            !access_token.is_empty() && (client_id.is_empty() || client_secret.is_empty());
         let client_id_hash = if client_id.is_empty() {
             String::new()
         } else {
@@ -363,9 +364,8 @@ impl Pan123Driver {
         if st.access_token.trim().is_empty() {
             return false;
         }
-        st.expired_at.is_none_or(|exp| {
-            (exp - Utc::now()).num_seconds() > PAN123_TOKEN_REFRESH_MARGIN_SECS
-        })
+        st.expired_at
+            .is_none_or(|exp| (exp - Utc::now()).num_seconds() > PAN123_TOKEN_REFRESH_MARGIN_SECS)
     }
 
     fn persist_token(&self, st: &Pan123TokenState) {
@@ -400,9 +400,7 @@ impl Pan123Driver {
         let _guard = self.refresh_lock.lock().await;
         let cur = self.token_state();
         if let Some(ft) = failed_token {
-            if !cur.access_token.is_empty()
-                && cur.access_token != ft
-                && Self::is_token_fresh(&cur)
+            if !cur.access_token.is_empty() && cur.access_token != ft && Self::is_token_fresh(&cur)
             {
                 return Ok(cur.access_token);
             }
@@ -494,9 +492,8 @@ impl Pan123Driver {
                 .text()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let val: Value = serde_json::from_str(&raw).map_err(|e| {
-                HexError::Parse(format!("123pan {path} HTTP {status} json: {e}"))
-            })?;
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| HexError::Parse(format!("123pan {path} HTTP {status} json: {e}")))?;
             let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
             if (status.as_u16() == 401 || code == 401) && attempt == 0 && self.can_refresh() {
                 self.refresh_token_singleflight(Some(&tok)).await?;
@@ -508,7 +505,9 @@ impl Pan123Driver {
             }
             return Ok(val);
         }
-        Err(HexError::Auth("123pan token refresh retry exhausted".into()))
+        Err(HexError::Auth(
+            "123pan token refresh retry exhausted".into(),
+        ))
     }
 
     async fn api_get(&self, path: &str) -> Result<Value> {
@@ -536,9 +535,7 @@ impl Pan123Driver {
         } else if self.root_path == "/" || self.root_path.is_empty() {
             0
         } else {
-            let entry = self
-                .walk_path_from(0, "/", &self.root_path, false)
-                .await?;
+            let entry = self.walk_path_from(0, "/", &self.root_path, false).await?;
             if !entry.is_dir {
                 return Err(HexError::InvalidInput(format!(
                     "123pan root_path is not a directory: {}",
@@ -611,9 +608,11 @@ impl Pan123Driver {
             last_file_id = next_id;
         }
         out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(out)
     }
@@ -637,9 +636,7 @@ impl Pan123Driver {
 
         for (idx, seg) in parts.iter().enumerate() {
             let next_path = normalize_cloud_path(&format!("{cur_path}/{seg}"));
-            if use_cache
-                && let Some(cached) = self.path_cache.get(&next_path)
-            {
+            if use_cache && let Some(cached) = self.path_cache.get(&next_path) {
                 if idx < parts.len() - 1 && !cached.is_dir {
                     return Err(HexError::NotFound(format!(
                         "123pan intermediate path is not dir: {next_path}"
@@ -785,11 +782,16 @@ impl Pan123Driver {
     /// Query 123pan offline download task progress (`GET /api/v1/offline/download/process`).
     pub async fn offline_download_status(&self, task_id: i64) -> Result<Pan123OfflineStatus> {
         let val = self
-            .api_get(&format!("/api/v1/offline/download/process?taskID={task_id}"))
+            .api_get(&format!(
+                "/api/v1/offline/download/process?taskID={task_id}"
+            ))
             .await?;
         Ok(Pan123OfflineStatus {
             task_id,
-            status: val.pointer("/data/status").and_then(Value::as_i64).unwrap_or(0),
+            status: val
+                .pointer("/data/status")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
             process: val
                 .pointer("/data/process")
                 .and_then(Value::as_f64)
@@ -851,9 +853,8 @@ impl Pan123Driver {
                 .text()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            let val: Value = serde_json::from_str(&raw).map_err(|e| {
-                HexError::Parse(format!("123pan v2 slice {slice_no} json: {e}"))
-            })?;
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| HexError::Parse(format!("123pan v2 slice {slice_no} json: {e}")))?;
             let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
             if (status.as_u16() == 401 || code == 401) && attempt == 0 && self.can_refresh() {
                 self.refresh_token_singleflight(Some(&tok)).await?;
@@ -865,7 +866,9 @@ impl Pan123Driver {
             }
             return Ok(());
         }
-        Err(HexError::Auth("123pan v2 slice auth retry exhausted".into()))
+        Err(HexError::Auth(
+            "123pan v2 slice auth retry exhausted".into(),
+        ))
     }
 }
 
@@ -914,9 +917,7 @@ impl StorageDriver for Pan123Driver {
         let items = self.search_files(name, &pid.to_string()).await?;
         let pid_str = pid.to_string();
         Ok(items.into_iter().find(|e| {
-            !e.is_dir
-                && e.name.eq_ignore_ascii_case(name)
-                && (pid == 0 || e.parent_id == pid_str)
+            !e.is_dir && e.name.eq_ignore_ascii_case(name) && (pid == 0 || e.parent_id == pid_str)
         }))
     }
 
@@ -1588,7 +1589,10 @@ mod tests {
             state_dir: Some(state_dir.clone()),
             ..Default::default()
         });
-        assert_eq!(drv.token_state.read().unwrap().access_token, "tok-from-sha1");
+        assert_eq!(
+            drv.token_state.read().unwrap().access_token,
+            "tok-from-sha1"
+        );
         assert!(sha256_file.exists());
         let migrated: Pan123TokenState = crate::util::load_json_state(&sha256_file).unwrap();
         assert_eq!(migrated.client_id_hash, state_key_hash("cid-1"));

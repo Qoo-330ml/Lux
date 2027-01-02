@@ -1,9 +1,24 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
-import { normalizeUiTheme, type ThemeMode, type UiTheme } from "@/lib/primitives"
+import { normalizeUiTheme, type ThemeMode, type UiTheme } from "./primitives.ts"
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
+}
+
+export function safeHttpUrl(raw?: string | null): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return url.href
+    }
+    return null
+  } catch {
+    return null
+  }
 }
 
 const TOKEN_KEY = "hexgate_token"
@@ -33,7 +48,8 @@ export function isUnifiedLuxSpa(): boolean {
 
 export function appBasePath(): string {
   if (isUnifiedLuxSpa()) return ""
-  const raw = (import.meta.env.BASE_URL || "/").trim()
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env
+  const raw = (env?.BASE_URL || "/").trim()
   if (!raw || raw === "/") return ""
   const withLeading = raw.startsWith("/") ? raw : `/${raw}`
   return withLeading.replace(/\/+$/, "")

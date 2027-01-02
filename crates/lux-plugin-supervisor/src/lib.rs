@@ -27,7 +27,7 @@ use rand::RngCore;
 use serde_json::{Value, json};
 use tokio::{
     net::UnixListener,
-    sync::{RwLock, Semaphore, oneshot},
+    sync::{Semaphore, oneshot},
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -223,18 +223,30 @@ impl UdsRpcClient {
     ) -> Result<Value, UdsRpcError> {
         let trimmed = method.trim();
         if trimmed.is_empty()
+            || trimmed == "."
             || trimmed.contains('/')
             || trimmed.contains('\\')
             || trimmed.contains('?')
             || trimmed.contains('#')
             || trimmed.contains("..")
+            || trimmed.chars().any(char::is_control)
+            || contains_encoded_path_separator_or_dot(trimmed)
         {
             return Err(UdsRpcError::Protocol(format!(
                 "invalid RPC method name: {method}"
             )));
         }
-        let url = format!("http://localhost/v1/rpc/{trimmed}");
-        self.post_json(&url, params, call_timeout).await
+        let expected_path = format!("/v1/rpc/{trimmed}");
+        let url = format!("http://localhost{expected_path}");
+        let parsed = reqwest::Url::parse(&url).map_err(|err| {
+            UdsRpcError::Protocol(format!("invalid RPC URL for method '{method}': {err}"))
+        })?;
+        if parsed.path() != expected_path {
+            return Err(UdsRpcError::Protocol(format!(
+                "invalid RPC method name (path normalization rejected): {method}"
+            )));
+        }
+        self.post_json(parsed.as_str(), params, call_timeout).await
     }
 
     async fn post_json(
@@ -363,13 +375,17 @@ impl UdsRpcClient {
             || sub_path.contains('?')
             || sub_path.contains('#')
             || sub_path.chars().any(|ch| ch.is_control())
-            || sub_path.split('/').any(|segment| segment == "..")
+            || sub_path
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
+            || contains_encoded_path_separator_or_dot(sub_path)
         {
             return Err(UdsRpcError::Protocol(format!(
                 "{mount_namespace} sub-path contains disallowed characters or traversal"
             )));
         }
-        let mut url = format!("http://localhost/{mount_namespace}{sub_path}");
+        let expected_path = format!("/{mount_namespace}{sub_path}");
+        let mut url = format!("http://localhost{expected_path}");
         if let Some(query) = query.filter(|q| !q.is_empty()) {
             if query.contains('#') || query.chars().any(|ch| ch.is_control()) {
                 return Err(UdsRpcError::Protocol(format!(
@@ -379,8 +395,16 @@ impl UdsRpcClient {
             url.push('?');
             url.push_str(query);
         }
+        let parsed = reqwest::Url::parse(&url).map_err(|err| {
+            UdsRpcError::Protocol(format!("{mount_namespace} request URL is invalid: {err}"))
+        })?;
+        if parsed.path() != expected_path {
+            return Err(UdsRpcError::Protocol(format!(
+                "{mount_namespace} sub-path was altered by URL normalization"
+            )));
+        }
 
-        let mut req = self.http.request(method, &url).timeout(call_timeout);
+        let mut req = self.http.request(method, parsed).timeout(call_timeout);
         for (name, value) in headers {
             req = req.header(name.as_str(), value.as_str());
         }
@@ -408,6 +432,22 @@ impl UdsRpcClient {
             body,
         })
     }
+}
+
+fn contains_encoded_path_separator_or_dot(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = bytes[index + 1].to_ascii_lowercase();
+            let lo = bytes[index + 2].to_ascii_lowercase();
+            if matches!((hi, lo), (b'2', b'e') | (b'2', b'f') | (b'5', b'c')) {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 fn is_stripped_ui_response_header(lower_name: &str) -> bool {
@@ -630,7 +670,7 @@ struct RegisteredToken {
 
 struct HostCallbackState {
     dispatcher: Arc<dyn HostCallbackDispatcher>,
-    tokens: RwLock<HashMap<String, RegisteredToken>>,
+    tokens: std::sync::RwLock<HashMap<String, RegisteredToken>>,
 }
 
 /// RAII token registration: dropping this guard immediately revokes the plugin process's
@@ -648,15 +688,11 @@ impl HostCallbackTokenGuard {
 
 impl Drop for HostCallbackTokenGuard {
     fn drop(&mut self) {
-        let token = self.token.clone();
-        let state = Arc::clone(&self.state);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                state.tokens.write().await.remove(&token);
-            });
-        } else if let Ok(mut guard) = state.tokens.try_write() {
-            guard.remove(&token);
-        }
+        self.state
+            .tokens
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.token);
     }
 }
 
@@ -684,7 +720,7 @@ impl HostCallbackServer {
 
         let state = Arc::new(HostCallbackState {
             dispatcher,
-            tokens: RwLock::new(HashMap::new()),
+            tokens: std::sync::RwLock::new(HashMap::new()),
         });
         let router = Router::new()
             .route("/v1/host/{method}", post(handle_host_callback))
@@ -720,7 +756,11 @@ impl HostCallbackServer {
             plugin_id: plugin_id.into(),
             inflight: Arc::new(Semaphore::new(MAX_HOST_CALLBACK_INFLIGHT_PER_PLUGIN)),
         };
-        self.state.tokens.write().await.insert(token.clone(), entry);
+        self.state
+            .tokens
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(token.clone(), entry);
         HostCallbackTokenGuard {
             token,
             state: Arc::clone(&self.state),
@@ -760,7 +800,7 @@ async fn handle_host_callback(
     };
 
     let registered = {
-        let guard = state.tokens.read().await;
+        let guard = state.tokens.read().unwrap_or_else(|err| err.into_inner());
         guard
             .get(token)
             .map(|entry| (entry.plugin_id.clone(), Arc::clone(&entry.inflight)))
@@ -1261,5 +1301,102 @@ mod tests {
         assert!(matches!(traversal, UdsRpcError::Protocol(_)));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn uds_client_rejects_encoded_and_dot_segment_path_traversals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("unused.sock");
+        let client = UdsRpcClient::new(&sock).expect("client");
+
+        for bad_path in [
+            "/%2e%2e/v1/health",
+            "/%2E./v1/health",
+            "/.%2e/v1/health",
+            "/portal/%2fadmin",
+            "/portal/%2Fadmin",
+            "/portal/%5cadmin",
+            "/portal/%5Cadmin",
+            "/../v1/health",
+            "/./v1/health",
+            "/.",
+            "/..",
+        ] {
+            let ui_err = client
+                .proxy_ui_request(
+                    reqwest::Method::GET,
+                    bad_path,
+                    None,
+                    &[],
+                    Vec::new(),
+                    64 * 1024,
+                    Duration::from_secs(1),
+                )
+                .await
+                .expect_err("ui request must reject traversal");
+            assert!(
+                matches!(ui_err, UdsRpcError::Protocol(_)),
+                "expected protocol error for ui path {bad_path}, got {ui_err:?}"
+            );
+
+            let wh_err = client
+                .proxy_webhook_request(
+                    reqwest::Method::POST,
+                    bad_path,
+                    None,
+                    &[],
+                    Vec::new(),
+                    64 * 1024,
+                    Duration::from_secs(1),
+                )
+                .await
+                .expect_err("webhook request must reject traversal");
+            assert!(
+                matches!(wh_err, UdsRpcError::Protocol(_)),
+                "expected protocol error for webhook path {bad_path}, got {wh_err:?}"
+            );
+        }
+
+        for bad_method in [".", "..", "%2e%2e", "%2E.", ".%2e", "a%2fb", "a%5cb"] {
+            let rpc_err = client
+                .call_rpc(bad_method, json!({}), Duration::from_secs(1))
+                .await
+                .expect_err("call_rpc must reject traversal method");
+            assert!(
+                matches!(rpc_err, UdsRpcError::Protocol(_)),
+                "expected protocol error for rpc method {bad_method}, got {rpc_err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn host_callback_token_guard_revokes_synchronously_outside_tokio_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = HostCallbackServer::start(dir.path(), Arc::new(EchoHostDispatcher))
+            .expect("start host callback");
+        let guard = server.register_process("org.lux.sync-revoke").await;
+        let token = guard.token().to_owned();
+
+        // Drop the guard on a plain OS thread without any Tokio runtime entered.
+        std::thread::spawn(move || {
+            drop(guard);
+        })
+        .join()
+        .expect("drop thread joined");
+
+        // Token must be immediately revoked with zero delay.
+        let client = reqwest::Client::builder()
+            .unix_socket(server.socket_path().to_path_buf())
+            .no_proxy()
+            .build()
+            .expect("client");
+        let resp = client
+            .post("http://localhost/v1/host/kv.get")
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("send after sync drop");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

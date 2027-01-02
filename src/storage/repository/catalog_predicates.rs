@@ -374,19 +374,31 @@ pub(in crate::storage::repository) fn content_rating_order(
     rating_system: &str,
     rating: &str,
 ) -> Option<i64> {
-    let levels: &[&str] = match rating_system {
-        "MPA" => &["G", "PG", "PG-13", "R", "NC-17"],
-        "TVPG" => &["TV-Y", "TV-G", "TV-Y7", "TV-PG", "TV-14", "TV-MA"],
-        "BBFC" => &["U", "PG", "12", "12A", "15", "18", "R18"],
+    let levels: &[(&str, i64)] = match rating_system {
+        "MPA" => &[("G", 0), ("PG", 1), ("PG-13", 2), ("R", 3), ("NC-17", 4)],
+        "TVPG" => &[
+            ("TV-Y", 0),
+            ("TV-G", 1),
+            ("TV-Y7", 2),
+            ("TV-PG", 3),
+            ("TV-14", 4),
+            ("TV-MA", 5),
+        ],
+        "BBFC" => &[
+            ("U", 0),
+            ("PG", 1),
+            ("12", 2),
+            ("12A", 2),
+            ("15", 3),
+            ("18", 4),
+            ("R18", 5),
+        ],
         _ => return None,
     };
-    if rating_system == "BBFC" && rating.eq_ignore_ascii_case("12A") {
-        return Some(2);
-    }
     levels
         .iter()
-        .position(|level| level.eq_ignore_ascii_case(rating))
-        .map(|order| order as i64)
+        .find(|(level, _)| level.eq_ignore_ascii_case(rating))
+        .map(|(_, order)| *order)
 }
 
 pub(in crate::storage::repository) fn append_content_restriction_predicate<'a>(
@@ -725,7 +737,8 @@ pub(in crate::storage) fn sql_placeholders(count: usize) -> String {
 mod tests {
     use super::{
         CATALOG_VISIBLE_PREDICATE, CatalogBind, CatalogFilterQuery, CatalogSort,
-        bind_catalog_values, catalog_filter_where_clause,
+        bind_catalog_values, catalog_filter_where_clause, content_rating_order,
+        content_rating_order_expression,
     };
     use crate::storage::test_database;
     use sqlx::Row;
@@ -990,6 +1003,74 @@ mod tests {
             "played query did not use idx_user_item_state_played: {plan:?}"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn content_rating_order_matches_sql_case_expression_for_all_systems()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        let cases: &[(&str, &[(&str, i64)])] = &[
+            (
+                "MPA",
+                &[("G", 0), ("PG", 1), ("PG-13", 2), ("R", 3), ("NC-17", 4)],
+            ),
+            (
+                "TVPG",
+                &[
+                    ("TV-Y", 0),
+                    ("TV-G", 1),
+                    ("TV-Y7", 2),
+                    ("TV-PG", 3),
+                    ("TV-14", 4),
+                    ("TV-MA", 5),
+                ],
+            ),
+            (
+                "BBFC",
+                &[
+                    ("U", 0),
+                    ("PG", 1),
+                    ("12", 2),
+                    ("12A", 2),
+                    ("15", 3),
+                    ("18", 4),
+                    ("R18", 5),
+                ],
+            ),
+        ];
+
+        for (system, ratings) in cases {
+            let expression = content_rating_order_expression(system)
+                .ok_or_else(|| format!("missing SQL expression for {system}"))?;
+            let sql = format!(
+                "SELECT {expression} FROM (SELECT ? AS certification_code) AS restriction_index"
+            );
+            for (code, expected_order) in *ratings {
+                assert_eq!(
+                    content_rating_order(system, code),
+                    Some(*expected_order),
+                    "Rust order mismatch for {system}/{code}"
+                );
+                assert_eq!(
+                    content_rating_order(system, &code.to_ascii_lowercase()),
+                    Some(*expected_order),
+                    "case-insensitive Rust order mismatch for {system}/{code}"
+                );
+                let sql_order: Option<i64> = database
+                    .query_scalar_dynamic(sqlx::AssertSqlSafe(sql.clone()))
+                    .bind(*code)
+                    .fetch_one(database.pool())
+                    .await?;
+                assert_eq!(
+                    sql_order,
+                    Some(*expected_order),
+                    "SQL CASE order mismatch for {system}/{code}"
+                );
+            }
+        }
+        assert_eq!(content_rating_order("BBFC", "UNKNOWN"), None);
+        assert_eq!(content_rating_order("UNKNOWN", "PG"), None);
         Ok(())
     }
 }

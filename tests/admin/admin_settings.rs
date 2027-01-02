@@ -290,7 +290,8 @@ async fn transcoding_settings_are_admin_only_validated_and_persisted()
     assert_eq!(initial.status(), StatusCode::OK);
     let initial = initial.json::<Value>().await?;
     let transcoding = initial["transcoding"].clone();
-    assert_eq!(transcoding["enabled"], json!(true));
+    // Zero-FFmpeg build permanently disables server-side FFmpeg transcoding.
+    assert_eq!(transcoding["enabled"], json!(false));
     assert_eq!(transcoding["hardwareEncoder"], json!("NONE"));
     assert_eq!(transcoding["remuxSessions"], json!(4));
     assert_eq!(transcoding["hardwareSessions"], json!(2));
@@ -382,12 +383,9 @@ async fn transcoding_settings_are_admin_only_validated_and_persisted()
         json!("/dev/dri/renderD128")
     );
     assert_eq!(saved["transcoding"]["hardwareDecode"], json!(false));
-    // Saving re-runs the self-test: the injected FFmpeg always fails, so the configured encoder
-    // stays reported but unavailable regardless of the host.
-    assert_eq!(
-        saved["transcodingStatus"]["encoder"],
-        json!("h264_videotoolbox")
-    );
+    // Zero-FFmpeg build disables hardware encoder probing, so transcodingStatus reports no active
+    // encoder and unavailable status regardless of the persisted hardwareEncoder value.
+    assert_eq!(saved["transcodingStatus"]["encoder"], Value::Null);
     assert_eq!(saved["transcodingStatus"]["available"], json!(false));
 
     let admin_probe = client
@@ -398,10 +396,7 @@ async fn transcoding_settings_are_admin_only_validated_and_persisted()
         .await?;
     assert_eq!(admin_probe.status(), StatusCode::OK);
     let admin_probe = admin_probe.json::<Value>().await?;
-    assert_eq!(
-        admin_probe["transcodingStatus"]["encoder"],
-        json!("h264_videotoolbox")
-    );
+    assert_eq!(admin_probe["transcodingStatus"]["encoder"], Value::Null);
     assert_eq!(admin_probe["transcodingStatus"]["available"], json!(false));
 
     // The stored row survives a fresh read, so a restart keeps the policy.

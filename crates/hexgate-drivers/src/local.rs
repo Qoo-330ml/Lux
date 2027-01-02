@@ -1,10 +1,12 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+
+const MAX_LOCAL_TREE_DEPTH: usize = 64;
 
 use async_trait::async_trait;
 use hexgate_core::{
-    normalize_cloud_path, BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver,
-    UploadOutcome, VfsFile, VfsKind,
+    BehaviorEvent, DownloadInfo, HexError, Result, SpaceInfo, StorageDriver, UploadOutcome,
+    VfsFile, VfsKind, normalize_cloud_path,
 };
 use tokio::fs;
 
@@ -137,9 +139,9 @@ impl LocalFsDriver {
         let mut queue = VecDeque::from([(src.to_path_buf(), dst.to_path_buf())]);
         while let Some((cur_src, cur_dst)) = queue.pop_front() {
             // Verify symlink safety before traversing or copying.
-            let sym_meta = fs::symlink_metadata(&cur_src)
-                .await
-                .map_err(|_| HexError::NotFound(format!("local source not found: {}", cur_src.display())))?;
+            let sym_meta = fs::symlink_metadata(&cur_src).await.map_err(|_| {
+                HexError::NotFound(format!("local source not found: {}", cur_src.display()))
+            })?;
             if sym_meta.file_type().is_symlink() {
                 let target_canon = std::fs::canonicalize(&cur_src).map_err(|e| {
                     HexError::InvalidInput(format!("cannot resolve symlink source: {e}"))
@@ -280,10 +282,55 @@ impl StorageDriver for LocalFsDriver {
     async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
         let norm = normalize_cloud_path(dir_id);
         let lp = self.resolve_local(&norm)?;
+        let canon_root = self.canonical_root();
         let mut rd = fs::read_dir(&lp).await?;
         let mut out = Vec::new();
         while let Some(entry) = rd.next_entry().await? {
-            let meta = entry.metadata().await?;
+            let entry_path = entry.path();
+            let sym_meta = match fs::symlink_metadata(&entry_path).await {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %entry_path.display(),
+                        error = %err,
+                        "skipping unreadable local directory entry"
+                    );
+                    continue;
+                }
+            };
+            let meta = if sym_meta.file_type().is_symlink() {
+                let target_canon = match fs::canonicalize(&entry_path).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %entry_path.display(),
+                            error = %err,
+                            "skipping broken symlink during local directory listing"
+                        );
+                        continue;
+                    }
+                };
+                if !target_canon.starts_with(&canon_root) {
+                    tracing::warn!(
+                        path = %entry_path.display(),
+                        "skipping symlink whose target escapes local root"
+                    );
+                    continue;
+                }
+                match fs::metadata(&target_canon).await {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %entry_path.display(),
+                            error = %err,
+                            "skipping inaccessible symlink target during local directory listing"
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                sym_meta
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = normalize_cloud_path(&format!("{norm}/{name}"));
             out.push(VfsFile {
@@ -306,17 +353,54 @@ impl StorageDriver for LocalFsDriver {
         root_path: &str,
         _file_type: Option<u8>,
     ) -> Result<Vec<VfsFile>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let start = if dir_id.is_empty() || dir_id == "0" {
             normalize_cloud_path(root_path)
         } else {
             normalize_cloud_path(dir_id)
         };
-        let mut queue = VecDeque::from([start]);
+        let mut visited_paths: HashSet<PathBuf> = HashSet::new();
+        #[cfg(unix)]
+        let mut visited_inodes: HashSet<(u64, u64)> = HashSet::new();
+        let mut queue = VecDeque::from([(start, 0usize)]);
         let mut out = Vec::new();
-        while let Some(dir) = queue.pop_front() {
+        while let Some((dir, depth)) = queue.pop_front() {
+            if depth > MAX_LOCAL_TREE_DEPTH {
+                tracing::warn!(
+                    dir = %dir,
+                    max_depth = MAX_LOCAL_TREE_DEPTH,
+                    "skipping local directory exceeding max recursion depth"
+                );
+                continue;
+            }
+            let lp = self.resolve_local(&dir)?;
+            let canon_dir = match fs::canonicalize(&lp).await {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %dir,
+                        error = %err,
+                        "skipping unresolvable directory during local flat tree scan"
+                    );
+                    continue;
+                }
+            };
+            if !visited_paths.insert(canon_dir.clone()) {
+                continue;
+            }
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&canon_dir).await
+                && !visited_inodes.insert((meta.dev(), meta.ino()))
+            {
+                continue;
+            }
             for entry in self.list_dir(&dir).await? {
                 if entry.is_dir {
-                    queue.push_back(entry.path);
+                    if depth < MAX_LOCAL_TREE_DEPTH {
+                        queue.push_back((entry.path, depth + 1));
+                    }
                 } else {
                     out.push(entry);
                 }
@@ -505,10 +589,18 @@ mod tests {
     async fn copy_files_supports_files_and_nested_dirs_and_blocks_escapes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("drive");
-        fs::create_dir_all(root.join("src_dir/nested")).await.unwrap();
-        fs::write(root.join("single.mkv"), b"hello-video").await.unwrap();
-        fs::write(root.join("src_dir/a.txt"), b"alpha").await.unwrap();
-        fs::write(root.join("src_dir/nested/b.txt"), b"beta").await.unwrap();
+        fs::create_dir_all(root.join("src_dir/nested"))
+            .await
+            .unwrap();
+        fs::write(root.join("single.mkv"), b"hello-video")
+            .await
+            .unwrap();
+        fs::write(root.join("src_dir/a.txt"), b"alpha")
+            .await
+            .unwrap();
+        fs::write(root.join("src_dir/nested/b.txt"), b"beta")
+            .await
+            .unwrap();
 
         let drv = LocalFsDriver::new("local", &root);
 
@@ -525,7 +617,9 @@ mod tests {
             b"alpha"
         );
         assert_eq!(
-            fs::read(root.join("backup/src_dir/nested/b.txt")).await.unwrap(),
+            fs::read(root.join("backup/src_dir/nested/b.txt"))
+                .await
+                .unwrap(),
             b"beta"
         );
         // Originals remain intact
@@ -533,9 +627,17 @@ mod tests {
         assert!(root.join("src_dir/nested/b.txt").exists());
 
         // Traversal, root copy, and copying directory into itself are rejected
-        assert!(drv.copy_files("/../escape", &["/single.mkv".into()]).await.is_err());
+        assert!(
+            drv.copy_files("/../escape", &["/single.mkv".into()])
+                .await
+                .is_err()
+        );
         assert!(drv.copy_files("/backup", &["/".into()]).await.is_err());
-        assert!(drv.copy_files("/src_dir/nested", &["/src_dir".into()]).await.is_err());
+        assert!(
+            drv.copy_files("/src_dir/nested", &["/src_dir".into()])
+                .await
+                .is_err()
+        );
 
         // Symlink escaping root is rejected during copy
         #[cfg(unix)]
@@ -543,7 +645,11 @@ mod tests {
             let outside = tmp.path().join("outside_secret.txt");
             fs::write(&outside, b"top-secret").await.unwrap();
             std::os::unix::fs::symlink(&outside, root.join("src_dir/leak_link")).unwrap();
-            assert!(drv.copy_files("/leak_dst", &["/src_dir".into()]).await.is_err());
+            assert!(
+                drv.copy_files("/leak_dst", &["/src_dir".into()])
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -553,8 +659,12 @@ mod tests {
         let root = tmp.path().join("drive");
         fs::create_dir_all(root.join("folder/sub")).await.unwrap();
         fs::create_dir_all(root.join("dst")).await.unwrap();
-        fs::write(root.join("film.mkv"), b"film-bytes").await.unwrap();
-        fs::write(root.join("folder/sub/ep.mkv"), b"ep-bytes").await.unwrap();
+        fs::write(root.join("film.mkv"), b"film-bytes")
+            .await
+            .unwrap();
+        fs::write(root.join("folder/sub/ep.mkv"), b"ep-bytes")
+            .await
+            .unwrap();
 
         let drv = LocalFsDriver::new("local", &root);
 
@@ -619,7 +729,9 @@ Filesystem           1K-blocks      Used Available Use% Mounted on\n\
     async fn batch_rename_renames_nested_children_before_parent_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("drive");
-        fs::create_dir_all(root.join("Show/Season 1")).await.unwrap();
+        fs::create_dir_all(root.join("Show/Season 1"))
+            .await
+            .unwrap();
         fs::write(root.join("Show/Season 1/ep01.mkv"), b"episode-1")
             .await
             .unwrap();
@@ -642,5 +754,38 @@ Filesystem           1K-blocks      Used Available Use% Mounted on\n\
                 .unwrap(),
             b"episode-1"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f32_list_dir_and_flat_tree_skip_broken_or_escaping_symlinks_and_break_cycles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drive");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("a/b")).await.unwrap();
+        fs::create_dir_all(&outside).await.unwrap();
+        fs::write(root.join("a/movie.mkv"), b"movie").await.unwrap();
+        fs::write(outside.join("secret.mkv"), b"secret")
+            .await
+            .unwrap();
+
+        // 1. Broken symlink in root
+        std::os::unix::fs::symlink(root.join("missing_target"), root.join("broken_link")).unwrap();
+        // 2. Escaping symlink pointing outside root
+        std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+        // 3. Symlink cycle: root/a/b/loop -> root/a
+        std::os::unix::fs::symlink(root.join("a"), root.join("a/b/loop")).unwrap();
+
+        let drv = LocalFsDriver::new("local", &root);
+
+        // `list_dir` succeeds without failing on broken/escaping symlinks
+        let top = drv.list_dir("/").await.unwrap();
+        let names: Vec<String> = top.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["a"]);
+
+        // `list_flat_tree` terminates despite the directory symlink cycle and skips outside files
+        let flat = drv.list_flat_tree("/", "/", None).await.unwrap();
+        let paths: Vec<String> = flat.into_iter().map(|e| e.path).collect();
+        assert_eq!(paths, vec!["/a/movie.mkv"]);
     }
 }

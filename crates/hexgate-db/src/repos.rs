@@ -8,7 +8,9 @@ use hexgate_core::{HexError, Result};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::*;
-use crate::repos_organizer::{normalize_organizer_correction_title, BINDING_GENERATION_GLOBAL_SCOPE};
+use crate::repos_organizer::{
+    BINDING_GENERATION_GLOBAL_SCOPE, normalize_organizer_correction_title,
+};
 
 /// Internal-only `user_preferences.user_key` scope reserved for server runtime state
 /// (`pt_keepalive_status`, `pt_rss_autofill_state`, `plugin_scheduler_state`, `debug_115_enabled`, etc.).
@@ -56,11 +58,7 @@ impl Store {
 
     /// Flush any attached async `LogBatcher` before querying or cleaning log tables.
     pub async fn flush_logs(&self) {
-        let flusher = self
-            .log_flusher
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let flusher = self.log_flusher.read().ok().and_then(|g| g.clone());
         if let Some(f) = flusher {
             f.flush().await;
         }
@@ -103,13 +101,12 @@ impl Store {
         if scope_key.is_empty() {
             return self.get_binding_generation_high_water().await;
         }
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
-        )
-        .bind(scope_key)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT generation FROM binding_generation_states WHERE scope_key = ?")
+                .bind(scope_key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
         match row {
             Some((g,)) => Ok(g.max(1)),
             None => self.get_binding_generation_high_water().await,
@@ -125,20 +122,18 @@ impl Store {
     ) -> Result<i64> {
         let now = now_iso();
         let mut tx = self.begin_immediate().await?;
-        let current: Option<(i64,)> = sqlx::query_as(
-            "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
-        )
-        .bind(scope_key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        let global: Option<(i64,)> = sqlx::query_as(
-            "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
-        )
-        .bind(BINDING_GENERATION_GLOBAL_SCOPE)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let current: Option<(i64,)> =
+            sqlx::query_as("SELECT generation FROM binding_generation_states WHERE scope_key = ?")
+                .bind(scope_key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let global: Option<(i64,)> =
+            sqlx::query_as("SELECT generation FROM binding_generation_states WHERE scope_key = ?")
+                .bind(BINDING_GENERATION_GLOBAL_SCOPE)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
         let next = current
             .map(|(g,)| g.max(global.map(|(gg,)| gg).unwrap_or(0)) + 1)
             .unwrap_or_else(|| global.map(|(gg,)| gg.max(1)).unwrap_or(1));
@@ -247,7 +242,10 @@ impl Store {
         .map_err(db_err)?;
         if let Some((pc,)) = file_row {
             let _ = self
-                .upsert_path_pickcodes_batch(&[(path.to_string(), pc.clone())], min_generation.max(0))
+                .upsert_path_pickcodes_batch(
+                    &[(path.to_string(), pc.clone())],
+                    min_generation.max(0),
+                )
                 .await;
             return Ok(Some(pc));
         }
@@ -255,12 +253,13 @@ impl Store {
     }
 
     pub async fn get_path_by_pickcode(&self, pick_code: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT path FROM path_pickcode WHERE pick_code = ? ORDER BY id DESC LIMIT 1")
-                .bind(pick_code)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT path FROM path_pickcode WHERE pick_code = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(pick_code)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(row.map(|(p,)| p))
     }
 
@@ -410,16 +409,17 @@ impl Store {
     }
 
     pub async fn list_strm_task_records(&self, limit: i64) -> Result<Vec<StrmTaskRecordRow>> {
-        sqlx::query_as(
-            "SELECT * FROM strm_task_records ORDER BY id DESC LIMIT ?",
-        )
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)
+        sqlx::query_as("SELECT * FROM strm_task_records ORDER BY id DESC LIMIT ?")
+            .bind(limit.clamp(1, 500))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)
     }
 
-    pub async fn get_life_event_state(&self, account_key: &str) -> Result<Option<StrmLifeEventStateRow>> {
+    pub async fn get_life_event_state(
+        &self,
+        account_key: &str,
+    ) -> Result<Option<StrmLifeEventStateRow>> {
         sqlx::query_as("SELECT * FROM strm_life_event_state WHERE account_key = ?")
             .bind(account_key)
             .fetch_optional(&self.pool)
@@ -622,11 +622,7 @@ impl Store {
     }
 
     /// Returns `true` if the event has already been marked processed for `account_key`.
-    pub async fn is_life_event_processed(
-        &self,
-        account_key: &str,
-        event_id: &str,
-    ) -> Result<bool> {
+    pub async fn is_life_event_processed(&self, account_key: &str, event_id: &str) -> Result<bool> {
         let exists: Option<(i64,)> = sqlx::query_as(
             "SELECT 1 FROM strm_life_event_processed WHERE account_key = ? AND event_id = ? LIMIT 1",
         )
@@ -723,7 +719,10 @@ impl Store {
         Ok(())
     }
 
-    pub async fn get_strm_baseline(&self, task_key: &str) -> Result<Option<StrmIncrementalBaselineRow>> {
+    pub async fn get_strm_baseline(
+        &self,
+        task_key: &str,
+    ) -> Result<Option<StrmIncrementalBaselineRow>> {
         sqlx::query_as("SELECT * FROM strm_incremental_baselines WHERE task_key = ?")
             .bind(task_key)
             .fetch_optional(&self.pool)
@@ -820,11 +819,7 @@ impl Store {
 
     pub async fn list_due_pending_deletions(&self, limit: i64) -> Result<Vec<PendingDeletionRow>> {
         let now = now_iso();
-        let effective_limit = if limit <= 0 {
-            500
-        } else {
-            limit.min(10_000)
-        };
+        let effective_limit = if limit <= 0 { 500 } else { limit.min(10_000) };
         sqlx::query_as(
             r#"SELECT * FROM pending_deletions
                WHERE status = 'pending'
@@ -1387,8 +1382,8 @@ impl Store {
     ) -> Result<bool> {
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
-        let expires_at = (ttl_secs > 0)
-            .then(|| (now_dt + chrono::Duration::seconds(ttl_secs)).to_rfc3339());
+        let expires_at =
+            (ttl_secs > 0).then(|| (now_dt + chrono::Duration::seconds(ttl_secs)).to_rfc3339());
         let episode_i64 = i64::from(episode);
         crate::with_busy_retry(|| {
             let now = now.clone();
@@ -1527,7 +1522,12 @@ impl Store {
             .map_err(db_err)
     }
 
-    pub async fn record_playback_daily_stat(&self, date: &str, dedupe_key: &str, ttl_iso: &str) -> Result<bool> {
+    pub async fn record_playback_daily_stat(
+        &self,
+        date: &str,
+        dedupe_key: &str,
+        ttl_iso: &str,
+    ) -> Result<bool> {
         let now = now_iso();
         let mut tx = self.begin_immediate().await?;
         sqlx::query("DELETE FROM playback_stat_dedupes WHERE datetime(expires_at) <= datetime(?)")
@@ -1707,7 +1707,10 @@ impl Store {
         Ok(())
     }
 
-    pub async fn list_system_logs(&self, limit: i64) -> Result<Vec<(i64, String, String, String, String)>> {
+    pub async fn list_system_logs(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(i64, String, String, String, String)>> {
         self.flush_logs().await;
         sqlx::query_as(
             "SELECT id, level, category, message, created_at FROM system_logs WHERE category <> 'playback_route' ORDER BY created_at DESC, id DESC LIMIT ?",
@@ -2554,9 +2557,7 @@ impl Store {
         if key.is_empty() {
             return Ok(None);
         }
-        let row = self
-            .get_user_preference(INTERNAL_STATE_SCOPE, key)
-            .await?;
+        let row = self.get_user_preference(INTERNAL_STATE_SCOPE, key).await?;
         Ok(row.map(|r| r.value_json))
     }
 
@@ -2767,10 +2768,12 @@ mod tests {
             (other_acct, "ev-other"),
             (other_task, "ev-other-t"),
         ] {
-            assert!(store
-                .mark_life_event_processed(k, ev, "add", "fid", "f.mkv")
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .mark_life_event_processed(k, ev, "add", "fid", "f.mkv")
+                    .await
+                    .unwrap()
+            );
         }
 
         // 1. Single-key helper clears only the targeted task key.
@@ -2779,20 +2782,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cleared, 1);
-        let remaining_t2: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key = ?",
-        )
-        .bind(&acct_task_2)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+        let remaining_t2: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM strm_life_event_processed WHERE account_key = ?")
+                .bind(&acct_task_2)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
         assert_eq!(remaining_t2.0, 0);
 
         // Re-insert task 2 to test full account reset via `reset_life_event_state`.
-        assert!(store
-            .mark_life_event_processed(&acct_task_2, "ev-t2", "add", "fid", "f.mkv")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .mark_life_event_processed(&acct_task_2, "ev-t2", "add", "fid", "f.mkv")
+                .await
+                .unwrap()
+        );
 
         store.reset_life_event_state(acct).await.unwrap();
 
@@ -2826,14 +2830,18 @@ mod tests {
         );
 
         // 2. Re-populate and verify `reset_cursor_for_generation` also clears both account & task keys.
-        assert!(store
-            .mark_life_event_processed(acct, "ev-root-2", "add", "fid", "f.mkv")
-            .await
-            .unwrap());
-        assert!(store
-            .mark_life_event_processed(&acct_task_1, "ev-t1-2", "add", "fid", "f.mkv")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .mark_life_event_processed(acct, "ev-root-2", "add", "fid", "f.mkv")
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .mark_life_event_processed(&acct_task_1, "ev-t1-2", "add", "fid", "f.mkv")
+                .await
+                .unwrap()
+        );
 
         store.reset_cursor_for_generation(acct, 3).await.unwrap();
 
@@ -2871,30 +2879,40 @@ mod tests {
         let store = db.store();
 
         // Claim episodes 1 and 2 with wanted_item_id populated and attempt_id initially None.
-        assert!(store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), None, 3600)
-            .await
-            .unwrap());
-        assert!(store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 2, 10, Some(102), None, 3600)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), None, 3600)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 2, 10, Some(102), None, 3600)
+                .await
+                .unwrap()
+        );
         // Duplicate claim on episode 1 must be rejected.
-        assert!(!store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), None, 3600)
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), None, 3600)
+                .await
+                .unwrap()
+        );
 
         // Claim episode 3 for a different subscription with the same wanted_id (defensive check)
         // and episode 4 for sub 10 that won't be bound to attempt 9001.
-        assert!(store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
-            .await
-            .unwrap());
-        assert!(store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 4, 10, Some(104), None, 3600)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 4, 10, Some(104), None, 3600)
+                .await
+                .unwrap()
+        );
 
         // Bind attempt 9001 to wanted_ids [101, 102] for subscription 10 only.
         let bound = store
@@ -2904,17 +2922,16 @@ mod tests {
         assert_eq!(bound, 2);
 
         // Verify attempt_id=9001 releases episodes 1 and 2 cleanly.
-        let released_by_attempt = store
-            .release_episode_claims_by_attempt(9001)
-            .await
-            .unwrap();
+        let released_by_attempt = store.release_episode_claims_by_attempt(9001).await.unwrap();
         assert_eq!(released_by_attempt, 2);
 
         // Episode 1 can now be re-claimed cleanly.
-        assert!(store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), Some(9002), 3600)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 1, 10, Some(101), Some(9002), 3600)
+                .await
+                .unwrap()
+        );
 
         // Release by wanted_item_ids [104] deletes episode 4 without affecting others.
         let released_by_wanted = store
@@ -2924,10 +2941,12 @@ mod tests {
         assert_eq!(released_by_wanted, 1);
 
         // Sub 20's claim on episode 3 was untouched by sub 10's attempt bind/release.
-        assert!(!store
-            .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -2960,7 +2979,11 @@ mod tests {
             .unwrap();
 
         let states = store.list_life_event_states().await.unwrap();
-        assert_eq!(states.len(), 1, "virtual scopes must not create phantom state rows");
+        assert_eq!(
+            states.len(),
+            1,
+            "virtual scopes must not create phantom state rows"
+        );
         assert_eq!(states[0].account_key, "uid:12345");
         assert_eq!(states[0].binding_generation, 2);
         assert!(states[0].cursor.is_empty());

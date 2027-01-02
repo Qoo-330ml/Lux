@@ -18,30 +18,28 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::identity::{
-    match_candidate_to_pending_units, match_prepared_identity, parse_candidate,
-    prepare_media_identity, CandidateIdentityInput, IdentityTwin, MediaIdentity,
+    CandidateIdentityInput, IdentityTwin, MediaIdentity, match_candidate_to_pending_units,
+    match_prepared_identity, parse_candidate, prepare_media_identity,
 };
 use crate::orchestrator::{
-    classify_resource_link, effective_delivery_order, episode_claim_scope_key,
-    is_locked_dian115_reference, load_wanted_selection_state, normalize_storage_provider,
-    route_candidate_input, save_wanted_selection_state, DeliveryCapabilities, DeliveryRoute,
-    ResourceLinkKind,
+    DeliveryCapabilities, DeliveryRoute, ResourceLinkKind, classify_resource_link,
+    effective_delivery_order, episode_claim_scope_key, is_locked_dian115_reference,
+    load_wanted_selection_state, normalize_storage_provider, route_candidate_input,
+    save_wanted_selection_state,
 };
 use crate::ruleset::{
-    evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
-    rule_upgrade_cutoff_reached, snapshot_from_parsed, QualitySnapshot,
+    QualitySnapshot, evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
+    rule_upgrade_cutoff_reached, snapshot_from_parsed,
 };
-use crate::schedules::{sync_schedule_obligations, DEFAULT_MOVIE_GRACE_DAYS};
-use crate::scorer::{score_candidate, CandidateInput, QualityPreference, ScoredCandidate};
-use crate::shares::{
-    extract_115_share_code, has_active_part_followup_window, wanted_unit_keys,
-};
+use crate::schedules::{DEFAULT_MOVIE_GRACE_DAYS, sync_schedule_obligations};
+use crate::scorer::{CandidateInput, QualityPreference, ScoredCandidate, score_candidate};
+use crate::shares::{extract_115_share_code, has_active_part_followup_window, wanted_unit_keys};
 use crate::smart::{
-    estimate_import_lead_time, evaluate_smart_wait_decision, is_smart_upgrade, load_smart_memory,
-    quality_vector, season_locked_series_key, series_key, smart_eligible, watchable, ReleaseFact,
-    SmartPolicy, SmartWaitAction, WantedSelectionState,
+    ReleaseFact, SmartPolicy, SmartWaitAction, WantedSelectionState, estimate_import_lead_time,
+    evaluate_smart_wait_decision, is_smart_upgrade, load_smart_memory, quality_vector,
+    season_locked_series_key, series_key, smart_eligible, watchable,
 };
-use crate::upgrade::{build_wash_target_info, evaluate_upgrade, WashTargetInfo};
+use crate::upgrade::{WashTargetInfo, build_wash_target_info, evaluate_upgrade};
 
 pub const MAX_EPISODE_FLOOR: i64 = 2000;
 const SUB_META_USER_KEY: &str = "__subscription_meta__";
@@ -77,10 +75,7 @@ pub fn prioritize_subscriptions_by_watch_activity(
         } else {
             1_u8
         };
-        let recency_key = act
-            .last_played_at
-            .map(|ts| -ts)
-            .unwrap_or(i64::MAX);
+        let recency_key = act.last_played_at.map(|ts| -ts).unwrap_or(i64::MAX);
         (tier, recency_key)
     });
 }
@@ -362,11 +357,7 @@ pub trait EmbyLibraryLookup: Send + Sync {
     async fn movie_in_emby_library(&self, tmdb_id: i64) -> Result<bool>;
 
     /// Locate a movie in Emby by TMDB ID and/or IMDb ID, returning `Some(path)` if owned.
-    async fn find_movie_in_emby(
-        &self,
-        tmdb_id: i64,
-        _imdb_id: &str,
-    ) -> Result<Option<String>> {
+    async fn find_movie_in_emby(&self, tmdb_id: i64, _imdb_id: &str) -> Result<Option<String>> {
         if self.movie_in_emby_library(tmdb_id).await? {
             Ok(Some(String::new()))
         } else {
@@ -459,11 +450,7 @@ impl EmbyLibraryLookup for StoreEmbyShadowLookup {
         Ok(self.find_movie_in_emby(tmdb_id, "").await?.is_some())
     }
 
-    async fn find_movie_in_emby(
-        &self,
-        tmdb_id: i64,
-        imdb_id: &str,
-    ) -> Result<Option<String>> {
+    async fn find_movie_in_emby(&self, tmdb_id: i64, imdb_id: &str) -> Result<Option<String>> {
         if tmdb_id > 0 {
             let rows = self
                 .store
@@ -826,7 +813,10 @@ impl SubscriptionEngine {
     pub async fn load_gap_meta(&self, subscription_id: i64) -> Result<SubscriptionGapMeta> {
         let Some(row) = self
             .store
-            .get_user_preference(SUB_META_USER_KEY, &format!("sub:{subscription_id}:gap_meta"))
+            .get_user_preference(
+                SUB_META_USER_KEY,
+                &format!("sub:{subscription_id}:gap_meta"),
+            )
             .await?
         else {
             return Ok(SubscriptionGapMeta::default());
@@ -958,7 +948,10 @@ impl SubscriptionEngine {
     pub async fn delete_subscription(&self, subscription_id: i64) -> Result<u64> {
         let _ = self
             .store
-            .delete_user_preference(SUB_META_USER_KEY, &format!("sub:{subscription_id}:gap_meta"))
+            .delete_user_preference(
+                SUB_META_USER_KEY,
+                &format!("sub:{subscription_id}:gap_meta"),
+            )
             .await;
         let _ = self
             .store
@@ -1591,7 +1584,8 @@ impl SubscriptionEngine {
             if media.kind.eq_ignore_ascii_case("movie") {
                 map.entry((0, 0)).or_insert(path);
             } else if r.record.season >= 0 && r.record.episode > 0 {
-                map.entry((r.record.season, r.record.episode)).or_insert(path);
+                map.entry((r.record.season, r.record.episode))
+                    .or_insert(path);
             }
         }
         Ok(map)
@@ -1669,7 +1663,11 @@ impl SubscriptionEngine {
                     let msg = format!(
                         "加载绑定规则组 #{rs_id} 失败或已被删除，已中止派发以防降级为无规则派发"
                     );
-                    warn!(subscription_id, rule_set_id = rs_id, "plan_dispatch fail-closed: {msg}");
+                    warn!(
+                        subscription_id,
+                        rule_set_id = rs_id,
+                        "plan_dispatch fail-closed: {msg}"
+                    );
                     report.warnings.push(msg);
                     return Ok(report);
                 }
@@ -1684,11 +1682,7 @@ impl SubscriptionEngine {
             if let Ok(Some(st)) = load_wanted_selection_state(&self.store, w.id).await
                 && !st.locked_series_key.trim().is_empty()
             {
-                locked_keys.push((
-                    w.season_number,
-                    w.episode_number,
-                    st.locked_series_key,
-                ));
+                locked_keys.push((w.season_number, w.episode_number, st.locked_series_key));
             }
         }
         let pending_wanted: Vec<SubscriptionWantedItemRow> = all_wanted
@@ -1843,9 +1837,10 @@ impl SubscriptionEngine {
 
         let _ = tmdb_id;
         for gap in &gaps {
-            let matched = validated
-                .iter()
-                .find(|v| v.matched_coords.contains(&(gap.season_number, gap.episode_number)));
+            let matched = validated.iter().find(|v| {
+                v.matched_coords
+                    .contains(&(gap.season_number, gap.episode_number))
+            });
             let Some(best) = matched else {
                 continue;
             };
@@ -1925,7 +1920,8 @@ impl SubscriptionEngine {
         let is_rule_mode = sub.selection_mode.trim().eq_ignore_ascii_case("rule");
         let bound_rule_set = if is_rule_mode {
             let Some(rs_id) = sub.rule_set_id.filter(|&id| id > 0) else {
-                let msg = "订阅已设为规则模式但未绑定规则组，已中止评估与派发以防绕过规则护栏".to_owned();
+                let msg =
+                    "订阅已设为规则模式但未绑定规则组，已中止评估与派发以防绕过规则护栏".to_owned();
                 warn!(subscription_id, "evaluate_candidates fail-closed: {msg}");
                 return Ok(CandidateEvalReport {
                     subscription_id,
@@ -1940,7 +1936,11 @@ impl SubscriptionEngine {
                     let msg = format!(
                         "加载绑定规则组 #{rs_id} 失败或已被删除，已中止评估与派发以防降级为智能模式"
                     );
-                    warn!(subscription_id, rule_set_id = rs_id, "evaluate_candidates fail-closed: {msg}");
+                    warn!(
+                        subscription_id,
+                        rule_set_id = rs_id,
+                        "evaluate_candidates fail-closed: {msg}"
+                    );
                     return Ok(CandidateEvalReport {
                         subscription_id,
                         selection_mode: sub.selection_mode,
@@ -2021,9 +2021,7 @@ impl SubscriptionEngine {
                     w.in_scope
                         && w.status == "fulfilled"
                         && !w.current_file_path.trim().is_empty()
-                        && !prev_states
-                            .get(&w.id)
-                            .is_some_and(|s| s.upgrade_pending)
+                        && !prev_states.get(&w.id).is_some_and(|s| s.upgrade_pending)
                 })
                 .cloned()
                 .collect()
@@ -2134,8 +2132,7 @@ impl SubscriptionEngine {
                 continue;
             }
             let base_rank_score = if let Some(ref rs) = bound_rule_set {
-                let verdict =
-                    evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
+                let verdict = evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
                 if !verdict.accepted {
                     continue;
                 }
@@ -2271,12 +2268,9 @@ impl SubscriptionEngine {
                         }
                         w.status = "waiting".into();
                         let _ = self.store.upsert_wanted_item(&w).await;
-                        let _ = save_wanted_selection_state(
-                            &self.store,
-                            w.id,
-                            decision.state.as_ref(),
-                        )
-                        .await;
+                        let _ =
+                            save_wanted_selection_state(&self.store, w.id, decision.state.as_ref())
+                                .await;
                         report.waiting_count += 1;
                         let reason = decision
                             .state
@@ -2295,15 +2289,13 @@ impl SubscriptionEngine {
                             action: UnitEvalAction::Waiting,
                             selected_candidate: best_watchable.map(|e| e.scored.clone()),
                             fallback_candidates: fallbacks,
-                            target_quality: best_watchable
-                                .map(|e| snapshot_from_parsed(&e.parsed)),
+                            target_quality: best_watchable.map(|e| snapshot_from_parsed(&e.parsed)),
                             locked_series_key: best_watchable
                                 .map(|e| series_key(&e.parsed))
                                 .unwrap_or_default(),
                             smart_state: decision.state,
                             wash_target: None,
-                            delivery_route: best_watchable
-                                .and_then(|e| e.delivery_route.clone()),
+                            delivery_route: best_watchable.and_then(|e| e.delivery_route.clone()),
                             reason,
                         });
                     }
@@ -2316,12 +2308,9 @@ impl SubscriptionEngine {
                         }
                         w.status = "awaiting_subtitles".into();
                         let _ = self.store.upsert_wanted_item(&w).await;
-                        let _ = save_wanted_selection_state(
-                            &self.store,
-                            w.id,
-                            decision.state.as_ref(),
-                        )
-                        .await;
+                        let _ =
+                            save_wanted_selection_state(&self.store, w.id, decision.state.as_ref())
+                                .await;
                         report.awaiting_subtitles_count += 1;
                         let reason = decision
                             .state
@@ -2388,11 +2377,8 @@ impl SubscriptionEngine {
                 // `watchable_languages` override RuleSet ranking.
                 let (best, fallbacks) = if bound_rule_set.is_some() {
                     let best = matching[0];
-                    let fallbacks: Vec<ScoredCandidate> = matching
-                        .iter()
-                        .skip(1)
-                        .map(|e| e.scored.clone())
-                        .collect();
+                    let fallbacks: Vec<ScoredCandidate> =
+                        matching.iter().skip(1).map(|e| e.scored.clone()).collect();
                     (best, fallbacks)
                 } else {
                     let best = best_watchable.unwrap_or(matching[0]);
@@ -2405,11 +2391,7 @@ impl SubscriptionEngine {
                             .map(|e| e.scored.clone())
                             .collect()
                     } else {
-                        matching
-                            .iter()
-                            .skip(1)
-                            .map(|e| e.scored.clone())
-                            .collect()
+                        matching.iter().skip(1).map(|e| e.scored.clone()).collect()
                     };
                     (best, fallbacks)
                 };
@@ -2809,12 +2791,22 @@ mod tests {
         // Pause / resume lifecycle
         engine.pause_subscription(sub_id).await.unwrap();
         assert_eq!(
-            db.store().get_subscription(sub_id).await.unwrap().unwrap().status,
+            db.store()
+                .get_subscription(sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "paused"
         );
         engine.resume_subscription(sub_id).await.unwrap();
         assert_eq!(
-            db.store().get_subscription(sub_id).await.unwrap().unwrap().status,
+            db.store()
+                .get_subscription(sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "active"
         );
 
@@ -2923,7 +2915,12 @@ mod tests {
             },
         ];
         let r_bad = engine
-            .plan_dispatch(sub_id, 693134, &bad_candidates, &QualityPreference::default())
+            .plan_dispatch(
+                sub_id,
+                693134,
+                &bad_candidates,
+                &QualityPreference::default(),
+            )
             .await
             .unwrap();
         assert!(r_bad.claimed_episodes.is_empty());
@@ -2942,7 +2939,12 @@ mod tests {
             ..Default::default()
         }];
         let r_good = engine
-            .plan_dispatch(sub_id, 693134, &good_candidate, &QualityPreference::default())
+            .plan_dispatch(
+                sub_id,
+                693134,
+                &good_candidate,
+                &QualityPreference::default(),
+            )
             .await
             .unwrap();
         assert_eq!(r_good.claimed_episodes, vec![(0, 0)]);
@@ -2971,10 +2973,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let sub_id = engine
-            .subscribe_media(&tv, &[(1, 3)], "115")
-            .await
-            .unwrap();
+        let sub_id = engine.subscribe_media(&tv, &[(1, 3)], "115").await.unwrap();
 
         // Ep1 & Ep2 in Emby shadow; Ep3 in organizer_records with status="succeeded"
         store
@@ -3043,7 +3042,12 @@ mod tests {
         let expanded = engine.apply_episode_floor(sub_id, 1, 5).await.unwrap();
         assert_eq!(expanded, 2);
         assert_eq!(
-            store.get_subscription(sub_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription(sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "active"
         );
         assert_eq!(engine.compute_gaps(sub_id).await.unwrap().len(), 2);
@@ -3080,7 +3084,12 @@ mod tests {
         assert_eq!(paused_rep.new_status, "paused");
         let _ = engine.apply_episode_floor(sub_id, 1, 6).await.unwrap();
         assert_eq!(
-            store.get_subscription(sub_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription(sub_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "paused"
         );
     }
@@ -3161,8 +3170,9 @@ mod tests {
             .upsert_remote_file(&hexgate_db::RemoteFileCacheRow {
                 driver_name: "115-main".into(),
                 parent_path: "/Media/TV/Severance (2022)/Season 2".into(),
-                path: "/Media/TV/Severance (2022)/Season 2/Severance - S02E02 - 1080p.WEB-DL.中字.mkv"
-                    .into(),
+                path:
+                    "/Media/TV/Severance (2022)/Season 2/Severance - S02E02 - 1080p.WEB-DL.中字.mkv"
+                        .into(),
                 file_id: "fid-old-1080p".into(),
                 parent_id: "dir-sev-s2".into(),
                 name: "Severance - S02E02 - 1080p.WEB-DL.中字.mkv".into(),
@@ -3198,7 +3208,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rep_raw.awaiting_subtitles_count, 1);
-        assert_eq!(rep_raw.decisions[0].action, UnitEvalAction::AwaitingSubtitles);
+        assert_eq!(
+            rep_raw.decisions[0].action,
+            UnitEvalAction::AwaitingSubtitles
+        );
 
         // 2b. Watchable 1080p candidate for Ep1 (below 2160p target, aired today) -> Waiting!
         let sub_1080p_cand = vec![CandidateInput {
@@ -3292,8 +3305,8 @@ mod tests {
                 air_date: "2024-03-01".into(),
                 status: "fulfilled".into(),
                 search_attempts: 1,
-                current_file_path: "/Movies/Dune Part Two (2024)/Dune.Part.Two.2024.1080p.WEB-DL.中字.mkv"
-                    .into(),
+                current_file_path:
+                    "/Movies/Dune Part Two (2024)/Dune.Part.Two.2024.1080p.WEB-DL.中字.mkv".into(),
                 current_storage_id: "115-main".into(),
                 active_info_hash: String::new(),
                 emby_synced: true,
@@ -3389,7 +3402,10 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let m_sub_tmdb = engine.subscribe_media(&movie_tmdb, &[], "115").await.unwrap();
+        let m_sub_tmdb = engine
+            .subscribe_media(&movie_tmdb, &[], "115")
+            .await
+            .unwrap();
         let m_rep_tmdb = engine
             .reconcile_subscription_with_shadow(m_sub_tmdb)
             .await
@@ -3414,14 +3430,21 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let m_sub_imdb = engine.subscribe_media(&movie_imdb, &[], "115").await.unwrap();
-        let m_rep_imdb = engine.reconcile_subscription(m_sub_imdb, None).await.unwrap();
+        let m_sub_imdb = engine
+            .subscribe_media(&movie_imdb, &[], "115")
+            .await
+            .unwrap();
+        let m_rep_imdb = engine
+            .reconcile_subscription(m_sub_imdb, None)
+            .await
+            .unwrap();
         assert_eq!(m_rep_imdb.emby_fulfilled, 1);
         assert_eq!(m_rep_imdb.new_status, "completed");
     }
 
     #[tokio::test]
-    async fn engine_handles_named_115_accounts_blocks_other_https_and_honors_custom_delivery_order() {
+    async fn engine_handles_named_115_accounts_blocks_other_https_and_honors_custom_delivery_order()
+    {
         let db = Database::open_in_memory().await.unwrap();
         let engine = SubscriptionEngine::new(db.store().clone());
 
@@ -4033,7 +4056,12 @@ mod tests {
         );
 
         let plan = engine
-            .plan_dispatch(movie_sub_id, 27205, &movie_cands, &QualityPreference::default())
+            .plan_dispatch(
+                movie_sub_id,
+                27205,
+                &movie_cands,
+                &QualityPreference::default(),
+            )
             .await
             .unwrap();
         assert_eq!(plan.best_candidates.len(), 1);
@@ -4076,7 +4104,11 @@ mod tests {
             .await
             .unwrap();
         let wanted = store.list_wanted_items(tv_sub_id).await.unwrap();
-        let mut ep1 = wanted.iter().find(|w| w.episode_number == 1).unwrap().clone();
+        let mut ep1 = wanted
+            .iter()
+            .find(|w| w.episode_number == 1)
+            .unwrap()
+            .clone();
         ep1.status = "fulfilled".into();
         ep1.current_file_path = "/TV/Severance/Season 1/Severance.S01E01.mkv".into();
         store.upsert_wanted_item(&ep1).await.unwrap();
@@ -4520,7 +4552,7 @@ mod tests {
 
     #[tokio::test]
     async fn exposes_earliest_wait_until_and_plan_dispatch_handles_awaiting_subtitles_and_id_conflict()
-    {
+     {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store().clone();
         let engine = SubscriptionEngine::new(store.clone());
@@ -4627,7 +4659,12 @@ mod tests {
             },
         ];
         let plan = engine
-            .plan_dispatch(sub_id, 95396, &conflict_and_good, &QualityPreference::default())
+            .plan_dispatch(
+                sub_id,
+                95396,
+                &conflict_and_good,
+                &QualityPreference::default(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -4875,7 +4912,11 @@ mod tests {
             updated_at: String::new(),
         };
         let mut subs = vec![mk_sub(1, 101), mk_sub(2, 102), mk_sub(3, 103)];
-        let tmdb_map = HashMap::from([(101_i64, 1001_i64), (102_i64, 1002_i64), (103_i64, 1003_i64)]);
+        let tmdb_map = HashMap::from([
+            (101_i64, 1001_i64),
+            (102_i64, 1002_i64),
+            (103_i64, 1003_i64),
+        ]);
         let activity = HashMap::from([
             (
                 1001_i64,
@@ -4905,7 +4946,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bug4_cross_source_blacklist_blocks_same_info_hash_and_share_code_across_fingerprints() {
+    async fn bug4_cross_source_blacklist_blocks_same_info_hash_and_share_code_across_fingerprints()
+    {
         use hexgate_db::SubscriptionAttemptRow;
 
         let db = Database::open_in_memory().await.unwrap();

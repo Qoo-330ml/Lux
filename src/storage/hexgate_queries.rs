@@ -433,10 +433,10 @@ impl Database {
         cutoff_unix: i64,
     ) -> Result<StoredLuxLibraryStats, StorageError> {
         self.query_as::<StoredLuxLibraryStats>(
-            "SELECT COALESCE(SUM(CASE WHEN mi.item_type = 'MOVIE' THEN 1 ELSE 0 END), 0) AS movies,
-                    COALESCE(SUM(CASE WHEN mi.item_type = 'SERIES' THEN 1 ELSE 0 END), 0) AS series,
-                    COALESCE(SUM(CASE WHEN mi.item_type = 'EPISODE' THEN 1 ELSE 0 END), 0) AS episodes,
-                    COALESCE(SUM(CASE WHEN mi.item_type IN ('MOVIE', 'EPISODE') AND mi.created_at >= ? THEN 1 ELSE 0 END), 0) AS added_last_7_days
+            "SELECT CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'MOVIE' THEN 1 ELSE 0 END), 0) AS BIGINT) AS movies,
+                    CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'SERIES' THEN 1 ELSE 0 END), 0) AS BIGINT) AS series,
+                    CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'EPISODE' THEN 1 ELSE 0 END), 0) AS BIGINT) AS episodes,
+                    CAST(COALESCE(SUM(CASE WHEN mi.item_type IN ('MOVIE', 'EPISODE') AND mi.added_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT) AS added_last_7_days
              FROM media_items mi
              JOIN libraries l ON l.id = mi.library_id
              WHERE mi.removed_at IS NULL
@@ -448,12 +448,14 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    /// Counts active (non-disabled) Lux users for dashboard stats.
+    /// Counts active (non-disabled, non-deleted) Lux users for dashboard stats.
     pub(crate) async fn count_active_users_for_hexgate(&self) -> Result<i64, StorageError> {
-        self.query_scalar::<i64>("SELECT COUNT(*) FROM users WHERE is_disabled = 0")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(self.sqlx_err())
+        self.query_scalar::<i64>(
+            "SELECT COUNT(*) FROM users WHERE is_disabled = 0 AND deleted_at IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
     }
 
     /// Finds the next episode in the same series (ordered by `(season_number, episode_number)`)
@@ -1220,5 +1222,67 @@ mod tests {
             .expect("provider_ids_json");
         assert!(provider_ids.contains("27205"));
         assert!(provider_ids.contains("tt1375666"));
+    }
+
+    #[tokio::test]
+    async fn load_lux_library_stats_uses_added_at_and_active_user_count_excludes_deleted() {
+        let (_dir, db) = crate::storage::test_database().await.expect("test db");
+        let library_id = Uuid::now_v7().to_string();
+        db.query(
+            "INSERT INTO libraries (id, name, kind, is_enabled) VALUES (?, 'Movies', 'MOVIE', 1)",
+        )
+        .bind(&library_id)
+        .execute(&db.pool)
+        .await
+        .expect("insert library");
+
+        db.query(
+            "INSERT INTO media_items (id, library_id, item_type, title, sort_title, identification_status, added_at)
+             VALUES
+                ('m-old', ?, 'MOVIE', 'Old', 'old', 'LOCAL_CONFIRMED', 1000),
+                ('m-new', ?, 'MOVIE', 'New', 'new', 'LOCAL_CONFIRMED', 5000),
+                ('s-new', ?, 'SERIES', 'Show', 'show', 'LOCAL_CONFIRMED', 5000),
+                ('e-new', ?, 'EPISODE', 'Ep 1', 'ep 1', 'LOCAL_CONFIRMED', 5000)",
+        )
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .bind(&library_id)
+        .execute(&db.pool)
+        .await
+        .expect("insert media items");
+
+        let stats = db
+            .load_lux_library_stats(4000)
+            .await
+            .expect("load_lux_library_stats");
+        assert_eq!(stats.movies, 2);
+        assert_eq!(stats.series, 1);
+        assert_eq!(stats.episodes, 1);
+        assert_eq!(stats.added_last_7_days, 2);
+
+        db.insert_user("u-active", "u-active", "Active", "hash", false, true)
+            .await
+            .expect("insert active user");
+        db.insert_user("u-disabled", "u-disabled", "Disabled", "hash", false, true)
+            .await
+            .expect("insert disabled user");
+        db.insert_user("u-deleted", "u-deleted", "Deleted", "hash", false, true)
+            .await
+            .expect("insert deleted user");
+        db.query("UPDATE users SET is_disabled = 1 WHERE id = 'u-disabled'")
+            .execute(&db.pool)
+            .await
+            .expect("disable user");
+        db.query("UPDATE users SET deleted_at = 5000 WHERE id = 'u-deleted'")
+            .execute(&db.pool)
+            .await
+            .expect("soft-delete user");
+
+        let active_users = db
+            .count_active_users_for_hexgate()
+            .await
+            .expect("count active users");
+        assert_eq!(active_users, 1);
     }
 }

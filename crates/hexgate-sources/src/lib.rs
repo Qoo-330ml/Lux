@@ -318,8 +318,8 @@ pub(crate) fn configure_http_client(
     user_agent: Option<&str>,
     cookie_store: bool,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs.max(5)));
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs.max(5)));
     if cookie_store {
         builder = builder.cookie_store(true);
     }
@@ -339,9 +339,8 @@ pub(crate) fn configure_http_client(
                     builder = builder.no_proxy();
                 }
                 _ => {
-                    let proxy = reqwest::Proxy::all(p).map_err(|e| {
-                        HexError::InvalidInput(format!("无效代理地址 {p:?}: {e}"))
-                    })?;
+                    let proxy = reqwest::Proxy::all(p)
+                        .map_err(|e| HexError::InvalidInput(format!("无效代理地址 {p:?}: {e}")))?;
                     builder = builder.proxy(proxy);
                 }
             }
@@ -354,51 +353,52 @@ pub(crate) fn configure_http_client(
 
 pub use anime::{AnimeRssConfig, AnimeRssSource, AnimeSite};
 pub use bencode::{
-    build_probe_file_payload, build_probe_torrent, decode_bencode, encode_bencode,
-    extract_magnet_info_hash, normalize_info_hash, parse_torrent_metadata, BencodeValue,
-    ProbeTorrentFile, TorrentFileInfo, TorrentMetadata,
+    BencodeValue, ProbeTorrentFile, TorrentFileInfo, TorrentMetadata, build_probe_file_payload,
+    build_probe_torrent, decode_bencode, encode_bencode, extract_magnet_info_hash,
+    normalize_info_hash, parse_torrent_metadata,
 };
 pub use dian115::{
-    dian115_scheduled_actions, Dian115Config, Dian115ScheduledActionSpec, Dian115Source,
-    DIAN115_DAILY_SIGNIN_CRON,
+    DIAN115_DAILY_SIGNIN_CRON, Dian115Config, Dian115ScheduledActionSpec, Dian115Source,
+    dian115_scheduled_actions,
 };
 pub use downloaders::{
-    detect_path_mapping, AddTorrentOptions, DownloaderClient, DownloaderFile, DownloaderLimits,
-    DownloaderPathCandidate, DownloaderPathDetectResult, DownloaderPeer, DownloaderQueueAction,
+    AddTorrentOptions, DownloaderClient, DownloaderFile, DownloaderLimits, DownloaderPathCandidate,
+    DownloaderPathDetectResult, DownloaderPeer, DownloaderQueueAction,
     DownloaderReplaceTrackerResult, DownloaderShareLimits, DownloaderStatus, DownloaderTask,
     DownloaderTaskLimits, DownloaderTaskOptions, DownloaderTracker, PathDetectOptions,
     QBittorrentClient, QbittorrentClient, TagUpdateMode, TrackerAction, TransmissionClient,
+    detect_path_mapping,
 };
 pub use pansou::{PanSouConfig, PanSouSource};
 pub use pt::{
-    fetch_pt_rss_feed, is_api_key_auth_type, is_api_key_pt_config, parse_pt_rss_xml,
     CustomPtAdapterDef, PtCheckinResult, PtKeepaliveEngine, PtKeepaliveResult, PtRssDiscoverResult,
     PtRssFeedItem, PtSiteKeepaliveSnapshot, PtSource, PtSourceConfig, PtTorznabSource,
+    fetch_pt_rss_feed, is_api_key_auth_type, is_api_key_pt_config, parse_pt_rss_xml,
 };
 pub use ptadapter::{
-    AdapterCredentials, AdapterDownloadResult, AdapterItem, AdapterPackage, AdapterPreviewResult,
-    AdapterProfile, AI_GUIDE_MARKDOWN,
+    AI_GUIDE_MARKDOWN, AdapterCredentials, AdapterDownloadResult, AdapterItem, AdapterPackage,
+    AdapterPreviewResult, AdapterProfile,
 };
 pub use ptcatalog::SitePreset;
 pub use tg::{
-    classify_tg_link, extract_cloud_and_magnet_links, extract_proximity_receive_code,
-    extract_tg_html_candidates, parse_tg_channel_html_page, BackfillSnapshot, SyncLatestStatus,
-    TgBackfillSnapshot, TgChannelConfig, TgChannelPage, TgChannelSource, TgMtprotoOptions,
-    TgRealtimeEventSummary, TgRealtimeMonitor, TgRealtimeSnapshot, TgSyncLatestStatus,
+    BackfillSnapshot, SyncLatestStatus, TgBackfillSnapshot, TgChannelConfig, TgChannelPage,
+    TgChannelSource, TgMtprotoOptions, TgRealtimeEventSummary, TgRealtimeMonitor,
+    TgRealtimeSnapshot, TgSyncLatestStatus, classify_tg_link, extract_cloud_and_magnet_links,
+    extract_proximity_receive_code, extract_tg_html_candidates, parse_tg_channel_html_page,
 };
 pub use tg_index::{
-    extract_tg_subtitle_header, is_tg_synopsis_only_match, normalize_channel_key,
-    preset_channel_groups, score_tg_search_item, TgChannelCursor, TgCursorUpdate,
-    TgFeedRingBuffer, TgHistoryIndex, TgHistorySearchOptions, TgHistoryStats, TgIndexStore,
+    TgChannelCursor, TgCursorUpdate, TgFeedRingBuffer, TgHistoryIndex, TgHistorySearchOptions,
+    TgHistoryStats, TgIndexStore, extract_tg_subtitle_header, is_tg_synopsis_only_match,
+    normalize_channel_key, preset_channel_groups, score_tg_search_item,
 };
 pub use tg_mtproto::{
-    decode_session_token, encode_session_token, invoke_with_retry, is_mtproto_server_5xx,
-    normalize_tg_proxy_url, parse_channel_target_list, parse_channel_targets,
-    parse_mtproto_message, parse_mtproto_messages, parse_single_channel_target,
-    retry_delay_for_invocation_error, HexgateMtprotoRetryPolicy, JoinedTgChannel, MtprotoManager,
-    NormalizedTgProxy, PrimedChannelsReport, ResolvedTgPeer, SerializableMemorySession,
-    TgChannelKind, TgChannelTarget, TgGlobalSearchHit, TgMtprotoPageResult, TgQrAuthManager,
-    TgQrAuthResponse, TgQrAuthResult, TgQrAuthStartParams,
+    HexgateMtprotoRetryPolicy, JoinedTgChannel, MtprotoManager, NormalizedTgProxy,
+    PrimedChannelsReport, ResolvedTgPeer, SerializableMemorySession, TgChannelKind,
+    TgChannelTarget, TgGlobalSearchHit, TgMtprotoPageResult, TgQrAuthManager, TgQrAuthResponse,
+    TgQrAuthResult, TgQrAuthStartParams, decode_session_token, encode_session_token,
+    invoke_with_retry, is_mtproto_server_5xx, normalize_tg_proxy_url, parse_channel_target_list,
+    parse_channel_targets, parse_mtproto_message, parse_mtproto_messages,
+    parse_single_channel_target, retry_delay_for_invocation_error,
 };
 
 #[cfg(test)]

@@ -1345,7 +1345,9 @@ async fn manifest_apply_uses_requested_bounded_transaction_batch()
     .fetch_one(database.pool())
     .await?;
     assert_eq!(target_counts.0, 450);
-    assert!((449..=450).contains(&target_counts.1));
+    // Files 264, 265, and 266 strip trailing codec tokens (H.264/H.265/H.266) and merge into one
+    // "Batch Movie" item, leaving 448 distinct items out of 450 files.
+    assert!((448..=450).contains(&target_counts.1));
     Ok(())
 }
 

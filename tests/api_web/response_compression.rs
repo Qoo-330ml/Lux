@@ -35,7 +35,8 @@ async fn json_responses_are_gzipped_only_when_requested() -> Result<(), Box<dyn 
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let base_url = format!("http://{address}");
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    // Disable reqwest's automatic gzip decoding so we can inspect the raw Content-Encoding header.
+    let client = reqwest::Client::builder().no_proxy().no_gzip().build()?;
 
     let login = client
         .post(format!("{base_url}/api/v1/auth/login"))
@@ -135,7 +136,8 @@ async fn json_responses_answer_if_none_match_with_304() -> Result<(), Box<dyn st
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let base_url = format!("http://{address}");
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    // Disable reqwest's automatic gzip decoding so we can inspect the raw Content-Encoding header.
+    let client = reqwest::Client::builder().no_proxy().no_gzip().build()?;
 
     let login = client
         .post(format!("{base_url}/api/v1/auth/login"))

@@ -7,13 +7,13 @@
 use serde_json::{Value, json};
 
 use crate::{
-    ALL_HOST_API_PERMISSIONS, ALL_PLUGIN_UI_MOUNT_PLACEMENTS, ALL_SUBSCRIBABLE_EVENTS,
-    EVENT_DISPATCH_METHOD, EVENTS_SUBSCRIBE_CAPABILITY, HOST_ITEM_GET_METHOD,
-    HOST_ITEM_LIST_METHOD, HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD,
-    HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD,
-    HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_NOTIFICATIONS_SEND_METHOD,
-    HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD, HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
-    HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
+    ALL_HOST_API_PERMISSIONS, ALL_LUX_EDITIONS, ALL_PLUGIN_UI_MOUNT_PLACEMENTS,
+    ALL_SUBSCRIBABLE_EVENTS, EVENT_DISPATCH_METHOD, EVENTS_SUBSCRIBE_CAPABILITY,
+    HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD, HOST_ITEM_UPSERT_CHAPTERS_METHOD,
+    HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD,
+    HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD,
+    HOST_NOTIFICATIONS_SEND_METHOD, HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD,
+    HOST_P115_CLEAN_RECYCLE_BIN_METHOD, HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
     HOST_P115_GET_ACCOUNT_PROFILE_METHOD, HOST_P115_LIST_ACCOUNTS_METHOD,
     HOST_P115_LIST_DIR_ENTRIES_METHOD, HOST_P115_LIST_DIR_FILES_METHOD,
     HOST_P115_LIST_DIR_RECURSIVE_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
@@ -26,18 +26,20 @@ use crate::{
     HOST_USERS_GET_METHOD, HOST_USERS_LIST_METHOD, HOST_USERS_RESOLVE_BY_USERNAME_METHOD,
     HOST_USERS_SET_BAN_STATE_METHOD, HOST_USERS_SET_EXPIRATION_METHOD, HOST_USERS_SET_GROUP_METHOD,
     HTTP_PUBLIC_WEBHOOK_CAPABILITY, MEDIA_SOURCE_KIND_LOCAL_FILE, MEDIA_SOURCE_KIND_STRM_URL,
-    PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2, PLUGIN_CATEGORY_AUTOMATION,
-    PLUGIN_CATEGORY_INTEGRATION, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
-    PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
+    PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2, PLUGIN_API_VERSION_V3, PLUGIN_CATEGORY_AUTOMATION,
+    PLUGIN_CATEGORY_DOWNLOADER, PLUGIN_CATEGORY_INTEGRATION, PLUGIN_CATEGORY_MEDIA,
+    PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
+    PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_SOURCE, PLUGIN_CATEGORY_STORAGE,
     PLUGIN_CATEGORY_UTILITY, PLUGIN_CONFIG_CHANGED_METHOD, PLUGIN_FORMAT_VERSION,
-    PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD,
-    PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION,
-    PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
-    PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_METADATA, PLUGIN_TYPE_NOTIFICATION,
-    PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE, QUOTA_BALANCE_METHOD,
-    QUOTA_CHARGE_HOOK_CAPABILITY, QUOTA_COMMIT_METHOD, QUOTA_REFUND_METHOD, QUOTA_RESERVE_METHOD,
-    SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_METHOD, TASK_CANCEL_METHOD, TASK_RUN_METHOD,
-    TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY,
+    PLUGIN_FORMAT_VERSION_V2, PLUGIN_HEALTH_METHOD, PLUGIN_HELLO_METHOD, PLUGIN_SHUTDOWN_METHOD,
+    PLUGIN_TRANSPORT_STDIO_JSONRPC, PLUGIN_TRANSPORT_UDS_HTTP, PLUGIN_TYPE_CHAPTER_DETECTOR,
+    PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION,
+    PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_METADATA,
+    PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE,
+    PLUGIN_TYPE_VFS_DOWNLOADER, PLUGIN_TYPE_VFS_SOURCE, PLUGIN_TYPE_VFS_STORAGE,
+    QUOTA_BALANCE_METHOD, QUOTA_CHARGE_HOOK_CAPABILITY, QUOTA_COMMIT_METHOD, QUOTA_REFUND_METHOD,
+    QUOTA_RESERVE_METHOD, SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_METHOD, TASK_CANCEL_METHOD,
+    TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, UI_PANEL_CAPABILITY,
 };
 
 pub const MANIFEST_SCHEMA_FILENAME: &str = "plugin-manifest.v1.schema.json";
@@ -144,6 +146,7 @@ pub fn manifest_v1_schema() -> Value {
                     "enum": [MEDIA_SOURCE_KIND_LOCAL_FILE, MEDIA_SOURCE_KIND_STRM_URL]
                 }
             },
+            "compatibleEditions": compatible_editions_schema(),
             "capabilities": {
                 "type": "array",
                 "default": [],
@@ -159,6 +162,20 @@ pub fn manifest_v1_schema() -> Value {
     })
 }
 
+fn compatible_editions_schema() -> Value {
+    json!({
+        "type": "array",
+        "default": [],
+        "maxItems": 8,
+        "uniqueItems": true,
+        "description": "Optional Lux editions this plugin is compatible with. Omitted or empty means universal compatibility.",
+        "items": {
+            "type": "string",
+            "enum": ALL_LUX_EDITIONS
+        }
+    })
+}
+
 fn runtime_schema() -> Value {
     json!({
         "type": "object",
@@ -170,6 +187,11 @@ fn runtime_schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "description": "Relative path to the executable inside the plugin package."
+            },
+            "transport": {
+                "type": ["string", "null"],
+                "enum": [PLUGIN_TRANSPORT_STDIO_JSONRPC, PLUGIN_TRANSPORT_UDS_HTTP, null],
+                "description": "Wire transport protocol for process plugins ('stdio-jsonrpc' or 'uds-http')."
             }
         }
     })
@@ -208,7 +230,7 @@ fn config_fields_schema() -> Value {
                 "label": { "type": "string", "minLength": 1 },
                 "type": {
                     "type": "string",
-                    "enum": ["text", "password", "number", "boolean", "select", "multiselect", "image", "textarea"]
+                    "enum": ["text", "textarea", "password", "select", "toggle", "number", "image"]
                 },
                 "required": { "type": "boolean", "default": false },
                 "sensitive": { "type": "boolean", "default": false },
@@ -444,7 +466,10 @@ pub fn manifest_v2_schema() -> Value {
             "type"
         ],
         "properties": {
-            "formatVersion": { "type": "integer", "const": PLUGIN_FORMAT_VERSION },
+            "formatVersion": {
+                "type": "integer",
+                "enum": [PLUGIN_FORMAT_VERSION, PLUGIN_FORMAT_VERSION_V2]
+            },
             "id": { "type": "string", "minLength": 1, "maxLength": 128 },
             "name": { "type": "string", "minLength": 1, "maxLength": 256 },
             "description": { "type": ["string", "null"] },
@@ -457,8 +482,8 @@ pub fn manifest_v2_schema() -> Value {
             "version": { "type": "string", "minLength": 1, "maxLength": 64 },
             "apiVersion": {
                 "type": "integer",
-                "const": PLUGIN_API_VERSION_V2,
-                "description": "Integer protocol version 2."
+                "enum": [PLUGIN_API_VERSION_V2, PLUGIN_API_VERSION_V3],
+                "description": "Integer protocol version (2 for bidirectional stdio JSON-RPC, 3 for uds-http)."
             },
             "runtime": runtime,
             "type": {
@@ -474,7 +499,10 @@ pub fn manifest_v2_schema() -> Value {
                     PLUGIN_TYPE_DATA_MIGRATION,
                     PLUGIN_TYPE_DANMAKU,
                     PLUGIN_TYPE_SUBTITLE,
-                    PLUGIN_TYPE_LOGIN_BACKGROUND
+                    PLUGIN_TYPE_LOGIN_BACKGROUND,
+                    PLUGIN_TYPE_VFS_STORAGE,
+                    PLUGIN_TYPE_VFS_SOURCE,
+                    PLUGIN_TYPE_VFS_DOWNLOADER
                 ]
             },
             "category": {
@@ -487,7 +515,10 @@ pub fn manifest_v2_schema() -> Value {
                     PLUGIN_CATEGORY_SCRAPER,
                     PLUGIN_CATEGORY_NETWORK,
                     PLUGIN_CATEGORY_NOTIFICATION,
-                    PLUGIN_CATEGORY_MIGRATION
+                    PLUGIN_CATEGORY_MIGRATION,
+                    PLUGIN_CATEGORY_STORAGE,
+                    PLUGIN_CATEGORY_SOURCE,
+                    PLUGIN_CATEGORY_DOWNLOADER
                 ]
             },
             "providerKey": { "type": ["string", "null"], "maxLength": 64 },
@@ -509,6 +540,7 @@ pub fn manifest_v2_schema() -> Value {
                     "enum": [MEDIA_SOURCE_KIND_LOCAL_FILE, MEDIA_SOURCE_KIND_STRM_URL]
                 }
             },
+            "compatibleEditions": compatible_editions_schema(),
             "capabilities": {
                 "type": "array",
                 "default": [],
@@ -841,10 +873,22 @@ mod tests {
         assert!(rpc["$defs"]["shutdownResult"].is_object());
 
         let manifest_v2 = manifest_v2_schema();
-        assert_eq!(manifest_v2["properties"]["apiVersion"]["const"], 2);
+        assert_eq!(
+            manifest_v2["properties"]["apiVersion"]["enum"],
+            serde_json::json!([2, 3])
+        );
         assert!(manifest_v2["properties"]["subscribedEvents"].is_object());
         assert!(manifest_v2["properties"]["permissions"]["properties"]["hostApi"].is_object());
         assert!(manifest_v2["properties"]["icon"].is_object());
+        assert!(manifest_v2["properties"]["compatibleEditions"].is_object());
+        assert!(manifest_v2["properties"]["runtime"]["properties"]["transport"].is_object());
+        let config_types = manifest_v2["properties"]["configFields"]["items"]["properties"]["type"]
+            ["enum"]
+            .as_array()
+            .expect("config field type enum");
+        assert!(config_types.contains(&serde_json::json!("toggle")));
+        assert!(!config_types.contains(&serde_json::json!("boolean")));
+        assert!(!config_types.contains(&serde_json::json!("multiselect")));
 
         let rpc_v2 = rpc_v2_schema();
         assert!(rpc_v2["$defs"]["hostToPluginMethods"].is_object());

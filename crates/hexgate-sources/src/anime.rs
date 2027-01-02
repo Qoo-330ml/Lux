@@ -10,16 +10,16 @@ use base64::Engine as _;
 use chrono::{DateTime, NaiveDateTime, TimeZone as _, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_subscription::CandidateInput;
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::bencode::{extract_magnet_info_hash, parse_torrent_metadata, MAX_TORRENT_BYTES};
+use crate::bencode::{MAX_TORRENT_BYTES, extract_magnet_info_hash, parse_torrent_metadata};
 use crate::{
-    make_fingerprint, DiagnoseCheck, ResourceSource, SearchQuery, SourceDiagnoseResult, SourceItem,
-    SourceItemsResponse, SourcePayload,
+    DiagnoseCheck, ResourceSource, SearchQuery, SourceDiagnoseResult, SourceItem,
+    SourceItemsResponse, SourcePayload, make_fingerprint,
 };
 
 fn re_mikan_hash() -> &'static Regex {
@@ -275,7 +275,11 @@ impl AnimeRssSource {
         }
         match self.site {
             AnimeSite::Mikan => {
-                format!("{}/RSS/Search?searchstr={}", self.base_url, urlencoding::encode(q))
+                format!(
+                    "{}/RSS/Search?searchstr={}",
+                    self.base_url,
+                    urlencoding::encode(q)
+                )
             }
             AnimeSite::Nyaa => format!(
                 "{}/?page=rss&q={}&c={}&f={}",
@@ -300,13 +304,14 @@ impl AnimeRssSource {
         if !self.subgroups.is_empty() && !self.subgroups.iter().any(|kw| haystack.contains(kw)) {
             return false;
         }
-        !self
-            .exclude_keywords
-            .iter()
-            .any(|ex| haystack.contains(ex))
+        !self.exclude_keywords.iter().any(|ex| haystack.contains(ex))
     }
 
-    async fn fetch_and_parse_rss(&self, target_url: &str, limit: usize) -> Result<(usize, Vec<SourceItem>)> {
+    async fn fetch_and_parse_rss(
+        &self,
+        target_url: &str,
+        limit: usize,
+    ) -> Result<(usize, Vec<SourceItem>)> {
         let cached = self
             .rss_cache
             .lock()
@@ -330,10 +335,9 @@ impl AnimeRssSource {
             }
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("请求 {} RSS 失败: {e}", self.site.display_name())))?;
+        let resp = req.send().await.map_err(|e| {
+            HexError::Network(format!("请求 {} RSS 失败: {e}", self.site.display_name()))
+        })?;
         let status = resp.status().as_u16();
         if status == 304
             && let Some(c) = cached
@@ -934,7 +938,8 @@ fn infer_anime_category(site: AnimeSite, nyaa_cat_id: &str, categories: &[String
     }
     for c in categories {
         let cl = c.trim().to_ascii_lowercase();
-        if cl.contains("日劇") || cl.contains("日剧") || cl.contains("特攝") || cl.contains("特摄") {
+        if cl.contains("日劇") || cl.contains("日剧") || cl.contains("特攝") || cl.contains("特摄")
+        {
             return "tv".into();
         }
     }
@@ -1018,7 +1023,9 @@ impl ResourceSource for AnimeRssSource {
 
     async fn fetch_feed(&self, since_unix: i64, limit: usize) -> Result<SourceItemsResponse> {
         let lim = if limit == 0 { 50 } else { limit };
-        let (_, mut items) = self.fetch_and_parse_rss(&self.build_feed_url(), lim).await?;
+        let (_, mut items) = self
+            .fetch_and_parse_rss(&self.build_feed_url(), lim)
+            .await?;
         if since_unix > 0 {
             items.retain(|it| it.published_at == 0 || it.published_at >= since_unix);
         }
@@ -1108,7 +1115,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(dmhy.build_feed_url(), "https://share.dmhy.org/topics/rss/rss.xml");
+        assert_eq!(
+            dmhy.build_feed_url(),
+            "https://share.dmhy.org/topics/rss/rss.xml"
+        );
         assert_eq!(
             dmhy.build_search_url("Frieren"),
             "https://share.dmhy.org/topics/rss/rss.xml?keyword=Frieren"
@@ -1116,7 +1126,10 @@ mod tests {
 
         // Bare mirror URL via backwards-compatible new() without {query}
         let mirror = AnimeRssSource::new("m2", "https://mikanime.tv");
-        assert_eq!(mirror.build_search_url("test"), "https://mikanime.tv/RSS/Search?searchstr=test");
+        assert_eq!(
+            mirror.build_search_url("test"),
+            "https://mikanime.tv/RSS/Search?searchstr=test"
+        );
     }
 
     #[test]
@@ -1193,7 +1206,8 @@ mod tests {
     #[test]
     fn anime_rss_rejects_html_error_pages_and_parses_dmhy_cdata_author_and_category() {
         // 1. HTML error / challenge page (HTTP 200) must fail with Parse error
-        let html_err = "<html><head><title>Just a moment...</title></head><body>Blocked</body></html>";
+        let html_err =
+            "<html><head><title>Just a moment...</title></head><body>Blocked</body></html>";
         assert!(matches!(
             parse_anime_rss_items(html_err, AnimeSite::Dmhy),
             Err(HexError::Parse(_))
@@ -1291,10 +1305,10 @@ mod tests {
 
     #[tokio::test]
     async fn anime_search_preserves_torrent_source_kind_published_at_and_routes_without_torrent_ext()
-    {
+     {
         use hexgate_subscription::{
-            classify_resource_link, effective_delivery_order, route_candidate_input,
-            DeliveryCapabilities, DeliveryRoute, ResourceLinkKind,
+            DeliveryCapabilities, DeliveryRoute, ResourceLinkKind, classify_resource_link,
+            effective_delivery_order, route_candidate_input,
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

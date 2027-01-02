@@ -25,7 +25,11 @@ struct PmtStream {
     is_dovi: bool,
 }
 
-pub(crate) fn find_sync_offset(bytes: &[u8], packet_size: usize, sync_in_packet: usize) -> Option<usize> {
+pub(crate) fn find_sync_offset(
+    bytes: &[u8],
+    packet_size: usize,
+    sync_in_packet: usize,
+) -> Option<usize> {
     if bytes.len() < packet_size * 3 {
         return None;
     }
@@ -48,9 +52,10 @@ pub(crate) async fn parse_ts(
 ) -> Result<MediaProbeResult, ContainerProbeError> {
     let packet_size = if is_m2ts { 192 } else { 188 };
     let sync_in_packet = if is_m2ts { 4 } else { 0 };
-    let start_offset = find_sync_offset(&head.data, packet_size, sync_in_packet).ok_or_else(
-        || ContainerProbeError::InvalidMedia("MPEG-TS sync byte (0x47) not found".to_owned()),
-    )?;
+    let start_offset =
+        find_sync_offset(&head.data, packet_size, sync_in_packet).ok_or_else(|| {
+            ContainerProbeError::InvalidMedia("MPEG-TS sync byte (0x47) not found".to_owned())
+        })?;
 
     let mut pmt_pids = Vec::new();
     let mut pcr_pid: Option<u16> = None;
@@ -109,7 +114,12 @@ pub(crate) async fn parse_ts(
         let Some(mut payload) = ts_payload(packet) else {
             continue;
         };
-        if pusi && payload.len() >= 9 && payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x01 {
+        if pusi
+            && payload.len() >= 9
+            && payload[0] == 0x00
+            && payload[1] == 0x00
+            && payload[2] == 0x01
+        {
             let pes_header_len = payload[8] as usize;
             if 9 + pes_header_len <= payload.len() {
                 payload = &payload[9 + pes_header_len..];
@@ -243,12 +253,10 @@ fn iter_ts_packets(
     packet_size: usize,
     sync_in_packet: usize,
 ) -> impl Iterator<Item = &[u8]> {
-    bytes
-        .chunks_exact(packet_size)
-        .filter_map(move |chunk| {
-            let ts = &chunk[sync_in_packet..];
-            (ts.len() == 188 && ts[0] == 0x47).then_some(ts)
-        })
+    bytes.chunks_exact(packet_size).filter_map(move |chunk| {
+        let ts = &chunk[sync_in_packet..];
+        (ts.len() == 188 && ts[0] == 0x47).then_some(ts)
+    })
 }
 
 fn ts_payload(packet: &[u8]) -> Option<&[u8]> {
@@ -273,8 +281,7 @@ fn parse_pat_section(payload: &[u8], pmt_pids: &mut Vec<u16>) {
     if start + 8 > payload.len() || payload[start] != 0x00 {
         return;
     }
-    let section_len =
-        (((payload[start + 1] & 0x0F) as usize) << 8) | (payload[start + 2] as usize);
+    let section_len = (((payload[start + 1] & 0x0F) as usize) << 8) | (payload[start + 2] as usize);
     let end = (start + 3 + section_len)
         .saturating_sub(4)
         .min(payload.len());
@@ -298,8 +305,7 @@ fn parse_pmt_section(payload: &[u8]) -> (Option<u16>, Vec<PmtStream>) {
     if start + 12 > payload.len() || payload[start] != 0x02 {
         return (None, Vec::new());
     }
-    let section_len =
-        (((payload[start + 1] & 0x0F) as usize) << 8) | (payload[start + 2] as usize);
+    let section_len = (((payload[start + 1] & 0x0F) as usize) << 8) | (payload[start + 2] as usize);
     let pcr_pid = (((payload[start + 8] & 0x1F) as u16) << 8) | (payload[start + 9] as u16);
     let program_info_len =
         (((payload[start + 10] & 0x0F) as usize) << 8) | (payload[start + 11] as usize);
@@ -311,8 +317,7 @@ fn parse_pmt_section(payload: &[u8]) -> (Option<u16>, Vec<PmtStream>) {
     while pos + 5 <= end {
         let raw_type = payload[pos];
         let pid = (((payload[pos + 1] & 0x1F) as u16) << 8) | (payload[pos + 2] as u16);
-        let es_info_len =
-            (((payload[pos + 3] & 0x0F) as usize) << 8) | (payload[pos + 4] as usize);
+        let es_info_len = (((payload[pos + 3] & 0x0F) as usize) << 8) | (payload[pos + 4] as usize);
         let desc_start = pos + 5;
         let desc_end = (desc_start + es_info_len).min(end);
         let descriptors = &payload[desc_start..desc_end];
@@ -347,10 +352,7 @@ fn parse_pmt_section(payload: &[u8]) -> (Option<u16>, Vec<PmtStream>) {
         }
         pos = desc_end;
     }
-    (
-        (pcr_pid != 0x1FFF).then_some(pcr_pid),
-        streams,
-    )
+    ((pcr_pid != 0x1FFF).then_some(pcr_pid), streams)
 }
 
 fn parse_es_descriptors(

@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
+    ops::Deref,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -218,11 +219,50 @@ struct SearchFlight {
 }
 
 struct SearchFlightRegistry {
-    flights: Mutex<HashMap<SearchFlightKey, Arc<SearchFlight>>>,
+    flights: StdMutex<HashMap<SearchFlightKey, Arc<SearchFlight>>>,
+}
+
+struct SearchFlightLeaderGuard {
+    registry: Weak<SearchFlightRegistry>,
+    key: SearchFlightKey,
+    flight: Arc<SearchFlight>,
+}
+
+impl Drop for SearchFlightLeaderGuard {
+    fn drop(&mut self) {
+        if !self.flight.completed.swap(true, Ordering::AcqRel) {
+            if let Some(registry) = self.registry.upgrade() {
+                let mut flights = registry
+                    .flights
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if flights
+                    .get(&self.key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+                {
+                    flights.remove(&self.key);
+                }
+            }
+            self.flight.notify.notify_waiters();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SearchFlightLeader {
+    guard: Arc<SearchFlightLeaderGuard>,
+}
+
+impl Deref for SearchFlightLeader {
+    type Target = Arc<SearchFlight>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard.flight
+    }
 }
 
 enum SearchFlightHandle {
-    Leader(Arc<SearchFlight>),
+    Leader(SearchFlightLeader),
     Waiter(Arc<SearchFlight>),
     Bypass,
 }
@@ -230,12 +270,18 @@ enum SearchFlightHandle {
 impl SearchFlightRegistry {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            flights: Mutex::new(HashMap::new()),
+            flights: StdMutex::new(HashMap::new()),
         })
     }
 
-    async fn begin(&self, key: SearchFlightKey) -> (SearchFlightKey, SearchFlightHandle) {
-        let mut flights = self.flights.lock().await;
+    async fn begin(
+        self: &Arc<Self>,
+        key: SearchFlightKey,
+    ) -> (SearchFlightKey, SearchFlightHandle) {
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(flight) = flights.get(&key) {
             return (key, SearchFlightHandle::Waiter(flight.clone()));
         }
@@ -248,7 +294,14 @@ impl SearchFlightRegistry {
             notify: Notify::new(),
         });
         flights.insert(key.clone(), flight.clone());
-        (key, SearchFlightHandle::Leader(flight))
+        let leader = SearchFlightLeader {
+            guard: Arc::new(SearchFlightLeaderGuard {
+                registry: Arc::downgrade(self),
+                key: key.clone(),
+                flight,
+            }),
+        };
+        (key, SearchFlightHandle::Leader(leader))
     }
 
     async fn finish(
@@ -259,34 +312,29 @@ impl SearchFlightRegistry {
     ) {
         *flight.result.lock().await = page;
         flight.completed.store(true, Ordering::Release);
-        flight.notify.notify_waiters();
-        let mut flights = self.flights.lock().await;
-        if flights
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, flight))
         {
-            flights.remove(key);
+            let mut flights = self
+                .flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flights
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, flight))
+            {
+                flights.remove(key);
+            }
         }
+        flight.notify.notify_waiters();
     }
 }
 
 impl SearchFlight {
     async fn wait(&self) -> Option<Arc<CatalogPage>> {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.completed.load(Ordering::Acquire) {
             return self.result.lock().await.clone();
-        }
-        {
-            let result = self.result.lock().await;
-            if self.completed.load(Ordering::Acquire) {
-                return result.clone();
-            }
-        }
-        let notified = self.notify.notified();
-        {
-            let result = self.result.lock().await;
-            if self.completed.load(Ordering::Acquire) {
-                return result.clone();
-            }
         }
         notified.await;
         self.result.lock().await.clone()
@@ -1987,5 +2035,82 @@ mod assemble_items_tests {
         assert_eq!(catalog_source_part_count(sources, &sources[3]), 2);
         assert!(!belongs_to_default_version(sources, &sources[0]));
         assert!(belongs_to_default_version(sources, &sources[4]));
+    }
+}
+
+#[cfg(test)]
+mod search_flight_tests {
+    use super::*;
+
+    fn sample_search_key() -> SearchFlightKey {
+        SearchFlightKey {
+            scoped_user_id: None,
+            library_ids: Some(vec!["lib-1".to_owned()]),
+            parent_item_id: None,
+            query: "dune".to_owned(),
+            like_query: "%dune%".to_owned(),
+            item_types: vec!["MOVIE".to_owned()],
+            content_restriction_version: None,
+            offset: 0,
+            limit: 50,
+            include_total: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn search_flight_wait_does_not_lose_wakeup_when_finished_after_registration() {
+        let registry = SearchFlightRegistry::new();
+        let key = sample_search_key();
+        let (key, leader_handle) = registry.begin(key.clone()).await;
+        let SearchFlightHandle::Leader(leader) = leader_handle else {
+            panic!("first caller must become search flight leader");
+        };
+        let (_, waiter_handle) = registry.begin(key.clone()).await;
+        let SearchFlightHandle::Waiter(waiter) = waiter_handle else {
+            panic!("second caller must join as waiter");
+        };
+
+        let waiter_task = tokio::spawn(async move { waiter.wait().await });
+        tokio::task::yield_now().await;
+
+        let expected = Arc::new(CatalogPage::new(Vec::new(), 7, 0, 50));
+        registry.finish(&key, &leader, Some(expected)).await;
+
+        let page = tokio::time::timeout(Duration::from_secs(2), waiter_task)
+            .await
+            .expect("waiter must not deadlock")
+            .expect("waiter task must join")
+            .expect("waiter must receive finished page");
+        assert_eq!(page.total, 7);
+    }
+
+    #[tokio::test]
+    async fn dropping_search_flight_leader_wakes_waiter_and_cleans_registry() {
+        let registry = SearchFlightRegistry::new();
+        let key = sample_search_key();
+        let (key, leader_handle) = registry.begin(key.clone()).await;
+        let SearchFlightHandle::Leader(leader) = leader_handle else {
+            panic!("first caller must become search flight leader");
+        };
+        let (_, waiter_handle) = registry.begin(key.clone()).await;
+        let SearchFlightHandle::Waiter(waiter) = waiter_handle else {
+            panic!("second caller must join as waiter");
+        };
+
+        let waiter_task = tokio::spawn(async move { waiter.wait().await });
+        tokio::task::yield_now().await;
+
+        // Dropping the leader without calling `finish()` must wake waiters and evict the key.
+        drop(leader);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), waiter_task)
+            .await
+            .expect("waiter must wake when leader is dropped")
+            .expect("waiter task must join");
+        assert!(result.is_none());
+
+        // Subsequent callers must be able to become a fresh leader for the same key.
+        let (_, next_handle) = registry.begin(key).await;
+        assert!(matches!(next_handle, SearchFlightHandle::Leader(_)));
     }
 }

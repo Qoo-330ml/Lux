@@ -1290,22 +1290,45 @@ impl Driver115 {
         &self,
         root_pick_code: &str,
     ) -> Result<Vec<DownFolderItem>> {
+        const MAX_PAGES: usize = 10_000;
         let mut all = Vec::new();
-        let mut page = 1usize;
-        loop {
+        let mut seen_fids: HashSet<String> = HashSet::new();
+        for page in 1..=MAX_PAGES {
             self.pace_and_charge(RequestPriority::Background).await?;
             let (items, has_next) = self.handle_upstream_error(
                 self.client
                     .download_dir_folders_page(root_pick_code, page)
                     .await,
             )?;
-            all.extend(items);
-            if !has_next {
-                break;
+            let mut added_new = 0usize;
+            for item in items {
+                if seen_fids.insert(item.fid.clone()) {
+                    all.push(item);
+                    added_new += 1;
+                }
             }
-            page += 1;
+            if !has_next {
+                return Ok(all);
+            }
+            if added_new == 0 {
+                tracing::warn!(
+                    account = %self.account_name,
+                    root_pick_code = %root_pick_code,
+                    page = page,
+                    "115 paced downfolders pagination made zero progress while claiming has_next; stopping"
+                );
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "115 downfolders pagination stalled at page {page} with repeated folder IDs"
+                    ),
+                });
+            }
         }
-        Ok(all)
+        Err(HexError::Upstream {
+            code: 0,
+            message: format!("115 downfolders pagination exceeded max pages ({MAX_PAGES})"),
+        })
     }
 }
 

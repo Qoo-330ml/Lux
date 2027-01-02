@@ -562,6 +562,12 @@ async fn postgres_search_reindex_moves_to_the_outbox_consumer()
             .await?;
     assert_eq!(title, "Alpha Movie");
 
+    let queued_after_drain = queue_len(&database).await?;
+    assert_eq!(
+        queued_after_drain, 0,
+        "PostgreSQL outbox consumer deletes claimed rows after applying them"
+    );
+
     sqlx::query(
         "INSERT INTO item_aliases (id, item_id, alias, alias_normalized)
          VALUES ('alias-1', 'search-item', 'Alias One', 'alias one')",
@@ -569,7 +575,7 @@ async fn postgres_search_reindex_moves_to_the_outbox_consumer()
     .execute(database.pool())
     .await?;
     assert!(
-        queue_len(&database).await? > queued_after_insert,
+        queue_len(&database).await? > queued_after_drain,
         "alias insert must enqueue"
     );
     database.drain_search_reindex(100).await?;
@@ -4778,38 +4784,43 @@ async fn postgres_search_outbox_gap_repair_is_bounded_and_idempotent()
         0
     );
     while database.drain_search_reindex(100).await? > 0 {}
-
-    // Rewind the watermark and drop all but the newest event: a hole below the oldest remaining row.
-    sqlx::query("UPDATE catalog_consumers SET applied_seq = 0 WHERE name = 'search_reindex@2'")
-        .execute(database.pool())
-        .await?;
-    sqlx::query("DELETE FROM search_outbox WHERE id < (SELECT MAX(id) FROM search_outbox)")
-        .execute(database.pool())
-        .await?;
-
-    let before = rows(&database, "search_outbox").await?;
-    database.drain_search_reindex(100).await?;
-    let after_first = rows(&database, "search_outbox").await?;
-    assert_eq!(after_first - before, 3, "exactly one full re-queue");
-    for _ in 0..3 {
-        database.drain_search_reindex(100).await?;
-    }
     assert_eq!(
         rows(&database, "search_outbox").await?,
-        after_first,
-        "later drains must not repeat the re-queue"
+        0,
+        "PostgreSQL search_outbox deletes processed rows by exact id"
     );
 
-    // A second hole inside the cooldown is closed without another full re-queue.
-    sqlx::query("UPDATE catalog_consumers SET applied_seq = 0 WHERE name = 'search_reindex@2'")
+    // Simulate a BIGSERIAL sequence hole (e.g. rolled-back transaction burning an id)
+    // and an out-of-order concurrent commit with an id lower than applied_seq.
+    let applied_seq: i64 = sqlx::query_scalar(
+        "SELECT applied_seq FROM catalog_consumers WHERE name = 'search_reindex@2'",
+    )
+    .fetch_one(database.pool())
+    .await?;
+    let late_id = (applied_seq - 1).max(1);
+    sqlx::query("UPDATE media_items SET title = 'Late Commit Title' WHERE id = 'gap-a'")
         .execute(database.pool())
         .await?;
-    sqlx::query("DELETE FROM search_outbox WHERE id < (SELECT MAX(id) FROM search_outbox)")
+    sqlx::query("DELETE FROM search_outbox")
         .execute(database.pool())
         .await?;
-    let before_cooldown = rows(&database, "search_outbox").await?;
-    database.drain_search_reindex(100).await?;
-    assert_eq!(rows(&database, "search_outbox").await?, before_cooldown);
+    sqlx::query("INSERT INTO search_outbox (id, kind, item_id) VALUES ($1, 'search', 'gap-a')")
+        .bind(late_id)
+        .execute(database.pool())
+        .await?;
+
+    // Draining must deliver the late lower-id row without triggering a full re-queue storm.
+    let drained = database.drain_search_reindex(100).await?;
+    assert_eq!(
+        drained, 1,
+        "only the late out-of-order row should be drained"
+    );
+    assert_eq!(rows(&database, "search_outbox").await?, 0);
+    let updated_title: String =
+        sqlx::query_scalar("SELECT title FROM media_search WHERE item_id = 'gap-a'")
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(updated_title, "Late Commit Title");
 
     drop(database);
     drop_postgres_test_database(&database_name).await?;

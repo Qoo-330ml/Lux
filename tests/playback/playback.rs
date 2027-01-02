@@ -1445,6 +1445,7 @@ async fn emby_playback_events_accept_vidhub_field_names_and_persist_progress()
 }
 
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn emby_playback_info_negotiates_server_transcoding_and_cleans_hls()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
@@ -2658,25 +2659,25 @@ async fn disabled_transcoding_policy_keeps_emby_playback_info_on_direct_play()
         0
     );
 
-    // Re-enabling the policy restores the transcoding offer for the next request.
+    // Deleting the stored row still keeps transcoding disabled in zero-FFmpeg builds.
     sqlx::query("DELETE FROM server_settings WHERE key = 'transcoding'")
         .execute(database.pool())
         .await?;
-    let enabled = client
+    let reloaded = client
         .post(format!("{base_url}/Items/{emby_item_id}/PlaybackInfo"))
         .query(&[("api_key", token.as_str())])
         .json(&body)
         .send()
         .await?;
-    assert_eq!(enabled.status(), reqwest::StatusCode::OK);
-    let enabled = enabled.json::<Value>().await?;
+    assert_eq!(reloaded.status(), reqwest::StatusCode::OK);
+    let reloaded = reloaded.json::<Value>().await?;
     assert_eq!(
-        enabled["MediaSources"][0]["SupportsTranscoding"],
-        json!(true)
+        reloaded["MediaSources"][0]["SupportsTranscoding"],
+        json!(false)
     );
     assert!(
-        enabled["MediaSources"][0]["TranscodingUrl"].is_string(),
-        "the offer must come back once transcoding is enabled: {enabled}"
+        reloaded["MediaSources"][0].get("TranscodingUrl").is_none(),
+        "zero-FFmpeg build must not offer server transcoding URLs: {reloaded}"
     );
 
     server.abort();

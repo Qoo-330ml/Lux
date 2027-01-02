@@ -275,20 +275,12 @@ pub(crate) async fn fetch_cloud_subtitle_bytes(
         }
     }
 
-    let is_115 = desc.driver_name.is_empty()
-        || desc.driver_name.eq_ignore_ascii_case("115")
-        || desc.driver_name.eq_ignore_ascii_case("115open")
-        || desc.driver_name.eq_ignore_ascii_case("dual115");
-    let sub_target_url = if is_115 && !desc.pick_code.trim().is_empty() {
-        format!(
-            "lux://pickcode/{}/{}",
-            desc.pick_code.trim(),
-            percent_encode_segment(&desc.file_name)
-        )
-    } else {
-        let trimmed = desc.remote_path.trim_start_matches('/');
-        format!("lux://d/{}/{}", desc.driver_name.trim(), trimmed)
-    };
+    let sub_target_url = build_cloud_subtitle_target_url(
+        &desc.driver_name,
+        &desc.remote_path,
+        &desc.pick_code,
+        &desc.file_name,
+    );
 
     let resolved = match hexgate_server::redirect302::resolve_direct_url_for_probe(
         hexgate.state(),
@@ -319,23 +311,12 @@ pub(crate) async fn fetch_cloud_subtitle_bytes(
             resp.status()
         ));
     }
-    if let Some(len) = resp.content_length()
-        && len as usize > MAX_CLOUD_SUBTITLE_BYTES
-    {
-        return Err("cloud subtitle exceeds maximum allowed size".to_owned());
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| format!("cloud subtitle read failed: {err}"))?;
-    if bytes.len() > MAX_CLOUD_SUBTITLE_BYTES {
-        return Err("cloud subtitle exceeds maximum allowed size".to_owned());
-    }
+    let bytes = read_bounded_subtitle_response(resp, MAX_CLOUD_SUBTITLE_BYTES).await?;
 
     let digest = Sha256::digest(&bytes);
     let etag = format!("\"hexsub-{}\"", encode_lower_hex(&digest[..12]));
     let payload = CloudSubtitlePayload {
-        bytes: bytes.to_vec(),
+        bytes,
         content_type: desc.content_type,
         language: desc.language,
         etag,
@@ -366,6 +347,61 @@ pub(crate) async fn fetch_cloud_subtitle_bytes(
     }
 
     Ok(Some(payload))
+}
+
+fn build_cloud_subtitle_target_url(
+    driver_name: &str,
+    remote_path: &str,
+    pick_code: &str,
+    file_name: &str,
+) -> String {
+    let is_115 = driver_name.is_empty()
+        || driver_name.eq_ignore_ascii_case("115")
+        || driver_name.eq_ignore_ascii_case("115open")
+        || driver_name.eq_ignore_ascii_case("dual115");
+    if is_115 && !pick_code.trim().is_empty() {
+        return format!(
+            "lux://pickcode/{}/{}",
+            percent_encode_segment(pick_code.trim()),
+            percent_encode_segment(file_name)
+        );
+    }
+    let encoded_driver = percent_encode_segment(driver_name.trim());
+    let encoded_path = remote_path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("lux://d/{encoded_driver}/{encoded_path}")
+}
+
+async fn read_bounded_subtitle_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err("cloud subtitle exceeds maximum allowed size".to_owned());
+    }
+    let initial_capacity = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("cloud subtitle read failed: {err}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("cloud subtitle exceeds maximum allowed size".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn parent_dir_of_cloud_path(path: &str) -> String {
@@ -655,5 +691,85 @@ mod tests {
         assert_eq!(en_lang.as_deref(), Some("eng"));
         assert!(en_title.contains("English"));
         assert!(en_forced);
+    }
+
+    #[test]
+    fn build_cloud_subtitle_target_url_percent_encodes_driver_and_remote_path_segments() {
+        let url = build_cloud_subtitle_target_url(
+            "my drive#1",
+            "/Movies 4K/Dune #1?v=2/Dune 简体.chs.ass",
+            "",
+            "Dune 简体.chs.ass",
+        );
+        assert_eq!(
+            url,
+            "lux://d/my%20drive%231/Movies%204K/Dune%20%231%3Fv%3D2/Dune%20%E7%AE%80%E4%BD%93.chs.ass"
+        );
+
+        let pickcode_url =
+            build_cloud_subtitle_target_url("115", "/ignored", "abc123", "Dune #1.srt");
+        assert_eq!(pickcode_url, "lux://pickcode/abc123/Dune%20%231.srt");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_subtitle_response_enforces_cap_on_chunked_stream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0_u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let response = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Content-Type: text/plain\r\n",
+                    "\r\n",
+                    "8\r\n",
+                    "12345678\r\n",
+                    "8\r\n",
+                    "abcdefgh\r\n",
+                    "0\r\n\r\n",
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        // Within limit succeeds and returns full body.
+        let ok_resp = client
+            .get(format!("http://{addr}/sub.srt"))
+            .send()
+            .await
+            .expect("send ok");
+        let body = read_bounded_subtitle_response(ok_resp, 16)
+            .await
+            .expect("within limit should succeed");
+        assert_eq!(body, b"12345678abcdefgh");
+
+        // Exceeding limit aborts with size error even without Content-Length header.
+        let err_resp = client
+            .get(format!("http://{addr}/sub.srt"))
+            .send()
+            .await
+            .expect("send err");
+        let err = read_bounded_subtitle_response(err_resp, 12)
+            .await
+            .expect_err("exceeding limit must fail");
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+
+        let _ = server.await;
     }
 }

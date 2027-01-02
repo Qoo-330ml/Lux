@@ -72,15 +72,21 @@ impl Database {
 
         let _write_guard = self.acquire_metadata_write_lock().await;
         let mut transaction = self.begin_metadata_write_transaction().await?;
+        // Lock candidate media_items rows in deterministic ID order on PostgreSQL so concurrent
+        // merges cannot both pass `merged_into_item_id IS NULL` or deadlock on opposite orders.
+        let mut sorted_item_ids = item_ids.to_vec();
+        sorted_item_ids.sort_unstable();
+        let row_lock = self.for_update_of_clause("mi");
         let mut roots_by_id = HashMap::<String, MergeRootItem>::with_capacity(item_ids.len());
-        for batch in item_ids.chunks(MAX_MERGE_ROOTS_PER_QUERY) {
+        for batch in sorted_item_ids.chunks(MAX_MERGE_ROOTS_PER_QUERY) {
             let placeholders = sql_placeholders(batch.len());
             let mut query = self.query_dynamic(sqlx::AssertSqlSafe(format!(
                 "SELECT mi.id, mi.library_id, mi.item_type,
                         mi.merged_into_item_id, mi.removed_at
                  FROM media_items mi
                  JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-                 WHERE mi.id IN ({placeholders})"
+                 WHERE mi.id IN ({placeholders})
+                 ORDER BY mi.id{row_lock}"
             )));
             for item_id in batch {
                 query = query.bind(item_id);
@@ -667,7 +673,7 @@ impl Database {
         series_id: &str,
     ) -> Result<Vec<MergeHierarchyItem>, StorageError> {
         self.query(
-            "SELECT id, season_number, NULL AS episode_number
+            "SELECT id, season_number
              FROM media_items
              WHERE item_type = 'SEASON' AND removed_at IS NULL
                AND merged_into_item_id IS NULL

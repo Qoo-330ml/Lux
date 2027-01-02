@@ -18,7 +18,7 @@ use hexgate_core::{HexError, Result};
 use hexgate_db::{Store, SubscriptionRuleSetRow};
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{canonical_hdr, CandidateIdentityInput, MediaIdentity, ParsedCandidate};
+use crate::identity::{CandidateIdentityInput, MediaIdentity, ParsedCandidate, canonical_hdr};
 
 pub const SNAPSHOT_VERSION: i32 = 1;
 
@@ -193,7 +193,10 @@ pub fn decode_rule_set_row(row: &SubscriptionRuleSetRow) -> Result<RuleSetCandid
         RuleScope::default()
     } else {
         serde_json::from_str(&row.match_rules_json).map_err(|e| {
-            HexError::InvalidInput(format!("rule_set #{} invalid match_rules_json: {e}", row.id))
+            HexError::InvalidInput(format!(
+                "rule_set #{} invalid match_rules_json: {e}",
+                row.id
+            ))
         })?
     };
     let spec: RuleSetSpec = if row.spec_json.trim().is_empty() {
@@ -523,11 +526,17 @@ pub fn evaluate_rule_set_for_media(
         let is_movie = media_kind.eq_ignore_ascii_case("movie");
         let is_tv = media_kind.eq_ignore_ascii_case("tv");
 
-        let is_unknown_count_season_pack =
-            is_tv && parsed.is_season_pack && parsed.episodes.is_empty() && parsed.max_episode_hint <= 1;
+        let is_unknown_count_season_pack = is_tv
+            && parsed.is_season_pack
+            && parsed.episodes.is_empty()
+            && parsed.max_episode_hint <= 1;
         let effective_gb = if is_tv && parsed.episodes.len() > 1 {
             raw_gb / (parsed.episodes.len() as f64)
-        } else if is_tv && parsed.is_season_pack && parsed.episodes.is_empty() && parsed.max_episode_hint > 1 {
+        } else if is_tv
+            && parsed.is_season_pack
+            && parsed.episodes.is_empty()
+            && parsed.max_episode_hint > 1
+        {
             raw_gb / (parsed.max_episode_hint as f64)
         } else {
             raw_gb
@@ -1059,8 +1068,21 @@ mod tests {
             source_tier: "remux".into(),
             ..Default::default()
         };
-        assert!(is_rule_upgrade(&inc, &cur, &loaded[0].spec, &loaded[0].upgrade_ladder));
-        assert!(!rule_upgrade_cutoff_reached(&cur, &loaded[0].spec, &loaded[0].upgrade_ladder));
-        assert!(rule_upgrade_cutoff_reached(&inc, &loaded[0].spec, &loaded[0].upgrade_ladder));
+        assert!(is_rule_upgrade(
+            &inc,
+            &cur,
+            &loaded[0].spec,
+            &loaded[0].upgrade_ladder
+        ));
+        assert!(!rule_upgrade_cutoff_reached(
+            &cur,
+            &loaded[0].spec,
+            &loaded[0].upgrade_ladder
+        ));
+        assert!(rule_upgrade_cutoff_reached(
+            &inc,
+            &loaded[0].spec,
+            &loaded[0].upgrade_ladder
+        ));
     }
 }

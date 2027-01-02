@@ -463,10 +463,9 @@ impl LibraryCoverService {
             .await?;
         let mut metadata_root: Option<Option<PathBuf>> = None;
         let mut canonical_roots = HashMap::<PathBuf, Option<PathBuf>>::new();
-        let mut poster_paths = Vec::with_capacity(AUTO_LIBRARY_COVER_PATH_PREFETCH);
         let mut seen_items = HashSet::new();
-        let mut seen_paths = HashSet::new();
-        let mut seen_content_tags = HashSet::new();
+        let mut dedup =
+            PosterCandidateDeduplicator::with_capacity(AUTO_LIBRARY_COVER_PATH_PREFETCH);
         for candidate in candidates {
             if !seen_items.insert(candidate.item_id) {
                 continue;
@@ -477,11 +476,6 @@ impl LibraryCoverService {
                 .map(str::trim)
                 .filter(|tag| !tag.is_empty())
                 .map(str::to_owned);
-            if let Some(tag) = content_tag.as_ref()
-                && seen_content_tags.contains(tag)
-            {
-                continue;
-            }
             let raw_root = PathBuf::from(&candidate.root_path);
             let canonical_root = if let Some(cached) = canonical_roots.get(&raw_root) {
                 cached.clone()
@@ -493,9 +487,6 @@ impl LibraryCoverService {
             let Ok(poster_path) = fs::canonicalize(&candidate.local_path).await else {
                 continue;
             };
-            if seen_paths.contains(&poster_path) {
-                continue;
-            }
             let in_media_root = canonical_root
                 .as_ref()
                 .is_some_and(|root| poster_path != *root && poster_path.starts_with(root));
@@ -528,16 +519,12 @@ impl LibraryCoverService {
             {
                 continue;
             }
-            seen_paths.insert(poster_path.clone());
-            if let Some(tag) = content_tag {
-                seen_content_tags.insert(tag);
-            }
-            poster_paths.push(poster_path);
-            if poster_paths.len() == AUTO_LIBRARY_COVER_PATH_PREFETCH {
+            dedup.insert(poster_path, content_tag);
+            if dedup.active_count() >= AUTO_LIBRARY_COVER_PATH_PREFETCH {
                 break;
             }
         }
-        Ok(poster_paths)
+        Ok(dedup.into_paths())
     }
 
     async fn load_font_source(&self) -> Result<CoverFontSource, LibraryCoverError> {
@@ -1594,6 +1581,81 @@ fn image_io_error(path: &Path, source: std::io::Error) -> LibraryCoverError {
     }
 }
 
+/// Deduplicates poster candidates by both canonical file path and content tag independently of
+/// randomized visit order, merging previously accepted slots when a later candidate bridges a path
+/// and a content tag.
+struct PosterCandidateDeduplicator {
+    slots: Vec<Option<PathBuf>>,
+    active_count: usize,
+    by_path: HashMap<PathBuf, usize>,
+    by_tag: HashMap<String, usize>,
+}
+
+impl PosterCandidateDeduplicator {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(capacity),
+            active_count: 0,
+            by_path: HashMap::with_capacity(capacity),
+            by_tag: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    fn insert(&mut self, path: PathBuf, content_tag: Option<String>) {
+        let path_slot = self.by_path.get(&path).copied();
+        let tag_slot = content_tag
+            .as_deref()
+            .and_then(|tag| self.by_tag.get(tag).copied());
+        match (path_slot, tag_slot) {
+            (None, None) => {
+                let slot = self.slots.len();
+                self.slots.push(Some(path.clone()));
+                self.active_count += 1;
+                self.by_path.insert(path, slot);
+                if let Some(tag) = content_tag {
+                    self.by_tag.insert(tag, slot);
+                }
+            }
+            (Some(slot), None) => {
+                if let Some(tag) = content_tag {
+                    self.by_tag.insert(tag, slot);
+                }
+            }
+            (None, Some(slot)) => {
+                self.by_path.insert(path, slot);
+            }
+            (Some(left), Some(right)) if left != right => {
+                let keep = left.min(right);
+                let drop = left.max(right);
+                if let Some(slot) = self.slots.get_mut(drop)
+                    && slot.take().is_some()
+                {
+                    self.active_count = self.active_count.saturating_sub(1);
+                }
+                for slot in self.by_path.values_mut() {
+                    if *slot == drop {
+                        *slot = keep;
+                    }
+                }
+                for slot in self.by_tag.values_mut() {
+                    if *slot == drop {
+                        *slot = keep;
+                    }
+                }
+            }
+            (Some(_), Some(_)) => {}
+        }
+    }
+
+    fn into_paths(self) -> Vec<PathBuf> {
+        self.slots.into_iter().flatten().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use image::Rgba;
@@ -1788,5 +1850,43 @@ mod tests {
             [corner_pixel.0[0], corner_pixel.0[1], corner_pixel.0[2]],
             [0, 0, 0]
         );
+    }
+
+    #[test]
+    fn poster_candidate_deduplicator_merges_shared_path_and_tag_in_any_order() {
+        use std::path::PathBuf;
+
+        use super::PosterCandidateDeduplicator;
+
+        let path_a = PathBuf::from("/media/show-0/poster.png");
+        let path_b = PathBuf::from("/media/show-copy/poster.png");
+        let path_c = PathBuf::from("/media/show-1/poster.png");
+        let items = [
+            (path_a.clone(), None),
+            (path_a.clone(), Some("tag-0".to_owned())),
+            (path_b.clone(), Some("tag-0".to_owned())),
+        ];
+        let permutations = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for perm in permutations {
+            let mut dedup = PosterCandidateDeduplicator::with_capacity(8);
+            for index in perm {
+                let (path, tag) = &items[index];
+                dedup.insert(path.clone(), tag.clone());
+            }
+            dedup.insert(path_c.clone(), Some("tag-1".to_owned()));
+            assert_eq!(
+                dedup.active_count(),
+                2,
+                "permutation {perm:?} must collapse bridged path/tag duplicates into one slot"
+            );
+            assert_eq!(dedup.into_paths().len(), 2);
+        }
     }
 }

@@ -75,8 +75,8 @@ pub fn clean_douban_character_role(role: &str) -> String {
         s = re_latin_tail().replace(&s, "").trim().to_owned();
     }
     match s.to_lowercase().as_str() {
-        "演员" | "配音" | "配音演员" | "导演" | "编剧" | "制片人" | "主演" | "actor" | "actress"
-        | "voice" | "director" | "writer" | "producer" => String::new(),
+        "演员" | "配音" | "配音演员" | "导演" | "编剧" | "制片人" | "主演" | "actor"
+        | "actress" | "voice" | "director" | "writer" | "producer" => String::new(),
         _ => s,
     }
 }
@@ -355,7 +355,10 @@ impl DoubanClient {
             .http
             .get(&endpoint)
             .header("User-Agent", DOUBAN_MOBILE_UA)
-            .header("Referer", format!("https://m.douban.com/movie/subject/{sid}/"))
+            .header(
+                "Referer",
+                format!("https://m.douban.com/movie/subject/{sid}/"),
+            )
             .send()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
@@ -628,8 +631,8 @@ mod tests {
 
     #[tokio::test]
     async fn caches_douban_search_detail_and_imdb_lookups_with_type_isolation() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let hits = Arc::new(AtomicUsize::new(0));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

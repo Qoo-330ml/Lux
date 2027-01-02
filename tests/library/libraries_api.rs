@@ -1307,7 +1307,20 @@ async fn admin_can_update_independent_library_schedules_without_restart()
     )
     .fetch_all(database.pool())
     .await?;
-    assert_eq!(scheduled_tasks.len(), 4);
+    // 4 library tasks (2 per library) plus the built-in global STRM_MEDIA_INFO scheduled task.
+    assert_eq!(scheduled_tasks.len(), 5);
+    assert_eq!(
+        scheduled_tasks
+            .iter()
+            .filter(|(owner, _, _, _, _)| owner != "global")
+            .count(),
+        4
+    );
+    assert!(
+        scheduled_tasks
+            .iter()
+            .any(|(owner, task, _, _, _)| owner == "global" && task == "STRM_MEDIA_INFO")
+    );
     assert!(
         scheduled_tasks
             .iter()
@@ -1611,7 +1624,13 @@ async fn admin_can_list_and_update_library_schedules_from_operations_page()
         .send()
         .await?;
     assert_eq!(initial_tasks.status(), reqwest::StatusCode::OK);
-    assert_eq!(initial_tasks.json::<Value>().await?["total"], 0);
+    let initial_tasks_body: Value = initial_tasks.json().await?;
+    // Built-in STRM media-info plugin registers 1 global scheduled task at startup.
+    assert_eq!(initial_tasks_body["total"], 1);
+    assert_eq!(
+        initial_tasks_body["scheduledTasks"][0]["taskType"],
+        "STRM_MEDIA_INFO"
+    );
 
     let created = client
         .post(format!("{base_url}/api/v1/admin/libraries"))
@@ -1635,7 +1654,7 @@ async fn admin_can_list_and_update_library_schedules_from_operations_page()
         .await?;
     assert_eq!(registered.status(), reqwest::StatusCode::OK);
     let registered_body: Value = registered.json().await?;
-    assert_eq!(registered_body["total"], 2);
+    assert_eq!(registered_body["total"], 3);
     assert_eq!(
         registered_body["scheduledTasks"]
             .as_array()
@@ -1673,7 +1692,7 @@ async fn admin_can_list_and_update_library_schedules_from_operations_page()
         .await?;
     assert_eq!(listed.status(), reqwest::StatusCode::OK);
     let listed_body: Value = listed.json().await?;
-    assert_eq!(listed_body["total"], 2);
+    assert_eq!(listed_body["total"], 3);
     let tasks = listed_body["scheduledTasks"]
         .as_array()
         .ok_or("missing scheduled tasks")?;

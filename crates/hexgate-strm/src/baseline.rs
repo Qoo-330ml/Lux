@@ -3,10 +3,10 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
-use hexgate_core::{normalize_cloud_path, HexError, Result};
+use hexgate_core::{HexError, Result, normalize_cloud_path};
 use hexgate_db::{Store, StrmIncrementalBaselineRow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,8 +106,10 @@ impl BaselineDiff {
 
 /// Compute exact set diff between a previous STRM baseline snapshot and the current scan.
 pub fn diff_baselines(prev: &[ObservedFile], curr: &[ObservedFile]) -> BaselineDiff {
-    let prev_map: HashMap<&str, &ObservedFile> = prev.iter().map(|f| (f.path.as_str(), f)).collect();
-    let curr_map: HashMap<&str, &ObservedFile> = curr.iter().map(|f| (f.path.as_str(), f)).collect();
+    let prev_map: HashMap<&str, &ObservedFile> =
+        prev.iter().map(|f| (f.path.as_str(), f)).collect();
+    let curr_map: HashMap<&str, &ObservedFile> =
+        curr.iter().map(|f| (f.path.as_str(), f)).collect();
 
     let mut diff = BaselineDiff::default();
     for f in curr {
@@ -416,7 +418,11 @@ pub async fn save_baseline_snapshot(
     let effective_gen = if binding_generation > 0 {
         binding_generation
     } else {
-        store.get_binding_generation_high_water().await.unwrap_or(1).max(1)
+        store
+            .get_binding_generation_high_water()
+            .await
+            .unwrap_or(1)
+            .max(1)
     };
     let payload = encode_baseline_snapshot_gzip(snapshot)?;
     let now = chrono::Utc::now().to_rfc3339();
@@ -591,7 +597,11 @@ mod tests {
         assert_eq!(diff.removed[0].name, "Old.mkv");
 
         // Verify stored blob has gzip magic header AND Go-compatible string maps for dir_map/file_map
-        let raw_row = store.get_strm_baseline("task-movies").await.unwrap().unwrap();
+        let raw_row = store
+            .get_strm_baseline("task-movies")
+            .await
+            .unwrap()
+            .unwrap();
         let bytes = raw_row.snapshot_gzip.unwrap();
         assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
 
@@ -604,7 +614,10 @@ mod tests {
         let mut raw_json = String::new();
         dec.read_to_string(&mut raw_json).unwrap();
         let go_view: GoPayload = serde_json::from_str(&raw_json).unwrap();
-        assert_eq!(go_view.dir_map.get("cid0").map(String::as_str), Some("Movies"));
+        assert_eq!(
+            go_view.dir_map.get("cid0").map(String::as_str),
+            Some("Movies")
+        );
         assert_eq!(
             go_view.file_map.get("1").map(String::as_str),
             Some("Movies/A.mkv")
@@ -630,10 +643,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(load_baseline_snapshot(&store, "legacy-go")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            load_baseline_snapshot(&store, "legacy-go")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

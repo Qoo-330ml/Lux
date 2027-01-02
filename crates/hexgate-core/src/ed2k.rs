@@ -109,26 +109,28 @@ impl Md4Hasher {
         let [mut a, mut b, mut c, mut d] = *state;
 
         // Round 1
-        const R1: [[usize; 4]; 4] = [
-            [0, 1, 2, 3],
-            [4, 5, 6, 7],
-            [8, 9, 10, 11],
-            [12, 13, 14, 15],
-        ];
+        const R1: [[usize; 4]; 4] = [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14, 15]];
         for [i0, i1, i2, i3] in R1 {
-            a = a.wrapping_add((b & c) | (!b & d)).wrapping_add(x[i0]).rotate_left(3);
-            d = d.wrapping_add((a & b) | (!a & c)).wrapping_add(x[i1]).rotate_left(7);
-            c = c.wrapping_add((d & a) | (!d & b)).wrapping_add(x[i2]).rotate_left(11);
-            b = b.wrapping_add((c & d) | (!c & a)).wrapping_add(x[i3]).rotate_left(19);
+            a = a
+                .wrapping_add((b & c) | (!b & d))
+                .wrapping_add(x[i0])
+                .rotate_left(3);
+            d = d
+                .wrapping_add((a & b) | (!a & c))
+                .wrapping_add(x[i1])
+                .rotate_left(7);
+            c = c
+                .wrapping_add((d & a) | (!d & b))
+                .wrapping_add(x[i2])
+                .rotate_left(11);
+            b = b
+                .wrapping_add((c & d) | (!c & a))
+                .wrapping_add(x[i3])
+                .rotate_left(19);
         }
 
         // Round 2
-        const R2: [[usize; 4]; 4] = [
-            [0, 4, 8, 12],
-            [1, 5, 9, 13],
-            [2, 6, 10, 14],
-            [3, 7, 11, 15],
-        ];
+        const R2: [[usize; 4]; 4] = [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15]];
         for [i0, i1, i2, i3] in R2 {
             a = a
                 .wrapping_add((b & c) | (b & d) | (c & d))
@@ -153,12 +155,7 @@ impl Md4Hasher {
         }
 
         // Round 3
-        const R3: [[usize; 4]; 4] = [
-            [0, 8, 4, 12],
-            [2, 10, 6, 14],
-            [1, 9, 5, 13],
-            [3, 11, 7, 15],
-        ];
+        const R3: [[usize; 4]; 4] = [[0, 8, 4, 12], [2, 10, 6, 14], [1, 9, 5, 13], [3, 11, 7, 15]];
         for [i0, i1, i2, i3] in R3 {
             a = a
                 .wrapping_add(b ^ c ^ d)
@@ -406,10 +403,7 @@ pub fn hash_file(path: impl AsRef<Path>) -> Result<Ed2kHashResult> {
     let path = path.as_ref();
     let file = File::open(path)?;
     let (hash_hex, size) = hash_reader(file)?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let link = format_link(file_name, size, &hash_hex);
     Ok(Ed2kHashResult {
         hash_hex,
@@ -503,8 +497,7 @@ mod tests {
         assert_eq!(parsed.file_size, 1_512_345_678);
         assert_eq!(parsed.hash_hex, "8DD8DE383F11AAEA9D818587C21665EA");
 
-        let no_slash =
-            "ED2K://|file|%E5%AD%97%E5%B9%95%E5%A4%87%E4%BB%BD.rar|123456|44444444444444444444444444444444|";
+        let no_slash = "ED2K://|file|%E5%AD%97%E5%B9%95%E5%A4%87%E4%BB%BD.rar|123456|44444444444444444444444444444444|";
         let parsed2 = parse_ed2k_link(no_slash).unwrap();
         assert_eq!(parsed2.file_name, "字幕备份.rar");
         assert_eq!(parsed2.file_size, 123_456);

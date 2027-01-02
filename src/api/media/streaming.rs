@@ -231,7 +231,7 @@ pub(in super::super) struct ExternalPlayUrlResponse {
 /// so external players (Infuse / IINA / MPV / PotPlayer / VLC) can stream local files and
 /// `hexgate://` STRM items without browser cookies while honoring Lux auth, ACL, and expiry rules.
 pub(in super::super) async fn lux_external_play_url(
-    WebUser(user): WebUser,
+    WebCsrfUser(user): WebCsrfUser,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<LuxStreamQuery>,
@@ -670,7 +670,7 @@ pub(in super::super) async fn emby_stream_principal(
         let client_ip = super::request_access_ip(headers, state)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        match service
+        let live_user = match service
             .authorize_emby_direct_playback_ticket_with_ip(
                 &ticket_user_id,
                 play_session_id,
@@ -680,10 +680,13 @@ pub(in super::super) async fn emby_stream_principal(
             )
             .await
         {
-            Ok(()) => {}
+            Ok(live_user) => live_user,
             Err(crate::application::playback::session::WebPlaybackSessionError::NotFound) => {
                 return Err(StatusCode::UNAUTHORIZED);
             }
+            Err(
+                crate::application::playback::session::WebPlaybackSessionError::PlaybackPolicyDenied,
+            ) => return Err(StatusCode::FORBIDDEN),
             Err(
                 crate::application::playback::session::WebPlaybackSessionError::Expired
                 | crate::application::playback::session::WebPlaybackSessionError::NotActive,
@@ -693,8 +696,8 @@ pub(in super::super) async fn emby_stream_principal(
                 | crate::application::playback::session::WebPlaybackSessionError::Storage(_),
             ) => return Err(StatusCode::SERVICE_UNAVAILABLE),
             Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        }
-        return Ok(AccessPrincipal::new(user_id, is_admin));
+        };
+        return Ok(AccessPrincipal::new(user_id, live_user.is_admin));
     }
 
     // `/Videos/{id}/stream` is on the playback allow-list, so a playback-only token is honored here.

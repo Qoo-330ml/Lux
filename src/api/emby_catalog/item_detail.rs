@@ -143,6 +143,9 @@ pub(in super::super) async fn emby_update_item(
         }
         Err(status) => return status.into_response(),
     }
+    if !auth_principal.can_manage_server() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let principal = match emby_access_principal(&auth_principal, None) {
         Ok(principal) => principal,
         Err(status) => return status.into_response(),
@@ -161,6 +164,9 @@ pub(in super::super) async fn emby_update_item(
         .as_deref()
         .is_some_and(|item_type| !item_type.eq_ignore_ascii_case("Person"))
     {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !emby_person_update_is_bounded(&request) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let access = state.access();
@@ -193,6 +199,15 @@ pub(in super::super) async fn emby_update_item(
         Err(PeopleError::InvalidComponent(_)) => return StatusCode::BAD_REQUEST.into_response(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+    record_audit_event(
+        &state,
+        &headers,
+        "PERSON_METADATA_EDITED",
+        Some("person"),
+        Some(&item_id),
+        r#"{"source":"emby_item_update"}"#,
+    )
+    .await;
     match people.find_person(&library_ids, "Actor", &item_id).await {
         Ok(Some(person)) => {
             let fields = emby_detail_fields(query.fields.as_deref());
@@ -206,6 +221,37 @@ pub(in super::super) async fn emby_update_item(
         Ok(None) | Err(PeopleError::InvalidComponent(_)) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Enforces the same field-size bounds as `lux_people::person_update_is_bounded`.
+fn emby_person_update_is_bounded(request: &EmbyPersonUpdateRequest) -> bool {
+    const MAX_PERSON_TEXT_BYTES: usize = 64 * 1024;
+    const MAX_PERSON_LIST_ITEMS: usize = 256;
+    const MAX_PERSON_LIST_VALUE_BYTES: usize = 2048;
+    let text_is_bounded =
+        |value: Option<&String>| value.is_none_or(|value| value.len() <= MAX_PERSON_TEXT_BYTES);
+    let values_are_bounded = |values: &[String]| {
+        values.len() <= MAX_PERSON_LIST_ITEMS
+            && values
+                .iter()
+                .all(|value| value.len() <= MAX_PERSON_LIST_VALUE_BYTES)
+    };
+    request.name.len() <= 128
+        && text_is_bounded(request.overview.as_ref())
+        && text_is_bounded(request.birth_date.as_ref())
+        && text_is_bounded(request.death_date.as_ref())
+        && text_is_bounded(request.known_for_department.as_ref())
+        && text_is_bounded(request.place_of_birth.as_ref())
+        && text_is_bounded(request.premiere_date.as_ref())
+        && request.provider_ids.len() <= MAX_PERSON_LIST_ITEMS
+        && request
+            .provider_ids
+            .iter()
+            .all(|(provider, id)| provider.len() <= 128 && id.len() <= MAX_PERSON_LIST_VALUE_BYTES)
+        && values_are_bounded(&request.genres)
+        && values_are_bounded(&request.tags)
+        && values_are_bounded(&request.production_locations)
+        && values_are_bounded(&request.taglines)
 }
 
 /// Whether the request body explicitly edits a `Person` item.

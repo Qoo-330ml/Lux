@@ -9,7 +9,7 @@ use sqlx::{QueryBuilder, Sqlite};
 use tracing::warn;
 
 use crate::models::*;
-use crate::repos::{db_err, now_iso, Store};
+use crate::repos::{Store, db_err, now_iso};
 use crate::{parse_compat_timestamp, with_busy_retry};
 
 const DEFAULT_LOG_SEARCH_WINDOW_DAYS: i64 = 7;
@@ -224,9 +224,9 @@ fn match_iso_timestamp_end(bytes: &[u8], i: usize) -> Option<usize> {
             let is_utc_gmt = abbr.eq_ignore_ascii_case(b"UTC") || abbr.eq_ignore_ascii_case(b"GMT");
             let is_after_offset_tz = saw_numeric_offset
                 && (2..=5).contains(&abbr.len())
-                && abbr
-                    .iter()
-                    .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'+' | b'-'));
+                && abbr.iter().all(|&c| {
+                    c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'+' | b'-')
+                });
             if is_utc_gmt || is_after_offset_tz {
                 end = abbr_end;
             }
@@ -666,14 +666,10 @@ impl Store {
         let now = Utc::now();
         let levels = normalize_log_levels_filter(q.level.as_deref());
         let categories = normalize_log_categories_filter(q.category.as_deref());
-        let search_trimmed = q
-            .search
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let search_trimmed = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let search_days = normalize_search_window_days(q.days);
-        let search_cutoff_iso = search_trimmed
-            .map(|_| (now - ChronoDuration::days(search_days)).to_rfc3339());
+        let search_cutoff_iso =
+            search_trimmed.map(|_| (now - ChronoDuration::days(search_days)).to_rfc3339());
         let after_id = q.after_id.unwrap_or(0).max(0);
         let limit = q.limit.unwrap_or(50).clamp(1, 500);
         let page = q.page.unwrap_or(1).max(1);
@@ -882,14 +878,10 @@ impl Store {
         let now = Utc::now();
         let levels = normalize_log_levels_filter(q.level.as_deref());
         let categories = normalize_log_categories_filter(q.category.as_deref());
-        let search_trimmed = q
-            .search
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let search_trimmed = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let search_days = normalize_search_window_days(q.days);
-        let search_cutoff_iso = search_trimmed
-            .map(|_| (now - ChronoDuration::days(search_days)).to_rfc3339());
+        let search_cutoff_iso =
+            search_trimmed.map(|_| (now - ChronoDuration::days(search_days)).to_rfc3339());
         let limit = q
             .limit
             .unwrap_or(DEFAULT_LOG_EXPORT_LIMIT)
@@ -1016,19 +1008,39 @@ impl Store {
 
         let push_where = |qb: &mut QueryBuilder<Sqlite>| {
             qb.push(" WHERE 1 = 1");
-            if let Some(v) = q.event_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = q
+                .event_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND event_type = ");
                 qb.push_bind(v.to_string());
             }
-            if let Some(v) = q.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = q
+                .category
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND category = ");
                 qb.push_bind(v.to_string());
             }
-            if let Some(v) = q.driver_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = q
+                .driver_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND driver_type = ");
                 qb.push_bind(v.to_string());
             }
-            if let Some(v) = q.account_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = q
+                .account_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND account_name = ");
                 qb.push_bind(v.to_string());
             }
@@ -1047,11 +1059,21 @@ impl Store {
                 qb.push_bind(like);
                 qb.push(" ESCAPE '\\')");
             }
-            if let Some(v) = q.start_time.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = q
+                .start_time
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND created_at >= ");
                 qb.push_bind(v.to_string());
             }
-            if let Some(v) = q.end_time.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(v) = q
+                .end_time
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qb.push(" AND created_at <= ");
                 qb.push_bind(v.to_string());
             }
@@ -1259,7 +1281,11 @@ impl Store {
         }
         let cat = category.trim().to_ascii_lowercase();
         let title: String = sample_title.trim().chars().take(200).collect();
-        let cooldown = if cooldown_secs <= 0 { 600 } else { cooldown_secs };
+        let cooldown = if cooldown_secs <= 0 {
+            600
+        } else {
+            cooldown_secs
+        };
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let cooldown_until_str = (now + ChronoDuration::seconds(cooldown)).to_rfc3339();
@@ -1455,11 +1481,46 @@ impl Store {
             };
         }
 
-        clean_table!(system_logs, "system_logs", "id", "created_at", cutoff_30d, "");
-        clean_table!(api_request_logs, "api_request_logs", "id", "created_at", cutoff_30d, "");
-        clean_table!(transfer_logs, "transfer_logs", "id", "created_at", cutoff_90d, "");
-        clean_table!(upload_records, "upload_records", "id", "created_at", cutoff_90d, "");
-        clean_table!(strm_task_records, "strm_task_records", "id", "created_at", cutoff_90d, "");
+        clean_table!(
+            system_logs,
+            "system_logs",
+            "id",
+            "created_at",
+            cutoff_30d,
+            ""
+        );
+        clean_table!(
+            api_request_logs,
+            "api_request_logs",
+            "id",
+            "created_at",
+            cutoff_30d,
+            ""
+        );
+        clean_table!(
+            transfer_logs,
+            "transfer_logs",
+            "id",
+            "created_at",
+            cutoff_90d,
+            ""
+        );
+        clean_table!(
+            upload_records,
+            "upload_records",
+            "id",
+            "created_at",
+            cutoff_90d,
+            ""
+        );
+        clean_table!(
+            strm_task_records,
+            "strm_task_records",
+            "id",
+            "created_at",
+            cutoff_90d,
+            ""
+        );
         clean_table!(
             strm_life_event_processed,
             "strm_life_event_processed",
@@ -1476,8 +1537,22 @@ impl Store {
             cutoff_7d,
             ""
         );
-        clean_table!(path_pickcode, "path_pickcode", "id", "updated_at", cutoff_30d, "");
-        clean_table!(emby_path_cache, "emby_path_cache", "id", "updated_at", cutoff_30d, "");
+        clean_table!(
+            path_pickcode,
+            "path_pickcode",
+            "id",
+            "updated_at",
+            cutoff_30d,
+            ""
+        );
+        clean_table!(
+            emby_path_cache,
+            "emby_path_cache",
+            "id",
+            "updated_at",
+            cutoff_30d,
+            ""
+        );
         clean_table!(
             resource_candidates,
             "resource_candidates",
@@ -1510,7 +1585,14 @@ impl Store {
             cutoff_90d,
             "ended_at IS NOT NULL"
         );
-        clean_table!(emby_risk_events, "emby_risk_events", "id", "created_at", cutoff_90d, "");
+        clean_table!(
+            emby_risk_events,
+            "emby_risk_events",
+            "id",
+            "created_at",
+            cutoff_90d,
+            ""
+        );
 
         if let Err(err) = sqlx::query("PRAGMA optimize").execute(self.pool()).await {
             warn!(error = %err, "PRAGMA optimize failed after cleanup");

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -360,7 +360,11 @@ impl DualDriver115 {
         }
         let mut cur_id = "0".to_owned();
         let mut last = None;
-        for seg in norm.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+        for seg in norm
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+        {
             let items = Self::list_dir_via_open(open, &cur_id).await?;
             let found = items
                 .into_iter()
@@ -371,7 +375,8 @@ impl DualDriver115 {
             cur_id = found.id.clone();
             last = Some(found);
         }
-        let mut res = last.ok_or_else(|| HexError::NotFound(format!("115 open dir not found: {norm}")))?;
+        let mut res =
+            last.ok_or_else(|| HexError::NotFound(format!("115 open dir not found: {norm}")))?;
         res.path = norm;
         Ok(res)
     }
@@ -409,7 +414,10 @@ impl StorageDriver for DualDriver115 {
         if let Some(open) = self.prefer_open_for_write() {
             let (res, _) = route_dual_op(
                 || Self::walk_dir_by_path_via_open(open, path),
-                || self.cookie_driver.get_dir_by_path_with_priority(path, priority),
+                || {
+                    self.cookie_driver
+                        .get_dir_by_path_with_priority(path, priority)
+                },
                 self.config.allow_fallback,
             )
             .await?;
@@ -474,7 +482,11 @@ impl StorageDriver for DualDriver115 {
             .await?;
             return Ok(res);
         }
-        match self.cookie_driver.search_file_in_dir(parent_dir_id, name).await {
+        match self
+            .cookie_driver
+            .search_file_in_dir(parent_dir_id, name)
+            .await
+        {
             Ok(v) => Ok(v),
             Err(err) => {
                 if !self.config.allow_fallback || should_abort_fallback(&err) {
@@ -1085,7 +1097,13 @@ mod tests {
         assert!(dual_mismatch.prefer_open_for_read().is_none());
         assert!(dual_mismatch.prefer_open_for_write().is_none());
         assert!(dual_mismatch.fallback_open().is_none());
-        assert!(dual_mismatch.resolve_cloud_hls("pc101").await.unwrap().is_none());
+        assert!(
+            dual_mismatch
+                .resolve_cloud_hls("pc101")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Even OpenFirstAll refuses cross-UID open routing
         let dual_open_all = DualDriver115::new_with_config(
@@ -1119,7 +1137,13 @@ mod tests {
         assert!(!dual_unknown.is_open_uid_matched());
         assert!(dual_unknown.prefer_open_for_read().is_none());
         assert!(dual_unknown.fallback_open().is_none());
-        assert!(dual_unknown.resolve_cloud_hls("pc101").await.unwrap().is_none());
+        assert!(
+            dual_unknown
+                .resolve_cloud_hls("pc101")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // 3. Matching UID under CookieOnly refuses open read/write/fallback routing
         let matched_open = Arc::new(

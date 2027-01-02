@@ -8727,8 +8727,14 @@ mod tests {
             cfg.strm.tasks.clear();
         }
 
-        let (st, raw) =
-            call_api_raw(&app, "GET", "/api/strm/life-events/status", Some(&tok), None).await;
+        let (st, raw) = call_api_raw(
+            &app,
+            "GET",
+            "/api/strm/life-events/status",
+            Some(&tok),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "raw={raw}");
         let body: Value = serde_json::from_str(&raw).unwrap();
         let accounts = body["accounts"].as_array().unwrap();
@@ -8740,7 +8746,9 @@ mod tests {
         assert_eq!(accounts[0]["account_key"], "uid:99999");
         assert_eq!(body["running"], false);
         assert!(
-            body["not_running_reason"].as_str().is_some_and(|s| !s.is_empty()),
+            body["not_running_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
             "should explain why listener is not running: {body:?}"
         );
     }

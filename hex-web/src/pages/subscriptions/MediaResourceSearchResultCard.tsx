@@ -12,6 +12,7 @@ import {
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { safeHttpUrl } from "@/lib/utils"
 import {
   formatBytes,
   formatPublished,
@@ -57,6 +58,7 @@ export default function MediaResourceSearchResultCard({
   const canOffline = item.actions.includes("cloud_offline") && hasOfflineStorages
   const canHexPool = item.actions.includes("hexpool_receive")
   const canCopy = item.actions.includes("copy_link") && Boolean(item.download_url || item.ed2k)
+  const safeDetailUrl = safeHttpUrl(item.detail_url)
   const isLocked = Boolean(item.requires_unlock && !item.download_url)
   const unlockCost = isLocked ? (item.unlock_cost || 0) : 0
 
@@ -236,7 +238,7 @@ export default function MediaResourceSearchResultCard({
             )}
           </div>
 
-          {(canCopy || item.detail_url) && (
+          {(canCopy || safeDetailUrl) && (
             <div className="flex items-center gap-1">
               {canCopy && (
                 <Button
@@ -250,14 +252,14 @@ export default function MediaResourceSearchResultCard({
                   复制
                 </Button>
               )}
-              {item.detail_url && (
+              {safeDetailUrl && (
                 <Button
                   size="xs"
                   variant="ghost"
                   className="h-6 px-1.5 text-[11px] text-muted-foreground"
                   asChild
                 >
-                  <a href={item.detail_url} target="_blank" rel="noreferrer">
+                  <a href={safeDetailUrl} target="_blank" rel="noopener noreferrer">
                     <ExternalLink className="h-3 w-3" />
                     原页
                   </a>

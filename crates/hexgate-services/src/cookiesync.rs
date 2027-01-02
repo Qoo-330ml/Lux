@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use aes::Aes256;
 use base64::Engine as _;
-use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use chrono::Utc;
 use hexgate_core::config::PluginInstanceConfig;
 use hexgate_core::{HexError, Result};
@@ -74,8 +74,8 @@ impl PtSitePreset {
     pub fn effective_domains(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for raw in std::iter::once(self.base_url.as_str())
-            .chain(self.domains.iter().map(String::as_str))
+        for raw in
+            std::iter::once(self.base_url.as_str()).chain(self.domains.iter().map(String::as_str))
         {
             let h = normalize_host(raw);
             if !h.is_empty() && seen.insert(h.clone()) {
@@ -130,36 +130,66 @@ pub fn builtin_pt_site_catalog() -> Vec<PtSitePreset> {
             "https://ptchdbits.co",
             &["ptchdbits.co", "chdbits.co", "chdbits.xyz"],
         ),
-        nexus("audiences", "Audiences (观众)", "https://audiences.me", &["audiences.me"]),
-        nexus("ourbits", "OurBits (我堡)", "https://ourbits.club", &["ourbits.club"]),
+        nexus(
+            "audiences",
+            "Audiences (观众)",
+            "https://audiences.me",
+            &["audiences.me"],
+        ),
+        nexus(
+            "ourbits",
+            "OurBits (我堡)",
+            "https://ourbits.club",
+            &["ourbits.club"],
+        ),
         nexus(
             "hdhome",
             "HDHome (家园)",
             "https://hdhome.org",
             &["hdhome.org", "www.hdhome.org"],
         ),
-        nexus("ssd", "SpringSunday (不可说)", "https://springsunday.net", &["springsunday.net"]),
+        nexus(
+            "ssd",
+            "SpringSunday (不可说)",
+            "https://springsunday.net",
+            &["springsunday.net"],
+        ),
         nexus(
             "pter",
             "PTerClub (猫站)",
             "https://pterclub.net",
             &["pterclub.net", "pterclub.com"],
         ),
-        nexus("keepfrds", "KEEPFRDS (朋友)", "https://pt.keepfrds.com", &["pt.keepfrds.com"]),
+        nexus(
+            "keepfrds",
+            "KEEPFRDS (朋友)",
+            "https://pt.keepfrds.com",
+            &["pt.keepfrds.com"],
+        ),
         nexus(
             "hhanclub",
             "HHanClub (憨憨)",
             "https://hhanclub.net",
             &["hhanclub.net", "hhanclub.top"],
         ),
-        nexus("ubits", "UBits (你堡)", "https://ubits.club", &["ubits.club"]),
+        nexus(
+            "ubits",
+            "UBits (你堡)",
+            "https://ubits.club",
+            &["ubits.club"],
+        ),
         nexus(
             "hddolby",
             "HDDolby (杜比)",
             "https://www.hddolby.com",
             &["www.hddolby.com", "hddolby.com"],
         ),
-        nexus("hdfans", "HDFans (红豆饭)", "https://hdfans.org", &["hdfans.org"]),
+        nexus(
+            "hdfans",
+            "HDFans (红豆饭)",
+            "https://hdfans.org",
+            &["hdfans.org"],
+        ),
         nexus("hdtime", "HDTime", "https://hdtime.org", &["hdtime.org"]),
         nexus(
             "hdarea",
@@ -167,7 +197,12 @@ pub fn builtin_pt_site_catalog() -> Vec<PtSitePreset> {
             "https://hdarea.club",
             &["hdarea.club", "www.hdarea.co"],
         ),
-        nexus("hdvideo", "HDVideo", "https://hdvideo.one", &["hdvideo.one"]),
+        nexus(
+            "hdvideo",
+            "HDVideo",
+            "https://hdvideo.one",
+            &["hdvideo.one"],
+        ),
         nexus(
             "pthome",
             "PTHome (铂金家)",
@@ -187,7 +222,12 @@ pub fn builtin_pt_site_catalog() -> Vec<PtSitePreset> {
             "https://www.agsvpt.com",
             &["www.agsvpt.com", "agsvpt.com", "pt.agsvpt.cn"],
         ),
-        nexus("soulvoice", "SoulVoice (聆音)", "https://pt.soulvoice.club", &["pt.soulvoice.club"]),
+        nexus(
+            "soulvoice",
+            "SoulVoice (聆音)",
+            "https://pt.soulvoice.club",
+            &["pt.soulvoice.club"],
+        ),
         nexus(
             "nicept",
             "NicePT (老师)",
@@ -200,11 +240,26 @@ pub fn builtin_pt_site_catalog() -> Vec<PtSitePreset> {
             "https://tjupt.org",
             &["tjupt.org", "www.tjupt.org"],
         ),
-        nexus("hares", "HaresClub (白兔)", "https://club.hares.top", &["club.hares.top"]),
+        nexus(
+            "hares",
+            "HaresClub (白兔)",
+            "https://club.hares.top",
+            &["club.hares.top"],
+        ),
         nexus("zmpt", "ZMPt (织梦)", "https://zmpt.cc", &["zmpt.cc"]),
         nexus("carpt", "CarPT (车库)", "https://carpt.net", &["carpt.net"]),
-        nexus("redleaves", "RedLeaves (红叶)", "https://leaves.red", &["leaves.red"]),
-        nexus("ttg", "TTG (听听歌)", "https://totheglory.im", &["totheglory.im"]),
+        nexus(
+            "redleaves",
+            "RedLeaves (红叶)",
+            "https://leaves.red",
+            &["leaves.red"],
+        ),
+        nexus(
+            "ttg",
+            "TTG (听听歌)",
+            "https://totheglory.im",
+            &["totheglory.im"],
+        ),
     ]
 }
 
@@ -727,8 +782,7 @@ mod tests {
         assert_eq!(&decoded_raw[..8], b"Salted__");
         assert_eq!(&decoded_raw[8..16], &salt);
 
-        let decrypted =
-            decrypt_cookiecloud_payload(&encrypted, "uuid-abc", "secret-pass").unwrap();
+        let decrypted = decrypt_cookiecloud_payload(&encrypted, "uuid-abc", "secret-pass").unwrap();
         assert_eq!(decrypted.cookie_data.len(), 2);
 
         // Wrong password must fail cleanly
@@ -745,7 +799,12 @@ mod tests {
     fn builtin_catalog_has_28_sites_and_filters_expired_cookies_into_inst_token() {
         assert_eq!(builtin_pt_site_catalog().len(), 28);
         assert_eq!(find_pt_preset_by_id("m-team").unwrap().id, "mteam");
-        assert_eq!(match_pt_preset_by_host("https://chdbits.xyz/torrents.php").unwrap().id, "chdbits");
+        assert_eq!(
+            match_pt_preset_by_host("https://chdbits.xyz/torrents.php")
+                .unwrap()
+                .id,
+            "chdbits"
+        );
 
         let mut cookie_data = BTreeMap::new();
         cookie_data.insert(
@@ -795,7 +854,10 @@ mod tests {
         assert_eq!(instances[0].token, "c_secure_uid=alive");
         assert!(!instances[0].extra.contains_key("cookie"));
         assert_eq!(
-            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            instances[0]
+                .extra
+                .get("user_agent")
+                .and_then(|v| v.as_str()),
             Some("Mozilla/5.0 CustomUA")
         );
     }
@@ -826,22 +888,23 @@ mod tests {
             ..Default::default()
         };
 
-        let make_inst = |id: &str, url: &str, token: &str, driver: Option<&str>, auth: Option<&str>| {
-            let mut inst = PluginInstanceConfig {
-                id: id.into(),
-                plugin_type: "pt".into(),
-                base_url: url.into(),
-                token: token.into(),
-                ..Default::default()
+        let make_inst =
+            |id: &str, url: &str, token: &str, driver: Option<&str>, auth: Option<&str>| {
+                let mut inst = PluginInstanceConfig {
+                    id: id.into(),
+                    plugin_type: "pt".into(),
+                    base_url: url.into(),
+                    token: token.into(),
+                    ..Default::default()
+                };
+                if let Some(d) = driver {
+                    insert_extra_string(&mut inst.extra, "driver", d);
+                }
+                if let Some(a) = auth {
+                    insert_extra_string(&mut inst.extra, "auth_type", a);
+                }
+                inst
             };
-            if let Some(d) = driver {
-                insert_extra_string(&mut inst.extra, "driver", d);
-            }
-            if let Some(a) = auth {
-                insert_extra_string(&mut inst.extra, "auth_type", a);
-            }
-            inst
-        };
 
         let mut instances = vec![
             make_inst(
@@ -1006,7 +1069,10 @@ mod tests {
         assert_eq!(r1.matched_sites, vec!["chdbits"]);
         assert_eq!(instances[0].token, "c_secure_uid=alive_v1");
         assert_eq!(
-            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            instances[0]
+                .extra
+                .get("user_agent")
+                .and_then(|v| v.as_str()),
             Some("Mozilla/5.0 FirstUA")
         );
 
@@ -1024,7 +1090,10 @@ mod tests {
         assert_eq!(r2.unchanged, 1);
         assert!(r2.matched_sites.is_empty());
         assert_eq!(
-            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            instances[0]
+                .extra
+                .get("user_agent")
+                .and_then(|v| v.as_str()),
             Some("Mozilla/5.0 FirstUA")
         );
 
@@ -1056,7 +1125,10 @@ mod tests {
         assert_eq!(r4.updated, 1);
         assert_eq!(r4.unchanged, 0);
         assert_eq!(
-            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            instances[0]
+                .extra
+                .get("user_agent")
+                .and_then(|v| v.as_str()),
             Some("Mozilla/5.0 FilledUA")
         );
 
@@ -1075,7 +1147,10 @@ mod tests {
         assert_eq!(r5.matched_sites, vec!["chdbits"]);
         assert_eq!(instances[0].token, "c_secure_uid=alive_v2");
         assert_eq!(
-            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            instances[0]
+                .extra
+                .get("user_agent")
+                .and_then(|v| v.as_str()),
             Some("Mozilla/5.0 FilledUA")
         );
     }

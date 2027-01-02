@@ -214,12 +214,13 @@ impl AccountBudgetRegistry {
 
         if priority == RequestPriority::Background {
             if let Some(until) = guard.cooldown_until
-                && until > now {
-                    return Err(HexError::RateLimitCooldown {
-                        account: guard.account_name.clone(),
-                        until: until.to_rfc3339(),
-                    });
-                }
+                && until > now
+            {
+                return Err(HexError::RateLimitCooldown {
+                    account: guard.account_name.clone(),
+                    until: until.to_rfc3339(),
+                });
+            }
             let bg_limit = guard.background_limit();
             if bg_limit > 0 && guard.used >= bg_limit {
                 return Err(HexError::DailyBudgetExceeded {
@@ -242,9 +243,10 @@ impl AccountBudgetRegistry {
 
         // Reset escalation if last strike was > 2 hours ago.
         if let Some(last) = guard.last_rate_limit_at
-            && now.signed_duration_since(last).num_hours() >= 2 {
-                guard.rate_limit_strikes = 0;
-            }
+            && now.signed_duration_since(last).num_hours() >= 2
+        {
+            guard.rate_limit_strikes = 0;
+        }
         guard.last_rate_limit_at = Some(now);
         let idx = (guard.rate_limit_strikes as usize).min(COOLDOWN_DURATIONS_SECS.len() - 1);
         guard.rate_limit_strikes = guard.rate_limit_strikes.saturating_add(1);
@@ -391,7 +393,9 @@ fn qps_to_interval_nanos(qps: f64) -> u64 {
     if qps <= 0.0 || !qps.is_finite() {
         0
     } else {
-        Duration::from_secs_f64(1.0 / qps).as_nanos().min(u64::MAX as u128) as u64
+        Duration::from_secs_f64(1.0 / qps)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
     }
 }
 

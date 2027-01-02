@@ -18,12 +18,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hexgate_core::{HexError, Result, SubscriptionConfig};
 use hexgate_db::{
-    parse_compat_timestamp, DownloadEpisodeClaimInput, MediaItemRow, MediaPipelineJobRow,
-    MediaSeasonRow, PendingDeletionRow, ResourceCandidateRow, Store, SubscriptionActivityRow,
+    DownloadEpisodeClaimInput, MediaItemRow, MediaPipelineJobRow, MediaSeasonRow,
+    PendingDeletionRow, ResourceCandidateRow, Store, SubscriptionActivityRow,
     SubscriptionAttemptRow, SubscriptionNoticeRow, SubscriptionRow, SubscriptionWantedItemRow,
+    parse_compat_timestamp,
 };
 use hexgate_organizer::episode_plan::{
-    build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput,
+    EpisodePlanBuildInput, EpisodePlanFileInput, build_download_episode_plan,
 };
 use hexgate_organizer::media_context::{LockedMediaContext, MediaOrigin};
 use hexgate_organizer::parser::is_video_file;
@@ -31,30 +32,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::MediaIdentityMeta;
 use crate::identity::{
-    match_candidate_to_pending_units, match_prepared_identity, parse_candidate,
-    prepare_media_identity, CandidateIdentityInput, MediaIdentity,
+    CandidateIdentityInput, MediaIdentity, match_candidate_to_pending_units,
+    match_prepared_identity, parse_candidate, prepare_media_identity,
 };
 use crate::ruleset::{
-    evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id, snapshot_from_parsed,
-    QualitySnapshot,
+    QualitySnapshot, evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
+    snapshot_from_parsed,
 };
 use crate::scorer::CandidateInput;
 use crate::shares::{
-    commit_part_state_on_fulfilled, extract_115_share_code, merge_unique_parts,
-    revert_part_followup_state, wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
+    PartFollowupOptions, ShareCacheManager, commit_part_state_on_fulfilled, extract_115_share_code,
+    merge_unique_parts, revert_part_followup_state, wanted_unit_keys,
 };
 use crate::smart::{
-    is_smart_upgrade, load_smart_memory, quality_vector, smart_eligible, watchable,
-    WantedSelectionState,
+    WantedSelectionState, is_smart_upgrade, load_smart_memory, quality_vector, smart_eligible,
+    watchable,
 };
 use crate::upgrade::resolve_wash_target_remote_file_id;
 
-pub const DEFAULT_DELIVERY_ORDER: &[&str] = &[
-    "cloud_share",
-    "hexpool_rapid",
-    "cloud_offline",
-    "pt_upload",
-];
+pub const DEFAULT_DELIVERY_ORDER: &[&str] =
+    &["cloud_share", "hexpool_rapid", "cloud_offline", "pt_upload"];
 
 /// Canonical episode-claim scope key aligned with Go `EpisodeClaimScopeKey`:
 /// `"sub:{subscription_id}:s{season_number}"`.
@@ -172,15 +169,7 @@ pub fn normalize_storage_provider(raw: &str) -> String {
 
 fn is_115_token_match(lower: &str) -> bool {
     const EXACT_115: &[&str] = &[
-        "115",
-        "p115",
-        "open115",
-        "115open",
-        "115pan",
-        "115cdn",
-        "115drive",
-        "115cloud",
-        "dian115",
+        "115", "p115", "open115", "115open", "115pan", "115cdn", "115drive", "115cloud", "dian115",
     ];
     if EXACT_115.contains(&lower) {
         return true;
@@ -491,10 +480,7 @@ impl DeliveryCapabilities {
         self
     }
 
-    pub fn with_paid_unlock_allowed_instances(
-        mut self,
-        allowed: Option<HashSet<String>>,
-    ) -> Self {
+    pub fn with_paid_unlock_allowed_instances(mut self, allowed: Option<HashSet<String>>) -> Self {
         self.paid_unlock_allowed_instances = allowed.map(|set| {
             set.into_iter()
                 .map(|s| s.trim().to_ascii_lowercase())
@@ -706,14 +692,12 @@ pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandid
 
     let locked_ref = is_locked_dian115_reference_url(url)
         || (url.is_empty() && is_locked_dian115_reference_url(&input.external_id));
-    let requires_unlock = if input.unlocked
-        && !url.is_empty()
-        && !is_locked_dian115_reference_url(url)
-    {
-        false
-    } else {
-        input.requires_unlock || locked_ref
-    };
+    let requires_unlock =
+        if input.unlocked && !url.is_empty() && !is_locked_dian115_reference_url(url) {
+            false
+        } else {
+            input.requires_unlock || locked_ref
+        };
     let unlock_cost = if requires_unlock && !input.unlocked {
         i64::from(input.unlock_cost.max(0))
     } else {
@@ -978,7 +962,8 @@ pub fn route_candidate_delivery(
     let storage_prov = caps.canonical_provider();
     let cand_prov = normalize_storage_provider(&cand.provider);
     let hexpool_sha1 = extract_hexpool_sha1(cand);
-    let is_hexpool_cand = matches!(sk.as_str(), "hexpool" | "hexpool_rapid") && hexpool_sha1.is_some();
+    let is_hexpool_cand =
+        matches!(sk.as_str(), "hexpool" | "hexpool_rapid") && hexpool_sha1.is_some();
     let is_private_pt = source_plugin_type.trim().eq_ignore_ascii_case("pt")
         || sk == "pt"
         || is_private_pt_url(url);
@@ -1007,9 +992,7 @@ pub fn route_candidate_delivery(
     }
 
     // Hard block: arbitrary HTTP/HTTPS links MUST NEVER be sent to 115 offline or BT downloaders.
-    if link_kind == ResourceLinkKind::OtherHttps
-        && !is_hexpool_cand
-        && cand.ed2k.trim().is_empty()
+    if link_kind == ResourceLinkKind::OtherHttps && !is_hexpool_cand && cand.ed2k.trim().is_empty()
     {
         return (
             DeliveryRoute::Blocked {
@@ -1179,7 +1162,10 @@ pub fn route_candidate_delivery(
                 {
                     continue;
                 }
-                if !matches!(link_kind, ResourceLinkKind::Torrent | ResourceLinkKind::Magnet) {
+                if !matches!(
+                    link_kind,
+                    ResourceLinkKind::Torrent | ResourceLinkKind::Magnet
+                ) {
                     continue;
                 }
                 let dl_url = if !url.is_empty() {
@@ -1626,7 +1612,9 @@ pub async fn save_wanted_selection_state(
                 .await
         }
         _ => {
-            let _ = store.delete_user_preference(WANTED_STATE_USER_KEY, &key).await?;
+            let _ = store
+                .delete_user_preference(WANTED_STATE_USER_KEY, &key)
+                .await?;
             Ok(())
         }
     }
@@ -1637,7 +1625,10 @@ pub async fn load_wanted_selection_state(
     wanted_id: i64,
 ) -> Result<Option<WantedSelectionState>> {
     let key = format!("wanted:{wanted_id}:state");
-    let Some(row) = store.get_user_preference(WANTED_STATE_USER_KEY, &key).await? else {
+    let Some(row) = store
+        .get_user_preference(WANTED_STATE_USER_KEY, &key)
+        .await?
+    else {
         return Ok(None);
     };
     let parsed: WantedSelectionState = serde_json::from_str(&row.value_json).unwrap_or_default();
@@ -1902,8 +1893,7 @@ impl PostDeliveryOrchestrator {
         let selected_files_json =
             serde_json::to_string(&input.selected_files).unwrap_or_else(|_| "[]".to_owned());
 
-        let is_instant_cloud =
-            matches!(delivery_method.as_str(), "cloud_share" | "hexpool_rapid");
+        let is_instant_cloud = matches!(delivery_method.as_str(), "cloud_share" | "hexpool_rapid");
         let tracking_hash = if !input.download_hash.trim().is_empty() {
             input.download_hash.trim().to_owned()
         } else {
@@ -2010,20 +2000,19 @@ impl PostDeliveryOrchestrator {
             prev_sels.push(prev_sel);
         }
 
-        let resolve_unit_followup =
-            |wanted_id: i64, prev_sel: &WantedSelectionState| -> bool {
-                if !input.per_unit_part_followup.is_empty() {
-                    input
-                        .per_unit_part_followup
-                        .get(&wanted_id)
-                        .copied()
-                        .unwrap_or(false)
-                } else if input.part_followup_pending || !input.active_part_nums.is_empty() {
-                    input.part_followup_pending
-                } else {
-                    prev_sel.part_followup_pending
-                }
-            };
+        let resolve_unit_followup = |wanted_id: i64, prev_sel: &WantedSelectionState| -> bool {
+            if !input.per_unit_part_followup.is_empty() {
+                input
+                    .per_unit_part_followup
+                    .get(&wanted_id)
+                    .copied()
+                    .unwrap_or(false)
+            } else if input.part_followup_pending || !input.active_part_nums.is_empty() {
+                input.part_followup_pending
+            } else {
+                prev_sel.part_followup_pending
+            }
+        };
 
         let batch_has_non_followup_upgrade =
             if matched_units.is_empty() && input.per_unit_upgrade.is_empty() {
@@ -2045,7 +2034,13 @@ impl PostDeliveryOrchestrator {
             let locked_ctx = self.build_locked_media_context(&sub, &media, &matched_units);
             let overwrite = batch_has_non_followup_upgrade;
             let job_id = self
-                .create_locked_pipeline_job(&sub, attempt_id, &locked_ctx, input.snapshot_id, overwrite)
+                .create_locked_pipeline_job(
+                    &sub,
+                    attempt_id,
+                    &locked_ctx,
+                    input.snapshot_id,
+                    overwrite,
+                )
                 .await?;
             pipeline_job_id = Some(job_id);
             attempt_status = "imported".to_owned();
@@ -2233,7 +2228,8 @@ impl PostDeliveryOrchestrator {
             pending_by_coord.insert((u.season_number, u.episode_number), u);
         }
 
-        let expires_at = (Utc::now() + ChronoDuration::hours(DEFAULT_PT_CLAIM_TTL_HOURS)).to_rfc3339();
+        let expires_at =
+            (Utc::now() + ChronoDuration::hours(DEFAULT_PT_CLAIM_TTL_HOURS)).to_rfc3339();
         let mut claim_inputs = Vec::new();
         let mut selected_by_wanted: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut seen_wanted = HashSet::new();
@@ -2360,7 +2356,11 @@ impl PostDeliveryOrchestrator {
 
             let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
             let check = poller
-                .check_cloud_offline(&att.target_storage_id, &att.offline_task_id, &att.remote_path)
+                .check_cloud_offline(
+                    &att.target_storage_id,
+                    &att.offline_task_id,
+                    &att.remote_path,
+                )
                 .await;
 
             match check {
@@ -2396,8 +2396,9 @@ impl PostDeliveryOrchestrator {
                     {
                         Ok(id) => id,
                         Err(e) => {
-                            let reason =
-                                format!("云端离线完成后创建资源快照失败，已拉黑并释放单元重试: {e}");
+                            let reason = format!(
+                                "云端离线完成后创建资源快照失败，已拉黑并释放单元重试: {e}"
+                            );
                             self.fail_and_release_attempt(
                                 &mut att,
                                 &pending_unit_ids,
@@ -2486,8 +2487,7 @@ impl PostDeliveryOrchestrator {
                         .await;
                 }
                 Ok(_) => {
-                    let created_at =
-                        parse_compat_timestamp(&att.created_at).unwrap_or(now);
+                    let created_at = parse_compat_timestamp(&att.created_at).unwrap_or(now);
                     if now - created_at >= timeout_dur {
                         let reason = format!(
                             "云端离线超过 {} 分钟未完成，已拉黑并释放单元换源重试",
@@ -2538,7 +2538,10 @@ impl PostDeliveryOrchestrator {
             .await?;
         for mut att in attempts {
             report.checked_attempts += 1;
-            match self.try_cleanup_seed_guarded_attempt(&mut att, backend).await {
+            match self
+                .try_cleanup_seed_guarded_attempt(&mut att, backend)
+                .await
+            {
                 Ok(true) => report.seed_cleaned += 1,
                 Ok(false) => {}
                 Err(e) => {
@@ -2572,7 +2575,10 @@ impl PostDeliveryOrchestrator {
             .await?;
 
         let stalled_mins = self.config.stalled_minutes_before_replace.max(1) as i64;
-        let fallback_mins = self.config.stalled_minutes_before_fallback.max(stalled_mins as u64) as i64;
+        let fallback_mins = self
+            .config
+            .stalled_minutes_before_fallback
+            .max(stalled_mins as u64) as i64;
         let trial_min_bytes = if self.config.trial_min_bytes_growth > 0 {
             self.config.trial_min_bytes_growth as i64
         } else {
@@ -2589,7 +2595,10 @@ impl PostDeliveryOrchestrator {
 
             // A. Seed guard cleanup for completed & uploaded torrents.
             if att.status == "cleanup_pending" {
-                match self.try_cleanup_seed_guarded_attempt(&mut att, backend).await {
+                match self
+                    .try_cleanup_seed_guarded_attempt(&mut att, backend)
+                    .await
+                {
                     Ok(true) => report.seed_cleaned += 1,
                     Ok(false) => {}
                     Err(e) => {
@@ -2615,7 +2624,11 @@ impl PostDeliveryOrchestrator {
                 let (can_del, retain_reason) = self.can_safely_delete_torrent(&att, None).await?;
                 if can_del && !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
                     match backend
-                        .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                        .delete_tasks(
+                            &att.downloader_id,
+                            std::slice::from_ref(&att.info_hash),
+                            true,
+                        )
                         .await
                     {
                         Ok(()) => {
@@ -2692,7 +2705,9 @@ impl PostDeliveryOrchestrator {
                                     "PT 提交超时清理种子({})失败: {e}",
                                     att.info_hash
                                 ));
-                                format!("PT 提交下载任务超时，尝试清理种子失败（{e}），已释放等待重试")
+                                format!(
+                                    "PT 提交下载任务超时，尝试清理种子失败（{e}），已释放等待重试"
+                                )
                             }
                         }
                     } else if !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
@@ -2873,10 +2888,9 @@ impl PostDeliveryOrchestrator {
                             error = %e,
                             "failed to delete stalled trial torrent"
                         );
-                        report.warnings.push(format!(
-                            "清理停滞试用种({})失败: {e}",
-                            att.info_hash
-                        ));
+                        report
+                            .warnings
+                            .push(format!("清理停滞试用种({})失败: {e}", att.info_hash));
                     }
                     report.trial_failed += 1;
                 }
@@ -3086,7 +3100,10 @@ impl PostDeliveryOrchestrator {
             .record_subscription_activity(&SubscriptionActivityRow {
                 subscription_id: att.subscription_id,
                 event_type: "landing_brake_triggered".into(),
-                dedupe_key: format!("landing_brake:{}:{}", att.subscription_id, landing.local_dir),
+                dedupe_key: format!(
+                    "landing_brake:{}:{}",
+                    att.subscription_id, landing.local_dir
+                ),
                 summary: reason,
                 ..Default::default()
             })
@@ -3205,7 +3222,10 @@ impl PostDeliveryOrchestrator {
 
         for cand in candidates {
             let link_kind = classify_resource_link(&cand.download_url, &cand.source_kind);
-            if !matches!(link_kind, ResourceLinkKind::Torrent | ResourceLinkKind::Magnet) {
+            if !matches!(
+                link_kind,
+                ResourceLinkKind::Torrent | ResourceLinkKind::Magnet
+            ) {
                 continue;
             }
             if cand.fingerprint == old_att.candidate_fingerprint
@@ -3245,8 +3265,7 @@ impl PostDeliveryOrchestrator {
             }
 
             let score = if let Some(ref rs) = bound_rule_set {
-                let verdict =
-                    evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
+                let verdict = evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
                 if !verdict.accepted {
                     continue;
                 }
@@ -3559,7 +3578,9 @@ impl PostDeliveryOrchestrator {
         reason: &str,
     ) -> Result<()> {
         let same_as_old = old_info_hash.is_some_and(|h| {
-            !h.is_empty() && !trial_att.info_hash.is_empty() && h.eq_ignore_ascii_case(&trial_att.info_hash)
+            !h.is_empty()
+                && !trial_att.info_hash.is_empty()
+                && h.eq_ignore_ascii_case(&trial_att.info_hash)
         });
         let (can_del, _retain_reason) = self.can_safely_delete_torrent(trial_att, None).await?;
         if !same_as_old
@@ -3673,10 +3694,7 @@ impl PostDeliveryOrchestrator {
                         old_att.status.as_str(),
                         "uploading" | "imported" | "cleanup_pending" | "completed"
                     ) {
-                        format!(
-                            "原种已推进至 {} 阶段，中止试用源晋升并取消",
-                            old_att.status
-                        )
+                        format!("原种已推进至 {} 阶段，中止试用源晋升并取消", old_att.status)
                     } else {
                         format!(
                             "原种当前状态为 {}（非 replacement_pending），中止试用源晋升并取消",
@@ -3803,7 +3821,10 @@ impl PostDeliveryOrchestrator {
             .record_subscription_activity(&SubscriptionActivityRow {
                 subscription_id: trial_att.subscription_id,
                 event_type: "pt_trial_promoted".into(),
-                summary: format!("试用 PT 源 {} 已产生有效增长并正式晋升", trial_att.info_hash),
+                summary: format!(
+                    "试用 PT 源 {} 已产生有效增长并正式晋升",
+                    trial_att.info_hash
+                ),
                 ..Default::default()
             })
             .await;
@@ -3856,9 +3877,7 @@ impl PostDeliveryOrchestrator {
             let same_as_orig = !orig.info_hash.is_empty()
                 && !tr.info_hash.is_empty()
                 && tr.info_hash.eq_ignore_ascii_case(&orig.info_hash);
-            let (can_del, _retain_reason) = self
-                .can_safely_delete_torrent(&tr, Some(orig))
-                .await?;
+            let (can_del, _retain_reason) = self.can_safely_delete_torrent(&tr, Some(orig)).await?;
             if !same_as_orig
                 && can_del
                 && !tr.info_hash.is_empty()
@@ -3897,7 +3916,11 @@ impl PostDeliveryOrchestrator {
         let (can_del, retain_reason) = self.can_safely_delete_torrent(att, None).await?;
         if can_del && !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
             match backend
-                .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+                .delete_tasks(
+                    &att.downloader_id,
+                    std::slice::from_ref(&att.info_hash),
+                    true,
+                )
                 .await
             {
                 Ok(()) => {
@@ -3959,10 +3982,7 @@ impl PostDeliveryOrchestrator {
             };
             match cand_row {
                 None if old_att.delivery_method.eq_ignore_ascii_case("pt_upload") => {
-                    return Ok((
-                        false,
-                        "无法核验 H&R 候选记录，保守保留旧种防止违规".into(),
-                    ));
+                    return Ok((false, "无法核验 H&R 候选记录，保守保留旧种防止违规".into()));
                 }
                 Some(c) if c.hit_and_run == Some(true) => {
                     return Ok((false, "命中 H&R 保种护栏，保留旧种防止违规".into()));
@@ -4029,7 +4049,11 @@ impl PostDeliveryOrchestrator {
             return Ok(false);
         }
         backend
-            .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
+            .delete_tasks(
+                &att.downloader_id,
+                std::slice::from_ref(&att.info_hash),
+                true,
+            )
             .await?;
         att.status = "imported".into();
         self.store.save_subscription_attempt(att).await?;
@@ -4185,8 +4209,8 @@ impl PostDeliveryOrchestrator {
                         || err_lower.contains("unauthorized")
                         || err_lower.contains("forbidden")
                         || err_lower.contains("auth");
-                    let exp_backoff = (5_i64 * (1_i64 << (att.upload_retry_count - 1).min(6)))
-                        .min(240);
+                    let exp_backoff =
+                        (5_i64 * (1_i64 << (att.upload_retry_count - 1).min(6))).min(240);
                     let backoff_mins = if is_cloud_throttle {
                         exp_backoff.max(30)
                     } else {
@@ -4212,8 +4236,7 @@ impl PostDeliveryOrchestrator {
         att.next_upload_retry = None;
         att.remote_path = outcome.remote_path.clone();
         att.pipeline_job_id = Some(job_id);
-        att.status = if self.config.seed_guard.auto_delete_after_satisfied && att.owned_by_hexgate
-        {
+        att.status = if self.config.seed_guard.auto_delete_after_satisfied && att.owned_by_hexgate {
             "cleanup_pending".into()
         } else {
             "imported".into()
@@ -4609,7 +4632,8 @@ impl PostDeliveryOrchestrator {
                 att_ids.sort_unstable();
                 att_ids.dedup();
                 if att_ids.is_empty()
-                    && let Ok(sub_attempts) = self.store.list_subscription_attempts(sub_id, 200).await
+                    && let Ok(sub_attempts) =
+                        self.store.list_subscription_attempts(sub_id, 200).await
                 {
                     for att in sub_attempts {
                         if att.pipeline_job_id == Some(job_id) {
@@ -4628,19 +4652,23 @@ impl PostDeliveryOrchestrator {
                         self.store.save_subscription_attempt(&att).await?;
                         let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
                         if att.delivery_method == "pinned_share"
-                            && let Some(code) = extract_pinned_share_code(&att.candidate_fingerprint)
+                            && let Some(code) =
+                                extract_pinned_share_code(&att.candidate_fingerprint)
                         {
                             let unit_ids: Vec<i64> =
                                 serde_json::from_str(&att.units_json).unwrap_or_default();
                             let att_units = self.load_wanted_by_ids(&unit_ids).await?;
-                            let media_kind = att_units
-                                .first()
-                                .map_or("tv", |u| u.kind.as_str());
+                            let media_kind = att_units.first().map_or("tv", |u| u.kind.as_str());
                             let keys = wanted_unit_keys(media_kind, &att_units);
                             if !keys.is_empty() {
                                 let share_cache = ShareCacheManager::new(self.store.clone());
                                 let _ = share_cache
-                                    .record_share_no_match_skip(att.subscription_id, &code, &keys, now)
+                                    .record_share_no_match_skip(
+                                        att.subscription_id,
+                                        &code,
+                                        &keys,
+                                        now,
+                                    )
                                     .await;
                             }
                         }
@@ -5063,9 +5091,8 @@ impl PostDeliveryOrchestrator {
             .list_active_episode_claims(Some(w.subscription_id), 500)
             .await?;
         let season_suffix = format!(":s{}", w.season_number);
-        let is_movie_unit = w.kind.eq_ignore_ascii_case("movie")
-            && w.season_number == 0
-            && w.episode_number == 0;
+        let is_movie_unit =
+            w.kind.eq_ignore_ascii_case("movie") && w.season_number == 0 && w.episode_number == 0;
         let sub_scope = format!("sub:{}", w.subscription_id);
         for c in active {
             if c.episode != w.episode_number {
@@ -5180,8 +5207,7 @@ impl PostDeliveryOrchestrator {
             }
             if let Some(ref s) = sel
                 && s.upgrade_pending
-                && (s.upgrade_from_quality.is_some()
-                    || !s.upgrade_from_file_path.trim().is_empty())
+                && (s.upgrade_from_quality.is_some() || !s.upgrade_from_file_path.trim().is_empty())
             {
                 w.status = "fulfilled".into();
                 w.current_storage_id = s.upgrade_from_storage_id.clone();
@@ -5251,7 +5277,12 @@ fn pick_organized_path(w: &SubscriptionWantedItemRow, insp: &PipelineJobInspecti
 }
 
 fn same_cloud_path(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.trim().replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+    let norm = |s: &str| {
+        s.trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase()
+    };
     norm(a) == norm(b)
 }
 
@@ -5277,10 +5308,22 @@ mod tests {
 
         // Third-party cloud shares MUST NEVER route to 115 offline or qB/TR!
         for (url, expected_kind) in [
-            ("https://pan.quark.cn/s/abc12345", ResourceLinkKind::QuarkShare),
-            ("https://www.123pan.com/s/xyz999", ResourceLinkKind::Pan123Share),
-            ("https://www.alipan.com/s/ali888", ResourceLinkKind::AlipanShare),
-            ("https://pan.baidu.com/s/1bd777", ResourceLinkKind::BaiduShare),
+            (
+                "https://pan.quark.cn/s/abc12345",
+                ResourceLinkKind::QuarkShare,
+            ),
+            (
+                "https://www.123pan.com/s/xyz999",
+                ResourceLinkKind::Pan123Share,
+            ),
+            (
+                "https://www.alipan.com/s/ali888",
+                ResourceLinkKind::AlipanShare,
+            ),
+            (
+                "https://pan.baidu.com/s/1bd777",
+                ResourceLinkKind::BaiduShare,
+            ),
         ] {
             assert_eq!(classify_resource_link(url, "cloud_share"), expected_kind);
             let cand = ResourceCandidateRow {
@@ -5327,7 +5370,8 @@ mod tests {
             download_url: "https://115cdn.com/s/sw3abc123?password=9x8y".into(),
             ..Default::default()
         };
-        let (route_115, rank_115) = route_candidate_delivery(&p115_cand, &order, &caps_115, "pansou");
+        let (route_115, rank_115) =
+            route_candidate_delivery(&p115_cand, &order, &caps_115, "pansou");
         assert_eq!(
             route_115,
             DeliveryRoute::CloudShare {
@@ -5405,7 +5449,10 @@ mod tests {
             })
         }
 
-        async fn stage_and_upload(&self, req: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+        async fn stage_and_upload(
+            &self,
+            req: &PtStageUploadRequest,
+        ) -> Result<PtStageUploadOutcome> {
             Ok(PtStageUploadOutcome {
                 remote_path: format!("/Inbox/pt-{}", req.attempt_id),
                 snapshot_id: 42,
@@ -5423,7 +5470,10 @@ mod tests {
 
     #[async_trait]
     impl WashCleanupBackend for MockWashBackend {
-        async fn inspect_pipeline_job(&self, pipeline_job_id: i64) -> Result<PipelineJobInspection> {
+        async fn inspect_pipeline_job(
+            &self,
+            pipeline_job_id: i64,
+        ) -> Result<PipelineJobInspection> {
             Ok(self
                 .inspections
                 .lock()
@@ -5596,10 +5646,22 @@ mod tests {
             deleted: Mutex::new(Vec::new()),
             landing_ok: true,
         };
-        let pt_rep = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        let pt_rep = orch
+            .poll_pt_attempts(&pt_backend, Utc::now())
+            .await
+            .unwrap();
         assert_eq!(pt_rep.cloud_landing_braked, 1);
-        assert_eq!(pt_backend.deleted.lock().unwrap().as_slice(), &["pack_hash_111"]);
-        assert!(store.list_active_episode_claims(Some(sub_id), 10).await.unwrap().is_empty());
+        assert_eq!(
+            pt_backend.deleted.lock().unwrap().as_slice(),
+            &["pack_hash_111"]
+        );
+        assert!(
+            store
+                .list_active_episode_claims(Some(sub_id), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // 3. Wash deletion on organizing success + zero-loss rollback on organizing failure
         let old_snap = QualitySnapshot {
@@ -5665,7 +5727,11 @@ mod tests {
             PipelineJobInspection {
                 status: "succeeded".into(),
                 used_organizer: true,
-                organized_files: vec![(1, 1, "/tv/Severance/Season 1/S01E01.2160p.REMUX.mkv".into())],
+                organized_files: vec![(
+                    1,
+                    1,
+                    "/tv/Severance/Season 1/S01E01.2160p.REMUX.mkv".into(),
+                )],
                 error_code: String::new(),
                 error_message: String::new(),
             },
@@ -5741,7 +5807,11 @@ mod tests {
             .unwrap();
         assert_eq!(rec_rep.stuck_attempts_recovered, 1);
         assert_eq!(rec_rep.share_skips_recorded, 1);
-        let stuck_after = store.get_subscription_attempt(stuck_att_id).await.unwrap().unwrap();
+        let stuck_after = store
+            .get_subscription_attempt(stuck_att_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stuck_after.status, "failed");
         assert!(stuck_after.blacklisted);
         let u2_after = store.get_wanted_item(u2.id).await.unwrap().unwrap();
@@ -5778,7 +5848,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_offline_poll_creates_locked_pipeline_and_handles_timeout_and_pt_trial_seed_guard() {
+    async fn cloud_offline_poll_creates_locked_pipeline_and_handles_timeout_and_pt_trial_seed_guard()
+     {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store().clone();
         let cfg = SubscriptionConfig {
@@ -5900,7 +5971,12 @@ mod tests {
         assert_eq!(job.tmdb_id, 27205);
         assert_eq!(job.snapshot_id, 99);
         assert_eq!(
-            store.get_subscription_attempt(off_att_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription_attempt(off_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "imported"
         );
 
@@ -5995,16 +6071,27 @@ mod tests {
             deleted: Mutex::new(Vec::new()),
             landing_ok: true,
         };
-        let p1 = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        let p1 = orch
+            .poll_pt_attempts(&pt_backend, Utc::now())
+            .await
+            .unwrap();
         assert_eq!(p1.staged_uploaded, 1);
         assert_eq!(p1.pipeline_jobs_created.len(), 1);
         assert_eq!(
-            store.get_subscription_attempt(pt_att_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription_attempt(pt_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "cleanup_pending"
         );
 
         // Seed guard blocks premature deletion (1h / 0.5 ratio)
-        let p2 = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        let p2 = orch
+            .poll_pt_attempts(&pt_backend, Utc::now())
+            .await
+            .unwrap();
         assert_eq!(p2.seed_cleaned, 0);
         assert!(pt_backend.deleted.lock().unwrap().is_empty());
 
@@ -6015,14 +6102,22 @@ mod tests {
             t.seeding_time_sec = 30 * 3600;
             t.ratio = 2.0;
         }
-        let p3 = orch.poll_pt_attempts(&pt_backend, Utc::now()).await.unwrap();
+        let p3 = orch
+            .poll_pt_attempts(&pt_backend, Utc::now())
+            .await
+            .unwrap();
         assert_eq!(p3.seed_cleaned, 1);
         assert_eq!(
             pt_backend.deleted.lock().unwrap().as_slice(),
             &["seed_hash_abc"]
         );
         assert_eq!(
-            store.get_subscription_attempt(pt_att_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription_attempt(pt_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "imported"
         );
     }
@@ -6196,7 +6291,12 @@ mod tests {
         let r_start = orch.poll_pt_attempts(&ok_backend, now).await.unwrap();
         assert_eq!(r_start.trial_started, 1);
         assert_eq!(
-            store.get_subscription_attempt(old_att_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription_attempt(old_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "replacement_pending"
         );
 
@@ -6217,7 +6317,12 @@ mod tests {
         // Because old attempt is H&R, seed guard retains it instead of deleting!
         assert!(ok_backend.deleted.lock().unwrap().is_empty());
         assert_eq!(
-            store.get_subscription_attempt(old_att_id).await.unwrap().unwrap().status,
+            store
+                .get_subscription_attempt(old_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "retained"
         );
 
@@ -6269,7 +6374,10 @@ mod tests {
             fail_enqueue: true,
             enqueued: Mutex::new(Vec::new()),
         };
-        let wash_rep = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
+        let wash_rep = orch
+            .poll_organizing_wanted(&failing_wash, now)
+            .await
+            .unwrap();
         assert_eq!(wash_rep.wash_reverted, 0);
         assert_eq!(wash_rep.fulfilled, 1);
         assert_eq!(wash_rep.wash_deletions_enqueued, 0);
@@ -6291,7 +6399,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_delivery_dispatch_closes_loop_prevents_10min_redownload_and_resolves_wash_fid() {
+    async fn record_delivery_dispatch_closes_loop_prevents_10min_redownload_and_resolves_wash_fid()
+    {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store().clone();
         let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
@@ -6385,7 +6494,9 @@ mod tests {
         assert_eq!(r_share.delivery_method, "cloud_share");
         assert_eq!(r_share.attempt_status, "imported");
         assert_eq!(r_share.wanted_status, "organizing");
-        let job_id = r_share.pipeline_job_id.expect("cloud share must create pipeline job");
+        let job_id = r_share
+            .pipeline_job_id
+            .expect("cloud share must create pipeline job");
         let job = store.get_media_pipeline_job(job_id).await.unwrap().unwrap();
         assert_eq!(job.identity_mode, "locked");
         assert_eq!(job.tmdb_id, 95396);
@@ -6446,7 +6557,10 @@ mod tests {
         // Ep2 (active cloud_offline) and Ep3 (active pt_upload) MUST STAY `grabbed` (NO redownload loop!),
         // while truly orphaned Ep4 IS recovered back to `wanted`!
         let stuck = orch
-            .recover_stuck_deliveries(DEFAULT_STUCK_DELIVERY_MINS, now + ChronoDuration::minutes(25))
+            .recover_stuck_deliveries(
+                DEFAULT_STUCK_DELIVERY_MINS,
+                now + ChronoDuration::minutes(25),
+            )
             .await
             .unwrap();
         assert_eq!(stuck.orphaned_grabbed_recovered, 1);
@@ -6532,7 +6646,10 @@ mod tests {
             fail_enqueue: false,
             enqueued: Mutex::new(Vec::new()),
         };
-        let org_rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        let org_rep = orch
+            .poll_organizing_wanted(&wash_backend, now)
+            .await
+            .unwrap();
         assert_eq!(org_rep.fulfilled, 1);
         assert_eq!(org_rep.wash_deletions_enqueued, 1);
 
@@ -6824,8 +6941,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let sel = select_pt_torrent_files_for_wanted(&media, &seasons, &pending_units, &files)
-            .unwrap();
+        let sel =
+            select_pt_torrent_files_for_wanted(&media, &seasons, &pending_units, &files).unwrap();
         assert_eq!(sel.selected_file_indexes, vec![1, 3]);
         assert_eq!(sel.unselected_file_indexes, vec![0, 2, 4]);
         assert_eq!(sel.matched_wanted_ids, vec![202, 204]);
@@ -7183,7 +7300,7 @@ mod tests {
 
     #[tokio::test]
     async fn locked_pipeline_gates_zero_snapshot_binds_valid_snapshot_and_handles_offline_snapshot_error()
-    {
+     {
         struct FailingSnapshotPoller;
 
         #[async_trait]
@@ -7576,7 +7693,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_trial_replacement_computes_selective_pt_files_and_persists_selected_files_json()
-    {
+     {
         struct SelectiveTrialPtBackend {
             torrents: Mutex<HashMap<String, PtTorrentStatus>>,
             trial_files: Vec<PtTorrentFile>,
@@ -8253,7 +8370,10 @@ mod tests {
             enqueued: Mutex::new(Vec::new()),
         };
 
-        let rep = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
+        let rep = orch
+            .poll_organizing_wanted(&failing_wash, now)
+            .await
+            .unwrap();
         assert_eq!(rep.checked, 1);
         assert_eq!(rep.fulfilled, 1);
         assert_eq!(rep.wash_reverted, 0);
@@ -8292,7 +8412,10 @@ mod tests {
         assert!(acts.iter().any(|a| a.event_type == "upgrade_completed"));
 
         // Polling again is a no-op (no rollback / wash loop)
-        let rep2 = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
+        let rep2 = orch
+            .poll_organizing_wanted(&failing_wash, now)
+            .await
+            .unwrap();
         assert_eq!(rep2.checked, 0);
         assert_eq!(rep2.wash_reverted, 0);
     }
@@ -9133,7 +9256,10 @@ mod tests {
             ..Default::default()
         };
         let mut tmap = HashMap::new();
-        tmap.insert("delayed_delete_trial_hash".to_owned(), delayed_trial_task.clone());
+        tmap.insert(
+            "delayed_delete_trial_hash".to_owned(),
+            delayed_trial_task.clone(),
+        );
         tmap.insert(
             "orig_cleanup_hash".to_owned(),
             PtTorrentStatus {
@@ -9245,7 +9371,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave23_a2_poll_organizing_season_pack_partial_missing_preserves_cleanup_pending_attempt()
-    {
+     {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store().clone();
         let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
@@ -9422,7 +9548,10 @@ mod tests {
             enqueued: Mutex::new(Vec::new()),
         };
 
-        let rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        let rep = orch
+            .poll_organizing_wanted(&wash_backend, now)
+            .await
+            .unwrap();
         assert_eq!(rep.checked, 2);
         assert_eq!(rep.fulfilled, 1);
         assert_eq!(rep.normal_reverted, 1);
@@ -9476,8 +9605,15 @@ mod tests {
             .list_subscription_activities(sub_id, 20, 0)
             .await
             .unwrap();
-        assert!(acts.iter().any(|a| a.event_type == "organize_partial_missing"));
-        assert!(!acts.iter().any(|a| a.event_type == "organize_no_matched_files"));
+        assert!(
+            acts.iter()
+                .any(|a| a.event_type == "organize_partial_missing")
+        );
+        assert!(
+            !acts
+                .iter()
+                .any(|a| a.event_type == "organize_no_matched_files")
+        );
     }
 
     #[tokio::test]
@@ -9649,7 +9785,10 @@ mod tests {
             enqueued: Mutex::new(Vec::new()),
         };
 
-        let rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        let rep = orch
+            .poll_organizing_wanted(&wash_backend, now)
+            .await
+            .unwrap();
         assert_eq!(rep.checked, 3);
         assert_eq!(rep.fulfilled, 0);
         assert_eq!(rep.normal_reverted, 3);
@@ -9696,7 +9835,10 @@ mod tests {
             .list_subscription_activities(sub_id, 20, 0)
             .await
             .unwrap();
-        assert!(acts.iter().any(|a| a.event_type == "organize_no_matched_files"));
+        assert!(
+            acts.iter()
+                .any(|a| a.event_type == "organize_no_matched_files")
+        );
     }
 
     #[tokio::test]
@@ -9748,8 +9890,8 @@ mod tests {
             .await
             .unwrap();
 
-        let mk_wanted = |ep: i64, status: &str, storage: &str, path: &str| {
-            SubscriptionWantedItemRow {
+        let mk_wanted =
+            |ep: i64, status: &str, storage: &str, path: &str| SubscriptionWantedItemRow {
                 id: 0,
                 subscription_id: sub_id,
                 media_item_id: media_id,
@@ -9768,8 +9910,7 @@ mod tests {
                 fulfilled_at: None,
                 created_at: String::new(),
                 updated_at: String::new(),
-            }
-        };
+            };
         store
             .upsert_wanted_item(&mk_wanted(1, "wanted", "", ""))
             .await
@@ -9805,8 +9946,7 @@ mod tests {
                 .unwrap()
                 .id
         };
-        let (w1_missing, w2_wash, w3_wash, w4_missing_omitted) =
-            (wid(1), wid(2), wid(3), wid(4));
+        let (w1_missing, w2_wash, w3_wash, w4_missing_omitted) = (wid(1), wid(2), wid(3), wid(4));
 
         let snap_id = store
             .create_share_transfer_snapshot(&hexgate_db::ShareTransferSnapshotRow {
@@ -9914,7 +10054,10 @@ mod tests {
 
         // Wash units MUST each preserve their own distinct old storage, path & quality
         let w2_row = store.get_wanted_item(w2_wash).await.unwrap().unwrap();
-        assert_eq!(w2_row.current_file_path, "/Media/TV/Severance/S01E02.720p.mkv");
+        assert_eq!(
+            w2_row.current_file_path,
+            "/Media/TV/Severance/S01E02.720p.mkv"
+        );
         let sel2 = load_wanted_selection_state(&store, w2_wash)
             .await
             .unwrap()
@@ -9939,7 +10082,10 @@ mod tests {
         );
 
         let w3_row = store.get_wanted_item(w3_wash).await.unwrap().unwrap();
-        assert_eq!(w3_row.current_file_path, "/Media/TV/Severance/S01E03.1080p.mkv");
+        assert_eq!(
+            w3_row.current_file_path,
+            "/Media/TV/Severance/S01E03.1080p.mkv"
+        );
         let sel3 = load_wanted_selection_state(&store, w3_wash)
             .await
             .unwrap()
@@ -10141,8 +10287,16 @@ mod tests {
                 .unwrap();
         }
         let wanted_rows = store.list_wanted_items(sub_id).await.unwrap();
-        let w1 = wanted_rows.iter().find(|w| w.episode_number == 1).unwrap().id;
-        let w2 = wanted_rows.iter().find(|w| w.episode_number == 2).unwrap().id;
+        let w1 = wanted_rows
+            .iter()
+            .find(|w| w.episode_number == 1)
+            .unwrap()
+            .id;
+        let w2 = wanted_rows
+            .iter()
+            .find(|w| w.episode_number == 2)
+            .unwrap()
+            .id;
 
         // 1. record_delivery_dispatch honors owned_by_hexgate = Some(false) and defaults None -> true
         let r_user_owned = orch
@@ -11198,7 +11352,11 @@ mod tests {
             async fn delete_tasks(&self, _: &str, _: &[String], _: bool) -> Result<()> {
                 Ok(())
             }
-            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+            async fn check_local_landing_dir(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<LandingCheckResult> {
                 Ok(LandingCheckResult {
                     readable: true,
                     local_dir: "/downloads/show".into(),
@@ -11253,7 +11411,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave25_d3_trial_replacement_continues_on_error_same_hash_mismatch_and_selection_fail() {
+    async fn wave25_d3_trial_replacement_continues_on_error_same_hash_mismatch_and_selection_fail()
+    {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store().clone();
         let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
@@ -11331,11 +11490,31 @@ mod tests {
         // Candidate 4 (1080p REMUX): post-submit live files match S01E03, apply_trial_file_selection fails -> clean & continue
         // Candidate 5 (1080p WEB-DL): post-submit live files match S01E03 and selection succeeds -> trial created!
         let specs = [
-            ("c1", "Trial.Fallback.Drama.S01E03.2160p.REMUX.H265.中字", 200),
-            ("c2", "Trial.Fallback.Drama.S01E03.2160p.WEB-DL.H265.中字", 150),
-            ("c3", "Trial.Fallback.Drama.S01E03.2160p.WEBRip.H265.中字", 100),
-            ("c4", "Trial.Fallback.Drama.S01E03.1080p.REMUX.H265.中字", 60),
-            ("c5", "Trial.Fallback.Drama.S01E03.1080p.WEB-DL.H265.中字", 30),
+            (
+                "c1",
+                "Trial.Fallback.Drama.S01E03.2160p.REMUX.H265.中字",
+                200,
+            ),
+            (
+                "c2",
+                "Trial.Fallback.Drama.S01E03.2160p.WEB-DL.H265.中字",
+                150,
+            ),
+            (
+                "c3",
+                "Trial.Fallback.Drama.S01E03.2160p.WEBRip.H265.中字",
+                100,
+            ),
+            (
+                "c4",
+                "Trial.Fallback.Drama.S01E03.1080p.REMUX.H265.中字",
+                60,
+            ),
+            (
+                "c5",
+                "Trial.Fallback.Drama.S01E03.1080p.WEB-DL.H265.中字",
+                30,
+            ),
         ];
         for (fp, title, seeders) in specs {
             store
@@ -11473,10 +11652,17 @@ mod tests {
                 self.deleted.lock().unwrap().extend(hashes.iter().cloned());
                 Ok(())
             }
-            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+            async fn check_local_landing_dir(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<LandingCheckResult> {
                 unreachable!()
             }
-            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+            async fn stage_and_upload(
+                &self,
+                _: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
                 unreachable!()
             }
         }
@@ -11653,10 +11839,17 @@ mod tests {
             async fn delete_tasks(&self, _: &str, _: &[String], _: bool) -> Result<()> {
                 Ok(())
             }
-            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+            async fn check_local_landing_dir(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<LandingCheckResult> {
                 unreachable!()
             }
-            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+            async fn stage_and_upload(
+                &self,
+                _: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
                 unreachable!()
             }
         }
@@ -11791,7 +11984,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave26_d3_poll_pt_replacement_pending_disappearance_preserves_live_trial_and_guard_prevents_stale_wipe()
-    {
+     {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store().clone();
         let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
@@ -11935,10 +12128,17 @@ mod tests {
                 self.deleted.lock().unwrap().extend(hashes.iter().cloned());
                 Ok(())
             }
-            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+            async fn check_local_landing_dir(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<LandingCheckResult> {
                 unreachable!()
             }
-            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+            async fn stage_and_upload(
+                &self,
+                _: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
                 unreachable!()
             }
         }
@@ -11966,7 +12166,11 @@ mod tests {
         assert_eq!(rep1.trial_promoted, 0);
         assert_eq!(rep1.trial_failed, 0);
 
-        let old_after_1 = store.get_subscription_attempt(old_id).await.unwrap().unwrap();
+        let old_after_1 = store
+            .get_subscription_attempt(old_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             old_after_1.status, "replacement_pending",
             "disappeared replacement_pending attempt must NOT fail while sibling trial is live"
@@ -12014,7 +12218,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(trial_after_2.status, "active");
-        let old_after_2 = store.get_subscription_attempt(old_id).await.unwrap().unwrap();
+        let old_after_2 = store
+            .get_subscription_attempt(old_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(old_after_2.status, "superseded");
         let u1_after_2 = store.get_wanted_item(u1_id).await.unwrap().unwrap();
         assert_eq!(u1_after_2.status, "grabbed");
@@ -12141,10 +12349,17 @@ mod tests {
                 self.deleted.lock().unwrap().extend(hashes.iter().cloned());
                 Ok(())
             }
-            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+            async fn check_local_landing_dir(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<LandingCheckResult> {
                 unreachable!()
             }
-            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+            async fn stage_and_upload(
+                &self,
+                _: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
                 unreachable!()
             }
         }
@@ -12807,14 +13022,15 @@ mod tests {
                 info_hash: &str,
                 _: bool,
             ) -> Result<Option<PtTorrentStatus>> {
-                Ok(self.live_files_by_hash.get(info_hash).map(|files| {
-                    PtTorrentStatus {
+                Ok(self
+                    .live_files_by_hash
+                    .get(info_hash)
+                    .map(|files| PtTorrentStatus {
                         info_hash: info_hash.to_owned(),
                         state: "downloading".into(),
                         files: files.clone(),
                         ..Default::default()
-                    }
-                }))
+                    }))
             }
             async fn add_trial_torrent(
                 &self,
@@ -12836,10 +13052,17 @@ mod tests {
                 self.deleted.lock().unwrap().extend(hashes.iter().cloned());
                 Ok(())
             }
-            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+            async fn check_local_landing_dir(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<LandingCheckResult> {
                 unreachable!()
             }
-            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+            async fn stage_and_upload(
+                &self,
+                _: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
                 unreachable!()
             }
         }
@@ -13208,7 +13431,10 @@ mod tests {
         };
 
         let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
-        let rep = orch.poll_organizing_wanted(&wash_backend, now).await.unwrap();
+        let rep = orch
+            .poll_organizing_wanted(&wash_backend, now)
+            .await
+            .unwrap();
         assert_eq!(rep.wash_reverted, 1);
 
         let w_after = store.get_wanted_item(wanted_id).await.unwrap().unwrap();

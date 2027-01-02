@@ -235,7 +235,17 @@ pub(in crate::storage::repository::jobs) fn prune_sidecar_directories(
     retained
 }
 
-pub(in crate::storage::repository::jobs) fn sidecar_target_query(values: &str) -> String {
+fn sidecar_target_query_with_collation(values: &str, collation: Option<&str>) -> String {
+    let (lower_predicate, upper_predicate) = match collation {
+        Some(collation) => (
+            format!("fe.relative_path COLLATE {collation} >= (sd.directory || '/')"),
+            format!("fe.relative_path COLLATE {collation} < (sd.directory || '0')"),
+        ),
+        None => (
+            "fe.relative_path >= sd.directory || '/'".to_owned(),
+            "fe.relative_path < sd.directory || '0'".to_owned(),
+        ),
+    };
     format!(
         "WITH sidecar_directories(directory) AS (VALUES {values})
          INSERT INTO scan_job_targets (
@@ -248,8 +258,8 @@ pub(in crate::storage::repository::jobs) fn sidecar_target_query(values: &str) -
          JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
          CROSS JOIN sidecar_directories sd
          WHERE fe.library_root_id = ? AND fe.is_missing = 0
-           AND fe.relative_path >= sd.directory || '/'
-           AND fe.relative_path < sd.directory || '0'
+           AND {lower_predicate}
+           AND {upper_predicate}
          GROUP BY ms.item_id
          ON CONFLICT(job_id, target_type, target_id) DO UPDATE SET
              change_kind = 'SIDECAR', metadata_state = 'PENDING', error = NULL,
@@ -259,6 +269,11 @@ pub(in crate::storage::repository::jobs) fn sidecar_target_query(values: &str) -
                 OR scan_job_targets.metadata_state <> 'PENDING'
                 OR scan_job_targets.error IS NOT NULL)"
     )
+}
+
+#[cfg(test)]
+pub(in crate::storage::repository::jobs) fn sidecar_target_query(values: &str) -> String {
+    sidecar_target_query_with_collation(values, None)
 }
 
 impl Database {
@@ -576,12 +591,13 @@ impl Database {
                 .map_err(self.sqlx_err())?;
             return Ok(result.rows_affected() > 0);
         }
+        let collation = self.select_sql("BINARY", "\"C\"");
         let mut changed = false;
         for directory_chunk in directories.chunks(SCAN_DML_CHUNK_SIZE) {
             let values = std::iter::repeat_n("(?)", directory_chunk.len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let query = sidecar_target_query(&values);
+            let query = sidecar_target_query_with_collation(&values, Some(collation));
             let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(query));
             for directory in directory_chunk {
                 statement = statement.bind(directory);
@@ -1578,5 +1594,28 @@ mod row_decode_tests {
             "unexpected decode error: {error}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn sidecar_target_query_with_collation_applies_byte_order_collation() {
+        let sqlite_sql = sidecar_target_query_with_collation("(?)", Some("BINARY"));
+        assert!(
+            sqlite_sql.contains("fe.relative_path COLLATE BINARY >= (sd.directory || '/')"),
+            "missing SQLite BINARY lower bound: {sqlite_sql}"
+        );
+        assert!(
+            sqlite_sql.contains("fe.relative_path COLLATE BINARY < (sd.directory || '0')"),
+            "missing SQLite BINARY upper bound: {sqlite_sql}"
+        );
+
+        let postgres_sql = sidecar_target_query_with_collation("(?)", Some("\"C\""));
+        assert!(
+            postgres_sql.contains("fe.relative_path COLLATE \"C\" >= (sd.directory || '/')"),
+            "missing PostgreSQL C lower bound: {postgres_sql}"
+        );
+        assert!(
+            postgres_sql.contains("fe.relative_path COLLATE \"C\" < (sd.directory || '0')"),
+            "missing PostgreSQL C upper bound: {postgres_sql}"
+        );
     }
 }

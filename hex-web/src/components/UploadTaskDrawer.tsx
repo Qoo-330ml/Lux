@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Loader2 } from "lucide-react"
+import { AlertCircle, Loader2, RefreshCw } from "lucide-react"
 import SlidePanel from "@/components/SlidePanel"
 import RemoteFolderPicker from "@/components/RemoteFolderPicker"
 import { Button } from "@/components/ui/button"
@@ -125,12 +125,21 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
   const [excludeDirsText, setExcludeDirsText] = useState("")
   const [cooldownMinutesText, setCooldownMinutesText] = useState("")
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState("")
+  const [reloadTick, setReloadTick] = useState(0)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setLoaded(false)
+      setLoadError("")
+      return
+    }
     let active = true
     setLoading(true)
+    setLoaded(false)
+    setLoadError("")
     apiFetch("/api/config")
       .then(async r => {
         const data = await r.json().catch(() => ({}))
@@ -157,15 +166,19 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
           setExcludeDirsText("")
           setCooldownMinutesText("")
         }
+        setLoaded(true)
       })
       .catch(err => {
-        if (active) toast({ text: getErrorMessage(err, "加载上传任务配置失败"), variant: "error" })
+        if (!active) return
+        const msg = getErrorMessage(err, "加载上传任务配置失败")
+        setLoadError(msg)
+        toast({ text: msg, variant: "error" })
       })
       .finally(() => {
         if (active) setLoading(false)
       })
     return () => { active = false }
-  }, [open, taskIndex, toast])
+  }, [open, taskIndex, reloadTick, toast])
 
   const driverOptions = listCloudDriverOptions(config)
   const customStorageNames = new Set(
@@ -184,6 +197,7 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
   const patch = (next: Partial<UploadTaskConfig>) => setDraft(prev => ({ ...prev, ...next }))
 
   const handleSave = async () => {
+    if (!loaded) return
     if (!draft.local_path.trim() || !draft.remote_path.trim()) {
       toast({ text: "请填写本地监控路径和云端目标目录", variant: "error" })
       return
@@ -230,7 +244,13 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
     <SlidePanel
       open={open}
       onClose={onClose}
-      title={taskIndex !== null ? `编辑 · ${draft.name || `上传任务 #${taskIndex + 1}`}` : "新建上传监控任务"}
+      title={
+        taskIndex !== null
+          ? loaded
+            ? `编辑 · ${draft.name || `上传任务 #${taskIndex + 1}`}`
+            : `编辑上传任务 #${taskIndex + 1}`
+          : "新建上传监控任务"
+      }
       description="监控本地目录并自动上传到云端网盘"
       width="500px"
     >
@@ -238,6 +258,25 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
         <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           加载配置中...
+        </div>
+      ) : loadError || !loaded ? (
+        <div className="space-y-4 py-6">
+          <div className="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 p-3.5 text-xs text-destructive">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-medium">加载配置失败，已禁止编辑与保存以防覆盖服务器配置</div>
+              <div className="break-words opacity-90">{loadError || "未能获取当前配置"}</div>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+              关闭
+            </Button>
+            <Button type="button" size="sm" onClick={() => setReloadTick(t => t + 1)}>
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              重试
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
@@ -470,7 +509,7 @@ export default function UploadTaskDrawer({ open, taskIndex, onClose, onSaved }: 
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               取消
             </Button>
-            <Button type="button" size="sm" onClick={handleSave} disabled={saving}>
+            <Button type="button" size="sm" onClick={handleSave} disabled={saving || !loaded}>
               {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
               保存任务
             </Button>

@@ -265,7 +265,5 @@ mod tests {
         assert!(svc.should_suppress("k1", 60));
         assert!(iplocation::is_private_or_loopback("192.168.1.10"));
         assert!(!iplocation::is_private_or_loopback("8.8.8.8"));
-
     }
-
 }

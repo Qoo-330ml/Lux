@@ -8,7 +8,7 @@ use hexgate_core::{HexError, Result};
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::*;
-use crate::repos::{db_err, now_iso, Store};
+use crate::repos::{Store, db_err, now_iso};
 use crate::{parse_compat_timestamp, with_busy_retry};
 
 const DEFAULT_PLAYBACK_STAT_TTL_SECS: i64 = 15 * 60;
@@ -884,10 +884,7 @@ impl Store {
         Ok(row.map(|(p,)| p))
     }
 
-    pub async fn get_emby_path_cache_row(
-        &self,
-        item_id: &str,
-    ) -> Result<Option<EmbyPathCacheRow>> {
+    pub async fn get_emby_path_cache_row(&self, item_id: &str) -> Result<Option<EmbyPathCacheRow>> {
         sqlx::query_as("SELECT * FROM emby_path_cache WHERE item_id = ? LIMIT 1")
             .bind(item_id.trim())
             .fetch_optional(self.pool())
@@ -1571,18 +1568,23 @@ impl Store {
                 } else {
                     ex.priority.max(job.priority)
                 };
-                let next_reason = if (force_reset || job.priority > ex.priority) && !job.reason.is_empty() {
-                    job.reason.clone()
-                } else {
-                    ex.reason
-                };
+                let next_reason =
+                    if (force_reset || job.priority > ex.priority) && !job.reason.is_empty() {
+                        job.reason.clone()
+                    } else {
+                        ex.reason
+                    };
                 let (next_status, next_attempts, next_err, next_retry_at) = if force_reset {
                     ("pending".to_string(), 0_i64, String::new(), now.clone())
                 } else if ex.status == "failed"
-                    && parse_compat_timestamp(&ex.next_retry_at)
-                        .is_none_or(|t| t <= Utc::now())
+                    && parse_compat_timestamp(&ex.next_retry_at).is_none_or(|t| t <= Utc::now())
                 {
-                    ("pending".to_string(), ex.attempts, ex.last_error, now.clone())
+                    (
+                        "pending".to_string(),
+                        ex.attempts,
+                        ex.last_error,
+                        now.clone(),
+                    )
                 } else {
                     (ex.status, ex.attempts, ex.last_error, ex.next_retry_at)
                 };
@@ -1861,10 +1863,12 @@ mod tests {
         let store = db.store();
 
         // 1. Non-existent item -> inserts 'pending' and returns true.
-        assert!(store
-            .enqueue_segment_backfill_recheck_done("ep-new", 80)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .enqueue_segment_backfill_recheck_done("ep-new", 80)
+                .await
+                .unwrap()
+        );
         let row_new: SegmentBackfillQueueRow =
             sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
                 .fetch_one(store.pool())
@@ -1874,10 +1878,12 @@ mod tests {
         assert_eq!(row_new.priority, 80);
 
         // 2. Existing 'pending' row -> MUST NOT overwrite priority or status, returns false.
-        assert!(!store
-            .enqueue_segment_backfill_recheck_done("ep-new", 10)
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .enqueue_segment_backfill_recheck_done("ep-new", 10)
+                .await
+                .unwrap()
+        );
         let row_still_pending: SegmentBackfillQueueRow =
             sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
                 .fetch_one(store.pool())
@@ -1890,10 +1896,12 @@ mod tests {
         let claimed = store.claim_next_segment_backfill().await.unwrap().unwrap();
         assert_eq!(claimed.item_id, "ep-new");
         assert_eq!(claimed.status, "processing");
-        assert!(!store
-            .enqueue_segment_backfill_recheck_done("ep-new", 100)
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .enqueue_segment_backfill_recheck_done("ep-new", 100)
+                .await
+                .unwrap()
+        );
         let row_still_proc: SegmentBackfillQueueRow =
             sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
                 .fetch_one(store.pool())
@@ -1912,10 +1920,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(store
-            .enqueue_segment_backfill_recheck_done("ep-new", 95)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .enqueue_segment_backfill_recheck_done("ep-new", 95)
+                .await
+                .unwrap()
+        );
         let row_requeued: SegmentBackfillQueueRow =
             sqlx::query_as("SELECT * FROM segment_backfill_queue WHERE item_id = 'ep-new'")
                 .fetch_one(store.pool())
@@ -1928,7 +1938,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave27_d1_upsert_emby_shadow_episodes_batch_preserves_multi_episode_across_500_boundary() {
+    async fn wave27_d1_upsert_emby_shadow_episodes_batch_preserves_multi_episode_across_500_boundary()
+     {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::Database::open(&dir.path().join("shadow_multi_ep.db"))
             .await
@@ -1973,14 +1984,16 @@ mod tests {
             ..Default::default()
         });
 
-        let written = store.upsert_emby_shadow_episodes_batch(&rows).await.unwrap();
+        let written = store
+            .upsert_emby_shadow_episodes_batch(&rows)
+            .await
+            .unwrap();
         assert_eq!(written, 501);
-        let (multi_count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE item_id = 'ep-multi'",
-        )
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+        let (multi_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM emby_shadow_episodes WHERE item_id = 'ep-multi'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
         assert_eq!(
             multi_count, 2,
             "multi-episode file crossing 500-row batch boundary must keep all episodes intact"

@@ -3,9 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{
-    Child as StdChild, ChildStdin as StdChildStdin, Command as StdCommand, Stdio,
-};
+use std::process::{Child as StdChild, ChildStdin as StdChildStdin, Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,9 +19,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::client::{
-    sanitize_ui_asset_path, PluginHealth, UdsPluginClient, LUX_PLUGIN_MAGIC_ENV,
-    LUX_PLUGIN_MAGIC_VALUE, LUX_UDS_PROTOCOL, MAX_UI_ASSET_BYTES, PLUGIN_MAGIC_ENV,
-    PLUGIN_MAGIC_VALUE, VFS_API_VERSION,
+    LUX_PLUGIN_MAGIC_ENV, LUX_PLUGIN_MAGIC_VALUE, LUX_UDS_PROTOCOL, MAX_UI_ASSET_BYTES,
+    PLUGIN_MAGIC_ENV, PLUGIN_MAGIC_VALUE, PluginHealth, UdsPluginClient, VFS_API_VERSION,
+    sanitize_ui_asset_path,
 };
 
 pub const BINARY_PREFIX_DRIVER: &str = "hexgate-driver-";
@@ -66,9 +64,9 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes.iter().all(|&b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-    })
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Normalizes a plugin category string (`"storage"`, `"source"`, `"downloader"`).
@@ -133,10 +131,9 @@ impl PluginHostConfig {
     /// `HEXGATE_PLUGIN_DIR`, `HEXGATE_PLUGIN_RUN_DIR`, and `HEXGATE_PLUGIN_STATE_DIR`.
     pub fn from_data_dir(data_dir: impl Into<PathBuf>, builtin_ids: HashSet<String>) -> Self {
         let data_dir = data_dir.into();
-        let install_root = env_path("HEXGATE_PLUGIN_INSTALL_DIR")
-            .unwrap_or_else(|| data_dir.join("plugins"));
-        let run_dir = env_path("HEXGATE_PLUGIN_RUN_DIR")
-            .unwrap_or_else(|| data_dir.join("run"));
+        let install_root =
+            env_path("HEXGATE_PLUGIN_INSTALL_DIR").unwrap_or_else(|| data_dir.join("plugins"));
+        let run_dir = env_path("HEXGATE_PLUGIN_RUN_DIR").unwrap_or_else(|| data_dir.join("run"));
         let state_dir = resolve_default_plugin_state_dir(
             &data_dir,
             &install_root,
@@ -484,7 +481,9 @@ impl PluginHostManager {
     ) -> Result<ExternalPluginSnapshot> {
         let id = normalize_plugin_id(plugin_id);
         if !is_valid_plugin_id(&id) {
-            return Err(HexError::InvalidInput(format!("非法插件 ID: {plugin_id:?}")));
+            return Err(HexError::InvalidInput(format!(
+                "非法插件 ID: {plugin_id:?}"
+            )));
         }
         let socket_path = socket_path.into();
         let client = Arc::new(UdsPluginClient::new(&socket_path)?);
@@ -542,11 +541,7 @@ impl PluginHostManager {
     #[cfg(test)]
     pub(crate) fn kill_child_for_test(&self, plugin_id: &str) -> bool {
         let id = normalize_plugin_id(plugin_id);
-        let proc_mutex = self
-            .running
-            .read()
-            .get(&id)
-            .map(|p| p.process.clone());
+        let proc_mutex = self.running.read().get(&id).map(|p| p.process.clone());
         let Some(proc_mutex) = proc_mutex else {
             return false;
         };
@@ -596,8 +591,8 @@ impl PluginHostManager {
         })?;
 
         std::fs::create_dir_all(&self.config.run_dir)?;
-        let run_dir_canon =
-            std::fs::canonicalize(&self.config.run_dir).unwrap_or_else(|_| self.config.run_dir.clone());
+        let run_dir_canon = std::fs::canonicalize(&self.config.run_dir)
+            .unwrap_or_else(|_| self.config.run_dir.clone());
         let plugin_state_dir = self.config.state_dir.join(id);
         std::fs::create_dir_all(&plugin_state_dir)?;
 
@@ -621,30 +616,27 @@ impl PluginHostManager {
             .stderr(stderr_cfg);
 
         let mut child = cmd.spawn().map_err(|e| {
-            HexError::Other(format!(
-                "启动插件 {} 失败: {e}",
-                slot.active_path.display()
-            ))
+            HexError::Other(format!("启动插件 {} 失败: {e}", slot.active_path.display()))
         })?;
         let stdin = child.stdin.take();
 
         let client = Arc::new(UdsPluginClient::new(&socket_path)?);
-        let health = match wait_plugin_ready_with_poll(
-            &client,
-            || child.try_wait(),
-            HEALTH_READY_DEADLINE,
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(e) => {
-                terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
-                let _ = std::fs::remove_file(&socket_path);
-                return Err(HexError::Network(format!("插件 {id} 就绪检查失败: {e}")));
-            }
-        };
+        let health =
+            match wait_plugin_ready_with_poll(&client, || child.try_wait(), HEALTH_READY_DEADLINE)
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    terminate_child(ManagedChild { child, stdin }, STOP_GRACE_PERIOD).await;
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err(HexError::Network(format!("插件 {id} 就绪检查失败: {e}")));
+                }
+            };
 
-        let protocol_ok = health.protocol.trim().eq_ignore_ascii_case(LUX_UDS_PROTOCOL);
+        let protocol_ok = health
+            .protocol
+            .trim()
+            .eq_ignore_ascii_case(LUX_UDS_PROTOCOL);
         if !protocol_ok
             && !health.api_version.trim().is_empty()
             && health.api_version.trim() != VFS_API_VERSION
@@ -839,9 +831,9 @@ impl PluginHostManager {
             Ok(_snap) => {
                 self.record_restart_success(id);
                 let map = self.running.read();
-                let entry = map.get(id).ok_or_else(|| {
-                    HexError::Network(format!("外部插件 '{id}' 重启后未就绪"))
-                })?;
+                let entry = map
+                    .get(id)
+                    .ok_or_else(|| HexError::Network(format!("外部插件 '{id}' 重启后未就绪")))?;
                 Ok((entry.client.clone(), entry.boot_id.clone()))
             }
             Err(err) => {
@@ -942,10 +934,7 @@ impl PluginHostManager {
             return Err(HexError::InvalidInput("插件二进制路径不能为空".into()));
         }
         let meta = std::fs::metadata(binary_path).map_err(|e| {
-            HexError::InvalidInput(format!(
-                "插件二进制不可访问 {}: {e}",
-                binary_path.display()
-            ))
+            HexError::InvalidInput(format!("插件二进制不可访问 {}: {e}", binary_path.display()))
         })?;
         if meta.is_dir() {
             return Err(HexError::InvalidInput(format!(
@@ -956,8 +945,8 @@ impl PluginHostManager {
         ensure_executable(binary_path)?;
 
         std::fs::create_dir_all(&self.config.tmp_dir)?;
-        let tmp_base =
-            std::fs::canonicalize(&self.config.tmp_dir).unwrap_or_else(|_| self.config.tmp_dir.clone());
+        let tmp_base = std::fs::canonicalize(&self.config.tmp_dir)
+            .unwrap_or_else(|_| self.config.tmp_dir.clone());
         let short_id = &Uuid::new_v4().simple().to_string()[..8];
         let probe_dir = tmp_base.join(format!("p-{short_id}"));
         std::fs::create_dir_all(&probe_dir)?;
@@ -1132,10 +1121,14 @@ impl PluginHostManager {
         if let Some(live) = self.get_running_plugin(&id) {
             return Some(live);
         }
-        self.known_snapshots.read().get(&id).cloned().map(|mut snap| {
-            snap.running = false;
-            snap
-        })
+        self.known_snapshots
+            .read()
+            .get(&id)
+            .cloned()
+            .map(|mut snap| {
+                snap.running = false;
+                snap
+            })
     }
 
     fn derive_category_from_snapshot(snap: &ExternalPluginSnapshot) -> Option<String> {
@@ -1284,9 +1277,9 @@ impl PluginHostManager {
             Ok(_snap) => {
                 self.record_restart_success(&id);
                 let map = self.running.read();
-                let entry = map.get(&id).ok_or_else(|| {
-                    HexError::Network(format!("外部插件 '{id}' 启动后未就绪"))
-                })?;
+                let entry = map
+                    .get(&id)
+                    .ok_or_else(|| HexError::Network(format!("外部插件 '{id}' 启动后未就绪")))?;
                 Ok((entry.client.clone(), entry.boot_id.clone()))
             }
             Err(err) => {
@@ -1329,7 +1322,9 @@ impl PluginHostManager {
         if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            return tokio::task::block_in_place(|| handle.block_on(self.restart_crashed_plugin(id)));
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.restart_crashed_plugin(id))
+            });
         }
 
         std::thread::scope(|scope| {
@@ -1338,9 +1333,7 @@ impl PluginHostManager {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .map_err(|e| {
-                            HexError::Other(format!("创建插件重启临时运行时失败: {e}"))
-                        })?;
+                        .map_err(|e| HexError::Other(format!("创建插件重启临时运行时失败: {e}")))?;
                     rt.block_on(self.restart_crashed_plugin(id))
                 })
                 .join()
@@ -1469,9 +1462,7 @@ impl PluginHostManager {
                 continue;
             };
             if !real_target.starts_with(&real_root) || real_target == real_root {
-                return Err(HexError::RiskBlocked(
-                    "拒绝越界访问插件静态资源".into(),
-                ));
+                return Err(HexError::RiskBlocked("拒绝越界访问插件静态资源".into()));
             }
             let meta = std::fs::metadata(&real_target)?;
             if meta.is_dir() {
@@ -2276,7 +2267,11 @@ srv.serve_forever()
 
         assert!(mgr.list_running_plugins().is_empty());
         for sock in &slow_sockets {
-            assert!(!sock.exists(), "socket {} should be cleaned up", sock.display());
+            assert!(
+                !sock.exists(),
+                "socket {} should be cleaned up",
+                sock.display()
+            );
         }
         assert!(
             elapsed_slow < Duration::from_millis(1050),
@@ -2301,7 +2296,11 @@ srv.serve_forever()
 
         assert!(mgr.list_running_plugins().is_empty());
         for sock in &hang_sockets {
-            assert!(!sock.exists(), "socket {} should be cleaned up after SIGKILL", sock.display());
+            assert!(
+                !sock.exists(),
+                "socket {} should be cleaned up after SIGKILL",
+                sock.display()
+            );
         }
         assert!(
             elapsed_hang < Duration::from_millis(850),
@@ -2339,9 +2338,18 @@ srv.serve_forever()
         write_mock_vfs_plugin_script(&disk_src, "lazysrc", "source", "1.0.0");
         write_mock_vfs_plugin_script(&disk_dl, "lazydl", "downloader", "1.0.0");
 
-        assert_eq!(mgr.resolve_external_category("lazydrv").as_deref(), Some("storage"));
-        assert_eq!(mgr.resolve_external_category("lazysrc").as_deref(), Some("source"));
-        assert_eq!(mgr.resolve_external_category("lazydl").as_deref(), Some("downloader"));
+        assert_eq!(
+            mgr.resolve_external_category("lazydrv").as_deref(),
+            Some("storage")
+        );
+        assert_eq!(
+            mgr.resolve_external_category("lazysrc").as_deref(),
+            Some("source")
+        );
+        assert_eq!(
+            mgr.resolve_external_category("lazydl").as_deref(),
+            Some("downloader")
+        );
         assert!(mgr.is_known_external_plugin("lazydrv"));
         assert!(mgr.is_known_external_plugin("lazysrc"));
         assert!(mgr.is_known_external_plugin("lazydl"));
@@ -2363,14 +2371,20 @@ srv.serve_forever()
         //    and resolve_external_category retain its snapshot & category while list_running_plugins hides it
         assert!(mgr.kill_child_for_test("lazydrv"));
         assert!(mgr.list_running_plugins().is_empty());
-        assert_eq!(mgr.resolve_external_category("lazydrv").as_deref(), Some("storage"));
+        assert_eq!(
+            mgr.resolve_external_category("lazydrv").as_deref(),
+            Some("storage")
+        );
         assert!(mgr.is_known_external_plugin("lazydrv"));
         let known_after_kill = mgr.list_known_external_plugins();
         assert_eq!(known_after_kill.len(), 1);
         assert_eq!(known_after_kill[0].id, "lazydrv");
         assert!(!known_after_kill[0].running);
         assert_eq!(
-            known_after_kill[0].manifest.get("display_name").and_then(Value::as_str),
+            known_after_kill[0]
+                .manifest
+                .get("display_name")
+                .and_then(Value::as_str),
             Some("Mock lazydrv")
         );
 
@@ -2382,14 +2396,20 @@ srv.serve_forever()
         std::fs::set_permissions(&disk_drv, perms).unwrap();
         assert!(mgr.ensure_client("lazydrv").await.is_err());
 
-        assert_eq!(mgr.resolve_external_category("lazydrv").as_deref(), Some("storage"));
+        assert_eq!(
+            mgr.resolve_external_category("lazydrv").as_deref(),
+            Some("storage")
+        );
         assert!(mgr.is_known_external_plugin("lazydrv"));
         let known_after_crash = mgr.list_known_external_plugins();
         assert_eq!(known_after_crash.len(), 1);
         assert_eq!(known_after_crash[0].id, "lazydrv");
         assert!(!known_after_crash[0].running);
         assert_eq!(
-            known_after_crash[0].manifest.get("version").and_then(Value::as_str),
+            known_after_crash[0]
+                .manifest
+                .get("version")
+                .and_then(Value::as_str),
             Some("1.0.0")
         );
 

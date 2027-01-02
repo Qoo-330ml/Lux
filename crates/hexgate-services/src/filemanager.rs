@@ -22,8 +22,8 @@ use hexgate_db::{
 };
 use hexgate_drivers::DriverRegistry;
 use hexgate_p115::{
-    is_chat_send_limit_error, sha1_range_from_download_url, ChatCancelToken, ChatTransferClient,
-    ChatTransferRequest, Driver115, Pool115,
+    ChatCancelToken, ChatTransferClient, ChatTransferRequest, Driver115, Pool115,
+    is_chat_send_limit_error, sha1_range_from_download_url,
 };
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
@@ -232,7 +232,12 @@ impl LocalFileManager {
             .unwrap_or_default()
     }
 
-    pub fn list(&self, root_name: &str, relative_path: &str, query: &str) -> Result<Vec<LocalEntry>> {
+    pub fn list(
+        &self,
+        root_name: &str,
+        relative_path: &str,
+        query: &str,
+    ) -> Result<Vec<LocalEntry>> {
         let (dir, canonical_root) = self.resolve_path(root_name, relative_path, false)?;
         let meta = fs::metadata(&dir).map_err(io_err)?;
         if !meta.is_dir() {
@@ -275,14 +280,20 @@ impl LocalFileManager {
                 name,
                 path: rel,
                 is_dir: child_meta.is_dir(),
-                size: if child_meta.is_dir() { 0 } else { child_meta.len() },
+                size: if child_meta.is_dir() {
+                    0
+                } else {
+                    child_meta.len()
+                },
                 modified_at,
             });
         }
         entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(entries)
     }
@@ -364,7 +375,11 @@ impl LocalFileManager {
         Ok(p)
     }
 
-    pub fn resolve_target_file_path(&self, root_name: &str, relative_path: &str) -> Result<PathBuf> {
+    pub fn resolve_target_file_path(
+        &self,
+        root_name: &str,
+        relative_path: &str,
+    ) -> Result<PathBuf> {
         let (p, _) = self.resolve_path(root_name, relative_path, true)?;
         Ok(p)
     }
@@ -533,11 +548,7 @@ fn validate_local_transfer_target(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_local_path(
-    src: &Path,
-    dst: &Path,
-    cancel: Option<&TransferCancelToken>,
-) -> Result<u64> {
+fn copy_local_path(src: &Path, dst: &Path, cancel: Option<&TransferCancelToken>) -> Result<u64> {
     if cancel.is_some_and(TransferCancelToken::is_cancelled) {
         return Err(HexError::Other("transfer cancelled".into()));
     }
@@ -906,7 +917,9 @@ impl FileManagerService {
             .read()
             .ok()
             .and_then(|g| g.clone())
-            .ok_or_else(|| HexError::Config("115 account pool not attached to FileManagerService".into()))?;
+            .ok_or_else(|| {
+                HexError::Config("115 account pool not attached to FileManagerService".into())
+            })?;
         let stripped = normalize_storage_id(account_name);
         let clean = strip_prefix_ignore_ascii_case(stripped, "115:")
             .or_else(|| strip_prefix_ignore_ascii_case(stripped, "p115:"))
@@ -1004,7 +1017,9 @@ impl FileManagerService {
         let canonical_key = self.resolve_canonical_driver_key(storage);
         let raw_key = Self::cache_driver_key(storage);
         let store = self.store();
-        let mut total = store.clear_remote_dir_cache_for_driver(&canonical_key).await?
+        let mut total = store
+            .clear_remote_dir_cache_for_driver(&canonical_key)
+            .await?
             + store.purge_driver_remote_caches(&canonical_key).await?;
         if raw_key != canonical_key {
             total += store.clear_remote_dir_cache_for_driver(&raw_key).await?
@@ -1018,7 +1033,9 @@ impl FileManagerService {
         let canonical_key = self.resolve_canonical_driver_key(storage);
         let raw_key = Self::cache_driver_key(storage);
         let store = self.store();
-        let _ = store.clear_remote_dir_cache_for_driver(&canonical_key).await;
+        let _ = store
+            .clear_remote_dir_cache_for_driver(&canonical_key)
+            .await;
         let _ = store.purge_driver_remote_caches(&canonical_key).await;
         if raw_key != canonical_key {
             let _ = store.clear_remote_dir_cache_for_driver(&raw_key).await;
@@ -1275,8 +1292,7 @@ impl FileManagerService {
         ttl: Duration,
     ) {
         if self.list_cache.len() >= LIST_CACHE_MAX_ENTRIES {
-            self.list_cache
-                .retain(|_, v| v.cached_at.elapsed() < ttl);
+            self.list_cache.retain(|_, v| v.cached_at.elapsed() < ttl);
             if self.list_cache.len() >= LIST_CACHE_MAX_ENTRIES {
                 self.list_cache.clear();
             }
@@ -1293,12 +1309,7 @@ impl FileManagerService {
     }
 
     /// Filter files in a storage directory (or `"local:<root>"`) by `?query=`.
-    pub async fn search(
-        &self,
-        storage: &str,
-        path: &str,
-        query: &str,
-    ) -> Result<Vec<VfsFile>> {
+    pub async fn search(&self, storage: &str, path: &str, query: &str) -> Result<Vec<VfsFile>> {
         let q = query.trim().to_ascii_lowercase();
         if let Some(root_name) = storage.trim().strip_prefix("local:") {
             let entries = self.local.list(root_name, path, query)?;
@@ -1714,7 +1725,9 @@ impl FileManagerService {
                 validate_local_name(&name)?;
                 let target_abs = dst_dir.join(&name);
                 if fs::symlink_metadata(&target_abs).is_ok() {
-                    return Err(HexError::InvalidInput("destination file already exists".into()));
+                    return Err(HexError::InvalidInput(
+                        "destination file already exists".into(),
+                    ));
                 }
                 let part_abs = dst_dir.join(format!(".{name}.hgpart-{}", Uuid::now_v7().simple()));
                 let bytes = self
@@ -1778,7 +1791,9 @@ impl FileManagerService {
                     ));
                 }
                 let dst_driver = self.resolve_driver(dst_storage)?;
-                let base_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
+                let base_dir_id = self
+                    .resolve_target_dir_id(&dst_driver, dst_dir_path)
+                    .await?;
                 let mut existing_cache: HashMap<String, Vec<VfsFile>> = HashMap::new();
 
                 if meta.is_dir() {
@@ -1885,7 +1900,9 @@ impl FileManagerService {
                     } else {
                         resolve_transfer_filename(src_name, &dir_name, src_path)
                     };
-                    let base_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
+                    let base_dir_id = self
+                        .resolve_target_dir_id(&dst_driver, dst_dir_path)
+                        .await?;
                     let res = self
                         .bridge_copy_cloud_dir_to_cloud(
                             src_storage,
@@ -1917,8 +1934,7 @@ impl FileManagerService {
                     resolve_transfer_filename(src_name, &dl.file_name, src_path)
                 };
 
-                let stage_file =
-                    stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
+                let stage_file = stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
                 let dl_res = self
                     .stream_download_to_file(
                         src_storage,
@@ -1961,7 +1977,9 @@ impl FileManagerService {
                         message: format!("uploading {chosen_name} to {dst_storage}"),
                     },
                 );
-                let target_dir_id = self.resolve_target_dir_id(&dst_driver, dst_dir_path).await?;
+                let target_dir_id = self
+                    .resolve_target_dir_id(&dst_driver, dst_dir_path)
+                    .await?;
                 let mut existing_cache: HashMap<String, Vec<VfsFile>> = HashMap::new();
                 let mut res = BridgeCopyResult {
                     destination_path: join_cloud_child_path(dst_dir_path, &chosen_name),
@@ -2209,8 +2227,7 @@ impl FileManagerService {
                         });
                     return Ok(());
                 } else if init.status == 7
-                    && let Ok(range_sha1) =
-                        sha1_range_from_local_file(local_path, &init.sign_check)
+                    && let Ok(range_sha1) = sha1_range_from_local_file(local_path, &init.sign_check)
                     && let Ok(retry) = drv115
                         .rapid_upload_single(
                             size,
@@ -2349,7 +2366,12 @@ impl FileManagerService {
                         continue;
                     }
                     match self
-                        .ensure_cloud_subdir(dst_driver, &cur_remote_id, &child_name, existing_cache)
+                        .ensure_cloud_subdir(
+                            dst_driver,
+                            &cur_remote_id,
+                            &child_name,
+                            existing_cache,
+                        )
                         .await
                     {
                         Ok((sub_id, created)) => {
@@ -2493,8 +2515,11 @@ impl FileManagerService {
                             continue;
                         }
                     };
-                    let part_abs = cur_local_dir
-                        .join(format!(".{}.hgpart-{}", child.name.trim(), Uuid::now_v7().simple()));
+                    let part_abs = cur_local_dir.join(format!(
+                        ".{}.hgpart-{}",
+                        child.name.trim(),
+                        Uuid::now_v7().simple()
+                    ));
                     match self
                         .stream_download_to_file(
                             src_storage,
@@ -2689,8 +2714,7 @@ impl FileManagerService {
                         continue;
                     }
                 };
-                let stage_file =
-                    stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
+                let stage_file = stage_base.join(format!("bridge-{}.bin", Uuid::now_v7().simple()));
                 match self
                     .stream_download_to_file(
                         src_storage,
@@ -2837,7 +2861,9 @@ impl FileManagerService {
         F: FnMut(TransferProgress),
     {
         if req.files.is_empty() {
-            return Err(HexError::InvalidInput("rapid transfer files list is empty".into()));
+            return Err(HexError::InvalidInput(
+                "rapid transfer files list is empty".into(),
+            ));
         }
         let source = self.resolve_115_driver(&req.source_account)?;
         let target = self.resolve_115_driver(&req.target_account)?;
@@ -3367,9 +3393,7 @@ impl FileManagerService {
                 }
 
                 if !canonical_roots.iter().any(|root| {
-                    anc_canon.starts_with(root)
-                        && projected.starts_with(root)
-                        && projected != *root
+                    anc_canon.starts_with(root) && projected.starts_with(root) && projected != *root
                 }) {
                     warn!(
                         path = %candidate.display(),
@@ -3477,9 +3501,10 @@ impl FileManagerService {
             // D1-P1-1: Only treat a row as local-only when BOTH `remote_file_id` and
             // `remote_path` are empty. Rows with an empty `remote_file_id` and non-empty
             // `remote_path` must resolve the remote target and delete on cloud before purging.
-            let (remote_rows, local_only_rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
-                !r.remote_file_id.trim().is_empty() || !r.remote_path.trim().is_empty()
-            });
+            let (remote_rows, local_only_rows): (Vec<_>, Vec<_>) =
+                rows.into_iter().partition(|r| {
+                    !r.remote_file_id.trim().is_empty() || !r.remote_path.trim().is_empty()
+                });
 
             for item in local_only_rows {
                 let mut err_msg = String::new();
@@ -3702,9 +3727,7 @@ impl FileManagerService {
                 "remote deletion succeeded but skipped unsafe/disallowed local_path cleanup"
             );
         }
-        store
-            .update_pending_deletion_status(id, "purged", "")
-            .await
+        store.update_pending_deletion_status(id, "purged", "").await
     }
 
     pub async fn share_transfer(
@@ -3933,8 +3956,8 @@ fn resolve_transfer_filename(explicit: &str, from_dl: &str, src_path: &str) -> S
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use hexgate_core::{BehaviorEvent, DownloadInfo, UploadOutcome};
@@ -4101,7 +4124,11 @@ mod tests {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].len(), 3);
         }
-        let missing_row = store.get_pending_deletion(missing_id).await.unwrap().unwrap();
+        let missing_row = store
+            .get_pending_deletion(missing_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(missing_row.status, "failed");
         assert!(!missing_row.error_message.is_empty());
 
@@ -4173,7 +4200,12 @@ mod tests {
                     },
                 ])
             }
-            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
             async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -4231,11 +4263,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(store
-            .get_remote_file_dir_cache("115", "/Movies")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_remote_file_dir_cache("115", "/Movies")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .list_remote_folder_cache("115", "/Movies")
@@ -4259,11 +4293,18 @@ mod tests {
         assert_eq!(listing.cache_source, "live");
         assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
         assert_eq!(listing.entries.len(), 2);
-        assert!(listing.entries.iter().any(|e| e.is_dir && e.name == "SciFi"));
-        assert!(listing
-            .entries
-            .iter()
-            .any(|e| !e.is_dir && e.name == "Dune.2021.mkv"));
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|e| e.is_dir && e.name == "SciFi")
+        );
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|e| !e.is_dir && e.name == "Dune.2021.mkv")
+        );
 
         // Now `remote_file_dir_cache` + `remote_file_cache` are populated; a fresh service instance
         // (empty L1) serves BOTH folders and files from SQLite L2 without calling driver again.
@@ -4275,14 +4316,18 @@ mod tests {
         assert_eq!(cached_listing.cache_source, "sqlite");
         assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
         assert_eq!(cached_listing.entries.len(), 2);
-        assert!(cached_listing
-            .entries
-            .iter()
-            .any(|e| e.is_dir && e.name == "SciFi"));
-        assert!(cached_listing
-            .entries
-            .iter()
-            .any(|e| !e.is_dir && e.name == "Dune.2021.mkv"));
+        assert!(
+            cached_listing
+                .entries
+                .iter()
+                .any(|e| e.is_dir && e.name == "SciFi")
+        );
+        assert!(
+            cached_listing
+                .entries
+                .iter()
+                .any(|e| !e.is_dir && e.name == "Dune.2021.mkv")
+        );
     }
 
     #[tokio::test]
@@ -4315,7 +4360,12 @@ mod tests {
             async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
-            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
             async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -4352,8 +4402,14 @@ mod tests {
             kind: VfsKind::OpenList,
             root_id_from_api: None,
         });
-        assert_eq!(fm.resolve_target_dir_id(&openlist_drv, "/").await.unwrap(), "/");
-        assert_eq!(fm.resolve_target_dir_id(&openlist_drv, "").await.unwrap(), "/");
+        assert_eq!(
+            fm.resolve_target_dir_id(&openlist_drv, "/").await.unwrap(),
+            "/"
+        );
+        assert_eq!(
+            fm.resolve_target_dir_id(&openlist_drv, "").await.unwrap(),
+            "/"
+        );
 
         // Alipan queries get_dir_by_path("/") first and falls back to "root" on error
         let alipan_live: Arc<dyn StorageDriver> = Arc::new(RootKindDriver {
@@ -4369,7 +4425,9 @@ mod tests {
             root_id_from_api: None,
         });
         assert_eq!(
-            fm.resolve_target_dir_id(&alipan_fallback, "/").await.unwrap(),
+            fm.resolve_target_dir_id(&alipan_fallback, "/")
+                .await
+                .unwrap(),
             "root"
         );
 
@@ -4429,7 +4487,12 @@ mod tests {
                     },
                 ])
             }
-            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
             async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -4468,7 +4531,10 @@ mod tests {
         let fm = FileManagerService::new(reg, store.clone());
 
         // 1. Listing by bare numeric cid `"12345"` MUST NOT pollute L2 SQLite cache tables
-        let cid_res = fm.list_with_cache("115:main115", "12345", false).await.unwrap();
+        let cid_res = fm
+            .list_with_cache("115:main115", "12345", false)
+            .await
+            .unwrap();
         assert_eq!(cid_res.entries.len(), 2);
         assert_eq!(cid_res.cache_source, "live");
         assert!(
@@ -4495,27 +4561,38 @@ mod tests {
                 .is_empty(),
             "numeric cid must not synthesize /12345/... in remote_file_cache"
         );
-        let (synthetic_rows,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM remote_file_cache WHERE path LIKE '/12345/%'",
-        )
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+        let (synthetic_rows,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM remote_file_cache WHERE path LIKE '/12345/%'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
         assert_eq!(synthetic_rows, 0);
 
         // 2. Canonical driver key unifies `115:main115` and `main115` for both reads & invalidations
         assert_eq!(fm.resolve_canonical_driver_key("115:main115"), "main115");
         assert_eq!(fm.resolve_canonical_driver_key("main115"), "main115");
         let calls_before = drv.list_calls.load(Ordering::SeqCst);
-        let first = fm.list_with_cache("115:main115", "/Movies", false).await.unwrap();
+        let first = fm
+            .list_with_cache("115:main115", "/Movies", false)
+            .await
+            .unwrap();
         assert!(!first.cached);
-        let second = fm.list_with_cache("main115", "/Movies", false).await.unwrap();
-        assert!(second.cached, "alias `main115` must hit cache populated via `115:main115`");
+        let second = fm
+            .list_with_cache("main115", "/Movies", false)
+            .await
+            .unwrap();
+        assert!(
+            second.cached,
+            "alias `main115` must hit cache populated via `115:main115`"
+        );
         assert_eq!(drv.list_calls.load(Ordering::SeqCst), calls_before + 1);
 
         // Invalidating via `main115` must also invalidate `115:main115`
         fm.clear_remote_cache("main115").await.unwrap();
-        let after_clear = fm.list_with_cache("115:main115", "/Movies", false).await.unwrap();
+        let after_clear = fm
+            .list_with_cache("115:main115", "/Movies", false)
+            .await
+            .unwrap();
         assert!(!after_clear.cached);
         assert_eq!(drv.list_calls.load(Ordering::SeqCst), calls_before + 2);
     }
@@ -4541,7 +4618,12 @@ mod tests {
             async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
-            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
                 Ok(vec![])
             }
             async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
@@ -4623,7 +4705,10 @@ mod tests {
         let non_pending_err = fm.purge_single_deletion(restored_id).await.unwrap_err();
         assert!(matches!(non_pending_err, HexError::InvalidInput(_)));
         assert_eq!(drv.delete_calls.load(Ordering::SeqCst), 0);
-        assert!(local_strm.exists(), "local file must not be deleted for non-pending row");
+        assert!(
+            local_strm.exists(),
+            "local file must not be deleted for non-pending row"
+        );
 
         // 2. Remote delete failure MUST mark row "failed", preserve local file, AND return Err
         let fail_id = store
@@ -4648,8 +4733,15 @@ mod tests {
         assert!(remote_err.to_string().contains("remote 115 delete failed"));
         let failed_row = store.get_pending_deletion(fail_id).await.unwrap().unwrap();
         assert_eq!(failed_row.status, "failed");
-        assert!(failed_row.error_message.contains("remote 115 delete failed"));
-        assert!(local_strm.exists(), "local file must NOT be removed when remote delete fails");
+        assert!(
+            failed_row
+                .error_message
+                .contains("remote 115 delete failed")
+        );
+        assert!(
+            local_strm.exists(),
+            "local file must NOT be removed when remote delete fails"
+        );
 
         // 3. Re-purging the now-"failed" row MUST be rejected by the pending status guard
         assert!(matches!(
@@ -4714,7 +4806,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave22_a1_purge_single_and_due_deletions_resolve_remote_path_pickcode_and_enforce_local_roots()
-    {
+     {
         struct LookupDeleteDriver {
             fail_delete: AtomicBool,
             deleted_ids: Mutex<Vec<String>>,
@@ -4792,10 +4884,7 @@ mod tests {
                         message: "remote delete boom".into(),
                     });
                 }
-                self.deleted_ids
-                    .lock()
-                    .unwrap()
-                    .extend(ids.iter().cloned());
+                self.deleted_ids.lock().unwrap().extend(ids.iter().cloned());
                 Ok(())
             }
             async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
@@ -4859,11 +4948,21 @@ mod tests {
             .unwrap();
         fm.purge_single_deletion(found_id).await.unwrap();
         assert_eq!(
-            store.get_pending_deletion(found_id).await.unwrap().unwrap().status,
+            store
+                .get_pending_deletion(found_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "purged"
         );
         assert!(!found_local.exists());
-        assert!(drv.deleted_ids.lock().unwrap().contains(&"fid_found_path".to_owned()));
+        assert!(
+            drv.deleted_ids
+                .lock()
+                .unwrap()
+                .contains(&"fid_found_path".to_owned())
+        );
 
         // 2. Empty remote_file_id + unresolvable remote_path -> marks "failed", returns Err, preserves local file
         let missing_local = allowed_dir.join("Missing.strm");
@@ -4893,7 +4992,12 @@ mod tests {
             Err(HexError::NotFound(_))
         ));
         assert_eq!(
-            store.get_pending_deletion(missing_id).await.unwrap().unwrap().status,
+            store
+                .get_pending_deletion(missing_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "failed"
         );
         assert!(
@@ -4957,7 +5061,12 @@ mod tests {
                 .unwrap();
             fm.purge_single_deletion(pid).await.unwrap();
             assert_eq!(
-                store.get_pending_deletion(pid).await.unwrap().unwrap().status,
+                store
+                    .get_pending_deletion(pid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
                 "purged"
             );
             assert!(!lp.exists());
@@ -4998,7 +5107,12 @@ mod tests {
             Err(HexError::NotFound(_))
         ));
         assert_eq!(
-            store.get_pending_deletion(bad_pc_id).await.unwrap().unwrap().status,
+            store
+                .get_pending_deletion(bad_pc_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "failed"
         );
         assert!(bad_pc_local.exists());
@@ -5028,7 +5142,12 @@ mod tests {
             .unwrap();
         assert!(fm.purge_single_deletion(no_drv_id).await.is_err());
         assert_eq!(
-            store.get_pending_deletion(no_drv_id).await.unwrap().unwrap().status,
+            store
+                .get_pending_deletion(no_drv_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "failed"
         );
         assert!(no_drv_local.exists());
@@ -5167,13 +5286,28 @@ mod tests {
         let purged = fm.purge_due_deletions(50).await.unwrap();
         assert_eq!(purged, 1);
         assert_eq!(
-            store.get_pending_deletion(due_ok_id).await.unwrap().unwrap().status,
+            store
+                .get_pending_deletion(due_ok_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "purged"
         );
         assert!(!due_ok_local.exists());
-        assert!(drv.deleted_ids.lock().unwrap().contains(&"fid_due_path".to_owned()));
+        assert!(
+            drv.deleted_ids
+                .lock()
+                .unwrap()
+                .contains(&"fid_due_path".to_owned())
+        );
         assert_eq!(
-            store.get_pending_deletion(due_fail_id).await.unwrap().unwrap().status,
+            store
+                .get_pending_deletion(due_fail_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
             "failed"
         );
         assert!(due_fail_local.exists());
@@ -5254,10 +5388,7 @@ mod tests {
                 Ok(())
             }
             async fn delete_files(&self, ids: &[String]) -> Result<()> {
-                self.deleted_ids
-                    .lock()
-                    .unwrap()
-                    .extend(ids.iter().cloned());
+                self.deleted_ids.lock().unwrap().extend(ids.iter().cloned());
                 Ok(())
             }
             async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
@@ -5493,7 +5624,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave24_a3_filemanager_local_delete_not_found_outside_rejected_and_symlink_root_allowed()
-    {
+     {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store();
         let reg = DriverRegistry::new();
@@ -5702,7 +5833,9 @@ mod tests {
         assert!(is_private_or_local_url("http://emby.internal/a"));
         assert!(is_private_or_local_url("http://[fd00::1]/a"));
         assert!(is_private_or_local_url("http://[fe80::1]/a"));
-        assert!(!is_private_or_local_url("https://cdn.example.com/video.mkv"));
+        assert!(!is_private_or_local_url(
+            "https://cdn.example.com/video.mkv"
+        ));
         assert!(!is_private_or_local_url("http://8.8.8.8/file"));
 
         let proxy_hits = Arc::new(AtomicUsize::new(0));
@@ -5843,7 +5976,9 @@ mod tests {
                 "expected local/private bypass for {url}"
             );
         }
-        assert!(!is_private_or_local_url("https://cdn.example.com/movie.mkv"));
+        assert!(!is_private_or_local_url(
+            "https://cdn.example.com/movie.mkv"
+        ));
 
         let proxy_hits = Arc::new(AtomicUsize::new(0));
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

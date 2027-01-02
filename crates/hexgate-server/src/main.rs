@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tracing::{info, warn};
-use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::MakeWriter;
 
 const DEFAULT_LOG_MAX_SIZE_MB: u64 = 20;
 const DEFAULT_LOG_MAX_BACKUPS: usize = 5;

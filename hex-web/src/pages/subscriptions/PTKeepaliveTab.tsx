@@ -10,7 +10,7 @@ import {
   ShieldAlert,
   UserCheck,
 } from "lucide-react"
-import { apiFetch } from "@/lib/utils"
+import { apiFetch, safeHttpUrl } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { Badge } from "@/components/ui/badge"
@@ -210,6 +210,7 @@ export function PTKeepaliveTab({
             const isKeepaliveBusy = busyKey === `${item.instance_id}:keepalive`
             const isCheckinBusy = busyKey === `${item.instance_id}:checkin`
             const isManualBusy = busyKey === `${item.instance_id}:manual`
+            const safeBaseUrl = safeHttpUrl(item.base_url)
 
             return (
               <div
@@ -318,9 +319,9 @@ export function PTKeepaliveTab({
 
                 {/* Action buttons */}
                 <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-                  {item.base_url && (
+                  {safeBaseUrl && (
                     <a
-                      href={item.base_url}
+                      href={safeBaseUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"

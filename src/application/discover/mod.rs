@@ -4,15 +4,17 @@ pub mod images;
 pub mod types;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::fs;
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
+use tokio::sync::{Notify, RwLock as AsyncRwLock, futures::OwnedNotified};
 
 use crate::application::{
     access::{AccessPrincipal, MediaAccessService},
@@ -53,6 +55,59 @@ impl std::fmt::Display for DiscoverServiceError {
 
 impl std::error::Error for DiscoverServiceError {}
 
+struct DiscoverInflightSlot {
+    notify: Arc<Notify>,
+    outcome: StdMutex<Option<Option<CachedChartsSnapshot>>>,
+}
+
+impl DiscoverInflightSlot {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            outcome: StdMutex::new(None),
+        }
+    }
+
+    fn set_outcome(&self, result: Option<CachedChartsSnapshot>) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(result);
+    }
+
+    fn get_outcome(&self) -> Option<Option<CachedChartsSnapshot>> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct DiscoverInflightGuard {
+    in_flight: Arc<StdMutex<HashMap<String, Arc<DiscoverInflightSlot>>>>,
+    lang: String,
+    slot: Arc<DiscoverInflightSlot>,
+}
+
+impl Drop for DiscoverInflightGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .get(&self.lang)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                guard.remove(&self.lang);
+            }
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 pub struct DiscoverChartsService {
     database: Database,
@@ -62,7 +117,7 @@ pub struct DiscoverChartsService {
     network_proxy_url: Option<String>,
     hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
     memory_cache: Arc<AsyncRwLock<HashMap<String, CachedChartsSnapshot>>>,
-    in_flight: Arc<AsyncMutex<HashMap<String, Arc<Notify>>>>,
+    in_flight: Arc<StdMutex<HashMap<String, Arc<DiscoverInflightSlot>>>>,
     images: DiscoverImageProxy,
 }
 
@@ -83,7 +138,7 @@ impl DiscoverChartsService {
             network_proxy_url,
             hexgate: Arc::new(RwLock::new(None)),
             memory_cache: Arc::new(AsyncRwLock::new(HashMap::new())),
-            in_flight: Arc::new(AsyncMutex::new(HashMap::new())),
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
             images,
         }
     }
@@ -209,45 +264,82 @@ impl DiscoverChartsService {
     }
 
     async fn refresh_snapshot_coalesced(&self, lang: &str) -> Option<CachedChartsSnapshot> {
-        let (notify, is_leader) = {
-            let mut guard = self.in_flight.lock().await;
-            if let Some(existing) = guard.get(lang) {
-                (Arc::clone(existing), false)
-            } else {
-                let notify = Arc::new(Notify::new());
-                guard.insert(lang.to_owned(), Arc::clone(&notify));
-                (notify, true)
-            }
-        };
+        self.refresh_snapshot_coalesced_with(lang, || self.fetch_fresh_snapshot(lang))
+            .await
+    }
 
-        if !is_leader {
-            notify.notified().await;
-            let guard = self.memory_cache.read().await;
-            return guard.get(lang).cloned();
+    async fn refresh_snapshot_coalesced_with<F, Fut>(
+        &self,
+        lang: &str,
+        mut fetch: F,
+    ) -> Option<CachedChartsSnapshot>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Option<CachedChartsSnapshot>>,
+    {
+        enum CoalesceRole {
+            Leader(DiscoverInflightGuard),
+            Follower {
+                slot: Arc<DiscoverInflightSlot>,
+                notified: Pin<Box<OwnedNotified>>,
+            },
         }
 
-        let result = self.fetch_fresh_snapshot(lang).await;
+        loop {
+            let role = {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = guard.get(lang) {
+                    let slot = Arc::clone(existing);
+                    let mut notified = Box::pin(Arc::clone(&slot.notify).notified_owned());
+                    // Register before releasing `in_flight` so `DiscoverInflightGuard::drop`
+                    // cannot call `notify_waiters()` before this waiter starts listening.
+                    notified.as_mut().enable();
+                    CoalesceRole::Follower { slot, notified }
+                } else {
+                    let slot = Arc::new(DiscoverInflightSlot::new());
+                    guard.insert(lang.to_owned(), Arc::clone(&slot));
+                    CoalesceRole::Leader(DiscoverInflightGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        lang: lang.to_owned(),
+                        slot,
+                    })
+                }
+            };
 
-        if let Some(ref snap) = result {
-            self.register_snapshot_remote_images(snap);
-            {
-                let mut guard = self.memory_cache.write().await;
-                guard.insert(lang.to_owned(), snap.clone());
-            }
-            if let Some(disk_path) = self.snapshot_cache_path(lang)
-                && let Ok(serialized) = serde_json::to_vec(snap)
-            {
-                let _ = write_bytes_atomic(&disk_path, &serialized).await;
+            match role {
+                CoalesceRole::Follower { slot, notified } => {
+                    notified.await;
+                    if let Some(outcome) = slot.get_outcome() {
+                        return outcome;
+                    }
+                    // The leader was cancelled before completing; loop to re-elect a leader or
+                    // join another active leader cleanly instead of hanging.
+                }
+                CoalesceRole::Leader(guard) => {
+                    let result = fetch().await;
+
+                    if let Some(ref snap) = result {
+                        self.register_snapshot_remote_images(snap);
+                        {
+                            let mut cache = self.memory_cache.write().await;
+                            cache.insert(lang.to_owned(), snap.clone());
+                        }
+                        if let Some(disk_path) = self.snapshot_cache_path(lang)
+                            && let Ok(serialized) = serde_json::to_vec(snap)
+                        {
+                            let _ = write_bytes_atomic(&disk_path, &serialized).await;
+                        }
+                    }
+
+                    guard.slot.set_outcome(result.clone());
+                    drop(guard);
+                    return result;
+                }
             }
         }
-
-        {
-            let mut guard = self.in_flight.lock().await;
-            guard.remove(lang);
-        }
-        notify.notify_waiters();
-
-        result
     }
 
     async fn fetch_fresh_snapshot(&self, lang: &str) -> Option<CachedChartsSnapshot> {
@@ -274,22 +366,7 @@ impl DiscoverChartsService {
         lists.extend(global_lists);
         lists.extend(cn_lists);
 
-        let any_items = lists.iter().any(|list| !list.items.is_empty());
-        if !any_items {
-            tracing::warn!(lang = %lang, "discover charts fetch returned zero items across all 10 lists");
-        }
-
-        let now = OffsetDateTime::now_utc();
-        let updated_at = now
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
-
-        Some(CachedChartsSnapshot {
-            lang: lang.to_owned(),
-            updated_at_unix: now.unix_timestamp(),
-            updated_at,
-            lists,
-        })
+        build_fresh_snapshot(lang, lists)
     }
 
     fn register_snapshot_remote_images(&self, snapshot: &CachedChartsSnapshot) {
@@ -541,19 +618,45 @@ fn now_unix_secs() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
+fn build_fresh_snapshot(lang: &str, lists: Vec<RawChartList>) -> Option<CachedChartsSnapshot> {
+    let any_items = lists.iter().any(|list| !list.items.is_empty());
+    if !any_items {
+        tracing::warn!(lang = %lang, "discover charts fetch returned zero items across all 10 lists");
+        return None;
+    }
+
+    let now = OffsetDateTime::now_utc();
+    let updated_at = now
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
+
+    Some(CachedChartsSnapshot {
+        lang: lang.to_owned(),
+        updated_at_unix: now.unix_timestamp(),
+        updated_at,
+        lists,
+    })
+}
+
 pub(crate) fn normalize_lang(raw: Option<&str>) -> String {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return "zh-CN".to_owned();
     };
-    if val.len() <= 16
-        && val
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        val.replace('_', "-")
-    } else {
-        "zh-CN".to_owned()
-    }
+    let normalized = val.replace('_', "-").to_ascii_lowercase();
+    let canonical = match normalized.as_str() {
+        "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "zh-sg" => "zh-CN",
+        "zh-tw" | "zh-hant" | "zh-hant-tw" => "zh-TW",
+        "zh-hk" | "zh-hant-hk" | "zh-mo" => "zh-HK",
+        "en" | "en-us" => "en-US",
+        "en-gb" => "en-GB",
+        "ja" | "ja-jp" => "ja-JP",
+        "ko" | "ko-kr" => "ko-KR",
+        "fr" | "fr-fr" => "fr-FR",
+        "de" | "de-de" => "de-DE",
+        "es" | "es-es" => "es-ES",
+        _ => "zh-CN",
+    };
+    canonical.to_owned()
 }
 
 fn empty_snapshot(lang: &str) -> CachedChartsSnapshot {
@@ -613,14 +716,109 @@ async fn write_bytes_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    fn sample_chart_item(id: &str, title: &str) -> RawChartItem {
+        RawChartItem {
+            id: id.to_owned(),
+            tmdb_id: Some(100),
+            kind: DiscoverChartKind::Movie,
+            title: title.to_owned(),
+            original_title: None,
+            year: Some(2025),
+            rating: Some(8.2),
+            votes: Some(1200),
+            overview: None,
+            genres: Vec::new(),
+            release_date: None,
+            tmdb_poster_path: None,
+            tmdb_backdrop_path: None,
+            remote_poster_url: None,
+            remote_referer: None,
+            rank: 1,
+            heat_score: None,
+            heat_label: None,
+            platforms: Vec::new(),
+        }
+    }
+
+    fn sample_non_empty_snapshot(lang: &str, title: &str) -> CachedChartsSnapshot {
+        CachedChartsSnapshot {
+            lang: lang.to_owned(),
+            updated_at_unix: now_unix_secs(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+            lists: vec![RawChartList {
+                id: "trending".to_owned(),
+                title: "Trending".to_owned(),
+                category: "global".to_owned(),
+                source: "tmdb".to_owned(),
+                items: vec![sample_chart_item("movie-1", title)],
+            }],
+        }
+    }
+
+    async fn test_discover_service(
+        temp_dir: &tempfile::TempDir,
+    ) -> Result<DiscoverChartsService, Box<dyn std::error::Error>> {
+        let config_dir = temp_dir.path().join("config");
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let access = MediaAccessService::new(database.clone());
+        let plugins = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir.clone(),
+        );
+        Ok(DiscoverChartsService::new(
+            database,
+            access,
+            plugins,
+            Some(config_dir),
+            None,
+        ))
+    }
 
     #[test]
-    fn normalize_lang_accepts_bcp47_and_rejects_traversal() {
+    fn normalize_lang_accepts_allowlisted_locales_and_bounds_unknowns() {
         assert_eq!(normalize_lang(None), "zh-CN");
         assert_eq!(normalize_lang(Some("zh-CN")), "zh-CN");
+        assert_eq!(normalize_lang(Some("zh")), "zh-CN");
+        assert_eq!(normalize_lang(Some("zh_TW")), "zh-TW");
+        assert_eq!(normalize_lang(Some("zh-hk")), "zh-HK");
         assert_eq!(normalize_lang(Some("en_US")), "en-US");
+        assert_eq!(normalize_lang(Some("en")), "en-US");
+        assert_eq!(normalize_lang(Some("en-gb")), "en-GB");
+        assert_eq!(normalize_lang(Some("ja")), "ja-JP");
+        assert_eq!(normalize_lang(Some("ja-JP")), "ja-JP");
+        assert_eq!(normalize_lang(Some("ko")), "ko-KR");
+        assert_eq!(normalize_lang(Some("ko_KR")), "ko-KR");
+        assert_eq!(normalize_lang(Some("fr")), "fr-FR");
+        assert_eq!(normalize_lang(Some("de-DE")), "de-DE");
+        assert_eq!(normalize_lang(Some("es-es")), "es-ES");
         assert_eq!(normalize_lang(Some("../etc/passwd")), "zh-CN");
         assert_eq!(normalize_lang(Some("   ")), "zh-CN");
+        assert_eq!(normalize_lang(Some("xx-YY")), "zh-CN");
+        assert_eq!(normalize_lang(Some("unbounded-key-1")), "zh-CN");
+    }
+
+    #[test]
+    fn build_fresh_snapshot_rejects_empty_lists() {
+        let empty_lists = empty_snapshot("zh-CN").lists;
+        assert!(build_fresh_snapshot("zh-CN", empty_lists).is_none());
+
+        let populated_lists = vec![RawChartList {
+            id: "trending".to_owned(),
+            title: "Trending".to_owned(),
+            category: "global".to_owned(),
+            source: "tmdb".to_owned(),
+            items: vec![sample_chart_item("movie-1", "Dune")],
+        }];
+        let snapshot = build_fresh_snapshot("en-US", populated_lists)
+            .expect("non-empty lists must produce a cached snapshot");
+        assert_eq!(snapshot.lang, "en-US");
+        assert_eq!(snapshot.lists.len(), 1);
     }
 
     #[test]
@@ -642,5 +840,92 @@ mod tests {
                 "cn_mgtv",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_leader_wakes_waiter_and_releases_in_flight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let service = test_discover_service(&temp_dir).await?;
+
+        let leader_started = Arc::new(Notify::new());
+        let leader_started_tx = Arc::clone(&leader_started);
+        let leader_service = service.clone();
+        let leader_task = tokio::spawn(async move {
+            leader_service
+                .refresh_snapshot_coalesced_with("zh-CN", move || {
+                    let started = Arc::clone(&leader_started_tx);
+                    async move {
+                        started.notify_one();
+                        std::future::pending::<Option<CachedChartsSnapshot>>().await
+                    }
+                })
+                .await
+        });
+
+        leader_started.notified().await;
+        assert!(
+            service
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key("zh-CN")
+        );
+
+        let follower_service = service.clone();
+        let follower_task = tokio::spawn(async move {
+            follower_service
+                .refresh_snapshot_coalesced_with("zh-CN", || async {
+                    Some(sample_non_empty_snapshot("zh-CN", "Recovered Title"))
+                })
+                .await
+        });
+
+        // Give the follower a chance to register on the leader's in-flight slot.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        leader_task.abort();
+        let _ = leader_task.await;
+
+        let recovered = tokio::time::timeout(Duration::from_secs(2), follower_task)
+            .await
+            .expect("follower must wake when leader is cancelled")?
+            .expect("follower retry must succeed after leader cancellation");
+        assert_eq!(recovered.lists[0].items[0].title, "Recovered Title");
+        assert!(
+            service
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "in_flight map must be empty after leader cancellation and follower completion"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_refresh_result_preserves_existing_cached_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let service = test_discover_service(&temp_dir).await?;
+
+        let existing = sample_non_empty_snapshot("zh-CN", "Cached Film");
+        {
+            let mut cache = service.memory_cache.write().await;
+            cache.insert("zh-CN".to_owned(), existing);
+        }
+
+        let refreshed = service
+            .refresh_snapshot_coalesced_with("zh-CN", || async { None })
+            .await;
+        assert!(refreshed.is_none());
+
+        let cached = service
+            .load_cached_snapshot("zh-CN")
+            .await
+            .expect("existing valid cache must remain intact");
+        assert_eq!(cached.lists[0].items[0].title, "Cached Film");
+        Ok(())
     }
 }

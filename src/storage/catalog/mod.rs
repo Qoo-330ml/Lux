@@ -473,17 +473,17 @@ impl From<CatalogItemTypeCountRow> for StoredCatalogItemCounts {
     }
 }
 
+type MovieNfoWritebackParts = (
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    Option<StoredMediaSourcePath>,
+    Option<String>,
+);
+
 impl MovieNfoWritebackRow {
-    fn into_parts(
-        self,
-    ) -> (
-        String,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        Option<StoredMediaSourcePath>,
-        Option<String>,
-    ) {
+    fn into_parts(self) -> MovieNfoWritebackParts {
         (
             self.item_type,
             self.season_number,

@@ -552,9 +552,9 @@ pub(in super::super) async fn lux_set_favorite(
                     .publish_for_user(UserEventScope::Favorites, &user.id.to_string());
                 Ok(StatusCode::NO_CONTENT)
             }
-            Err(crate::application::virtual_catalog::VirtualFavoriteError::NotFound) => {
-                Err(ApiError::not_found(&headers, "未入库求片功能未开启或条目不存在"))
-            }
+            Err(crate::application::virtual_catalog::VirtualFavoriteError::NotFound) => Err(
+                ApiError::not_found(&headers, "未入库求片功能未开启或条目不存在"),
+            ),
             Err(crate::application::virtual_catalog::VirtualFavoriteError::Forbidden(msg)) => {
                 Err(ApiError::new(
                     &headers,

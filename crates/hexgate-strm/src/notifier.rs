@@ -26,21 +26,14 @@ pub const DEFAULT_EMBY_WATCHER_MAX_BATCH: usize = 100;
 #[async_trait]
 pub trait InProcessScanTrigger: Send + Sync {
     /// Notify the host media server about created/modified and deleted local file paths.
-    async fn trigger_paths(
-        &self,
-        created_or_modified: &[String],
-        deleted: &[String],
-    ) -> Result<()>;
+    async fn trigger_paths(&self, created_or_modified: &[String], deleted: &[String])
+    -> Result<()>;
 
     /// Notify the host media server with structured [`StrmIngestHint`] payloads (carrying
     /// `file_size`, `sha1`, `pick_code`, and optional organizer TMDB/IMDb/season/episode IDs)
     /// alongside any deleted local paths. Defaults to extracting `local_strm_path` and calling
     /// [`Self::trigger_paths`] so simple test doubles continue to work unchanged.
-    async fn trigger_with_hints(
-        &self,
-        hints: &[StrmIngestHint],
-        deleted: &[String],
-    ) -> Result<()> {
+    async fn trigger_with_hints(&self, hints: &[StrmIngestHint], deleted: &[String]) -> Result<()> {
         let created: Vec<String> = hints
             .iter()
             .map(|h| h.local_strm_path.clone())
@@ -420,9 +413,7 @@ impl MediaServerNotifier {
             return Ok(());
         }
         if let Some(trigger) = self.in_process_trigger() {
-            return trigger
-                .trigger_with_hints(hints, deleted_local_paths)
-                .await;
+            return trigger.trigger_with_hints(hints, deleted_local_paths).await;
         }
         let created_paths: Vec<String> = hints
             .iter()
@@ -448,7 +439,11 @@ impl MediaServerNotifier {
         }
     }
 
-    fn candidate_urls(&self, target: &EmbyTargetServer, endpoint: &str) -> Vec<(String, EmbyApiPrefix)> {
+    fn candidate_urls(
+        &self,
+        target: &EmbyTargetServer,
+        endpoint: &str,
+    ) -> Vec<(String, EmbyApiPrefix)> {
         let ep = if endpoint.starts_with('/') {
             endpoint.to_owned()
         } else {
@@ -503,7 +498,9 @@ impl MediaServerNotifier {
                 .header("X-Emby-Token", &target.api_key)
                 .send()
                 .await
-                .map_err(|e| HexError::Network(format!("emby GET {endpoint} ({}): {e}", target.name)))?;
+                .map_err(|e| {
+                    HexError::Network(format!("emby GET {endpoint} ({}): {e}", target.name))
+                })?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND && idx + 1 < candidates.len() {
                 last_resp = Some(resp);
                 continue;
@@ -514,7 +511,10 @@ impl MediaServerNotifier {
             return Ok(resp);
         }
         last_resp.ok_or_else(|| {
-            HexError::Network(format!("emby GET {endpoint} ({}): no candidate URL", target.name))
+            HexError::Network(format!(
+                "emby GET {endpoint} ({}): no candidate URL",
+                target.name
+            ))
         })
     }
 
@@ -536,10 +536,9 @@ impl MediaServerNotifier {
             if let Some(payload) = body {
                 req = req.json(payload);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| HexError::Network(format!("emby POST {endpoint} ({}): {e}", target.name)))?;
+            let resp = req.send().await.map_err(|e| {
+                HexError::Network(format!("emby POST {endpoint} ({}): {e}", target.name))
+            })?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND && idx + 1 < candidates.len() {
                 last_resp = Some(resp);
                 continue;
@@ -550,7 +549,10 @@ impl MediaServerNotifier {
             return Ok(resp);
         }
         last_resp.ok_or_else(|| {
-            HexError::Network(format!("emby POST {endpoint} ({}): no candidate URL", target.name))
+            HexError::Network(format!(
+                "emby POST {endpoint} ({}): no candidate URL",
+                target.name
+            ))
         })
     }
 
@@ -1012,29 +1014,30 @@ impl EmbyStrmWatcher {
             let mut pending_deleted: BTreeSet<String> = BTreeSet::new();
             let mut flush_deadline: Option<tokio::time::Instant> = None;
 
-            let try_enqueue = |pending_created: &mut BTreeSet<String>,
-                               pending_deleted: &mut BTreeSet<String>,
-                               flush_deadline: &mut Option<tokio::time::Instant>| {
-                let batch = drain_batch(pending_created, pending_deleted);
-                if batch.is_empty() {
-                    return;
-                }
-                match dispatch_tx.try_send(batch) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(returned)) => {
-                        for p in returned.created {
-                            pending_deleted.remove(&p);
-                            pending_created.insert(p);
-                        }
-                        for p in returned.deleted {
-                            pending_created.remove(&p);
-                            pending_deleted.insert(p);
-                        }
-                        *flush_deadline = Some(tokio::time::Instant::now() + debounce);
+            let try_enqueue =
+                |pending_created: &mut BTreeSet<String>,
+                 pending_deleted: &mut BTreeSet<String>,
+                 flush_deadline: &mut Option<tokio::time::Instant>| {
+                    let batch = drain_batch(pending_created, pending_deleted);
+                    if batch.is_empty() {
+                        return;
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
-            };
+                    match dispatch_tx.try_send(batch) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            for p in returned.created {
+                                pending_deleted.remove(&p);
+                                pending_created.insert(p);
+                            }
+                            for p in returned.deleted {
+                                pending_created.remove(&p);
+                                pending_deleted.insert(p);
+                            }
+                            *flush_deadline = Some(tokio::time::Instant::now() + debounce);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
+                };
 
             loop {
                 let current_deadline = flush_deadline;
@@ -1347,11 +1350,22 @@ mod tests {
             .collect();
         assert_eq!(p_posts.len(), 1);
         assert_eq!(e_posts.len(), 1);
-        assert!(p_posts[0].to_ascii_lowercase().contains("x-emby-token: primary-key"));
-        assert!(e_posts[0].to_ascii_lowercase().contains("x-emby-token: extra-key"));
+        assert!(
+            p_posts[0]
+                .to_ascii_lowercase()
+                .contains("x-emby-token: primary-key")
+        );
+        assert!(
+            e_posts[0]
+                .to_ascii_lowercase()
+                .contains("x-emby-token: extra-key")
+        );
         for req in [&p_posts[0], &e_posts[0]] {
             assert!(req.contains("POST /emby/Library/Media/Updated "));
-            assert!(!req.contains("api_key="), "must use X-Emby-Token header instead of query param");
+            assert!(
+                !req.contains("api_key="),
+                "must use X-Emby-Token header instead of query param"
+            );
             assert!(req.contains("\"/emby/strm/Movies\""));
             assert!(req.contains("\"Created\""));
             assert!(req.contains("\"/emby/strm/Movies/Old.strm\""));
@@ -1465,10 +1479,14 @@ mod tests {
         {
             let log = reqs.lock().unwrap();
             assert!(log.iter().all(|r| !r.contains("api_key=")));
-            assert!(log
-                .iter()
-                .all(|r| r.to_ascii_lowercase().contains("x-emby-token: jf-secret-token")));
-            assert!(log.iter().any(|r| r.starts_with("POST /Library/Media/Updated ")));
+            assert!(log.iter().all(|r| {
+                r.to_ascii_lowercase()
+                    .contains("x-emby-token: jf-secret-token")
+            }));
+            assert!(
+                log.iter()
+                    .any(|r| r.starts_with("POST /Library/Media/Updated "))
+            );
         }
 
         // 2. Second mapped notify hits BOTH prefix cache and 60s MediaFolders cache (only 1 POST!)
@@ -1480,7 +1498,11 @@ mod tests {
         {
             let log = reqs.lock().unwrap();
             let delta = &log[count_before..];
-            assert_eq!(delta.len(), 1, "expected cached prefix + cached MediaFolders -> 1 POST");
+            assert_eq!(
+                delta.len(),
+                1,
+                "expected cached prefix + cached MediaFolders -> 1 POST"
+            );
             assert!(delta[0].starts_with("POST /Library/Media/Updated "));
         }
 
@@ -1493,7 +1515,11 @@ mod tests {
         {
             let log = reqs.lock().unwrap();
             let delta = &log[count_before_unmapped..];
-            assert_eq!(delta.len(), 1, "expected 1 VirtualFolders refresh and 0 POSTs");
+            assert_eq!(
+                delta.len(),
+                1,
+                "expected 1 VirtualFolders refresh and 0 POSTs"
+            );
             assert!(delta[0].starts_with("GET /Library/VirtualFolders "));
         }
     }
@@ -1501,15 +1527,17 @@ mod tests {
     #[tokio::test]
     async fn splits_media_updated_into_100_item_batches_and_falls_back_to_library_refresh_on_404() {
         // Part 1: 250 mapped paths -> 3 POST batches of 100, 100, 50
-        let (emby_url, emby_reqs) = spawn_custom_media_server(|method, path| match (method, path) {
-            ("GET", "/emby/Library/VirtualFolders") => (
-                200,
-                r#"[{"ItemId":"lib-1","Name":"Movies","Locations":["/media/strm"]}]"#.to_owned(),
-            ),
-            ("POST", "/emby/Library/Media/Updated") => (204, String::new()),
-            _ => (404, String::new()),
-        })
-        .await;
+        let (emby_url, emby_reqs) =
+            spawn_custom_media_server(|method, path| match (method, path) {
+                ("GET", "/emby/Library/VirtualFolders") => (
+                    200,
+                    r#"[{"ItemId":"lib-1","Name":"Movies","Locations":["/media/strm"]}]"#
+                        .to_owned(),
+                ),
+                ("POST", "/emby/Library/Media/Updated") => (204, String::new()),
+                _ => (404, String::new()),
+            })
+            .await;
 
         let cfg = EmbyConfig {
             url: emby_url,
@@ -1561,11 +1589,13 @@ mod tests {
             .await
             .unwrap();
         let lux_log = lux_reqs.lock().unwrap();
-        assert!(lux_log
-            .iter()
-            .any(|r| r.starts_with("POST /Library/Refresh ")
-                && r.to_ascii_lowercase().contains("x-emby-token: lux-key")
-                && !r.contains("api_key=")));
+        assert!(
+            lux_log
+                .iter()
+                .any(|r| r.starts_with("POST /Library/Refresh ")
+                    && r.to_ascii_lowercase().contains("x-emby-token: lux-key")
+                    && !r.contains("api_key="))
+        );
     }
 
     #[tokio::test]

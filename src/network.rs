@@ -120,6 +120,14 @@ impl IpCidr {
             return Err(IpCidrParseError::PrefixOutOfRange);
         }
 
+        let (address, prefix) = match address {
+            IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => (IpAddr::V4(v4), prefix - 96),
+                None => (IpAddr::V6(v6), prefix),
+            },
+            other => (other, prefix),
+        };
+
         Ok(Self {
             network: network_address(address, prefix),
             prefix,
@@ -127,6 +135,7 @@ impl IpCidr {
     }
 
     pub(crate) fn contains(self, address: IpAddr) -> bool {
+        let address = normalize_mapped_ipv4(address);
         matches!(
             (self.network, address),
             (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
@@ -591,6 +600,29 @@ mod tests {
             super::IpCidr::parse("   "),
             Err(super::IpCidrParseError::Empty)
         );
+    }
+
+    #[test]
+    fn ip_cidr_normalizes_and_matches_ipv4_mapped_ipv6_addresses() {
+        let v4_cidr = super::IpCidr::parse("192.168.1.0/24").expect("valid ipv4 cidr");
+        assert!(v4_cidr.contains("::ffff:192.168.1.10".parse().expect("mapped ip")));
+        assert!(!v4_cidr.contains("::ffff:192.168.2.10".parse().expect("mapped ip")));
+
+        let mapped_cidr =
+            super::IpCidr::parse("::ffff:203.0.113.0/120").expect("valid mapped ipv6 cidr");
+        assert_eq!(mapped_cidr.to_string(), "203.0.113.0/24");
+        assert!(mapped_cidr.contains("203.0.113.5".parse().expect("ipv4")));
+        assert!(mapped_cidr.contains("::ffff:203.0.113.5".parse().expect("mapped ip")));
+        assert!(!mapped_cidr.contains("203.0.114.5".parse().expect("ipv4")));
+
+        let mapped_host =
+            super::IpCidr::parse("::ffff:203.0.113.5").expect("valid mapped host cidr");
+        assert_eq!(mapped_host.to_string(), "203.0.113.5/32");
+        assert!(mapped_host.contains("203.0.113.5".parse().expect("ipv4")));
+
+        let mapped_all = super::IpCidr::parse("::ffff:0.0.0.0/96").expect("valid mapped /96 cidr");
+        assert_eq!(mapped_all.to_string(), "0.0.0.0/0");
+        assert!(mapped_all.contains("203.0.113.5".parse().expect("ipv4")));
     }
 
     #[test]

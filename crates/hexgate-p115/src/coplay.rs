@@ -409,7 +409,8 @@ impl CoPlayManager {
                             {
                                 let mut res = self.result_slot.lock();
                                 if res.is_none() {
-                                    *res = Some(Err("coplay session initialization cancelled".into()));
+                                    *res =
+                                        Some(Err("coplay session initialization cancelled".into()));
                                 }
                             }
                             self.sessions.lock().remove(&self.session_key);
@@ -562,10 +563,11 @@ impl CoPlayManager {
         let copy_ttl = *self.copy_ttl.lock();
 
         if let Some(existing) = find_coplay_copy(&existing_files, &clone_name, source)
-            && !existing.pick_code.is_empty() {
-                self.schedule_copy_cleanup(drv.account_name(), &existing.id, &clone_path, copy_ttl);
-                return Ok((clone_path, existing));
-            }
+            && !existing.pick_code.is_empty()
+        {
+            self.schedule_copy_cleanup(drv.account_name(), &existing.id, &clone_path, copy_ttl);
+            return Ok((clone_path, existing));
+        }
 
         drv.copy(&target_dir_id, std::slice::from_ref(&source.id))
             .await
@@ -583,9 +585,10 @@ impl CoPlayManager {
         }
 
         if copied.pick_code.is_empty()
-            && let Ok(refreshed) = drv.get_file_by_path(&clone_path).await {
-                copied = refreshed;
-            }
+            && let Ok(refreshed) = drv.get_file_by_path(&clone_path).await
+        {
+            copied = refreshed;
+        }
 
         if copied.pick_code.is_empty() {
             return Err(HexError::Other(format!(
@@ -669,20 +672,26 @@ impl CoPlayManager {
                 continue;
             }
             let files = drv.list_files(&current_dir_id).await?;
-            let next_id = if let Some(found) = files.into_iter().find(|f| f.is_dir && f.name == part)
-            {
-                found.id
-            } else {
-                let created = drv.make_dir(&current_dir_id, part).await?;
-                created.id
-            };
+            let next_id =
+                if let Some(found) = files.into_iter().find(|f| f.is_dir && f.name == part) {
+                    found.id
+                } else {
+                    let created = drv.make_dir(&current_dir_id, part).await?;
+                    created.id
+                };
             current_dir_id = next_id;
             self.dir_cache.insert(part_key, current_dir_id.clone());
         }
         Ok(current_dir_id)
     }
 
-    pub fn schedule_copy_cleanup(&self, entry_name: &str, file_id: &str, path: &str, ttl: Duration) {
+    pub fn schedule_copy_cleanup(
+        &self,
+        entry_name: &str,
+        file_id: &str,
+        path: &str,
+        ttl: Duration,
+    ) {
         if file_id.trim().is_empty() {
             return;
         }
@@ -971,7 +980,10 @@ mod tests {
 
     #[test]
     fn formats_coplay_clone_name_matching_go() {
-        assert_eq!(coplay_clone_name("Movie.2024.mkv", 1), "Movie.2024 复制1.mkv");
+        assert_eq!(
+            coplay_clone_name("Movie.2024.mkv", 1),
+            "Movie.2024 复制1.mkv"
+        );
         assert_eq!(coplay_clone_name("noext", 2), "noext 复制2");
     }
 
@@ -1067,20 +1079,26 @@ mod tests {
         // 1. First viewer IP (slot 0) must NOT invoke load_source (0 category/get calls).
         let lc = loader_calls.clone();
         let s0 = mgr
-            .assign_session_with_loader(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.1", "pc_orig", move || {
-                let lc = lc.clone();
-                async move {
-                    lc.fetch_add(1, Ordering::SeqCst);
-                    Ok(VfsFile {
-                        id: "1".into(),
-                        name: "Movie.mkv".into(),
-                        size: 1024,
-                        sha1: "aabbccdd".into(),
-                        pick_code: "pc_orig".into(),
-                        ..Default::default()
-                    })
-                }
-            })
+            .assign_session_with_loader(
+                drv.as_ref(),
+                "/Movies/Movie.mkv",
+                "10.0.0.1",
+                "pc_orig",
+                move || {
+                    let lc = lc.clone();
+                    async move {
+                        lc.fetch_add(1, Ordering::SeqCst);
+                        Ok(VfsFile {
+                            id: "1".into(),
+                            name: "Movie.mkv".into(),
+                            size: 1024,
+                            sha1: "aabbccdd".into(),
+                            pick_code: "pc_orig".into(),
+                            ..Default::default()
+                        })
+                    }
+                },
+            )
             .await
             .unwrap();
         assert_eq!(s0.slot, 0);
@@ -1095,13 +1113,19 @@ mod tests {
         // 2. Loader failure for 2nd concurrent IP must fail cleanly without leaving stuck session.
         let lc_err = loader_calls.clone();
         let err = mgr
-            .assign_session_with_loader(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.2", "pc_orig", move || {
-                let lc = lc_err.clone();
-                async move {
-                    lc.fetch_add(1, Ordering::SeqCst);
-                    Err(HexError::Network("simulated category/get failure".into()))
-                }
-            })
+            .assign_session_with_loader(
+                drv.as_ref(),
+                "/Movies/Movie.mkv",
+                "10.0.0.2",
+                "pc_orig",
+                move || {
+                    let lc = lc_err.clone();
+                    async move {
+                        lc.fetch_add(1, Ordering::SeqCst);
+                        Err(HexError::Network("simulated category/get failure".into()))
+                    }
+                },
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated category/get failure"));
@@ -1115,20 +1139,26 @@ mod tests {
         // 3. Retry for 2nd concurrent IP succeeds: calls loader once and creates CoPlay clone.
         let lc_ok = loader_calls.clone();
         let s1 = mgr
-            .assign_session_with_loader(drv.as_ref(), "/Movies/Movie.mkv", "10.0.0.2", "pc_orig", move || {
-                let lc = lc_ok.clone();
-                async move {
-                    lc.fetch_add(1, Ordering::SeqCst);
-                    Ok(VfsFile {
-                        id: "1".into(),
-                        name: "Movie.mkv".into(),
-                        size: 1024,
-                        sha1: "aabbccdd".into(),
-                        pick_code: "pc_orig".into(),
-                        ..Default::default()
-                    })
-                }
-            })
+            .assign_session_with_loader(
+                drv.as_ref(),
+                "/Movies/Movie.mkv",
+                "10.0.0.2",
+                "pc_orig",
+                move || {
+                    let lc = lc_ok.clone();
+                    async move {
+                        lc.fetch_add(1, Ordering::SeqCst);
+                        Ok(VfsFile {
+                            id: "1".into(),
+                            name: "Movie.mkv".into(),
+                            size: 1024,
+                            sha1: "aabbccdd".into(),
+                            pick_code: "pc_orig".into(),
+                            ..Default::default()
+                        })
+                    }
+                },
+            )
             .await
             .unwrap();
         assert_eq!(s1.slot, 1);

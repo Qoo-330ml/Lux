@@ -1830,10 +1830,7 @@ impl EmbyMonitorService {
             return Err(HexError::InvalidInput("emby_user_id required".into()));
         }
         let mut tx = self.store.begin_immediate().await?;
-        for (sql, bind_col) in [(
-            "DELETE FROM emby_user_group_members WHERE user_id = ?",
-            uid,
-        )] {
+        for (sql, bind_col) in [("DELETE FROM emby_user_group_members WHERE user_id = ?", uid)] {
             sqlx::query(sql)
                 .bind(bind_col)
                 .execute(&mut *tx)

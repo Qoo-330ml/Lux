@@ -247,7 +247,11 @@ pub fn build_ext_set(exts: &[String]) -> HashSet<String> {
 /// Safely join a relative cloud path onto an output root directory, preventing path traversal
 /// and shortening overly long segments with a deterministic `~<sha1_10>` suffix while preserving
 /// the `.strm` or metadata extension.
-pub fn safe_output_path(root: &Path, relative_cloud_path: &str, replace_ext: Option<&str>) -> PathBuf {
+pub fn safe_output_path(
+    root: &Path,
+    relative_cloud_path: &str,
+    replace_ext: Option<&str>,
+) -> PathBuf {
     let mut out = root.to_path_buf();
     let rel = Path::new(relative_cloud_path);
     let components: Vec<String> = rel
@@ -332,7 +336,11 @@ mod tests {
             "Season 1/Episode 01.mkv"
         );
         assert_eq!(
-            relative_strm_path("/Media/Shows/Show/Season 1/Episode 01.mkv", "/Media/Shows/", 1),
+            relative_strm_path(
+                "/Media/Shows/Show/Season 1/Episode 01.mkv",
+                "/Media/Shows/",
+                1
+            ),
             "Season 1/Episode 01.mkv"
         );
         assert_eq!(

@@ -113,14 +113,9 @@ async fn admin_health_reports_safe_runtime_diagnostics_and_enforces_access()
         .await?;
     assert_eq!(health.status(), reqwest::StatusCode::OK);
     let body: Value = health.json().await?;
-    assert_eq!(
-        body["status"],
-        if body["ffprobe"]["available"] == true {
-            "ok"
-        } else {
-            "degraded"
-        }
-    );
+    // Zero-FFmpeg build treats missing ffprobe as healthy ("ok").
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["ffprobe"]["available"], false);
     assert_eq!(body["schemaVersion"], latest_migration_version()?);
     assert_eq!(body["jobs"]["scanRunning"], 2);
     assert_eq!(body["jobs"]["scanFailed"], 1);

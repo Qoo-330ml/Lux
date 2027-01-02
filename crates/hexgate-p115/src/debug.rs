@@ -7,8 +7,8 @@
 //! or sensitive query parameters).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
@@ -488,7 +488,11 @@ mod tests {
         let all = list_debug_115_events(0);
         assert_eq!(all.len(), DEBUG_115_RING_CAPACITY);
         // Newest first and fully sanitized
-        assert!(all[0].detail.contains(&format!("ok #{}", DEBUG_115_RING_CAPACITY + 19)));
+        assert!(
+            all[0]
+                .detail
+                .contains(&format!("ok #{}", DEBUG_115_RING_CAPACITY + 19))
+        );
         assert!(!all[0].detail.contains("999_A1_1"));
         assert!(!all[0].endpoint.contains("secret_"));
 

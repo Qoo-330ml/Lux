@@ -47,16 +47,164 @@ export default function QRCodeModal({ open, title, usedApps, onClose, onCookieRe
   const [status, setStatus] = useState<ScanStatus>("loading")
   const [qrcodeUrl, setQrcodeUrl] = useState("")
   const [errorMsg, setErrorMsg] = useState("")
-  const scanRef = useRef(false)
+  const runIdRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
+  const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sleepResolveRef = useRef<(() => void) | null>(null)
+  const onCloseRef = useRef(onClose)
+  const onCookieReadyRef = useRef(onCookieReady)
+  const usedAppsRef = useRef(usedApps)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+    onCookieReadyRef.current = onCookieReady
+    usedAppsRef.current = usedApps
+  }, [onClose, onCookieReady, usedApps])
+
+  const clearSleep = useCallback(() => {
+    if (sleepTimerRef.current !== null) {
+      clearTimeout(sleepTimerRef.current)
+      sleepTimerRef.current = null
+    }
+    if (sleepResolveRef.current) {
+      const resolve = sleepResolveRef.current
+      sleepResolveRef.current = null
+      resolve()
+    }
+  }, [])
 
   const stopScan = useCallback(() => {
-    scanRef.current = false
+    runIdRef.current += 1
+    clearSleep()
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
     }
+  }, [clearSleep])
+
+  const waitPollInterval = useCallback((ms: number) => {
+    clearSleep()
+    return new Promise<void>(resolve => {
+      sleepResolveRef.current = resolve
+      sleepTimerRef.current = setTimeout(() => {
+        sleepTimerRef.current = null
+        sleepResolveRef.current = null
+        resolve()
+      }, ms)
+    })
+  }, [clearSleep])
+
+  const fetchResult = useCallback(async (uid: string, runId: number) => {
+    if (runIdRef.current !== runId) return
+    try {
+      const ac = new AbortController()
+      abortRef.current = ac
+      const currentApp = appRef.current
+      const res = await apiFetch("/api/plugins/115/actions/cookie_qrcode_result", {
+        method: "POST",
+        body: JSON.stringify({ params: { app: currentApp, uid } }),
+        signal: ac.signal,
+      })
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+      if (!res.ok) throw new Error("获取登录结果失败")
+      const json = await res.json()
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+
+      const cookieObj = json.data?.cookie
+      if (!cookieObj) {
+        const errMsg = json.error || json.message || "115 登录失败"
+        throw new Error(errMsg)
+      }
+
+      const cookieStr = Object.entries(cookieObj as Record<string, string>)
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ")
+
+      const appLabel = APPS.find(a => a.value === currentApp)?.label || currentApp
+      onCookieReadyRef.current(cookieStr, appLabel, json.data?.account_name || json.data?.user_name)
+      onCloseRef.current()
+    } catch (e: unknown) {
+      if (runIdRef.current !== runId || (e instanceof DOMException && e.name === "AbortError")) return
+      setStatus("error")
+      setErrorMsg(e instanceof Error ? e.message : "获取Cookie失败")
+    }
   }, [])
+
+  const pollStatus = useCallback(async (uid: string, runId: number) => {
+    while (runIdRef.current === runId) {
+      try {
+        const ac = new AbortController()
+        abortRef.current = ac
+
+        const res = await apiFetch(
+          `/api/plugins/115/auth/cookie_qrcode/status?session_id=${encodeURIComponent(uid)}`,
+          { signal: ac.signal }
+        )
+        if (runIdRef.current !== runId || ac.signal.aborted) return
+        if (!res.ok) throw new Error("请求状态失败")
+        const json = await res.json()
+        if (runIdRef.current !== runId || ac.signal.aborted) return
+
+        if (json.status === "pending") {
+          setStatus("waiting")
+        } else if (json.status === "scanned") {
+          setStatus("scanned")
+        } else if (json.status === "completed") {
+          setStatus("success")
+          await fetchResult(uid, runId)
+          return
+        } else if (json.status === "expired") {
+          setStatus("expired")
+          if (json.message) setErrorMsg(String(json.message))
+          return
+        } else {
+          setStatus("error")
+          setErrorMsg(String(json.error || json.message || "状态异常"))
+          return
+        }
+      } catch (e: unknown) {
+        if (runIdRef.current !== runId || (e instanceof DOMException && e.name === "AbortError")) return
+        setStatus("error")
+        setErrorMsg(e instanceof Error ? e.message : "轮询扫码状态失败")
+        return
+      }
+
+      await waitPollInterval(2000)
+    }
+  }, [fetchResult, waitPollInterval])
+
+  const startScan = useCallback(async (runId: number) => {
+    if (runIdRef.current !== runId) return
+
+    try {
+      const ac = new AbortController()
+      abortRef.current = ac
+
+      const res = await apiFetch("/api/plugins/115/auth/cookie_qrcode/start", {
+        method: "POST",
+        body: JSON.stringify({ params: { auto_complete: false } }),
+        signal: ac.signal,
+      })
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+      if (!res.ok) throw new Error("获取二维码token失败")
+      const json = await res.json()
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+
+      const uid = String(json.result?.uid || json.session_id || "")
+      if (!uid) throw new Error(json.error || "115 插件认证会话为空")
+      const rawQr = pickAuthQrRawValue(json) || `https://115.com/scan/dg-${uid}`
+      const imgSrc = await renderQrToDataUrl(rawQr, 300)
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+      setQrcodeUrl(imgSrc)
+      setStatus("waiting")
+
+      void pollStatus(uid, runId)
+    } catch (e: unknown) {
+      if (runIdRef.current !== runId || (e instanceof DOMException && e.name === "AbortError")) return
+      setStatus("error")
+      setErrorMsg(e instanceof Error ? e.message : "获取二维码失败")
+    }
+  }, [pollStatus])
 
   const usedAppsKey = (usedApps ?? []).join("|")
 
@@ -71,128 +219,28 @@ export default function QRCodeModal({ open, title, usedApps, onClose, onCookieRe
       return
     }
 
-    const nextDefault = pickDefaultApp(usedApps)
+    stopScan()
+    const nextDefault = pickDefaultApp(usedAppsRef.current)
     appRef.current = nextDefault
     queueMicrotask(() => {
       setApp(nextDefault)
     })
 
-    scanRef.current = true
-    startScan()
+    const runId = ++runIdRef.current
+    void startScan(runId)
 
     return () => {
       stopScan()
     }
-  }, [open, usedAppsKey])
-
-  async function startScan() {
-    if (!scanRef.current) return
-
-    try {
-      const ac = new AbortController()
-      abortRef.current = ac
-
-      const res = await apiFetch("/api/plugins/115/auth/cookie_qrcode/start", {
-        method: "POST",
-        body: JSON.stringify({ params: { auto_complete: false } }),
-        signal: ac.signal,
-      })
-      if (!res.ok) throw new Error("获取二维码token失败")
-      const json = await res.json()
-
-      const uid = String(json.result?.uid || json.session_id || "")
-      if (!uid) throw new Error(json.error || "115 插件认证会话为空")
-      const rawQr = pickAuthQrRawValue(json) || `https://115.com/scan/dg-${uid}`
-      const imgSrc = await renderQrToDataUrl(rawQr, 300)
-      if (!scanRef.current || ac.signal.aborted) return
-      setQrcodeUrl(imgSrc)
-      setStatus("waiting")
-
-      pollStatus(uid)
-    } catch (e: unknown) {
-      if (e instanceof DOMException && e.name === "AbortError") return
-      setStatus("error")
-      setErrorMsg(e instanceof Error ? e.message : "获取二维码失败")
-    }
-  }
-
-  async function pollStatus(uid: string) {
-    while (scanRef.current) {
-      try {
-        const ac = new AbortController()
-        abortRef.current = ac
-
-        const res = await apiFetch(
-          `/api/plugins/115/auth/cookie_qrcode/status?session_id=${encodeURIComponent(uid)}`,
-          { signal: ac.signal }
-        )
-        if (!res.ok) throw new Error("请求状态失败")
-        const json = await res.json()
-
-        if (json.status === "pending") {
-          setStatus("waiting")
-        } else if (json.status === "scanned") {
-          setStatus("scanned")
-        } else if (json.status === "completed") {
-          setStatus("success")
-          await fetchResult(uid)
-          return
-        } else if (json.status === "expired") {
-          setStatus("expired")
-          if (json.message) setErrorMsg(String(json.message))
-          return
-        } else {
-          setStatus("error")
-          setErrorMsg(String(json.error || json.message || "状态异常"))
-          return
-        }
-      } catch (e: unknown) {
-        if (e instanceof DOMException && e.name === "AbortError") return
-        setStatus("error")
-        setErrorMsg(e instanceof Error ? e.message : "轮询扫码状态失败")
-        return
-      }
-
-      await new Promise(r => setTimeout(r, 2000))
-    }
-  }
-
-  async function fetchResult(uid: string) {
-    try {
-      const currentApp = appRef.current
-      const res = await apiFetch("/api/plugins/115/actions/cookie_qrcode_result", {
-        method: "POST",
-        body: JSON.stringify({ params: { app: currentApp, uid } }),
-      })
-      if (!res.ok) throw new Error("获取登录结果失败")
-      const json = await res.json()
-
-      const cookieObj = json.data?.cookie
-      if (!cookieObj) {
-        const errMsg = json.error || json.message || "115 登录失败"
-        throw new Error(errMsg)
-      }
-
-      const cookieStr = Object.entries(cookieObj as Record<string, string>)
-        .map(([k, v]) => `${k}=${v}`)
-        .join("; ")
-
-      const appLabel = APPS.find(a => a.value === currentApp)?.label || currentApp
-      onCookieReady(cookieStr, appLabel, json.data?.account_name || json.data?.user_name)
-      onClose()
-    } catch (e: unknown) {
-      setStatus("error")
-      setErrorMsg(e instanceof Error ? e.message : "获取Cookie失败")
-    }
-  }
+  }, [open, usedAppsKey, startScan, stopScan])
 
   function handleRetry() {
     stopScan()
     setStatus("loading")
     setQrcodeUrl("")
     setErrorMsg("")
-    scanRef.current = true
-    startScan()
+    const runId = ++runIdRef.current
+    void startScan(runId)
   }
 
   if (!open) return null

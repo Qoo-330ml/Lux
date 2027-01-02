@@ -10,7 +10,9 @@ use hexgate_core::{HexError, Result};
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
 use parking_lot::RwLock;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, DATE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_TYPE, DATE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Sha1;
@@ -218,7 +220,8 @@ pub fn parse_oss_callback_body(status: u16, body: &str) -> OssUploadResult {
             .unwrap_or(false);
 
         let data = json.get("data").filter(|v| v.is_object()).unwrap_or(&json);
-        let pick_code = json_string_field(data, &["pick_code", "pickcode", "pc"]).unwrap_or_default();
+        let pick_code =
+            json_string_field(data, &["pick_code", "pickcode", "pc"]).unwrap_or_default();
         let file_id = json_string_field(data, &["file_id", "fid"]).unwrap_or_default();
         let sha1 = json_string_field(data, &["sha1", "sha"]).unwrap_or_default();
         let file_name = json_string_field(data, &["file_name", "name", "n"]).unwrap_or_default();
@@ -273,13 +276,7 @@ pub fn validate_oss_callback_response(status: u16, body: &str) -> Result<OssUplo
         if rejected {
             if matches!(
                 code,
-                99 | 990001
-                    | 40101017
-                    | 40101030
-                    | 40101032
-                    | 40101035
-                    | 40101037
-                    | 40101038
+                99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
             ) {
                 return Err(HexError::Auth(format!(
                     "115 OSS callback auth error ({code}): {msg}"
@@ -338,7 +335,10 @@ fn json_i64_field(v: &Value, keys: &[&str]) -> Option<i64> {
 }
 
 /// Plan sequential multipart chunks respecting Aliyun OSS's 10,000-part limit.
-pub fn plan_multipart_chunks(file_size: u64, preferred_part_size: u64) -> Result<Vec<MultipartChunk>> {
+pub fn plan_multipart_chunks(
+    file_size: u64,
+    preferred_part_size: u64,
+) -> Result<Vec<MultipartChunk>> {
     if file_size == 0 {
         return Ok(vec![MultipartChunk {
             part_number: 1,
@@ -523,6 +523,20 @@ where
     Ok(None)
 }
 
+fn parse_oss_header_value(val: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(val).map_err(|e| HexError::Upstream {
+        code: 0,
+        message: format!("invalid OSS header: {e}"),
+    })
+}
+
+fn parse_oss_header_name(name: &str) -> Result<HeaderName> {
+    HeaderName::from_bytes(name.as_bytes()).map_err(|e| HexError::Upstream {
+        code: 0,
+        message: format!("invalid OSS header name: {e}"),
+    })
+}
+
 /// Pure-Rust Aliyun OSS uploader tailored for 115 Cloud (`PutObject` + `Sequential Multipart` + `Callback`).
 pub struct OssUploader {
     client: reqwest::Client,
@@ -533,8 +547,8 @@ pub struct OssUploader {
 impl OssUploader {
     pub fn new(client: reqwest::Client, endpoint: impl Into<String>) -> Self {
         let ep = endpoint.into();
-        let cleaned = normalize_oss_endpoint(&ep, false)
-            .unwrap_or_else(|| OSS_DEFAULT_ENDPOINT.to_owned());
+        let cleaned =
+            normalize_oss_endpoint(&ep, false).unwrap_or_else(|| OSS_DEFAULT_ENDPOINT.to_owned());
         Self {
             client,
             endpoint: cleaned,
@@ -546,8 +560,8 @@ impl OssUploader {
     /// useful for mock HTTP tests or custom OSS reverse proxies.
     pub fn new_with_base_url(client: reqwest::Client, base_url: impl Into<String>) -> Self {
         let raw = base_url.into().trim().trim_end_matches('/').to_owned();
-        let ep = normalize_oss_endpoint(&raw, false)
-            .unwrap_or_else(|| OSS_DEFAULT_ENDPOINT.to_owned());
+        let ep =
+            normalize_oss_endpoint(&raw, false).unwrap_or_else(|| OSS_DEFAULT_ENDPOINT.to_owned());
         Self {
             client,
             endpoint: ep,
@@ -606,7 +620,10 @@ impl OssUploader {
         let content_type = "application/octet-stream";
 
         let mut oss_headers = BTreeMap::new();
-        oss_headers.insert(OSS_SECURITY_TOKEN_HEADER.to_owned(), creds.security_token.clone());
+        oss_headers.insert(
+            OSS_SECURITY_TOKEN_HEADER.to_owned(),
+            creds.security_token.clone(),
+        );
         if !params.callback.is_empty() {
             oss_headers.insert(
                 "x-oss-callback".to_owned(),
@@ -632,19 +649,16 @@ impl OssUploader {
         )?;
 
         let mut headers = HeaderMap::new();
-        headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
+        headers.insert(DATE, parse_oss_header_value(&date)?);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
         headers.insert(
             HeaderName::from_static("content-md5"),
-            HeaderValue::from_str(&md5_b64).unwrap(),
+            parse_oss_header_value(&md5_b64)?,
         );
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap());
+        headers.insert(AUTHORIZATION, parse_oss_header_value(&auth)?);
         headers.insert(USER_AGENT, HeaderValue::from_static(OSS_USER_AGENT));
         for (k, v) in &oss_headers {
-            headers.insert(
-                HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                HeaderValue::from_str(v).unwrap(),
-            );
+            headers.insert(parse_oss_header_name(k)?, parse_oss_header_value(v)?);
         }
 
         let url = self.object_url(&params.bucket, &params.object);
@@ -728,13 +742,13 @@ impl OssUploader {
     ) -> Result<String> {
         let date = rfc1123_now();
         let mut oss_headers = BTreeMap::new();
-        oss_headers.insert(OSS_SECURITY_TOKEN_HEADER.to_owned(), creds.security_token.clone());
+        oss_headers.insert(
+            OSS_SECURITY_TOKEN_HEADER.to_owned(),
+            creds.security_token.clone(),
+        );
         oss_headers.insert("x-oss-enable-sha1".to_owned(), "true".to_owned());
 
-        let canonical_resource = format!(
-            "/{}/{}?sequential&uploads",
-            params.bucket, params.object
-        );
+        let canonical_resource = format!("/{}/{}?sequential&uploads", params.bucket, params.object);
         let auth = sign_oss_v1(
             creds,
             "POST",
@@ -746,17 +760,17 @@ impl OssUploader {
         )?;
 
         let mut headers = HeaderMap::new();
-        headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap());
+        headers.insert(DATE, parse_oss_header_value(&date)?);
+        headers.insert(AUTHORIZATION, parse_oss_header_value(&auth)?);
         headers.insert(USER_AGENT, HeaderValue::from_static(OSS_USER_AGENT));
         for (k, v) in &oss_headers {
-            headers.insert(
-                HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                HeaderValue::from_str(v).unwrap(),
-            );
+            headers.insert(parse_oss_header_name(k)?, parse_oss_header_value(v)?);
         }
 
-        let url = format!("{}?uploads&sequential", self.object_url(&params.bucket, &params.object));
+        let url = format!(
+            "{}?uploads&sequential",
+            self.object_url(&params.bucket, &params.object)
+        );
         let resp = self
             .client
             .post(&url)
@@ -774,11 +788,10 @@ impl OssUploader {
             });
         }
 
-        extract_xml_tag(&xml, "UploadId")
-            .ok_or_else(|| HexError::Upstream {
-                code: status as i64,
-                message: format!("OSS InitiateMultipart missing UploadId in XML: {xml}"),
-            })
+        extract_xml_tag(&xml, "UploadId").ok_or_else(|| HexError::Upstream {
+            code: status as i64,
+            message: format!("OSS InitiateMultipart missing UploadId in XML: {xml}"),
+        })
     }
 
     pub async fn upload_part(
@@ -793,7 +806,10 @@ impl OssUploader {
         let date = rfc1123_now();
 
         let mut oss_headers = BTreeMap::new();
-        oss_headers.insert(OSS_SECURITY_TOKEN_HEADER.to_owned(), creds.security_token.clone());
+        oss_headers.insert(
+            OSS_SECURITY_TOKEN_HEADER.to_owned(),
+            creds.security_token.clone(),
+        );
 
         let canonical_resource = format!(
             "/{}/{}?partNumber={part_number}&uploadId={upload_id}",
@@ -810,17 +826,20 @@ impl OssUploader {
         )?;
 
         let mut headers = HeaderMap::new();
-        headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        headers.insert(DATE, parse_oss_header_value(&date)?);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
         headers.insert(
             HeaderName::from_static("content-md5"),
-            HeaderValue::from_str(&md5_b64).unwrap(),
+            parse_oss_header_value(&md5_b64)?,
         );
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap());
+        headers.insert(AUTHORIZATION, parse_oss_header_value(&auth)?);
         headers.insert(USER_AGENT, HeaderValue::from_static(OSS_USER_AGENT));
         headers.insert(
             HeaderName::from_static(OSS_SECURITY_TOKEN_HEADER),
-            HeaderValue::from_str(&creds.security_token).unwrap(),
+            parse_oss_header_value(&creds.security_token)?,
         );
 
         let url = format!(
@@ -894,7 +913,10 @@ impl OssUploader {
         let date = rfc1123_now();
         let content_type = "application/xml";
         let mut oss_headers = BTreeMap::new();
-        oss_headers.insert(OSS_SECURITY_TOKEN_HEADER.to_owned(), creds.security_token.clone());
+        oss_headers.insert(
+            OSS_SECURITY_TOKEN_HEADER.to_owned(),
+            creds.security_token.clone(),
+        );
         if !params.callback.is_empty() {
             oss_headers.insert(
                 "x-oss-callback".to_owned(),
@@ -908,10 +930,8 @@ impl OssUploader {
             );
         }
 
-        let canonical_resource = format!(
-            "/{}/{}?uploadId={upload_id}",
-            params.bucket, params.object
-        );
+        let canonical_resource =
+            format!("/{}/{}?uploadId={upload_id}", params.bucket, params.object);
         let auth = sign_oss_v1(
             creds,
             "POST",
@@ -923,15 +943,12 @@ impl OssUploader {
         )?;
 
         let mut headers = HeaderMap::new();
-        headers.insert(DATE, HeaderValue::from_str(&date).unwrap());
+        headers.insert(DATE, parse_oss_header_value(&date)?);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap());
+        headers.insert(AUTHORIZATION, parse_oss_header_value(&auth)?);
         headers.insert(USER_AGENT, HeaderValue::from_static(OSS_USER_AGENT));
         for (k, v) in &oss_headers {
-            headers.insert(
-                HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                HeaderValue::from_str(v).unwrap(),
-            );
+            headers.insert(parse_oss_header_name(k)?, parse_oss_header_value(v)?);
         }
 
         let url = format!(
@@ -967,9 +984,21 @@ impl OssUploader {
     ) {
         let date = rfc1123_now();
         let mut oss_headers = BTreeMap::new();
-        oss_headers.insert(OSS_SECURITY_TOKEN_HEADER.to_owned(), creds.security_token.clone());
-        let canonical_resource = format!("/{}/{}?uploadId={upload_id}", params.bucket, params.object);
-        let Ok(auth) = sign_oss_v1(creds, "DELETE", "", "", &date, &oss_headers, &canonical_resource) else {
+        oss_headers.insert(
+            OSS_SECURITY_TOKEN_HEADER.to_owned(),
+            creds.security_token.clone(),
+        );
+        let canonical_resource =
+            format!("/{}/{}?uploadId={upload_id}", params.bucket, params.object);
+        let Ok(auth) = sign_oss_v1(
+            creds,
+            "DELETE",
+            "",
+            "",
+            &date,
+            &oss_headers,
+            &canonical_resource,
+        ) else {
             return;
         };
         let url = format!(
@@ -1087,9 +1116,7 @@ impl OssUploader {
                         if attempt < 2 {
                             // Only refresh STS token when credentials actually expired/rejected,
                             // avoiding unnecessary 115 `gettoken.php` calls on transient network drops.
-                            if should_refresh
-                                && let Ok(next) = refresh_creds().await
-                            {
+                            if should_refresh && let Ok(next) = refresh_creds().await {
                                 creds = next;
                                 token_at = Instant::now();
                             }
@@ -1128,27 +1155,25 @@ impl OssUploader {
             .await
         {
             Ok(res) => Ok(res),
-            Err(e) if is_oss_auth_expired_error(&e) => {
-                match refresh_creds().await {
-                    Ok(next) => {
-                        creds = next;
-                        match self
-                            .complete_multipart_checked(&creds, params, &upload_id, &completed)
-                            .await
-                        {
-                            Ok(res) => Ok(res),
-                            Err(err2) => {
-                                self.abort_multipart(&creds, params, &upload_id).await;
-                                Err(err2)
-                            }
+            Err(e) if is_oss_auth_expired_error(&e) => match refresh_creds().await {
+                Ok(next) => {
+                    creds = next;
+                    match self
+                        .complete_multipart_checked(&creds, params, &upload_id, &completed)
+                        .await
+                    {
+                        Ok(res) => Ok(res),
+                        Err(err2) => {
+                            self.abort_multipart(&creds, params, &upload_id).await;
+                            Err(err2)
                         }
                     }
-                    Err(refresh_err) => {
-                        self.abort_multipart(&creds, params, &upload_id).await;
-                        Err(refresh_err)
-                    }
                 }
-            }
+                Err(refresh_err) => {
+                    self.abort_multipart(&creds, params, &upload_id).await;
+                    Err(refresh_err)
+                }
+            },
             Err(e) => {
                 self.abort_multipart(&creds, params, &upload_id).await;
                 Err(e)
@@ -1370,10 +1395,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let uploader = OssUploader::new_with_base_url(
-            reqwest::Client::new(),
-            format!("http://{addr}"),
-        );
+        let uploader =
+            OssUploader::new_with_base_url(reqwest::Client::new(), format!("http://{addr}"));
         let creds = OssCredentials {
             access_key_id: "STS.test".into(),
             access_key_secret: "secret".into(),
@@ -1469,5 +1492,45 @@ mod tests {
             .unwrap();
         assert_eq!(mp_res.status, 203);
         assert!(mp_res.callback_failed);
+    }
+
+    #[tokio::test]
+    async fn m24_invalid_upstream_oss_headers_return_error_instead_of_panicking() {
+        let uploader = OssUploader::new_with_base_url(reqwest::Client::new(), "http://127.0.0.1:1");
+        let bad_creds = OssCredentials {
+            access_key_id: "ak\r\nbad".into(),
+            access_key_secret: "sk".into(),
+            security_token: "tok\r\ninjected".into(),
+        };
+        let params = OssUploadParams {
+            bucket: "b".into(),
+            object: "o".into(),
+            callback: String::new(),
+            callback_var: String::new(),
+        };
+
+        let err1 = uploader
+            .put_object_checked(&bad_creds, &params, b"hi".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, HexError::Upstream { .. }), "got: {err1:?}");
+
+        let err2 = uploader
+            .initiate_multipart(&bad_creds, &params)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, HexError::Upstream { .. }), "got: {err2:?}");
+
+        let err3 = uploader
+            .upload_part(&bad_creds, &params, "u1", 1, b"chunk".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, HexError::Upstream { .. }), "got: {err3:?}");
+
+        let err4 = uploader
+            .complete_multipart_checked(&bad_creds, &params, "u1", &[(1, "\"e1\"".into())])
+            .await
+            .unwrap_err();
+        assert!(matches!(err4, HexError::Upstream { .. }), "got: {err4:?}");
     }
 }

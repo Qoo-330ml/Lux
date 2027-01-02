@@ -68,7 +68,9 @@ struct MkvInfo {
 
 impl MkvInfo {
     fn duration_ticks(&self) -> Option<i64> {
-        let duration = self.duration_scaled.filter(|value| value.is_finite() && *value > 0.0)?;
+        let duration = self
+            .duration_scaled
+            .filter(|value| value.is_finite() && *value > 0.0)?;
         let scale = if self.timestamp_scale_ns == 0 {
             1_000_000.0
         } else {
@@ -138,7 +140,8 @@ pub(crate) async fn parse_mkv(
             break;
         }
         let known_len = size.and_then(|value| usize::try_from(value).ok());
-        let fits_in_head = known_len.is_some_and(|len| payload_start.saturating_add(len) <= bytes.len());
+        let fits_in_head =
+            known_len.is_some_and(|len| payload_start.saturating_add(len) <= bytes.len());
         match id {
             ID_SEEK_HEAD if fits_in_head => {
                 let end = payload_start + known_len.unwrap_or(0);
@@ -241,11 +244,7 @@ fn parse_ebml_header(bytes: &[u8], doc_type: &mut String) {
     }
 }
 
-fn parse_seek_head(
-    bytes: &[u8],
-    info_offset: &mut Option<u64>,
-    tracks_offset: &mut Option<u64>,
-) {
+fn parse_seek_head(bytes: &[u8], info_offset: &mut Option<u64>, tracks_offset: &mut Option<u64>) {
     let mut cursor = 0_usize;
     while cursor < bytes.len() {
         let Some((id, size, payload_start)) = read_element_header(bytes, cursor) else {
@@ -385,7 +384,9 @@ fn parse_track_entry(bytes: &[u8], ordinal: usize) -> Option<MediaStreamResult> 
             }
             ID_DEFAULT_DURATION => default_duration_ns = read_be_uint(payload),
             ID_NAME => name = read_utf8_nonempty(payload),
-            ID_LANGUAGE => language = read_utf8_nonempty(payload).and_then(|v| normalize_language(&v)),
+            ID_LANGUAGE => {
+                language = read_utf8_nonempty(payload).and_then(|v| normalize_language(&v))
+            }
             ID_LANGUAGE_BCP47 => {
                 language_bcp47 = read_utf8_nonempty(payload).and_then(|v| normalize_language(&v));
             }
@@ -442,8 +443,10 @@ fn parse_track_entry(bytes: &[u8], ordinal: usize) -> Option<MediaStreamResult> 
             if let Some(height) = pixel_height.filter(|v| *v > 0) {
                 details.insert("Height".to_owned(), Value::from(height));
             }
-            if let (Some(dw), Some(dh)) = (display_width.or(pixel_width), display_height.or(pixel_height))
-                && let Some(ratio) = aspect_ratio_string(dw, dh)
+            if let (Some(dw), Some(dh)) = (
+                display_width.or(pixel_width),
+                display_height.or(pixel_height),
+            ) && let Some(ratio) = aspect_ratio_string(dw, dh)
             {
                 details.insert("AspectRatio".to_owned(), Value::from(ratio));
             }
@@ -512,7 +515,8 @@ fn parse_track_entry(bytes: &[u8], ordinal: usize) -> Option<MediaStreamResult> 
         }
         StreamType::Subtitle => {
             if let Some(codec_name) = codec.as_deref() {
-                let is_text = matches!(codec_name, "subrip" | "ass" | "ssa" | "webvtt" | "mov_text");
+                let is_text =
+                    matches!(codec_name, "subrip" | "ass" | "ssa" | "webvtt" | "mov_text");
                 details.insert("IsTextSubtitleStream".to_owned(), Value::Bool(is_text));
             }
         }
@@ -578,10 +582,18 @@ fn parse_video_block(
         let end = element_end(payload_start, size, bytes.len());
         let payload = &bytes[payload_start..end];
         match id {
-            ID_PIXEL_WIDTH => *pixel_width = read_be_uint(payload).and_then(|v| i64::try_from(v).ok()),
-            ID_PIXEL_HEIGHT => *pixel_height = read_be_uint(payload).and_then(|v| i64::try_from(v).ok()),
-            ID_DISPLAY_WIDTH => *display_width = read_be_uint(payload).and_then(|v| i64::try_from(v).ok()),
-            ID_DISPLAY_HEIGHT => *display_height = read_be_uint(payload).and_then(|v| i64::try_from(v).ok()),
+            ID_PIXEL_WIDTH => {
+                *pixel_width = read_be_uint(payload).and_then(|v| i64::try_from(v).ok())
+            }
+            ID_PIXEL_HEIGHT => {
+                *pixel_height = read_be_uint(payload).and_then(|v| i64::try_from(v).ok())
+            }
+            ID_DISPLAY_WIDTH => {
+                *display_width = read_be_uint(payload).and_then(|v| i64::try_from(v).ok())
+            }
+            ID_DISPLAY_HEIGHT => {
+                *display_height = read_be_uint(payload).and_then(|v| i64::try_from(v).ok())
+            }
             ID_FLAG_INTERLACED => {
                 if let Some(val) = read_be_uint(payload) {
                     *interlaced = match val {
@@ -606,7 +618,8 @@ fn parse_video_block(
                             }
                         }
                         ID_BITS_PER_CHANNEL => {
-                            if let Some(bits) = read_be_uint(cval).filter(|v| (8..=16).contains(v)) {
+                            if let Some(bits) = read_be_uint(cval).filter(|v| (8..=16).contains(v))
+                            {
                                 *bit_depth = Some(bits as i64);
                             }
                         }

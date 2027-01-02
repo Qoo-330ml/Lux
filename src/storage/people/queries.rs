@@ -357,7 +357,7 @@ impl Database {
                    AND mi.removed_at IS NULL
                    {CATALOG_VISIBLE_PREDICATE}
                    AND pca.person_type = ?
-                   AND pca.person_name LIKE ? ESCAPE '\\'
+                   AND LOWER(pca.person_name) LIKE LOWER(?) ESCAPE '\\'
                  UNION ALL
                  SELECT pc.item_id,
                         pc.person_type,
@@ -378,7 +378,7 @@ impl Database {
                    AND mi.removed_at IS NULL
                    {CATALOG_VISIBLE_PREDICATE}
                    AND pc.person_type = ?
-                   AND pc.person_name LIKE ? ESCAPE '\\'
+                   AND LOWER(pc.person_name) LIKE LOWER(?) ESCAPE '\\'
              ), ranked_person_credits AS (
                  SELECT eligible_person_credits.*,
                         ROW_NUMBER() OVER (
@@ -479,7 +479,7 @@ impl Database {
                            AND mi.removed_at IS NULL
                            {CATALOG_VISIBLE_PREDICATE}
                            AND pca.person_type = ?
-                           AND pca.person_name LIKE ? ESCAPE '\\'
+                           AND LOWER(pca.person_name) LIKE LOWER(?) ESCAPE '\\'
                          UNION ALL
                          SELECT {legacy_person_group} AS person_group
                          FROM person_credits pc
@@ -492,7 +492,7 @@ impl Database {
                            AND mi.removed_at IS NULL
                            {CATALOG_VISIBLE_PREDICATE}
                            AND pc.person_type = ?
-                           AND pc.person_name LIKE ? ESCAPE '\\'
+                           AND LOWER(pc.person_name) LIKE LOWER(?) ESCAPE '\\'
                      ) grouped_people
                      GROUP BY person_group
                  ) distinct_people"

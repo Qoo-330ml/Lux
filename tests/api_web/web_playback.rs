@@ -1167,110 +1167,19 @@ done
         .await?;
     assert_eq!(hls_create.status(), reqwest::StatusCode::OK);
     let hls_body = hls_create.json::<Value>().await?;
-    assert_eq!(hls_body["plan"]["type"], "SERVER_HLS");
+    // Zero-FFmpeg build permanently disables server-side HLS transcoding even when the user
+    // policy allows audio transcoding.
+    assert_eq!(hls_body["plan"]["type"], "UNSUPPORTED");
+    assert_eq!(hls_body["plan"]["reason"], "SERVER_TRANSCODING_DISABLED");
     assert_eq!(
-        hls_body["tier"], 2,
-        "audio transcode is allowed when Remux is denied"
-    );
-    let hls_session_id = hls_body["sessionId"]
-        .as_str()
-        .ok_or("missing HLS session id")?;
-    let hls_play_session_id = format!("lux-web:{hls_session_id}");
-    let manifest_url = hls_body["plan"]["manifestUrl"]
-        .as_str()
-        .ok_or("missing HLS manifest url")?;
-    assert_eq!(
-        active_admission_count(&database, &admin_id, &hls_play_session_id).await?,
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM web_playback_sessions WHERE plan = 'SERVER_HLS' AND state = 'ACTIVE'",
+        )
+        .fetch_one(database.pool())
+        .await?,
         0,
-        "HLS link issue is only a precheck"
+        "zero-FFmpeg build must not create active SERVER_HLS sessions"
     );
-    let hls_head = client
-        .head(format!("{base_url}{manifest_url}"))
-        .send()
-        .await?;
-    assert_eq!(hls_head.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        active_admission_count(&database, &admin_id, &hls_play_session_id).await?,
-        0,
-        "HLS HEAD must not reserve a slot"
-    );
-    let manifest = client
-        .get(format!("{base_url}{manifest_url}"))
-        .send()
-        .await?;
-    assert_eq!(manifest.status(), reqwest::StatusCode::OK);
-    let manifest = manifest.text().await?;
-    assert_eq!(
-        active_admission_count(&database, &admin_id, &hls_play_session_id).await?,
-        1,
-        "HLS manifest GET admits the session"
-    );
-    let segment_url = manifest
-        .lines()
-        .find(|line| line.contains("segment_000000.m4s"))
-        .ok_or("missing rewritten HLS segment url")?;
-    let segment = client
-        .get(format!("{base_url}{segment_url}"))
-        .send()
-        .await?;
-    assert_eq!(segment.status(), reqwest::StatusCode::OK);
-    assert_eq!(segment.bytes().await?.as_ref(), b"segment");
-    assert_eq!(
-        active_admission_count(&database, &admin_id, &hls_play_session_id).await?,
-        1,
-        "HLS segment reuses the same slot"
-    );
-    sqlx::query("UPDATE users SET allow_audio_transcode = 0 WHERE id = ?")
-        .bind(&admin_id)
-        .execute(database.pool())
-        .await?;
-    let revoked_hls_head = client
-        .head(format!("{base_url}{segment_url}"))
-        .send()
-        .await?;
-    assert_eq!(revoked_hls_head.status(), reqwest::StatusCode::FORBIDDEN);
-    let revoked_hls_segment = client
-        .get(format!("{base_url}{segment_url}"))
-        .send()
-        .await?;
-    assert_eq!(revoked_hls_segment.status(), reqwest::StatusCode::GONE);
-    let revoked_hls_state: String =
-        sqlx::query_scalar("SELECT state FROM web_playback_sessions WHERE id = ?")
-            .bind(hls_session_id)
-            .fetch_one(database.pool())
-            .await?;
-    assert_eq!(revoked_hls_state, "STOPPED");
-    assert_eq!(
-        active_admission_count(&database, &admin_id, &hls_play_session_id).await?,
-        0,
-        "revoking the HLS tier releases its admission"
-    );
-    assert!(
-        !temp_dir
-            .path()
-            .join("config/web-playback")
-            .join(hls_session_id)
-            .exists(),
-        "revoking the HLS tier removes temporary resources"
-    );
-    let hls_stopped = client
-        .delete(format!(
-            "{base_url}/api/v1/playback/sessions/{hls_session_id}"
-        ))
-        .header(COOKIE, &cookies)
-        .header("x-csrf-token", &csrf_cookie)
-        .send()
-        .await?;
-    assert_eq!(hls_stopped.status(), reqwest::StatusCode::NO_CONTENT);
-    let hls_admission_state: String = sqlx::query_scalar(
-        "SELECT state FROM playback_admissions
-         WHERE user_id = ? AND play_session_id = ?",
-    )
-    .bind(&admin_id)
-    .bind(&hls_play_session_id)
-    .fetch_one(database.pool())
-    .await?;
-    assert_eq!(hls_admission_state, "RELEASED");
 
     sqlx::query(
         "UPDATE users SET allow_remux = 0, allow_audio_transcode = 0,
@@ -1591,35 +1500,8 @@ done
         .await?;
     assert_eq!(hls_ticket.status(), reqwest::StatusCode::OK);
     let hls_ticket = hls_ticket.json::<Value>().await?;
-    let hls_ticket_id = hls_ticket["sessionId"]
-        .as_str()
-        .ok_or("missing blacklisted HLS session id")?;
-    let hls_manifest_url = hls_ticket["plan"]["manifestUrl"]
-        .as_str()
-        .ok_or("missing blacklisted HLS manifest URL")?;
-    insert_global_access_rule(
-        &database,
-        "web-playback-hls-client-rule",
-        "CLIENT",
-        "lux web",
-        &admin_id,
-    )
-    .await?;
-    let blocked_hls = peer_client
-        .get(format!("{peer_base_url}{hls_manifest_url}"))
-        .send()
-        .await?;
-    assert_eq!(blocked_hls.status(), reqwest::StatusCode::GONE);
-    let blocked_hls_state: String =
-        sqlx::query_scalar("SELECT state FROM web_playback_sessions WHERE id = ?")
-            .bind(hls_ticket_id)
-            .fetch_one(database.pool())
-            .await?;
-    assert_eq!(blocked_hls_state, "STOPPED");
-    sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = ?")
-        .bind("web-playback-hls-client-rule")
-        .execute(database.pool())
-        .await?;
+    assert_eq!(hls_ticket["plan"]["type"], "UNSUPPORTED");
+    assert_eq!(hls_ticket["plan"]["reason"], "SERVER_TRANSCODING_DISABLED");
 
     let range_device_id = uuid::Uuid::new_v4().to_string();
     let range_ticket = client
@@ -1860,6 +1742,7 @@ done
 }
 
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_stats_report_the_plan_and_live_transcode_progress()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
@@ -2179,6 +2062,7 @@ async fn web_playback_stats_report_the_plan_and_live_transcode_progress()
 }
 
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn broken_hardware_encoder_falls_back_to_software_transcoding()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = tempfile::tempdir()?;
@@ -2700,6 +2584,7 @@ async fn web_playback_keeps_direct_play_when_the_source_already_meets_the_ceilin
 /// A source above the requested ceiling is re-encoded to it: the plan leaves Direct Play, FFmpeg is
 /// started with that bitrate, and the session reports the target back to the client.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_limits_a_source_above_the_requested_max_bitrate()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::new(Some(20_000_000)).await?;
@@ -2916,6 +2801,7 @@ async fn web_playback_ignores_the_max_bitrate_for_strm_and_rejects_an_invalid_va
 /// The reported target must be the bitrate FFmpeg is really started with: the administrator's cap
 /// applies on top of the user's ceiling, so a 4 Mbit/s request under a 2 Mbit/s policy becomes 2.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_reports_the_applied_video_bitrate_below_the_administrator_cap()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::new(Some(20_000_000)).await?;
@@ -3002,6 +2888,7 @@ async fn web_playback_reports_the_applied_video_bitrate_below_the_administrator_
 /// Play, FFmpeg is started with the `scale=-2:min(ih,1080)` filter and the height-ladder bitrate,
 /// and the response reports the heights the player will actually see.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_scales_a_taller_source_to_the_requested_max_height()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::with_media(Some(20_000_000), Some(2_160)).await?;
@@ -3070,6 +2957,7 @@ async fn web_playback_scales_a_taller_source_to_the_requested_max_height()
 /// Both ceilings can be sent together: the stricter one bounds the encoder, and the response still
 /// describes each request value separately.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_applies_the_stricter_of_both_ceilings()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::with_media(Some(20_000_000), Some(2_160)).await?;
@@ -3289,6 +3177,7 @@ async fn web_playback_ignores_the_max_height_for_strm_and_rejects_an_invalid_val
 /// `/playback/bootstrap` accepts the same ceiling, so the detail page can start a session with the
 /// quality the player already picked.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_bootstrap_accepts_the_max_height() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::with_media(Some(20_000_000), Some(2_160)).await?;
 
@@ -3333,6 +3222,7 @@ async fn web_playback_bootstrap_accepts_the_max_height() -> Result<(), Box<dyn s
 /// An odd ceiling cannot reach the encoder as-is: H.264 would refuse it with "height not divisible
 /// by 2", so the height is rounded down before the scale filter and reported rounded as well.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_rounds_an_odd_max_height_down_to_even()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::with_media(Some(20_000_000), Some(2_160)).await?;
@@ -3392,6 +3282,7 @@ async fn web_playback_rounds_an_odd_max_height_down_to_even()
 /// The administrator's global height cap is part of the real output height, so it decides which
 /// bitrate rung the derived `-b:v` comes from.
 #[tokio::test]
+#[ignore = "requires server-side FFmpeg transcoding (permanently disabled in zero-FFmpeg build)"]
 async fn web_playback_derives_the_bitrate_from_the_administrator_capped_height()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = MaxBitrateFixture::with_media(Some(20_000_000), Some(2_160)).await?;

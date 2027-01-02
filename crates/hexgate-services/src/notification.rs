@@ -197,18 +197,38 @@ pub struct NotificationService {
     telegram_api_base_override: Arc<RwLock<Option<String>>>,
 }
 
+fn redact_url_for_error(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        return match parsed.port() {
+            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+            None => format!("{}://{host}", parsed.scheme()),
+        };
+    }
+    "<redacted-url>".to_owned()
+}
+
 fn build_notification_http_client(proxy: &str) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
     let trimmed = proxy.trim();
     if !trimmed.is_empty() {
         let p = reqwest::Proxy::all(trimmed).map_err(|e| {
-            HexError::Config(format!("invalid notification proxy '{trimmed}': {e}"))
+            HexError::Config(format!(
+                "invalid notification proxy '{}': {}",
+                redact_url_for_error(trimmed),
+                e.without_url()
+            ))
         })?;
         builder = builder.proxy(p);
     }
-    builder
-        .build()
-        .map_err(|e| HexError::Network(format!("build notification http client failed: {e}")))
+    builder.build().map_err(|e| {
+        HexError::Network(format!(
+            "build notification http client failed: {}",
+            e.without_url()
+        ))
+    })
 }
 
 impl Default for NotificationService {
@@ -253,7 +273,7 @@ impl NotificationService {
             }
             Err(e) => {
                 tracing::warn!(
-                    proxy = %trimmed,
+                    proxy = %redact_url_for_error(trimmed),
                     error = %e,
                     "failed to rebuild notification HTTP client with proxy; keeping existing client"
                 );
@@ -493,7 +513,7 @@ impl NotificationService {
                 let resp = req
                     .send()
                     .await
-                    .map_err(|e| HexError::Network(e.to_string()))?;
+                    .map_err(|e| HexError::Network(e.without_url().to_string()))?;
                 if !resp.status().is_success() {
                     return Err(HexError::Upstream {
                         code: resp.status().as_u16() as i64,
@@ -657,7 +677,7 @@ impl NotificationService {
                 let resp = req
                     .send()
                     .await
-                    .map_err(|e| HexError::Network(e.to_string()))?;
+                    .map_err(|e| HexError::Network(e.without_url().to_string()))?;
                 if !resp.status().is_success() {
                     return Err(HexError::Upstream {
                         code: resp.status().as_u16() as i64,
@@ -1073,7 +1093,9 @@ impl NotificationService {
             .header("User-Agent", "Hexgate")
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("删除企业微信应用菜单失败: {e}")))?;
+            .map_err(|e| {
+                HexError::Network(format!("删除企业微信应用菜单失败: {}", e.without_url()))
+            })?;
         let del_status = del_resp.status().as_u16();
         let del_body: serde_json::Value = del_resp
             .json()
@@ -1177,12 +1199,13 @@ impl NotificationService {
             .header("User-Agent", "Hexgate")
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("wecom gettoken failed: {e}")))?;
+            .map_err(|e| {
+                HexError::Network(format!("wecom gettoken failed: {}", e.without_url()))
+            })?;
         let status = resp.status().as_u16();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(format!("wecom gettoken decode failed: {e}")))?;
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            HexError::Parse(format!("wecom gettoken decode failed: {}", e.without_url()))
+        })?;
         if !(200..300).contains(&status) {
             return Err(HexError::Upstream {
                 code: status as i64,
@@ -1240,12 +1263,14 @@ impl NotificationService {
             .json(payload)
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("{action} network error: {e}")))?;
+            .map_err(|e| {
+                HexError::Network(format!("{action} network error: {}", e.without_url()))
+            })?;
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| HexError::Parse(format!("{action} decode failed: {e}")))?;
+            .map_err(|e| HexError::Parse(format!("{action} decode failed: {}", e.without_url())))?;
         if !(200..300).contains(&status) {
             return Err(HexError::Upstream {
                 code: status as i64,
@@ -1316,11 +1341,15 @@ impl NotificationService {
             .body(body)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.without_url().to_string()))?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
-                message: format!("notification failed for {url} (HTTP {})", resp.status()),
+                message: format!(
+                    "notification failed for {} (HTTP {})",
+                    redact_url_for_error(url),
+                    resp.status()
+                ),
             });
         }
         Ok(())
@@ -3108,5 +3137,74 @@ mod tests {
             records[1].1["news"]["articles"][0]["url"],
             "https://lux.example.com"
         );
+    }
+
+    #[tokio::test]
+    async fn f33_redact_url_for_error_strips_tokens_and_post_errors_never_leak_secrets() {
+        let tg_secret = "123456:AAH-TG-TOP-SECRET-TOKEN";
+        let tg_url = format!("https://api.telegram.org/bot{tg_secret}/sendMessage?chat_id=1");
+        let tg_redacted = redact_url_for_error(&tg_url);
+        assert_eq!(tg_redacted, "https://api.telegram.org");
+        assert!(!tg_redacted.contains(tg_secret));
+
+        let sc_key = "SCT999888SERVERCHANSECRET";
+        let sc_url = format!("https://12345.push.ft07.com/send/{sc_key}.send");
+        let sc_redacted = redact_url_for_error(&sc_url);
+        assert_eq!(sc_redacted, "https://12345.push.ft07.com");
+        assert!(!sc_redacted.contains(sc_key));
+
+        let wecom_secret = "WECOM_SUPER_SECRET_XYZ";
+        let wecom_url = format!(
+            "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=ww123&corpsecret={wecom_secret}"
+        );
+        let wecom_redacted = redact_url_for_error(&wecom_url);
+        assert_eq!(wecom_redacted, "https://qyapi.weixin.qq.com");
+        assert!(!wecom_redacted.contains(wecom_secret));
+
+        let custom_port_url =
+            format!("https://qyapi.weixin.qq.com:8443/cgi-bin/gettoken?corpsecret={wecom_secret}");
+        assert_eq!(
+            redact_url_for_error(&custom_port_url),
+            "https://qyapi.weixin.qq.com:8443"
+        );
+
+        // Verify malformed URL never echoes raw secrets either
+        assert_eq!(
+            redact_url_for_error("not-a-url?corpsecret=SECRET"),
+            "<redacted-url>"
+        );
+
+        // Verify HTTP error from `post_raw_json` redacts bot token from error string
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let svc = NotificationService::new();
+        let err = svc
+            .post_raw_json(
+                &format!("http://{addr}/bot{tg_secret}/sendMessage?corpsecret={wecom_secret}"),
+                b"{}".to_vec(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains(tg_secret), "error leaked TG token: {msg}");
+        assert!(
+            !msg.contains(wecom_secret),
+            "error leaked WeCom secret: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("http://{addr}")),
+            "expected host in error: {msg}"
+        );
+        srv.abort();
     }
 }

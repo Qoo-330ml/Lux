@@ -24,16 +24,14 @@ use hexgate_core::{
     HexError, HostCatalogLookup, HostMediaSegmentMarker, HostSegmentsSyncCallback, Result,
 };
 use hexgate_db::{
-    parse_compat_timestamp, MediaSegmentRow, SegmentBackfillQueueRow,
-    SegmentSourceCircuitStateRow, Store,
+    MediaSegmentRow, SegmentBackfillQueueRow, SegmentSourceCircuitStateRow, Store,
+    parse_compat_timestamp,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::FromRow;
 
-use crate::emby_client::{
-    parse_i64_safe, provider_id_ignore_case, EmbyHttpClient, EmbyItemDetail,
-};
+use crate::emby_client::{EmbyHttpClient, EmbyItemDetail, parse_i64_safe, provider_id_ignore_case};
 
 pub const TICKS_PER_MILLISECOND: i64 = 10_000;
 pub const SYNTHETIC_CREDITS_DURATION_MS: i64 = 60_000;
@@ -461,10 +459,7 @@ impl MediaSegmentsService {
     }
 
     pub fn config(&self) -> MediaSegmentsConfig {
-        self.config
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn store(&self) -> &Store {
@@ -1038,7 +1033,9 @@ impl MediaSegmentsService {
                     updated_at: now_iso.clone(),
                 })
                 .collect();
-            self.store.replace_item_media_segments(item_id, &rows).await?;
+            self.store
+                .replace_item_media_segments(item_id, &rows)
+                .await?;
             self.invalidate_item_cache(item_id);
             self.notify_host_segments_saved(
                 item_id,
@@ -1138,7 +1135,9 @@ impl MediaSegmentsService {
         };
         let body = &bytes[..bytes.len().min(MAX_SEGMENT_RESPONSE_BYTES)];
         if !(200..300).contains(&status) {
-            let snippet = String::from_utf8_lossy(&body[..body.len().min(160)]).trim().to_owned();
+            let snippet = String::from_utf8_lossy(&body[..body.len().min(160)])
+                .trim()
+                .to_owned();
             let msg = format!("IntroDB HTTP {status}: {snippet}");
             let _ = self
                 .record_circuit_failure(SOURCE_INTRODB, status as i64, &msg, retry_after, now)
@@ -1210,7 +1209,9 @@ impl MediaSegmentsService {
         };
         let body = &bytes[..bytes.len().min(MAX_SEGMENT_RESPONSE_BYTES)];
         if !(200..300).contains(&status) {
-            let snippet = String::from_utf8_lossy(&body[..body.len().min(160)]).trim().to_owned();
+            let snippet = String::from_utf8_lossy(&body[..body.len().min(160)])
+                .trim()
+                .to_owned();
             let msg = format!("TODB HTTP {status}: {snippet}");
             let _ = self
                 .record_circuit_failure(SOURCE_TODB, status as i64, &msg, retry_after, now)
@@ -1257,12 +1258,8 @@ impl MediaSegmentsService {
         if src.is_empty() {
             return Ok(());
         }
-        self.circuits.insert(
-            src.clone(),
-            CircuitState {
-                open_until: None,
-            },
-        );
+        self.circuits
+            .insert(src.clone(), CircuitState { open_until: None });
         if let Ok(Some(prev)) = self.store.get_segment_circuit_state(&src).await
             && prev.consecutive_failures == 0
             && prev.open_until.is_none()
@@ -1291,7 +1288,9 @@ impl MediaSegmentsService {
     ) -> Result<SegmentSourceCircuitStateRow> {
         let src = source.trim().to_ascii_lowercase();
         let prev = self.store.get_segment_circuit_state(&src).await?;
-        let est_failures = prev.as_ref().map_or(1, |p| p.consecutive_failures.max(0) + 1);
+        let est_failures = prev
+            .as_ref()
+            .map_or(1, |p| p.consecutive_failures.max(0) + 1);
 
         let raw_category = classify_circuit_category(status_code);
         let (max_failures, cooldown_secs) = match raw_category {
@@ -1413,7 +1412,9 @@ impl MediaSegmentsService {
             }
             normalized.push(r);
         }
-        self.store.replace_item_media_segments(id, &normalized).await?;
+        self.store
+            .replace_item_media_segments(id, &normalized)
+            .await?;
         self.invalidate_item_cache(id);
         let first = normalized.first();
         self.notify_host_segments_saved(
@@ -1570,7 +1571,9 @@ impl MediaSegmentsService {
         if let Some(err_msg) = fetch_res.transient_error {
             return Err(HexError::Upstream {
                 code: 502,
-                message: format!("upstream segment recheck failed (existing rows preserved): {err_msg}"),
+                message: format!(
+                    "upstream segment recheck failed (existing rows preserved): {err_msg}"
+                ),
             });
         }
         if fetch_res.segments.is_empty() && fetch_res.tried_sources.is_empty() {
@@ -2017,10 +2020,7 @@ pub fn inject_emby_chapters(item_json: &mut Value, segments: &[ResolvedSegment])
         return false;
     }
     let mut chapters: Vec<Map<String, Value>> = match obj.get("Chapters") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_object().cloned())
-            .collect(),
+        Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_object().cloned()).collect(),
         _ => Vec::new(),
     };
 
@@ -2143,7 +2143,11 @@ fn has_injectable_segments(segments: &[ResolvedSegment]) -> bool {
 /// Validate segment boundaries matching Go `ValidateSegment`.
 /// Rejects invalid types, negative start, `end_ms <= start_ms` (including `-1`),
 /// duration < 2s or > 30m, and intro duration > 12m or start > 20m.
-pub fn validate_segment(seg_type: &str, start_ms: i64, end_ms: i64) -> std::result::Result<(), String> {
+pub fn validate_segment(
+    seg_type: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> std::result::Result<(), String> {
     let norm = normalize_segment_type(seg_type);
     if norm.is_empty() {
         return Err("unsupported segment type".into());
@@ -2250,7 +2254,10 @@ fn build_todb_endpoint(base: &str, meta: &SegmentItemMeta) -> String {
     } else if meta.tmdb_id > 0 {
         format!("tmdbId={}", meta.tmdb_id)
     } else {
-        format!("imdbId={}", urlencoding::encode(&normalize_imdb_id(&meta.imdb_id)))
+        format!(
+            "imdbId={}",
+            urlencoding::encode(&normalize_imdb_id(&meta.imdb_id))
+        )
     };
     format!(
         "{base}{path}?{id_param}&season={}&episode={}",
@@ -2339,10 +2346,7 @@ fn extract_segment_range_normalized(
         .or_else(|| resolve_pair("start_seconds", "end_seconds", 1000.0))
         .or_else(|| resolve_pair("start", "end", 1000.0))?;
 
-    let confidence = obj
-        .get("confidence")
-        .and_then(parse_num)
-        .unwrap_or(0.9);
+    let confidence = obj.get("confidence").and_then(parse_num).unwrap_or(0.9);
     Some((start_ms, end_ms, confidence))
 }
 
@@ -2497,7 +2501,10 @@ mod tests {
         assert_eq!(segs[0].0, "intro");
         assert_eq!((segs[0].1, segs[0].2), (0, 88000));
         assert_eq!(segs[1].0, "credits");
-        assert_eq!((segs[1].1, segs[1].2), (2500000, 2500000 + SYNTHETIC_CREDITS_DURATION_MS));
+        assert_eq!(
+            (segs[1].1, segs[1].2),
+            (2500000, 2500000 + SYNTHETIC_CREDITS_DURATION_MS)
+        );
 
         let with_rt = parse_theintrodb_v4_segments_with_runtime(&body, 2680000);
         assert_eq!((with_rt[1].1, with_rt[1].2), (2500000, 2680000));
@@ -2663,7 +2670,10 @@ mod tests {
         // 2. `MediaSegmentBackfillWorker::process_one` must override episode IDs for BOTH
         //    `webhook_library_new` and `webhook_playback` (not only `manual_recheck`)
         let worker = MediaSegmentBackfillWorker::new(svc.clone());
-        for (ep_id, reason) in [("ep-1", "webhook_library_new"), ("ep-2", "webhook_playback")] {
+        for (ep_id, reason) in [
+            ("ep-1", "webhook_library_new"),
+            ("ep-2", "webhook_playback"),
+        ] {
             worker
                 .enqueue(
                     &SegmentItemMeta {
@@ -2708,7 +2718,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d1_p2_1_expired_missing_negative_cache_triggers_recheck_while_fresh_and_anomaly_suppress() {
+    async fn d1_p2_1_expired_missing_negative_cache_triggers_recheck_while_fresh_and_anomaly_suppress()
+     {
         let db = hexgate_db::Database::open_in_memory().await.unwrap();
         let store = db.store();
         let svc = MediaSegmentsService::new(store.clone());
@@ -2758,11 +2769,13 @@ mod tests {
             })
             .await
             .unwrap();
-        sqlx::query("UPDATE media_segments SET checked_at = ? WHERE item_id = 'ep-expired-missing'")
-            .bind(&expired_ts)
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE media_segments SET checked_at = ? WHERE item_id = 'ep-expired-missing'",
+        )
+        .bind(&expired_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
 
         let res_expired = svc
             .resolve_for_item(&make_meta("ep-expired-missing"), &[])
@@ -2790,10 +2803,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(store
-            .enqueue_segment_backfill_recheck_done("ep-expired-missing", 80)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .enqueue_segment_backfill_recheck_done("ep-expired-missing", 80)
+                .await
+                .unwrap()
+        );
         let requeued = store.claim_next_segment_backfill().await.unwrap().unwrap();
         assert_eq!(requeued.item_id, "ep-expired-missing");
         assert_eq!(requeued.priority, 80);

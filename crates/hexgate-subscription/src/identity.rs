@@ -16,8 +16,8 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use hexgate_db::{MediaItemRow, MediaSeasonRow, ResourceCandidateRow, SubscriptionWantedItemRow};
 use hexgate_organizer::parser::{
-    is_hard_sample_or_trailer, is_ignored_sample_or_extra, is_video_file, parse_media_filename,
-    parse_media_with_context, ParsedMedia, CONTENT_KIND_EXTRA,
+    CONTENT_KIND_EXTRA, ParsedMedia, is_hard_sample_or_trailer, is_ignored_sample_or_extra,
+    is_video_file, parse_media_filename, parse_media_with_context,
 };
 use hexgate_organizer::variety::map_absolute_episode;
 use regex::Regex;
@@ -377,8 +377,10 @@ static RE_PT_GENRE_FIELD_STOP: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_DV_P5: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\bdv[\s._-]*p5\b|\bdovi[\s._-]*p5\b|profile[\s._-]*5\b|\bp5\b.*(?:dv|dovi|dolby))")
-        .unwrap()
+    Regex::new(
+        r"(?i)(?:\bdv[\s._-]*p5\b|\bdovi[\s._-]*p5\b|profile[\s._-]*5\b|\bp5\b.*(?:dv|dovi|dolby))",
+    )
+    .unwrap()
 });
 
 static RE_HDR_FALLBACK_WORD: LazyLock<Regex> =
@@ -402,12 +404,15 @@ static RE_EN_SUB: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:英字|中英|双语|雙語|\beng[\s._-]*sub|\benglish[\s._-]*sub)").unwrap()
 });
 
-static RE_JA_SUB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:日字|日中|\bjpn[\s._-]*sub|\bjapanese[\s._-]*sub)").unwrap());
+static RE_JA_SUB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:日字|日中|\bjpn[\s._-]*sub|\bjapanese[\s._-]*sub)").unwrap()
+});
 
 static RE_ZH_AUDIO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:国语|國語|国配|國配|国粤|國粵|粤语|粵語|普通话|台配|中配|mandarin|cantonese)")
-        .unwrap()
+    Regex::new(
+        r"(?i)(?:国语|國語|国配|國配|国粤|國粵|粤语|粵語|普通话|台配|中配|mandarin|cantonese)",
+    )
+    .unwrap()
 });
 
 static RE_EN_AUDIO: LazyLock<Regex> =
@@ -422,9 +427,8 @@ static RE_TRAILING_GROUP: LazyLock<Regex> =
 static RE_LEADING_FANSUB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([^\[\]]{2,24})\]").unwrap());
 
-static RE_BRACKET_EP_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\[【]\s*(\d{1,4})\s*[-~～–—]\s*(\d{1,4})\s*[\]】]").unwrap()
-});
+static RE_BRACKET_EP_RANGE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\[【]\s*(\d{1,4})\s*[-~～–—]\s*(\d{1,4})\s*[\]】]").unwrap());
 
 static RE_BRACKET_PURE_NUM_RANGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{1,4}\s*[-~～–—]\s*\d{1,4}$").unwrap());
@@ -481,86 +485,486 @@ static NON_GROUP_TOKENS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 static TRAD_TO_SIMP: LazyLock<HashMap<char, char>> = LazyLock::new(|| {
     let pairs: &[(char, char)] = &[
-        ('國', '国'), ('電', '电'), ('劇', '剧'), ('話', '话'), ('愛', '爱'), ('夢', '梦'),
-        ('龍', '龙'), ('風', '风'), ('雲', '云'), ('無', '无'), ('雙', '双'), ('與', '与'),
-        ('為', '为'), ('從', '从'), ('來', '来'), ('時', '时'), ('間', '间'), ('長', '长'),
-        ('開', '开'), ('關', '关'), ('門', '门'), ('問', '问'), ('題', '题'), ('號', '号'),
-        ('場', '场'), ('戰', '战'), ('爭', '争'), ('紀', '纪'), ('記', '记'), ('錄', '录'),
-        ('傳', '传'), ('說', '说'), ('語', '语'), ('華', '华'), ('東', '东'), ('樂', '乐'),
-        ('廳', '厅'), ('萬', '万'), ('億', '亿'), ('歲', '岁'), ('體', '体'), ('會', '会'),
-        ('學', '学'), ('機', '机'), ('動', '动'), ('畫', '画'), ('聲', '声'), ('視', '视'),
-        ('頻', '频'), ('網', '网'), ('盤', '盘'), ('藍', '蓝'), ('條', '条'), ('個', '个'),
-        ('這', '这'), ('裏', '里'), ('後', '后'), ('復', '复'), ('歸', '归'), ('殺', '杀'),
-        ('獵', '猎'), ('俠', '侠'), ('盜', '盗'), ('賊', '贼'), ('獄', '狱'), ('惡', '恶'),
-        ('紅', '红'), ('銀', '银'), ('鐵', '铁'), ('鋼', '钢'), ('聖', '圣'), ('靈', '灵'),
-        ('劍', '剑'), ('槍', '枪'), ('車', '车'), ('飛', '飞'), ('馬', '马'), ('鳥', '鸟'),
-        ('魚', '鱼'), ('貓', '猫'), ('見', '见'), ('聽', '听'), ('頭', '头'), ('顏', '颜'),
-        ('點', '点'), ('線', '线'), ('邊', '边'), ('過', '过'), ('進', '进'), ('遠', '远'),
-        ('還', '还'), ('選', '选'), ('遺', '遗'), ('醫', '医'), ('釋', '释'), ('鐘', '钟'),
-        ('鏡', '镜'), ('鎮', '镇'), ('陽', '阳'), ('陰', '阴'), ('際', '际'), ('離', '离'),
-        ('難', '难'), ('靜', '静'), ('響', '响'), ('頁', '页'), ('頂', '顶'), ('順', '顺'),
-        ('須', '须'), ('預', '预'), ('領', '领'), ('顯', '显'), ('驚', '惊'), ('麗', '丽'),
-        ('黃', '黄'), ('齊', '齐'), ('齒', '齿'), ('龜', '龟'), ('實', '实'), ('寶', '宝'),
-        ('審', '审'), ('寫', '写'), ('寬', '宽'), ('層', '层'), ('屬', '属'), ('島', '岛'),
-        ('嶺', '岭'), ('師', '师'), ('帶', '带'), ('帳', '帐'), ('幣', '币'), ('幫', '帮'),
-        ('廣', '广'), ('張', '张'), ('強', '强'), ('彈', '弹'), ('當', '当'), ('徵', '征'),
-        ('徹', '彻'), ('憶', '忆'), ('應', '应'), ('懷', '怀'), ('懸', '悬'), ('戀', '恋'),
-        ('戲', '戏'), ('戶', '户'), ('拋', '抛'), ('掃', '扫'), ('掛', '挂'), ('採', '采'),
-        ('換', '换'), ('據', '据'), ('擔', '担'), ('擊', '击'), ('擠', '挤'), ('擬', '拟'),
-        ('擴', '扩'), ('攝', '摄'), ('擺', '摆'), ('斷', '断'), ('曉', '晓'), ('暫', '暂'),
-        ('書', '书'), ('極', '极'), ('構', '构'), ('樣', '样'), ('標', '标'), ('樹', '树'),
-        ('橋', '桥'), ('檔', '档'), ('檢', '检'), ('權', '权'), ('歡', '欢'), ('歷', '历'),
-        ('殘', '残'), ('毀', '毁'), ('畢', '毕'), ('氣', '气'), ('漢', '汉'), ('決', '决'),
-        ('沒', '没'), ('濟', '济'), ('濤', '涛'), ('濱', '滨'), ('濾', '滤'), ('濫', '滥'),
-        ('濕', '湿'), ('澤', '泽'), ('濃', '浓'), ('濁', '浊'), ('滅', '灭'), ('燈', '灯'),
-        ('災', '灾'), ('煙', '烟'), ('熱', '热'), ('燒', '烧'), ('營', '营'), ('爺', '爷'),
-        ('牽', '牵'), ('獨', '独'), ('獅', '狮'), ('獎', '奖'), ('獸', '兽'), ('獻', '献'),
-        ('現', '现'), ('環', '环'), ('璽', '玺'), ('產', '产'), ('畝', '亩'), ('異', '异'),
-        ('瘋', '疯'), ('療', '疗'), ('發', '发'), ('皺', '皱'), ('監', '监'), ('盧', '卢'),
-        ('眾', '众'), ('睜', '睁'), ('碼', '码'), ('確', '确'), ('種', '种'), ('稱', '称'),
-        ('積', '积'), ('穩', '稳'), ('窮', '穷'), ('窺', '窥'), ('競', '竞'), ('筆', '笔'),
-        ('築', '筑'), ('節', '节'), ('範', '范'), ('簡', '简'), ('簽', '签'), ('籌', '筹'),
-        ('籃', '篮'), ('類', '类'), ('約', '约'), ('級', '级'), ('純', '纯'), ('紙', '纸'),
-        ('紛', '纷'), ('紡', '纺'), ('細', '细'), ('終', '终'), ('組', '组'), ('結', '结'),
-        ('絕', '绝'), ('絡', '络'), ('給', '给'), ('統', '统'), ('絲', '丝'), ('經', '经'),
-        ('綜', '综'), ('綠', '绿'), ('維', '维'), ('緊', '紧'), ('緒', '绪'), ('練', '练'),
-        ('縣', '县'), ('總', '总'), ('績', '绩'), ('織', '织'), ('繞', '绕'), ('繪', '绘'),
-        ('繼', '继'), ('續', '续'), ('罰', '罚'), ('羅', '罗'), ('義', '义'), ('習', '习'),
-        ('聯', '联'), ('聰', '聪'), ('職', '职'), ('肅', '肃'), ('勝', '胜'), ('脈', '脉'),
-        ('腳', '脚'), ('脫', '脱'), ('腦', '脑'), ('臉', '脸'), ('臨', '临'), ('舉', '举'),
-        ('舊', '旧'), ('艦', '舰'), ('艱', '艰'), ('藝', '艺'), ('蘇', '苏'), ('處', '处'),
-        ('虛', '虚'), ('衛', '卫'), ('補', '补'), ('裝', '装'), ('製', '制'), ('複', '复'),
-        ('襲', '袭'), ('規', '规'), ('覺', '觉'), ('覽', '览'), ('觀', '观'), ('觸', '触'),
-        ('計', '计'), ('訂', '订'), ('訊', '讯'), ('討', '讨'), ('許', '许'), ('設', '设'),
-        ('訪', '访'), ('評', '评'), ('詞', '词'), ('試', '试'), ('詩', '诗'), ('該', '该'),
-        ('詳', '详'), ('認', '认'), ('誤', '误'), ('課', '课'), ('調', '调'), ('談', '谈'),
-        ('請', '请'), ('論', '论'), ('謎', '谜'), ('謝', '谢'), ('證', '证'), ('識', '识'),
-        ('譜', '谱'), ('譯', '译'), ('議', '议'), ('護', '护'), ('讀', '读'), ('變', '变'),
-        ('讓', '让'), ('讚', '赞'), ('負', '负'), ('財', '财'), ('責', '责'), ('賢', '贤'),
-        ('敗', '败'), ('貨', '货'), ('質', '质'), ('貧', '贫'), ('購', '购'), ('貫', '贯'),
-        ('貴', '贵'), ('買', '买'), ('費', '费'), ('貼', '贴'), ('貿', '贸'), ('賀', '贺'),
-        ('資', '资'), ('賦', '赋'), ('賭', '赌'), ('賞', '赏'), ('賠', '赔'), ('賴', '赖'),
-        ('賺', '赚'), ('賽', '赛'), ('贊', '赞'), ('贈', '赠'), ('贏', '赢'), ('趕', '赶'),
-        ('趙', '赵'), ('躍', '跃'), ('軍', '军'), ('軌', '轨'), ('軒', '轩'), ('軟', '软'),
-        ('較', '较'), ('載', '载'), ('輔', '辅'), ('輕', '轻'), ('輛', '辆'), ('輝', '辉'),
-        ('輩', '辈'), ('輪', '轮'), ('輸', '输'), ('轉', '转'), ('轟', '轰'), ('辦', '办'),
-        ('辭', '辞'), ('農', '农'), ('連', '连'), ('運', '运'), ('達', '达'), ('違', '违'),
-        ('遙', '遥'), ('遜', '逊'), ('適', '适'), ('遲', '迟'), ('邁', '迈'), ('邏', '逻'),
-        ('鄧', '邓'), ('郵', '邮'), ('鄉', '乡'), ('鄭', '郑'), ('鄰', '邻'), ('醬', '酱'),
-        ('針', '针'), ('釣', '钓'), ('鈴', '铃'), ('銅', '铜'), ('銘', '铭'), ('銷', '销'),
-        ('銳', '锐'), ('錯', '错'), ('錢', '钱'), ('錦', '锦'), ('錫', '锡'), ('鍵', '键'),
-        ('鍾', '钟'), ('鑑', '鉴'), ('閃', '闪'), ('閉', '闭'), ('悶', '闷'), ('聞', '闻'),
-        ('閣', '阁'), ('閱', '阅'), ('闆', '板'), ('闊', '阔'), ('闖', '闯'), ('隊', '队'),
-        ('階', '阶'), ('陣', '阵'), ('陸', '陆'), ('陳', '陈'), ('險', '险'), ('隨', '随'),
-        ('隱', '隐'), ('隻', '只'), ('雜', '杂'), ('雞', '鸡'), ('霧', '雾'), ('項', '项'),
-        ('頑', '顽'), ('顧', '顾'), ('頓', '顿'), ('頗', '颇'), ('額', '额'), ('願', '愿'),
-        ('顛', '颠'), ('飄', '飘'), ('飯', '饭'), ('飲', '饮'), ('飾', '饰'), ('餅', '饼'),
-        ('養', '养'), ('館', '馆'), ('馳', '驰'), ('驅', '驱'), ('駁', '驳'), ('駐', '驻'),
-        ('駕', '驾'), ('駛', '驶'), ('駝', '驼'), ('駭', '骇'), ('驗', '验'), ('驟', '骤'),
-        ('髮', '发'), ('鬧', '闹'), ('鬥', '斗'), ('鬱', '郁'), ('魯', '鲁'), ('鮮', '鲜'),
-        ('鯨', '鲸'), ('鳳', '凤'), ('鳴', '鸣'), ('鴨', '鸭'), ('鴻', '鸿'), ('鵝', '鹅'),
-        ('鶴', '鹤'), ('鷹', '鹰'), ('鹽', '盐'), ('麥', '麦'), ('麵', '面'), ('麼', '么'),
-        ('黨', '党'), ('齋', '斋'), ('齡', '龄'), ('転', '转'), ('術', '术'), ('職', '职'),
+        ('國', '国'),
+        ('電', '电'),
+        ('劇', '剧'),
+        ('話', '话'),
+        ('愛', '爱'),
+        ('夢', '梦'),
+        ('龍', '龙'),
+        ('風', '风'),
+        ('雲', '云'),
+        ('無', '无'),
+        ('雙', '双'),
+        ('與', '与'),
+        ('為', '为'),
+        ('從', '从'),
+        ('來', '来'),
+        ('時', '时'),
+        ('間', '间'),
+        ('長', '长'),
+        ('開', '开'),
+        ('關', '关'),
+        ('門', '门'),
+        ('問', '问'),
+        ('題', '题'),
+        ('號', '号'),
+        ('場', '场'),
+        ('戰', '战'),
+        ('爭', '争'),
+        ('紀', '纪'),
+        ('記', '记'),
+        ('錄', '录'),
+        ('傳', '传'),
+        ('說', '说'),
+        ('語', '语'),
+        ('華', '华'),
+        ('東', '东'),
+        ('樂', '乐'),
+        ('廳', '厅'),
+        ('萬', '万'),
+        ('億', '亿'),
+        ('歲', '岁'),
+        ('體', '体'),
+        ('會', '会'),
+        ('學', '学'),
+        ('機', '机'),
+        ('動', '动'),
+        ('畫', '画'),
+        ('聲', '声'),
+        ('視', '视'),
+        ('頻', '频'),
+        ('網', '网'),
+        ('盤', '盘'),
+        ('藍', '蓝'),
+        ('條', '条'),
+        ('個', '个'),
+        ('這', '这'),
+        ('裏', '里'),
+        ('後', '后'),
+        ('復', '复'),
+        ('歸', '归'),
+        ('殺', '杀'),
+        ('獵', '猎'),
+        ('俠', '侠'),
+        ('盜', '盗'),
+        ('賊', '贼'),
+        ('獄', '狱'),
+        ('惡', '恶'),
+        ('紅', '红'),
+        ('銀', '银'),
+        ('鐵', '铁'),
+        ('鋼', '钢'),
+        ('聖', '圣'),
+        ('靈', '灵'),
+        ('劍', '剑'),
+        ('槍', '枪'),
+        ('車', '车'),
+        ('飛', '飞'),
+        ('馬', '马'),
+        ('鳥', '鸟'),
+        ('魚', '鱼'),
+        ('貓', '猫'),
+        ('見', '见'),
+        ('聽', '听'),
+        ('頭', '头'),
+        ('顏', '颜'),
+        ('點', '点'),
+        ('線', '线'),
+        ('邊', '边'),
+        ('過', '过'),
+        ('進', '进'),
+        ('遠', '远'),
+        ('還', '还'),
+        ('選', '选'),
+        ('遺', '遗'),
+        ('醫', '医'),
+        ('釋', '释'),
+        ('鐘', '钟'),
+        ('鏡', '镜'),
+        ('鎮', '镇'),
+        ('陽', '阳'),
+        ('陰', '阴'),
+        ('際', '际'),
+        ('離', '离'),
+        ('難', '难'),
+        ('靜', '静'),
+        ('響', '响'),
+        ('頁', '页'),
+        ('頂', '顶'),
+        ('順', '顺'),
+        ('須', '须'),
+        ('預', '预'),
+        ('領', '领'),
+        ('顯', '显'),
+        ('驚', '惊'),
+        ('麗', '丽'),
+        ('黃', '黄'),
+        ('齊', '齐'),
+        ('齒', '齿'),
+        ('龜', '龟'),
+        ('實', '实'),
+        ('寶', '宝'),
+        ('審', '审'),
+        ('寫', '写'),
+        ('寬', '宽'),
+        ('層', '层'),
+        ('屬', '属'),
+        ('島', '岛'),
+        ('嶺', '岭'),
+        ('師', '师'),
+        ('帶', '带'),
+        ('帳', '帐'),
+        ('幣', '币'),
+        ('幫', '帮'),
+        ('廣', '广'),
+        ('張', '张'),
+        ('強', '强'),
+        ('彈', '弹'),
+        ('當', '当'),
+        ('徵', '征'),
+        ('徹', '彻'),
+        ('憶', '忆'),
+        ('應', '应'),
+        ('懷', '怀'),
+        ('懸', '悬'),
+        ('戀', '恋'),
+        ('戲', '戏'),
+        ('戶', '户'),
+        ('拋', '抛'),
+        ('掃', '扫'),
+        ('掛', '挂'),
+        ('採', '采'),
+        ('換', '换'),
+        ('據', '据'),
+        ('擔', '担'),
+        ('擊', '击'),
+        ('擠', '挤'),
+        ('擬', '拟'),
+        ('擴', '扩'),
+        ('攝', '摄'),
+        ('擺', '摆'),
+        ('斷', '断'),
+        ('曉', '晓'),
+        ('暫', '暂'),
+        ('書', '书'),
+        ('極', '极'),
+        ('構', '构'),
+        ('樣', '样'),
+        ('標', '标'),
+        ('樹', '树'),
+        ('橋', '桥'),
+        ('檔', '档'),
+        ('檢', '检'),
+        ('權', '权'),
+        ('歡', '欢'),
+        ('歷', '历'),
+        ('殘', '残'),
+        ('毀', '毁'),
+        ('畢', '毕'),
+        ('氣', '气'),
+        ('漢', '汉'),
+        ('決', '决'),
+        ('沒', '没'),
+        ('濟', '济'),
+        ('濤', '涛'),
+        ('濱', '滨'),
+        ('濾', '滤'),
+        ('濫', '滥'),
+        ('濕', '湿'),
+        ('澤', '泽'),
+        ('濃', '浓'),
+        ('濁', '浊'),
+        ('滅', '灭'),
+        ('燈', '灯'),
+        ('災', '灾'),
+        ('煙', '烟'),
+        ('熱', '热'),
+        ('燒', '烧'),
+        ('營', '营'),
+        ('爺', '爷'),
+        ('牽', '牵'),
+        ('獨', '独'),
+        ('獅', '狮'),
+        ('獎', '奖'),
+        ('獸', '兽'),
+        ('獻', '献'),
+        ('現', '现'),
+        ('環', '环'),
+        ('璽', '玺'),
+        ('產', '产'),
+        ('畝', '亩'),
+        ('異', '异'),
+        ('瘋', '疯'),
+        ('療', '疗'),
+        ('發', '发'),
+        ('皺', '皱'),
+        ('監', '监'),
+        ('盧', '卢'),
+        ('眾', '众'),
+        ('睜', '睁'),
+        ('碼', '码'),
+        ('確', '确'),
+        ('種', '种'),
+        ('稱', '称'),
+        ('積', '积'),
+        ('穩', '稳'),
+        ('窮', '穷'),
+        ('窺', '窥'),
+        ('競', '竞'),
+        ('筆', '笔'),
+        ('築', '筑'),
+        ('節', '节'),
+        ('範', '范'),
+        ('簡', '简'),
+        ('簽', '签'),
+        ('籌', '筹'),
+        ('籃', '篮'),
+        ('類', '类'),
+        ('約', '约'),
+        ('級', '级'),
+        ('純', '纯'),
+        ('紙', '纸'),
+        ('紛', '纷'),
+        ('紡', '纺'),
+        ('細', '细'),
+        ('終', '终'),
+        ('組', '组'),
+        ('結', '结'),
+        ('絕', '绝'),
+        ('絡', '络'),
+        ('給', '给'),
+        ('統', '统'),
+        ('絲', '丝'),
+        ('經', '经'),
+        ('綜', '综'),
+        ('綠', '绿'),
+        ('維', '维'),
+        ('緊', '紧'),
+        ('緒', '绪'),
+        ('練', '练'),
+        ('縣', '县'),
+        ('總', '总'),
+        ('績', '绩'),
+        ('織', '织'),
+        ('繞', '绕'),
+        ('繪', '绘'),
+        ('繼', '继'),
+        ('續', '续'),
+        ('罰', '罚'),
+        ('羅', '罗'),
+        ('義', '义'),
+        ('習', '习'),
+        ('聯', '联'),
+        ('聰', '聪'),
+        ('職', '职'),
+        ('肅', '肃'),
+        ('勝', '胜'),
+        ('脈', '脉'),
+        ('腳', '脚'),
+        ('脫', '脱'),
+        ('腦', '脑'),
+        ('臉', '脸'),
+        ('臨', '临'),
+        ('舉', '举'),
+        ('舊', '旧'),
+        ('艦', '舰'),
+        ('艱', '艰'),
+        ('藝', '艺'),
+        ('蘇', '苏'),
+        ('處', '处'),
+        ('虛', '虚'),
+        ('衛', '卫'),
+        ('補', '补'),
+        ('裝', '装'),
+        ('製', '制'),
+        ('複', '复'),
+        ('襲', '袭'),
+        ('規', '规'),
+        ('覺', '觉'),
+        ('覽', '览'),
+        ('觀', '观'),
+        ('觸', '触'),
+        ('計', '计'),
+        ('訂', '订'),
+        ('訊', '讯'),
+        ('討', '讨'),
+        ('許', '许'),
+        ('設', '设'),
+        ('訪', '访'),
+        ('評', '评'),
+        ('詞', '词'),
+        ('試', '试'),
+        ('詩', '诗'),
+        ('該', '该'),
+        ('詳', '详'),
+        ('認', '认'),
+        ('誤', '误'),
+        ('課', '课'),
+        ('調', '调'),
+        ('談', '谈'),
+        ('請', '请'),
+        ('論', '论'),
+        ('謎', '谜'),
+        ('謝', '谢'),
+        ('證', '证'),
+        ('識', '识'),
+        ('譜', '谱'),
+        ('譯', '译'),
+        ('議', '议'),
+        ('護', '护'),
+        ('讀', '读'),
+        ('變', '变'),
+        ('讓', '让'),
+        ('讚', '赞'),
+        ('負', '负'),
+        ('財', '财'),
+        ('責', '责'),
+        ('賢', '贤'),
+        ('敗', '败'),
+        ('貨', '货'),
+        ('質', '质'),
+        ('貧', '贫'),
+        ('購', '购'),
+        ('貫', '贯'),
+        ('貴', '贵'),
+        ('買', '买'),
+        ('費', '费'),
+        ('貼', '贴'),
+        ('貿', '贸'),
+        ('賀', '贺'),
+        ('資', '资'),
+        ('賦', '赋'),
+        ('賭', '赌'),
+        ('賞', '赏'),
+        ('賠', '赔'),
+        ('賴', '赖'),
+        ('賺', '赚'),
+        ('賽', '赛'),
+        ('贊', '赞'),
+        ('贈', '赠'),
+        ('贏', '赢'),
+        ('趕', '赶'),
+        ('趙', '赵'),
+        ('躍', '跃'),
+        ('軍', '军'),
+        ('軌', '轨'),
+        ('軒', '轩'),
+        ('軟', '软'),
+        ('較', '较'),
+        ('載', '载'),
+        ('輔', '辅'),
+        ('輕', '轻'),
+        ('輛', '辆'),
+        ('輝', '辉'),
+        ('輩', '辈'),
+        ('輪', '轮'),
+        ('輸', '输'),
+        ('轉', '转'),
+        ('轟', '轰'),
+        ('辦', '办'),
+        ('辭', '辞'),
+        ('農', '农'),
+        ('連', '连'),
+        ('運', '运'),
+        ('達', '达'),
+        ('違', '违'),
+        ('遙', '遥'),
+        ('遜', '逊'),
+        ('適', '适'),
+        ('遲', '迟'),
+        ('邁', '迈'),
+        ('邏', '逻'),
+        ('鄧', '邓'),
+        ('郵', '邮'),
+        ('鄉', '乡'),
+        ('鄭', '郑'),
+        ('鄰', '邻'),
+        ('醬', '酱'),
+        ('針', '针'),
+        ('釣', '钓'),
+        ('鈴', '铃'),
+        ('銅', '铜'),
+        ('銘', '铭'),
+        ('銷', '销'),
+        ('銳', '锐'),
+        ('錯', '错'),
+        ('錢', '钱'),
+        ('錦', '锦'),
+        ('錫', '锡'),
+        ('鍵', '键'),
+        ('鍾', '钟'),
+        ('鑑', '鉴'),
+        ('閃', '闪'),
+        ('閉', '闭'),
+        ('悶', '闷'),
+        ('聞', '闻'),
+        ('閣', '阁'),
+        ('閱', '阅'),
+        ('闆', '板'),
+        ('闊', '阔'),
+        ('闖', '闯'),
+        ('隊', '队'),
+        ('階', '阶'),
+        ('陣', '阵'),
+        ('陸', '陆'),
+        ('陳', '陈'),
+        ('險', '险'),
+        ('隨', '随'),
+        ('隱', '隐'),
+        ('隻', '只'),
+        ('雜', '杂'),
+        ('雞', '鸡'),
+        ('霧', '雾'),
+        ('項', '项'),
+        ('頑', '顽'),
+        ('顧', '顾'),
+        ('頓', '顿'),
+        ('頗', '颇'),
+        ('額', '额'),
+        ('願', '愿'),
+        ('顛', '颠'),
+        ('飄', '飘'),
+        ('飯', '饭'),
+        ('飲', '饮'),
+        ('飾', '饰'),
+        ('餅', '饼'),
+        ('養', '养'),
+        ('館', '馆'),
+        ('馳', '驰'),
+        ('驅', '驱'),
+        ('駁', '驳'),
+        ('駐', '驻'),
+        ('駕', '驾'),
+        ('駛', '驶'),
+        ('駝', '驼'),
+        ('駭', '骇'),
+        ('驗', '验'),
+        ('驟', '骤'),
+        ('髮', '发'),
+        ('鬧', '闹'),
+        ('鬥', '斗'),
+        ('鬱', '郁'),
+        ('魯', '鲁'),
+        ('鮮', '鲜'),
+        ('鯨', '鲸'),
+        ('鳳', '凤'),
+        ('鳴', '鸣'),
+        ('鴨', '鸭'),
+        ('鴻', '鸿'),
+        ('鵝', '鹅'),
+        ('鶴', '鹤'),
+        ('鷹', '鹰'),
+        ('鹽', '盐'),
+        ('麥', '麦'),
+        ('麵', '面'),
+        ('麼', '么'),
+        ('黨', '党'),
+        ('齋', '斋'),
+        ('齡', '龄'),
+        ('転', '转'),
+        ('術', '术'),
+        ('職', '职'),
     ];
     pairs.iter().copied().collect()
 });
@@ -655,7 +1059,10 @@ fn looks_like_media_path(raw: &str) -> bool {
     }
     if s.len() >= 3 {
         let bytes = s.as_bytes();
-        if bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        if bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
             return true;
         }
     }
@@ -986,8 +1393,14 @@ fn split_bracket_segments(title: &str) -> Vec<String> {
 
 fn has_movie_year_range(text: &str) -> bool {
     if let Some(cap) = RE_MOVIE_YEAR_RANGE.captures(text) {
-        let y1: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let y2: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let y1: i32 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let y2: i32 = cap
+            .get(2)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
         return y1 >= 1900 && y2 > y1;
     }
     false
@@ -1066,8 +1479,14 @@ fn extract_episodes_from_parsed(
             let full = cap.get(0).unwrap();
             let tail = combined[full.end()..].to_ascii_lowercase();
             if !tail.starts_with("bit") && !tail.starts_with(".1") && !tail.starts_with(".0") {
-                let s: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-                let a: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                let s: i32 = cap
+                    .get(1)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                let a: i32 = cap
+                    .get(2)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
                 let b: i32 = cap
                     .get(3)
                     .or_else(|| cap.get(4))
@@ -1085,7 +1504,10 @@ fn extract_episodes_from_parsed(
             let full = cap.get(0).unwrap();
             let tail = combined[full.end()..].to_ascii_lowercase();
             if !tail.starts_with("bit") && !tail.starts_with(".1") && !tail.starts_with(".0") {
-                let a: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                let a: i32 = cap
+                    .get(1)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
                 let b: i32 = cap
                     .get(2)
                     .or_else(|| cap.get(3))
@@ -1104,8 +1526,14 @@ fn extract_episodes_from_parsed(
     }
 
     if let Some(cap) = RE_CJK_EP_RANGE.captures(&combined) {
-        let a: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let b: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let a: i32 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let b: i32 = cap
+            .get(2)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
         add_range(a, b);
     }
     if !is_single_ep_part {
@@ -1115,8 +1543,14 @@ fn extract_episodes_from_parsed(
                 continue;
             }
             for cap in RE_BRACKET_EP_RANGE.captures_iter(text) {
-                let a: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-                let b: i32 = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                let a: i32 = cap
+                    .get(1)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                let b: i32 = cap
+                    .get(2)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
                 if a > 0 && b > a && b - a <= 200 && a < 1900 && b < 1900 {
                     found_bracket_range = Some((a, b));
                     break;
@@ -1139,14 +1573,20 @@ fn extract_episodes_from_parsed(
         }
     }
     if let Some(cap) = RE_CJK_TOTAL_EP.captures(&combined) {
-        let n: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let n: i32 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
         if n > max_ep_hint {
             max_ep_hint = n;
         }
         is_pack = true;
     }
     if let Some(cap) = RE_CJK_UP_TO_EP.captures(&combined) {
-        let n: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let n: i32 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
         if n > max_ep_hint {
             max_ep_hint = n;
         }
@@ -1162,15 +1602,18 @@ fn extract_episodes_from_parsed(
         if ep == 0
             && let Some(cap) = RE_CJK_SINGLE_EP.captures(&combined)
         {
-            ep = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            ep = cap
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
         }
         if ep == 0 {
             for cap in RE_BRACKET_EP.captures_iter(title) {
-                let n: i32 = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-                if n > 0
-                    && n < 1900
-                    && !matches!(n, 264 | 265 | 480 | 720 | 1080 | 2160)
-                {
+                let n: i32 = cap
+                    .get(1)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                if n > 0 && n < 1900 && !matches!(n, 264 | 265 | 480 | 720 | 1080 | 2160) {
                     ep = n;
                     break;
                 }
@@ -1203,7 +1646,9 @@ fn extract_episodes_from_parsed(
     if is_special_zero {
         episodes.push(0);
     }
-    if episodes.is_empty() && !is_special_zero && (season > 0 || RE_COMPLETE_PACK.is_match(&combined))
+    if episodes.is_empty()
+        && !is_special_zero
+        && (season > 0 || RE_COMPLETE_PACK.is_match(&combined))
     {
         is_pack = true;
     }
@@ -1325,7 +1770,11 @@ fn detect_hdr_fallback(lower: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn extract_subtitle_langs(parsed_subs: &[String], has_zh_hint: bool, combined: &str) -> Vec<String> {
+fn extract_subtitle_langs(
+    parsed_subs: &[String],
+    has_zh_hint: bool,
+    combined: &str,
+) -> Vec<String> {
     let mut set = BTreeSet::new();
     if has_zh_hint {
         set.insert("zh".to_owned());
@@ -1599,10 +2048,12 @@ pub fn prepare_media_identity(media: MediaIdentity) -> PreparedMediaIdentity {
     for al in &aliases {
         for (sn, ns) in &combos {
             let key = format!("{}{}", al.norm, ns);
-            season_combos.entry(key).or_insert_with(|| AliasSeasonMatch {
-                raw: al.raw.clone(),
-                season: *sn,
-            });
+            season_combos
+                .entry(key)
+                .or_insert_with(|| AliasSeasonMatch {
+                    raw: al.raw.clone(),
+                    season: *sn,
+                });
         }
     }
     PreparedMediaIdentity {
@@ -1634,8 +2085,18 @@ pub fn match_prepared_identity(
     // 1. Category & non-video / audiobook coarse reject.
     if matches!(
         cat.as_str(),
-        "music" | "audio" | "audiobook" | "ebook" | "book" | "software" | "game" | "ost"
-            | "有声书" | "有声小说" | "电子书" | "音乐"
+        "music"
+            | "audio"
+            | "audiobook"
+            | "ebook"
+            | "book"
+            | "software"
+            | "game"
+            | "ost"
+            | "有声书"
+            | "有声小说"
+            | "电子书"
+            | "音乐"
     ) {
         return IdentityMatch {
             reject_reason: "category_mismatch:non_video".to_owned(),
@@ -1725,7 +2186,11 @@ pub fn match_prepared_identity(
         id_conflict = true;
     }
     if !media.imdb_id.trim().is_empty() && !cand.imdb_id.trim().is_empty() {
-        if media.imdb_id.trim().eq_ignore_ascii_case(cand.imdb_id.trim()) {
+        if media
+            .imdb_id
+            .trim()
+            .eq_ignore_ascii_case(cand.imdb_id.trim())
+        {
             return finalize_unit_match(
                 media,
                 parsed,
@@ -2135,8 +2600,8 @@ pub fn match_candidate_to_pending_units(
         sk_low.as_str(),
         "cloud_share" | "115_share" | "tg" | "pansou" | "dian115"
     );
-    let is_multi_file_offline = sk_low == "ed2k"
-        && (cand.download_url.contains('\n') || cand.ed2k.contains('\n'));
+    let is_multi_file_offline =
+        sk_low == "ed2k" && (cand.download_url.contains('\n') || cand.ed2k.contains('\n'));
     let is_multi_file_pack = is_cloud_share || is_multi_file_offline;
 
     // Align unmarked later-season single episodes by year before episode-list matching
@@ -2220,7 +2685,11 @@ pub fn match_candidate_to_pending_units(
             if ws == 0 && !is_multi_file_pack {
                 continue;
             }
-            if parsed.year > 0 && target_year > 0 && parsed.year < target_year - 1 && !is_multi_file_offline {
+            if parsed.year > 0
+                && target_year > 0
+                && parsed.year < target_year - 1
+                && !is_multi_file_offline
+            {
                 continue;
             }
             if ws > 1 && !is_multi_file_pack {
@@ -2356,18 +2825,30 @@ mod tests {
             title: "三体.S01E01.2160p.WEB-DL.mkv".into(),
             ..Default::default()
         };
-        assert!(match_candidate_identity(&santi, &santi_weekly, &parse_candidate(&santi_weekly)).matched);
+        assert!(
+            match_candidate_identity(&santi, &santi_weekly, &parse_candidate(&santi_weekly))
+                .matched
+        );
         // Markerless undated TV release MUST still be rejected
         let santi_markerless = CandidateIdentityInput {
             title: "三体.2160p.WEB-DL.mkv".into(),
             ..Default::default()
         };
-        assert!(!match_candidate_identity(&santi, &santi_markerless, &parse_candidate(&santi_markerless)).matched);
+        assert!(
+            !match_candidate_identity(
+                &santi,
+                &santi_markerless,
+                &parse_candidate(&santi_markerless)
+            )
+            .matched
+        );
         let santi_embed = CandidateIdentityInput {
             title: "三体前传.2023.S01E01.2160p.WEB-DL.mkv".into(),
             ..Default::default()
         };
-        assert!(!match_candidate_identity(&santi, &santi_embed, &parse_candidate(&santi_embed)).matched);
+        assert!(
+            !match_candidate_identity(&santi, &santi_embed, &parse_candidate(&santi_embed)).matched
+        );
         let santi_ok = CandidateIdentityInput {
             title: "三体.2023.S01E01.2160p.WEB-DL.mkv".into(),
             ..Default::default()
@@ -2387,12 +2868,17 @@ mod tests {
             title: "Silo.S02E03.2160p.ATVP.WEB-DL.DDP5.1.H.265-GRP".into(),
             ..Default::default()
         };
-        assert!(match_candidate_identity(&silo, &silo_weekly, &parse_candidate(&silo_weekly)).matched);
+        assert!(
+            match_candidate_identity(&silo, &silo_weekly, &parse_candidate(&silo_weekly)).matched
+        );
         let silo_markerless = CandidateIdentityInput {
             title: "Silo.2160p.ATVP.WEB-DL.H.265-GRP".into(),
             ..Default::default()
         };
-        assert!(!match_candidate_identity(&silo, &silo_markerless, &parse_candidate(&silo_markerless)).matched);
+        assert!(
+            !match_candidate_identity(&silo, &silo_markerless, &parse_candidate(&silo_markerless))
+                .matched
+        );
     }
 
     #[test]
@@ -2460,10 +2946,20 @@ mod tests {
         let id_s01 = match_candidate_identity(&anime, &cand_s01, &parsed_s01);
         assert!(id_s01.matched);
         let matched_s01 = match_candidate_to_pending_units(
-            now, "tv", 2023, &cand_s01, &parsed_s01, &id_s01, &seasons, &pending,
+            now,
+            "tv",
+            2023,
+            &cand_s01,
+            &parsed_s01,
+            &id_s01,
+            &seasons,
+            &pending,
         );
         assert_eq!(matched_s01.len(), 1);
-        assert_eq!((matched_s01[0].season_number, matched_s01[0].episode_number), (2, 1));
+        assert_eq!(
+            (matched_s01[0].season_number, matched_s01[0].episode_number),
+            (2, 1)
+        );
 
         // Anime dash `[Sub] Frieren - 29` (parsed season = 1, season_explicit = false) also maps to S02E01
         let cand_dash = CandidateIdentityInput {
@@ -2475,10 +2971,23 @@ mod tests {
         let id_dash = match_candidate_identity(&anime, &cand_dash, &parsed_dash);
         assert!(id_dash.matched);
         let matched_dash = match_candidate_to_pending_units(
-            now, "tv", 2023, &cand_dash, &parsed_dash, &id_dash, &seasons, &pending,
+            now,
+            "tv",
+            2023,
+            &cand_dash,
+            &parsed_dash,
+            &id_dash,
+            &seasons,
+            &pending,
         );
         assert_eq!(matched_dash.len(), 1);
-        assert_eq!((matched_dash[0].season_number, matched_dash[0].episode_number), (2, 1));
+        assert_eq!(
+            (
+                matched_dash[0].season_number,
+                matched_dash[0].episode_number
+            ),
+            (2, 1)
+        );
     }
 
     #[test]
@@ -2497,7 +3006,9 @@ mod tests {
             title: "Dune.1984.2160p.BluRay.REMUX.HEVC-GRP".into(),
             ..Default::default()
         };
-        assert!(!match_candidate_identity(&dune_2021, &dune_1984, &parse_candidate(&dune_1984)).matched);
+        assert!(
+            !match_candidate_identity(&dune_2021, &dune_1984, &parse_candidate(&dune_1984)).matched
+        );
 
         // Twin movie: same title + same year requires external ID
         let odyssey = MediaIdentity {
@@ -2549,7 +3060,8 @@ mod tests {
             subtitle: "雪中悍刀行 全38集 | 类型:剧情/武侠/古装 主演:张若昀/李庚希".into(),
             ..Default::default()
         };
-        let m_live = match_candidate_identity(&anime, &live_undated, &parse_candidate(&live_undated));
+        let m_live =
+            match_candidate_identity(&anime, &live_undated, &parse_candidate(&live_undated));
         assert!(!m_live.matched);
         assert_eq!(m_live.reject_reason, "live_action_signal_on_animation");
 
@@ -2644,10 +3156,20 @@ mod tests {
         assert_eq!(parsed_range.episodes, vec![1, 2, 3]);
         let id_range = match_candidate_identity(&media, &range_cand, &parsed_range);
         let matched_range = match_candidate_to_pending_units(
-            now, "tv", 2022, &range_cand, &parsed_range, &id_range, &[], &pending,
+            now,
+            "tv",
+            2022,
+            &range_cand,
+            &parsed_range,
+            &id_range,
+            &[],
+            &pending,
         );
         assert_eq!(
-            matched_range.iter().map(|w| w.episode_number).collect::<Vec<_>>(),
+            matched_range
+                .iter()
+                .map(|w| w.episode_number)
+                .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
 
@@ -2661,10 +3183,20 @@ mod tests {
         assert!(parsed_pack.is_season_pack);
         let id_pack = match_candidate_identity(&media, &pack_cand, &parsed_pack);
         let matched_pack = match_candidate_to_pending_units(
-            now, "tv", 2022, &pack_cand, &parsed_pack, &id_pack, &[], &pending,
+            now,
+            "tv",
+            2022,
+            &pack_cand,
+            &parsed_pack,
+            &id_pack,
+            &[],
+            &pending,
         );
         assert_eq!(
-            matched_pack.iter().map(|w| w.episode_number).collect::<Vec<_>>(),
+            matched_pack
+                .iter()
+                .map(|w| w.episode_number)
+                .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
     }
@@ -2674,7 +3206,8 @@ mod tests {
         // CJK "全24集" + "第三季"
         let cjk_pack = CandidateIdentityInput {
             source_kind: "cloud_share".into(),
-            title: "无职转生：到了异世界就拿出真本事 第三季 (2026) 1080P 全24集 内封简繁字幕".into(),
+            title: "无职转生：到了异世界就拿出真本事 第三季 (2026) 1080P 全24集 内封简繁字幕"
+                .into(),
             ..Default::default()
         };
         let p_cjk = parse_candidate(&cjk_pack);
@@ -2713,7 +3246,11 @@ mod tests {
             title: "大侦探.S09E01.加更版.2160p.WEB-DL.mkv".into(),
             ..Default::default()
         };
-        let m_extra = match_candidate_identity(&variety, &standalone_extra, &parse_candidate(&standalone_extra));
+        let m_extra = match_candidate_identity(
+            &variety,
+            &standalone_extra,
+            &parse_candidate(&standalone_extra),
+        );
         assert!(!m_extra.matched);
         assert!(m_extra.reject_reason.starts_with("variety_extra_variant:"));
 
@@ -2727,7 +3264,11 @@ mod tests {
             &main_with_bonus_note,
             &parse_candidate(&main_with_bonus_note),
         );
-        assert!(m_main.matched, "expected main episode with bonus note to pass: {:?}", m_main);
+        assert!(
+            m_main.matched,
+            "expected main episode with bonus note to pass: {:?}",
+            m_main
+        );
     }
 
     #[test]

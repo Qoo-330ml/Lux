@@ -8,8 +8,39 @@ type ConflictInfo = {
   plugin_id?: string;
   existing_version?: string;
   incoming_version?: string;
+  existing_source?: string;
   targetPluginId?: string;
 };
+
+type HexJsonResponseMeta = {
+  error?: string;
+  message?: string;
+  conflict?: boolean | ConflictInfo;
+  plugin_id?: string;
+  existing_version?: string;
+  incoming_version?: string;
+  existing_source?: string;
+};
+
+function extractConflictInfo(
+  data: HexJsonResponseMeta,
+  targetPluginId?: string,
+): ConflictInfo | null {
+  if (!data.conflict) return null;
+  if (typeof data.conflict === "object") {
+    return {
+      ...data.conflict,
+      targetPluginId: targetPluginId || data.conflict.targetPluginId || data.conflict.plugin_id,
+    };
+  }
+  return {
+    plugin_id: data.plugin_id,
+    existing_version: data.existing_version,
+    incoming_version: data.incoming_version,
+    existing_source: data.existing_source,
+    targetPluginId: targetPluginId || data.plugin_id,
+  };
+}
 
 type InspectResult = {
   kind: "manifest" | "registry" | "artifact";
@@ -38,7 +69,7 @@ type InspectResult = {
   };
 };
 
-async function hexJsonFetch<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T & { error?: string; message?: string; conflict?: ConflictInfo } }> {
+async function hexJsonFetch<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T & HexJsonResponseMeta }> {
   const method = (init?.method ?? "GET").toUpperCase();
   const headers = new Headers(init?.headers);
   if (method !== "GET" && method !== "HEAD") {
@@ -50,11 +81,7 @@ async function hexJsonFetch<T>(url: string, init?: RequestInit): Promise<{ ok: b
     ...init,
     headers,
   });
-  const data = (await res.json().catch(() => ({}))) as T & {
-    error?: string;
-    message?: string;
-    conflict?: ConflictInfo;
-  };
+  const data = (await res.json().catch(() => ({}))) as T & HexJsonResponseMeta;
   return { ok: res.ok, status: res.status, data };
 }
 
@@ -141,6 +168,7 @@ export function HexPackageInstallDialog({
     if (!remoteUrl.trim()) return;
     setSubmitting(true);
     setError("");
+    if (!allowOverwrite) setUrlConflict(null);
     try {
       const res = await hexJsonFetch<Record<string, unknown>>(
         "/api/hex/plugins/packages/install/url",
@@ -158,8 +186,11 @@ export function HexPackageInstallDialog({
         },
       );
       if (res.status === 409 && res.data.conflict) {
-        setUrlConflict({ ...res.data.conflict, targetPluginId });
-        return;
+        const conflict = extractConflictInfo(res.data, targetPluginId);
+        if (conflict) {
+          setUrlConflict(conflict);
+          return;
+        }
       }
       if (!res.ok) {
         setError(res.data.error || res.data.message || `安装失败 (HTTP ${res.status})`);
@@ -178,6 +209,7 @@ export function HexPackageInstallDialog({
     if (!uploadFile) return;
     setSubmitting(true);
     setError("");
+    if (!allowOverwrite) setUploadConflict(null);
     try {
       const form = new FormData();
       form.append("file", uploadFile);
@@ -191,8 +223,11 @@ export function HexPackageInstallDialog({
         },
       );
       if (res.status === 409 && res.data.conflict) {
-        setUploadConflict(res.data.conflict);
-        return;
+        const conflict = extractConflictInfo(res.data);
+        if (conflict) {
+          setUploadConflict(conflict);
+          return;
+        }
       }
       if (!res.ok) {
         setError(res.data.error || res.data.message || `上传安装失败 (HTTP ${res.status})`);
@@ -273,7 +308,10 @@ export function HexPackageInstallDialog({
             className="lux-admin-plugin-dialog-form"
             onSubmit={(event) => {
               event.preventDefault();
-              void handleInstallUrl(urlConflict?.targetPluginId || "", Boolean(urlConflict || inspectResult?.existing));
+              void handleInstallUrl(
+                urlConflict?.targetPluginId || urlConflict?.plugin_id || "",
+                Boolean(urlConflict || inspectResult?.existing),
+              );
             }}
           >
             <div className="lux-admin-plugin-store-source-field">
@@ -373,7 +411,7 @@ export function HexPackageInstallDialog({
 
             {urlConflict ? (
               <p className="lux-error-copy" role="alert">
-                插件「{urlConflict.plugin_id}」已存在（当前 {urlConflict.existing_version || "未知"} → 新版 {urlConflict.incoming_version || "未知"}），点击下方按钮可确认覆盖安装。
+                插件「{urlConflict.plugin_id || urlConflict.targetPluginId || "未知插件"}」已存在（当前 {urlConflict.existing_version || "未知"} → 新版 {urlConflict.incoming_version || "未知"}），点击下方按钮可确认覆盖安装。
               </p>
             ) : null}
 
@@ -381,7 +419,7 @@ export function HexPackageInstallDialog({
 
             <div className="lux-admin-plugin-dialog-actions">
               <LuxButton tone="secondary" type="button" onClick={resetAndClose}>取消</LuxButton>
-              {inspectResult?.kind !== "registry" ? (
+              {inspectResult?.kind !== "registry" || urlConflict ? (
                 <LuxButton
                   tone="primary"
                   type="submit"
@@ -430,7 +468,7 @@ export function HexPackageInstallDialog({
 
             {uploadConflict ? (
               <p className="lux-error-copy" role="alert">
-                插件「{uploadConflict.plugin_id}」已存在（当前 {uploadConflict.existing_version || "未知"} → 新版 {uploadConflict.incoming_version || "未知"}），点击下方按钮可确认覆盖安装。
+                插件「{uploadConflict.plugin_id || "未知插件"}」已存在（当前 {uploadConflict.existing_version || "未知"} → 新版 {uploadConflict.incoming_version || "未知"}），点击下方按钮可确认覆盖安装。
               </p>
             ) : null}
 

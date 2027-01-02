@@ -18,17 +18,139 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
   const [status, setStatus] = useState<ScanStatus>("loading")
   const [qrcodeUrl, setQrcodeUrl] = useState("")
   const [errorMsg, setErrorMsg] = useState("")
-  const scanRef = useRef(false)
+  const runIdRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
+  const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sleepResolveRef = useRef<(() => void) | null>(null)
   const sessionRef = useRef<{ uid: string; codeVerifier: string }>({ uid: "", codeVerifier: "" })
+  const onCloseRef = useRef(onClose)
+  const onTokenReadyRef = useRef(onTokenReady)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+    onTokenReadyRef.current = onTokenReady
+  }, [onClose, onTokenReady])
+
+  const clearSleep = useCallback(() => {
+    if (sleepTimerRef.current !== null) {
+      clearTimeout(sleepTimerRef.current)
+      sleepTimerRef.current = null
+    }
+    if (sleepResolveRef.current) {
+      const resolve = sleepResolveRef.current
+      sleepResolveRef.current = null
+      resolve()
+    }
+  }, [])
 
   const stopScan = useCallback(() => {
-    scanRef.current = false
+    runIdRef.current += 1
+    clearSleep()
     if (abortRef.current) {
       abortRef.current.abort()
       abortRef.current = null
     }
-  }, [])
+  }, [clearSleep])
+
+  const waitPollInterval = useCallback((ms: number) => {
+    clearSleep()
+    return new Promise<void>(resolve => {
+      sleepResolveRef.current = resolve
+      sleepTimerRef.current = setTimeout(() => {
+        sleepTimerRef.current = null
+        sleepResolveRef.current = null
+        resolve()
+      }, ms)
+    })
+  }, [clearSleep])
+
+  const pollStatus = useCallback(async (runId: number) => {
+    while (runIdRef.current === runId) {
+      try {
+        const ac = new AbortController()
+        abortRef.current = ac
+
+        const { uid } = sessionRef.current
+        const res = await apiFetch(
+          `/api/plugins/115/auth/open_qrcode/status?session_id=${encodeURIComponent(uid)}`,
+          { signal: ac.signal }
+        )
+        if (runIdRef.current !== runId || ac.signal.aborted) return
+        if (!res.ok) throw new Error("请求状态失败")
+        const json = await res.json()
+        if (runIdRef.current !== runId || ac.signal.aborted) return
+
+        if (json.status === "completed") {
+          setStatus("success")
+          const { access_token, refresh_token, expires_in } = (json.result || {}) as Record<string, unknown>
+          if (!access_token || !refresh_token) {
+            setStatus("error")
+            setErrorMsg("登录结果中无 Token 数据")
+            return
+          }
+          onTokenReadyRef.current(String(access_token), String(refresh_token), Number(expires_in || 0))
+          onCloseRef.current()
+          return
+        } else if (json.status === "pending" || json.status === "scanned") {
+          setStatus("waiting")
+        } else {
+          setStatus("error")
+          setErrorMsg(json.message || json.error || "出错了")
+          return
+        }
+      } catch (e: unknown) {
+        if (runIdRef.current !== runId || (e instanceof DOMException && e.name === "AbortError")) return
+        setStatus("error")
+        setErrorMsg(e instanceof Error ? e.message : "轮询认证状态失败")
+        return
+      }
+
+      await waitPollInterval(2000)
+    }
+  }, [waitPollInterval])
+
+  const startScan = useCallback(async (runId: number) => {
+    if (runIdRef.current !== runId) return
+
+    try {
+      const ac = new AbortController()
+      abortRef.current = ac
+
+      const res = await apiFetch("/api/plugins/115/auth/open_qrcode/start", {
+        method: "POST",
+        body: JSON.stringify({ params: {} }),
+        signal: ac.signal,
+      })
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+      if (!res.ok) throw new Error("获取 115 开放平台二维码 token 失败")
+      const json = await res.json()
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+
+      const { uid, qrcode, code_verifier } = (json.result || {}) as Record<string, string>
+      sessionRef.current = { uid: uid || json.session_id || "", codeVerifier: code_verifier || "" }
+      const qrPayload = qrcode || json.qrcode_url || ""
+
+      let imgSrc = ""
+      if (qrPayload) {
+        if (qrPayload.startsWith("data:")) {
+          imgSrc = qrPayload
+        } else {
+          const { default: QRCode } = await import("qrcode")
+          if (runIdRef.current !== runId || ac.signal.aborted) return
+          imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
+        }
+      }
+      if (runIdRef.current !== runId || ac.signal.aborted) return
+      setQrcodeUrl(imgSrc)
+      setStatus("waiting")
+
+      void pollStatus(runId)
+    } catch (e: unknown) {
+      if (runIdRef.current !== runId || (e instanceof DOMException && e.name === "AbortError")) return
+      setStatus("error")
+      setErrorMsg(e instanceof Error ? e.message : "获取二维码失败")
+    }
+  }, [pollStatus])
 
   useEffect(() => {
     if (!open) {
@@ -42,103 +164,23 @@ export default function Open115Modal({ open, onClose, onTokenReady }: Open115Mod
       return
     }
 
-    scanRef.current = true
-    startScan()
+    stopScan()
+    const runId = ++runIdRef.current
+    void startScan(runId)
 
     return () => {
       stopScan()
     }
-  }, [open])
-
-  async function startScan() {
-    if (!scanRef.current) return
-
-    try {
-      const ac = new AbortController()
-      abortRef.current = ac
-
-      const res = await apiFetch("/api/plugins/115/auth/open_qrcode/start", {
-        method: "POST",
-        body: JSON.stringify({ params: {} }),
-        signal: ac.signal,
-      })
-      if (!res.ok) throw new Error("获取 115 开放平台二维码 token 失败")
-      const json = await res.json()
-
-      const { uid, qrcode, code_verifier } = (json.result || {}) as Record<string, string>
-      sessionRef.current = { uid: uid || json.session_id || "", codeVerifier: code_verifier || "" }
-      const qrPayload = qrcode || json.qrcode_url || ""
-
-      let imgSrc = ""
-      if (qrPayload) {
-        if (qrPayload.startsWith("data:")) {
-          imgSrc = qrPayload
-        } else {
-          const { default: QRCode } = await import("qrcode")
-          imgSrc = await QRCode.toDataURL(qrPayload, { width: 300, margin: 2 })
-        }
-      }
-      setQrcodeUrl(imgSrc)
-      setStatus("waiting")
-
-      pollStatus()
-    } catch (e: unknown) {
-      if (e instanceof DOMException && e.name === "AbortError") return
-      setStatus("error")
-      setErrorMsg(e instanceof Error ? e.message : "获取二维码失败")
-    }
-  }
-
-  async function pollStatus() {
-    while (scanRef.current) {
-      try {
-        const ac = new AbortController()
-        abortRef.current = ac
-
-        const { uid } = sessionRef.current
-        const res = await apiFetch(
-          `/api/plugins/115/auth/open_qrcode/status?session_id=${encodeURIComponent(uid)}`,
-          { signal: ac.signal }
-        )
-        if (!res.ok) throw new Error("请求状态失败")
-        const json = await res.json()
-
-        if (json.status === "completed") {
-          setStatus("success")
-          const { access_token, refresh_token, expires_in } = (json.result || {}) as Record<string, unknown>
-          if (!access_token || !refresh_token) {
-            setStatus("error")
-            setErrorMsg("登录结果中无 Token 数据")
-            return
-          }
-          onTokenReady(String(access_token), String(refresh_token), Number(expires_in || 0))
-          onClose()
-          return
-        } else if (json.status === "pending" || json.status === "scanned") {
-          setStatus("waiting")
-        } else {
-          setStatus("error")
-          setErrorMsg(json.message || json.error || "出错了")
-          return
-        }
-      } catch (e: unknown) {
-        if (e instanceof DOMException && e.name === "AbortError") return
-        setStatus("error")
-        setErrorMsg(e instanceof Error ? e.message : "轮询认证状态失败")
-        return
-      }
-
-      await new Promise(r => setTimeout(r, 2000))
-    }
-  }
+  }, [open, startScan, stopScan])
 
   function handleRetry() {
+    stopScan()
     setStatus("loading")
     setQrcodeUrl("")
     setErrorMsg("")
     sessionRef.current = { uid: "", codeVerifier: "" }
-    scanRef.current = true
-    startScan()
+    const runId = ++runIdRef.current
+    void startScan(runId)
   }
 
   if (!open) return null

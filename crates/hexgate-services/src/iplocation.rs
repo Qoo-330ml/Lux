@@ -10,7 +10,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::config::IpLocationConfig;
 use hexgate_core::{HexError, Result};
-use hexgate_db::{parse_compat_timestamp, Store};
+use hexgate_db::{Store, parse_compat_timestamp};
 use md5::{Digest as _, Md5};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
@@ -161,18 +161,11 @@ impl IpLocationService {
     }
 
     pub fn config(&self) -> IpLocationConfig {
-        self.config
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.config.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Configure an explicit shared cloud IP cache URL (`HEXGATE_CLOUD_URL` override).
-    pub fn with_cloud_url(
-        self,
-        cloud_url: impl Into<String>,
-        api_key: Option<String>,
-    ) -> Self {
+    pub fn with_cloud_url(self, cloud_url: impl Into<String>, api_key: Option<String>) -> Self {
         let url = cloud_url.into().trim().trim_end_matches('/').to_owned();
         if let Ok(mut g) = self.cloud_url_override.write() {
             *g = (!url.is_empty()).then_some(url);
@@ -225,9 +218,7 @@ impl IpLocationService {
             .read()
             .ok()
             .and_then(|g| g.clone())
-            .or_else(|| {
-                extract_config_str(cfg, &["cloud_api_key", "hexgate_cloud_api_key"])
-            })
+            .or_else(|| extract_config_str(cfg, &["cloud_api_key", "hexgate_cloud_api_key"]))
             .or_else(|| {
                 std::env::var("HEXGATE_CLOUD_API_KEY")
                     .ok()
@@ -469,8 +460,7 @@ impl IpLocationService {
     ) {
         let now_iso = now_utc.to_rfc3339();
         let uploaded_at: Option<String> = uploaded.then(|| now_iso.clone());
-        let exp_iso =
-            (now_utc + ChronoDuration::days(self.db_cache_ttl_days(cfg))).to_rfc3339();
+        let exp_iso = (now_utc + ChronoDuration::days(self.db_cache_ttl_days(cfg))).to_rfc3339();
         let _ = sqlx::query(
             r#"INSERT INTO ip_location_cache
                (ip, provider, location, district, street, isp, latitude, longitude,
@@ -544,12 +534,14 @@ impl IpLocationService {
         let district = json_val_str(data.get("district"));
         let street = json_val_str(data.get("street"));
         let isp = json_val_str(data.get("isp"));
-        let latitude = data
-            .get("latitude")
-            .and_then(|v| v.as_f64().or_else(|| parse_optional_f64(&json_val_str(Some(v)))));
-        let longitude = data
-            .get("longitude")
-            .and_then(|v| v.as_f64().or_else(|| parse_optional_f64(&json_val_str(Some(v)))));
+        let latitude = data.get("latitude").and_then(|v| {
+            v.as_f64()
+                .or_else(|| parse_optional_f64(&json_val_str(Some(v))))
+        });
+        let longitude = data.get("longitude").and_then(|v| {
+            v.as_f64()
+                .or_else(|| parse_optional_f64(&json_val_str(Some(v))))
+        });
         let resolved_ip = json_val_str(data.get("ip"));
         let formatted = format_go_location(&location, &district, &street, &isp);
         Ok(IpLocationInfo {
@@ -655,7 +647,9 @@ impl IpLocationService {
                     }
                 }
                 Err(e) => {
-                    last_err = Some(HexError::Network(format!("ip location request failed: {e}")));
+                    last_err = Some(HexError::Network(format!(
+                        "ip location request failed: {e}"
+                    )));
                     if attempt >= DEFAULT_TRANSIENT_RETRIES {
                         break;
                     }
@@ -674,11 +668,7 @@ impl IpLocationService {
     }
 
     /// Query Go-compatible `iphiofd` (`toola.hiofd.com`) endpoint with dynamic MD5 security fields.
-    pub async fn fetch_iphiofd(
-        &self,
-        cfg: &IpLocationConfig,
-        ip: &str,
-    ) -> Result<IpLocationInfo> {
+    pub async fn fetch_iphiofd(&self, cfg: &IpLocationConfig, ip: &str) -> Result<IpLocationInfo> {
         let api_base = if cfg.iphiofd_url.trim().is_empty() {
             DEFAULT_HIOFD_API_URL.to_owned()
         } else {
@@ -1155,7 +1145,10 @@ mod tests {
         let (loc, isp) = parse_ip138_html(html);
         assert_eq!(loc, "中国 广东 深圳");
         assert_eq!(isp, "中国电信");
-        assert_eq!(format_go_location(&loc, "", "", &isp), "中国广东深圳 | 中国电信");
+        assert_eq!(
+            format_go_location(&loc, "", "", &isp),
+            "中国广东深圳 | 中国电信"
+        );
     }
 
     #[tokio::test]

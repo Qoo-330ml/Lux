@@ -157,7 +157,7 @@ impl WebPlaybackSessionService {
         expires_at: i64,
         legacy_ticket: bool,
         client_ip: Option<IpAddr>,
-    ) -> Result<(), WebPlaybackSessionError> {
+    ) -> Result<PlaybackResourceUserState, WebPlaybackSessionError> {
         let now = unix_timestamp();
         if legacy_ticket {
             self.database
@@ -188,8 +188,23 @@ impl WebPlaybackSessionService {
         if ticket.created_at > now {
             return Err(WebPlaybackSessionError::NotFound);
         }
+        let Some(user) = self.database.find_user_by_id(user_id).await? else {
+            return Err(WebPlaybackSessionError::NotFound);
+        };
+        if user.is_disabled || user.deleted_at.is_some() {
+            return Err(WebPlaybackSessionError::NotFound);
+        }
         self.enforce_emby_direct_ticket_access_rules(&ticket, client_ip)
-            .await
+            .await?;
+        let is_remote = crate::network::RemoteAccessPolicy.is_remote_address(client_ip);
+        if is_remote && !user.can_remote_access {
+            return Err(WebPlaybackSessionError::PlaybackPolicyDenied);
+        }
+        Ok(PlaybackResourceUserState {
+            is_disabled: user.is_disabled,
+            is_admin: user.is_admin,
+            can_remote_access: user.can_remote_access,
+        })
     }
 
     async fn enforce_emby_direct_ticket_access_rules(

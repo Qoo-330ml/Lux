@@ -179,26 +179,28 @@ impl TaskRuntimeRegistry {
         let task_id = task_id.into();
         let now = Utc::now().to_rfc3339();
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(task_id.clone()).or_insert_with(|| TaskRuntimeEntry {
-            snapshot: TaskRuntimeSnapshot {
-                task_id,
-                kind,
-                task_name: task_name.into(),
-                task_index,
-                status: TaskStatus::Idle,
-                processed: 0,
-                total: 0,
-                bytes_done: 0,
-                bytes_total: 0,
-                current_item: String::new(),
-                message: String::new(),
-                started_at: None,
-                finished_at: None,
-                updated_at: now,
-                error: None,
-            },
-            trigger: None,
-        });
+        let entry = guard
+            .entry(task_id.clone())
+            .or_insert_with(|| TaskRuntimeEntry {
+                snapshot: TaskRuntimeSnapshot {
+                    task_id,
+                    kind,
+                    task_name: task_name.into(),
+                    task_index,
+                    status: TaskStatus::Idle,
+                    processed: 0,
+                    total: 0,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    current_item: String::new(),
+                    message: String::new(),
+                    started_at: None,
+                    finished_at: None,
+                    updated_at: now,
+                    error: None,
+                },
+                trigger: None,
+            });
         entry.snapshot.clone()
     }
 
@@ -405,7 +407,12 @@ impl TaskHandle {
         });
     }
 
-    pub fn advance(&self, processed_delta: usize, bytes_delta: u64, current_item: impl Into<String>) {
+    pub fn advance(
+        &self,
+        processed_delta: usize,
+        bytes_delta: u64,
+        current_item: impl Into<String>,
+    ) {
         let item = current_item.into();
         self.registry.update(&self.task_id, |s| {
             s.processed = s.processed.saturating_add(processed_delta);
@@ -488,9 +495,10 @@ mod tests {
         assert!(!reg.is_kind_running(TaskKind::Strm));
 
         // Duplicate concurrent start must be rejected
-        assert!(reg
-            .start("upload:0", TaskKind::Upload, "inbox", Some(0))
-            .is_err());
+        assert!(
+            reg.start("upload:0", TaskKind::Upload, "inbox", Some(0))
+                .is_err()
+        );
 
         handle.set_total(4, 4000);
         handle.advance(1, 1000, "movie1.mkv");

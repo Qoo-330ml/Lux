@@ -680,6 +680,7 @@ pub(super) async fn request_access_ip(
     };
     let peer = peer_value
         .parse::<std::net::IpAddr>()
+        .map(crate::network::normalize_mapped_ipv4)
         .map_err(|_| AccessIpResolutionError::InvalidPeerAddress)?;
     let forwarded_for_values = headers
         .get_all("x-forwarded-for")

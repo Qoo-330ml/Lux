@@ -60,8 +60,22 @@ pub(crate) fn random_uuid_v4() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -377,9 +391,7 @@ pub(crate) fn save_json_state<T: Serialize>(path: &Path, val: &T) {
 /// Unwrap Go `vfsplugin.AuthStartRequest` (`{ "params": { ... } }`) if present,
 /// falling back to the top-level JSON object for flat callers.
 pub(crate) fn unwrap_auth_params(raw: &Value) -> &Value {
-    raw.get("params")
-        .filter(|v| v.is_object())
-        .unwrap_or(raw)
+    raw.get("params").filter(|v| v.is_object()).unwrap_or(raw)
 }
 
 pub(crate) fn json_param_str(v: &Value, key: &str) -> String {
@@ -534,11 +546,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> TtlMap<K, V> {
         let now = Instant::now();
         let guard = self.inner.read().ok()?;
         let (val, exp) = guard.get(key)?;
-        if now <= *exp {
-            Some(val.clone())
-        } else {
-            None
-        }
+        if now <= *exp { Some(val.clone()) } else { None }
     }
 
     pub(crate) fn insert(&self, key: K, val: V, ttl: Duration) {
@@ -724,12 +732,7 @@ pub(crate) mod mock_http {
                 loop {
                     let mut size_line = String::new();
                     reader.read_line(&mut size_line).await?;
-                    let hex_len = size_line
-                        .trim()
-                        .split(';')
-                        .next()
-                        .unwrap_or("0")
-                        .trim();
+                    let hex_len = size_line.trim().split(';').next().unwrap_or("0").trim();
                     let chunk_len = usize::from_str_radix(hex_len, 16).unwrap_or(0);
                     if chunk_len == 0 {
                         let mut crlf = String::new();
@@ -818,13 +821,9 @@ mod state_migration_tests {
     #[test]
     fn loads_sha256_first_and_migrates_legacy_sha1_state_files() {
         let tmp = tempfile::tempdir().unwrap();
-        let paths = resolve_driver_state_paths(
-            None,
-            Some(tmp.path().to_path_buf()),
-            "alipan",
-            "inst-1",
-        )
-        .unwrap();
+        let paths =
+            resolve_driver_state_paths(None, Some(tmp.path().to_path_buf()), "alipan", "inst-1")
+                .unwrap();
         let legacy_path = paths.legacy.as_ref().unwrap();
         assert_ne!(&paths.primary, legacy_path);
 
@@ -854,7 +853,7 @@ mod state_migration_tests {
 
     #[tokio::test]
     async fn build_http_client_with_proxy_routes_requests_through_proxy_and_ignores_empty_or_invalid()
-    {
+     {
         let proxy_server = mock_http::MockServer::start(|_req| {
             mock_http::MockResponse::text(200, "text/plain", b"proxied-ok".to_vec())
         })
@@ -876,7 +875,11 @@ mod state_migration_tests {
         assert_eq!(resp.text().await.unwrap(), "proxied-ok");
         let reqs = proxy_server.requests();
         assert_eq!(reqs.len(), 1);
-        assert!(reqs[0].path.contains("storage-proxy-target.invalid/test-path"));
+        assert!(
+            reqs[0]
+                .path
+                .contains("storage-proxy-target.invalid/test-path")
+        );
 
         // Empty and invalid proxy strings degrade safely without panicking
         let _empty = build_http_client_with_proxy(

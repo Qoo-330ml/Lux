@@ -131,13 +131,14 @@ test("normalizeAccountList maps dian115 entitlements cards with unlock & big pac
 test("buildEditDraft preserves legacyUsername when schema omits top-level username field", () => {
   const dian115Plugin: PluginDescriptor = {
     id: "dian115",
-    category: "source",
+    running: true,
     manifest: {
       id: "dian115",
       category: "source",
       display_name: "颠影（MADREEL）115 影视库",
       version: "0.3.0",
       api_version: "vfs.v1",
+      capabilities: [],
       config_schema: {
         fields: [{ key: "base_url", label: "站点地址", type: "url", default: "https://m.dian115.com" }],
       },

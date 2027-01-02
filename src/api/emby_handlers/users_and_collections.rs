@@ -1232,7 +1232,28 @@ pub(in super::super) async fn emby_update_user_password(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let users = state.user_store();
-    if let Some(current_password) = request.current_pw.as_deref() {
+    let require_current_password = !acting_principal.can_manage_server()
+        && acting_principal.user().is_none_or(|user| user.has_password);
+    if require_current_password {
+        let Some(acting_user) = acting_principal.user() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let Some(current_password) = request
+            .current_pw
+            .as_deref()
+            .filter(|password| !password.is_empty())
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        match users
+            .authenticate(&acting_user.username_normalized, current_password)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else if let Some(current_password) = request.current_pw.as_deref() {
         let Some(acting_user) = acting_principal.user() else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -1434,9 +1455,14 @@ pub(in super::super) async fn emby_update_user_avatar(
 pub(in super::super) async fn emby_user_avatar_at_index(
     headers: HeaderMap,
     Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
-    Query(_query): Query<EmbyUserImageQuery>,
+    Query(query): Query<EmbyUserImageQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
+    if let Err(status) =
+        require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await
+    {
+        return status.into_response();
+    }
     emby_user_avatar_response(
         &headers,
         &image_type,
@@ -1451,9 +1477,14 @@ pub(in super::super) async fn emby_user_avatar_at_index(
 pub(in super::super) async fn emby_user_avatar_at_index_head(
     headers: HeaderMap,
     Path((user_id, image_type, image_index)): Path<(String, String, i32)>,
-    Query(_query): Query<EmbyUserImageQuery>,
+    Query(query): Query<EmbyUserImageQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
+    if let Err(status) =
+        require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await
+    {
+        return status.into_response();
+    }
     emby_user_avatar_response(
         &headers,
         &image_type,

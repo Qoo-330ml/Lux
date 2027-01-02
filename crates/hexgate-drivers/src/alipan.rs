@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -112,15 +112,27 @@ impl AlipanConfig {
         };
         let drive_type = {
             let dt = json_param_str(&extra, "drive_type");
-            if dt.is_empty() { "resource".to_owned() } else { dt }
+            if dt.is_empty() {
+                "resource".to_owned()
+            } else {
+                dt
+            }
         };
         let alipan_type = {
             let at = json_param_str(&extra, "alipan_type");
-            if at.is_empty() { "default".to_owned() } else { at }
+            if at.is_empty() {
+                "default".to_owned()
+            } else {
+                at
+            }
         };
         let remove_way = {
             let rw = json_param_str(&extra, "remove_way");
-            if rw.is_empty() { "trash".to_owned() } else { rw }
+            if rw.is_empty() {
+                "trash".to_owned()
+            } else {
+                rw
+            }
         };
         let api_url_address = {
             let addr = json_param_str(&extra, "api_url_address");
@@ -240,15 +252,23 @@ impl AlipanQrSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AlipanQrPoll {
-    Pending { message: String },
-    Scanned { message: String },
-    Expired { message: String },
+    Pending {
+        message: String,
+    },
+    Scanned {
+        message: String,
+    },
+    Expired {
+        message: String,
+    },
     Completed {
         access_token: String,
         refresh_token: String,
         account_name: String,
     },
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 impl AlipanQrPoll {
@@ -434,7 +454,8 @@ impl AlipanDriver {
         {
             let cur_sub = extract_jwt_sub(&tokens.refresh_token);
             let saved_sub = extract_jwt_sub(&saved.refresh_token);
-            let sub_mismatch = matches!((cur_sub, saved_sub), (Some(a), Some(b)) if !a.is_empty() && a != b);
+            let sub_mismatch =
+                matches!((cur_sub, saved_sub), (Some(a), Some(b)) if !a.is_empty() && a != b);
             if !sub_mismatch {
                 if !saved.refresh_token.is_empty() {
                     tokens.refresh_token = saved.refresh_token;
@@ -875,10 +896,7 @@ impl AlipanDriver {
                     .map_err(|e| HexError::Parse(format!("alipan exchange token parse: {e}")))?;
                 if !tok_status.is_success() {
                     return Ok(AlipanQrPoll::Failed {
-                        message: format!(
-                            "换取令牌失败: {}",
-                            json_str(tok_val.get("message"))
-                        ),
+                        message: format!("换取令牌失败: {}", json_str(tok_val.get("message"))),
                     });
                 }
                 let access_token = json_str(tok_val.get("access_token"));
@@ -1016,7 +1034,9 @@ impl AlipanDriver {
             _ => first_non_empty(&[&default_id, &resource_id, &backup_id]),
         };
         if picked.is_empty() {
-            return Err(HexError::upstream("alipan getDriveInfo returned empty drive_id"));
+            return Err(HexError::upstream(
+                "alipan getDriveInfo returned empty drive_id",
+            ));
         }
         if let Ok(mut w) = self.drive_id.write() {
             *w = picked.clone();
@@ -1092,10 +1112,22 @@ impl AlipanDriver {
     }
 
     async fn list_by_parent_raw(&self, parent_id: &str, parent_path: &str) -> Result<Vec<VfsFile>> {
+        const MAX_PAGES: usize = 10_000;
         let drive_id = self.ensure_drive_id().await?;
         let mut out = Vec::new();
         let mut marker = String::new();
+        let mut seen_markers: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "alipan openFile/list pagination exceeded max pages ({MAX_PAGES})"
+                    ),
+                });
+            }
             let val = self
                 .api_post(
                     "/adrive/v1.0/openFile/list",
@@ -1120,11 +1152,21 @@ impl AlipanDriver {
             if marker.is_empty() {
                 break;
             }
+            if !seen_markers.insert(marker.clone()) {
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "alipan openFile/list pagination repeated next_marker at page {pages}"
+                    ),
+                });
+            }
         }
         out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(out)
     }
@@ -1148,9 +1190,7 @@ impl AlipanDriver {
 
         for (idx, seg) in parts.iter().enumerate() {
             let next_path = normalize_cloud_path(&format!("{cur_path}/{seg}"));
-            if use_cache
-                && let Some(cached) = self.path_cache.get(&next_path)
-            {
+            if use_cache && let Some(cached) = self.path_cache.get(&next_path) {
                 if idx < parts.len() - 1 && !cached.is_dir {
                     return Err(HexError::NotFound(format!(
                         "alipan intermediate path is not dir: {next_path}"
@@ -1284,9 +1324,7 @@ impl StorageDriver for AlipanDriver {
         let pid = self.normalize_ref_to_id(parent_dir_id).await?;
         let items = self.search_files(name).await?;
         Ok(items.into_iter().find(|e| {
-            !e.is_dir
-                && e.name.eq_ignore_ascii_case(name)
-                && (pid.is_empty() || e.parent_id == pid)
+            !e.is_dir && e.name.eq_ignore_ascii_case(name) && (pid.is_empty() || e.parent_id == pid)
         }))
     }
 
@@ -1481,9 +1519,7 @@ impl StorageDriver for AlipanDriver {
             .filter(|&p| p > 0)
             .unwrap_or_else(|| cal_alipan_part_size(file_size));
         let count = file_size.div_ceil(part_size).max(1) as usize;
-        let part_info_list: Vec<Value> = (1..=count)
-            .map(|n| json!({ "part_number": n }))
-            .collect();
+        let part_info_list: Vec<Value> = (1..=count).map(|n| json!({ "part_number": n })).collect();
 
         let mut create_body = json!({
             "drive_id": drive_id,
@@ -1966,7 +2002,10 @@ mod tests {
         let rapid_file = tmp.path().join("rapid.bin");
         let rapid_data = vec![0x5Au8; 110 * 1024];
         tokio::fs::write(&rapid_file, &rapid_data).await.unwrap();
-        let r_out = drv.upload_file(&rapid_file, "root", "rapid.bin").await.unwrap();
+        let r_out = drv
+            .upload_file(&rapid_file, "root", "rapid.bin")
+            .await
+            .unwrap();
         assert!(r_out.rapid);
         assert_eq!(r_out.pick_code.as_deref(), Some("fid-rapid"));
 
@@ -1974,7 +2013,10 @@ mod tests {
         let multi_file = tmp.path().join("multi.bin");
         let multi_data: Vec<u8> = (0..(100 * 1024)).map(|i| (i % 251) as u8).collect();
         tokio::fs::write(&multi_file, &multi_data).await.unwrap();
-        let m_out = drv.upload_file(&multi_file, "root", "multi.bin").await.unwrap();
+        let m_out = drv
+            .upload_file(&multi_file, "root", "multi.bin")
+            .await
+            .unwrap();
         assert!(!m_out.rapid);
         assert_eq!(m_out.pick_code.as_deref(), Some("fid-multi"));
         {
@@ -2025,7 +2067,9 @@ mod tests {
                     json!({ "access_token": "oauth-at", "refresh_token": "oauth-rt" }),
                 )
             }
-            "/oauth/users/info" => MockResponse::json(200, json!({ "id": "u1", "name": "AliUser" })),
+            "/oauth/users/info" => {
+                MockResponse::json(200, json!({ "id": "u1", "name": "AliUser" }))
+            }
             "/adrive/v1.0/openFile/delete" => {
                 *de.lock().unwrap() = req.path.clone();
                 MockResponse::json(200, json!({}))
@@ -2066,12 +2110,21 @@ mod tests {
         }
 
         drv.delete_files(&["fid-9".into()]).await.unwrap();
-        assert_eq!(*deleted_endpoint.lock().unwrap(), "/adrive/v1.0/openFile/delete");
+        assert_eq!(
+            *deleted_endpoint.lock().unwrap(),
+            "/adrive/v1.0/openFile/delete"
+        );
 
         // Verify Go-parity auth start & completed JSON payloads (auth_url + token + use_online_api: false)
         let start_json = sess.to_auth_start_json("ali_s1");
-        assert_eq!(start_json["qrcode_url"], "https://openapi.alipan.com/qr/sid-1");
-        assert_eq!(start_json["auth_url"], "https://openapi.alipan.com/qr/sid-1");
+        assert_eq!(
+            start_json["qrcode_url"],
+            "https://openapi.alipan.com/qr/sid-1"
+        );
+        assert_eq!(
+            start_json["auth_url"],
+            "https://openapi.alipan.com/qr/sid-1"
+        );
         let completed_json = AlipanQrPoll::Completed {
             access_token: "oauth-at".into(),
             refresh_token: "oauth-rt".into(),
@@ -2124,5 +2177,50 @@ mod tests {
         assert_eq!(qr_cfg.client_secret, "wrapped-csec");
         assert!(!qr_cfg.use_online_api);
         assert!(qr_cfg.insecure_tls);
+    }
+
+    #[tokio::test]
+    async fn m22_list_by_parent_raw_aborts_on_repeated_next_marker() {
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = list_hits.clone();
+        let server = MockServer::start(move |req| match req.path.as_str() {
+            "/adrive/v1.0/user/getDriveInfo" => MockResponse::json(
+                200,
+                json!({ "default_drive_id": "drv-1", "user_id": "u-1" }),
+            ),
+            "/adrive/v1.0/openFile/list" => {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(
+                    200,
+                    json!({
+                        "items": [{
+                            "file_id": "f1",
+                            "name": "Movie.mkv",
+                            "type": "file",
+                            "size": 1024
+                        }],
+                        "next_marker": "stuck-marker"
+                    }),
+                )
+            }
+            _ => MockResponse::json(404, json!({ "code": "NotFound" })),
+        })
+        .await;
+
+        let drv = AlipanDriver::new_with_config(AlipanConfig {
+            id: "ali-loop".into(),
+            name: "ali-loop".into(),
+            base_url: server.base_url.clone(),
+            access_token: "at-ok".into(),
+            ..Default::default()
+        });
+
+        let err = drv.list_by_parent_raw("root", "/").await.unwrap_err();
+        assert!(matches!(err, HexError::Upstream { .. }), "got: {err:?}");
+        assert_eq!(
+            list_hits.load(Ordering::SeqCst),
+            2,
+            "should abort on second page when next_marker repeats"
+        );
     }
 }

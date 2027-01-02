@@ -57,7 +57,19 @@ pub const SWR_WINDOW_RATIO_PCT: u64 = 15;
 struct InflightErr {
     message: String,
     failover_eligible: bool,
+    should_auto_disable: bool,
     not_found: bool,
+}
+
+fn classify_inflight_error(err: &HexError) -> InflightErr {
+    let is_hard = err.is_rate_limited_or_risk() || err.is_auth();
+    let failover_eligible = is_hard || err.is_budget_or_cooldown();
+    InflightErr {
+        message: err.to_string(),
+        failover_eligible,
+        should_auto_disable: is_hard,
+        not_found: matches!(err, HexError::NotFound(_)),
+    }
 }
 
 type InflightSender = broadcast::Sender<std::result::Result<StreamResolution, InflightErr>>;
@@ -2979,17 +2991,25 @@ impl Pool115 {
                 Ok(Ok(res)) => return Ok(res),
                 Ok(Err(inflight_err)) => {
                     if inflight_err.failover_eligible {
-                        // Atomically disable with strict last-main-account protection.
-                        let disabled = self.auto_disable_account(
-                            &entry.name,
-                            &inflight_err.message,
-                            Some(RUNTIME_DISABLE_TTL),
-                        );
-                        if disabled {
+                        if inflight_err.should_auto_disable {
+                            // Atomically disable with strict last-main-account protection.
+                            let disabled = self.auto_disable_account(
+                                &entry.name,
+                                &inflight_err.message,
+                                Some(RUNTIME_DISABLE_TTL),
+                            );
+                            if disabled {
+                                tracing::warn!(
+                                    account = %entry.name,
+                                    error = %inflight_err.message,
+                                    "115 main account hit rate-limit/risk/auth; temporarily disabling 15m and failing over"
+                                );
+                            }
+                        } else {
                             tracing::warn!(
                                 account = %entry.name,
                                 error = %inflight_err.message,
-                                "115 main account hit rate-limit/risk/auth; temporarily disabling 15m and failing over"
+                                "115 account hit budget/cooldown limit; failing over without auto-disabling"
                             );
                         }
                         if idx + 1 < candidates.len() {
@@ -3220,18 +3240,13 @@ impl Pool115 {
                                     err.to_string(),
                                 ));
                             }
-                            let failover_eligible = err.is_rate_limited_or_risk() || err.is_auth();
-                            let not_found = matches!(err, HexError::NotFound(_));
-                            let _ = tx.send(Err(InflightErr {
-                                message: err.to_string(),
-                                failover_eligible,
-                                not_found,
-                            }));
+                            let _ = tx.send(Err(classify_inflight_error(&err)));
                         }
                         Err(_) => {
                             let _ = tx.send(Err(InflightErr {
                                 message: "115 singleflight resolve timed out".into(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found: false,
                             }));
                         }
@@ -3388,6 +3403,7 @@ impl Pool115 {
                             let _ = tx.send(Err(InflightErr {
                                 message: err.to_string(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found,
                             }));
                         }
@@ -3395,6 +3411,7 @@ impl Pool115 {
                             let _ = tx.send(Err(InflightErr {
                                 message: "115 open singleflight resolve timed out".into(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found: false,
                             }));
                         }
@@ -3633,16 +3650,13 @@ impl Pool115 {
                                 }
                                 neg_cache.insert(lookup_key_clone, now + PATH_FAILURE_CACHE_TTL);
                             }
-                            let _ = tx.send(Err(InflightErr {
-                                message: err.to_string(),
-                                failover_eligible: err.is_rate_limited_or_risk() || err.is_auth(),
-                                not_found,
-                            }));
+                            let _ = tx.send(Err(classify_inflight_error(&err)));
                         }
                         Err(_) => {
                             let _ = tx.send(Err(InflightErr {
                                 message: "115 path lookup timed out".into(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found: false,
                             }));
                         }
@@ -5843,5 +5857,42 @@ mod tests {
         let (guest_name, _) = pool.resolve_driver_with_name(Some("GuestOne")).unwrap();
         assert_eq!(guest_name, "GuestOne");
         assert!(pool.resolve_driver_with_name(Some("NonExistent")).is_none());
+    }
+
+    #[test]
+    fn m23_budget_and_cooldown_errors_failover_without_auto_disabling() {
+        let budget_err = HexError::DailyBudgetExceeded {
+            account: "main-1".into(),
+            used: 1000,
+            limit: 1000,
+        };
+        let classified_budget = classify_inflight_error(&budget_err);
+        assert!(classified_budget.failover_eligible);
+        assert!(!classified_budget.should_auto_disable);
+        assert!(!classified_budget.not_found);
+
+        let cooldown_err = HexError::RateLimitCooldown {
+            account: "main-1".into(),
+            until: "2027-01-01T00:05:00Z".into(),
+        };
+        let classified_cooldown = classify_inflight_error(&cooldown_err);
+        assert!(classified_cooldown.failover_eligible);
+        assert!(!classified_cooldown.should_auto_disable);
+
+        let rate_err = HexError::RateLimited("429".into());
+        let classified_rate = classify_inflight_error(&rate_err);
+        assert!(classified_rate.failover_eligible);
+        assert!(classified_rate.should_auto_disable);
+
+        let auth_err = HexError::Auth("cookie expired".into());
+        let classified_auth = classify_inflight_error(&auth_err);
+        assert!(classified_auth.failover_eligible);
+        assert!(classified_auth.should_auto_disable);
+
+        let not_found_err = HexError::NotFound("missing".into());
+        let classified_nf = classify_inflight_error(&not_found_err);
+        assert!(!classified_nf.failover_eligible);
+        assert!(!classified_nf.should_auto_disable);
+        assert!(classified_nf.not_found);
     }
 }

@@ -7,14 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_db::{
-    is_smart_memory_conflict, parse_compat_timestamp, SmartSubscriptionMemoryRow, Store,
-    SubscriptionWantedItemRow,
+    SmartSubscriptionMemoryRow, Store, SubscriptionWantedItemRow, is_smart_memory_conflict,
+    parse_compat_timestamp,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{CandidateIdentityInput, MediaIdentity, ParsedCandidate};
 use crate::ruleset::{
-    contains_fold, intersects_fold, resolution_rank, source_tier_rank, QualitySnapshot,
+    QualitySnapshot, contains_fold, intersects_fold, resolution_rank, source_tier_rank,
 };
 
 pub const DEFAULT_IMPORT_LEAD_MINUTES: i64 = 10;
@@ -232,11 +232,7 @@ pub struct SmartWaitDecision {
 pub fn quality_vector(res: &str, src_tier: &str) -> Option<(i32, i32)> {
     let r = resolution_rank(res);
     let s = source_tier_rank(src_tier);
-    if r <= 0 || s <= 0 {
-        None
-    } else {
-        Some((r, s))
-    }
+    if r <= 0 || s <= 0 { None } else { Some((r, s)) }
 }
 
 pub fn target_met(res: &str, src_tier: &str, policy: &SmartPolicy) -> bool {
@@ -264,12 +260,19 @@ fn normalize_lang_base(code: &str) -> String {
 /// Reports whether a candidate is watchable for the user's languages:
 /// if the media's original language is already watchable, no subtitle is required;
 /// otherwise the candidate MUST declare a readable subtitle or audio language.
-pub fn watchable(media: &MediaIdentity, parsed: &ParsedCandidate, watchable_langs: &[String]) -> bool {
+pub fn watchable(
+    media: &MediaIdentity,
+    parsed: &ParsedCandidate,
+    watchable_langs: &[String],
+) -> bool {
     if watchable_langs.is_empty() {
         return true;
     }
     if !media.original_language.trim().is_empty()
-        && contains_fold(watchable_langs, &normalize_lang_base(&media.original_language))
+        && contains_fold(
+            watchable_langs,
+            &normalize_lang_base(&media.original_language),
+        )
     {
         return true;
     }
@@ -408,7 +411,11 @@ pub fn predict_release(
     let mut qualities: BTreeMap<String, [i32; 2]> = BTreeMap::new();
 
     for f in history {
-        if f.episode >= episode || f.observed_at > now || f.published_at < min_valid || f.published_at > now {
+        if f.episode >= episode
+            || f.observed_at > now
+            || f.published_at < min_valid
+            || f.published_at > now
+        {
             continue;
         }
         first
@@ -469,9 +476,7 @@ pub fn predict_release(
         }
         let lags: Vec<f64> = samples
             .iter()
-            .map(|ep| {
-                (rels[ep] - first[ep]).num_milliseconds() as f64 / 1000.0
-            })
+            .map(|ep| (rels[ep] - first[ep]).num_milliseconds() as f64 / 1000.0)
             .collect();
         let center = weighted_median(&lags);
         let mut max_err = 0.0_f64;
@@ -583,9 +588,7 @@ pub fn estimate_import_lead_time(all_wanted: &[SubscriptionWantedItemRow]) -> Ch
     }
     samples.sort_unstable();
     let med = samples[samples.len() / 2];
-    ChronoDuration::seconds(
-        med.clamp(MIN_IMPORT_LEAD_MINUTES * 60, MAX_IMPORT_LEAD_MINUTES * 60),
-    )
+    ChronoDuration::seconds(med.clamp(MIN_IMPORT_LEAD_MINUTES * 60, MAX_IMPORT_LEAD_MINUTES * 60))
 }
 
 /// Returns the most recently locked `series_key` in the same season for release-group & quality stickiness.
@@ -715,7 +718,8 @@ pub fn evaluate_smart_wait_decision(
     let default_deadline = anchor + ChronoDuration::hours(i64::from(wait_hrs));
     let mut effective_deadline = default_deadline;
 
-    let (r, s) = quality_vector(&best_parsed.resolution, &best_parsed.source_tier).unwrap_or((0, 0));
+    let (r, s) =
+        quality_vector(&best_parsed.resolution, &best_parsed.source_tier).unwrap_or((0, 0));
     let pred = if kind.eq_ignore_ascii_case("tv") && episode_number > 0 && !history.is_empty() {
         let p = predict_release(
             history,
@@ -812,8 +816,7 @@ pub fn decode_smart_memory_row(row: &SmartSubscriptionMemoryRow) -> SmartMemoryV
         .ok()
         .filter(|v: &Vec<String>| !v.is_empty())
         .unwrap_or_else(|| vec!["zh".to_owned(), "en".to_owned()]);
-    let mut defaults: SmartPolicy =
-        serde_json::from_str(&row.defaults_json).unwrap_or_default();
+    let mut defaults: SmartPolicy = serde_json::from_str(&row.defaults_json).unwrap_or_default();
     if defaults.target_resolution.trim().is_empty() {
         defaults.target_resolution = default_target_resolution();
     }
@@ -1008,7 +1011,9 @@ mod tests {
         assert_eq!(saved.revision, initial.revision + 1);
 
         // Stale writer MUST fail with conflict error
-        let err = save_smart_memory_optimistic(&store, &stale).await.unwrap_err();
+        let err = save_smart_memory_optimistic(&store, &stale)
+            .await
+            .unwrap_err();
         assert!(is_smart_memory_conflict(&err));
 
         // Retry helper succeeds cleanly and increments revision again

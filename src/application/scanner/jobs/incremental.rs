@@ -306,6 +306,8 @@ impl ScanJobService {
             let mut created_items = 0_usize;
             let mut walker = FileBatchWalker::new_with_sidecars(&media_path)
                 .await
+                .with_canonical_root(root_path)
+                .await
                 .with_regular_files_cache(regular_files_cache.clone());
             if library_kind != "HOMEVIDEOS" {
                 walker = walker.ignoring_extra_directories(root_path.to_owned());

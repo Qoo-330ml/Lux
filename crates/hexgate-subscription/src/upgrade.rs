@@ -1,11 +1,11 @@
-use hexgate_core::{normalize_cloud_path, Result};
+use hexgate_core::{Result, normalize_cloud_path};
 use hexgate_db::{OrganizerRecordQuery, Store};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 use crate::ruleset::QualitySnapshot;
-use crate::scorer::{score_candidate, CandidateInput, QualityPreference};
+use crate::scorer::{CandidateInput, QualityPreference, score_candidate};
 
 /// Resolved target metadata for upgrading/washing an already-fulfilled cloud file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,7 +35,9 @@ pub async fn resolve_wash_target_remote_file_id(
     if norm == "/" {
         return Ok(None);
     }
-    if let Some(fid) = store.resolve_remote_file_id_by_path(storage_id, &norm).await?
+    if let Some(fid) = store
+        .resolve_remote_file_id_by_path(storage_id, &norm)
+        .await?
         && !fid.trim().is_empty()
     {
         return Ok(Some(fid));
@@ -155,15 +157,19 @@ pub fn evaluate_upgrade(
     }
 
     if let Some(cutoff) = cutoff_score
-        && cur.score >= cutoff {
-            return UpgradeDecision {
-                should_upgrade: false,
-                current_score: cur.score,
-                candidate_score: cand.score,
-                delta,
-                reason: format!("current file already reached cutoff ({} >= {cutoff})", cur.score),
-            };
-        }
+        && cur.score >= cutoff
+    {
+        return UpgradeDecision {
+            should_upgrade: false,
+            current_score: cur.score,
+            candidate_score: cand.score,
+            delta,
+            reason: format!(
+                "current file already reached cutoff ({} >= {cutoff})",
+                cur.score
+            ),
+        };
+    }
 
     if delta >= min_delta.max(1) {
         UpgradeDecision {
@@ -171,7 +177,10 @@ pub fn evaluate_upgrade(
             current_score: cur.score,
             candidate_score: cand.score,
             delta,
-            reason: format!("quality improved by +{delta} ({} -> {})", cur.score, cand.score),
+            reason: format!(
+                "quality improved by +{delta} ({} -> {})",
+                cur.score, cand.score
+            ),
         }
     } else {
         UpgradeDecision {
@@ -217,8 +226,16 @@ pub fn inspect_resource_links(raw: &str) -> Vec<InspectedLink> {
         .unwrap_or_default();
 
     for cap in RE_115_SHARE.captures_iter(raw) {
-        let url = cap.get(0).map(|m| m.as_str()).unwrap_or_default().to_owned();
-        let share_code = cap.get(1).map(|m| m.as_str()).unwrap_or_default().to_owned();
+        let url = cap
+            .get(0)
+            .map(|m| m.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let share_code = cap
+            .get(1)
+            .map(|m| m.as_str())
+            .unwrap_or_default()
+            .to_owned();
         let recv = cap
             .get(2)
             .map(|m| m.as_str().to_owned())
@@ -233,7 +250,11 @@ pub fn inspect_resource_links(raw: &str) -> Vec<InspectedLink> {
     }
 
     for cap in RE_MAGNET.captures_iter(raw) {
-        let url = cap.get(0).map(|m| m.as_str()).unwrap_or_default().to_owned();
+        let url = cap
+            .get(0)
+            .map(|m| m.as_str())
+            .unwrap_or_default()
+            .to_owned();
         let hash = cap
             .get(1)
             .map(|m| m.as_str().to_ascii_lowercase())
@@ -308,7 +329,10 @@ mod tests {
         assert_eq!(links[0].share_code, "sw3abc12345");
         assert_eq!(links[0].receive_code, "9x8y");
         assert_eq!(links[1].kind, "magnet");
-        assert_eq!(links[1].info_hash, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(
+            links[1].info_hash,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
         assert_eq!(links[2].kind, "ed2k");
         assert!(links[2].url.contains("紫色大丽花 (2026).-.S01E06"));
         assert_eq!(links[2].info_hash, "37a4d75b13f5c700682153e133742381");

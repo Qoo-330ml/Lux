@@ -44,6 +44,18 @@ pub(crate) struct CatalogOutboxEntry {
     pub(crate) library_id: Option<String>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct OutboxClaimRow {
+    id: i64,
+    item_id: String,
+}
+
+pub(in crate::storage) struct PostgresOutboxClaimBatch {
+    pub(in crate::storage) entry_ids: Vec<i64>,
+    pub(in crate::storage) item_ids: Vec<String>,
+    pub(in crate::storage) last_seq: i64,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, sqlx::FromRow)]
 pub(crate) struct CatalogConsumerState {
     pub(crate) name: String,
@@ -178,6 +190,12 @@ impl Database {
         stream: OutboxStream,
         limit: i64,
     ) -> Result<i64, StorageError> {
+        if self.is_postgres() {
+            // PostgreSQL drain transactions delete the exact outbox rows they applied by ID.
+            // Watermark-based trimming (`id <= applied_seq`) would delete late-committing
+            // concurrent transactions whose BIGSERIAL IDs precede `applied_seq`.
+            return Ok(0);
+        }
         let applied_seq = self
             .catalog_consumer(consumer)
             .await?
@@ -245,6 +263,12 @@ impl Database {
         stream: OutboxStream,
         applied_seq: i64,
     ) -> Result<Option<(i64, i64)>, StorageError> {
+        if self.is_postgres() {
+            // PostgreSQL BIGSERIAL sequences naturally have gaps from rolled-back or concurrent
+            // transactions, and rows are deleted by exact ID upon processing rather than trimmed
+            // by watermark; treating sequence holes as trimmed gaps triggers false re-queue storms.
+            return Ok(None);
+        }
         let oldest = self
             .query_scalar::<Option<i64>>(sqlx::AssertSqlSafe(format!(
                 "SELECT MIN(id) FROM {table} WHERE kind = ?",
@@ -575,6 +599,80 @@ impl Database {
             .map_err(self.sqlx_err())
     }
 
+    /// Claims up to `batch` visible outbox rows on PostgreSQL inside an open transaction without
+    /// filtering by `applied_seq`, so concurrent transactions committing lower `BIGSERIAL` IDs
+    /// out of order are still delivered and never skipped.
+    pub(in crate::storage) async fn claim_postgres_outbox_batch_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        stream: OutboxStream,
+        batch: i64,
+    ) -> Result<Option<PostgresOutboxClaimBatch>, StorageError> {
+        let rows: Vec<OutboxClaimRow> = self
+            .query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT id, item_id
+                 FROM {table}
+                 WHERE kind = ?
+                 ORDER BY id ASC
+                 LIMIT ?
+                 FOR UPDATE SKIP LOCKED",
+                table = stream.table
+            )))
+            .bind(stream.kind)
+            .bind(batch.clamp(1, 5_000))
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        let Some(last_seq) = rows.last().map(|row| row.id) else {
+            return Ok(None);
+        };
+        let mut entry_ids = Vec::with_capacity(rows.len());
+        let mut item_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            entry_ids.push(row.id);
+            item_ids.push(row.item_id);
+        }
+        item_ids.sort_unstable();
+        item_ids.dedup();
+        Ok(Some(PostgresOutboxClaimBatch {
+            entry_ids,
+            item_ids,
+            last_seq,
+        }))
+    }
+
+    /// Deletes the exact outbox rows claimed in a PostgreSQL drain transaction so late-committing
+    /// concurrent transactions with lower sequence IDs remain untouched until they are drained.
+    pub(in crate::storage) async fn delete_outbox_entries_by_ids_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+        stream: OutboxStream,
+        entry_ids: &[i64],
+    ) -> Result<u64, StorageError> {
+        const OUTBOX_DELETE_CHUNK_SIZE: usize = 2_000;
+        if entry_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0_u64;
+        for chunk in entry_ids.chunks(OUTBOX_DELETE_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "DELETE FROM {table} WHERE id IN ({placeholders})",
+                table = stream.table
+            );
+            let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(sql));
+            for id in chunk {
+                statement = statement.bind(*id);
+            }
+            let result = statement
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            deleted = deleted.saturating_add(result.rows_affected());
+        }
+        Ok(deleted)
+    }
+
     /// Applies at most `batch` queued `kind = 'catalog'` events, oldest first, and returns how many
     /// distinct items were refreshed. Callers drain until it returns zero.
     ///
@@ -585,6 +683,41 @@ impl Database {
         &self,
         batch: i64,
     ) -> Result<usize, StorageError> {
+        if self.is_postgres() {
+            let mut transaction = self.begin_immediate_write_transaction().await?;
+            let Some(claimed) = self
+                .claim_postgres_outbox_batch_in_transaction(&mut transaction, CATALOG_OUTBOX, batch)
+                .await?
+            else {
+                return Ok(0);
+            };
+            if !claimed.item_ids.is_empty() {
+                self.upsert_catalog_items_by_ids_in_transaction(
+                    &mut transaction,
+                    &claimed.item_ids,
+                )
+                .await?;
+                self.delete_orphaned_catalog_items_in_transaction(
+                    &mut transaction,
+                    &claimed.item_ids,
+                )
+                .await?;
+            }
+            self.delete_outbox_entries_by_ids_in_transaction(
+                &mut transaction,
+                CATALOG_OUTBOX,
+                &claimed.entry_ids,
+            )
+            .await?;
+            self.advance_catalog_consumer_in_transaction(
+                &mut transaction,
+                CATALOG_ITEMS_INCREMENTAL_CONSUMER,
+                claimed.last_seq,
+            )
+            .await?;
+            transaction.commit().await.map_err(self.sqlx_err())?;
+            return Ok(claimed.item_ids.len());
+        }
         let Some((item_ids, last_seq)) = self
             .read_outbox_batch_with_gap_repair(
                 CATALOG_ITEMS_INCREMENTAL_CONSUMER,
@@ -595,7 +728,7 @@ impl Database {
         else {
             return Ok(0);
         };
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         if !item_ids.is_empty() {
             self.upsert_catalog_items_by_ids_in_transaction(&mut transaction, &item_ids)
                 .await?;

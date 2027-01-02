@@ -833,20 +833,32 @@ async fn person_editor_still_handles_ids_without_a_declared_type()
     )
     .await?;
 
-    // Non-administrators always get the media editor's 403, so a 404 proves the request stayed on
-    // the person editor (where the person simply does not exist). Both the legacy numeric
-    // catalogue id and a local slug must keep resolving that way without a `Type`.
+    // Non-administrators are forbidden from mutating global person metadata too, while an admin
+    // gets 404 for nonexistent legacy numeric ids and local slugs without a declared `Type`,
+    // proving those requests still route to the person editor.
     for person_id in ["104", "local-actor"] {
-        let response = client
+        let viewer_response = client
             .post(format!("{}/emby/Items/{person_id}", fixture.base_url))
             .header("X-Emby-Token", &viewer_token)
             .json(&json!({ "Name": "Legacy Person", "Id": person_id }))
             .send()
             .await?;
         assert_eq!(
-            response.status(),
+            viewer_response.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{person_id} viewer"
+        );
+
+        let admin_response = client
+            .post(format!("{}/emby/Items/{person_id}", fixture.base_url))
+            .header("X-Emby-Token", &fixture.admin_key)
+            .json(&json!({ "Name": "Legacy Person", "Id": person_id }))
+            .send()
+            .await?;
+        assert_eq!(
+            admin_response.status(),
             reqwest::StatusCode::NOT_FOUND,
-            "{person_id}"
+            "{person_id} admin"
         );
     }
 

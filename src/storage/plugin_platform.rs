@@ -140,9 +140,18 @@ impl Database {
     ) -> Result<PluginKvSetOutcome, StorageError> {
         let value_bytes = value_json.len();
         let mut transaction = self.begin_immediate_write_transaction().await?;
+        if self.is_postgres() {
+            // Serialize concurrent per-plugin KV quota writes on PostgreSQL so two transactions
+            // cannot both observe the pre-write byte sum and exceed `max_total_bytes` together.
+            self.query("SELECT pg_advisory_xact_lock(hashtextextended(?, 5500399573634973697))")
+                .bind(plugin_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
         let other_bytes: i64 = self
             .query_scalar(
-                "SELECT COALESCE(SUM(value_bytes), 0)
+                "SELECT CAST(COALESCE(SUM(value_bytes), 0) AS BIGINT)
                  FROM plugin_kv
                  WHERE plugin_id = ? AND key <> ?",
             )

@@ -660,7 +660,12 @@ impl Pan115Client {
         if !name.is_empty() {
             return name;
         }
-        if let Some(uid) = self.cred.read().as_ref().and_then(Credential::numeric_user_id) {
+        if let Some(uid) = self
+            .cred
+            .read()
+            .as_ref()
+            .and_then(Credential::numeric_user_id)
+        {
             return format!("uid:{uid}");
         }
         String::new()
@@ -880,8 +885,7 @@ impl Pan115Client {
             };
             match self.parse_checked_json_for_client(status, &body) {
                 Ok(json) => {
-                    if let Some(resolved) =
-                        parse_upload_endpoint_json(&json, self.use_internal_oss)
+                    if let Some(resolved) = parse_upload_endpoint_json(&json, self.use_internal_oss)
                     {
                         self.oss_endpoint_cache.set(resolved.clone());
                         return Ok(resolved);
@@ -924,7 +928,9 @@ impl Pan115Client {
         *self.counters.last_error.write() = Some(err.to_string());
         match err {
             HexError::RateLimited(_) => {
-                self.counters.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .rate_limit_hits
+                    .fetch_add(1, Ordering::Relaxed);
             }
             HexError::RiskBlocked(_) => {
                 self.counters.waf_risk_hits.fetch_add(1, Ordering::Relaxed);
@@ -1045,7 +1051,9 @@ impl Pan115Client {
                 self.observe_client_error(&err);
                 let errno = json_i64(&json, &["errno", "errNo", "errcode", "code"]).unwrap_or(0);
                 if is_deterministic_cookie_failure_code(errno) {
-                    self.notify_cookie_failure(&format!("115 login/cookie invalid (errno={errno})"));
+                    self.notify_cookie_failure(&format!(
+                        "115 login/cookie invalid (errno={errno})"
+                    ));
                 }
                 Err(err)
             }
@@ -1059,7 +1067,9 @@ impl Pan115Client {
                 self.observe_client_error(&err);
                 let code = json_i64(json, &["statuscode", "errno", "errcode"]).unwrap_or(0);
                 if is_deterministic_cookie_failure_code(code) {
-                    self.notify_cookie_failure(&format!("115 initupload login/cookie invalid (errno={code})"));
+                    self.notify_cookie_failure(&format!(
+                        "115 initupload login/cookie invalid (errno={code})"
+                    ));
                 }
                 Err(err)
             }
@@ -1107,9 +1117,10 @@ impl Pan115Client {
             headers.insert(COOKIE, val);
         }
         if let Some(ua) = custom_ua.filter(|s| !s.trim().is_empty())
-            && let Ok(val) = HeaderValue::from_str(ua) {
-                headers.insert(USER_AGENT, val);
-            }
+            && let Ok(val) = HeaderValue::from_str(ua)
+        {
+            headers.insert(USER_AGENT, val);
+        }
         Ok(headers)
     }
 
@@ -1297,9 +1308,7 @@ impl Pan115Client {
         let is_priv = json_bool(data, &["is_privilege"]);
         let priv_obj = data.get("privilege").filter(|v| v.is_object());
         let priv_state = priv_obj.is_some_and(|p| json_bool(p, &["state"]));
-        let priv_expire = priv_obj
-            .and_then(|p| json_i64(p, &["expire"]))
-            .unwrap_or(0);
+        let priv_expire = priv_obj.and_then(|p| json_i64(p, &["expire"])).unwrap_or(0);
         let vip_num = json_i64(data, &["vip", "is_vip"]).unwrap_or(0);
         let raw_expire = json_i64(data, &["expire"]).unwrap_or(0);
         let max_expire = raw_expire.max(priv_expire);
@@ -1494,10 +1503,7 @@ impl Pan115Client {
         uid: &str,
         app: &str,
     ) -> Result<Credential> {
-        let req = self
-            .http
-            .post(url)
-            .form(&[("account", uid), ("app", app)]);
+        let req = self.http.post(url).form(&[("account", uid), ("app", app)]);
         let (status, body) = self.send_traced("POST", url, req).await?;
         let json = Self::parse_checked_json(status, &body)?;
         let cookie_obj = json
@@ -1511,11 +1517,7 @@ impl Pan115Client {
     /// Exchange a confirmed QR login `uid` for a 115 `Credential` without modifying shared
     /// `self.cred` or `self.upload_meta`. Safe to call concurrently on a shared anonymous
     /// `Pan115Client` without cross-session credential clobbering.
-    pub async fn qrcode_login_with_app_detached(
-        &self,
-        uid: &str,
-        app: &str,
-    ) -> Result<Credential> {
+    pub async fn qrcode_login_with_app_detached(&self, uid: &str, app: &str) -> Result<Credential> {
         let url = API_QRCODE_LOGIN_FMT.replace("{app}", app);
         self.qrcode_login_with_app_at_url(&url, uid, app).await
     }
@@ -1542,12 +1544,18 @@ impl Pan115Client {
         }
         let url = self.endpoints.read().dir_name_2_cid.clone();
         let headers = self.auth_headers(None)?;
-        let req = self.http.get(&url).query(&[("path", clean)]).headers(headers);
+        let req = self
+            .http
+            .get(&url)
+            .query(&[("path", clean)])
+            .headers(headers);
         let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
         let id = json_str(&json, &["id"]).unwrap_or_default();
         if id.is_empty() || id == "0" {
-            return Err(HexError::NotFound(format!("115 directory not found: {clean}")));
+            return Err(HexError::NotFound(format!(
+                "115 directory not found: {clean}"
+            )));
         }
         Ok(id)
     }
@@ -1562,11 +1570,10 @@ impl Pan115Client {
             .form(&[("pid", parent_id), ("cname", name)]);
         let (status, body) = self.send_traced("POST", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
-        json_str(&json, &["cid", "file_id"])
-            .ok_or_else(|| HexError::Upstream {
-                code: 0,
-                message: "mkdir returned empty cid".into(),
-            })
+        json_str(&json, &["cid", "file_id"]).ok_or_else(|| HexError::Upstream {
+            code: 0,
+            message: "mkdir returned empty cid".into(),
+        })
     }
 
     /// Fetch one page of files returning `(parsed_items, total_count, raw_page_len)`.
@@ -1689,17 +1696,39 @@ impl Pan115Client {
 
     /// High-throughput recursive folder hierarchy pull (`proapi/downfolders`, 5000/page).
     pub async fn download_dir_folders(&self, root_pick_code: &str) -> Result<Vec<DownFolderItem>> {
+        const MAX_PAGES: usize = 10_000;
         let mut all = Vec::new();
-        let mut page = 1usize;
-        loop {
+        let mut seen_fids: HashSet<String> = HashSet::new();
+        for page in 1..=MAX_PAGES {
             let (items, has_next) = self.download_dir_folders_page(root_pick_code, page).await?;
-            all.extend(items);
-            if !has_next {
-                break;
+            let mut added_new = 0usize;
+            for item in items {
+                if seen_fids.insert(item.fid.clone()) {
+                    all.push(item);
+                    added_new += 1;
+                }
             }
-            page += 1;
+            if !has_next {
+                return Ok(all);
+            }
+            if added_new == 0 {
+                tracing::warn!(
+                    root_pick_code = %root_pick_code,
+                    page = page,
+                    "115 downfolders pagination made zero progress while claiming has_next; stopping"
+                );
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "115 downfolders pagination stalled at page {page} with repeated folder IDs"
+                    ),
+                });
+            }
         }
-        Ok(all)
+        Err(HexError::Upstream {
+            code: 0,
+            message: format!("115 downfolders pagination exceeded max pages ({MAX_PAGES})"),
+        })
     }
 
     /// Lightweight single-file/directory info lookup (`GET /files/get_info?file_id=<id>`).
@@ -1827,7 +1856,11 @@ impl Pan115Client {
     }
 
     /// Full-account incremental change stream (`GET /behavior/detail`, up to 500/page).
-    pub async fn get_behavior_detail(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>> {
+    pub async fn get_behavior_detail(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<BehaviorEvent>> {
         let eff_limit = limit.clamp(1, 500);
         let url = self.endpoints.read().behavior_detail.clone();
         let headers = self.auth_headers(None)?;
@@ -1984,17 +2017,13 @@ impl Pan115Client {
         let url = self.endpoints.read().recycle_list.clone();
         let eff_limit = limit.clamp(1, 1150);
         let headers = self.auth_headers(None)?;
-        let req = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&[
-                ("aid", "7".to_owned()),
-                ("cid", "0".to_owned()),
-                ("format", "json".to_owned()),
-                ("offset", offset.to_string()),
-                ("limit", eff_limit.to_string()),
-            ]);
+        let req = self.http.get(&url).headers(headers).query(&[
+            ("aid", "7".to_owned()),
+            ("cid", "0".to_owned()),
+            ("format", "json".to_owned()),
+            ("offset", offset.to_string()),
+            ("limit", eff_limit.to_string()),
+        ]);
         let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
@@ -2143,19 +2172,15 @@ impl Pan115Client {
             headers.insert(REFERER, val);
         }
         let url = self.endpoints.read().share_snap.clone();
-        let req = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&[
-                ("share_code", share_code),
-                ("receive_code", receive_code),
-                ("cid", cid),
-                ("limit", &limit.clamp(1, 1000).to_string()),
-                ("offset", &offset.to_string()),
-                ("asc", "0"),
-                ("format", "json"),
-            ]);
+        let req = self.http.get(&url).headers(headers).query(&[
+            ("share_code", share_code),
+            ("receive_code", receive_code),
+            ("cid", cid),
+            ("limit", &limit.clamp(1, 1000).to_string()),
+            ("offset", &offset.to_string()),
+            ("asc", "0"),
+            ("format", "json"),
+        ]);
         let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
         let data = json.get("data").unwrap_or(&json);
@@ -2174,7 +2199,9 @@ impl Pan115Client {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let count = json_i64(data, &["count"]).unwrap_or(list.len() as i64).max(0) as usize;
+        let count = json_i64(data, &["count"])
+            .unwrap_or(list.len() as i64)
+            .max(0) as usize;
         let items = list
             .iter()
             .map(|item| {
@@ -2317,17 +2344,20 @@ impl Pan115Client {
             headers.insert(REFERER, val);
         }
         let url = self.endpoints.read().share_receive.clone();
-        let req = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .form(&[
-                ("share_code", share_code),
-                ("receive_code", receive_code),
-                ("cid", if dst_dir_id.is_empty() { "0" } else { dst_dir_id }),
-                ("file_id", &file_ids.join(",")),
-                ("is_check", "0"),
-            ]);
+        let req = self.http.post(&url).headers(headers).form(&[
+            ("share_code", share_code),
+            ("receive_code", receive_code),
+            (
+                "cid",
+                if dst_dir_id.is_empty() {
+                    "0"
+                } else {
+                    dst_dir_id
+                },
+            ),
+            ("file_id", &file_ids.join(",")),
+            ("is_check", "0"),
+        ]);
         let (status, body) = self.send_traced("POST", &url, req).await?;
         let _ = self.parse_checked_json_for_client(status, &body)?;
         Ok(())
@@ -2410,7 +2440,10 @@ impl Pan115Client {
         for (i, h) in clean.into_iter().enumerate() {
             form.push((format!("hash[{i}]"), h.to_owned()));
         }
-        form.push(("flag".to_owned(), if delete_files { "1" } else { "0" }.to_owned()));
+        form.push((
+            "flag".to_owned(),
+            if delete_files { "1" } else { "0" }.to_owned(),
+        ));
         let url = self.endpoints.read().offline_del.clone();
         self.post_basic_form(&url, &form).await
     }
@@ -2543,7 +2576,11 @@ impl Pan115Client {
         Ok(hashes)
     }
 
-    pub async fn add_offline_uris(&self, uris: &[String], save_dir_id: &str) -> Result<Vec<String>> {
+    pub async fn add_offline_uris(
+        &self,
+        uris: &[String],
+        save_dir_id: &str,
+    ) -> Result<Vec<String>> {
         if uris.is_empty() {
             return Ok(Vec::new());
         }
@@ -2557,7 +2594,11 @@ impl Pan115Client {
 
     /// Resolve direct CDN download URL via Chrome API (`proapi.115.com/app/chrome/downurl`)
     /// bound to the exact client `user_agent`.
-    pub async fn download_with_ua(&self, pick_code: &str, user_agent: &str) -> Result<DownloadInfo> {
+    pub async fn download_with_ua(
+        &self,
+        pick_code: &str,
+        user_agent: &str,
+    ) -> Result<DownloadInfo> {
         let key = m115::generate_key();
         let payload = serde_json::to_vec(&serde_json::json!({ "pickcode": pick_code }))
             .map_err(|e| HexError::Serialization(e.to_string()))?;
@@ -2580,13 +2621,13 @@ impl Pan115Client {
         let (status, body) = self.send_traced("POST", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
-        let encoded_data = json
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| HexError::Upstream {
-                code: 0,
-                message: "115 download response missing encrypted data".into(),
-            })?;
+        let encoded_data =
+            json.get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HexError::Upstream {
+                    code: 0,
+                    message: "115 download response missing encrypted data".into(),
+                })?;
         let decoded = m115::decode(encoded_data, key)?;
         Self::parse_chrome_download_payload(pick_code, user_agent, &decoded)
     }
@@ -2664,13 +2705,13 @@ impl Pan115Client {
         let (status, body) = self.send_traced("POST", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
-        let encoded_data = json
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| HexError::Upstream {
-                code: 0,
-                message: "115 android download missing encrypted data".into(),
-            })?;
+        let encoded_data =
+            json.get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| HexError::Upstream {
+                    code: 0,
+                    message: "115 android download missing encrypted data".into(),
+                })?;
         let decoded = m115::decode(encoded_data, key)?;
         Self::parse_android_download_payload(pick_code, user_agent, &decoded)
     }
@@ -2734,7 +2775,9 @@ impl Pan115Client {
     pub async fn points_sign_in(&self) -> Result<Value> {
         let user_id = self.ensure_user_id().await?;
         if user_id <= 0 {
-            return Err(HexError::Auth("115 points sign-in requires valid numeric UID".into()));
+            return Err(HexError::Auth(
+                "115 points sign-in requires valid numeric UID".into(),
+            ));
         }
         let ts = now_secs();
         let token = Self::build_points_sign_token(user_id, ts);
@@ -2833,7 +2876,8 @@ impl Pan115Client {
 
         let user_id = json_i64(&json, &["user_id"]).unwrap_or(0);
         let user_key = json_str(&json, &["userkey"]).unwrap_or_default();
-        let size_limit = json_i64(&json, &["size_limit"]).unwrap_or(115 * 1024 * 1024 * 1024) as u64;
+        let size_limit =
+            json_i64(&json, &["size_limit"]).unwrap_or(115 * 1024 * 1024 * 1024) as u64;
         if user_id <= 0 || user_key.is_empty() {
             return Err(HexError::Auth("failed to fetch 115 upload userkey".into()));
         }
@@ -2851,7 +2895,12 @@ impl Pan115Client {
         if existing > 0 {
             return Ok(existing);
         }
-        if let Some(uid) = self.cred.read().as_ref().and_then(Credential::numeric_user_id) {
+        if let Some(uid) = self
+            .cred
+            .read()
+            .as_ref()
+            .and_then(Credential::numeric_user_id)
+        {
             self.upload_meta.write().user_id = uid;
             return Ok(uid);
         }
@@ -2891,7 +2940,12 @@ impl Pan115Client {
     }
 
     /// Exact match of Go `Pan115Client.GenerateSignature`.
-    pub fn generate_upload_signature(user_id: i64, user_key: &str, file_id: &str, target: &str) -> String {
+    pub fn generate_upload_signature(
+        user_id: i64,
+        user_key: &str,
+        file_id: &str,
+        target: &str,
+    ) -> String {
         let inner = Sha1::digest(format!("{user_id}{file_id}{target}0").as_bytes());
         let inner_hex = hex::encode(inner);
         let outer = Sha1::digest(format!("{user_key}{inner_hex}000000").as_bytes());
@@ -3049,7 +3103,9 @@ impl Pan115Client {
                     .unwrap_or_else(|| "client appversion rejected (status=4)".into());
                 return Err(HexError::Upstream {
                     code: sc,
-                    message: format!("115 initupload rejected appversion={app_ver} (status=4): {sm}"),
+                    message: format!(
+                        "115 initupload rejected appversion={app_ver} (status=4): {sm}"
+                    ),
                 });
             }
             let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
@@ -3162,7 +3218,9 @@ impl Pan115Client {
                     .unwrap_or_else(|| "client appversion rejected (status=4)".into());
                 return Err(HexError::Upstream {
                     code: sc,
-                    message: format!("115 initupload rejected appversion={app_ver} (status=4): {sm}"),
+                    message: format!(
+                        "115 initupload rejected appversion={app_ver} (status=4): {sm}"
+                    ),
                 });
             }
 
@@ -3245,7 +3303,13 @@ impl Pan115Client {
 
         let mut file = std::fs::File::open(local_path)?;
         let init = self
-            .rapid_upload_init(dig.size, remote_name, dir_id, &dig.quick_id, Some(&mut file))
+            .rapid_upload_init(
+                dig.size,
+                remote_name,
+                dir_id,
+                &dig.quick_id,
+                Some(&mut file),
+            )
             .await?;
 
         if init.status == 2 {
@@ -3664,7 +3728,8 @@ mod tests {
 
     #[test]
     fn html_405_429_and_waf_pages_are_classified_before_json_parsing() {
-        let waf_html = b"<!DOCTYPE html><html><title>405</title><body>errors.aliyun.com</body></html>";
+        let waf_html =
+            b"<!DOCTYPE html><html><title>405</title><body>errors.aliyun.com</body></html>";
         assert!(matches!(
             Pan115Client::parse_checked_json(405, waf_html),
             Err(HexError::RateLimited(_))
@@ -3950,8 +4015,9 @@ mod tests {
     #[test]
     fn download_info_does_not_attach_cookie_or_force_proxy_for_same_ua() {
         let chrome_payload = br#"{"12345":{"file_name":"Movie.mkv","file_size":"4096","pick_code":"pc99","url":{"url":"https://cdnfhnfile.115cdn.com/Movie.mkv?t=1999999999"}}}"#;
-        let dl = Pan115Client::parse_chrome_download_payload("pc99", "  Infuse/8.0  ", chrome_payload)
-            .unwrap();
+        let dl =
+            Pan115Client::parse_chrome_download_payload("pc99", "  Infuse/8.0  ", chrome_payload)
+                .unwrap();
         assert_eq!(dl.file_name, "Movie.mkv");
         assert_eq!(dl.file_size, 4096);
         assert!(!dl.headers.contains_key("Cookie"));
@@ -4014,8 +4080,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = Pan115Client::from_cookie("UID=10086_A1_1700000000; CID=c1; SEID=s1", None)
-            .unwrap();
+        let client =
+            Pan115Client::from_cookie("UID=10086_A1_1700000000; CID=c1; SEID=s1", None).unwrap();
         client.set_api_endpoints(ApiEndpoints {
             user_info: format!("{base}/nav_super_vip"),
             file_index_info: format!("{base}/index_info"),
@@ -4049,7 +4115,10 @@ mod tests {
         assert!(!free_user.is_vip);
         assert_eq!(free_user.vip_expire, 0);
         assert_eq!(free_user.effective_vip_expire_at(), Some(0));
-        assert_eq!(parse_sso_ent_from_cookie("UID=10086_d1_123; CID=c; SEID=s"), "D1");
+        assert_eq!(
+            parse_sso_ent_from_cookie("UID=10086_d1_123; CID=c; SEID=s"),
+            "D1"
+        );
     }
 
     #[test]
@@ -4072,10 +4141,7 @@ mod tests {
                 "face_l": "//face.115.com/l.png"
             }
         });
-        assert_eq!(
-            extract_user_face_url(&nested),
-            "https://face.115.com/l.png"
-        );
+        assert_eq!(extract_user_face_url(&nested), "https://face.115.com/l.png");
 
         let empty = serde_json::json!({ "face": "   " });
         assert_eq!(extract_user_face_url(&empty), "");
@@ -4117,8 +4183,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = Pan115Client::from_cookie("UID=10086_A1_1700000000; CID=c1; SEID=s1", None)
-            .unwrap();
+        let client =
+            Pan115Client::from_cookie("UID=10086_A1_1700000000; CID=c1; SEID=s1", None).unwrap();
         client.set_account_name("upload-hook-test");
         client.set_api_endpoints(ApiEndpoints {
             upload_info: format!("{base}/upload_info"),
@@ -4200,14 +4266,7 @@ mod tests {
     #[test]
     fn pan115_client_accepts_direct_none_off_proxy_sentinels_and_rejects_invalid() {
         for sentinel in [
-            "direct",
-            "none",
-            "off",
-            " DIRECT ",
-            "\tNone\n",
-            "  OFF  ",
-            "",
-            "   ",
+            "direct", "none", "off", " DIRECT ", "\tNone\n", "  OFF  ", "", "   ",
         ] {
             assert!(
                 Pan115Client::new(Some(sentinel)).is_ok(),
@@ -4246,7 +4305,9 @@ mod tests {
 
         // 2. Empty JSON body produces clear Upstream error rather than raw serde EOF
         let cli = Pan115Client::new(None).unwrap();
-        let empty_err = cli.parse_checked_json_for_client(200, b"   \n ").unwrap_err();
+        let empty_err = cli
+            .parse_checked_json_for_client(200, b"   \n ")
+            .unwrap_err();
         assert!(
             matches!(empty_err, HexError::Upstream { code: 200, ref message } if message.contains("empty response body")),
             "unexpected empty body err: {empty_err:?}"
@@ -4454,13 +4515,19 @@ mod tests {
         // 3. Already signed in (`state=false, errno=0, data.is_sign=1`) treated as success.
         *sign_mode.lock() = "already_signed";
         let already = cli.points_sign_in().await.unwrap();
-        assert_eq!(already.pointer("/data/is_sign").and_then(Value::as_i64), Some(1));
+        assert_eq!(
+            already.pointer("/data/is_sign").and_then(Value::as_i64),
+            Some(1)
+        );
         assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
 
         // 4. Normal sign-in success.
         *sign_mode.lock() = "ok";
         let ok_val = cli.points_sign_in().await.unwrap();
-        assert_eq!(ok_val.pointer("/data/points_num").and_then(Value::as_i64), Some(1));
+        assert_eq!(
+            ok_val.pointer("/data/points_num").and_then(Value::as_i64),
+            Some(1)
+        );
         assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
 
         // 5. Genuinely expired cookie: points_sign returns errno=99 AND cookie_check fails ->
@@ -4571,19 +4638,28 @@ mod tests {
             fetched_at: Some(t0),
             failed_at: None,
         };
-        assert_eq!(state.cached_if_fresh(t0 + Duration::from_secs(60), false), Some("39.1.1"));
+        assert_eq!(
+            state.cached_if_fresh(t0 + Duration::from_secs(60), false),
+            Some("39.1.1")
+        );
         assert_eq!(
             state.cached_if_fresh(t0 + Duration::from_secs(60), true),
             Some("39.1.1"),
             "force refresh within 15m cooldown must reuse cached version"
         );
         assert_eq!(
-            state.cached_if_fresh(t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1), true),
+            state.cached_if_fresh(
+                t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1),
+                true
+            ),
             None,
             "force refresh after 15m cooldown should allow refetch"
         );
         assert_eq!(
-            state.cached_if_fresh(t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1), false),
+            state.cached_if_fresh(
+                t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1),
+                false
+            ),
             Some("39.1.1"),
             "non-forced lookup stays valid for 24h"
         );
@@ -4598,7 +4674,10 @@ mod tests {
             failed_at: Some(t0),
         };
         assert!(failed_state.is_in_failure_backoff(t0 + Duration::from_secs(60)));
-        assert!(!failed_state.is_in_failure_backoff(t0 + APP_VER_FAILURE_BACKOFF + Duration::from_secs(1)));
+        assert!(
+            !failed_state
+                .is_in_failure_backoff(t0 + APP_VER_FAILURE_BACKOFF + Duration::from_secs(1))
+        );
 
         // 2. End-to-end client test: repeated ensure_latest_app_ver(true) within cooldown makes only 1 HTTP request.
         let hits = Arc::new(AtomicUsize::new(0));
@@ -4666,6 +4745,54 @@ mod tests {
             "failing appversion endpoint must back off for 5 minutes"
         );
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn m22_download_dir_folders_aborts_on_zero_progress_pagination_loop() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/downfolders",
+            get(move || {
+                let h = hits_srv.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "state": true,
+                        "data": {
+                            "has_next_page": true,
+                            "list": [
+                                { "fid": "101", "pid": "0", "fn": "Movies" }
+                            ]
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cli = Pan115Client::from_cookie("UID=1_A1_1; CID=2; SEID=3", None).unwrap();
+        cli.set_api_endpoints(ApiEndpoints {
+            downfolders: format!("http://{addr}/downfolders"),
+            ..Default::default()
+        });
+
+        let err = cli.download_dir_folders("rootpc").await.unwrap_err();
+        assert!(matches!(err, HexError::Upstream { .. }), "got: {err:?}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "should abort on second page when 0 new folder IDs are added"
+        );
         srv.abort();
     }
 }

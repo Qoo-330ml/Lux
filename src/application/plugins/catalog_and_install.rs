@@ -986,13 +986,11 @@ impl PluginService {
                 .await
                 .is_ok_and(|metadata| metadata.is_file());
             if is_file
-                && path.extension().is_some_and(|extension| extension == "zip")
+                && path != destination
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.starts_with(&format!("{}-", entry.id)) && path != destination
-                    })
+                    .is_some_and(|name| is_plugin_archive_filename(name, &entry.id))
             {
                 let _ = fs::remove_file(path).await;
             }
@@ -1455,4 +1453,111 @@ async fn find_bundled_plugin_archives(
     }
     candidates.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
     Ok(candidates)
+}
+
+fn is_plugin_archive_filename(file_name: &str, plugin_id: &str) -> bool {
+    let Some(version) = file_name
+        .strip_prefix(plugin_id)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(".zip"))
+    else {
+        return false;
+    };
+    is_valid_archive_semver(version)
+}
+
+fn is_valid_archive_semver(value: &str) -> bool {
+    let (core_and_pre, build) = match value.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (value, None),
+    };
+    if let Some(build) = build
+        && (build.is_empty()
+            || !build.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+    {
+        return false;
+    }
+    let (core, prerelease) = match core_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (core_and_pre, None),
+    };
+    let mut parts = core.split('.');
+    let core_valid = (0..3).all(|_| {
+        parts.next().is_some_and(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
+    }) && parts.next().is_none();
+    if !core_valid {
+        return false;
+    }
+    if let Some(pre) = prerelease
+        && (pre.is_empty()
+            || !pre.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plugin_archive_filename;
+
+    #[test]
+    fn plugin_archive_filename_matches_only_exact_plugin_id_and_valid_semver() {
+        assert!(is_plugin_archive_filename(
+            "org.lux.foo-1.0.0.zip",
+            "org.lux.foo"
+        ));
+        assert!(is_plugin_archive_filename(
+            "org.lux.foo-0.12.3-beta.1.zip",
+            "org.lux.foo"
+        ));
+        assert!(is_plugin_archive_filename(
+            "org.lux.foo-2.3.4+build.5.zip",
+            "org.lux.foo"
+        ));
+        assert!(is_plugin_archive_filename(
+            "org.lux.foo-bar-1.0.0.zip",
+            "org.lux.foo-bar"
+        ));
+
+        // Must never match another plugin whose ID shares a prefix.
+        assert!(!is_plugin_archive_filename(
+            "org.lux.foo-bar-1.0.0.zip",
+            "org.lux.foo"
+        ));
+        assert!(!is_plugin_archive_filename(
+            "org.lux.foo-2-1.0.0.zip",
+            "org.lux.foo"
+        ));
+        assert!(!is_plugin_archive_filename(
+            "org.lux.foo-extra.zip",
+            "org.lux.foo"
+        ));
+        assert!(!is_plugin_archive_filename(
+            "org.lux.foo-1.0.0.tar.gz",
+            "org.lux.foo"
+        ));
+        assert!(!is_plugin_archive_filename(
+            "org.lux.foo-01.0.0.zip",
+            "org.lux.foo"
+        ));
+        assert!(!is_plugin_archive_filename(
+            "org.lux.foo-.zip",
+            "org.lux.foo"
+        ));
+    }
 }

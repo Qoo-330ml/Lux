@@ -84,7 +84,20 @@
         "host.users.setBanState",
         "host.users.setGroup",
         "host.notifications.send",
-        "host.runtime.getPublicBaseUrl"
+        "host.runtime.getPublicBaseUrl",
+        "host.organizer.getNamingConfig",
+        "host.p115.listAccounts",
+        "host.p115.getAccountProfile",
+        "host.p115.createDir",
+        "host.p115.listShareRecursive",
+        "host.p115.shareReceive",
+        "host.p115.shareSend",
+        "host.p115.listDirFiles",
+        "host.p115.listDirEntries",
+        "host.p115.listDirRecursive",
+        "host.p115.resolveDownloadUrl",
+        "host.p115.deleteFiles",
+        "host.p115.cleanRecycleBin"
       ]
     },
     "request": {

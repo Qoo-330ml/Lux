@@ -5,7 +5,7 @@
  *   避免多条 Cookie 堆叠成大段文本框墙；
  * - 全局「同播复制」「自动签到」已上移到页面右侧策略栏，抽屉专注单账号凭据与清理策略。
  */
-import { useEffect, useImperativeHandle, useMemo, useState, type Ref } from "react"
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react"
 import { ChevronDown, ChevronUp, Loader2, Plus, QrCode, RefreshCw, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -65,40 +65,87 @@ export default function CredentialsDialog({
 }: CredentialsDialogProps) {
   const [target, setTarget] = useState<CredentialsTarget | null>(null)
   const [expandedIndex, setExpandedIndex] = useState<number>(-1)
+  const [draftIndices, setDraftIndices] = useState<number[]>([])
+  const targetRef = useRef<CredentialsTarget | null>(null)
+  const draftIndicesRef = useRef<number[]>([])
+  const liveCookiesRef = useRef(cookies)
+
+  useEffect(() => {
+    liveCookiesRef.current = cookies
+  }, [cookies])
+
+  const closeDrawer = useCallback(() => {
+    targetRef.current = null
+    draftIndicesRef.current = []
+    setTarget(null)
+    setDraftIndices([])
+  }, [])
 
   useImperativeHandle(ref, () => ({
     open: (next: CredentialsTarget) => {
+      targetRef.current = next
+      draftIndicesRef.current = []
       setTarget(next)
+      setDraftIndices([])
       setExpandedIndex(next.expandedIndex ?? next.index)
     },
     onCookieRemoved: (type: CookieType, index: number) => {
-      setTarget(prev => {
-        if (!prev || prev.type !== type) return prev
-        if (prev.type === "main_cookies") {
-          const remaining = cookies.main_cookies.length - 1
-          if (remaining <= 0) return null
-          return { ...prev, index: 0 }
+      const prevList = liveCookiesRef.current[type]
+      const nextList = prevList.filter((_, i) => i !== index)
+      liveCookiesRef.current = { ...liveCookiesRef.current, [type]: nextList }
+
+      const prevTarget = targetRef.current
+      if (!prevTarget || prevTarget.type !== type) return
+
+      if (type === "main_cookies") {
+        const nextTarget = nextList.length <= 0 ? null : { ...prevTarget, index: 0 }
+        targetRef.current = nextTarget
+        setTarget(nextTarget)
+      } else {
+        const anchor = prevList[prevTarget.index]
+        const anchorUid = anchor ? extract115UserID(anchor.cookie) : ""
+        const nextDrafts = draftIndicesRef.current
+          .filter(i => i !== index)
+          .map(i => (i > index ? i - 1 : i))
+
+        let nextTarget: CredentialsTarget | null
+        if (prevTarget.index === index) {
+          let reanchorIdx = -1
+          if (anchorUid) {
+            reanchorIdx = nextList.findIndex(entry => extract115UserID(entry.cookie) === anchorUid)
+          }
+          if (reanchorIdx === -1) {
+            reanchorIdx = nextDrafts.find(i => i >= 0 && i < nextList.length) ?? -1
+          }
+          nextTarget = reanchorIdx >= 0 ? { ...prevTarget, index: reanchorIdx } : null
+        } else if (prevTarget.index > index) {
+          nextTarget = { ...prevTarget, index: prevTarget.index - 1 }
+        } else {
+          nextTarget = prevTarget
         }
-        if (prev.index === index) return null
-        if (prev.index > index) return { ...prev, index: prev.index - 1 }
-        return prev
-      })
+
+        targetRef.current = nextTarget
+        draftIndicesRef.current = nextTarget ? nextDrafts : []
+        setTarget(nextTarget)
+        setDraftIndices(draftIndicesRef.current)
+      }
+
       setExpandedIndex(prev => {
         if (prev === index) return -1
         if (prev > index) return prev - 1
         return prev
       })
     },
-  }), [cookies.main_cookies.length])
+  }), [])
 
   useEffect(() => {
     if (!target) return
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTarget(null)
+      if (e.key === "Escape") closeDrawer()
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [target])
+  }, [closeDrawer, target])
 
   const slotItems = useMemo(() => {
     if (!target) return []
@@ -109,11 +156,19 @@ export default function CredentialsDialog({
     const anchor = list[target.index]
     if (!anchor) return []
     const uid = extract115UserID(anchor.cookie)
-    if (!uid) return [{ index: target.index, entry: anchor }]
+    const draftSet = new Set(draftIndices)
+    if (!uid) {
+      return list
+        .map((entry, index) => ({ index, entry }))
+        .filter(item => item.index === target.index || draftSet.has(item.index))
+    }
     return list
       .map((entry, index) => ({ index, entry }))
-      .filter(item => extract115UserID(item.entry.cookie) === uid)
-  }, [cookies, target])
+      .filter(item => {
+        const itemUid = extract115UserID(item.entry.cookie)
+        return itemUid === uid || (draftSet.has(item.index) && !itemUid)
+      })
+  }, [cookies, draftIndices, target])
 
   if (!target || slotItems.length === 0) return null
 
@@ -135,19 +190,24 @@ export default function CredentialsDialog({
 
   const handleManualAdd = () => {
     const newIndex = onAddCookie(target.type, target.type === "guest_cookies" ? primary : undefined)
+    if (target.type === "guest_cookies" && !draftIndicesRef.current.includes(newIndex)) {
+      const nextDrafts = [...draftIndicesRef.current, newIndex]
+      draftIndicesRef.current = nextDrafts
+      setDraftIndices(nextDrafts)
+    }
     setExpandedIndex(newIndex)
   }
 
   const handleScanAppend = () => {
     const type = target.type
     const template = type === "guest_cookies" ? primary : undefined
-    setTarget(null)
+    closeDrawer()
     onScanAppend(type, usedApps, `为「${accountTitle}」扫码新增终端 Cookie`, template)
   }
 
   const handleScanReplace = (slotIndex: number, slotLabel: string) => {
     const type = target.type
-    setTarget(null)
+    closeDrawer()
     onScanReplace(type, slotIndex, usedApps, `扫码覆盖 · ${slotLabel}`)
   }
 
@@ -156,7 +216,7 @@ export default function CredentialsDialog({
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-slate-950/35 backdrop-blur-[2px] transition-opacity"
-        onClick={() => setTarget(null)}
+        onClick={closeDrawer}
       />
 
       {/* Slide-over Panel */}
@@ -185,7 +245,7 @@ export default function CredentialsDialog({
               </div>
             </div>
           </div>
-          <Button variant="ghost" size="icon-sm" onClick={() => setTarget(null)} aria-label="关闭抽屉">
+          <Button variant="ghost" size="icon-sm" onClick={closeDrawer} aria-label="关闭抽屉">
             <X className="h-4 w-4" />
           </Button>
         </div>
@@ -414,7 +474,7 @@ export default function CredentialsDialog({
         {/* Footer */}
         <div className="flex items-center justify-between border-t border-border/80 bg-muted/30 px-4 py-2.5">
           <span className="text-[11px] text-muted-foreground">所有改动将自动进入保存队列</span>
-          <Button size="xs" onClick={() => setTarget(null)}>
+          <Button size="xs" onClick={closeDrawer}>
             完成
           </Button>
         </div>

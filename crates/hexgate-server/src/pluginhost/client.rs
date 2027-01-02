@@ -15,7 +15,7 @@ use hexgate_sources::{
 };
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Wire protocol version between Hexgate core and external `vfs.v1` plugins.
 pub const VFS_API_VERSION: &str = "vfs.v1";
@@ -679,7 +679,8 @@ impl UdsPluginClient {
         let mut data = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| HexError::Network(format!("read UI asset chunk: {e}")))?;
+            let chunk =
+                chunk.map_err(|e| HexError::Network(format!("read UI asset chunk: {e}")))?;
             if data.len() + chunk.len() > MAX_UI_ASSET_BYTES {
                 return Err(HexError::InvalidInput(format!(
                     "ui asset exceeds size limit ({MAX_UI_ASSET_BYTES} bytes)"
@@ -784,13 +785,8 @@ impl UdsPluginClient {
 
     pub async fn delete_instance(&self, id: &str) -> Result<()> {
         let path = Self::instance_path(id, "");
-        self.do_json_empty::<Value>(
-            &self.meta_client,
-            reqwest::Method::DELETE,
-            &path,
-            None,
-        )
-        .await
+        self.do_json_empty::<Value>(&self.meta_client, reqwest::Method::DELETE, &path, None)
+            .await
     }
 
     pub async fn test_instance(&self, id: &str) -> Result<()> {
@@ -881,12 +877,7 @@ impl UdsPluginClient {
             .ok_or_else(|| HexError::NotFound(format!("entry id not found: {entry_id}")))
     }
 
-    pub async fn mkdir(
-        &self,
-        id: &str,
-        parent_ref: &str,
-        dir_name: &str,
-    ) -> Result<PluginEntry> {
+    pub async fn mkdir(&self, id: &str, parent_ref: &str, dir_name: &str) -> Result<PluginEntry> {
         let path = Self::instance_path(id, "mkdir");
         let resp: EntryResponse = self
             .do_json(
@@ -896,9 +887,8 @@ impl UdsPluginClient {
                 Some(&json!({ "parent_ref": parent_ref, "dir_name": dir_name })),
             )
             .await?;
-        resp.entry.ok_or_else(|| {
-            HexError::Serialization("mkdir response missing entry payload".into())
-        })
+        resp.entry
+            .ok_or_else(|| HexError::Serialization("mkdir response missing entry payload".into()))
     }
 
     pub async fn move_entry(&self, id: &str, dst_dir_ref: &str, refs: &[String]) -> Result<()> {
@@ -945,12 +935,7 @@ impl UdsPluginClient {
         .await
     }
 
-    pub async fn search(
-        &self,
-        id: &str,
-        keyword: &str,
-        dir_ref: &str,
-    ) -> Result<Vec<PluginEntry>> {
+    pub async fn search(&self, id: &str, keyword: &str, dir_ref: &str) -> Result<Vec<PluginEntry>> {
         let path = Self::instance_path(id, "search");
         let resp: EntriesResponse = self
             .do_json(
@@ -965,13 +950,8 @@ impl UdsPluginClient {
 
     pub async fn space(&self, id: &str) -> Result<PluginSpaceInfo> {
         let path = Self::instance_path(id, "space");
-        self.do_json::<Value, PluginSpaceInfo>(
-            &self.meta_client,
-            reqwest::Method::GET,
-            &path,
-            None,
-        )
-        .await
+        self.do_json::<Value, PluginSpaceInfo>(&self.meta_client, reqwest::Method::GET, &path, None)
+            .await
     }
 
     pub async fn resolve_stream(
@@ -1244,7 +1224,12 @@ impl UdsPluginClient {
         let op = format!("downloader/{clean_ep}");
         let path = Self::instance_path(id, &op);
         let resp = self
-            .send_json_raw(&self.meta_client, reqwest::Method::POST, &path, Some(payload))
+            .send_json_raw(
+                &self.meta_client,
+                reqwest::Method::POST,
+                &path,
+                Some(payload),
+            )
             .await?;
         let bytes = resp
             .bytes()
@@ -1254,7 +1239,9 @@ impl UdsPluginClient {
             return Ok(json!({ "ok": true }));
         }
         serde_json::from_slice(&bytes).map_err(|e| {
-            HexError::Serialization(format!("decode downloader action response ({clean_ep}): {e}"))
+            HexError::Serialization(format!(
+                "decode downloader action response ({clean_ep}): {e}"
+            ))
         })
     }
 }

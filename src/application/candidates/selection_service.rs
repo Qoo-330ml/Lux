@@ -504,6 +504,7 @@ impl MetadataSelectionService {
                         item_id,
                         current.season_number,
                         context,
+                        Some(image_policy.metadata_write_target),
                         &page_caches.nfo_projection,
                     )
                     .await?
@@ -514,10 +515,16 @@ impl MetadataSelectionService {
                         item_id,
                         current.season_number,
                         context,
+                        Some(image_policy.metadata_write_target),
                     )
                     .await?
             } else {
-                self.nfo.read_item_projection(item_id).await?
+                self.nfo
+                    .read_item_projection_with_write_target(
+                        item_id,
+                        Some(image_policy.metadata_write_target),
+                    )
+                    .await?
             };
             let current_ids = current_provider_ids(current);
             let disk_details = disk_projection
@@ -1135,6 +1142,7 @@ impl MetadataSelectionService {
         );
         let mut conflicted_nfo_provider_ids = None;
         if matches!(mode, MetadataSelectionMode::FillMissing) || options.supplemental {
+            let write_target = resolved_image_policy.map(|policy| policy.metadata_write_target);
             let loaded_projection;
             let projection = match options.prefetch.nfo_projection {
                 Some(projection) => Some(projection),
@@ -1146,10 +1154,15 @@ impl MetadataSelectionService {
                                     item_id,
                                     current.season_number,
                                     context,
+                                    write_target,
                                 )
                                 .await?
                         }
-                        None => self.nfo.read_item_projection(item_id).await?,
+                        None => {
+                            self.nfo
+                                .read_item_projection_with_write_target(item_id, write_target)
+                                .await?
+                        }
                     };
                     loaded_projection.as_ref()
                 }

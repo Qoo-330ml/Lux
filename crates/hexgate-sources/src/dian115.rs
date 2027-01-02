@@ -17,18 +17,18 @@ use base64::Engine as _;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _, Utc};
 use hexgate_core::{HexError, PluginInstanceConfig, Result};
 use hexgate_subscription::CandidateInput;
-use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
-use rand::rngs::OsRng;
+use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use rand::RngCore as _;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::bencode::extract_magnet_info_hash;
 use crate::{
-    configure_http_client, make_fingerprint, DiagnoseCheck, ResourceSource, SearchQuery,
-    SourceActionResponse, SourceDiagnoseResult, SourceItem, SourceItemsResponse, SourcePayload,
+    DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse, SourceDiagnoseResult,
+    SourceItem, SourceItemsResponse, SourcePayload, configure_http_client, make_fingerprint,
 };
 
 pub const DEFAULT_DIAN115_BASE_URL: &str = "https://m.dian115.com";
@@ -63,8 +63,7 @@ pub fn dian115_scheduled_actions() -> Vec<Dian115ScheduledActionSpec> {
         enabled_by_default: false,
     }]
 }
-const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const RESOURCE_KEY_MASK: [u8; 4] = [55, 161, 92, 233];
 const DEFAULT_MAX_UNLOCKS_PER_MIN: usize = 4;
 const HARD_MAX_UNLOCKS_PER_MIN: usize = 6;
@@ -204,7 +203,10 @@ pub fn sign_portal_request(
 fn de_flex_i64<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
     let val = Value::deserialize(d)?;
     Ok(match val {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
         Value::String(s) => s
             .trim()
             .parse::<i64>()
@@ -249,7 +251,9 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-fn de_flex_string_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+fn de_flex_string_vec<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
     let val = Value::deserialize(d)?;
     Ok(match val {
         Value::Array(arr) => arr
@@ -297,7 +301,9 @@ fn parse_flex_int_vec(val: &Value) -> Vec<i32> {
     }
 }
 
-fn de_flex_file_list<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+fn de_flex_file_list<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
     let val = Value::deserialize(d)?;
     Ok(parse_flex_file_list(&val))
 }
@@ -1071,7 +1077,10 @@ fn merge_legacy_persisted_state(dst: &mut PersistedState, mut legacy: PersistedS
         let should_replace = match dst.account_checkins.get(&acct_key) {
             None => true,
             Some(cur) => {
-                c.date > cur.date || (c.date == cur.date && cur.result.trim().is_empty() && !c.result.trim().is_empty())
+                c.date > cur.date
+                    || (c.date == cur.date
+                        && cur.result.trim().is_empty()
+                        && !c.result.trim().is_empty())
             }
         };
         if should_replace {
@@ -1135,7 +1144,11 @@ impl Dian115StateStore {
                         }
                     })
                     .collect();
-                let name = if safe.is_empty() { "default".into() } else { safe };
+                let name = if safe.is_empty() {
+                    "default".into()
+                } else {
+                    safe
+                };
                 let filename = format!("{name}.json");
                 let canonical = dir.join("dian115").join(&filename);
                 // Legacy Go external-plugin path: pluginhost passed `-state-dir <state_dir>/dian115`
@@ -1381,9 +1394,7 @@ fn is_local_or_lan_endpoint(endpoint: &str) -> bool {
     if let Ok(ip) = low.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
-            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
         };
     }
     false
@@ -1646,7 +1657,9 @@ impl Dian115Client {
                 Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
                 "HTTP 429 请求过于频繁",
             );
-            return Err(HexError::RateLimited("颠影返回 HTTP 429，已进入风控冷却".into()));
+            return Err(HexError::RateLimited(
+                "颠影返回 HTTP 429，已进入风控冷却".into(),
+            ));
         }
         if status == 403 {
             let low = String::from_utf8_lossy(body).to_ascii_lowercase();
@@ -1704,8 +1717,10 @@ impl Dian115Client {
         // Step 1: browser-challenge
         let chal_resp = self
             .apply_common_headers(
-                self.http
-                    .get(format!("{}/api/portal/auth/browser-challenge", self.base_url)),
+                self.http.get(format!(
+                    "{}/api/portal/auth/browser-challenge",
+                    self.base_url
+                )),
                 "GET",
                 "/me",
             )
@@ -1723,8 +1738,8 @@ impl Dian115Client {
                 "browser-challenge HTTP {chal_status}"
             )));
         }
-        let chal: Value = serde_json::from_slice(&chal_body)
-            .map_err(|e| HexError::Parse(e.to_string()))?;
+        let chal: Value =
+            serde_json::from_slice(&chal_body).map_err(|e| HexError::Parse(e.to_string()))?;
         let proof = chal
             .get("proof")
             .and_then(Value::as_str)
@@ -1762,10 +1777,9 @@ impl Dian115Client {
                 "browser-session HTTP {sess_status}"
             )));
         }
-        let browser_cookie =
-            extract_cookie_from_headers(&sess_headers, "__Host-portal_browser");
-        let sess: Value = serde_json::from_slice(&sess_body)
-            .map_err(|e| HexError::Parse(e.to_string()))?;
+        let browser_cookie = extract_cookie_from_headers(&sess_headers, "__Host-portal_browser");
+        let sess: Value =
+            serde_json::from_slice(&sess_body).map_err(|e| HexError::Parse(e.to_string()))?;
         if browser_cookie.is_empty() {
             return Err(HexError::upstream(
                 "browser-session 未返回 __Host-portal_browser Cookie",
@@ -1994,11 +2008,14 @@ impl Dian115Client {
             let sk = sk.ok_or_else(|| HexError::Crypto("browser signing key missing".into()))?;
             let ts_ms = Utc::now().timestamp_millis() + offset_ms;
             let nonce = random_nonce_b64url(24);
-            let sig = sign_portal_request(&sk, method, path_with_query, ts_ms, &nonce, include_query);
+            let sig =
+                sign_portal_request(&sk, method, path_with_query, ts_ms, &nonce, include_query);
 
-            let req_method = reqwest::Method::from_bytes(method.as_bytes())
-                .unwrap_or(reqwest::Method::GET);
-            let mut req = self.http.request(req_method, format!("{}{path_with_query}", self.base_url));
+            let req_method =
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+            let mut req = self
+                .http
+                .request(req_method, format!("{}{path_with_query}", self.base_url));
             req = self.apply_common_headers(req, method, referer_path);
             if let Some(p) = payload {
                 req = req.json(p);
@@ -2029,7 +2046,11 @@ impl Dian115Client {
 
             let env_code = serde_json::from_slice::<Value>(&body)
                 .ok()
-                .and_then(|v| v.get("code").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()))
+                .and_then(|v| {
+                    v.get("code")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                })
                 .unwrap_or_default();
 
             if has_query
@@ -2106,7 +2127,9 @@ impl Dian115Client {
             .signed_request_raw("GET", "/api/portal/me/entitlements", "/me", None, true)
             .await?;
         if status == 404 || status == 405 {
-            return Err(HexError::Unsupported("entitlements endpoint unsupported".into()));
+            return Err(HexError::Unsupported(
+                "entitlements endpoint unsupported".into(),
+            ));
         }
         let val: Value =
             serde_json::from_slice(&body).map_err(|e| HexError::Parse(e.to_string()))?;
@@ -2114,10 +2137,9 @@ impl Dian115Client {
         if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
             return Err(HexError::upstream(format!("entitlements HTTP {status}")));
         }
-        let mut ent: PortalEntitlements = serde_json::from_value(
-            val.get("entitlements").cloned().unwrap_or(Value::Null),
-        )
-        .map_err(|e| HexError::Parse(e.to_string()))?;
+        let mut ent: PortalEntitlements =
+            serde_json::from_value(val.get("entitlements").cloned().unwrap_or(Value::Null))
+                .map_err(|e| HexError::Parse(e.to_string()))?;
         if ent.usage.date.is_empty() {
             ent.usage.date = today.clone();
         }
@@ -2276,7 +2298,10 @@ impl Dian115Client {
         {
             return Ok(resp.clone());
         }
-        let path = format!("/api/portal/resource-detail?key={}", urlencoding::encode(key));
+        let path = format!(
+            "/api/portal/resource-detail?key={}",
+            urlencoding::encode(key)
+        );
         let referer = format!("/r/{key}");
         let (status, body, _) = self
             .signed_request_raw("GET", &path, &referer, None, true)
@@ -2306,7 +2331,8 @@ impl Dian115Client {
                 ..Default::default()
             });
         }
-        if !(200..300).contains(&status) || (!out.code.is_empty() && !out.code.eq_ignore_ascii_case("ok"))
+        if !(200..300).contains(&status)
+            || (!out.code.is_empty() && !out.code.eq_ignore_ascii_case("ok"))
         {
             return Err(HexError::upstream(format!(
                 "查询颠影资源失败 (HTTP {status}): {}",
@@ -2440,7 +2466,11 @@ impl Dian115Client {
                 }
                 return Err(UnlockRejection {
                     code,
-                    message: if msg.is_empty() { "今日解锁已达上限".into() } else { msg },
+                    message: if msg.is_empty() {
+                        "今日解锁已达上限".into()
+                    } else {
+                        msg
+                    },
                     failover_safe: true,
                     source_err: None,
                 });
@@ -2448,7 +2478,11 @@ impl Dian115Client {
             if code == "points_insufficient" || msg.contains("积分不足") {
                 return Err(UnlockRejection {
                     code,
-                    message: if msg.is_empty() { "积分不足".into() } else { msg },
+                    message: if msg.is_empty() {
+                        "积分不足".into()
+                    } else {
+                        msg
+                    },
                     failover_safe: true,
                     source_err: None,
                 });
@@ -2457,7 +2491,11 @@ impl Dian115Client {
                 self.trigger_cooldown(Duration::from_secs(15), "解锁冷却中");
                 return Err(UnlockRejection {
                     code,
-                    message: if msg.is_empty() { "解锁冷却中".into() } else { msg },
+                    message: if msg.is_empty() {
+                        "解锁冷却中".into()
+                    } else {
+                        msg
+                    },
                     failover_safe: true,
                     source_err: None,
                 });
@@ -2485,12 +2523,20 @@ impl Dian115Client {
             raw.get("url").and_then(Value::as_str).unwrap_or(""),
         ]);
         let share_code = first_non_empty(&[
-            payload.get("share_code").and_then(Value::as_str).unwrap_or(""),
+            payload
+                .get("share_code")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
             raw.get("share_code").and_then(Value::as_str).unwrap_or(""),
         ]);
         let rc_raw = first_non_empty(&[
-            payload.get("receive_code").and_then(Value::as_str).unwrap_or(""),
-            raw.get("receive_code").and_then(Value::as_str).unwrap_or(""),
+            payload
+                .get("receive_code")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            raw.get("receive_code")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
         ]);
         let (resolved_url, receive_code) = normalize_unlocked_link(&raw_url, &share_code, &rc_raw);
         if resolved_url.is_empty() {
@@ -2504,9 +2550,18 @@ impl Dian115Client {
 
         let already = raw.get("already").and_then(Value::as_bool).unwrap_or(false)
             || raw.get("owner").and_then(Value::as_bool).unwrap_or(false)
-            || unlock.get("already").and_then(Value::as_bool).unwrap_or(false)
-            || unlock.get("owner").and_then(Value::as_bool).unwrap_or(false)
-            || unlock.get("is_unlocked").and_then(Value::as_bool).unwrap_or(false);
+            || unlock
+                .get("already")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || unlock
+                .get("owner")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || unlock
+                .get("is_unlocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let cost = unlock
             .get("cost_points")
             .or_else(|| raw.get("cost_points"))
@@ -2532,7 +2587,10 @@ impl Dian115Client {
             cost_points: cost.max(0),
             already,
             owner: raw.get("owner").and_then(Value::as_bool).unwrap_or(false)
-                || unlock.get("owner").and_then(Value::as_bool).unwrap_or(false),
+                || unlock
+                    .get("owner")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
         })
     }
 
@@ -2640,12 +2698,24 @@ impl Dian115Client {
         for (k, def) in [("sort", "new"), ("page", "1"), ("size", "16")] {
             let v = params
                 .get(k)
-                .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| def.to_owned());
             qp.push(format!("{k}={}", urlencoding::encode(&v)));
         }
-        for k in ["q", "unlock_state", "min_cost", "max_cost", "min_size_gb", "max_size_gb", "published_days"] {
+        for k in [
+            "q",
+            "unlock_state",
+            "min_cost",
+            "max_cost",
+            "min_size_gb",
+            "max_size_gb",
+            "published_days",
+        ] {
             if let Some(v) = params.get(k) {
                 let s = match v {
                     Value::String(s) => s.trim().to_owned(),
@@ -2672,7 +2742,11 @@ impl Dian115Client {
         for (k, def) in [("sort", "updated"), ("page", "1"), ("size", "30")] {
             let v = params
                 .get(k)
-                .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| def.to_owned());
             qp.push(format!("{k}={}", urlencoding::encode(&v)));
@@ -2984,9 +3058,12 @@ impl Dian115Config {
             proxy_url,
             insecure_tls: inst.insecure_tls || yaml_bool("insecure_tls", false),
             auto_unlock_paid: yaml_bool("auto_unlock_paid", false),
-            max_unlock_cost_per_item: yaml_i64("max_unlock_cost_per_item", default_max_cost() as i64)
+            max_unlock_cost_per_item: yaml_i64(
+                "max_unlock_cost_per_item",
+                default_max_cost() as i64,
+            ) as i32,
+            daily_point_budget: yaml_i64("daily_point_budget", default_daily_budget() as i64)
                 as i32,
-            daily_point_budget: yaml_i64("daily_point_budget", default_daily_budget() as i64) as i32,
             min_points_reserve: yaml_i64("min_points_reserve", default_min_reserve() as i64) as i32,
             daily_unlock_reserve: yaml_i64("daily_unlock_reserve", 0) as i32,
             include_offline: yaml_bool("include_offline", true),
@@ -3045,11 +3122,7 @@ fn parse_yaml_account_value(val: &serde_yaml_ng::Value) -> Result<Vec<Dian115Acc
                         let password = get_s("password");
                         let token = {
                             let t = get_s("token");
-                            if !t.is_empty() {
-                                t
-                            } else {
-                                get_s("cookie")
-                            }
+                            if !t.is_empty() { t } else { get_s("cookie") }
                         };
                         if !email.is_empty() || !token.is_empty() {
                             out.push(Dian115AccountSpec {
@@ -3088,7 +3161,10 @@ struct KnownShareMeta {
 
 /// Parse multi-account textarea lines (`email|password` or `email|password|portal_token`).
 pub fn parse_extra_account_lines(raw: &str) -> Result<Vec<Dian115AccountSpec>> {
-    let norm = raw.replace("\r\n", "\n").replace('\r', "\n").replace('｜', "|");
+    let norm = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('｜', "|");
     let mut out = Vec::new();
     for (idx, line) in norm.lines().enumerate() {
         let trimmed = line.trim();
@@ -3178,8 +3254,7 @@ impl Dian115Source {
             .unwrap_or_default();
         let store = Arc::new(Dian115StateStore::open(None, &id_str));
 
-        let use_nullbr =
-            !app_id_str.is_empty() && !base.to_ascii_lowercase().contains("dian115");
+        let use_nullbr = !app_id_str.is_empty() && !base.to_ascii_lowercase().contains("dian115");
         let accounts = if !use_nullbr {
             let client = Arc::new(Dian115Client::new(
                 base.clone(),
@@ -3207,8 +3282,16 @@ impl Dian115Source {
         Self {
             id: id_str,
             base_url: base,
-            nullbr_app_id: if use_nullbr { app_id_str } else { String::new() },
-            nullbr_api_key: if use_nullbr { api_key_str } else { String::new() },
+            nullbr_app_id: if use_nullbr {
+                app_id_str
+            } else {
+                String::new()
+            },
+            nullbr_api_key: if use_nullbr {
+                api_key_str
+            } else {
+                String::new()
+            },
             http,
             accounts,
             store,
@@ -3234,13 +3317,8 @@ impl Dian115Source {
             .map_err(|e| HexError::InvalidInput(format!("颠影站点地址无效: {e}")))?;
 
         let proxy = (!cfg.proxy_url.trim().is_empty()).then_some(cfg.proxy_url.as_str());
-        let http = configure_http_client(
-            20,
-            proxy,
-            cfg.insecure_tls,
-            Some(DEFAULT_USER_AGENT),
-            false,
-        )?;
+        let http =
+            configure_http_client(20, proxy, cfg.insecure_tls, Some(DEFAULT_USER_AGENT), false)?;
         let store = Arc::new(Dian115StateStore::open(cfg.state_dir.as_deref(), &cfg.id));
         let solver = (!cfg.turnstile_solver_url.trim().is_empty()).then(|| {
             TurnstileSolverClient::new(&cfg.turnstile_solver_url, &cfg.turnstile_solver_key)
@@ -3504,7 +3582,8 @@ impl Dian115Source {
                 }
             };
             let pts = acc.client.last_known_points();
-            if enforce_reserve && cost > 0
+            if enforce_reserve
+                && cost > 0
                 && let Some(p) = pts
             {
                 if self.min_points_reserve > 0 && p - cost < self.min_points_reserve {
@@ -3699,7 +3778,10 @@ impl Dian115Source {
                         share_kind: if !res.share_kind.is_empty() {
                             res.share_kind.clone()
                         } else {
-                            known.as_ref().map(|k| k.share_kind.clone()).unwrap_or_default()
+                            known
+                                .as_ref()
+                                .map(|k| k.share_kind.clone())
+                                .unwrap_or_default()
                         },
                         offline_type: if !res.offline_type.is_empty() {
                             res.offline_type.clone()
@@ -3778,9 +3860,7 @@ impl Dian115Source {
         if raw.starts_with("dian115:")
             && let Some((sid, rid)) = parse_external_id(raw)
         {
-            return self
-                .unlock_share_payload(sid, rid, allow_paid_unlock)
-                .await;
+            return self.unlock_share_payload(sid, rid, allow_paid_unlock).await;
         }
 
         // 3. Explicit `share:<id>` or share URL (`https://m.dian115.com/s/<share_id>`).
@@ -3940,9 +4020,8 @@ impl Dian115Source {
             let inline_raw = first_non_empty(&[&s.url_115, &s.url]);
             let (inline_url, _) =
                 normalize_unlocked_link(&inline_raw, &s.share_code, &s.receive_code);
-            let direct_or_unlocked = s.is_unlocked
-                || self.store.get_unlocked(s.id).is_some()
-                || !inline_url.is_empty();
+            let direct_or_unlocked =
+                s.is_unlocked || self.store.get_unlocked(s.id).is_some() || !inline_url.is_empty();
             (!direct_or_unlocked, s.unlock_cost.max(0), s.id)
         });
         let chosen = candidates[0];
@@ -3981,8 +4060,9 @@ impl Dian115Source {
         external_id: &str,
         allow_paid_unlock: bool,
     ) -> Result<SourcePayload> {
-        let (share_id, resource_id) = parse_external_id(external_id)
-            .ok_or_else(|| HexError::InvalidInput(format!("无效的颠影资源标识: {external_id:?}")))?;
+        let (share_id, resource_id) = parse_external_id(external_id).ok_or_else(|| {
+            HexError::InvalidInput(format!("无效的颠影资源标识: {external_id:?}"))
+        })?;
         self.unlock_share_payload(share_id, resource_id, allow_paid_unlock)
             .await
     }
@@ -4212,9 +4292,7 @@ impl Dian115Source {
                     "account_count": accounts.len(),
                     "accounts": entries,
                 });
-                if has_any_entitlements
-                    && let Some(obj) = data.as_object_mut()
-                {
+                if has_any_entitlements && let Some(obj) = data.as_object_mut() {
                     obj.insert("total_unlock_remaining".into(), json!(total_unlock_rem));
                     obj.insert("total_unlock_limit".into(), json!(total_unlock_limit));
                     obj.insert("has_unlimited_unlock".into(), json!(has_unlimited_unlock));
@@ -4230,7 +4308,10 @@ impl Dian115Source {
             }
             "entitlements" => {
                 let accounts = self.select_accounts(params)?;
-                let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let force = params
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let mut total_points = 0i64;
                 let mut total_unlock_rem = 0i64;
                 let mut total_unlock_limit = 0i64;
@@ -4361,7 +4442,11 @@ impl Dian115Source {
                 })
             }
             "list_big_packages" => {
-                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let cli = &self
+                    .read_clients()
+                    .first()
+                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?
+                    .client;
                 let data = cli.list_big_packages(params).await?;
                 Ok(SourceActionResponse {
                     ok: true,
@@ -4399,8 +4484,7 @@ impl Dian115Source {
                 if let Some(e) = last_err {
                     return Err(e);
                 }
-                let detail = detail_opt
-                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?;
+                let detail = detail_opt.ok_or_else(|| HexError::Config("未配置颠影账号".into()))?;
                 let res_id = if detail.resource.id > 0 {
                     detail.resource.id
                 } else {
@@ -4522,7 +4606,11 @@ impl Dian115Source {
                 })
             }
             "list_collections" => {
-                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let cli = &self
+                    .read_clients()
+                    .first()
+                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?
+                    .client;
                 let data = cli.list_collections(params).await?;
                 Ok(SourceActionResponse {
                     ok: true,
@@ -4551,8 +4639,8 @@ impl Dian115Source {
                 if let Some(e) = last_err {
                     return Err(e);
                 }
-                let (col_raw, items_raw) = col_pair
-                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?;
+                let (col_raw, items_raw) =
+                    col_pair.ok_or_else(|| HexError::Config("未配置颠影账号".into()))?;
                 let col_obj = col_raw
                     .get("collection")
                     .filter(|v| v.is_object())
@@ -4637,7 +4725,11 @@ impl Dian115Source {
                             if json_flex_str(obj.get("detail_url")).is_empty() {
                                 obj.insert(
                                     "detail_url".into(),
-                                    json!(format!("{}{}", self.base_url, share_page_path(share_id))),
+                                    json!(format!(
+                                        "{}{}",
+                                        self.base_url,
+                                        share_page_path(share_id)
+                                    )),
                                 );
                             }
                         }
@@ -4791,8 +4883,11 @@ impl Dian115Source {
 
                 let (first_acc, first_me) = first_ok.unwrap();
                 let uid_fallback = format!("UID {}", first_me.user.id);
-                let user_label =
-                    first_non_empty(&[&first_me.user.nickname, &first_me.user.username, &uid_fallback]);
+                let user_label = first_non_empty(&[
+                    &first_me.user.nickname,
+                    &first_me.user.username,
+                    &uid_fallback,
+                ]);
                 let failed = accounts.len().saturating_sub(ok_count);
                 let message = if accounts.len() == 1 {
                     format!(
@@ -4829,7 +4924,11 @@ impl Dian115Source {
                 })
             }
             "test_turnstile" => {
-                let cli = &self.read_clients().first().ok_or_else(|| HexError::Config("未配置颠影账号".into()))?.client;
+                let cli = &self
+                    .read_clients()
+                    .first()
+                    .ok_or_else(|| HexError::Config("未配置颠影账号".into()))?
+                    .client;
                 let pol = cli.get_policy().await?;
                 if !pol.turnstile_enabled {
                     return Ok(SourceActionResponse {
@@ -4853,13 +4952,19 @@ impl Dian115Source {
                     data: json!({ "cleared": cleared }),
                 })
             }
-            _ => Err(HexError::Unsupported(format!("不支持的颠影动作: {action_id}"))),
+            _ => Err(HexError::Unsupported(format!(
+                "不支持的颠影动作: {action_id}"
+            ))),
         }
     }
 
     async fn search_nullbr_fallback(&self, query: &SearchQuery) -> Result<Vec<SourceItem>> {
         let url = if let Some(tmdb_id) = query.tmdb_id {
-            let kind = if query.media_type == "tv" { "tv" } else { "movie" };
+            let kind = if query.media_type == "tv" {
+                "tv"
+            } else {
+                "movie"
+            };
             format!("{}/{kind}/{tmdb_id}/115", self.base_url)
         } else {
             format!(
@@ -4977,7 +5082,8 @@ impl Dian115Source {
                                 unlock_cost: entry
                                     .get("min_unlock_cost")
                                     .and_then(Value::as_i64)
-                                    .unwrap_or(0) as i32,
+                                    .unwrap_or(0)
+                                    as i32,
                                 ..Default::default()
                             });
                         }
@@ -5006,7 +5112,11 @@ impl Dian115Source {
         let mut detail = None;
         let mut last_err = None;
         for acc in self.read_clients() {
-            match acc.client.get_resource_detail(media_type, tmdb_id, season).await {
+            match acc
+                .client
+                .get_resource_detail(media_type, tmdb_id, season)
+                .await
+            {
                 Ok(d) => {
                     detail = Some(d);
                     last_err = None;
@@ -5066,7 +5176,8 @@ impl Dian115Source {
                 unlock_cost = 0;
             } else {
                 let inline_raw = first_non_empty(&[&sh.url_115, &sh.url]);
-                let (u, rc) = normalize_unlocked_link(&inline_raw, &sh.share_code, &sh.receive_code);
+                let (u, rc) =
+                    normalize_unlocked_link(&inline_raw, &sh.share_code, &sh.receive_code);
                 if !u.is_empty() {
                     download_url = u;
                     receive_code = rc;
@@ -5076,13 +5187,16 @@ impl Dian115Source {
                 }
             }
 
-            let ed2k = if source_kind == "ed2k" && download_url.to_ascii_lowercase().starts_with("ed2k://") {
+            let ed2k = if source_kind == "ed2k"
+                && download_url.to_ascii_lowercase().starts_with("ed2k://")
+            {
                 download_url.clone()
             } else {
                 String::new()
             };
 
-            let (title, subtitle) = build_share_title_and_subtitle(&detail.resource, sh, media_type, season);
+            let (title, subtitle) =
+                build_share_title_and_subtitle(&detail.resource, sh, media_type, season);
             let item_season = if media_type == "tv" {
                 if sh.season > 0 {
                     sh.season
@@ -5193,7 +5307,11 @@ impl ResourceSource for Dian115Source {
                 ok: true,
                 message: format!(
                     "站点可达，Turnstile {}",
-                    if pol.turnstile_enabled { "开启" } else { "关闭" }
+                    if pol.turnstile_enabled {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
                 ),
             }),
             Err(e) => {
@@ -5368,7 +5486,10 @@ pub fn extract_portal_token(raw: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("cookie:") {
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"cookie:"))
+    {
         s = s[7..].trim();
     }
     if !s.contains('=') {
@@ -5484,7 +5605,11 @@ fn classify_portal_share(sh: &PortalShare) -> (&'static str, &'static str) {
     }
 }
 
-fn normalize_unlocked_link(raw_url: &str, share_code: &str, receive_code: &str) -> (String, String) {
+fn normalize_unlocked_link(
+    raw_url: &str,
+    share_code: &str,
+    receive_code: &str,
+) -> (String, String) {
     let mut u = raw_url.trim().to_owned();
     let mut rc = receive_code.trim().to_owned();
     let sc = share_code.trim();
@@ -5496,7 +5621,8 @@ fn normalize_unlocked_link(raw_url: &str, share_code: &str, receive_code: &str) 
         }
         return (u, rc);
     }
-    if !u.is_empty() && rc.is_empty()
+    if !u.is_empty()
+        && rc.is_empty()
         && let Ok(parsed) = reqwest::Url::parse(&u)
     {
         for (k, v) in parsed.query_pairs() {
@@ -5608,7 +5734,8 @@ fn resolve_share_episode_range(sh: &PortalShare, base_title: &str) -> (i32, i32)
     }
     if sh.episode_count > 1 {
         let lower = base_title.to_ascii_lowercase();
-        if lower.contains("e01") || base_title.contains("第01集") || base_title.contains("第1集") {
+        if lower.contains("e01") || base_title.contains("第01集") || base_title.contains("第1集")
+        {
             return (1, sh.episode_count);
         }
     }
@@ -5676,10 +5803,7 @@ fn build_share_title_and_subtitle(
     let chn_sub_bool = chn_sub_raw.eq_ignore_ascii_case("true") || chn_sub_raw == "1";
     let chn_sub_non_false =
         !chn_sub_raw.is_empty() && !chn_sub_raw.eq_ignore_ascii_case("false") && chn_sub_raw != "0";
-    if sh.has_chinese_subtitle
-        || chn_sub_bool
-        || chn_sub_non_false
-        || subtitle_label.contains('中')
+    if sh.has_chinese_subtitle || chn_sub_bool || chn_sub_non_false || subtitle_label.contains('中')
     {
         let sub_tag = if !chn_sub_raw.is_empty()
             && !is_literal_bool_str(chn_sub_raw)
@@ -5761,7 +5885,10 @@ mod tests {
         let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(expected_bytes);
         assert_eq!(key, expected);
         assert_eq!(decode_resource_key(&key).unwrap(), "1|tmdb|movie|693134|0");
-        assert_eq!(resource_page_path("tv", 1399, 0), format!("/r/{}", encode_resource_key("tmdb", "tv", 1399, 1)));
+        assert_eq!(
+            resource_page_path("tv", 1399, 0),
+            format!("/r/{}", encode_resource_key("tmdb", "tv", 1399, 1))
+        );
     }
 
     #[test]
@@ -5863,10 +5990,9 @@ mod tests {
         assert!(ent.permissions.is_empty());
         assert_eq!(ent.resets_at, "");
 
-        let pol: PortalPolicy = serde_json::from_str(
-            r#"{"turnstile_enabled":null,"turnstile_site_key":null}"#,
-        )
-        .unwrap();
+        let pol: PortalPolicy =
+            serde_json::from_str(r#"{"turnstile_enabled":null,"turnstile_site_key":null}"#)
+                .unwrap();
         assert!(!pol.turnstile_enabled);
         assert_eq!(pol.turnstile_site_key, "");
 
@@ -5936,7 +6062,8 @@ mod tests {
                     {
                         header_end = Some(pos + 4);
                         for line in String::from_utf8_lossy(&data[..pos]).lines() {
-                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
                             {
                                 cl = v.trim().parse::<usize>().ok();
                             }
@@ -5959,7 +6086,9 @@ mod tests {
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("");
                 let low = raw.to_ascii_lowercase();
-                if low.contains("x-portal-browser-sig:") && low.contains("x-portal-browser-proof: proof-ok") {
+                if low.contains("x-portal-browser-sig:")
+                    && low.contains("x-portal-browser-proof: proof-ok")
+                {
                     sig_c.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 let (ct, body, extra) = if path == "/api/portal/auth/browser-challenge" {
@@ -6020,7 +6149,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = src.execute_action("account_info", &json!({})).await.unwrap();
+        let resp = src
+            .execute_action("account_info", &json!({}))
+            .await
+            .unwrap();
         assert!(resp.ok);
         assert_eq!(resp.data.get("points").and_then(Value::as_i64), Some(88));
         assert!(sig_header_seen.load(std::sync::atomic::Ordering::SeqCst));
@@ -6133,7 +6265,7 @@ extra:
 
     #[tokio::test]
     async fn big_package_and_collection_detail_backfill_local_unlock_cache_and_actions_align_with_go()
-    {
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -6160,7 +6292,8 @@ extra:
                     {
                         header_end = Some(pos + 4);
                         for line in String::from_utf8_lossy(&data[..pos]).lines() {
-                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
                             {
                                 cl = v.trim().parse::<usize>().ok();
                             }
@@ -6522,103 +6655,102 @@ extra:
                         .unwrap_or("");
                     let is_acc2 = req.contains("tok-b2");
 
-                    let (status_line, body, extra) =
-                        if path == "/api/portal/auth/browser-challenge" {
-                            (
-                                "HTTP/1.1 200 OK",
-                                json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 })
-                                    .to_string(),
-                                "",
-                            )
-                        } else if path == "/api/portal/auth/browser-session" {
-                            (
-                                "HTTP/1.1 200 OK",
-                                json!({
-                                    "code": "ok",
-                                    "server_time_ms": Utc::now().timestamp_millis(),
-                                    "ttl": 600
-                                })
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 600
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=bsid-w18; Path=/\r\n",
+                        )
+                    } else if path == "/api/portal/me" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "user": {
+                                    "id": 1,
+                                    "username": "u1",
+                                    "nickname": "Tester",
+                                    "points": 320,
+                                    "vip": true
+                                },
+                                "unlock_count": 5
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/me/entitlements" {
+                        (
+                            "HTTP/1.1 500 Internal Server Error",
+                            json!({ "code": "err", "msg": "entitlements temporarily unavailable" })
                                 .to_string(),
-                                "Set-Cookie: __Host-portal_browser=bsid-w18; Path=/\r\n",
-                            )
-                        } else if path == "/api/portal/me" {
-                            (
-                                "HTTP/1.1 200 OK",
-                                json!({
-                                    "code": "ok",
-                                    "user": {
-                                        "id": 1,
-                                        "username": "u1",
-                                        "nickname": "Tester",
-                                        "points": 320,
-                                        "vip": true
-                                    },
-                                    "unlock_count": 5
-                                })
-                                .to_string(),
-                                "",
-                            )
-                        } else if path == "/api/portal/me/entitlements" {
+                            "",
+                        )
+                    } else if path == "/api/portal/signin" {
+                        signin_hits_req.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if is_acc2 {
                             (
                                 "HTTP/1.1 500 Internal Server Error",
-                                json!({ "code": "err", "msg": "entitlements temporarily unavailable" })
-                                    .to_string(),
-                                "",
-                            )
-                        } else if path == "/api/portal/signin" {
-                            signin_hits_req.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            if is_acc2 {
-                                (
-                                    "HTTP/1.1 500 Internal Server Error",
-                                    json!({ "code": "err", "msg": "signin failed" }).to_string(),
-                                    "",
-                                )
-                            } else {
-                                (
-                                    "HTTP/1.1 200 OK",
-                                    json!({
-                                        "code": "ok",
-                                        "msg": "签到成功",
-                                        "points_delta": 15,
-                                        "points_balance": 335,
-                                        "consecutive_signin": 4
-                                    })
-                                    .to_string(),
-                                    "",
-                                )
-                            }
-                        } else if path == "/api/portal/collections/88" {
-                            (
-                                "HTTP/1.1 200 OK",
-                                json!({
-                                    "code": "ok",
-                                    "collection": { "id": 88, "title": "精选片单", "item_count": 1 }
-                                })
-                                .to_string(),
-                                "",
-                            )
-                        } else if path == "/api/portal/collections/88/items" {
-                            (
-                                "HTTP/1.1 200 OK",
-                                json!({
-                                    "code": "ok",
-                                    "items": [{
-                                        "share_id": 9901,
-                                        "resource_id": 5501,
-                                        "status": "active",
-                                        "share_kind": "115",
-                                        "url_115": "https://115cdn.com/s/sw_inline_88?password=qwer",
-                                        "receive_code": "qwer",
-                                        "unlock_cost": 30,
-                                        "is_unlocked": true
-                                    }]
-                                })
-                                .to_string(),
+                                json!({ "code": "err", "msg": "signin failed" }).to_string(),
                                 "",
                             )
                         } else {
-                            ("HTTP/1.1 200 OK", json!({ "code": "ok" }).to_string(), "")
-                        };
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "code": "ok",
+                                    "msg": "签到成功",
+                                    "points_delta": 15,
+                                    "points_balance": 335,
+                                    "consecutive_signin": 4
+                                })
+                                .to_string(),
+                                "",
+                            )
+                        }
+                    } else if path == "/api/portal/collections/88" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "collection": { "id": 88, "title": "精选片单", "item_count": 1 }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/collections/88/items" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "items": [{
+                                    "share_id": 9901,
+                                    "resource_id": 5501,
+                                    "status": "active",
+                                    "share_kind": "115",
+                                    "url_115": "https://115cdn.com/s/sw_inline_88?password=qwer",
+                                    "receive_code": "qwer",
+                                    "unlock_cost": 30,
+                                    "is_unlocked": true
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        ("HTTP/1.1 200 OK", json!({ "code": "ok" }).to_string(), "")
+                    };
                     let resp = format!(
                         "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -6648,7 +6780,10 @@ extra:
             .execute_action("entitlements", &json!({ "account": "b1@example.com" }))
             .await
             .unwrap();
-        assert!(ent.ok, "account ok when get_me succeeds despite entitlements error");
+        assert!(
+            ent.ok,
+            "account ok when get_me succeeds despite entitlements error"
+        );
         assert_eq!(ent.data["total_points"], json!(320));
         let ent_acc = &ent.data["accounts"][0];
         assert_eq!(ent_acc["ok"], json!(true));
@@ -6661,7 +6796,10 @@ extra:
             .execute_action("checkin", &json!({ "account": "b2@example.com" }))
             .await
             .unwrap();
-        assert!(!ck_fail.ok, "checkin must return ok: false when all targeted accounts fail");
+        assert!(
+            !ck_fail.ok,
+            "checkin must return ok: false when all targeted accounts fail"
+        );
 
         let ck_ok = src
             .execute_action("checkin", &json!({ "account": "b1@example.com" }))
@@ -6921,7 +7059,8 @@ extra:
                         .unwrap_or("/");
                     let is_acc2 = req.contains("tok-p2") || req.contains("p2@example.com");
 
-                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
                         (
                             "HTTP/1.1 200 OK",
                             json!({ "code": "ok", "proof": "proof-w19", "ttl": 300 }).to_string(),
@@ -7088,7 +7227,10 @@ extra:
             .await
             .unwrap();
         assert_eq!(cands.len(), 2);
-        let c1 = cands.iter().find(|c| c.external_id == "dian115:7001:700").unwrap();
+        let c1 = cands
+            .iter()
+            .find(|c| c.external_id == "dian115:7001:700")
+            .unwrap();
         assert_eq!(c1.source_instance_id, "dian-w19");
         assert_eq!(c1.source_kind, "cloud_share");
         assert!(c1.requires_unlock);
@@ -7096,7 +7238,10 @@ extra:
         assert!(!c1.unlocked);
         assert!(!c1.published_at.is_empty());
 
-        let c2 = cands.iter().find(|c| c.external_id == "dian115:7002:700").unwrap();
+        let c2 = cands
+            .iter()
+            .find(|c| c.external_id == "dian115:7002:700")
+            .unwrap();
         assert_eq!(c2.source_kind, "magnet");
         assert!(!c2.requires_unlock);
         assert_eq!(c2.unlock_cost, 0);
@@ -7133,7 +7278,10 @@ extra:
         let rl_fail = src
             .execute_action("relogin", &json!({ "account": "p2@example.com" }))
             .await;
-        assert!(rl_fail.is_err(), "relogin must propagate error for failing target account");
+        assert!(
+            rl_fail.is_err(),
+            "relogin must propagate error for failing target account"
+        );
 
         let rl_all = src.execute_action("relogin", &json!({})).await.unwrap();
         assert!(rl_all.ok);
@@ -7169,7 +7317,8 @@ extra:
     }
 
     #[tokio::test]
-    async fn keyword_fallback_emits_resource_id_and_resolve_share_link_accepts_legacy_dian115_res() {
+    async fn keyword_fallback_emits_resource_id_and_resolve_share_link_accepts_legacy_dian115_res()
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -7222,7 +7371,8 @@ extra:
                         .unwrap_or("/");
                     let path = full_path.split('?').next().unwrap_or("/");
                     let expected_key = resource_by_id_key(500);
-                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
                         (
                             "HTTP/1.1 200 OK",
                             json!({ "code": "ok", "proof": "pf-res", "ttl": 300 }).to_string(),
@@ -7296,7 +7446,11 @@ extra:
                             "",
                         )
                     } else {
-                        ("HTTP/1.1 404 Not Found", json!({ "code": "not_found" }).to_string(), "")
+                        (
+                            "HTTP/1.1 404 Not Found",
+                            json!({ "code": "not_found" }).to_string(),
+                            "",
+                        )
                     };
                     let resp = format!(
                         "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -7334,14 +7488,20 @@ extra:
             .await
             .unwrap();
         assert_eq!(p_legacy.kind, "link");
-        assert_eq!(p_legacy.url, "https://115cdn.com/s/sw500unlocked?password=z999");
+        assert_eq!(
+            p_legacy.url,
+            "https://115cdn.com/s/sw500unlocked?password=z999"
+        );
         assert_eq!(p_legacy.receive_code, "z999");
 
         let p_canonical = src
             .resolve_share_link(&cands[0].external_id, false)
             .await
             .unwrap();
-        assert_eq!(p_canonical.url, "https://115cdn.com/s/sw500unlocked?password=z999");
+        assert_eq!(
+            p_canonical.url,
+            "https://115cdn.com/s/sw500unlocked?password=z999"
+        );
 
         srv.abort();
     }
@@ -7375,7 +7535,8 @@ extra:
                         .split('?')
                         .next()
                         .unwrap_or("/");
-                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
                         (
                             "HTTP/1.1 200 OK",
                             json!({ "code": "ok", "proof": "pf-ent", "ttl": 300 }).to_string(),
@@ -7542,7 +7703,8 @@ extra:
                         .unwrap_or_default();
                     let body_json: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
 
-                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge" {
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
                         (
                             "HTTP/1.1 200 OK",
                             json!({ "code": "ok", "proof": "pf-ts", "ttl": 300 }).to_string(),
@@ -7673,7 +7835,10 @@ extra:
 
         let unlocked = cli.unlock_share(888, 500).await.unwrap();
         assert_eq!(unlocked.url, "https://115cdn.com/s/swtsretry?password=ok11");
-        assert_eq!(policy_calls.load(Ordering::SeqCst), policy_before_unlock + 1);
+        assert_eq!(
+            policy_calls.load(Ordering::SeqCst),
+            policy_before_unlock + 1
+        );
         assert_eq!(unlock_calls.load(Ordering::SeqCst), 2);
         assert_eq!(solve_calls.load(Ordering::SeqCst), 2);
 
@@ -7788,7 +7953,10 @@ extra:
             false,
         );
         src_res.accounts[0].client.set_last_known_points(110);
-        let err_pts = src_res.unlock_resource("dian115:9004:94").await.unwrap_err();
+        let err_pts = src_res
+            .unlock_resource("dian115:9004:94")
+            .await
+            .unwrap_err();
         assert!(
             matches!(err_pts, HexError::RiskBlocked(ref m) if m.contains("保底保留")),
             "expected min_points_reserve RiskBlocked, got {err_pts:?}"
@@ -7819,7 +7987,10 @@ extra:
             });
             es.cached_at = Some(Instant::now());
         }
-        let err_daily_res = src_res.unlock_resource("dian115:9004:94").await.unwrap_err();
+        let err_daily_res = src_res
+            .unlock_resource("dian115:9004:94")
+            .await
+            .unwrap_err();
         assert!(
             matches!(err_daily_res, HexError::RiskBlocked(ref m) if m.contains("每日预留保护")),
             "expected daily_unlock_reserve RiskBlocked, got {err_daily_res:?}"
@@ -7828,7 +7999,7 @@ extra:
 
     #[tokio::test]
     async fn resolve_resource_detail_propagates_big_package_filters_inactive_and_normalizes_inline_link()
-    {
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -8049,12 +8220,18 @@ extra:
         );
         // Manual `resolve_share_link(..., true)` MUST still succeed!
         let manual_bp = src.resolve_share_link("resource:601", true).await.unwrap();
-        assert_eq!(manual_bp.url, "https://115cdn.com/s/swbpmanual?password=bp99");
+        assert_eq!(
+            manual_bp.url,
+            "https://115cdn.com/s/swbpmanual?password=bp99"
+        );
         assert_eq!(manual_bp.receive_code, "bp99");
 
         // 2. Inactive share (`expired`) is skipped; active inline share is normalized (extracts `ab12`, NOT `share_code` `swgood602`)
         let inline_ok = src.unlock_resource("resource:602").await.unwrap();
-        assert_eq!(inline_ok.url, "https://115cdn.com/s/swgood602?password=ab12");
+        assert_eq!(
+            inline_ok.url,
+            "https://115cdn.com/s/swgood602?password=ab12"
+        );
         assert_eq!(inline_ok.receive_code, "ab12");
         assert!(inline_ok.already_unlocked);
 
@@ -8376,7 +8553,10 @@ extra:
             store.get_unlocked(1003).unwrap().url,
             "https://115cdn.com/s/swrust1003?password=rst3"
         );
-        assert_eq!(store.get_saved_auth_token("legacy@example.com"), "tok-legacy-single");
+        assert_eq!(
+            store.get_saved_auth_token("legacy@example.com"),
+            "tok-legacy-single"
+        );
         assert_eq!(store.get_saved_auth_token("a@example.com"), "tok-a-legacy");
         assert_eq!(
             store.get_checkin_state("a@example.com"),
@@ -8417,7 +8597,11 @@ extra:
             ..Default::default()
         })
         .unwrap();
-        let cf_err = cf_src.accounts[0].client.ensure_browser_session().await.unwrap_err();
+        let cf_err = cf_src.accounts[0]
+            .client
+            .ensure_browser_session()
+            .await
+            .unwrap_err();
         assert!(
             matches!(cf_err, HexError::RiskBlocked(ref m) if m.contains("Cloudflare")),
             "expected Cloudflare RiskBlocked, got {cf_err:?}"
@@ -8427,8 +8611,14 @@ extra:
             "Cloudflare 403 on browser-challenge must activate risk cooldown"
         );
         let captured = cf_headers.lock().unwrap().clone();
-        assert!(captured.contains("sec-fetch-dest: empty"), "missing sec-fetch-dest: {captured}");
-        assert!(captured.contains("sec-fetch-mode: cors"), "missing sec-fetch-mode: {captured}");
+        assert!(
+            captured.contains("sec-fetch-dest: empty"),
+            "missing sec-fetch-dest: {captured}"
+        );
+        assert!(
+            captured.contains("sec-fetch-mode: cors"),
+            "missing sec-fetch-mode: {captured}"
+        );
         assert!(
             captured.contains("sec-fetch-site: same-origin"),
             "missing sec-fetch-site: {captured}"
@@ -8463,7 +8653,8 @@ extra:
                         ),
                         "/api/portal/auth/browser-session" => (
                             "HTTP/1.1 200 OK",
-                            json!({ "ttl": 300, "server_time_ms": Utc::now().timestamp_millis() }).to_string(),
+                            json!({ "ttl": 300, "server_time_ms": Utc::now().timestamp_millis() })
+                                .to_string(),
                             "Set-Cookie: __Host-portal_browser=b-si; Path=/; HttpOnly\r\n",
                         ),
                         "/api/portal/signin" => (
@@ -8476,7 +8667,11 @@ extra:
                             .to_string(),
                             "",
                         ),
-                        _ => ("HTTP/1.1 404 Not Found", json!({"code":"not_found"}).to_string(), ""),
+                        _ => (
+                            "HTTP/1.1 404 Not Found",
+                            json!({"code":"not_found"}).to_string(),
+                            "",
+                        ),
                     };
                     let resp = format!(
                         "{status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -8501,5 +8696,15 @@ extra:
         assert_eq!(si_res.points_balance, 888);
         assert_eq!(si_res.consecutive_signin, 9);
         si_srv.abort();
+    }
+
+    #[test]
+    fn m25_extract_portal_token_is_utf8_safe_on_non_ascii() {
+        assert_eq!(extract_portal_token("中文令牌测试"), "中文令牌测试");
+        assert_eq!(extract_portal_token("c中文:portal_token=abc"), "");
+        assert_eq!(
+            extract_portal_token("Cookie: portal_token=tok123"),
+            "tok123"
+        );
     }
 }

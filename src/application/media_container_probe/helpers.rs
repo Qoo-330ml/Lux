@@ -397,10 +397,8 @@ pub(crate) fn compute_overall_bitrate(
 ) -> Option<i64> {
     let size = source_size.filter(|value| *value > 0)?;
     let ticks = duration_ticks.filter(|value| *value > 0)?;
-    let bits_per_sec = (size as u128)
-        .saturating_mul(8)
-        .saturating_mul(10_000_000)
-        / (ticks as u128);
+    let bits_per_sec =
+        (size as u128).saturating_mul(8).saturating_mul(10_000_000) / (ticks as u128);
     i64::try_from(bits_per_sec).ok().filter(|value| *value > 0)
 }
 
@@ -539,6 +537,9 @@ fn merge_h264_sps(payload: &[u8], summary: &mut CodecConfigSummary) {
         let Some(chroma) = reader.read_ue() else {
             return;
         };
+        if chroma > 3 {
+            return;
+        }
         chroma_format_idc = chroma;
         if chroma_format_idc == 3 {
             let _ = reader.read_bit();
@@ -546,6 +547,9 @@ fn merge_h264_sps(payload: &[u8], summary: &mut CodecConfigSummary) {
         let Some(bd_luma_minus8) = reader.read_ue() else {
             return;
         };
+        if bd_luma_minus8 > 8 {
+            return;
+        }
         bit_depth_luma = bd_luma_minus8 + 8;
         let _bd_chroma_minus8 = reader.read_ue();
         let _qpprime = reader.read_bit();
@@ -561,6 +565,9 @@ fn merge_h264_sps(payload: &[u8], summary: &mut CodecConfigSummary) {
                             let Some(delta) = reader.read_se() else {
                                 return;
                             };
+                            if !(-128..=127).contains(&delta) {
+                                return;
+                            }
                             next_scale = (last_scale + delta + 256) % 256;
                         }
                         if next_scale != 0 {
@@ -617,22 +624,36 @@ fn merge_h264_sps(payload: &[u8], summary: &mut CodecConfigSummary) {
         crop_top = reader.read_ue().unwrap_or(0);
         crop_bottom = reader.read_ue().unwrap_or(0);
     }
-    let (crop_unit_x, crop_unit_y) = match chroma_format_idc {
-        0 => (1, 2 - u32::from(frame_mbs_only_flag)),
-        1 => (2, 2 * (2 - u32::from(frame_mbs_only_flag))),
-        2 => (2, 2 - u32::from(frame_mbs_only_flag)),
-        _ => (1, 2 - u32::from(frame_mbs_only_flag)),
+    let (crop_unit_x, crop_unit_y): (u64, u64) = match chroma_format_idc {
+        0 => (1, 2 - u64::from(frame_mbs_only_flag)),
+        1 => (2, 2 * (2 - u64::from(frame_mbs_only_flag))),
+        2 => (2, 2 - u64::from(frame_mbs_only_flag)),
+        _ => (1, 2 - u64::from(frame_mbs_only_flag)),
     };
-    let width = (pic_width_in_mbs_minus1 + 1)
-        .saturating_mul(16)
-        .saturating_sub((crop_left + crop_right).saturating_mul(crop_unit_x));
-    let height = (2 - u32::from(frame_mbs_only_flag))
-        .saturating_mul(pic_height_in_map_units_minus1 + 1)
-        .saturating_mul(16)
-        .saturating_sub((crop_top + crop_bottom).saturating_mul(crop_unit_y));
-    if width > 0 && height > 0 {
-        summary.width = Some(i64::from(width));
-        summary.height = Some(i64::from(height));
+    let raw_width = u64::from(pic_width_in_mbs_minus1)
+        .checked_add(1)
+        .and_then(|value| value.checked_mul(16));
+    let crop_x = u64::from(crop_left)
+        .checked_add(u64::from(crop_right))
+        .and_then(|value| value.checked_mul(crop_unit_x));
+    let raw_height = (2 - u64::from(frame_mbs_only_flag))
+        .checked_mul(u64::from(pic_height_in_map_units_minus1).saturating_add(1))
+        .and_then(|value| value.checked_mul(16));
+    let crop_y = u64::from(crop_top)
+        .checked_add(u64::from(crop_bottom))
+        .and_then(|value| value.checked_mul(crop_unit_y));
+    if let (Some(raw_width), Some(crop_x), Some(raw_height), Some(crop_y)) =
+        (raw_width, crop_x, raw_height, crop_y)
+    {
+        let width = raw_width.saturating_sub(crop_x);
+        let height = raw_height.saturating_sub(crop_y);
+        if let (Ok(width), Ok(height)) = (i64::try_from(width), i64::try_from(height))
+            && width > 0
+            && height > 0
+        {
+            summary.width = Some(width);
+            summary.height = Some(height);
+        }
     }
 
     // Optional VUI parameters -> colour_description_present_flag
@@ -721,39 +742,221 @@ fn merge_hevc_sps(payload: &[u8], summary: &mut CodecConfigSummary) {
     let Some(chroma_format_idc) = reader.read_ue() else {
         return;
     };
+    if chroma_format_idc > 3 {
+        return;
+    }
     if chroma_format_idc == 3 {
         let _ = reader.read_bit();
     }
-    let Some(mut width) = reader.read_ue() else {
+    let Some(width) = reader.read_ue() else {
         return;
     };
-    let Some(mut height) = reader.read_ue() else {
+    let Some(height) = reader.read_ue() else {
         return;
     };
+    let mut width = u64::from(width);
+    let mut height = u64::from(height);
     if reader.read_bit() == Some(1) {
-        let left = reader.read_ue().unwrap_or(0);
-        let right = reader.read_ue().unwrap_or(0);
-        let top = reader.read_ue().unwrap_or(0);
-        let bottom = reader.read_ue().unwrap_or(0);
-        let (sub_w, sub_h) = match chroma_format_idc {
+        let left = u64::from(reader.read_ue().unwrap_or(0));
+        let right = u64::from(reader.read_ue().unwrap_or(0));
+        let top = u64::from(reader.read_ue().unwrap_or(0));
+        let bottom = u64::from(reader.read_ue().unwrap_or(0));
+        let (sub_w, sub_h): (u64, u64) = match chroma_format_idc {
             1 => (2, 2),
             2 => (2, 1),
             _ => (1, 1),
         };
-        width = width.saturating_sub((left + right).saturating_mul(sub_w));
-        height = height.saturating_sub((top + bottom).saturating_mul(sub_h));
+        let crop_x = left.saturating_add(right).saturating_mul(sub_w);
+        let crop_y = top.saturating_add(bottom).saturating_mul(sub_h);
+        width = width.saturating_sub(crop_x);
+        height = height.saturating_sub(crop_y);
     }
-    if width > 0 && height > 0 {
-        summary.width = Some(i64::from(width));
-        summary.height = Some(i64::from(height));
+    if let (Ok(width), Ok(height)) = (i64::try_from(width), i64::try_from(height))
+        && width > 0
+        && height > 0
+    {
+        summary.width = Some(width);
+        summary.height = Some(height);
     }
     let Some(bd_luma_minus8) = reader.read_ue() else {
         return;
     };
-    let bit_depth = i64::from(bd_luma_minus8 + 8);
-    if (8..=16).contains(&bit_depth) {
+    if bd_luma_minus8 <= 8 {
+        let bit_depth = i64::from(bd_luma_minus8 + 8);
         summary.bit_depth = Some(bit_depth);
         summary.pixel_format =
             pixel_format_from_chroma_and_depth(chroma_format_idc as u8, bit_depth);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_pos: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_pos: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            let byte_idx = self.bit_pos / 8;
+            if byte_idx == self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if bit & 1 == 1 {
+                let shift = 7 - (self.bit_pos % 8);
+                self.bytes[byte_idx] |= 1 << shift;
+            }
+            self.bit_pos += 1;
+        }
+
+        fn push_bits(&mut self, value: u32, count: usize) {
+            for shift in (0..count).rev() {
+                self.push_bit(((value >> shift) & 1) as u8);
+            }
+        }
+
+        fn push_ue(&mut self, value: u32) {
+            let code_num = u64::from(value) + 1;
+            let bits = 64 - code_num.leading_zeros() as usize;
+            let leading_zeros = bits - 1;
+            for _ in 0..leading_zeros {
+                self.push_bit(0);
+            }
+            for shift in (0..bits).rev() {
+                self.push_bit(((code_num >> shift) & 1) as u8);
+            }
+        }
+
+        fn push_se(&mut self, value: i32) {
+            let mapped = if value > 0 {
+                (u64::from(value as u32) * 2) - 1
+            } else {
+                u64::from(value.unsigned_abs()) * 2
+            };
+            let code_num = mapped + 1;
+            let bits = 64 - code_num.leading_zeros() as usize;
+            let leading_zeros = bits - 1;
+            for _ in 0..leading_zeros {
+                self.push_bit(0);
+            }
+            for shift in (0..bits).rev() {
+                self.push_bit(((code_num >> shift) & 1) as u8);
+            }
+        }
+
+        fn into_bytes(self) -> Vec<u8> {
+            let mut out = Vec::with_capacity(self.bytes.len());
+            let mut zeros = 0_u8;
+            for byte in self.bytes {
+                if zeros == 2 && byte <= 0x03 {
+                    out.push(0x03);
+                    zeros = 0;
+                }
+                out.push(byte);
+                if byte == 0 {
+                    zeros = zeros.saturating_add(1);
+                } else {
+                    zeros = 0;
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn h264_sps_rejects_overflowing_bit_depth_and_scaling_delta_without_panicking() {
+        // Case 1: bd_luma_minus8 = u32::MAX - 1
+        let mut w = BitWriter::new();
+        w.push_bits(100, 8); // High profile
+        w.push_bits(0, 8); // constraints
+        w.push_bits(41, 8); // level
+        w.push_ue(0); // sps_id
+        w.push_ue(1); // chroma_format_idc = 4:2:0
+        w.push_ue(u32::MAX - 1); // bd_luma_minus8 -> would overflow + 8
+        let mut summary = CodecConfigSummary::default();
+        merge_h264_sps(&w.into_bytes(), &mut summary);
+        assert!(summary.bit_depth.is_none());
+
+        // Case 2: scaling list delta = i32::MAX
+        let mut w = BitWriter::new();
+        w.push_bits(100, 8);
+        w.push_bits(0, 8);
+        w.push_bits(41, 8);
+        w.push_ue(0);
+        w.push_ue(1); // chroma_format_idc
+        w.push_ue(0); // bd_luma_minus8
+        w.push_ue(0); // bd_chroma_minus8
+        w.push_bit(0); // qpprime
+        w.push_bit(1); // seq_scaling_matrix_present_flag
+        w.push_bit(1); // first scaling list present
+        w.push_se(i32::MAX); // delta -> would overflow last_scale + delta + 256
+        let mut summary = CodecConfigSummary::default();
+        merge_h264_sps(&w.into_bytes(), &mut summary);
+        assert!(summary.bit_depth.is_none());
+    }
+
+    #[test]
+    fn h264_sps_handles_max_dimensions_and_crops_without_panicking() {
+        let mut w = BitWriter::new();
+        w.push_bits(66, 8); // Baseline (skips High-profile block)
+        w.push_bits(0, 8);
+        w.push_bits(41, 8);
+        w.push_ue(0); // sps_id
+        w.push_ue(0); // log2_max_frame_num
+        w.push_ue(0); // poc_type
+        w.push_ue(0); // log2_max_pic_order_cnt_lsb
+        w.push_ue(1); // max_num_ref_frames
+        w.push_bit(0); // gaps
+        w.push_ue(u32::MAX - 1); // pic_width_in_mbs_minus1
+        w.push_ue(u32::MAX - 1); // pic_height_in_map_units_minus1
+        w.push_bit(1); // frame_mbs_only_flag
+        w.push_bit(1); // direct_8x8
+        w.push_bit(1); // frame_cropping_flag
+        w.push_ue(u32::MAX - 1); // crop_left
+        w.push_ue(u32::MAX - 1); // crop_right
+        w.push_ue(u32::MAX - 1); // crop_top
+        w.push_ue(u32::MAX - 1); // crop_bottom
+        let mut summary = CodecConfigSummary::default();
+        merge_h264_sps(&w.into_bytes(), &mut summary);
+        // Should finish cleanly without overflow panic.
+        assert_eq!(summary.bit_depth, Some(8));
+    }
+
+    #[test]
+    fn hevc_sps_handles_max_crops_and_bit_depth_without_panicking() {
+        let mut w = BitWriter::new();
+        w.push_bits(0, 4); // vps_id
+        w.push_bits(0, 3); // max_sub_layers_minus1
+        w.push_bit(1); // temporal_id_nesting
+        // profile_tier_level(1, 0)
+        w.push_bits(0, 2); // general_profile_space
+        w.push_bit(0); // general_tier_flag
+        w.push_bits(2, 5); // Main 10
+        for _ in 0..80 {
+            w.push_bit(0); // 32 + 48 bits
+        }
+        w.push_bits(120, 8); // level_idc
+        w.push_ue(0); // sps_id
+        w.push_ue(1); // chroma_format_idc
+        w.push_ue(u32::MAX - 1); // pic_width
+        w.push_ue(u32::MAX - 1); // pic_height
+        w.push_bit(1); // conformance_window_flag
+        w.push_ue(u32::MAX - 1); // left
+        w.push_ue(u32::MAX - 1); // right
+        w.push_ue(u32::MAX - 1); // top
+        w.push_ue(u32::MAX - 1); // bottom
+        w.push_ue(u32::MAX - 1); // bd_luma_minus8 -> would overflow + 8
+        let mut summary = CodecConfigSummary::default();
+        merge_hevc_sps(&w.into_bytes(), &mut summary);
+        assert!(summary.bit_depth.is_none());
     }
 }

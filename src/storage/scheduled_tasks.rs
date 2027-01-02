@@ -680,7 +680,7 @@ impl Database {
         resource_limit_json: &str,
         library_ids: &[String],
     ) -> Result<Option<StoredScheduledTaskPlan>, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         self.validate_scheduled_task_plan_libraries(
             &mut transaction,
             task_type,
@@ -1208,7 +1208,7 @@ impl Database {
         resource_limit_json: &str,
     ) -> Result<(), StorageError> {
         if owner_type == "GLOBAL" {
-            let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+            let mut transaction = self.begin_immediate_write_transaction().await?;
             let plan_id = self
                 .ensure_global_task_plan(
                     &mut transaction,
@@ -1496,7 +1496,7 @@ impl Database {
         let resource_limit_json = format!(
             "{{\"concurrency\":{concurrency},\"introWindowSeconds\":{intro_window_seconds},\"creditsWindowSeconds\":{credits_window_seconds},\"matchThreshold\":{match_threshold}}}"
         );
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         let assignment = self
             .ensure_library_task_plan(
                 &mut transaction,

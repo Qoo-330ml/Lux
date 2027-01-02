@@ -127,6 +127,7 @@ pub(crate) fn user_access_blacklist_rule_matches_context(
             let Some(client_ip) = client_ip else {
                 return Err(UserAccessBlacklistContextError::MissingClientIp);
             };
+            let client_ip = normalize_mapped_ipv4(client_ip);
             let cidr = IpCidr::parse(rule_value)
                 .map_err(|_| UserAccessBlacklistContextError::InvalidRule)?;
             Ok(cidr.contains(client_ip))
@@ -453,6 +454,47 @@ mod tests {
         assert_eq!(
             resolve_client_ip_from_trusted_proxies(peer, &[""], &trusted),
             Err(TrustedIpResolutionError::MalformedForwardedFor)
+        );
+    }
+
+    #[test]
+    fn blacklist_context_and_normalization_handle_ipv4_mapped_ipv6() {
+        assert_eq!(
+            normalize_user_access_blacklist_value(
+                UserAccessBlacklistRuleType::IpCidr,
+                "::ffff:203.0.113.42/120",
+            ),
+            Ok("203.0.113.0/24".to_owned())
+        );
+        assert_eq!(
+            super::user_access_blacklist_rule_matches_context(
+                UserAccessBlacklistRuleType::IpCidr,
+                "192.168.1.0/24",
+                None,
+                None,
+                Some("::ffff:192.168.1.10".parse().unwrap()),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            super::user_access_blacklist_rule_matches_context(
+                UserAccessBlacklistRuleType::IpCidr,
+                "::ffff:203.0.113.0/120",
+                None,
+                None,
+                Some("203.0.113.5".parse().unwrap()),
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            super::user_access_blacklist_rule_matches_context(
+                UserAccessBlacklistRuleType::IpCidr,
+                "::ffff:203.0.113.0/120",
+                None,
+                None,
+                Some("203.0.114.5".parse().unwrap()),
+            ),
+            Ok(false)
         );
     }
 }

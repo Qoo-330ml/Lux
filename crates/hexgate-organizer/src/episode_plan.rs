@@ -5,15 +5,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use hexgate_core::{normalize_cloud_path, Result};
+use hexgate_core::{Result, normalize_cloud_path};
 use hexgate_db::{DownloadEpisodePlanRow, Store};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::parser::{
+    CONTENT_KIND_EXTRA, CONTENT_KIND_MAIN, CONTENT_KIND_PILOT, CONTENT_KIND_SAMPLE,
     apply_tv_path_context, is_hard_sample_or_trailer, is_video_file, parse_media_filename,
-    parse_season_from_path_dirs, should_archive_to_extras, should_skip_episode, CONTENT_KIND_EXTRA,
-    CONTENT_KIND_MAIN, CONTENT_KIND_PILOT, CONTENT_KIND_SAMPLE,
+    parse_season_from_path_dirs, should_archive_to_extras, should_skip_episode,
 };
 use crate::variety::map_absolute_episode;
 
@@ -29,9 +29,7 @@ fn re_split_part_cour() -> &'static Regex {
 
 fn re_anime_dash_ep() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"(?i)[\s._]-\s*(\d{1,4})(?:v\d)?(?:[\s._\[\(（【]|$)").unwrap()
-    })
+    R.get_or_init(|| Regex::new(r"(?i)[\s._]-\s*(\d{1,4})(?:v\d)?(?:[\s._\[\(（【]|$)").unwrap())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -262,7 +260,9 @@ pub fn summarize_single_episode_plan(
 
 /// Build a 3-coordinate (`source -> canonical -> library`) plan with split-package diagnostics,
 /// cross-season absolute numbering remap, and duplicate `(season, episode, part)` dedupe.
-pub fn build_download_episode_plan(input: &EpisodePlanBuildInput) -> Result<EpisodePlanBuildResult> {
+pub fn build_download_episode_plan(
+    input: &EpisodePlanBuildInput,
+) -> Result<EpisodePlanBuildResult> {
     let media_type = if input.media_type.trim().eq_ignore_ascii_case("movie") {
         "movie".to_owned()
     } else {
@@ -626,8 +626,7 @@ pub fn enrich_episode_plan_meta(item: &DownloadEpisodePlanRow) -> EpisodePlanEnr
     };
 
     let norm_target = item.target_path.trim().replace('\\', "/").to_lowercase();
-    let target_in_extras =
-        norm_target.contains("/extras/") || norm_target.starts_with("extras/");
+    let target_in_extras = norm_target.contains("/extras/") || norm_target.starts_with("extras/");
 
     if is_hard_sample_or_trailer(base_name) {
         meta.content_kind = CONTENT_KIND_SAMPLE.to_owned();

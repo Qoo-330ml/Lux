@@ -86,12 +86,13 @@ test("resolveSourceIconAsset resolves built-in sources, anime sites, PT sites, d
 test("groupPluginConfigFields excludes hidden and type=hidden fields from rendered groups", () => {
   const grouped = groupPluginConfigFields({
     id: "hdhaven",
-    category: "source",
+    running: true,
     manifest: {
       id: "hdhaven",
       category: "source",
       display_name: "栖影 HDHaven",
       version: "0.3.2",
+      api_version: "vfs.v1",
       capabilities: [],
       config_schema: {
         fields: [

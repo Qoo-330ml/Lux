@@ -34,18 +34,30 @@ impl NfoWriteService {
         &self,
         item_id: &str,
     ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
+        self.read_item_projection_with_write_target(item_id, None)
+            .await
+    }
+
+    pub(crate) async fn read_item_projection_with_write_target(
+        &self,
+        item_id: &str,
+        write_target: Option<MetadataWriteTarget>,
+    ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
         let Some(kind) = self.database.find_media_item_kind(item_id).await? else {
             return Ok(None);
         };
-        if self.metadata_dir.is_some()
-            && item_metadata_write_target(&self.database, item_id)
-                .await?
-                .is_metadata_only()
-            && let Some(target) = self
-                .existing_metadata_nfo_target(item_id, &kind.item_type)
-                .await?
-        {
-            return self.read_item_projection_at_target(&target).await;
+        if self.metadata_dir.is_some() {
+            let write_target = match write_target {
+                Some(target) => target,
+                None => item_metadata_write_target(&self.database, item_id).await?,
+            };
+            if write_target.is_metadata_only()
+                && let Some(target) = self
+                    .existing_metadata_nfo_target(item_id, &kind.item_type)
+                    .await?
+            {
+                return self.read_item_projection_at_target(&target).await;
+            }
         }
         let target = match self.item_nfo_target_for_kind(item_id, &kind).await {
             Ok(target) => target,
@@ -204,10 +216,16 @@ impl NfoWriteService {
         item_id: &str,
         season_number: Option<i64>,
         context: &StoredMediaWritebackContext,
+        write_target: Option<MetadataWriteTarget>,
         cache: &LocalNfoProjectionCache,
     ) -> Result<(Option<LocalNfoProjection>, bool), NfoWriteError> {
         let Some(target) = self
-            .resolve_writeback_projection_target_for_item(item_id, season_number, context)
+            .resolve_writeback_projection_target_for_item(
+                item_id,
+                season_number,
+                context,
+                write_target,
+            )
             .await?
         else {
             return Ok((None, false));
@@ -265,9 +283,15 @@ impl NfoWriteService {
         item_id: &str,
         season_number: Option<i64>,
         context: &crate::storage::StoredMediaWritebackContext,
+        write_target: Option<MetadataWriteTarget>,
     ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
         let Some(target) = self
-            .resolve_writeback_projection_target_for_item(item_id, season_number, context)
+            .resolve_writeback_projection_target_for_item(
+                item_id,
+                season_number,
+                context,
+                write_target,
+            )
             .await?
         else {
             return Ok(None);
@@ -295,16 +319,20 @@ impl NfoWriteService {
         item_id: &str,
         season_number: Option<i64>,
         context: &StoredMediaWritebackContext,
+        write_target: Option<MetadataWriteTarget>,
     ) -> Result<Option<PathBuf>, NfoWriteError> {
-        if self.metadata_dir.is_some()
-            && item_metadata_write_target(&self.database, item_id)
-                .await?
-                .is_metadata_only()
-            && let Some(target) = self
-                .existing_metadata_nfo_target(item_id, &context.item_type)
-                .await?
-        {
-            return Ok(Some(target));
+        if self.metadata_dir.is_some() {
+            let write_target = match write_target {
+                Some(target) => target,
+                None => item_metadata_write_target(&self.database, item_id).await?,
+            };
+            if write_target.is_metadata_only()
+                && let Some(target) = self
+                    .existing_metadata_nfo_target(item_id, &context.item_type)
+                    .await?
+            {
+                return Ok(Some(target));
+            }
         }
         self.resolve_writeback_projection_target(season_number, context)
             .await

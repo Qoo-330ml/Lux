@@ -817,7 +817,7 @@ impl MediaProbeService {
         }
 
         let runtime = self.global_probe_runtime().await?;
-        let session = match runtime.register(library_id, 1, 1, Instant::now()) {
+        let session = match runtime.register_playback(library_id, Instant::now()) {
             Ok(session) => session,
             Err(error) => return Err(ProbeServiceError::Worker(error.to_string())),
         };
@@ -1106,6 +1106,7 @@ impl MediaProbeService {
                                     let result = service
                                         .probe_strm_sidecars_with_subtitles(
                                             &source.root_path,
+                                            &source.relative_path,
                                             &path,
                                             subtitles.as_ref(),
                                         )
@@ -1129,6 +1130,7 @@ impl MediaProbeService {
                             let result = service
                                 .probe_source_with_permit_and_subtitles(
                                     &source.root_path,
+                                    &source.relative_path,
                                     &path,
                                     permit,
                                     subtitles.as_ref(),
@@ -1146,6 +1148,7 @@ impl MediaProbeService {
                             let result = service
                                 .probe_strm_sidecars_with_subtitles(
                                     &source.root_path,
+                                    &source.relative_path,
                                     &path,
                                     subtitles.as_ref(),
                                 )
@@ -1360,8 +1363,13 @@ impl MediaProbeService {
     ) -> Result<ProbeTargetState, ProbeServiceError> {
         match result {
             Ok(Some(result)) => {
-                let external_subtitles =
-                    discover_external_subtitles(path, &source.root_path, subtitle_cache).await;
+                let external_subtitles = discover_external_subtitles(
+                    path,
+                    &source.root_path,
+                    Some(&source.relative_path),
+                    subtitle_cache,
+                )
+                .await;
                 save_media_probe_result(
                     &self.database,
                     &source.source_id,
@@ -1426,6 +1434,7 @@ impl MediaProbeService {
     async fn probe_source_with_permit_and_subtitles(
         &self,
         root_path: &str,
+        source_relative_path: &str,
         path: &Path,
         permit: concurrency::ProbePermit,
         subtitle_cache: &SubtitleDirectoryCache,
@@ -1435,13 +1444,20 @@ impl MediaProbeService {
         let Some(result) = self.probe_source_with_permit(path, permit).await? else {
             return Ok(None);
         };
-        let external_subtitles = discover_external_subtitles(path, root_path, subtitle_cache).await;
+        let external_subtitles = discover_external_subtitles(
+            path,
+            root_path,
+            Some(source_relative_path),
+            subtitle_cache,
+        )
+        .await;
         Ok(Some((result, external_subtitles)))
     }
 
     async fn probe_strm_sidecars_with_subtitles(
         &self,
         root_path: &str,
+        source_relative_path: &str,
         path: &Path,
         subtitle_cache: &SubtitleDirectoryCache,
     ) -> Result<Option<(MediaProbeResult, Vec<ExternalSubtitle>)>, ProbeError> {
@@ -1451,7 +1467,13 @@ impl MediaProbeService {
         else {
             return Ok(None);
         };
-        let external_subtitles = discover_external_subtitles(path, root_path, subtitle_cache).await;
+        let external_subtitles = discover_external_subtitles(
+            path,
+            root_path,
+            Some(source_relative_path),
+            subtitle_cache,
+        )
+        .await;
         Ok(Some((result, external_subtitles)))
     }
 }
@@ -2007,7 +2029,8 @@ pub(crate) async fn write_media_info_sidecar_with_context(
 
 async fn read_nfo_streamdetails(path: &Path) -> Option<MediaProbeResult> {
     let nfo = path.with_extension("nfo");
-    let bytes = fs::read(nfo).await.ok()?;
+    let file = fs::File::open(nfo).await.ok()?;
+    let bytes = read_limited(file, MAX_OUTPUT_BYTES).await.ok()?;
     parse_nfo_streamdetails(&bytes).ok().flatten()
 }
 
@@ -2063,6 +2086,7 @@ async fn enumerate_external_subtitle_paths(directory: &Path) -> Vec<PathBuf> {
 async fn discover_external_subtitles(
     media_path: &Path,
     root_path: &str,
+    source_relative_path: Option<&str>,
     cache: &SubtitleDirectoryCache,
 ) -> Vec<ExternalSubtitle> {
     let Some(directory) = media_path.parent() else {
@@ -2071,8 +2095,27 @@ async fn discover_external_subtitles(
     let paths = cache.paths_for(directory).await;
     paths
         .into_iter()
-        .filter_map(|path| external_subtitle_for_media(media_path, &path, root_path))
+        .filter_map(|path| {
+            external_subtitle_for_media_with_source_relative_path(
+                media_path,
+                &path,
+                root_path,
+                source_relative_path,
+            )
+        })
         .collect()
+}
+
+fn normalized_relative_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 pub(crate) fn is_external_subtitle_path(path: &Path) -> bool {
@@ -2090,6 +2133,20 @@ pub(crate) fn external_subtitle_for_media(
     media_path: &Path,
     subtitle_path: &Path,
     root_path: &str,
+) -> Option<ExternalSubtitle> {
+    external_subtitle_for_media_with_source_relative_path(
+        media_path,
+        subtitle_path,
+        root_path,
+        None,
+    )
+}
+
+fn external_subtitle_for_media_with_source_relative_path(
+    media_path: &Path,
+    subtitle_path: &Path,
+    root_path: &str,
+    source_relative_path: Option<&str>,
 ) -> Option<ExternalSubtitle> {
     if !is_external_subtitle_path(subtitle_path) {
         return None;
@@ -2116,11 +2173,18 @@ pub(crate) fn external_subtitle_for_media(
         .extension()
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase());
-    let relative_path = subtitle_path
-        .strip_prefix(root_path)
-        .ok()?
-        .to_str()?
-        .to_owned();
+    let relative_path = if subtitle_path.parent() == media_path.parent()
+        && let Some(source_relative_path) = source_relative_path
+    {
+        let subtitle_name = subtitle_path.file_name()?.to_str()?;
+        let joined = match Path::new(source_relative_path).parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(subtitle_name),
+            _ => PathBuf::from(subtitle_name),
+        };
+        normalized_relative_path(&joined)?
+    } else {
+        normalized_relative_path(subtitle_path.strip_prefix(root_path).ok()?)?
+    };
     Some(ExternalSubtitle {
         relative_path,
         codec,
@@ -2365,9 +2429,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        MediaInfoSidecarContext, MediaProbeResult, MediaStreamResult, ProbeError, StreamType,
-        SubtitleDirectoryCache, resolve_process_probe_budget,
-        serialize_media_info_sidecar_with_context, write_media_info_sidecar_with_context,
+        MAX_OUTPUT_BYTES, MediaInfoSidecarContext, MediaProbeResult, MediaStreamResult, ProbeError,
+        StreamType, SubtitleDirectoryCache, discover_external_subtitles, read_nfo_streamdetails,
+        resolve_process_probe_budget, serialize_media_info_sidecar_with_context,
+        write_media_info_sidecar_with_context,
     };
 
     #[test]
@@ -2896,5 +2961,63 @@ mod tests {
                 "NFO writeback for movie {index} must be drained before probe returns: {nfo}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discover_external_subtitles_retains_subtitles_under_allowed_symlink_target_root() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let library_root = temp_dir.path().join("Library");
+        let external_disk = temp_dir.path().join("ExternalDisk/Movies/Inception (2010)");
+        tokio::fs::create_dir_all(&library_root)
+            .await
+            .expect("library root");
+        tokio::fs::create_dir_all(&external_disk)
+            .await
+            .expect("external disk");
+
+        let canonical_media = external_disk.join("Inception.mkv");
+        let canonical_sub = external_disk.join("Inception.en.forced.srt");
+        tokio::fs::write(&canonical_media, b"video")
+            .await
+            .expect("write media");
+        tokio::fs::write(&canonical_sub, b"1\n00:00:00,000 --> 00:00:01,000\nHi\n")
+            .await
+            .expect("write subtitle");
+
+        let cache = SubtitleDirectoryCache::default();
+        let subtitles = discover_external_subtitles(
+            &canonical_media,
+            library_root.to_str().expect("utf8 root"),
+            Some("disk2/Inception (2010)/Inception.mkv"),
+            &cache,
+        )
+        .await;
+        assert_eq!(subtitles.len(), 1);
+        assert_eq!(
+            subtitles[0].relative_path,
+            "disk2/Inception (2010)/Inception.en.forced.srt"
+        );
+        assert_eq!(subtitles[0].language.as_deref(), Some("eng"));
+        assert!(subtitles[0].is_forced);
+        assert_eq!(subtitles[0].codec.as_deref(), Some("srt"));
+    }
+
+    #[tokio::test]
+    async fn read_nfo_streamdetails_rejects_oversized_nfo_files() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let media = temp_dir.path().join("Oversized.mkv");
+        let nfo = temp_dir.path().join("Oversized.nfo");
+        let mut oversized = vec![b' '; MAX_OUTPUT_BYTES + 128];
+        let tail = b"<movie><fileinfo><streamdetails><video><codec>h264</codec></video></streamdetails></fileinfo></movie>";
+        let tail_start = oversized.len() - tail.len();
+        oversized[tail_start..].copy_from_slice(tail);
+        tokio::fs::write(&nfo, oversized)
+            .await
+            .expect("write oversized nfo");
+
+        assert!(
+            read_nfo_streamdetails(&media).await.is_none(),
+            "oversized NFO exceeding MAX_OUTPUT_BYTES must be rejected instead of read unboundedly"
+        );
     }
 }

@@ -365,7 +365,7 @@ impl Database {
                 )
                 .bind(invitation.recipient_email)
                 .bind(now)
-                .fetch_one(&mut *transaction)
+                .fetch_optional(&mut *transaction)
                 .await
                 .map_err(self.sqlx_err())?;
             transaction.commit().await.map_err(self.sqlx_err())?;

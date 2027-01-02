@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Loader2, Plus, Trash2 } from "lucide-react"
+import { AlertCircle, Loader2, Plus, RefreshCw, Trash2 } from "lucide-react"
 import SlidePanel from "@/components/SlidePanel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -20,12 +20,21 @@ export default function LocalRootsDrawer({ open, onClose, onSaved }: LocalRootsD
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [roots, setRoots] = useState<LocalRoot[]>([])
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState("")
+  const [reloadTick, setReloadTick] = useState(0)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setLoaded(false)
+      setLoadError("")
+      return
+    }
     let active = true
     setLoading(true)
+    setLoaded(false)
+    setLoadError("")
     apiFetch("/api/config")
       .then(async r => {
         const data = await r.json().catch(() => ({}))
@@ -36,17 +45,22 @@ export default function LocalRootsDrawer({ open, onClose, onSaved }: LocalRootsD
         if (!active) return
         setConfig(merged)
         setRoots((merged.file_manager.local_roots ?? []).map(r => ({ ...r })))
+        setLoaded(true)
       })
       .catch(err => {
-        if (active) toast({ text: getErrorMessage(err, "加载本地根目录失败"), variant: "error" })
+        if (!active) return
+        const msg = getErrorMessage(err, "加载本地根目录失败")
+        setLoadError(msg)
+        toast({ text: msg, variant: "error" })
       })
       .finally(() => {
         if (active) setLoading(false)
       })
     return () => { active = false }
-  }, [open, toast])
+  }, [open, reloadTick, toast])
 
   const handleSave = async () => {
+    if (!loaded) return
     setSaving(true)
     try {
       const cleaned = roots
@@ -84,6 +98,25 @@ export default function LocalRootsDrawer({ open, onClose, onSaved }: LocalRootsD
         <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           加载中...
+        </div>
+      ) : loadError || !loaded ? (
+        <div className="space-y-4 py-6">
+          <div className="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 p-3.5 text-xs text-destructive">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-medium">加载配置失败，已禁止编辑与保存以防覆盖服务器配置</div>
+              <div className="break-words opacity-90">{loadError || "未能获取当前配置"}</div>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+              关闭
+            </Button>
+            <Button type="button" size="sm" onClick={() => setReloadTick(t => t + 1)}>
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              重试
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
@@ -138,7 +171,7 @@ export default function LocalRootsDrawer({ open, onClose, onSaved }: LocalRootsD
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               取消
             </Button>
-            <Button type="button" size="sm" onClick={handleSave} disabled={saving}>
+            <Button type="button" size="sm" onClick={handleSave} disabled={saving || !loaded}>
               {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
               保存
             </Button>

@@ -209,7 +209,9 @@ pub fn default_nexusphp_preset(id: &str) -> SitePreset {
             method: "GET".into(),
             path: "/attendance.php".into(),
             body: BTreeMap::new(),
-            risk_note: "标准 NexusPHP 签到默认关闭；开启后每日最多请求一次，遇验证码或风控立即中止不重试".into(),
+            risk_note:
+                "标准 NexusPHP 签到默认关闭；开启后每日最多请求一次，遇验证码或风控立即中止不重试"
+                    .into(),
         }),
         selectors: default_nexusphp_selectors(),
         auth_hints: default_nexusphp_auth_hints(),
@@ -522,12 +524,17 @@ fn build_builtin_catalog() -> Vec<SitePreset> {
     hdsky.inactivity_days = 45;
     hdsky.checkin = Some(CheckinConfig {
         supported: false,
-        risk_note: "HDSky 签到含图形验证码且对自动签到脚本严格管控，建议仅开启低频网页保活并定期手动登录".into(),
+        risk_note:
+            "HDSky 签到含图形验证码且对自动签到脚本严格管控，建议仅开启低频网页保活并定期手动登录"
+                .into(),
         ..Default::default()
     });
     hdsky.categories = BTreeMap::from([
         ("movie".into(), vec![401, 410]),
-        ("tv".into(), vec![402, 403, 407, 411, 412, 413, 414, 415, 416]),
+        (
+            "tv".into(),
+            vec![402, 403, 407, 411, 412, 413, 414, 415, 416],
+        ),
         ("documentary".into(), vec![404]),
         ("anime".into(), vec![405]),
     ]);
@@ -542,7 +549,9 @@ fn build_builtin_catalog() -> Vec<SitePreset> {
     );
     chdbits.checkin = Some(CheckinConfig {
         supported: false,
-        risk_note: "CHDBits 无标准免验证码 attendance.php 签到，建议仅开启低频网页保活与定期人工浏览".into(),
+        risk_note:
+            "CHDBits 无标准免验证码 attendance.php 签到，建议仅开启低频网页保活与定期人工浏览"
+                .into(),
         ..Default::default()
     });
 
@@ -556,7 +565,9 @@ fn build_builtin_catalog() -> Vec<SitePreset> {
     );
     audiences.checkin = Some(CheckinConfig {
         supported: false,
-        risk_note: "Audiences 官方已取消签到功能且强调真实网页活跃，建议仅开启低频网页保活并定期手动登录".into(),
+        risk_note:
+            "Audiences 官方已取消签到功能且强调真实网页活跃，建议仅开启低频网页保活并定期手动登录"
+                .into(),
         ..Default::default()
     });
 
@@ -622,7 +633,8 @@ fn build_builtin_catalog() -> Vec<SitePreset> {
     );
     keepfrds.checkin = Some(CheckinConfig {
         supported: false,
-        risk_note: "KEEPFRDS 无标准 attendance.php 签到，建议仅开启低频网页保活与定期人工登录".into(),
+        risk_note: "KEEPFRDS 无标准 attendance.php 签到，建议仅开启低频网页保活与定期人工登录"
+            .into(),
         ..Default::default()
     });
 
@@ -795,8 +807,8 @@ fn build_builtin_catalog() -> Vec<SitePreset> {
 
     vec![
         mteam, hdsky, chdbits, audiences, ourbits, hdhome, ssd, pter, keepfrds, hhanclub, ubits,
-        hddolby, hdfans, hdtime, hdarea, hdvideo, pthome, pttime, piggo, agsvpt, soulvoice,
-        nicept, tjupt, hares, zmpt, carpt, redleaves, ttg,
+        hddolby, hdfans, hdtime, hdarea, hdvideo, pthome, pttime, piggo, agsvpt, soulvoice, nicept,
+        tjupt, hares, zmpt, carpt, redleaves, ttg,
     ]
 }
 
@@ -816,10 +828,7 @@ pub fn find_builtin_by_id(id: &str) -> Option<SitePreset> {
     if norm == "m-team" {
         norm = "mteam".into();
     }
-    builtin_catalog_ref()
-        .iter()
-        .find(|p| p.id == norm)
-        .cloned()
+    builtin_catalog_ref().iter().find(|p| p.id == norm).cloned()
 }
 
 /// Find the first preset whose `base_url` or `domains` matches `host_or_url`.
@@ -845,12 +854,14 @@ pub fn sort_presets(list: &mut [SitePreset]) {
         .enumerate()
         .map(|(i, p)| (p.id.as_str(), i))
         .collect();
-    list.sort_by(|a, b| match (rank.get(a.id.as_str()), rank.get(b.id.as_str())) {
-        (Some(ra), Some(rb)) => ra.cmp(rb),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.id.cmp(&b.id),
-    });
+    list.sort_by(
+        |a, b| match (rank.get(a.id.as_str()), rank.get(b.id.as_str())) {
+            (Some(ra), Some(rb)) => ra.cmp(rb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
+        },
+    );
 }
 
 fn site_config_dirs(state_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -1109,10 +1120,8 @@ mod tests {
 
     #[test]
     fn supports_yaml_hot_override_on_disk() {
-        let base = std::env::temp_dir().join(format!(
-            "hexgate_ptcatalog_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("hexgate_ptcatalog_test_{}", std::process::id()));
         let cfg_dir = base.join("site-configs");
         let _ = std::fs::create_dir_all(&cfg_dir);
         std::fs::write(
@@ -1134,7 +1143,10 @@ mod tests {
 
         let all = list_all_site_configs(Some(&base));
         assert_eq!(all.len(), 29);
-        assert!(all.iter().any(|s| s.id == "mycustom" && s.name == "My Custom PT"));
+        assert!(
+            all.iter()
+                .any(|s| s.id == "mycustom" && s.name == "My Custom PT")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -42,6 +42,33 @@ impl Database {
     /// Public so integration tests can exercise the consumer on both backends; application code
     /// reaches it through the search request path and the background worker.
     pub async fn drain_search_reindex(&self, batch: i64) -> Result<usize, StorageError> {
+        if self.is_postgres() {
+            let mut transaction = self.begin_immediate_write_transaction().await?;
+            let Some(claimed) = self
+                .claim_postgres_outbox_batch_in_transaction(&mut transaction, SEARCH_OUTBOX, batch)
+                .await?
+            else {
+                return Ok(0);
+            };
+            if !claimed.item_ids.is_empty() {
+                self.reindex_search_items_in_transaction(&mut transaction, &claimed.item_ids)
+                    .await?;
+            }
+            self.delete_outbox_entries_by_ids_in_transaction(
+                &mut transaction,
+                SEARCH_OUTBOX,
+                &claimed.entry_ids,
+            )
+            .await?;
+            self.advance_catalog_consumer_in_transaction(
+                &mut transaction,
+                SEARCH_REINDEX_CONSUMER,
+                claimed.last_seq,
+            )
+            .await?;
+            transaction.commit().await.map_err(self.sqlx_err())?;
+            return Ok(claimed.item_ids.len());
+        }
         // A trimmed or lost queue means events were skipped; re-enqueue everything (once, rate
         // limited) rather than leaving the index permanently missing rows.
         let Some((item_ids, last_seq)) = self
@@ -51,7 +78,7 @@ impl Database {
             return Ok(0);
         };
         let mut written = 0;
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
         if !item_ids.is_empty() {
             written = self
                 .reindex_search_items_in_transaction(&mut transaction, &item_ids)

@@ -849,7 +849,9 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
     let (viewer_cookie, viewer_csrf) =
         login_lux_web(&client, &base_url, "viewer", "viewer password").await?;
 
-    let tv_vid = VirtualItemId::tmdb_series(91001).ok_or("tv vid")?.to_emby_id();
+    let tv_vid = VirtualItemId::tmdb_series(91001)
+        .ok_or("tv vid")?
+        .to_emby_id();
     let movie_vid = VirtualItemId::tmdb_movie(81001)
         .ok_or("movie vid")?
         .to_emby_id();
@@ -859,7 +861,9 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
 
     // 1. Disabled by default: /api/v1/search has no virtual entries; detail/favorite/playback -> 404.
     let disabled_search: Value = client
-        .get(format!("{base_url}/api/v1/search?q=%E5%BA%86%E4%BD%99%E5%B9%B4"))
+        .get(format!(
+            "{base_url}/api/v1/search?q=%E5%BA%86%E4%BD%99%E5%B9%B4"
+        ))
         .header(reqwest::header::COOKIE, &viewer_cookie)
         .send()
         .await?
@@ -915,7 +919,9 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
 
     // 3. /api/v1/search returns deduplicated virtual items with Lux native schema.
     let search_res: Value = client
-        .get(format!("{base_url}/api/v1/search?q=%E5%BA%86%E4%BD%99%E5%B9%B4"))
+        .get(format!(
+            "{base_url}/api/v1/search?q=%E5%BA%86%E4%BD%99%E5%B9%B4"
+        ))
         .header(reqwest::header::COOKIE, &viewer_cookie)
         .send()
         .await?
@@ -1145,12 +1151,10 @@ async fn lux_v1_virtual_catalog_search_detail_favorite_and_guards()
         .await?
         .json()
         .await?;
-    assert!(
-        fav_list["items"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|i| i["id"].as_str() == Some(&tv_vid)
-                && i["isVirtual"].as_bool() == Some(true)))
-    );
+    assert!(fav_list["items"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|i| i["id"].as_str() == Some(&tv_vid) && i["isVirtual"].as_bool() == Some(true))
+    }));
 
     // Unfavorite withdraws pending request.
     let unfav_resp = client

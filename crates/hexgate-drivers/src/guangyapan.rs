@@ -141,7 +141,11 @@ impl GuangyaConfig {
         };
         let api = {
             let a = json_param_str(p, "api_base");
-            if a.is_empty() { json_param_str(p, "base_url") } else { a }
+            if a.is_empty() {
+                json_param_str(p, "base_url")
+            } else {
+                a
+            }
         };
         if !api.is_empty() {
             cfg.api_base = api;
@@ -199,7 +203,10 @@ impl GuangyaDeviceCode {
     pub fn to_auth_start_json(&self, session_id: &str) -> Value {
         let verify_url = self.auth_url();
         let message = if !self.user_code.trim().is_empty() {
-            format!("请扫码或打开链接确认登录（授权码: {}）", self.user_code.trim())
+            format!(
+                "请扫码或打开链接确认登录（授权码: {}）",
+                self.user_code.trim()
+            )
         } else {
             "请使用光鸭云盘 App 扫码或在浏览器打开授权链接确认登录".to_owned()
         };
@@ -225,8 +232,12 @@ impl GuangyaDeviceCode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GuangyaDeviceAuthPoll {
-    Pending { message: String },
-    Expired { message: String },
+    Pending {
+        message: String,
+    },
+    Expired {
+        message: String,
+    },
     Completed {
         tokens: GuangyaTokenState,
         account_name: String,
@@ -414,9 +425,7 @@ impl GuangyaDriver {
                 initial_state.refresh_token = saved.refresh_token.clone();
             }
             if !saved.access_token.is_empty()
-                && saved
-                    .token_expires_at
-                    .is_some_and(|exp| Utc::now() < exp)
+                && saved.token_expires_at.is_some_and(|exp| Utc::now() < exp)
             {
                 initial_state.access_token = saved.access_token;
                 initial_state.token_expires_at = saved.token_expires_at;
@@ -558,7 +567,10 @@ impl GuangyaDriver {
             .header("X-Device-Id", device_id)
             .header("X-Device-Model", "chrome%2F147.0.0.0")
             .header("X-Device-Name", "PC-Chrome")
-            .header("X-Device-Sign", format!("wdi10.{device_id}{}", random_hex_8()))
+            .header(
+                "X-Device-Sign",
+                format!("wdi10.{device_id}{}", random_hex_8()),
+            )
             .header("X-Net-Work-Type", "NONE")
             .header("X-Os-Version", "MacIntel")
             .header("X-Platform-Version", "1")
@@ -611,7 +623,8 @@ impl GuangyaDriver {
         }
 
         let req = Self::apply_account_headers(
-            self.http.post(format!("{}/v1/auth/token", self.account_base)),
+            self.http
+                .post(format!("{}/v1/auth/token", self.account_base)),
             &cur.device_id,
             Some("401"),
         )
@@ -739,7 +752,9 @@ impl GuangyaDriver {
             .map_err(|e| HexError::Parse(format!("guangya device code parse: {e}")))?;
         let device_code = json_str(val.get("device_code"));
         if device_code.is_empty() {
-            return Err(HexError::upstream("guangya device auth missing device_code"));
+            return Err(HexError::upstream(
+                "guangya device auth missing device_code",
+            ));
         }
         Ok(GuangyaDeviceCode {
             device_code,
@@ -756,7 +771,8 @@ impl GuangyaDriver {
     pub async fn poll_device_auth(&self, device_code: &str) -> Result<GuangyaDeviceAuthPoll> {
         let did = self.token_state().device_id;
         let resp = Self::apply_account_headers(
-            self.http.post(format!("{}/v1/auth/token", self.account_base)),
+            self.http
+                .post(format!("{}/v1/auth/token", self.account_base)),
             &did,
             None,
         )
@@ -1025,9 +1041,7 @@ impl GuangyaDriver {
         } else if self.root_path == "/" || self.root_path.is_empty() {
             String::new()
         } else {
-            let entry = self
-                .walk_path_from("", "/", &self.root_path, false)
-                .await?;
+            let entry = self.walk_path_from("", "/", &self.root_path, false).await?;
             if !entry.is_dir {
                 return Err(HexError::InvalidInput(format!(
                     "guangya root_path is not a directory: {}",
@@ -1109,9 +1123,7 @@ impl GuangyaDriver {
 
         for (idx, seg) in parts.iter().enumerate() {
             let next_path = normalize_cloud_path(&format!("{cur_path}/{seg}"));
-            if use_cache
-                && let Some(cached) = self.path_cache.get(&next_path)
-            {
+            if use_cache && let Some(cached) = self.path_cache.get(&next_path) {
                 if idx < parts.len() - 1 && !cached.is_dir {
                     return Err(HexError::NotFound(format!(
                         "guangya intermediate path is not dir: {next_path}"
@@ -1314,10 +1326,7 @@ impl GuangyaDriver {
             &complete_sub,
             None,
         );
-        let complete_url = format!(
-            "{base_url}?uploadId={}",
-            urlencoding::encode(&upload_id)
-        );
+        let complete_url = format!("{base_url}?uploadId={}", urlencoding::encode(&upload_id));
         let mut comp_req = self.upload_http.post(&complete_url).body(xml_bytes);
         for (k, v) in &complete_headers {
             comp_req = comp_req.header(k.as_str(), v.as_str());
@@ -1342,7 +1351,9 @@ impl GuangyaDriver {
             .unwrap_or_default()
             .is_empty()
         {
-            return Err(HexError::upstream("guangya OSS complete response missing ETag"));
+            return Err(HexError::upstream(
+                "guangya OSS complete response missing ETag",
+            ));
         }
         Ok(())
     }
@@ -1386,9 +1397,11 @@ impl StorageDriver for GuangyaDriver {
         let pid = self.normalize_dir_id(dir_id).await?;
         let mut entries = self.list_all_raw(&pid, &parent_path).await?;
         entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(entries)
     }
@@ -1430,11 +1443,7 @@ impl StorageDriver for GuangyaDriver {
         let file_id = if pick_code.trim().starts_with('/') {
             self.get_dir_by_path(pick_code).await?.id
         } else {
-            pick_code
-                .trim()
-                .trim_start_matches("id:")
-                .trim()
-                .to_owned()
+            pick_code.trim().trim_start_matches("id:").trim().to_owned()
         };
         if file_id.is_empty() {
             return Err(HexError::InvalidInput("guangya file_id is empty".into()));
@@ -1602,10 +1611,9 @@ impl StorageDriver for GuangyaDriver {
                 }),
             )
             .await?;
-        let tok_data: UploadTokenData = serde_json::from_value(
-            tok_val.get("data").cloned().unwrap_or(Value::Null),
-        )
-        .map_err(|e| HexError::Parse(format!("guangya upload token data: {e}")))?;
+        let tok_data: UploadTokenData =
+            serde_json::from_value(tok_val.get("data").cloned().unwrap_or(Value::Null))
+                .map_err(|e| HexError::Parse(format!("guangya upload token data: {e}")))?;
         if tok_data.task_id.trim().is_empty() {
             return Err(HexError::upstream("guangya upload token missing taskId"));
         }
@@ -1735,7 +1743,9 @@ impl GuangyaDriver {
             }
             return Ok(val);
         }
-        Err(HexError::Auth("guangya upload_info auth retry exhausted".into()))
+        Err(HexError::Auth(
+            "guangya upload_info auth retry exhausted".into(),
+        ))
     }
 }
 
@@ -1859,13 +1869,15 @@ pub fn oss_sign_headers(
     ]
     .join("\n");
 
-    let mut mac =
-        HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    let mut mac = HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
     mac.update(canonical.as_bytes());
     let sig = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
 
     let mut headers = vec![
-        ("Authorization".to_owned(), format!("OSS {access_key}:{sig}")),
+        (
+            "Authorization".to_owned(),
+            format!("OSS {access_key}:{sig}"),
+        ),
         ("X-Oss-Date".to_owned(), date),
         ("X-Oss-Security-Token".to_owned(), security_token.to_owned()),
     ];
@@ -2291,9 +2303,7 @@ mod tests {
                     )
                 }
             }
-            "/v1/user/me" => {
-                MockResponse::json(200, json!({ "sub": "u1", "name": "GuangyaUser" }))
-            }
+            "/v1/user/me" => MockResponse::json(200, json!({ "sub": "u1", "name": "GuangyaUser" })),
             "/cloudcollection/v1/create_task" => {
                 MockResponse::json(200, json!({ "code": 0, "data": { "taskId": "off-1" } }))
             }

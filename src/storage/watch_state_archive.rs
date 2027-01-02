@@ -165,6 +165,13 @@ JOIN media_item_provider_ids tp
 JOIN media_items live ON live.id = tp.media_item_id
 WHERE src.removed_at IS NOT NULL
   AND live.removed_at IS NULL
+  AND (
+      s.position_ticks > 0
+      OR s.is_played != 0
+      OR s.is_favorite != 0
+      OR s.play_count > 0
+      OR s.last_played_at IS NOT NULL
+  )
   AND NOT EXISTS (
       SELECT 1 FROM user_item_state t
       WHERE t.user_id = s.user_id
@@ -380,11 +387,12 @@ impl Database {
         item_id: &str,
         incoming: WatchState,
     ) -> Result<bool, StorageError> {
+        let lock_clause = self.for_update_clause();
         let existing = self
-            .query(
+            .query(sqlx::AssertSqlSafe(format!(
                 "SELECT position_ticks, is_played, is_favorite, play_count, last_played_at
-                 FROM user_item_state WHERE user_id = ? AND item_id = ?",
-            )
+                 FROM user_item_state WHERE user_id = ? AND item_id = ?{lock_clause}"
+            )))
             .bind(user_id)
             .bind(item_id)
             .fetch_optional(&mut **transaction)
@@ -532,6 +540,7 @@ impl DetachedStateReconcileWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::test_database;
 
     /// The reconciler is a safety net for state that lost its item, so its cadence stays at the
     /// documented five minutes.
@@ -623,6 +632,60 @@ mod tests {
             .fetch_one(database.pool())
             .await?;
         assert_eq!(stored_count, total_items as i64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removed_item_restore_skips_empty_user_item_state_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind) VALUES ('lib-empty-ws', 'Movies', 'MOVIE')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO users (id, username_normalized, display_name, password_hash)
+             VALUES ('user-empty-ws', 'user-empty-ws', 'User', 'not-a-real-hash')",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 provider_ids_json, removed_at
+             ) VALUES
+                 ('old-empty', 'lib-empty-ws', 'MOVIE', 'Empty', 'empty', 'ONLINE_CONFIRMED', '{\"tmdb\":\"1001\"}', 1000),
+                 ('new-empty', 'lib-empty-ws', 'MOVIE', 'Empty', 'empty', 'ONLINE_CONFIRMED', '{\"tmdb\":\"1001\"}', NULL),
+                 ('old-real', 'lib-empty-ws', 'MOVIE', 'Real', 'real', 'ONLINE_CONFIRMED', '{\"tmdb\":\"1002\"}', 1000),
+                 ('new-real', 'lib-empty-ws', 'MOVIE', 'Real', 'real', 'ONLINE_CONFIRMED', '{\"tmdb\":\"1002\"}', NULL)",
+        )
+        .execute(database.pool())
+        .await?;
+        // Seed an empty state row (all zeros, NULL last_played_at) plus a real played row.
+        sqlx::query(
+            "INSERT INTO user_item_state (
+                 user_id, item_id, position_ticks, is_played, is_favorite, play_count, last_played_at
+             ) VALUES
+                 ('user-empty-ws', 'old-empty', 0, 0, 0, 0, NULL),
+                 ('user-empty-ws', 'old-real', 0, 1, 0, 1, 2000)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        // With batch size 1, the empty row must be skipped so the real row restores on the first pass.
+        let restored = database.restore_detached_watch_state(1).await?;
+        assert_eq!(restored, 1);
+
+        let played: i64 = sqlx::query_scalar(
+            "SELECT is_played FROM user_item_state WHERE user_id = 'user-empty-ws' AND item_id = 'new-real'",
+        )
+        .fetch_one(database.pool())
+        .await?;
+        assert_eq!(played, 1);
+
+        // Next pass finds nothing left to restore (no infinite starvation loop).
+        assert_eq!(database.restore_detached_watch_state(1).await?, 0);
         Ok(())
     }
 }

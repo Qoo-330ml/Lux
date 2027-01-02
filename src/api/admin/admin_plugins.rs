@@ -947,18 +947,81 @@ fn is_allowed_plugin_ui_response_header(name: &str) -> bool {
     )
 }
 
+fn contains_encoded_path_separator_or_dot(value: &str) -> bool {
+    value.as_bytes().windows(3).any(|window| {
+        window[0] == b'%'
+            && (window[1..].eq_ignore_ascii_case(b"2e")
+                || window[1..].eq_ignore_ascii_case(b"2f")
+                || window[1..].eq_ignore_ascii_case(b"5c"))
+    })
+}
+
+fn is_safe_plugin_proxy_sub_path(sub_path: &str) -> bool {
+    !sub_path.contains('\\')
+        && !sub_path.contains('?')
+        && !sub_path.contains('#')
+        && !sub_path.chars().any(char::is_control)
+        && !contains_encoded_path_separator_or_dot(sub_path)
+        && !sub_path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+}
+
+fn is_safe_plugin_id(plugin_id: &str) -> bool {
+    !plugin_id.is_empty()
+        && plugin_id.len() <= 128
+        && plugin_id != "."
+        && plugin_id != ".."
+        && !plugin_id.chars().any(char::is_control)
+        && !plugin_id.contains('/')
+        && !plugin_id.contains('\\')
+        && !contains_encoded_path_separator_or_dot(plugin_id)
+}
+
 fn is_safe_plugin_ui_redirect_location(location: &str, ui_base: &str) -> bool {
     let trimmed = location.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\\')
+        || trimmed.starts_with("//")
+    {
         return false;
     }
-    if trimmed.starts_with("//") {
+    // Reject any URI scheme (`:` before the first `/`, `?`, or `#` per RFC 3986).
+    let before_delim = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if before_delim.contains(':') {
         return false;
     }
-    trimmed == ui_base
-        || trimmed.starts_with(&format!("{ui_base}/"))
-        || trimmed.starts_with("./")
-        || (!trimmed.contains("://") && !trimmed.starts_with('/'))
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or("");
+    if contains_encoded_path_separator_or_dot(path_part) {
+        return false;
+    }
+    let ui_base_clean = ui_base.trim_end_matches('/');
+    if ui_base_clean.is_empty() || !ui_base_clean.starts_with('/') {
+        return false;
+    }
+    let base_segments: Vec<&str> = ui_base_clean
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if base_segments.is_empty() {
+        return false;
+    }
+    let mut resolved: Vec<&str> = if path_part.starts_with('/') {
+        Vec::new()
+    } else {
+        base_segments.clone()
+    };
+    for segment in path_part.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return false;
+        }
+        resolved.push(segment);
+    }
+    resolved.len() >= base_segments.len() && resolved[..base_segments.len()] == base_segments[..]
 }
 
 pub(crate) async fn admin_plugin_ui_proxy_root(
@@ -1012,12 +1075,7 @@ async fn admin_plugin_ui_proxy(
         Err(response) => return *response,
     };
 
-    if sub_path.contains('\\')
-        || sub_path.contains('?')
-        || sub_path.contains('#')
-        || sub_path.chars().any(char::is_control)
-        || sub_path.split('/').any(|segment| segment == "..")
-    {
+    if !is_safe_plugin_proxy_sub_path(&sub_path) {
         return api_error(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -1038,12 +1096,7 @@ async fn admin_plugin_ui_proxy(
     };
 
     let safe_plugin_id = plugin_id.trim();
-    if safe_plugin_id.is_empty()
-        || safe_plugin_id.len() > 128
-        || safe_plugin_id.chars().any(char::is_control)
-        || safe_plugin_id.contains('/')
-        || safe_plugin_id.contains('\\')
-    {
+    if !is_safe_plugin_id(safe_plugin_id) {
         return api_error(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -1177,7 +1230,12 @@ async fn user_plugin_ui_proxy(
     ));
     forwarded_headers.push((
         "x-lux-actor-role".to_owned(),
-        if user.is_admin { "admin" } else { "user" }.to_owned(),
+        if user.can_manage_server {
+            "admin"
+        } else {
+            "user"
+        }
+        .to_owned(),
     ));
 
     finish_plugin_ui_proxy(
@@ -1452,21 +1510,11 @@ fn validate_plugin_proxy_target<'a>(
     sub_path: &str,
     method: &Method,
 ) -> Option<(&'a str, reqwest::Method)> {
-    if sub_path.contains('\\')
-        || sub_path.contains('?')
-        || sub_path.contains('#')
-        || sub_path.chars().any(char::is_control)
-        || sub_path.split('/').any(|segment| segment == "..")
-    {
+    if !is_safe_plugin_proxy_sub_path(sub_path) {
         return None;
     }
     let safe_plugin_id = plugin_id.trim();
-    if safe_plugin_id.is_empty()
-        || safe_plugin_id.len() > 128
-        || safe_plugin_id.chars().any(char::is_control)
-        || safe_plugin_id.contains('/')
-        || safe_plugin_id.contains('\\')
-    {
+    if !is_safe_plugin_id(safe_plugin_id) {
         return None;
     }
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes()).ok()?;
@@ -1960,5 +2008,92 @@ mod tests {
                 .as_str()
                 .is_some_and(|msg| msg.contains("写入失败"))
         );
+    }
+
+    #[test]
+    fn validate_plugin_proxy_target_rejects_encoded_and_dot_segments() {
+        for valid in ["/", "/portal", "/portal/orders/123", "/assets/app.v1.js"] {
+            assert!(
+                validate_plugin_proxy_target("org.example.demo", valid, &Method::GET).is_some(),
+                "expected valid sub_path: {valid}"
+            );
+        }
+        for invalid in [
+            "/.",
+            "/..",
+            "/portal/./orders",
+            "/portal/../admin",
+            "/%2e%2e/admin",
+            "/%2E%2E/admin",
+            "/portal/%2e/orders",
+            "/portal/%2fadmin",
+            "/portal/%2Fadmin",
+            "/portal/%5cadmin",
+            "/portal/%5Cadmin",
+            "/portal\\admin",
+            "/portal?a=1",
+            "/portal#frag",
+        ] {
+            assert!(
+                validate_plugin_proxy_target("org.example.demo", invalid, &Method::GET).is_none(),
+                "expected invalid sub_path to be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_ui_redirect_location_rejects_open_redirects_and_path_escapes() {
+        let ui_base = "/api/v1/user/plugins/org.example.demo/ui";
+        for safe in [
+            ui_base,
+            "/api/v1/user/plugins/org.example.demo/ui/",
+            "/api/v1/user/plugins/org.example.demo/ui/portal",
+            "/api/v1/user/plugins/org.example.demo/ui/portal/orders?tab=1#top",
+            "/api/v1/user/plugins/org.example.demo/ui?tab=1",
+            "./portal",
+            "./portal/orders?tab=1",
+            "portal/orders",
+            "?tab=2",
+            "#section",
+        ] {
+            assert!(
+                is_safe_plugin_ui_redirect_location(safe, ui_base),
+                "expected safe redirect location: {safe}"
+            );
+        }
+        for unsafe_location in [
+            "",
+            "   ",
+            "https://evil.example/phish",
+            "http://evil.example",
+            "https:evil.example",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "//evil.example/phish",
+            "///evil.example/phish",
+            "/\\evil.example",
+            "\\\\evil.example",
+            "/api/v1/user/plugins/org.example.demo/ui\\..\\admin",
+            "/api/v1/user/plugins/org.example.demo/ui-other",
+            "/api/v1/admin/plugins/org.example.demo/ui",
+            "/other",
+            "/api/v1/user/plugins/org.example.demo/ui/../other",
+            "/api/v1/user/plugins/org.example.demo/ui/portal/../../other",
+            "../other",
+            "./../other",
+            "portal/../../other",
+            "/api/v1/user/plugins/org.example.demo/ui/%2e%2e/other",
+            "/api/v1/user/plugins/org.example.demo/ui/%2E%2E/other",
+            "/api/v1/user/plugins/org.example.demo/ui/%2fother",
+            "/api/v1/user/plugins/org.example.demo/ui/%5Cother",
+            "%2e%2e/other",
+            "foo:bar/baz",
+            "/api/v1/user/plugins/org.example.demo/ui\r\nSet-Cookie: a=b",
+        ] {
+            assert!(
+                !is_safe_plugin_ui_redirect_location(unsafe_location, ui_base),
+                "expected unsafe redirect location to be rejected: {unsafe_location:?}"
+            );
+        }
     }
 }

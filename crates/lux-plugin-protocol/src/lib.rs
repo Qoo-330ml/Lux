@@ -1634,6 +1634,9 @@ impl PluginUiMount {
     /// Always permits `/assets/*` for bundled static assets alongside the mount's `entry_path`
     /// prefix and any explicitly listed `allowed_path_prefixes`.
     pub fn matches_sub_path(&self, sub_path: &str) -> bool {
+        if !is_safe_scoped_sub_path(sub_path) {
+            return false;
+        }
         if path_matches_prefix(sub_path, "/assets") {
             return true;
         }
@@ -1693,6 +1696,9 @@ impl PluginPublicWebhook {
     }
 
     pub fn matches_request(&self, method: &str, sub_path: &str) -> bool {
+        if !is_safe_scoped_sub_path(sub_path) {
+            return false;
+        }
         let method_ok = self
             .methods
             .iter()
@@ -1713,7 +1719,39 @@ pub fn is_valid_plugin_public_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
+fn contains_encoded_path_traversal_chars(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = bytes[index + 1].to_ascii_lowercase();
+            let lo = bytes[index + 2].to_ascii_lowercase();
+            if matches!((hi, lo), (b'2', b'e') | (b'2', b'f') | (b'5', b'c')) {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn is_safe_scoped_sub_path(sub_path: &str) -> bool {
+    if !sub_path.starts_with('/')
+        || sub_path.contains(['\\', '?', '#'])
+        || sub_path.chars().any(char::is_control)
+        || contains_encoded_path_traversal_chars(sub_path)
+    {
+        return false;
+    }
+    !sub_path
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+}
+
 pub fn path_matches_prefix(sub_path: &str, prefix: &str) -> bool {
+    if !is_safe_scoped_sub_path(sub_path) {
+        return false;
+    }
     let normalized_prefix = if prefix == "/" {
         "/"
     } else {
@@ -1767,10 +1805,11 @@ pub fn is_valid_plugin_ui_entry_path(path: &str) -> bool {
         || path
             .bytes()
             .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || contains_encoded_path_traversal_chars(path)
     {
         return false;
     }
-    !path.split('/').any(|segment| segment == "..")
+    !path.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 /// Parses a plugin-scoped `.strm` target `lux-plugin://<plugin_id>/<opaque_rest>`.
@@ -4505,7 +4544,7 @@ mod tests {
         HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD, LUX_EDITION_HEXGATE,
         LUX_EDITION_STANDARD, NotificationSendRpcRequest, NotificationSendRpcResult,
         NotificationSendStatus, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_SUBTITLE, PluginManifest,
-        PluginWireMessage, required_host_api_permission,
+        PluginWireMessage, path_matches_prefix, required_host_api_permission,
     };
     use serde_json::json;
 
@@ -5460,12 +5499,54 @@ mod tests {
         assert!(portal_mount.matches_sub_path("/assets/app.js"));
         assert!(!portal_mount.matches_sub_path("/admin"));
         assert!(!portal_mount.matches_sub_path("/portal-evil"));
+        for bad_path in [
+            "/portal/%2e%2e/admin",
+            "/portal/%2E./admin",
+            "/portal/.%2e/admin",
+            "/portal/%2fadmin",
+            "/portal/%2Fadmin",
+            "/portal/%5cadmin",
+            "/portal/%5Cadmin",
+            "/portal/../admin",
+            "/portal/./admin",
+            "/portal\\admin",
+            "/portal?x=1",
+            "/portal#frag",
+            "/portal/\x01admin",
+            "/assets/%2e%2e/admin",
+        ] {
+            assert!(
+                !portal_mount.matches_sub_path(bad_path),
+                "portal_mount must reject traversal/disallowed path {bad_path}"
+            );
+            assert!(
+                !path_matches_prefix(bad_path, "/portal"),
+                "path_matches_prefix must reject {bad_path}"
+            );
+        }
 
         let webhook = &manifest.public_webhooks[0];
         assert!(webhook.matches_request("POST", "/notify"));
         assert!(webhook.matches_request("post", "/notify/provider-a"));
         assert!(!webhook.matches_request("DELETE", "/notify"));
         assert!(!webhook.matches_request("POST", "/notify-other"));
+        for bad_path in [
+            "/notify/%2e%2e/admin",
+            "/notify/%2E./admin",
+            "/notify/.%2e/admin",
+            "/notify/%2fadmin",
+            "/notify/%5cadmin",
+            "/notify/../admin",
+            "/notify/./admin",
+            "/notify\\admin",
+            "/notify?x=1",
+            "/notify#frag",
+        ] {
+            assert!(
+                !webhook.matches_request("POST", bad_path),
+                "webhook must reject traversal/disallowed path {bad_path}"
+            );
+        }
 
         // public_page mount without publicSlug must fail
         let missing_slug = PluginManifest::from_value(json!({

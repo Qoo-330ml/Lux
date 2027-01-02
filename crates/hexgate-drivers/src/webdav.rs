@@ -282,8 +282,9 @@ impl WebDavDriver {
         extra_headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<reqwest::Response> {
-        let orig_parsed = reqwest::Url::parse(initial_url)
-            .map_err(|e| HexError::InvalidInput(format!("invalid webdav url {initial_url}: {e}")))?;
+        let orig_parsed = reqwest::Url::parse(initial_url).map_err(|e| {
+            HexError::InvalidInput(format!("invalid webdav url {initial_url}: {e}"))
+        })?;
         let mut cur_url = orig_parsed.clone();
         let mut include_auth = true;
 
@@ -329,7 +330,9 @@ impl WebDavDriver {
             }
             cur_url = next_url;
             if hop == 9 {
-                return Err(HexError::Network("webdav stopped after 10 redirects".into()));
+                return Err(HexError::Network(
+                    "webdav stopped after 10 redirects".into(),
+                ));
             }
         }
         Err(HexError::Network("webdav redirect loop".into()))
@@ -370,12 +373,13 @@ impl WebDavDriver {
         let entries = self.propfind(&target, "0").await?;
         for entry in entries {
             if entry.path == target {
-                self.cache
-                    .insert(target, entry.clone(), WEBDAV_CACHE_TTL);
+                self.cache.insert(target, entry.clone(), WEBDAV_CACHE_TTL);
                 return Ok(entry);
             }
         }
-        Err(HexError::NotFound(format!("webdav path not found: {target}")))
+        Err(HexError::NotFound(format!(
+            "webdav path not found: {target}"
+        )))
     }
 
     async fn is_dir_hint(&self, path: &str) -> bool {
@@ -656,7 +660,11 @@ fn extract_relative_dav_path(href: &str, norm_prefix: &str) -> Option<String> {
     let raw_path = if let Ok(u) = reqwest::Url::parse(trimmed) {
         u.path().to_owned()
     } else {
-        trimmed.split(['?', '#']).next().unwrap_or(trimmed).to_owned()
+        trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned()
     };
     // Perform a single percent-decode (do NOT double-unescape).
     let decoded = urlencoding::decode(&raw_path)
@@ -717,9 +725,11 @@ impl StorageDriver for WebDavDriver {
             }
         }
         out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         Ok(out)
     }
@@ -878,8 +888,9 @@ impl StorageDriver for WebDavDriver {
         let clean = validate_entry_name(remote_name)?;
         let dst = normalize_cloud_path(&format!("{}/{clean}", normalize_cloud_path(remote_dir_id)));
         let initial_url = self.url_for_path_with_slash(&dst, false);
-        let orig_parsed = reqwest::Url::parse(&initial_url)
-            .map_err(|e| HexError::InvalidInput(format!("invalid webdav url {initial_url}: {e}")))?;
+        let orig_parsed = reqwest::Url::parse(&initial_url).map_err(|e| {
+            HexError::InvalidInput(format!("invalid webdav url {initial_url}: {e}"))
+        })?;
         let mut cur_url = orig_parsed.clone();
         let mut include_auth = true;
         const MAX_UPLOAD_REDIRECTS: usize = 5;
@@ -1150,7 +1161,10 @@ mod tests {
 
         // 1. resolve_download validates via PROPFIND Depth: 0, returns real size & Bearer auth
         //    without injecting bare User-Agent.
-        let dl = drv.resolve_download("/video.mkv", "PlayerUA").await.unwrap();
+        let dl = drv
+            .resolve_download("/video.mkv", "PlayerUA")
+            .await
+            .unwrap();
         assert_eq!(dl.file_size, 8192);
         assert_eq!(dl.file_name, "video.mkv");
         assert_eq!(
@@ -1171,10 +1185,12 @@ mod tests {
         drv.copy_files("/folder", &["/video.mkv".into()])
             .await
             .unwrap();
-        assert!(copy_dest
-            .lock()
-            .unwrap()
-            .ends_with("/dav/root/folder/video.mkv"));
+        assert!(
+            copy_dest
+                .lock()
+                .unwrap()
+                .ends_with("/dav/root/folder/video.mkv")
+        );
 
         // 4. DELETE retries with trailing slash on 301
         drv.delete_files(&["/dir-without-cache".into()])
@@ -1267,7 +1283,10 @@ mod tests {
         assert!(drv.insecure_tls());
         assert_eq!(drv.stream_mode(), "redirect");
 
-        let dl = drv.resolve_download("/clip.mkv", "Infuse/8.0").await.unwrap();
+        let dl = drv
+            .resolve_download("/clip.mkv", "Infuse/8.0")
+            .await
+            .unwrap();
         assert!(dl.headers.is_empty());
         assert!(!dl.requires_proxy_headers());
         assert!(!dl.requires_proxy_for_client_ua("Infuse/8.0"));
@@ -1280,17 +1299,18 @@ mod tests {
         let sob = same_origin_body.clone();
         let same_origin_auth = Arc::new(std::sync::Mutex::new(None::<String>));
         let soa = same_origin_auth.clone();
-        let same_server = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
-            ("PUT", "/dav/video.mkv") => MockResponse::text(307, "text/plain", "")
-                .with_header("Location", "/storage/final/video.mkv"),
-            ("PUT", "/storage/final/video.mkv") => {
-                *soa.lock().unwrap() = req.headers.get("authorization").cloned();
-                sob.lock().unwrap().extend_from_slice(&req.body);
-                MockResponse::text(201, "text/plain", "")
-            }
-            _ => MockResponse::text(404, "text/plain", "unexpected"),
-        })
-        .await;
+        let same_server =
+            MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+                ("PUT", "/dav/video.mkv") => MockResponse::text(307, "text/plain", "")
+                    .with_header("Location", "/storage/final/video.mkv"),
+                ("PUT", "/storage/final/video.mkv") => {
+                    *soa.lock().unwrap() = req.headers.get("authorization").cloned();
+                    sob.lock().unwrap().extend_from_slice(&req.body);
+                    MockResponse::text(201, "text/plain", "")
+                }
+                _ => MockResponse::text(404, "text/plain", "unexpected"),
+            })
+            .await;
 
         let tmp = tempfile::tempdir().unwrap();
         let fpath = tmp.path().join("video.mkv");
@@ -1303,7 +1323,10 @@ mod tests {
             token: "dav-secret".into(),
             ..Default::default()
         });
-        let out = drv_same.upload_file(&fpath, "/", "video.mkv").await.unwrap();
+        let out = drv_same
+            .upload_file(&fpath, "/", "video.mkv")
+            .await
+            .unwrap();
         assert_eq!(out.file_size, payload.len() as i64);
         assert_eq!(same_origin_body.lock().unwrap().as_slice(), payload);
         assert_eq!(
@@ -1338,7 +1361,10 @@ mod tests {
             token: "top-secret".into(),
             ..Default::default()
         });
-        let out2 = drv_cross.upload_file(&fpath, "/", "video.mkv").await.unwrap();
+        let out2 = drv_cross
+            .upload_file(&fpath, "/", "video.mkv")
+            .await
+            .unwrap();
         assert_eq!(out2.file_size, payload.len() as i64);
         assert_eq!(target_body.lock().unwrap().as_slice(), payload);
         assert!(

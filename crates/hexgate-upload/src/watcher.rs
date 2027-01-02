@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use hexgate_core::{
-    normalize_dir_rule_list, normalize_ext_list, HexError, Result, StorageDriver, UploadTaskConfig,
+    HexError, Result, StorageDriver, UploadTaskConfig, normalize_dir_rule_list, normalize_ext_list,
 };
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -89,9 +89,9 @@ fn is_path_matching_any_root(path: &Path, roots: &[PathBuf]) -> bool {
         return true;
     }
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return roots.iter().any(|r| {
-            r == &canon || std::fs::canonicalize(r).is_ok_and(|cr| cr == canon)
-        });
+        return roots
+            .iter()
+            .any(|r| r == &canon || std::fs::canonicalize(r).is_ok_and(|cr| cr == canon));
     }
     false
 }
@@ -162,8 +162,10 @@ impl DirectoryWatcher {
 
         let pending: Arc<Mutex<HashMap<PathBuf, PendingFileState>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let poll_interval = (stability_delay / 4).clamp(Duration::from_millis(25), DEFAULT_POLL_TICK);
-        let probe_delay = (stability_delay / 2).clamp(Duration::from_millis(20), DEFAULT_STABILITY_PROBE);
+        let poll_interval =
+            (stability_delay / 4).clamp(Duration::from_millis(25), DEFAULT_POLL_TICK);
+        let probe_delay =
+            (stability_delay / 2).clamp(Duration::from_millis(20), DEFAULT_STABILITY_PROBE);
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
@@ -431,12 +433,10 @@ impl WatchedTaskSpec {
             return None;
         }
         let canon_root = std::fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
-        let include_exts: HashSet<String> = normalize_ext_list(&task.include_exts)
-            .into_iter()
-            .collect();
-        let exclude_exts: HashSet<String> = normalize_ext_list(&task.exclude_exts)
-            .into_iter()
-            .collect();
+        let include_exts: HashSet<String> =
+            normalize_ext_list(&task.include_exts).into_iter().collect();
+        let exclude_exts: HashSet<String> =
+            normalize_ext_list(&task.exclude_exts).into_iter().collect();
         let mut exclude_dir_names = HashSet::new();
         let mut exclude_dir_prefixes = Vec::new();
         for rule in normalize_dir_rule_list(&task.exclude_dirs) {
@@ -1024,7 +1024,11 @@ impl UploadWatcherController {
     /// Gracefully stop the watcher loop and await clean shutdown.
     pub async fn stop(&self) {
         let _ = self.stop_tx.send(true);
-        let handle = self.bg_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let handle = self
+            .bg_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(h) = handle {
             let _ = h.await;
         }
@@ -1291,13 +1295,11 @@ mod tests {
             filters: UploadFilterRules::default(),
         };
         let drv: Arc<dyn StorageDriver> = Arc::new(SimpleDriver);
-        let controller = UploadWatcherController::start_with_queue(
-            tasks,
-            cfg,
-            queue.clone(),
-            move |_| Some(drv.clone()),
-        )
-        .unwrap();
+        let controller =
+            UploadWatcherController::start_with_queue(tasks, cfg, queue.clone(), move |_| {
+                Some(drv.clone())
+            })
+            .unwrap();
 
         tokio::fs::write(dir_active.path().join("dropped.mkv"), b"watched-video")
             .await
@@ -1313,7 +1315,10 @@ mod tests {
         }
 
         let ev = received.expect("watcher should trigger upload and PostUploadHook");
-        assert_eq!(ev.task_index, 1, "must pass real upload task index (1), not 0");
+        assert_eq!(
+            ev.task_index, 1,
+            "must pass real upload task index (1), not 0"
+        );
         assert_eq!(ev.task_name, "watched-task-1");
         assert!(ev.generate_strm);
         assert_eq!(ev.strm_task_index, -1);

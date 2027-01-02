@@ -45,13 +45,32 @@ export default function RemoteFolderPicker({
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const containerRef = useRef<HTMLDivElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const requestIdRef = useRef(0)
   const dropdownId = useId()
   const [position, setPosition] = useState({ top: 0, left: 0, width: 0, maxHeight: 0 })
   const activePath = open ? currentPath : value
   const crumbs = useMemo(() => crumbsFor(currentPath), [currentPath])
   const browseDisabled = disabled || Boolean(browseDisabledReason)
 
+  const abortPending = useCallback(() => {
+    requestIdRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      abortPending()
+    }
+  }, [abortPending])
+
   const loadFolders = useCallback(async (path: string, refresh = false) => {
+    const requestId = ++requestIdRef.current
+    abortRef.current?.abort()
+    const ac = new AbortController()
+    abortRef.current = ac
+
     setLoading(true)
     setError("")
     try {
@@ -59,23 +78,42 @@ export default function RemoteFolderPicker({
       params.set("path", path)
       if (driverName) params.set("driver_name", driverName)
       if (refresh) params.set("refresh", "1")
-      const res = await apiFetch(`/api/115/folders?${params}`)
+      const res = await apiFetch(`/api/115/folders?${params}`, { signal: ac.signal })
       const data = await res.json()
+      if (requestIdRef.current !== requestId || ac.signal.aborted) return
       if (!res.ok) throw new Error(data.error || "读取目录失败")
       setCurrentPath(data.path || "")
       setFolders(data.folders || [])
     } catch (err: unknown) {
+      if (
+        requestIdRef.current !== requestId ||
+        ac.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return
+      }
       setError(err instanceof Error ? err.message : "读取目录失败")
       setFolders([])
     } finally {
-      setLoading(false)
+      if (requestIdRef.current === requestId) {
+        if (abortRef.current === ac) abortRef.current = null
+        setLoading(false)
+      }
     }
   }, [driverName])
 
+  const cancelAndClose = useCallback(() => {
+    abortPending()
+    setLoading(false)
+    setOpen(false)
+  }, [abortPending])
+
   const commitAndClose = useCallback(() => {
+    abortPending()
+    setLoading(false)
     if (currentPath !== value) onChange(currentPath)
     setOpen(false)
-  }, [currentPath, onChange, value])
+  }, [abortPending, currentPath, onChange, value])
 
   useEffect(() => {
     if (!open) {
@@ -110,7 +148,15 @@ export default function RemoteFolderPicker({
       if (containerRef.current?.contains(target)) return
       const dropdown = document.getElementById(dropdownId)
       if (dropdown && !dropdown.contains(target)) {
-        commitAndClose()
+        cancelAndClose()
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        cancelAndClose()
       }
     }
 
@@ -121,20 +167,25 @@ export default function RemoteFolderPicker({
     }
 
     document.addEventListener("pointerdown", handlePointerDown)
+    document.addEventListener("keydown", handleKeyDown)
     window.addEventListener("resize", updatePosition)
     window.addEventListener("scroll", handleScroll, true)
     return () => {
       document.removeEventListener("pointerdown", handlePointerDown)
+      document.removeEventListener("keydown", handleKeyDown)
       window.removeEventListener("resize", updatePosition)
       window.removeEventListener("scroll", handleScroll, true)
     }
-  }, [commitAndClose, dropdownId, open, value])
+  }, [cancelAndClose, dropdownId, open])
 
   const handleOpen = () => {
     if (browseDisabled) return
     const initialPath = value.trim().replace(/^\/+|\/+$/g, "")
+    setCurrentPath(initialPath)
+    setFolders([])
+    setError("")
     setOpen(true)
-    loadFolders(initialPath)
+    void loadFolders(initialPath)
   }
 
   const displayValue = activePath || "根目录"

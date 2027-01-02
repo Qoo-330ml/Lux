@@ -24,6 +24,10 @@ const SECONDS_PER_DAY: i64 = 86_400;
 const MAX_USER_CONTENT_RESTRICTION_TAGS: usize = 100;
 const MAX_PERMISSION_COPY_USER_IDS: usize = 101;
 const PERMISSION_COPY_LIBRARY_QUERY_CHUNK_SIZE: usize = 500;
+const INITIAL_USER_BOOTSTRAP_LOCK_POSTGRES_SQL: &str =
+    "SELECT pg_advisory_xact_lock(7815284569254167668)";
+const USER_MANAGER_INVARIANT_LOCK_POSTGRES_SQL: &str =
+    "SELECT pg_advisory_xact_lock(7815284569254167669)";
 
 fn normalize_user_deletion_grace_days(value: Option<String>) -> i64 {
     value
@@ -327,6 +331,7 @@ impl UserAccessBlacklistRuleRow {
 }
 
 /// Typed projection of the rule-type/value pairs evaluated per request.
+#[cfg(test)]
 #[derive(sqlx::FromRow)]
 struct UserAccessBlacklistRuleValueRow {
     rule_type: String,
@@ -476,18 +481,12 @@ impl Database {
         }
 
         let mut transaction = self.begin_metadata_write_transaction().await?;
-        if self.is_postgres() && !preset.can_manage_server {
-            // Lock all current managers in stable order so concurrent demotions cannot each see
-            // the other's still-active row and remove the last manager together.
-            let _active_manager_ids: Vec<String> = self
-                .query_scalar(
-                    "SELECT id FROM users
-                     WHERE can_manage_server = 1 AND is_disabled = 0 AND deleted_at IS NULL
-                     ORDER BY id FOR UPDATE",
-                )
-                .fetch_all(&mut *transaction)
-                .await
-                .map_err(self.sqlx_err())?;
+        if !preset.can_manage_server {
+            // Serialize concurrent manager demotions/disables/deletes on PostgreSQL so two
+            // transactions cannot each observe the other's active manager row and remove the last
+            // manager together.
+            self.lock_user_manager_invariant_in_transaction(&mut transaction)
+                .await?;
         }
         let row_lock = self.for_update_clause();
         let user_query = format!(
@@ -647,6 +646,19 @@ impl Database {
             .map_err(self.sqlx_err())
     }
 
+    async fn lock_user_manager_invariant_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Any>,
+    ) -> Result<(), StorageError> {
+        if self.is_postgres() {
+            self.query(USER_MANAGER_INVARIANT_LOCK_POSTGRES_SQL)
+                .execute(&mut **transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn insert_initial_user(
         &self,
         id: &str,
@@ -654,7 +666,13 @@ impl Database {
         display_name: &str,
         password_hash: &str,
     ) -> Result<bool, StorageError> {
-        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let mut transaction = self.begin_immediate_write_transaction().await?;
+        if self.is_postgres() {
+            self.query(INITIAL_USER_BOOTSTRAP_LOCK_POSTGRES_SQL)
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+        }
         let inserted = self
             .query(
                 "INSERT INTO users (
@@ -1264,11 +1282,17 @@ impl Database {
         update: &UpdateUser<'_>,
     ) -> Result<Option<(StoredUser, Vec<String>)>, StorageError> {
         let mut transaction = self.begin_metadata_write_transaction().await?;
+        if update.can_manage_server == Some(false) || update.is_disabled == Some(true) {
+            self.lock_user_manager_invariant_in_transaction(&mut transaction)
+                .await?;
+        }
+        let row_lock = self.for_update_clause();
+        let user_query = format!(
+            "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
+             FROM users WHERE id = ?{row_lock}"
+        );
         let Some(current) = self
-            .query_as::<UserPermissionStateRow>(
-                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
-             FROM users WHERE id = ?",
-            )
+            .query_as::<UserPermissionStateRow>(sqlx::AssertSqlSafe(user_query))
             .bind(user_id)
             .fetch_optional(&mut *transaction)
             .await
@@ -1457,11 +1481,15 @@ impl Database {
         let trimmed_reason = reason.trim();
         let trimmed_message = message.trim();
         let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.lock_user_manager_invariant_in_transaction(&mut transaction)
+            .await?;
+        let row_lock = self.for_update_clause();
+        let user_query = format!(
+            "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
+             FROM users WHERE id = ?{row_lock}"
+        );
         let Some(current) = self
-            .query_as::<UserPermissionStateRow>(
-                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
-                 FROM users WHERE id = ?",
-            )
+            .query_as::<UserPermissionStateRow>(sqlx::AssertSqlSafe(user_query))
             .bind(user_id)
             .fetch_optional(&mut *transaction)
             .await
@@ -1497,25 +1525,29 @@ impl Database {
             .fetch_one(&mut *transaction)
             .await
             .map_err(self.sqlx_err())?;
-        self.query(
-            "UPDATE users
-             SET is_disabled = 1,
-                 disabled_reason = ?,
-                 disabled_message = ?,
-                 disabled_at = ?,
-                 updated_at = ?
-             WHERE id = ? AND deleted_at IS NULL
-               AND (is_disabled = 0 OR disabled_reason = ?)",
-        )
-        .bind(trimmed_reason)
-        .bind(trimmed_message)
-        .bind(now)
-        .bind(now)
-        .bind(user_id)
-        .bind(trimmed_reason)
-        .execute(&mut *transaction)
-        .await
-        .map_err(self.sqlx_err())?;
+        let updated = self
+            .query(
+                "UPDATE users
+                 SET is_disabled = 1,
+                     disabled_reason = ?,
+                     disabled_message = ?,
+                     disabled_at = ?,
+                     updated_at = ?
+                 WHERE id = ? AND deleted_at IS NULL
+                   AND (is_disabled = 0 OR disabled_reason = ?)",
+            )
+            .bind(trimmed_reason)
+            .bind(trimmed_message)
+            .bind(now)
+            .bind(now)
+            .bind(user_id)
+            .bind(trimmed_reason)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+        if updated.rows_affected() != 1 {
+            return Ok(false);
+        }
         if !current_disabled {
             self.revoke_user_sessions_and_playback_in_transaction(&mut transaction, user_id, now)
                 .await?;
@@ -1670,11 +1702,15 @@ impl Database {
 
     pub(crate) async fn delete_user(&self, user_id: &str) -> Result<bool, StorageError> {
         let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.lock_user_manager_invariant_in_transaction(&mut transaction)
+            .await?;
+        let row_lock = self.for_update_clause();
+        let user_query = format!(
+            "SELECT is_disabled, can_manage_server
+             FROM users WHERE id = ?{row_lock}"
+        );
         let Some(current) = self
-            .query_as::<UserManagerStateRow>(
-                "SELECT is_disabled, can_manage_server
-                 FROM users WHERE id = ?",
-            )
+            .query_as::<UserManagerStateRow>(sqlx::AssertSqlSafe(user_query))
             .bind(user_id)
             .fetch_optional(&mut *transaction)
             .await
@@ -1688,7 +1724,8 @@ impl Database {
             let remaining: i64 = self
                 .query_scalar(
                     "SELECT COUNT(*) FROM users
-                     WHERE can_manage_server = 1 AND is_disabled = 0 AND id != ?",
+                     WHERE can_manage_server = 1 AND is_disabled = 0
+                       AND deleted_at IS NULL AND id != ?",
                 )
                 .bind(user_id)
                 .fetch_one(&mut *transaction)
@@ -1714,11 +1751,15 @@ impl Database {
         user_id: &str,
     ) -> Result<Option<Vec<String>>, StorageError> {
         let mut transaction = self.begin_metadata_write_transaction().await?;
+        self.lock_user_manager_invariant_in_transaction(&mut transaction)
+            .await?;
+        let row_lock = self.for_update_clause();
+        let user_query = format!(
+            "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
+             FROM users WHERE id = ?{row_lock}"
+        );
         let Some(current) = self
-            .query_as::<UserPermissionStateRow>(
-                "SELECT is_disabled, disabled_reason, can_manage_server, deleted_at
-                 FROM users WHERE id = ?",
-            )
+            .query_as::<UserPermissionStateRow>(sqlx::AssertSqlSafe(user_query))
             .bind(user_id)
             .fetch_optional(&mut *transaction)
             .await

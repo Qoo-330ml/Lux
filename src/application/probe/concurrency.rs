@@ -155,6 +155,7 @@ struct SessionEntry {
     remaining: usize,
     active: usize,
     closed: bool,
+    constrains_library_limit: bool,
     pressure: Option<ProbePressure>,
 }
 
@@ -228,10 +229,47 @@ impl ProbeRuntime {
                     remaining,
                     active: 0,
                     closed: false,
+                    constrains_library_limit: true,
                     pressure: None,
                 },
             );
             state.refresh_profile(now);
+            state.refresh_saturation(now);
+            state.version = state.version.wrapping_add(1);
+        }
+        self.inner.changed.notify_waiters();
+        Ok(ProbeSession {
+            runtime: self.clone(),
+            session_id,
+        })
+    }
+
+    /// Registers a single-item playback first-play probe without shrinking an active scan's
+    /// library concurrency limit or resetting the adaptive controller epoch.
+    pub(super) fn register_playback(
+        &self,
+        library_id: LibraryId,
+        now: Instant,
+    ) -> Result<ProbeSession, AdmissionError> {
+        let session_id = self.inner.next_session_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut state = self.lock_state()?;
+            if state.closing {
+                return Err(AdmissionError::Closed);
+            }
+            state.refresh_saturation(now);
+            state.sessions.insert(
+                session_id,
+                SessionEntry {
+                    library_id,
+                    configured_limit: MAX_EFFECTIVE_PROBE_CONCURRENCY,
+                    remaining: 1,
+                    active: 0,
+                    closed: false,
+                    constrains_library_limit: false,
+                    pressure: None,
+                },
+            );
             state.refresh_saturation(now);
             state.version = state.version.wrapping_add(1);
         }
@@ -284,6 +322,11 @@ impl ProbeRuntime {
     #[cfg(test)]
     pub(super) fn pressure_level(&self) -> Result<PressureLevel, AdmissionError> {
         Ok(self.lock_state()?.pressure_level)
+    }
+
+    #[cfg(test)]
+    pub(super) fn epoch(&self) -> Result<u64, AdmissionError> {
+        Ok(self.lock_state()?.epoch)
     }
 
     fn update_pressure(
@@ -719,7 +762,9 @@ impl AdmissionState {
         self.sessions
             .values()
             .filter(|session| {
-                session.library_id == library_id && (session.remaining > 0 || session.active > 0)
+                session.constrains_library_limit
+                    && session.library_id == library_id
+                    && (session.remaining > 0 || session.active > 0)
             })
             .map(|session| session.configured_limit)
             .min()
@@ -739,11 +784,9 @@ impl AdmissionState {
 
     fn refresh_profile(&mut self, now: Instant) {
         let mut profile = HashMap::<LibraryId, usize>::new();
-        for session in self
-            .sessions
-            .values()
-            .filter(|session| session.remaining > 0 || session.active > 0)
-        {
+        for session in self.sessions.values().filter(|session| {
+            session.constrains_library_limit && (session.remaining > 0 || session.active > 0)
+        }) {
             profile
                 .entry(session.library_id)
                 .and_modify(|limit| *limit = (*limit).min(session.configured_limit))
@@ -1143,5 +1186,56 @@ mod tests {
             PressureLevel::Normal
         );
         assert_eq!(runtime.current_limit().expect("limit"), 4);
+    }
+
+    #[test]
+    fn playback_probe_does_not_throttle_active_scan_or_reset_adaptive_epoch() {
+        let now = Instant::now();
+        let runtime = ProbeRuntime::new(8, 8, now);
+        let library = LibraryId::new();
+        let scan = runtime.register(library, 8, 16, now).expect("scan session");
+
+        let mut scan_permits = Vec::new();
+        for _ in 0..4 {
+            scan_permits.push(
+                scan.try_acquire(now)
+                    .expect("admission state")
+                    .expect("scan should acquire initial slots"),
+            );
+        }
+        let epoch_before = runtime.epoch().expect("epoch before playback probe");
+
+        let playback = runtime
+            .register_playback(library, now)
+            .expect("playback session");
+        assert_eq!(
+            runtime.epoch().expect("epoch after playback register"),
+            epoch_before,
+            "registering a playback probe must not reset the adaptive epoch"
+        );
+
+        let playback_permit = playback
+            .try_acquire(now)
+            .expect("admission state")
+            .expect("playback probe must not starve itself behind active scan permits");
+
+        // The scan session must still be able to use the remaining slots up to its limit of 8.
+        for _ in 0..3 {
+            scan_permits.push(
+                scan.try_acquire(now)
+                    .expect("admission state")
+                    .expect("active scan must not be throttled to 1 by playback probe"),
+            );
+        }
+        assert_eq!(runtime.active_count().expect("active count"), 8);
+
+        playback_permit.complete(AttemptOutcome::Success);
+        drop(playback);
+        assert_eq!(
+            runtime.epoch().expect("epoch after playback completion"),
+            epoch_before,
+            "completing a playback probe must not reset the adaptive epoch"
+        );
+        drop(scan_permits);
     }
 }

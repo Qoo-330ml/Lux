@@ -1,4 +1,4 @@
-import { isEmbeddedBase } from "@/lib/utils"
+import { isEmbeddedBase } from "./utils.ts"
 
 const LUX_TMDB_IMAGE_PROXY_BASE = "/api/v1/discover/images/tmdb"
 const DIRECT_TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"

@@ -1171,6 +1171,23 @@ pub(super) fn rewrite_nfo_with_root(
                     .write_event(Event::CData(event.to_owned()))
                     .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
             }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some(active_field) = active.as_mut()
+                    && active_field.depth == depth
+                {
+                    if !active_field.wrote_value
+                        && let Some(value) = patch_value(patch, active_field.field)
+                    {
+                        write_text(&mut writer, &value)?;
+                        active_field.wrote_value = true;
+                    }
+                    buffer.clear();
+                    continue;
+                }
+                writer
+                    .write_event(Event::GeneralRef(event.to_owned()))
+                    .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+            }
             Ok(Event::End(event)) => {
                 if active
                     .as_ref()
@@ -2052,6 +2069,17 @@ pub(super) fn rewrite_nfo_fileinfo(
                     writer
                         .write_event(Event::Start(event.to_owned()))
                         .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                    if !saw_fileinfo && let Some(streamdetails) = streamdetails {
+                        writer
+                            .write_event(Event::Start(BytesStart::new("fileinfo")))
+                            .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                        writer.get_mut().extend_from_slice(streamdetails);
+                        writer
+                            .write_event(Event::End(BytesEnd::new("fileinfo")))
+                            .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                        saw_fileinfo = true;
+                        wrote_streamdetails = true;
+                    }
                     writer
                         .write_event(Event::End(BytesEnd::new(name)))
                         .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
@@ -2107,9 +2135,11 @@ pub(super) fn rewrite_nfo_fileinfo(
                 depth = depth.saturating_sub(1);
             }
             Ok(event) => {
-                writer
-                    .write_event(event.to_owned())
-                    .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                if skipped_streamdetails_depth.is_none() {
+                    writer
+                        .write_event(event.to_owned())
+                        .map_err(|error| NfoWriteError::InvalidXml(error.to_string()))?;
+                }
             }
             Err(error) => return Err(NfoWriteError::InvalidXml(error.to_string())),
         }
@@ -2699,5 +2729,54 @@ mod tests {
                 .is_none()
         );
         Ok(())
+    }
+
+    #[test]
+    fn rewrite_nfo_with_root_suppresses_old_general_ref_in_replaced_fields() {
+        let original =
+            b"<movie><title>Tom &amp; Jerry</title><plot>Keep &amp; untouched</plot></movie>";
+        let patch = NfoMetadata {
+            title: Some("New Title".to_owned()),
+            ..NfoMetadata::default()
+        };
+        let rewritten = rewrite_nfo_with_root(original, &patch, "movie", false)
+            .expect("rewrite NFO with entity reference");
+        let output = String::from_utf8(rewritten).expect("valid UTF-8");
+        assert_eq!(
+            output,
+            "<movie><title>New Title</title><plot>Keep &amp; untouched</plot></movie>"
+        );
+
+        let entity_only = b"<movie><title>&amp;</title></movie>";
+        let rewritten_entity_only = rewrite_nfo_with_root(entity_only, &patch, "movie", false)
+            .expect("rewrite entity-only field");
+        assert_eq!(
+            String::from_utf8(rewritten_entity_only).expect("valid UTF-8"),
+            "<movie><title>New Title</title></movie>"
+        );
+    }
+
+    #[test]
+    fn rewrite_nfo_fileinfo_strips_old_streamdetails_text_and_handles_self_closing_root() {
+        let new_streamdetails =
+            b"<streamdetails><video><codec>hevc</codec></video></streamdetails>";
+
+        let with_existing = b"<movie><title>Film</title><fileinfo><streamdetails><video><codec>h264</codec><language>eng &amp; zho</language></video></streamdetails></fileinfo></movie>";
+        let rewritten = rewrite_nfo_fileinfo(with_existing, Some(new_streamdetails))
+            .expect("rewrite existing fileinfo");
+        let rewritten_str = String::from_utf8(rewritten).expect("valid UTF-8");
+        assert_eq!(
+            rewritten_str,
+            "<movie><title>Film</title><fileinfo><streamdetails><video><codec>hevc</codec></video></streamdetails></fileinfo></movie>"
+        );
+
+        let self_closing_root = b"<movie/>";
+        let rewritten_root = rewrite_nfo_fileinfo(self_closing_root, Some(new_streamdetails))
+            .expect("rewrite self-closing root");
+        let rewritten_root_str = String::from_utf8(rewritten_root).expect("valid UTF-8");
+        assert_eq!(
+            rewritten_root_str,
+            "<movie><fileinfo><streamdetails><video><codec>hevc</codec></video></streamdetails></fileinfo></movie>"
+        );
     }
 }

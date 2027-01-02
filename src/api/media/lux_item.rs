@@ -9,9 +9,7 @@ pub(in super::super) async fn lux_get_item(
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    if let Some(vid) =
-        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
-    {
+    if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
         let item = state
             .virtual_catalog()
             .get_lux_item_detail(principal, vid)
@@ -661,9 +659,7 @@ pub(in super::super) async fn lux_get_children(
     let (offset, limit) = page_params(query.page, query.page_size).api_err(&headers)?;
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
-    if let Some(vid) =
-        crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id)
-    {
+    if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
         use crate::application::virtual_catalog::{VirtualItemId, VirtualItemKind};
         let (items, total) = match vid.kind {
             VirtualItemKind::Series
@@ -679,7 +675,13 @@ pub(in super::super) async fn lux_get_children(
                     .and_then(VirtualItemId::parse_emby_id);
                 state
                     .virtual_catalog()
-                    .list_lux_episodes(principal, vid, season_filter, offset as usize, limit as usize)
+                    .list_lux_episodes(
+                        principal,
+                        vid,
+                        season_filter,
+                        offset as usize,
+                        limit as usize,
+                    )
                     .await
                     .ok_or(StatusCode::NOT_FOUND)?
             }

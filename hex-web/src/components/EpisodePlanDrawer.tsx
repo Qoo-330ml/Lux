@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   ArrowRight,
@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
-import { apiQuery } from "@/lib/query"
+import { apiQuery, isAbortError } from "@/lib/query"
 import { getErrorMessage } from "@/lib/config"
 import {
   formatSEWithPart,
@@ -80,7 +80,10 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey, 
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [saving, setSaving] = useState(false)
   const [dirtyMap, setDirtyMap] = useState<Record<number, Partial<EpisodePlanRow>>>({})
+  const [remoteUpdated, setRemoteUpdated] = useState(false)
   const [categoryFilter, setCategoryFilter] = useState<"all" | "main" | "extras">("all")
+  const detailAbortRef = useRef<AbortController | null>(null)
+  const detailReqIdRef = useRef(0)
 
   const loadSummaries = useCallback(async () => {
     setLoadingList(true)
@@ -99,30 +102,46 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey, 
 
   const loadPlanDetail = useCallback(
     async (planKey: string) => {
+      const reqId = ++detailReqIdRef.current
+      detailAbortRef.current?.abort()
       if (!planKey) {
+        detailAbortRef.current = null
+        setLoadingDetail(false)
         setRows([])
+        setDirtyMap({})
+        setRemoteUpdated(false)
         return
       }
+      const ac = new AbortController()
+      detailAbortRef.current = ac
       setLoadingDetail(true)
       try {
         const data = await apiQuery<{
           items: EpisodePlanRow[]
           split_package_detected: boolean
           split_package_reason?: string
-        }>(`/api/organizer/plans?plan_key=${encodeURIComponent(planKey)}`)
+        }>(`/api/organizer/plans?plan_key=${encodeURIComponent(planKey)}`, { signal: ac.signal })
+        if (detailReqIdRef.current !== reqId || ac.signal.aborted) return
         setRows(data.items || [])
         setSplitDetected(Boolean(data.split_package_detected))
         setSplitReason(data.split_package_reason || "")
         setDirtyMap({})
+        setRemoteUpdated(false)
         setCategoryFilter("all")
       } catch (err) {
+        if (detailReqIdRef.current !== reqId || ac.signal.aborted || isAbortError(err)) return
         toast({ variant: "error", text: getErrorMessage(err, "加载计划明细失败") })
       } finally {
-        setLoadingDetail(false)
+        if (detailReqIdRef.current === reqId) {
+          if (detailAbortRef.current === ac) detailAbortRef.current = null
+          setLoadingDetail(false)
+        }
       }
     },
     [toast],
   )
+
+  const dirtyCount = Object.keys(dirtyMap).length
 
   useEffect(() => {
     if (open) {
@@ -134,15 +153,29 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey, 
   useEffect(() => {
     if (open && activeKey) {
       void loadPlanDetail(activeKey)
+    } else {
+      detailReqIdRef.current += 1
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+      setRemoteUpdated(false)
+    }
+    return () => {
+      detailReqIdRef.current += 1
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
     }
   }, [open, activeKey, loadPlanDetail])
 
   useServerEvent(
     ["downloads"],
     () => {
-      if (open) {
-        void loadSummaries()
-        if (activeKey) void loadPlanDetail(activeKey)
+      if (!open) return
+      void loadSummaries()
+      if (!activeKey) return
+      if (dirtyCount > 0) {
+        setRemoteUpdated(true)
+      } else {
+        void loadPlanDetail(activeKey)
       }
     },
     open,
@@ -199,6 +232,7 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey, 
       )
       setRows(data.items || [])
       setDirtyMap({})
+      setRemoteUpdated(false)
       toast({ variant: "success", text: `三坐标计划已保存，共更新 ${patches.length} 条文件映射` })
       void loadSummaries()
     } catch (err) {
@@ -215,14 +249,14 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey, 
       if (activeKey === planKey) {
         setActiveKey("")
         setRows([])
+        setDirtyMap({})
+        setRemoteUpdated(false)
       }
       void loadSummaries()
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "删除失败") })
     }
   }
-
-  const dirtyCount = Object.keys(dirtyMap).length
 
   return (
     <SlidePanel
@@ -267,6 +301,24 @@ export default function EpisodePlanDrawer({ open, onOpenChange, initialPlanKey, 
           />
         ) : (
           <div className="space-y-3">
+            {remoteUpdated && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/35 bg-blue-500/10 px-3.5 py-2 text-xs text-blue-700 dark:text-blue-300">
+                <span>远端整理计划已更新，为保留未保存改动已暂停自动覆盖。</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => {
+                    if (activeKey) void loadPlanDetail(activeKey)
+                  }}
+                >
+                  <RefreshCw className="mr-1 h-3 w-3" />
+                  点击刷新
+                </Button>
+              </div>
+            )}
+
             {splitDetected && (
               <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />

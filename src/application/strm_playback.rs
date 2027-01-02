@@ -695,6 +695,8 @@ fn is_disallowed_ipv4(address: Ipv4Addr) -> bool {
         || address.is_multicast()
         || address.is_broadcast()
         || ipv4_is_this_network(address)
+        // Alibaba Cloud metadata service (inside 100.64/10 CGNAT).
+        || address == Ipv4Addr::new(100, 100, 100, 200)
         // 240/4 is reserved for future use and never a unicast destination.
         || ipv4_is_reserved(address)
         // Special-purpose, documentation and benchmark blocks are not playable media hosts.
@@ -711,6 +713,8 @@ fn is_disallowed_ipv6(address: Ipv6Addr) -> bool {
         || address.is_unspecified()
         || address.is_multicast()
         || address.is_unicast_link_local()
+        // AWS IPv6 IMDS endpoint (inside fc00::/7 ULA).
+        || address == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
         // 6to4 and Teredo wrap arbitrary IPv4 peers; NAT64 reaches an embedded IPv4 target.
         || ipv6_is_tunnel(address)
         // 2001:db8::/32 is the IPv6 documentation range and never routable.
@@ -805,6 +809,33 @@ mod tests {
             assert!(
                 validate_url(value).is_err(),
                 "URL must be rejected: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_alibaba_cloud_and_aws_ipv6_imds_targets() {
+        for value in [
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
+            "http://[::100.100.100.200]/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+        ] {
+            assert!(
+                validate_url(value).is_err(),
+                "cloud IMDS URL must be rejected: {value}"
+            );
+        }
+        for value in [
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "::100.100.100.200",
+            "fd00:ec2::254",
+        ] {
+            let address: IpAddr = value.parse().expect("address should parse");
+            assert!(
+                is_disallowed_address(address),
+                "cloud IMDS address must be disallowed: {value}"
             );
         }
     }

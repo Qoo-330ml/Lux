@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
 use hexgate_core::{HexError, Result};
 use hexgate_db::{
     MediaSeasonRow, ResourceCandidateRow, Store, SubscriptionActivityRow, SubscriptionAttemptRow,
@@ -21,8 +21,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{
-    match_candidate_identity, match_candidate_to_pending_units, parse_candidate,
-    prepare_media_identity, CandidateIdentityInput, MediaIdentity,
+    CandidateIdentityInput, MediaIdentity, match_candidate_identity,
+    match_candidate_to_pending_units, parse_candidate, prepare_media_identity,
 };
 use crate::scorer::CandidateInput;
 use crate::smart::WantedSelectionState;
@@ -41,18 +41,22 @@ static RE_115_SHARE_CODE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static RE_PART_CN_UPPER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:上集|上篇|上期|上)(?:[）)\]】\s._-]|$)").unwrap()
+    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:上集|上篇|上期|上)(?:[）)\]】\s._-]|$)")
+        .unwrap()
 });
 static RE_PART_CN_MID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:中集|中篇|中期|中)(?:[）)\]】\s._-]|$)").unwrap()
+    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:中集|中篇|中期|中)(?:[）)\]】\s._-]|$)")
+        .unwrap()
 });
 static RE_PART_CN_LOWER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:下集|下篇|下期|下)(?:[）)\]】\s._-]|$)").unwrap()
+    Regex::new(r"(?:[（(\[【\s._-]|第\d+[集期话])(?:下集|下篇|下期|下)(?:[）)\]】\s._-]|$)")
+        .unwrap()
 });
 static RE_PART_JIAGENG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:加更版?|加长版?)").unwrap());
-static RE_PART_ASCII: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:part|pt)[\s._-]*([1-9])(?:$|[\s._\-\]\)])").unwrap());
+static RE_PART_ASCII: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:part|pt)[\s._-]*([1-9])(?:$|[\s._\-\]\)])").unwrap()
+});
 
 /// A long-running cloud share link pinned to a subscription for incremental tracking.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +205,10 @@ impl ShareCacheManager {
         Self { store }
     }
 
-    pub async fn load_cached_share_list(&self, share_code: &str) -> Result<Option<CachedShareList>> {
+    pub async fn load_cached_share_list(
+        &self,
+        share_code: &str,
+    ) -> Result<Option<CachedShareList>> {
         let Some(row) = self.store.get_share_list_cache(share_code).await? else {
             return Ok(None);
         };
@@ -270,7 +277,8 @@ impl ShareCacheManager {
                     status: "ok".to_owned(),
                     share_title: title.clone(),
                     entries_gzip: Some(compressed),
-                    expires_at: (now + ChronoDuration::days(SHARE_LIST_CACHE_TTL_DAYS)).to_rfc3339(),
+                    expires_at: (now + ChronoDuration::days(SHARE_LIST_CACHE_TTL_DAYS))
+                        .to_rfc3339(),
                     updated_at: now.to_rfc3339(),
                 }
             }
@@ -310,7 +318,11 @@ impl ShareCacheManager {
         if subscription_id <= 0 || share_code.trim().is_empty() || unit_keys.is_empty() {
             return Ok(false);
         }
-        let Some(row) = self.store.get_share_skip(subscription_id, share_code).await? else {
+        let Some(row) = self
+            .store
+            .get_share_skip(subscription_id, share_code)
+            .await?
+        else {
             return Ok(false);
         };
         let checked: Vec<String> =
@@ -457,7 +469,8 @@ pub fn match_share_files_to_wanted_with_satisfied_parts(
             .unwrap_or_default();
         if w.status.eq_ignore_ascii_case("fulfilled")
             && !w.current_file_path.trim().is_empty()
-            && let Some(p) = detect_episode_part_from_title(&w.current_file_path, &default_part_opts)
+            && let Some(p) =
+                detect_episode_part_from_title(&w.current_file_path, &default_part_opts)
         {
             parts = merge_unique_parts(&parts, &[p]);
         }
@@ -610,7 +623,10 @@ impl PinnedShareWatcher {
             .into_iter()
             .filter(|w| {
                 w.in_scope
-                    && matches!(w.status.as_str(), "wanted" | "waiting" | "awaiting_subtitles")
+                    && matches!(
+                        w.status.as_str(),
+                        "wanted" | "waiting" | "awaiting_subtitles"
+                    )
             })
             .collect();
         if pending.is_empty() {
@@ -701,7 +717,9 @@ impl PinnedShareWatcher {
 
             // 2. Check 7-day share list cache (bypassed on force_check or after 12h static recheck).
             let mut entries_opt: Option<Vec<ShareFileEntry>> = None;
-            if !force_check && !recheck_due && !share_code.is_empty()
+            if !force_check
+                && !recheck_due
+                && !share_code.is_empty()
                 && let Some(cached) = self.cache.load_cached_share_list(&share_code).await?
             {
                 report.cache_hits += 1;
@@ -772,7 +790,9 @@ impl PinnedShareWatcher {
                             continue;
                         }
                         ShareListFetchStatus::TransientError(msg) => {
-                            report.warnings.push(format!("{} 列举失败: {}", sh.url, msg));
+                            report
+                                .warnings
+                                .push(format!("{} 列举失败: {}", sh.url, msg));
                             continue;
                         }
                     }
@@ -894,12 +914,10 @@ impl PinnedShareWatcher {
                         }
                         self.store.upsert_wanted_item(&u).await?;
                         if outcome.pipeline_job_id.is_some() {
-                            let mut sel = crate::orchestrator::load_wanted_selection_state(
-                                &self.store,
-                                u.id,
-                            )
-                            .await?
-                            .unwrap_or_default();
+                            let mut sel =
+                                crate::orchestrator::load_wanted_selection_state(&self.store, u.id)
+                                    .await?
+                                    .unwrap_or_default();
                             sel.active_attempt_id = Some(attempt_id);
                             sel.pipeline_job_id = outcome.pipeline_job_id;
                             crate::orchestrator::save_wanted_selection_state(
@@ -932,9 +950,9 @@ impl PinnedShareWatcher {
                         att.status = "failed".into();
                         att.failure_reason = e.to_string();
                         if let Err(save_err) = self.store.save_subscription_attempt(&att).await {
-                            report
-                                .warnings
-                                .push(format!("保存固定分享失败尝试 #{attempt_id} 失败: {save_err}"));
+                            report.warnings.push(format!(
+                                "保存固定分享失败尝试 #{attempt_id} 失败: {save_err}"
+                            ));
                         }
                     }
                     for mut u in matched_units
@@ -1145,9 +1163,7 @@ pub fn filter_candidates_for_subscription(
         return candidates.to_vec();
     }
 
-    let allow_hexpool = bound
-        .iter()
-        .any(|s| s == "hexpool" || s == "hexpool_rapid");
+    let allow_hexpool = bound.iter().any(|s| s == "hexpool" || s == "hexpool_rapid");
     let allowed_ids: HashSet<&str> = bound.iter().map(String::as_str).collect();
 
     let mut out = Vec::with_capacity(candidates.len());
@@ -1322,7 +1338,8 @@ pub fn commit_part_state_on_fulfilled(
             MAX_TRACKED_EPISODE_PARTS
         };
         if next.fulfilled_parts.len() < max_parts {
-            next.part_window_until = Some(now + ChronoDuration::days(DEFAULT_PART_FOLLOWUP_WINDOW_DAYS));
+            next.part_window_until =
+                Some(now + ChronoDuration::days(DEFAULT_PART_FOLLOWUP_WINDOW_DAYS));
             if !next.upgrade_pending && next.pending_deletion_id == 0 {
                 next.reason = format!(
                     "已收齐分片 {}，等待同集其余分片",
@@ -1332,7 +1349,10 @@ pub fn commit_part_state_on_fulfilled(
         } else {
             next.part_window_until = None;
             if !next.upgrade_pending && next.pending_deletion_id == 0 {
-                next.reason = format!("已收齐分片 {}", format_part_list_label(&next.fulfilled_parts));
+                next.reason = format!(
+                    "已收齐分片 {}",
+                    format_part_list_label(&next.fulfilled_parts)
+                );
             }
         }
         return Some(next);
@@ -1378,7 +1398,10 @@ pub fn revert_part_followup_state(sel: &WantedSelectionState) -> Option<WantedSe
     Some(WantedSelectionState {
         fulfilled_parts: parts.clone(),
         part_window_until: sel.part_window_until,
-        reason: format!("已收齐分片 {}，等待同集其余分片", format_part_list_label(&parts)),
+        reason: format!(
+            "已收齐分片 {}，等待同集其余分片",
+            format_part_list_label(&parts)
+        ),
         locked_series_key: sel.locked_series_key.clone(),
         current_quality: sel.current_quality.clone(),
         ..Default::default()
@@ -1460,8 +1483,7 @@ pub fn plan_part_followup_candidates(
             }
             let key = (u.id, part_num);
             let fp_trimmed = cand.fingerprint.trim().to_owned();
-            if !fp_trimmed.is_empty()
-                && !seen_fps_by_key.entry(key).or_default().insert(fp_trimmed)
+            if !fp_trimmed.is_empty() && !seen_fps_by_key.entry(key).or_default().insert(fp_trimmed)
             {
                 continue;
             }
@@ -1651,7 +1673,13 @@ mod tests {
         let now = Utc::now();
 
         let r1 = watcher
-            .watch_subscription_pinned_shares(sub_id, &nomatch_backend, &nomatch_backend, false, now)
+            .watch_subscription_pinned_shares(
+                sub_id,
+                &nomatch_backend,
+                &nomatch_backend,
+                false,
+                now,
+            )
             .await
             .unwrap();
         assert_eq!(r1.checked_shares, 1);
@@ -2210,12 +2238,8 @@ mod tests {
             size: 3_000_000_000, // even if smaller than sum or single part, whole episode wins
             is_dir: false,
         });
-        let (whole_fids, whole_units) = match_share_files_to_wanted(
-            "tv",
-            &with_whole,
-            std::slice::from_ref(&wanted_e1),
-            &[],
-        );
+        let (whole_fids, whole_units) =
+            match_share_files_to_wanted("tv", &with_whole, std::slice::from_ref(&wanted_e1), &[]);
         assert_eq!(whole_fids, vec!["f-whole"]);
         assert_eq!(whole_units.len(), 1);
 
@@ -2396,7 +2420,8 @@ mod tests {
         assert_eq!(ext_plans[0].candidate_fingerprints, vec!["fp-bound-dian"]);
 
         // 3. Direct helper check: explicitly adding `"hexpool"` allows HexPool while still blocking `tg-other`
-        let with_hp = filter_candidates_for_subscription(r#"["dian115-main","hexpool"]"#, &db_cands);
+        let with_hp =
+            filter_candidates_for_subscription(r#"["dian115-main","hexpool"]"#, &db_cands);
         let fps: Vec<&str> = with_hp.iter().map(|c| c.fingerprint.as_str()).collect();
         assert_eq!(
             fps,
@@ -2408,7 +2433,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wave27_pinned_share_watcher_skips_blacklisted_unit_without_blocking_sibling_episodes() {
+    async fn wave27_pinned_share_watcher_skips_blacklisted_unit_without_blocking_sibling_episodes()
+    {
         use crate::orchestrator::{
             PipelineJobInspection, PostDeliveryOrchestrator, WashCleanupBackend,
             WashDeletionRequest,
@@ -2647,7 +2673,10 @@ mod tests {
         }
         #[async_trait]
         impl ShareTransferBackend for RecordingShareBackend {
-            async fn transfer_share(&self, req: &ShareTransferRequest) -> Result<ShareTransferOutcome> {
+            async fn transfer_share(
+                &self,
+                req: &ShareTransferRequest,
+            ) -> Result<ShareTransferOutcome> {
                 self.transferred
                     .lock()
                     .unwrap()

@@ -38,7 +38,10 @@ pub enum RapidTransferOutcome {
     Created(VfsFile),
     /// 115 returned `status=7`: caller must compute uppercase SHA-1 of `[start, end]`
     /// bytes from the source file and retry with `(sign_key, sign_val)`.
-    RangeRequired { sign_key: String, sign_check: String },
+    RangeRequired {
+        sign_key: String,
+        sign_check: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,8 +143,7 @@ pub struct InstantTransferStats {
     pub personal_bindings: usize,
 }
 
-type InstantInflightSender =
-    broadcast::Sender<std::result::Result<InstantTransferResult, String>>;
+type InstantInflightSender = broadcast::Sender<std::result::Result<InstantTransferResult, String>>;
 
 struct InstantInflightGuard {
     map: Arc<DashMap<String, (u64, InstantInflightSender)>>,
@@ -415,7 +417,9 @@ impl InstantTransferManager {
 
     pub fn put_cached_source_download(&self, key: String, info: DownloadInfo, ttl: Duration) {
         let now = Instant::now();
-        let capped_ttl = ttl.min(SOURCE_DL_CACHE_MAX_TTL).max(Duration::from_secs(10));
+        let capped_ttl = ttl
+            .min(SOURCE_DL_CACHE_MAX_TTL)
+            .max(Duration::from_secs(10));
         if self.source_dl_cache.len() >= MAX_SOURCE_DL_CACHE_ENTRIES {
             self.source_dl_cache.retain(|_, v| now < v.1);
             if self.source_dl_cache.len() >= MAX_SOURCE_DL_CACHE_ENTRIES {
@@ -430,8 +434,7 @@ impl InstantTransferManager {
                 }
             }
         }
-        self.source_dl_cache
-            .insert(key, (info, now + capped_ttl));
+        self.source_dl_cache.insert(key, (info, now + capped_ttl));
     }
 
     async fn get_source_file_info<A: InstantTransferAdapter + ?Sized>(
@@ -441,11 +444,13 @@ impl InstantTransferManager {
         source_path: &str,
         force_refresh: bool,
     ) -> Result<VfsFile> {
-        let key = format!("{}|{}", source_account.trim(), normalize_source_ref(source_path));
+        let key = format!(
+            "{}|{}",
+            source_account.trim(),
+            normalize_source_ref(source_path)
+        );
         let now = Instant::now();
-        if !force_refresh
-            && let Some(entry) = self.source_info_cache.get(&key)
-        {
+        if !force_refresh && let Some(entry) = self.source_info_cache.get(&key) {
             if now < entry.value().1 {
                 return Ok(entry.value().0.clone());
             }
@@ -1118,7 +1123,10 @@ mod tests {
             })
         }
 
-        async fn rapid_upload(&self, opts: &InstantTransferOptions) -> Result<RapidTransferOutcome> {
+        async fn rapid_upload(
+            &self,
+            opts: &InstantTransferOptions,
+        ) -> Result<RapidTransferOutcome> {
             self.rapid_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_guest.as_deref() == Some(opts.target_account.as_str()) {
                 return Err(HexError::Network("guest unavailable".into()));
@@ -1184,10 +1192,18 @@ mod tests {
         let mut table = GuestRoutingTable::default();
         table.personal_guests.insert(
             "u1".into(),
-            vec![make("p1_busy", Some(future)), make("p1_idle", Some(future)), make("p1_expired", Some(expired))],
+            vec![
+                make("p1_busy", Some(future)),
+                make("p1_idle", Some(future)),
+                make("p1_expired", Some(expired)),
+            ],
         );
-        table.group_bound_guests.insert("u1".into(), vec![make("p2_a", None)]);
-        table.group_public_guests.insert("u1".into(), vec![make("p3a_a", None)]);
+        table
+            .group_bound_guests
+            .insert("u1".into(), vec![make("p2_a", None)]);
+        table
+            .group_public_guests
+            .insert("u1".into(), vec![make("p3a_a", None)]);
         table.public_guests = vec![make("p3b_a", None), make("p2_a", None)]; // duplicate p2_a must dedupe
         mgr.update_routing(table);
         mgr.mark_account_playing("p1_busy");
@@ -1222,7 +1238,15 @@ mod tests {
         ];
 
         let first = mgr
-            .resolve_redirect(&adapter, "main", &guests, "/Shows/Episode01.mkv", "", "Infuse", false)
+            .resolve_redirect(
+                &adapter,
+                "main",
+                &guests,
+                "/Shows/Episode01.mkv",
+                "",
+                "Infuse",
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(first.account_name, "guest_ok");
@@ -1233,7 +1257,15 @@ mod tests {
 
         // Second call hits instant cache with 0 extra get_file_info AND 0 extra rapid calls!
         let second = mgr
-            .resolve_redirect(&adapter, "main", &guests, "/Shows/Episode01.mkv", "", "Infuse", false)
+            .resolve_redirect(
+                &adapter,
+                "main",
+                &guests,
+                "/Shows/Episode01.mkv",
+                "",
+                "Infuse",
+                false,
+            )
             .await
             .unwrap();
         assert!(second.cache_hit);
@@ -1273,16 +1305,22 @@ mod tests {
         }];
 
         let res = mgr
-            .resolve_redirect(&adapter, "main", &guests, "/Movies/Demo.mkv", "", "Infuse", false)
+            .resolve_redirect(
+                &adapter,
+                "main",
+                &guests,
+                "/Movies/Demo.mkv",
+                "",
+                "Infuse",
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(res.account_name, "guest_ok");
 
         let persisted = GuestFileLedger::load(&ledger_path).unwrap();
-        let items = persisted.list_for_account(
-            &["uid:7777"],
-            &[format!("/{DEFAULT_INSTANT_TARGET_DIR}")],
-        );
+        let items =
+            persisted.list_for_account(&["uid:7777"], &[format!("/{DEFAULT_INSTANT_TARGET_DIR}")]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "Episode01.mkv");
         assert_eq!(items[0].size, 4096);

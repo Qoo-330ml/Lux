@@ -29,10 +29,10 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use sqlx::FromRow;
-use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio_tungstenite::tungstenite::Message as WsFrame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message as WsFrame;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -214,11 +214,9 @@ impl AssistLimiter {
     /// Fast-fail acquire: returns `Err(HexError::RateLimited)` immediately when concurrency,
     /// QPS interval (0.2 QPS = 5s), hourly cap, or daily cap is saturated (zero sleeping).
     pub async fn acquire(&self) -> Result<AssistPermit> {
-        let permit = self
-            .semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| HexError::RateLimited("hexpool assist concurrency limit reached".into()))?;
+        let permit = self.semaphore.clone().try_acquire_owned().map_err(|_| {
+            HexError::RateLimited("hexpool assist concurrency limit reached".into())
+        })?;
 
         let mut st = self.state.lock().await;
         let now = Instant::now();
@@ -379,9 +377,7 @@ fn compute_download_url_expiry(raw_url: &str, now: Instant, fallback: Duration) 
                 let rem_secs = unix_sec - Utc::now().timestamp();
                 if rem_secs > 15 {
                     let rem = Duration::from_secs(rem_secs as u64);
-                    let mut ttl = rem
-                        .checked_sub(DOWNLOAD_URL_SAFETY_GAP)
-                        .unwrap_or(rem / 2);
+                    let mut ttl = rem.checked_sub(DOWNLOAD_URL_SAFETY_GAP).unwrap_or(rem / 2);
                     if ttl < Duration::from_secs(15) {
                         ttl = rem / 2;
                     }
@@ -1416,7 +1412,21 @@ fn tokenize_media_words(s: &str) -> Vec<&str> {
     s.split(|c: char| {
         matches!(
             c,
-            ' ' | '.' | '_' | '-' | '[' | ']' | '(' | ')' | '{' | '}' | '/' | '\\' | '【' | '】' | '（' | '）'
+            ' ' | '.'
+                | '_'
+                | '-'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '/'
+                | '\\'
+                | '【'
+                | '】'
+                | '（'
+                | '）'
         )
     })
     .filter(|t| !t.is_empty())
@@ -1518,9 +1528,7 @@ fn has_media_id_tag(s: &str) -> bool {
             if bytes[j..].starts_with(b"id") {
                 j += 2;
             }
-            if j < bytes.len()
-                && matches!(bytes[j], b' ' | b'.' | b'_' | b':' | b'=' | b'-')
-            {
+            if j < bytes.len() && matches!(bytes[j], b' ' | b'.' | b'_' | b':' | b'=' | b'-') {
                 j += 1;
             }
             if j < bytes.len() && bytes[j].is_ascii_digit() {
@@ -1529,9 +1537,7 @@ fn has_media_id_tag(s: &str) -> bool {
         }
         if boundary_before && bytes[i..].starts_with(b"imdb") {
             let mut j = i + 4;
-            if j < bytes.len()
-                && matches!(bytes[j], b' ' | b'.' | b'_' | b':' | b'=' | b'-')
-            {
+            if j < bytes.len() && matches!(bytes[j], b' ' | b'.' | b'_' | b':' | b'=' | b'-') {
                 j += 1;
             }
             if bytes[j..].starts_with(b"tt") {
@@ -1815,9 +1821,7 @@ fn parse_season_episode(stem: &str) -> Option<(i64, i64)> {
 fn parse_episode_only(stem: &str) -> Option<i64> {
     let lower = stem.to_ascii_lowercase();
     for tok in tokenize_media_words(&lower) {
-        let rest = tok
-            .strip_prefix("ep")
-            .or_else(|| tok.strip_prefix('e'));
+        let rest = tok.strip_prefix("ep").or_else(|| tok.strip_prefix('e'));
         if let Some(digits) = rest
             && !digits.is_empty()
             && digits.len() <= 3
@@ -1916,9 +1920,7 @@ fn clean_media_title(raw: &str) -> String {
         let is_stop = is_season_ep_token(&lower)
             || (tok.len() == 4
                 && tok.bytes().all(|b| b.is_ascii_digit())
-                && tok
-                    .parse::<i64>()
-                    .is_ok_and(|y| (1900..=2099).contains(&y))
+                && tok.parse::<i64>().is_ok_and(|y| (1900..=2099).contains(&y))
                 && !kept.is_empty())
             || matches!(
                 lower.as_str(),
@@ -1960,7 +1962,9 @@ fn clean_media_title(raw: &str) -> String {
         }
         kept.push(tok);
     }
-    kept.join(" ").trim_matches(|c| c == '-' || c == ' ').to_owned()
+    kept.join(" ")
+        .trim_matches(|c| c == '-' || c == ' ')
+        .to_owned()
 }
 
 fn is_season_ep_token(lower_tok: &str) -> bool {
@@ -2198,7 +2202,9 @@ impl HexPoolService {
         if let Some(cfg) = self.config()
             && (!cfg.enabled || !cfg.assist_enabled)
         {
-            return Err(HexError::Auth("hexpool assist is disabled on this node".into()));
+            return Err(HexError::Auth(
+                "hexpool assist is disabled on this node".into(),
+            ));
         }
 
         if req.deadline_unix > 0 && Utc::now().timestamp() >= req.deadline_unix {
@@ -2257,9 +2263,7 @@ impl HexPoolService {
             }
         };
 
-        let range_res = self
-            .fetch_range_bytes(&dl_info, start, end, span)
-            .await;
+        let range_res = self.fetch_range_bytes(&dl_info, start, end, span).await;
 
         let body = match range_res {
             Ok(b) => b,
@@ -2272,7 +2276,9 @@ impl HexPoolService {
                 {
                     Ok(info) => info,
                     Err(refresh_err) => {
-                        if is_missing_source_error(&refresh_err) || is_missing_source_error(&first_err) {
+                        if is_missing_source_error(&refresh_err)
+                            || is_missing_source_error(&first_err)
+                        {
                             self.auto_disable_missing_source(driver_name, &pick_code)
                                 .await;
                             return Err(HexError::NotFound(format!(
@@ -2310,10 +2316,7 @@ impl HexPoolService {
         };
 
         let sign_val = sha1_upper_hex(&body);
-        let holder_alias = self
-            .config()
-            .map(|c| c.node_name)
-            .unwrap_or_default();
+        let holder_alias = self.config().map(|c| c.node_name).unwrap_or_default();
 
         let _ = self
             .record_transfer_log(
@@ -2790,9 +2793,12 @@ impl HexPoolService {
             } else {
                 file_path.rsplit('/').next().unwrap_or("").to_owned()
             };
-            if let Err(reason) =
-                filter.is_pure_media_file_with_tmdb(&file_name, &file_path, cand.file_size, cand.tmdb_id)
-            {
+            if let Err(reason) = filter.is_pure_media_file_with_tmdb(
+                &file_name,
+                &file_path,
+                cand.file_size,
+                cand.tmdb_id,
+            ) {
                 report.skipped += 1;
                 *report.skipped_reasons.entry(reason.to_owned()).or_default() += 1;
                 continue;
@@ -3012,7 +3018,9 @@ impl HexPoolService {
         {
             return Err(HexError::Upstream {
                 code: 206,
-                message: format!("range response Content-Length {cl} exceeds requested span {span}"),
+                message: format!(
+                    "range response Content-Length {cl} exceeds requested span {span}"
+                ),
             });
         }
         let mut body = Vec::with_capacity(max_bytes);
@@ -3466,11 +3474,7 @@ impl HexPoolTunnelClient {
             fn drop(&mut self) {
                 self.flag.store(false, Ordering::SeqCst);
                 if let Some(ref cb) = self.on_status {
-                    let reason = self
-                        .disconnect_reason
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone());
+                    let reason = self.disconnect_reason.lock().ok().and_then(|g| g.clone());
                     cb(false, reason);
                 }
             }
@@ -3743,7 +3747,10 @@ mod tests {
         drop(p);
         let fast_err = qps_limiter.acquire().await.unwrap_err();
         assert!(matches!(fast_err, HexError::RateLimited(_)));
-        assert!(t0.elapsed() < Duration::from_millis(500), "must fast-fail without sleeping 5s");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "must fast-fail without sleeping 5s"
+        );
     }
 
     #[test]
@@ -3771,12 +3778,23 @@ mod tests {
 
         // Strict callback_secret HMAC verification
         let mut cfg = HexPoolConfig::default();
-        assert!(verify_webhook_signature_at(&cfg, "1700000000", "sha256=dead", b"{}", 1700000000).is_err());
+        assert!(
+            verify_webhook_signature_at(&cfg, "1700000000", "sha256=dead", b"{}", 1700000000)
+                .is_err()
+        );
         cfg.callback_secret = "cb-secret-123".into();
         let sig = compute_webhook_signature("cb-secret-123", 1700000000, b"{\"a\":1}");
-        assert!(verify_webhook_signature_at(&cfg, "1700000000", &sig, b"{\"a\":1}", 1700000010).is_ok());
-        assert!(verify_webhook_signature_at(&cfg, "1700000000", &sig, b"{\"a\":1}", 1700000500).is_err());
-        assert_eq!(build_ws_url("https://pool.example.com/").unwrap(), "wss://pool.example.com/hexpool/v1/ws");
+        assert!(
+            verify_webhook_signature_at(&cfg, "1700000000", &sig, b"{\"a\":1}", 1700000010).is_ok()
+        );
+        assert!(
+            verify_webhook_signature_at(&cfg, "1700000000", &sig, b"{\"a\":1}", 1700000500)
+                .is_err()
+        );
+        assert_eq!(
+            build_ws_url("https://pool.example.com/").unwrap(),
+            "wss://pool.example.com/hexpool/v1/ws"
+        );
     }
 
     #[test]
@@ -3795,47 +3813,66 @@ mod tests {
         let small_valid = 5 * 1024 * 1024_i64; // 5 MiB (< 50 MiB, allowed when min_file_size_mb=0)
 
         // Recognizable movie/TV structures MUST pass even at 5 MiB
-        assert!(filter
-            .is_pure_media_file(
-                "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
-                "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
-                small_valid,
-            )
-            .is_ok());
-        assert!(filter
-            .is_pure_media_file(
-                "Severance.S02E03.mkv",
-                "/TV/Severance (2022)/Season 2/Severance.S02E03.mkv",
-                small_valid,
-            )
-            .is_ok());
-        assert!(filter
-            .is_pure_media_file(
-                "Inception.mkv",
-                "/Movies/Inception (2010)/Inception.mkv",
-                small_valid,
-            )
-            .is_ok());
-        assert!(filter
-            .is_pure_media_file(
-                "UnknownClip.mkv",
-                "/Movies/Movie {tmdb-27205}/UnknownClip.mkv",
-                small_valid,
-            )
-            .is_ok());
-        assert!(filter
-            .is_pure_media_file_with_tmdb("custom.mkv", "/Misc/custom.mkv", small_valid, 27205)
-            .is_ok());
+        assert!(
+            filter
+                .is_pure_media_file(
+                    "Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
+                    "/Movies/Dune.Part.Two.2024.2160p.WEB-DL.HEVC.mkv",
+                    small_valid,
+                )
+                .is_ok()
+        );
+        assert!(
+            filter
+                .is_pure_media_file(
+                    "Severance.S02E03.mkv",
+                    "/TV/Severance (2022)/Season 2/Severance.S02E03.mkv",
+                    small_valid,
+                )
+                .is_ok()
+        );
+        assert!(
+            filter
+                .is_pure_media_file(
+                    "Inception.mkv",
+                    "/Movies/Inception (2010)/Inception.mkv",
+                    small_valid,
+                )
+                .is_ok()
+        );
+        assert!(
+            filter
+                .is_pure_media_file(
+                    "UnknownClip.mkv",
+                    "/Movies/Movie {tmdb-27205}/UnknownClip.mkv",
+                    small_valid,
+                )
+                .is_ok()
+        );
+        assert!(
+            filter
+                .is_pure_media_file_with_tmdb("custom.mkv", "/Misc/custom.mkv", small_valid, 27205)
+                .is_ok()
+        );
 
         // Personal recordings, screen captures, courses, and pure-numeric/unstructured clips MUST be rejected
         for (name, path) in [
             ("IMG_20240501.mp4", "/Camera/IMG_20240501.mp4"),
             ("VID_20240501_143022.mp4", "/Camera/VID_20240501_143022.mp4"),
-            ("Screen Recording 2024-05-01.mov", "/Desktop/Screen Recording 2024-05-01.mov"),
+            (
+                "Screen Recording 2024-05-01.mov",
+                "/Desktop/Screen Recording 2024-05-01.mov",
+            ),
             ("屏幕录制2024-05-01.mp4", "/Desktop/屏幕录制2024-05-01.mp4"),
             ("wx_camera_1700000.mp4", "/WeChat/wx_camera_1700000.mp4"),
-            ("第01讲 Rust入门教程.mp4", "/Courses/第01讲 Rust入门教程.mp4"),
-            ("Lecture 03 Concurrency.mp4", "/Study/Lecture 03 Concurrency.mp4"),
+            (
+                "第01讲 Rust入门教程.mp4",
+                "/Courses/第01讲 Rust入门教程.mp4",
+            ),
+            (
+                "Lecture 03 Concurrency.mp4",
+                "/Study/Lecture 03 Concurrency.mp4",
+            ),
             ("170000123456.mp4", "/Downloads/170000123456.mp4"),
             ("random_vacation_clip.mp4", "/Misc/random_vacation_clip.mp4"),
         ] {
@@ -3856,7 +3893,11 @@ mod tests {
         let filter_100 = HexPoolPurityFilter::from_config(&cfg_100);
         assert_eq!(filter_100.min_size_bytes, 100 * 1024 * 1024);
         assert_eq!(
-            filter_100.is_pure_media_file("Dune.2024.1080p.mkv", "/Movies/Dune.2024.1080p.mkv", small_valid),
+            filter_100.is_pure_media_file(
+                "Dune.2024.1080p.mkv",
+                "/Movies/Dune.2024.1080p.mkv",
+                small_valid
+            ),
             Err("below_min_size")
         );
     }
@@ -3891,20 +3932,24 @@ mod tests {
         let fifty_mb = 50 * 1024 * 1024_i64;
 
         // Feature films whose titles contain "Menu" or "Extra" MUST be accepted
-        assert!(filter
-            .is_pure_media_file(
-                "The.Menu.2022.2160p.WEB-DL.mkv",
-                "/Movies/The.Menu.2022.2160p.WEB-DL.mkv",
-                ten_gb,
-            )
-            .is_ok());
-        assert!(filter
-            .is_pure_media_file(
-                "Extra.Ordinary.2019.mkv",
-                "/Movies/Extra Ordinary (2019)/Extra.Ordinary.2019.mkv",
-                eight_gb,
-            )
-            .is_ok());
+        assert!(
+            filter
+                .is_pure_media_file(
+                    "The.Menu.2022.2160p.WEB-DL.mkv",
+                    "/Movies/The.Menu.2022.2160p.WEB-DL.mkv",
+                    ten_gb,
+                )
+                .is_ok()
+        );
+        assert!(
+            filter
+                .is_pure_media_file(
+                    "Extra.Ordinary.2019.mkv",
+                    "/Movies/Extra Ordinary (2019)/Extra.Ordinary.2019.mkv",
+                    eight_gb,
+                )
+                .is_ok()
+        );
 
         // Directory-level extras/menu clutter MUST still be rejected
         assert_eq!(
@@ -3918,11 +3963,7 @@ mod tests {
 
         // Actual small sample file MUST still be rejected
         assert_eq!(
-            filter.is_pure_media_file(
-                "Movie.Sample.mkv",
-                "/Movies/Movie.Sample.mkv",
-                fifty_mb,
-            ),
+            filter.is_pure_media_file("Movie.Sample.mkv", "/Movies/Movie.Sample.mkv", fifty_mb,),
             Err("sample_or_extra")
         );
     }

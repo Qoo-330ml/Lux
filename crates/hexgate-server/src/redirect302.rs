@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::header::{
@@ -24,15 +25,12 @@ use axum::http::header::{
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use bytes::Bytes;
 use dashmap::DashMap;
 use hexgate_core::budget::RequestPriority;
 use hexgate_core::trusted_proxy::{is_ip_trusted, parse_trusted_proxy_prefixes};
 use hexgate_core::{StreamRequest, StreamResolution};
-use hexgate_db::{
-    ApiRequestLogEntry, PlaybackStatEvent, BINDING_GENERATION_GLOBAL_SCOPE,
-};
+use hexgate_db::{ApiRequestLogEntry, BINDING_GENERATION_GLOBAL_SCOPE, PlaybackStatEvent};
 use hexgate_p115::PlaybackRouteContext;
 use parking_lot::Mutex;
 use reqwest::Url;
@@ -44,7 +42,7 @@ use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 use crate::auth::{
-    extract_client_ip_from_peer, verify_playback_auth, PlaybackAuthIdentity, PlaybackAuthRejection,
+    PlaybackAuthIdentity, PlaybackAuthRejection, extract_client_ip_from_peer, verify_playback_auth,
 };
 use crate::state::{AppState, CachedNon115Url};
 
@@ -313,7 +311,13 @@ pub fn build_content_disposition(file_name: &str) -> String {
     let clean = file_name.trim().replace(['\r', '\n', '"', '\\'], "_");
     let ascii_fallback: String = clean
         .chars()
-        .map(|c| if c.is_ascii() && !c.is_control() { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let encoded = urlencoding::encode(&clean);
     format!("inline; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
@@ -470,9 +474,7 @@ fn apply_outbound_stream_headers(
                 HeaderValue::from_static("https://115.com/"),
             );
         }
-    } else if !has_ua
-        && let Some(ua) = client_headers.get(USER_AGENT)
-    {
+    } else if !has_ua && let Some(ua) = client_headers.get(USER_AGENT) {
         out.insert(USER_AGENT, ua.clone());
     }
 
@@ -491,12 +493,11 @@ async fn send_with_credential_safe_redirects(
     initial_url: &str,
     initial_headers: HeaderMap,
 ) -> std::result::Result<reqwest::Response, reqwest::Error> {
-    let mut current_url = Url::parse(initial_url).unwrap_or_else(|_| {
-        Url::parse("http://invalid.local").expect("static fallback url")
-    });
+    let mut current_url = Url::parse(initial_url)
+        .unwrap_or_else(|_| Url::parse("http://invalid.local").expect("static fallback url"));
     let mut headers = initial_headers;
-    let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
-        .unwrap_or(reqwest::Method::GET);
+    let req_method =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
 
     for hop in 0..=MAX_PROXY_REDIRECTS {
         let resp = client
@@ -876,7 +877,9 @@ fn select_non115_storage_name(
                         sib.id.trim()
                     };
                     if !sib_id.is_empty()
-                        && !group_candidates.iter().any(|c| c.eq_ignore_ascii_case(sib_id))
+                        && !group_candidates
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(sib_id))
                         && state.drivers.get(sib_id).is_some()
                     {
                         group_candidates.push(sib_id.to_owned());
@@ -937,7 +940,11 @@ fn select_non115_storage_name(
     req.to_owned()
 }
 
-fn lookup_non115_cache(state: &AppState, cache_key: &str, storage: &str) -> Option<StreamResolution> {
+fn lookup_non115_cache(
+    state: &AppState,
+    cache_key: &str,
+    storage: &str,
+) -> Option<StreamResolution> {
     let now = Instant::now();
     if let Some(entry) = state.non115_url_cache.get(cache_key) {
         if now < entry.expires_at {
@@ -995,7 +1002,11 @@ pub(crate) fn normalize_storage_stream_path(path: &str) -> String {
         return String::new();
     }
     let stripped = trimmed.trim_start_matches('/');
-    if stripped.len() >= 3 && stripped[..3].eq_ignore_ascii_case("id:") {
+    if stripped
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"id:"))
+    {
         return format!("id:{}", stripped[3..].trim());
     }
     hexgate_core::normalize_cloud_path(trimmed)
@@ -1047,9 +1058,13 @@ async fn serve_local_file_stream(
         .ok()
         .and_then(|u| u.to_file_path().ok())
         .or_else(|| {
-            file_url
-                .strip_prefix("file://")
-                .map(|raw| PathBuf::from(urlencoding::decode(raw).map(|s| s.into_owned()).unwrap_or_else(|_| raw.to_owned())))
+            file_url.strip_prefix("file://").map(|raw| {
+                PathBuf::from(
+                    urlencoding::decode(raw)
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| raw.to_owned()),
+                )
+            })
         });
     let Some(path) = local_path else {
         return (
@@ -1223,9 +1238,7 @@ pub(crate) async fn resolve_source_with_context_and_priority(
         }
     }
 
-    if is_115
-        && let Some(pc) = resolved_pc
-    {
+    if is_115 && let Some(pc) = resolved_pc {
         let req = StreamRequest {
             path: path.to_owned(),
             pick_code: Some(pc.clone()),
@@ -1357,16 +1370,13 @@ pub(crate) async fn resolve_source_with_context_and_priority(
 
     // 2. Non-115 registered VFS driver (123pan, alipan, cloud189, guangyapan, openlist, webdav, local)
     //    with Audit 5.7 & 4.11: HostPolicyRegistry user routing + URL cache + singleflight + permit!
-    let selected_storage =
-        select_non115_storage_name(state, storage, &effective_ctx.emby_user_id);
+    let selected_storage = select_non115_storage_name(state, storage, &effective_ctx.emby_user_id);
     let driver_name = selected_storage.as_str();
     let normalized = normalize_storage_stream_path(path);
     let ua_key = user_agent.trim();
     let cache_key = format!("{driver_name}|{normalized}|{ua_key}");
 
-    if !force_refresh
-        && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
-    {
+    if !force_refresh && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name) {
         return Ok(hit);
     }
 
@@ -1380,8 +1390,7 @@ pub(crate) async fn resolve_source_with_context_and_priority(
     let _inflight_guard = {
         let mut acquired_guard: Option<Non115InflightGuard> = None;
         for wait_round in 0..2 {
-            if !force_refresh
-                && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
+            if !force_refresh && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
             {
                 return Ok(hit);
             }
@@ -1588,8 +1597,10 @@ fn build_302_response(res: &StreamResolution) -> Response {
     if let Ok(loc) = HeaderValue::from_str(&res.url) {
         resp.headers_mut().insert(LOCATION, loc);
     }
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, no-cache"));
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
     resp.headers_mut()
         .insert(VARY, HeaderValue::from_static("User-Agent"));
     if !res.file_name.is_empty()
@@ -1891,10 +1902,11 @@ pub(crate) async fn serve_resolved_playback(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let has_lease = state
-        .services
-        .playbackstate
-        .has_lease_for_source(&source_key, client_ip, &user_agent);
+    let has_lease =
+        state
+            .services
+            .playbackstate
+            .has_lease_for_source(&source_key, client_ip, &user_agent);
     let auto_refresh = !has_lease
         && state.services.playbackstate.should_force_refresh_playback(
             client_ip,
@@ -1939,10 +1951,15 @@ pub(crate) async fn serve_resolved_playback(
     };
 
     let stream_slot_key = format!("{source_key}|{client_ip}|{user_agent}");
-    if !state.read_slot_guard.acquire(lease_account, &stream_slot_key) {
+    if !state
+        .read_slot_guard
+        .acquire(lease_account, &stream_slot_key)
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "concurrent playback read slots exhausted for storage account" })),
+            Json(
+                json!({ "error": "concurrent playback read slots exhausted for storage account" }),
+            ),
         )
             .into_response();
     }
@@ -2061,10 +2078,7 @@ fn query_force_refresh(query: Option<&str>) -> bool {
     })
 }
 
-fn parse_embedded_route_path(
-    path: &str,
-    query: Option<&str>,
-) -> Option<EmbeddedPlaybackTarget> {
+fn parse_embedded_route_path(path: &str, query: Option<&str>) -> Option<EmbeddedPlaybackTarget> {
     if let Some(rest) = path.strip_prefix("/d/pickcode/") {
         let pick_code = rest.split('/').next().unwrap_or("").trim();
         if pick_code.is_empty() {
@@ -2459,10 +2473,7 @@ pub struct OptionalPeerIp(pub Option<IpAddr>);
 impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        _state: &S,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         let ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
@@ -2486,18 +2497,14 @@ pub async fn redirect_by_pickcode(
 ) -> Response {
     let peer_addr = peer_ip.map(|ip| SocketAddr::new(ip, 0));
     let identity = match verify_playback_auth(
-        &state,
-        &headers,
-        &uri,
-        peer_addr,
-        "115",
-        &pick_code,
-        "",
+        &state, &headers, &uri, peer_addr, "115", &pick_code, "",
     )
     .await
     {
         Ok(id) => id,
-        Err(rej) => return stream_rejection_to_response(state, method, headers, peer_ip, rej).await,
+        Err(rej) => {
+            return stream_rejection_to_response(state, method, headers, peer_ip, rej).await;
+        }
     };
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
@@ -2538,23 +2545,16 @@ pub async fn redirect_by_storage_path(
 ) -> Response {
     let peer_addr = peer_ip.map(|ip| SocketAddr::new(ip, 0));
     let identity = match verify_playback_auth(
-        &state,
-        &headers,
-        &uri,
-        peer_addr,
-        &storage,
-        "",
-        &raw_path,
+        &state, &headers, &uri, peer_addr, &storage, "", &raw_path,
     )
     .await
     {
         Ok(id) => id,
-        Err(rej) => return stream_rejection_to_response(state, method, headers, peer_ip, rej).await,
+        Err(rej) => {
+            return stream_rejection_to_response(state, method, headers, peer_ip, rej).await;
+        }
     };
-    let effective_path = identity
-        .normalized_path
-        .clone()
-        .unwrap_or(raw_path);
+    let effective_path = identity.normalized_path.clone().unwrap_or(raw_path);
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
     serve_resolved_playback(
@@ -2609,7 +2609,9 @@ pub async fn redirect_legacy_strm_302(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return stream_rejection_to_response(state, method, headers, peer_ip, rej).await,
+        Err(rej) => {
+            return stream_rejection_to_response(state, method, headers, peer_ip, rej).await;
+        }
     };
 
     let effective_path = identity
@@ -2902,11 +2904,11 @@ mod tests {
 
     #[tokio::test]
     async fn wave13_non115_url_cache_singleflight_and_host_policy_routing() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use async_trait::async_trait;
         use hexgate_core::config::{BoundEmbyUser, PluginHostPolicy, PluginInstanceConfig};
         use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
         use hexgate_db::Database;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingSlowDriver {
             name: String,
@@ -3076,9 +3078,30 @@ mod tests {
             ..Default::default()
         };
         let (r1, r2, r3) = tokio::join!(
-            resolve_source_with_context(&state, "ol_shared", "/Movies/movie.mkv", None, &ctx_guest, false),
-            resolve_source_with_context(&state, "ol_shared", "/Movies/movie.mkv", None, &ctx_guest, false),
-            resolve_source_with_context(&state, "ol_shared", "/Movies/movie.mkv", None, &ctx_guest, false),
+            resolve_source_with_context(
+                &state,
+                "ol_shared",
+                "/Movies/movie.mkv",
+                None,
+                &ctx_guest,
+                false
+            ),
+            resolve_source_with_context(
+                &state,
+                "ol_shared",
+                "/Movies/movie.mkv",
+                None,
+                &ctx_guest,
+                false
+            ),
+            resolve_source_with_context(
+                &state,
+                "ol_shared",
+                "/Movies/movie.mkv",
+                None,
+                &ctx_guest,
+                false
+            ),
         );
         let r1 = r1.unwrap();
         let r2 = r2.unwrap();
@@ -3129,9 +3152,9 @@ mod tests {
 
     #[tokio::test]
     async fn wave13_transient_pmt_retries_original_url_first_without_wiping_cache() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use axum::routing::get;
         use hexgate_db::Database;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::TcpListener;
 
         let orig_hits = Arc::new(AtomicUsize::new(0));
@@ -3191,9 +3214,8 @@ mod tests {
             .await
             .unwrap();
         // Speed up test delay while preserving retry semantics
-        state.cdn_guard = Arc::new(
-            CdnOutboundGuard::default().with_transient_delay(Duration::from_millis(20)),
-        );
+        state.cdn_guard =
+            Arc::new(CdnOutboundGuard::default().with_transient_delay(Duration::from_millis(20)));
 
         // Case A: First 403 pmt -> retries original URL without invoking refresh_fn!
         let refresh_calls = Arc::new(AtomicUsize::new(0));
@@ -3221,7 +3243,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp_a.status(), StatusCode::OK);
-        let body_a = axum::body::to_bytes(resp_a.into_body(), 1024).await.unwrap();
+        let body_a = axum::body::to_bytes(resp_a.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(body_a.as_ref(), b"recovered-on-original-url");
         assert_eq!(orig_hits.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -3263,7 +3287,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp_b.status(), StatusCode::OK);
-        let body_b = axum::body::to_bytes(resp_b.into_body(), 1024).await.unwrap();
+        let body_b = axum::body::to_bytes(resp_b.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(body_b.as_ref(), b"recovered-on-fresh-url");
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(fresh_hits.load(Ordering::SeqCst), 1);
@@ -3511,10 +3537,7 @@ mod tests {
             async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
-            async fn batch_rename(
-                &self,
-                _r: &HashMap<String, String>,
-            ) -> hexgate_core::Result<()> {
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
             async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
@@ -3653,10 +3676,7 @@ mod tests {
             async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
-            async fn batch_rename(
-                &self,
-                _r: &HashMap<String, String>,
-            ) -> hexgate_core::Result<()> {
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
             async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
@@ -3782,10 +3802,7 @@ mod tests {
             async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
-            async fn batch_rename(
-                &self,
-                _r: &HashMap<String, String>,
-            ) -> hexgate_core::Result<()> {
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
             async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
@@ -3894,10 +3911,15 @@ mod tests {
         assert_eq!(resp_full.status(), StatusCode::OK);
         assert!(resp_full.headers().get(LOCATION).is_none());
         assert_eq!(
-            resp_full.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            resp_full
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
             Some("video/mp4")
         );
-        let full_body = axum::body::to_bytes(resp_full.into_body(), 1024).await.unwrap();
+        let full_body = axum::body::to_bytes(resp_full.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(&full_body[..], payload);
 
         // 2. Range GET -> 206 Partial Content
@@ -3918,10 +3940,15 @@ mod tests {
         .await;
         assert_eq!(resp_range.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
-            resp_range.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            resp_range
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
             Some("bytes 10-15/36")
         );
-        let slice_body = axum::body::to_bytes(resp_range.into_body(), 1024).await.unwrap();
+        let slice_body = axum::body::to_bytes(resp_range.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(&slice_body[..], b"abcdef");
 
         // 3. HEAD -> 200 OK with empty body and Content-Length
@@ -3940,10 +3967,15 @@ mod tests {
         .await;
         assert_eq!(resp_head.status(), StatusCode::OK);
         assert_eq!(
-            resp_head.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            resp_head
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
             Some("36")
         );
-        let head_body = axum::body::to_bytes(resp_head.into_body(), 1024).await.unwrap();
+        let head_body = axum::body::to_bytes(resp_head.into_body(), 1024)
+            .await
+            .unwrap();
         assert!(head_body.is_empty());
     }
 
@@ -4017,10 +4049,7 @@ mod tests {
             async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
-            async fn batch_rename(
-                &self,
-                _r: &HashMap<String, String>,
-            ) -> hexgate_core::Result<()> {
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> hexgate_core::Result<()> {
                 Err(HexError::Unsupported("mock".into()))
             }
             async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
@@ -4045,7 +4074,10 @@ mod tests {
 
         assert_eq!(normalize_storage_stream_path("id:98765"), "id:98765");
         assert_eq!(normalize_storage_stream_path("/id:98765"), "id:98765");
-        assert_eq!(normalize_storage_stream_path("Movies/A.mkv"), "/Movies/A.mkv");
+        assert_eq!(
+            normalize_storage_stream_path("Movies/A.mkv"),
+            "/Movies/A.mkv"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let db = hexgate_db::Database::open_in_memory().await.unwrap();
@@ -4136,14 +4168,9 @@ mod tests {
         );
         state.pool115.set_open_clients(vec![open]);
 
-        let resp = expired_notice_stream_response(
-            state,
-            Method::GET,
-            HeaderMap::new(),
-            "127.0.0.1",
-            None,
-        )
-        .await;
+        let resp =
+            expired_notice_stream_response(state, Method::GET, HeaderMap::new(), "127.0.0.1", None)
+                .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -4177,11 +4204,9 @@ mod tests {
         assert_eq!(lux_strm.path, "/Movies/Dune.mkv");
         assert_eq!(lux_strm.pick_code.as_deref(), Some("pc_lux_1"));
 
-        let lux_upper = parse_embedded_playback_target(
-            "LUX://d/mock302/Movies/Clip.mp4?force_refresh=1",
-            "",
-        )
-        .unwrap();
+        let lux_upper =
+            parse_embedded_playback_target("LUX://d/mock302/Movies/Clip.mp4?force_refresh=1", "")
+                .unwrap();
         assert_eq!(lux_upper.storage, "mock302");
         assert_eq!(lux_upper.path, "Movies/Clip.mp4");
         assert!(lux_upper.force_refresh);
@@ -4220,11 +4245,9 @@ mod tests {
         assert_eq!(strm_alias.path, "/Movies/Dune.mkv");
         assert_eq!(strm_alias.pick_code.as_deref(), Some("pc_alias_1"));
 
-        let loopback = parse_embedded_playback_target(
-            "http://127.0.0.1:8097/d/mock302/Movies/Local.mp4",
-            "",
-        )
-        .unwrap();
+        let loopback =
+            parse_embedded_playback_target("http://127.0.0.1:8097/d/mock302/Movies/Local.mp4", "")
+                .unwrap();
         assert_eq!(loopback.storage, "mock302");
         assert_eq!(loopback.path, "Movies/Local.mp4");
 
@@ -4386,5 +4409,20 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn f31_normalize_storage_stream_path_is_utf8_safe_on_non_ascii() {
+        assert_eq!(
+            normalize_storage_stream_path("/A动漫/ep1.mkv"),
+            "/A动漫/ep1.mkv"
+        );
+        assert_eq!(normalize_storage_stream_path("/1集.mkv"), "/1集.mkv");
+        assert_eq!(
+            normalize_storage_stream_path("/动漫/第1集.mkv"),
+            "/动漫/第1集.mkv"
+        );
+        assert_eq!(normalize_storage_stream_path("id:abc123"), "id:abc123");
+        assert_eq!(normalize_storage_stream_path("/ID: 9988 "), "id:9988");
     }
 }

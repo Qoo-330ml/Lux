@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertCircle,
   FolderInput,
@@ -91,15 +91,25 @@ export default function TorrentDetailDrawer({
   const [selectedSet, setSelectedSet] = useState<Set<number>>(new Set())
   const [filesDirty, setFilesDirty] = useState(false)
 
+  const detailAbortRef = useRef<AbortController | null>(null)
+  const detailReqIdRef = useRef(0)
+
   const currentTask = detail && task && detail.info_hash === task.info_hash ? detail : task
 
   const fetchDetail = useCallback(async (hash: string) => {
+    const reqId = ++detailReqIdRef.current
+    detailAbortRef.current?.abort()
+    const ac = new AbortController()
+    detailAbortRef.current = ac
+
     setLoadingDetail(true)
     try {
       const res = await apiFetch(
         `/api/downloaders/${encodeURIComponent(downloaderId)}/tasks/${encodeURIComponent(hash)}?include_files=1&include_trackers=1&include_peers=1`,
+        { signal: ac.signal },
       )
       const data = await res.json()
+      if (detailReqIdRef.current !== reqId || ac.signal.aborted) return
       if (!res.ok) throw new Error(data.error || "加载种子详情失败")
       const t = data.task as DownloaderTask
       setDetail(t)
@@ -110,9 +120,19 @@ export default function TorrentDetailDrawer({
       setSelectedSet(sel)
       setFilesDirty(false)
     } catch (err: unknown) {
+      if (
+        detailReqIdRef.current !== reqId ||
+        ac.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return
+      }
       toast({ variant: "error", text: getErrorMessage(err) })
     } finally {
-      setLoadingDetail(false)
+      if (detailReqIdRef.current === reqId) {
+        if (detailAbortRef.current === ac) detailAbortRef.current = null
+        setLoadingDetail(false)
+      }
     }
   }, [downloaderId, toast])
 
@@ -120,6 +140,10 @@ export default function TorrentDetailDrawer({
 
   useEffect(() => {
     if (!open || !taskHash) {
+      detailReqIdRef.current += 1
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+      setLoadingDetail(false)
       setDetail(null)
       setFilesDirty(false)
       return
@@ -132,10 +156,15 @@ export default function TorrentDetailDrawer({
     setNewTrackerURLs("")
     setEditingTrackerURL(null)
     void fetchDetail(taskHash)
+    return () => {
+      detailReqIdRef.current += 1
+      detailAbortRef.current?.abort()
+      detailAbortRef.current = null
+    }
   }, [open, taskHash, fetchDetail])
 
   useEffect(() => {
-    if (!detail) return
+    if (!detail || !taskHash || detail.info_hash !== taskHash) return
     setCatInput(detail.category || "")
     setTagsInput((detail.tags || []).join(", "))
     setDlLimitKB(String(Math.round((detail.download_limit || 0) / 1024)))
@@ -146,7 +175,7 @@ export default function TorrentDetailDrawer({
     const s = parseShareMode(detail.seeding_time_limit_min)
     setSeedTimeMode(s.mode)
     setSeedTimeInput(s.value || "10080")
-  }, [detail])
+  }, [detail, taskHash])
 
   const postTaskMutation = async (
     busyKey: string,

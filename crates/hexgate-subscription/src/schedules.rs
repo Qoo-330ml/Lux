@@ -69,10 +69,16 @@ pub fn compute_movie_search_phase(
     };
     let trimmed = release_date.trim();
     let Some(date_str) = trimmed.get(..10) else {
-        return (MovieSearchPhase::Active, Some(now + ChronoDuration::hours(24)));
+        return (
+            MovieSearchPhase::Active,
+            Some(now + ChronoDuration::hours(24)),
+        );
     };
     let Ok(rd) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
-        return (MovieSearchPhase::Active, Some(now + ChronoDuration::hours(24)));
+        return (
+            MovieSearchPhase::Active,
+            Some(now + ChronoDuration::hours(24)),
+        );
     };
     let rd_utc = rd.and_hms_opt(0, 0, 0).unwrap().and_utc();
     let window_start = rd_utc - ChronoDuration::days(grace);
@@ -88,9 +94,15 @@ pub fn compute_movie_search_phase(
         return (MovieSearchPhase::PendingRelease, Some(next));
     }
     if now <= window_end {
-        return (MovieSearchPhase::ReleaseWindow, Some(now + ChronoDuration::hours(6)));
+        return (
+            MovieSearchPhase::ReleaseWindow,
+            Some(now + ChronoDuration::hours(6)),
+        );
     }
-    (MovieSearchPhase::Active, Some(now + ChronoDuration::hours(24)))
+    (
+        MovieSearchPhase::Active,
+        Some(now + ChronoDuration::hours(24)),
+    )
 }
 
 /// Computes schedule-aware initial `next_search_at` so unreleased media hibernate cleanly
@@ -142,9 +154,7 @@ pub fn compute_subscription_next_search_at(
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     if media_kind.eq_ignore_ascii_case("movie") {
-        let fulfilled = wanted
-            .iter()
-            .any(|w| w.in_scope && w.status == "fulfilled");
+        let fulfilled = wanted.iter().any(|w| w.in_scope && w.status == "fulfilled");
         let (_, next) = compute_movie_search_phase(release_date, fulfilled, movie_grace_days, now);
         return next;
     }
@@ -200,10 +210,9 @@ pub async fn sync_schedule_obligations(
     };
 
     if media.kind.eq_ignore_ascii_case("movie") {
-        let fulfilled = wanted
-            .iter()
-            .any(|w| w.in_scope && w.status == "fulfilled");
-        let (phase, next_at) = compute_movie_search_phase(&media.release_date, fulfilled, grace, now);
+        let fulfilled = wanted.iter().any(|w| w.in_scope && w.status == "fulfilled");
+        let (phase, next_at) =
+            compute_movie_search_phase(&media.release_date, fulfilled, grace, now);
         let (saved, rescheduled) = store
             .upsert_movie_search_schedule(&MovieSearchScheduleRow {
                 subscription_id: sub.id,

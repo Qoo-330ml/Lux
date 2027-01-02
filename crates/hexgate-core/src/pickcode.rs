@@ -50,9 +50,8 @@ pub fn pick_code_to_id(pick_code: &str) -> Result<i64> {
         )));
     }
 
-    let table = lookup_alphabet(prefix).ok_or_else(|| {
-        HexError::InvalidInput(format!("unsupported pickCode prefix: {prefix}"))
-    })?;
+    let table = lookup_alphabet(prefix)
+        .ok_or_else(|| HexError::InvalidInput(format!("unsupported pickCode prefix: {prefix}")))?;
 
     let cipher = &pick_code[cipher_start..pick_code.len() - 4];
     let mut plain = String::with_capacity(cipher.len());

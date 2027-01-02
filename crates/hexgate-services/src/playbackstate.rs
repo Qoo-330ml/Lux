@@ -751,11 +751,7 @@ impl PlaybackStateService {
             .lock()
             .map(|s| (s.by_key.len(), s.by_source.len(), s.by_account.len()))
             .unwrap_or((0, 0, 0));
-        let pending_detail_preheats = self
-            .detail_timers
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let pending_detail_preheats = self.detail_timers.lock().map(|m| m.len()).unwrap_or(0);
         let (detail_preheat_enabled, detail_preheat_debounce_ms) = self
             .detail_config
             .lock()
@@ -830,15 +826,44 @@ mod tests {
     fn playback_lease_tracks_account_and_source_for_8s_window() {
         let svc = PlaybackStateService::new();
         let t0 = Instant::now();
-        svc.mark_lease_at(t0, "main115", "pickcode:abc", "1.2.3.4", "Infuse", DEFAULT_PLAYBACK_LEASE_TTL);
+        svc.mark_lease_at(
+            t0,
+            "main115",
+            "pickcode:abc",
+            "1.2.3.4",
+            "Infuse",
+            DEFAULT_PLAYBACK_LEASE_TTL,
+        );
 
-        assert!(svc.has_lease_at(t0 + Duration::from_secs(7), "main115", "pickcode:abc", "1.2.3.4", "Infuse"));
-        assert!(svc.has_lease_for_source_at(t0 + Duration::from_secs(7), "pickcode:abc", "1.2.3.4", "Infuse"));
+        assert!(svc.has_lease_at(
+            t0 + Duration::from_secs(7),
+            "main115",
+            "pickcode:abc",
+            "1.2.3.4",
+            "Infuse"
+        ));
+        assert!(svc.has_lease_for_source_at(
+            t0 + Duration::from_secs(7),
+            "pickcode:abc",
+            "1.2.3.4",
+            "Infuse"
+        ));
         assert!(svc.has_active_account_at(t0 + Duration::from_secs(7), "main115"));
 
         // Expires at exactly 8s
-        assert!(!svc.has_lease_at(t0 + Duration::from_secs(8), "main115", "pickcode:abc", "1.2.3.4", "Infuse"));
-        assert!(!svc.has_lease_for_source_at(t0 + Duration::from_secs(8), "pickcode:abc", "1.2.3.4", "Infuse"));
+        assert!(!svc.has_lease_at(
+            t0 + Duration::from_secs(8),
+            "main115",
+            "pickcode:abc",
+            "1.2.3.4",
+            "Infuse"
+        ));
+        assert!(!svc.has_lease_for_source_at(
+            t0 + Duration::from_secs(8),
+            "pickcode:abc",
+            "1.2.3.4",
+            "Infuse"
+        ));
         assert!(!svc.has_active_account_at(t0 + Duration::from_secs(8), "main115"));
     }
 
@@ -851,13 +876,31 @@ mod tests {
         assert!(!is_playback_reopen_request("bytes=1024-"));
         assert!(is_playback_reopen_request("bytes=0-"));
         assert!(is_playback_reopen_request(""));
-        assert!(!svc.should_refresh_on_playback_reopen_at(t0, "1.1.1.1", "src1", "Infuse", "HEAD", "bytes=0-"));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t0, "1.1.1.1", "src1", "Infuse", "HEAD", "bytes=0-"
+        ));
 
         // 1st and 2nd reopens do not trigger
-        assert!(!svc.should_refresh_on_playback_reopen_at(t0, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
-        assert!(!svc.should_refresh_on_playback_reopen_at(t0 + Duration::from_secs(5), "1.1.1.1", "src1", "Infuse", "GET", ""));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t0, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"
+        ));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t0 + Duration::from_secs(5),
+            "1.1.1.1",
+            "src1",
+            "Infuse",
+            "GET",
+            ""
+        ));
         // 3rd reopen within 30s triggers forced refresh
-        assert!(svc.should_refresh_on_playback_reopen_at(t0 + Duration::from_secs(10), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
+        assert!(svc.should_refresh_on_playback_reopen_at(
+            t0 + Duration::from_secs(10),
+            "1.1.1.1",
+            "src1",
+            "Infuse",
+            "GET",
+            "bytes=0-"
+        ));
 
         // Inside 60s cooldown -> must NOT trigger even on 3 more reopens
         for step in [15, 20, 25] {
@@ -873,14 +916,51 @@ mod tests {
 
         // After 60s cooldown (t0 + 71s) -> 3 reopens trigger again
         let t_after = t0 + Duration::from_secs(71);
-        assert!(!svc.should_refresh_on_playback_reopen_at(t_after, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
-        assert!(!svc.should_refresh_on_playback_reopen_at(t_after + Duration::from_secs(2), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
-        assert!(svc.should_refresh_on_playback_reopen_at(t_after + Duration::from_secs(4), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t_after, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"
+        ));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t_after + Duration::from_secs(2),
+            "1.1.1.1",
+            "src1",
+            "Infuse",
+            "GET",
+            "bytes=0-"
+        ));
+        assert!(svc.should_refresh_on_playback_reopen_at(
+            t_after + Duration::from_secs(4),
+            "1.1.1.1",
+            "src1",
+            "Infuse",
+            "GET",
+            "bytes=0-"
+        ));
 
         // Repeated non-zero Range 3x within 5s triggers refresh
-        assert!(!svc.should_force_refresh_playback_at(t0, "1.1.1.1", "src2", "Infuse", "GET", "bytes=4096-8191"));
-        assert!(!svc.should_force_refresh_playback_at(t0 + Duration::from_secs(1), "1.1.1.1", "src2", "Infuse", "GET", "bytes=4096-8191"));
-        assert!(svc.should_force_refresh_playback_at(t0 + Duration::from_secs(2), "1.1.1.1", "src2", "Infuse", "GET", "bytes=4096-8191"));
+        assert!(!svc.should_force_refresh_playback_at(
+            t0,
+            "1.1.1.1",
+            "src2",
+            "Infuse",
+            "GET",
+            "bytes=4096-8191"
+        ));
+        assert!(!svc.should_force_refresh_playback_at(
+            t0 + Duration::from_secs(1),
+            "1.1.1.1",
+            "src2",
+            "Infuse",
+            "GET",
+            "bytes=4096-8191"
+        ));
+        assert!(svc.should_force_refresh_playback_at(
+            t0 + Duration::from_secs(2),
+            "1.1.1.1",
+            "src2",
+            "Infuse",
+            "GET",
+            "bytes=4096-8191"
+        ));
     }
 
     #[tokio::test]
@@ -900,11 +980,20 @@ mod tests {
             ));
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "debounced 3 triggers into 1 execution");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "debounced 3 triggers into 1 execution"
+        );
 
         svc.record_detail_preheat_miss("item-missing");
         assert!(svc.is_detail_preheat_missed("item-missing"));
-        assert!(!svc.schedule_detail_preheat("10.0.0.1", "item-missing", Some(Duration::from_millis(1)), || async {}));
+        assert!(!svc.schedule_detail_preheat(
+            "10.0.0.1",
+            "item-missing",
+            Some(Duration::from_millis(1)),
+            || async {}
+        ));
     }
 
     #[test]
@@ -931,9 +1020,25 @@ mod tests {
         // and reopen 60s cooldown must NOT block PlaybackInfo self-refresh.
         let t_iso = t0 + Duration::from_secs(30);
         // Trigger reopen cooldown on src1|Infuse
-        assert!(!svc.should_refresh_on_playback_reopen_at(t_iso, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
-        assert!(!svc.should_refresh_on_playback_reopen_at(t_iso + Duration::from_secs(1), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
-        assert!(svc.should_refresh_on_playback_reopen_at(t_iso + Duration::from_secs(2), "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t_iso, "1.1.1.1", "src1", "Infuse", "GET", "bytes=0-"
+        ));
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t_iso + Duration::from_secs(1),
+            "1.1.1.1",
+            "src1",
+            "Infuse",
+            "GET",
+            "bytes=0-"
+        ));
+        assert!(svc.should_refresh_on_playback_reopen_at(
+            t_iso + Duration::from_secs(2),
+            "1.1.1.1",
+            "src1",
+            "Infuse",
+            "GET",
+            "bytes=0-"
+        ));
 
         // Reopen is now in 60s cooldown, but PlaybackInfo must still trigger independently
         assert!(!svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(3), key));
@@ -942,7 +1047,16 @@ mod tests {
 
         // Conversely, 2 PlaybackInfo calls on src2 must not make a single reopen on src2 trigger
         assert!(!svc.should_refresh_playback_info_cdn_at(t_iso, "src2|Infuse"));
-        assert!(!svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(1), "src2|Infuse"));
-        assert!(!svc.should_refresh_on_playback_reopen_at(t_iso + Duration::from_secs(2), "1.1.1.1", "src2", "Infuse", "GET", "bytes=0-"));
+        assert!(
+            !svc.should_refresh_playback_info_cdn_at(t_iso + Duration::from_secs(1), "src2|Infuse")
+        );
+        assert!(!svc.should_refresh_on_playback_reopen_at(
+            t_iso + Duration::from_secs(2),
+            "1.1.1.1",
+            "src2",
+            "Infuse",
+            "GET",
+            "bytes=0-"
+        ));
     }
 }

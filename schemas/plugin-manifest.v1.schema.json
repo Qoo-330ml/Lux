@@ -37,6 +37,20 @@
       ],
       "type": "string"
     },
+    "compatibleEditions": {
+      "default": [],
+      "description": "Optional Lux editions this plugin is compatible with. Omitted or empty means universal compatibility.",
+      "items": {
+        "enum": [
+          "lux",
+          "lux-hexgate"
+        ],
+        "type": "string"
+      },
+      "maxItems": 8,
+      "type": "array",
+      "uniqueItems": true
+    },
     "configFields": {
       "default": [],
       "items": {
@@ -110,13 +124,12 @@
           "type": {
             "enum": [
               "text",
+              "textarea",
               "password",
-              "number",
-              "boolean",
               "select",
-              "multiselect",
-              "image",
-              "textarea"
+              "toggle",
+              "number",
+              "image"
             ],
             "type": "string"
           }
@@ -271,6 +284,18 @@
             "builtin"
           ],
           "type": "string"
+        },
+        "transport": {
+          "description": "Wire transport protocol for process plugins ('stdio-jsonrpc' or 'uds-http').",
+          "enum": [
+            "stdio-jsonrpc",
+            "uds-http",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

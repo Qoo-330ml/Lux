@@ -15,6 +15,14 @@ const MAX_ITEM_METADATA_COMPLETENESS_PAGE_SIZE: i64 = 100;
 const MAX_ITEM_METADATA_COMPLETENESS_CHECK_BATCH_SIZE: usize = 512;
 const ITEM_METADATA_COMPLETENESS_WRITE_BATCH_SIZE: usize = 100;
 
+fn escape_metadata_like_pattern(search: &str) -> String {
+    let escaped = search
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    format!("%{escaped}%")
+}
+
 /// Standard capabilities packed into 1-row-per-item bitmasks in
 /// `item_metadata_completeness_snapshots`. Any other capability name falls back
 /// transparently to `item_metadata_completeness`.
@@ -1986,11 +1994,14 @@ impl Database {
         search: Option<&str>,
     ) -> Result<i64, StorageError> {
         let count = if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
-            let pattern = format!("%{search}%");
+            let pattern = escape_metadata_like_pattern(search);
             self.query_scalar::<i64>(
-                "SELECT COUNT(*) FROM metadata_candidates
-                 WHERE item_id = ? AND status = 'PENDING'
-                   AND (provider_id LIKE ? OR candidate_json LIKE ?)",
+                "SELECT COUNT(*)
+                 FROM metadata_candidates mc
+                 JOIN media_items mi ON mi.id = mc.item_id
+                 WHERE mc.item_id = ? AND mc.status = 'PENDING' AND mi.removed_at IS NULL
+                   AND (LOWER(mc.provider_id) LIKE LOWER(?) ESCAPE '!'
+                        OR LOWER(mc.candidate_json) LIKE LOWER(?) ESCAPE '!')",
             )
             .bind(item_id)
             .bind(&pattern)
@@ -1999,8 +2010,10 @@ impl Database {
             .await
         } else {
             self.query_scalar::<i64>(
-                "SELECT COUNT(*) FROM metadata_candidates
-                 WHERE item_id = ? AND status = 'PENDING'",
+                "SELECT COUNT(*)
+                 FROM metadata_candidates mc
+                 JOIN media_items mi ON mi.id = mc.item_id
+                 WHERE mc.item_id = ? AND mc.status = 'PENDING' AND mi.removed_at IS NULL",
             )
             .bind(item_id)
             .fetch_one(&self.pool)
@@ -2017,7 +2030,7 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<StoredMetadataCandidate>, StorageError> {
         let rows = if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
-            let pattern = format!("%{search}%");
+            let pattern = escape_metadata_like_pattern(search);
             self.query(
                 "SELECT mc.id, mc.item_id, mc.provider, mc.provider_id,
                         mc.candidate_json, mc.score, mc.status, mc.expires_at,
@@ -2025,7 +2038,8 @@ impl Database {
                  FROM metadata_candidates mc
                  JOIN media_items mi ON mi.id = mc.item_id
                  WHERE mc.item_id = ? AND mc.status = 'PENDING' AND mi.removed_at IS NULL
-                   AND (mc.provider_id LIKE ? OR mc.candidate_json LIKE ?)
+                   AND (LOWER(mc.provider_id) LIKE LOWER(?) ESCAPE '!'
+                        OR LOWER(mc.candidate_json) LIKE LOWER(?) ESCAPE '!')
                  ORDER BY mc.created_at, mc.id LIMIT ? OFFSET ?",
             )
             .bind(item_id)

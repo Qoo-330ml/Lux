@@ -548,7 +548,14 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| {
-                self.trace_open_http("POST", "/open/authDeviceCode", 0, started, false, e.to_string());
+                self.trace_open_http(
+                    "POST",
+                    "/open/authDeviceCode",
+                    0,
+                    started,
+                    false,
+                    e.to_string(),
+                );
                 HexError::Network(e.to_string())
             })?;
         let status = resp.status().as_u16();
@@ -564,7 +571,11 @@ impl Open115Client {
             status,
             started,
             res.is_ok(),
-            if let Err(ref e) = res { e.to_string() } else { "ok".into() },
+            if let Err(ref e) = res {
+                e.to_string()
+            } else {
+                "ok".into()
+            },
         );
         res?;
         let data = json.get("data").unwrap_or(&json);
@@ -714,11 +725,7 @@ impl Open115Client {
     /// Poll/redeem QR device-code login result (`POST /open/deviceCodeToToken`) matching Go
     /// `account115open.go` (`open115QRCodeStatus` & `open115QRCodeResult`), returning structured
     /// `status: "success" | "pending" | "expired" | "canceled"` + `access_token`/`refresh_token`/`expires_in`/`open_id`.
-    pub async fn qrcode_result(
-        &self,
-        uid: &str,
-        code_verifier: &str,
-    ) -> Result<Open115QrResult> {
+    pub async fn qrcode_result(&self, uid: &str, code_verifier: &str) -> Result<Open115QrResult> {
         self.pace_and_charge(RequestPriority::Foreground).await?;
         let url = format!("{}/open/deviceCodeToToken", self.auth_base);
         let started = Instant::now();
@@ -730,7 +737,14 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| {
-                self.trace_open_http("POST", "/open/deviceCodeToToken", 0, started, false, e.to_string());
+                self.trace_open_http(
+                    "POST",
+                    "/open/deviceCodeToToken",
+                    0,
+                    started,
+                    false,
+                    e.to_string(),
+                );
                 HexError::Network(e.to_string())
             })?;
         let status = resp.status().as_u16();
@@ -744,7 +758,11 @@ impl Open115Client {
         let refresh_token = json_str(data.get("refresh_token"));
         let expires_in = data.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
         let open_id = json_str(data.get("open_id").or_else(|| data.get("openid")));
-        let msg = json_str(json.get("message").or_else(|| json.get("error")).or_else(|| json.get("msg")));
+        let msg = json_str(
+            json.get("message")
+                .or_else(|| json.get("error"))
+                .or_else(|| json.get("msg")),
+        );
         let code = json.get("code").and_then(Value::as_i64).unwrap_or(0);
 
         if !access_token.is_empty() {
@@ -763,10 +781,21 @@ impl Open115Client {
                 guard.expires_in = expires_in;
                 guard.obtained_at = now;
             }
-            self.trace_open_http("POST", "/open/deviceCodeToToken", status, started, true, "status=success");
+            self.trace_open_http(
+                "POST",
+                "/open/deviceCodeToToken",
+                status,
+                started,
+                true,
+                "status=success",
+            );
             return Ok(Open115QrResult {
                 status: "success".to_owned(),
-                message: if msg.is_empty() { "success".to_owned() } else { msg },
+                message: if msg.is_empty() {
+                    "success".to_owned()
+                } else {
+                    msg
+                },
                 access_token,
                 refresh_token,
                 expires_in,
@@ -776,9 +805,15 @@ impl Open115Client {
         }
 
         // Distinguish expired/canceled vs pending confirmation (Go account115open.go contract).
-        let qr_status = if msg.contains("过期") || msg.to_ascii_lowercase().contains("expired") || code == 40140116 {
+        let qr_status = if msg.contains("过期")
+            || msg.to_ascii_lowercase().contains("expired")
+            || code == 40140116
+        {
             "expired"
-        } else if msg.contains("取消") || msg.to_ascii_lowercase().contains("cancel") || code == 40140117 {
+        } else if msg.contains("取消")
+            || msg.to_ascii_lowercase().contains("cancel")
+            || code == 40140117
+        {
             "canceled"
         } else {
             "pending"
@@ -823,7 +858,14 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| {
-                self.trace_open_http("POST", "/open/authCodeToToken", 0, started, false, e.to_string());
+                self.trace_open_http(
+                    "POST",
+                    "/open/authCodeToToken",
+                    0,
+                    started,
+                    false,
+                    e.to_string(),
+                );
                 HexError::Network(e.to_string())
             })?;
         let status = resp.status().as_u16();
@@ -833,7 +875,14 @@ impl Open115Client {
             .map_err(|e| HexError::Network(e.to_string()))?;
         let json = self.observe_upstream_result(parse_open_json(status, &body))?;
         if let Err(err) = self.observe_upstream_result(check_open_ok(&json)) {
-            self.trace_open_http("POST", "/open/authCodeToToken", status, started, false, err.to_string());
+            self.trace_open_http(
+                "POST",
+                "/open/authCodeToToken",
+                status,
+                started,
+                false,
+                err.to_string(),
+            );
             return Err(err);
         }
         let data = json.get("data").unwrap_or(&json);
@@ -843,7 +892,9 @@ impl Open115Client {
             expires_in: data.get("expires_in").and_then(Value::as_i64).unwrap_or(0),
         };
         if bundle.access_token.is_empty() {
-            return Err(HexError::Auth("115 open authCodeToToken returned empty access_token".into()));
+            return Err(HexError::Auth(
+                "115 open authCodeToToken returned empty access_token".into(),
+            ));
         }
         let now = chrono::Utc::now().timestamp();
         {
@@ -855,7 +906,14 @@ impl Open115Client {
             guard.expires_in = bundle.expires_in;
             guard.obtained_at = now;
         }
-        self.trace_open_http("POST", "/open/authCodeToToken", status, started, true, "oauth_ok");
+        self.trace_open_http(
+            "POST",
+            "/open/authCodeToToken",
+            status,
+            started,
+            true,
+            "oauth_ok",
+        );
         Ok(bundle)
     }
 
@@ -869,10 +927,11 @@ impl Open115Client {
             (t.refresh_token.clone(), t.last_refresh_at)
         };
         if let Some(last) = last_ref
-            && last.elapsed() < Duration::from_secs(30) {
-                let t = self.tokens.read();
-                return Ok((t.access_token.clone(), t.refresh_token.clone()));
-            }
+            && last.elapsed() < Duration::from_secs(30)
+        {
+            let t = self.tokens.read();
+            return Ok((t.access_token.clone(), t.refresh_token.clone()));
+        }
         if rt.trim().is_empty() {
             return Err(HexError::Auth("115 open refresh_token is empty".into()));
         }
@@ -891,7 +950,14 @@ impl Open115Client {
             .send()
             .await
             .map_err(|e| {
-                self.trace_open_http("POST", "/open/refreshToken", 0, started, false, e.to_string());
+                self.trace_open_http(
+                    "POST",
+                    "/open/refreshToken",
+                    0,
+                    started,
+                    false,
+                    e.to_string(),
+                );
                 HexError::Network(e.to_string())
             })?;
         let status = resp.status().as_u16();
@@ -1045,8 +1111,8 @@ impl Open115Client {
                     .ok()
                     .map(|v| extract_open_json_code(&v))
                     .unwrap_or(0);
-                let should_refresh = status == 401
-                    || (status == 403 && is_open_token_expired_code(parsed_code));
+                let should_refresh =
+                    status == 401 || (status == 403 && is_open_token_expired_code(parsed_code));
                 if should_refresh {
                     self.trace_open_http(
                         "GET",
@@ -1125,8 +1191,8 @@ impl Open115Client {
                     .ok()
                     .map(|v| extract_open_json_code(&v))
                     .unwrap_or(0);
-                let should_refresh = status == 401
-                    || (status == 403 && is_open_token_expired_code(parsed_code));
+                let should_refresh =
+                    status == 401 || (status == 403 && is_open_token_expired_code(parsed_code));
                 if should_refresh {
                     self.trace_open_http(
                         "POST",
@@ -1242,12 +1308,7 @@ impl Open115Client {
     }
 
     /// List directory entries via `GET /open/ufile/files`.
-    pub async fn list_files(
-        &self,
-        cid: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Vec<VfsFile>> {
+    pub async fn list_files(&self, cid: &str, offset: usize, limit: usize) -> Result<Vec<VfsFile>> {
         self.list_files_with_priority(cid, offset, limit, RequestPriority::Background)
             .await
     }
@@ -1284,7 +1345,12 @@ impl Open115Client {
     }
 
     /// Search files via `GET /open/ufile/search`.
-    pub async fn search_files(&self, keyword: &str, cid: &str, limit: usize) -> Result<Vec<VfsFile>> {
+    pub async fn search_files(
+        &self,
+        keyword: &str,
+        cid: &str,
+        limit: usize,
+    ) -> Result<Vec<VfsFile>> {
         self.search_files_with_priority(keyword, cid, limit, RequestPriority::Background)
             .await
     }
@@ -1561,9 +1627,7 @@ fn check_open_ok(json: &Value) -> Result<()> {
         .or_else(|| json.get("error"))
         .and_then(Value::as_str)
         .unwrap_or("115 open api error");
-    if matches!(code, 405 | 429 | 911)
-        || msg.contains("请求过于频繁")
-        || msg.contains("频率限制")
+    if matches!(code, 405 | 429 | 911) || msg.contains("请求过于频繁") || msg.contains("频率限制")
     {
         return Err(HexError::RateLimited(format!(
             "115 open rate limited ({code}): {msg}"
@@ -1612,10 +1676,10 @@ fn first_non_empty_json_str(v: &Value, keys: &[&str]) -> String {
 
 fn first_positive_json_i64(v: &Value, keys: &[&str]) -> Option<i64> {
     for &k in keys {
-        if let Some(n) = v
-            .get(k)
-            .and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse::<i64>().ok()))
-            && n > 0
+        if let Some(n) = v.get(k).and_then(|x| {
+            x.as_i64()
+                .or_else(|| x.as_str()?.trim().parse::<i64>().ok())
+        }) && n > 0
         {
             return Some(n);
         }
@@ -1840,7 +1904,10 @@ mod tests {
             .unwrap()
             .with_base_urls(&base, &base, &base);
 
-        let qr = client.qrcode_status("u_abc", 1700000123, "sig_xyz").await.unwrap();
+        let qr = client
+            .qrcode_status("u_abc", 1700000123, "sig_xyz")
+            .await
+            .unwrap();
         assert_eq!(qr["data"]["uid"], "u_abc");
         assert_eq!(qr["data"]["time"], 1700000123);
         assert_eq!(qr["data"]["sign"], "sig_xyz");
@@ -2389,14 +2456,7 @@ mod tests {
     #[test]
     fn open115_client_accepts_direct_none_off_proxy_sentinels_and_rejects_invalid() {
         for sentinel in [
-            "direct",
-            "none",
-            "off",
-            " DIRECT ",
-            "\tNone\n",
-            "  OFF  ",
-            "",
-            "   ",
+            "direct", "none", "off", " DIRECT ", "\tNone\n", "  OFF  ", "", "   ",
         ] {
             assert!(
                 Open115Client::new_with_proxy("tok", "ref", Some(sentinel)).is_ok(),

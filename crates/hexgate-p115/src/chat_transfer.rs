@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hexgate_core::vfs::{StorageDriver, VfsFile};
 use hexgate_core::{HexError, Result};
 use reqwest::Method;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -257,7 +259,9 @@ impl ChatTransferClient {
     {
         let total_items = req.files.len();
         if total_items == 0 {
-            return Err(HexError::InvalidInput("chat transfer files list is empty".into()));
+            return Err(HexError::InvalidInput(
+                "chat transfer files list is empty".into(),
+            ));
         }
         let target_dir_id = req.target_dir_id.trim();
         if target_dir_id.is_empty() {
@@ -519,12 +523,16 @@ impl ChatTransferClient {
         ];
 
         let parsed = self
-            .chat_request(source, Method::POST, &self.endpoint(CHAT_SEND_PATH), Some(&form))
+            .chat_request(
+                source,
+                Method::POST,
+                &self.endpoint(CHAT_SEND_PATH),
+                Some(&form),
+            )
             .await?;
 
         let mid = first_deep_string(&parsed, &["mid"]).unwrap_or_default();
-        let snap_ids =
-            collect_deep_strings(&parsed, &["snap_id", "snapId", "snapid", "snap_ids"]);
+        let snap_ids = collect_deep_strings(&parsed, &["snap_id", "snapId", "snapid", "snap_ids"]);
         if mid.is_empty() {
             return Err(HexError::Upstream {
                 code: 0,
@@ -784,7 +792,11 @@ impl ChatTransferClient {
         headers.insert(ORIGIN, HeaderValue::from_static("https://115.com"));
         headers.insert(REFERER, HeaderValue::from_static("https://115.com/chat"));
 
-        let mut req = driver.client().http_client().request(method.clone(), url).headers(headers);
+        let mut req = driver
+            .client()
+            .http_client()
+            .request(method.clone(), url)
+            .headers(headers);
         if let Some(pairs) = form
             && method != Method::GET
         {
@@ -863,7 +875,10 @@ impl ChatTransferClient {
             let code = parsed
                 .get("code")
                 .or_else(|| parsed.get("errno"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .unwrap_or(0);
             if is_deterministic_cookie_failure_code(code) {
                 driver
@@ -980,8 +995,7 @@ fn snap_ids_for_mid(resp: &Value, contact_id: &str, mid: &str) -> Vec<String> {
         items = pick_chat_items(resp);
     }
     for item in items {
-        if first_deep_string(item, &["mid", "message_id", "msg_id", "id"]).as_deref() == Some(mid)
-        {
+        if first_deep_string(item, &["mid", "message_id", "msg_id", "id"]).as_deref() == Some(mid) {
             return collect_deep_strings(item, &["snap_id", "snapId", "snapid", "snap_ids"]);
         }
     }
@@ -1286,8 +1300,7 @@ mod tests {
 
         // Daily send limit detection (43400012)
         fail_limit.store(true, Ordering::SeqCst);
-        let mut limit_req =
-            ChatTransferRequest::new(src, dst, vec![mk_file(500, false)], "999");
+        let mut limit_req = ChatTransferRequest::new(src, dst, vec![mk_file(500, false)], "999");
         limit_req.existing_target_files = Some(Vec::new());
         let err = client.transfer(&limit_req).await.unwrap_err();
         assert!(is_chat_send_limit_error(&err));

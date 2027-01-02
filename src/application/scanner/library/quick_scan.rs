@@ -47,6 +47,8 @@ impl LibraryScanner {
         let mut report = ScanReport::default();
         let mut walker = FileBatchWalker::new(&canonical_directory)
             .await
+            .with_canonical_root(Path::new(&root.canonical_path))
+            .await
             .ignoring_extra_directories(PathBuf::from(&root.canonical_path));
         while let Some(files) = walker.next_batch(FILE_BATCH_SIZE).await? {
             report.merge(

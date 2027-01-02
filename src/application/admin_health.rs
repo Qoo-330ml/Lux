@@ -213,25 +213,24 @@ pub async fn admin_health_report(
         Ok::<_, AdminHealthError>(
             probe_cache
                 .get_or_probe(|| async {
-                    let (database_writable, config_available, config_writable) =
-                        tokio::join!(
-                            async { database.probe_write().await.is_ok() },
-                            async {
-                                match config_dir {
-                                    Some(path) => fs::metadata(path)
-                                        .await
-                                        .map(|metadata| metadata.is_dir())
-                                        .unwrap_or(false),
-                                    None => false,
-                                }
-                            },
-                            async {
-                                match config_dir {
-                                    Some(path) => probe_directory_writable(path).await,
-                                    None => false,
-                                }
-                            },
-                        );
+                    let (database_writable, config_available, config_writable) = tokio::join!(
+                        async { database.probe_write().await.is_ok() },
+                        async {
+                            match config_dir {
+                                Some(path) => fs::metadata(path)
+                                    .await
+                                    .map(|metadata| metadata.is_dir())
+                                    .unwrap_or(false),
+                                None => false,
+                            }
+                        },
+                        async {
+                            match config_dir {
+                                Some(path) => probe_directory_writable(path).await,
+                                None => false,
+                            }
+                        },
+                    );
                     AdminHealthProbeSnapshot {
                         database_writable,
                         config_available,
@@ -507,15 +506,10 @@ mod tests {
         let database = Database::connect(&config).await?;
         let metrics = ResourceMetrics::new();
         let probe_cache = AdminHealthProbeCache::default();
-        let report = admin_health_report(
-            &database,
-            Some(&config_dir),
-            None,
-            &metrics,
-            &probe_cache,
-        )
-        .await
-        .expect("admin health report should succeed without ffprobe");
+        let report =
+            admin_health_report(&database, Some(&config_dir), None, &metrics, &probe_cache)
+                .await
+                .expect("admin health report should succeed without ffprobe");
         assert_eq!(report.status, "ok");
         assert!(!report.ffprobe.available);
         Ok(())

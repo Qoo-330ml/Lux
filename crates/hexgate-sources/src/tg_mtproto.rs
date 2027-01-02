@@ -17,11 +17,11 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use base64::engine::general_purpose::{
     STANDARD as B64_STD, STANDARD_NO_PAD as B64_STD_NO_PAD, URL_SAFE as B64_URL,
     URL_SAFE_NO_PAD as B64_URL_NO_PAD,
 };
-use base64::Engine as _;
 use chrono::Utc;
 use dashmap::DashMap;
 use grammers_client::Client;
@@ -37,23 +37,23 @@ use grammers_session::{BoxFuture, Session, SessionData};
 use grammers_tl_types as tl;
 use hexgate_core::{HexError, Result};
 use parking_lot::RwLock;
-use rand::rngs::OsRng;
 use rand::RngCore as _;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
 
+use crate::SourceItem;
 use crate::bencode::extract_magnet_info_hash;
 use crate::tg::{
     classify_tg_link, extract_media_ids_from_text, extract_proximity_receive_code,
     extract_title_and_subtitle, find_plain_urls, normalize_provider, tg_hash_key,
 };
-use crate::SourceItem;
 
 const QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const QR_INITIAL_WAIT: Duration = Duration::from_secs(25);
@@ -215,7 +215,13 @@ pub fn parse_single_channel_target(raw: &str) -> Option<TgChannelTarget> {
         }
     }
     if s_lower.starts_with("invite:") {
-        let hash = s[7..].trim().trim_start_matches('+').split('/').next().unwrap_or("").trim();
+        let hash = s[7..]
+            .trim()
+            .trim_start_matches('+')
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim();
         if !hash.is_empty() {
             return Some(TgChannelTarget {
                 raw: raw.to_owned(),
@@ -262,10 +268,18 @@ pub fn parse_single_channel_target(raw: &str) -> Option<TgChannelTarget> {
         s
     };
     user = user.trim_start_matches('@');
-    if user.len() >= 2 && user[..2].eq_ignore_ascii_case("s/") {
+    if user
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"s/"))
+    {
         user = &user[2..];
     }
-    let user = user.split('/').next().unwrap_or("").trim_matches(['/', ' ', '@']);
+    let user = user
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim_matches(['/', ' ', '@']);
     if user.is_empty() {
         return None;
     }
@@ -413,7 +427,10 @@ impl Session for SerializableMemorySession {
         })
     }
 
-    fn peer(&self, peer: PeerId) -> BoxFuture<'_, std::result::Result<Option<PeerInfo>, Self::Error>> {
+    fn peer(
+        &self,
+        peer: PeerId,
+    ) -> BoxFuture<'_, std::result::Result<Option<PeerInfo>, Self::Error>> {
         Box::pin(async move {
             let guard = self.data.read();
             if peer.bot_api_dialog_id().is_none() {
@@ -787,9 +804,8 @@ impl MtprotoProxyHandle {
                 cancel: None,
             });
         };
-        let parsed = Url::parse(raw_url).map_err(|e| {
-            HexError::InvalidInput(format!("代理地址格式无效（{raw_url:?}）: {e}"))
-        })?;
+        let parsed = Url::parse(raw_url)
+            .map_err(|e| HexError::InvalidInput(format!("代理地址格式无效（{raw_url:?}）: {e}")))?;
         match proxy.scheme.as_str() {
             "socks5" | "socks5h" => {
                 // `grammers-mtsender` strictly checks scheme == "socks5" and requires an explicit port.
@@ -1605,7 +1621,8 @@ async fn run_qr_login_task(
 
                 let now_unix = Utc::now().timestamp();
                 let secs_until_exp = (i64::from(tok.expires) - now_unix).clamp(1, 30) as u64;
-                let wait_until = (Instant::now() + Duration::from_secs(secs_until_exp)).min(deadline);
+                let wait_until =
+                    (Instant::now() + Duration::from_secs(secs_until_exp)).min(deadline);
 
                 loop {
                     let rem = wait_until.saturating_duration_since(Instant::now());
@@ -1651,8 +1668,14 @@ async fn run_qr_login_task(
                 }
             },
             Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
-                match complete_2fa_password(&client, &entry, &initial_2fa, &mut password_rx, deadline)
-                    .await
+                match complete_2fa_password(
+                    &client,
+                    &entry,
+                    &initial_2fa,
+                    &mut password_rx,
+                    deadline,
+                )
+                .await
                 {
                     Ok(auth) => break QrStepOutcome::Done(Box::new(auth)),
                     Err((msg, exp)) => break QrStepOutcome::Failed(msg, exp),
@@ -2122,7 +2145,13 @@ impl MtprotoManager {
 
     /// Resolve a `TgChannelTarget` (`Public`, `NumericId`, or `Invite`) into an MTProto `ResolvedTgPeer`.
     pub async fn resolve_target(&self, target: &TgChannelTarget) -> Result<ResolvedTgPeer> {
-        if let Some(cached) = self.cache.read().peer_by_key.get(&target.canon_key).cloned() {
+        if let Some(cached) = self
+            .cache
+            .read()
+            .peer_by_key
+            .get(&target.canon_key)
+            .cloned()
+        {
             return Ok(cached);
         }
 
@@ -2201,12 +2230,14 @@ impl MtprotoManager {
                         HexError::upstream(format!("校验邀请链接 {} 失败: {e}", target.display))
                     })?;
                 match inv {
-                    tl::enums::ChatInvite::Already(a) => peer_from_chat(&a.chat).ok_or_else(|| {
-                        HexError::Unsupported(format!(
-                            "邀请链接 {} 对应的对话不受支持",
-                            target.display
-                        ))
-                    })?,
+                    tl::enums::ChatInvite::Already(a) => {
+                        peer_from_chat(&a.chat).ok_or_else(|| {
+                            HexError::Unsupported(format!(
+                                "邀请链接 {} 对应的对话不受支持",
+                                target.display
+                            ))
+                        })?
+                    }
                     tl::enums::ChatInvite::Peek(p) => peer_from_chat(&p.chat).ok_or_else(|| {
                         HexError::Unsupported(format!(
                             "邀请链接 {} 对应的对话不受支持",
@@ -2544,11 +2575,13 @@ impl MtprotoManager {
                 if parsed.is_empty() {
                     continue;
                 }
-                let bucket = by_channel.entry(ck.clone()).or_insert_with(|| TgGlobalSearchHit {
-                    channel_key: ck,
-                    channel_label: label,
-                    items: Vec::new(),
-                });
+                let bucket = by_channel
+                    .entry(ck.clone())
+                    .or_insert_with(|| TgGlobalSearchHit {
+                        channel_key: ck,
+                        channel_label: label,
+                        items: Vec::new(),
+                    });
                 for it in parsed {
                     if seen_items.insert(it.external_id.clone()) {
                         bucket.items.push(it);
@@ -2562,21 +2595,20 @@ impl MtprotoManager {
             let Some(last_msg) = msgs.last() else {
                 break;
             };
-            let next_input_peer = if let Some((last_peer, _)) =
-                peer_info_for_message(last_msg, &chat_map)
-            {
-                last_peer.input_peer
-            } else if let tl::enums::Peer::User(pu) = &last_msg.peer_id {
-                match user_map.get(&pu.user_id) {
-                    Some(usr) => tl::enums::InputPeer::User(tl::types::InputPeerUser {
-                        user_id: usr.id,
-                        access_hash: usr.access_hash.unwrap_or(0),
-                    }),
-                    None => break,
-                }
-            } else {
-                break;
-            };
+            let next_input_peer =
+                if let Some((last_peer, _)) = peer_info_for_message(last_msg, &chat_map) {
+                    last_peer.input_peer
+                } else if let tl::enums::Peer::User(pu) = &last_msg.peer_id {
+                    match user_map.get(&pu.user_id) {
+                        Some(usr) => tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                            user_id: usr.id,
+                            access_hash: usr.access_hash.unwrap_or(0),
+                        }),
+                        None => break,
+                    }
+                } else {
+                    break;
+                };
             if matches!(next_input_peer, tl::enums::InputPeer::Empty) {
                 break;
             }
@@ -3047,7 +3079,7 @@ fn extract_tl_messages_chats_users(
         }
         tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.chats, m.users, 0),
         tl::enums::messages::Messages::NotModified(_) => {
-            return (Vec::new(), Vec::new(), Vec::new(), 0)
+            return (Vec::new(), Vec::new(), Vec::new(), 0);
         }
     };
     let msgs = raw_msgs
@@ -3107,17 +3139,20 @@ fn peer_info_for_message(
             }
         }
         tl::enums::Peer::Chat(pc) => {
-            let rp = chat_map.get(&pc.chat_id).cloned().unwrap_or(ResolvedTgPeer {
-                input_peer: tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
-                    chat_id: pc.chat_id,
-                }),
-                channel_id: pc.chat_id,
-                access_hash: 0,
-                is_channel: false,
-                pts: 0,
-                username: String::new(),
-                title: String::new(),
-            });
+            let rp = chat_map
+                .get(&pc.chat_id)
+                .cloned()
+                .unwrap_or(ResolvedTgPeer {
+                    input_peer: tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
+                        chat_id: pc.chat_id,
+                    }),
+                    channel_id: pc.chat_id,
+                    access_hash: 0,
+                    is_channel: false,
+                    pts: 0,
+                    username: String::new(),
+                    title: String::new(),
+                });
             Some((rp, format!("id:{}", pc.chat_id)))
         }
         tl::enums::Peer::User(_) => None, // Ignore 1-on-1 DMs
@@ -3233,7 +3268,8 @@ pub fn parse_mtproto_message(
         if provider.is_empty() {
             continue;
         }
-        if !allowed_providers.is_empty() && !allowed_providers.contains(&normalize_provider(provider))
+        if !allowed_providers.is_empty()
+            && !allowed_providers.contains(&normalize_provider(provider))
         {
             continue;
         }
@@ -3384,7 +3420,10 @@ mod tests {
         let token_std = sess.export_token().unwrap();
         let restored = SerializableMemorySession::from_token(&token_std).unwrap();
         assert_eq!(restored.home_dc_id().unwrap(), 5);
-        assert_eq!(restored.dc_option(5).unwrap().unwrap().auth_key, Some([0xAB; 256]));
+        assert_eq!(
+            restored.dc_option(5).unwrap().unwrap().auth_key,
+            Some([0xAB; 256])
+        );
         // Verify PeerId::self_user() resolves the self user!
         assert!(restored.peer(PeerId::self_user()).await.unwrap().is_some());
         assert_eq!(restored.updates_state().await.unwrap().channels.len(), 1);
@@ -3596,13 +3635,7 @@ mod tests {
             "私聊测试\nhttps://115cdn.com/s/sw3dm",
         );
 
-        let items = parse_mtproto_messages(
-            "privchan",
-            "",
-            998877,
-            &[msg, dm],
-            &HashSet::new(),
-        );
+        let items = parse_mtproto_messages("privchan", "", 998877, &[msg, dm], &HashSet::new());
         assert_eq!(items.len(), 4);
         let providers: Vec<&str> = items.iter().map(|i| i.provider.as_str()).collect();
         assert_eq!(providers, vec!["quark", "aliyun", "123", "115"]);
@@ -3672,7 +3705,10 @@ mod tests {
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).await.unwrap();
-                if line.to_ascii_lowercase().starts_with("proxy-authorization: basic ") {
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("proxy-authorization: basic ")
+                {
                     saw_auth = true;
                 }
                 if line == "\r\n" || line.is_empty() {
@@ -3692,12 +3728,9 @@ mod tests {
         let proxy = normalize_tg_proxy_url(&format!("http://u:p@{proxy_addr}")).unwrap();
         let bridge = MtprotoProxyHandle::start(&proxy).await.unwrap();
         let socks_url = Url::parse(bridge.socks5_url.as_ref().unwrap()).unwrap();
-        let mut s = TcpStream::connect((
-            socks_url.host_str().unwrap(),
-            socks_url.port().unwrap(),
-        ))
-        .await
-        .unwrap();
+        let mut s = TcpStream::connect((socks_url.host_str().unwrap(), socks_url.port().unwrap()))
+            .await
+            .unwrap();
 
         // Perform SOCKS5 handshake + IPv4 CONNECT to target_addr
         s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
@@ -3710,9 +3743,11 @@ mod tests {
             IpAddr::V6(_) => unreachable!(),
         };
         let port = target_addr.port().to_be_bytes();
-        s.write_all(&[0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], port[0], port[1]])
-            .await
-            .unwrap();
+        s.write_all(&[
+            0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], port[0], port[1],
+        ])
+        .await
+        .unwrap();
         let mut reply = [0u8; 10];
         s.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply[1], 0x00);
@@ -3721,5 +3756,18 @@ mod tests {
         let mut echo = [0u8; 4];
         s.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"PING");
+    }
+
+    #[test]
+    fn m25_parse_single_channel_target_is_utf8_safe_on_non_ascii() {
+        let t = parse_single_channel_target("中文频道").unwrap();
+        assert_eq!(t.username, "中文频道");
+        assert_eq!(t.canon_key, "public:中文频道");
+
+        let t2 = parse_single_channel_target("@资源分享").unwrap();
+        assert_eq!(t2.username, "资源分享");
+
+        let t3 = parse_single_channel_target("S/Lsp115").unwrap();
+        assert_eq!(t3.canon_key, "public:lsp115");
     }
 }

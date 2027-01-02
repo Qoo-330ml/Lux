@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -328,6 +328,10 @@ impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
         request: HostUsersCreateRequest,
     ) -> HostUserMutationFuture<'a> {
         Box::pin(async move {
+            let expires_iso = match request.expires_at {
+                Some(ts) => Some(format_unix_timestamp_rfc3339(ts)?),
+                None => None,
+            };
             let display_name = request
                 .display_name
                 .as_deref()
@@ -342,42 +346,49 @@ impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
                 .map_err(Self::map_user_store_error)?;
             let user_id = created.id.to_string();
             if let Some(hexgate) = self.plugins.hexgate() {
-                let monitor = &hexgate.state().services.monitor;
-                if request.expires_at.is_some() || request.group_id.is_some() {
-                    monitor
-                        .ensure_user_account_row(
-                            &user_id,
-                            &created.username_normalized,
-                            &created.display_name,
-                            !created.is_disabled,
-                        )
-                        .await
-                        .map_err(|_| {
-                            rpc_error(
-                                "HOST_STORAGE_ERROR",
-                                "failed to initialize user lifecycle record",
+                let lifecycle_result: Result<(), PluginRpcError> = async {
+                    let monitor = &hexgate.state().services.monitor;
+                    if expires_iso.is_some() || request.group_id.is_some() {
+                        monitor
+                            .ensure_user_account_row(
+                                &user_id,
+                                &created.username_normalized,
+                                &created.display_name,
+                                !created.is_disabled,
                             )
-                        })?;
+                            .await
+                            .map_err(|_| {
+                                rpc_error(
+                                    "HOST_STORAGE_ERROR",
+                                    "failed to initialize user lifecycle record",
+                                )
+                            })?;
+                    }
+                    if let Some(iso) = expires_iso.as_deref() {
+                        monitor
+                            .set_user_expiry(&user_id, Some(iso), false)
+                            .await
+                            .map_err(|_| {
+                                rpc_error("HOST_STORAGE_ERROR", "failed to set user expiration")
+                            })?;
+                    }
+                    if let Some(group_id) = request.group_id.as_deref() {
+                        monitor
+                            .set_user_primary_group(&user_id, Some(group_id))
+                            .await
+                            .map_err(|err| match err {
+                                hexgate_core::HexError::InvalidInput(msg) => {
+                                    rpc_error("INVALID_PARAMS", msg)
+                                }
+                                _ => rpc_error("HOST_STORAGE_ERROR", "failed to set user group"),
+                            })?;
+                    }
+                    Ok(())
                 }
-                if let Some(ts) = request.expires_at {
-                    let iso = format_unix_timestamp_rfc3339(ts)?;
-                    monitor
-                        .set_user_expiry(&user_id, Some(&iso), false)
-                        .await
-                        .map_err(|_| {
-                            rpc_error("HOST_STORAGE_ERROR", "failed to set user expiration")
-                        })?;
-                }
-                if let Some(group_id) = request.group_id.as_deref() {
-                    monitor
-                        .set_user_primary_group(&user_id, Some(group_id))
-                        .await
-                        .map_err(|err| match err {
-                            hexgate_core::HexError::InvalidInput(msg) => {
-                                rpc_error("INVALID_PARAMS", msg)
-                            }
-                            _ => rpc_error("HOST_STORAGE_ERROR", "failed to set user group"),
-                        })?;
+                .await;
+                if let Err(err) = lifecycle_result {
+                    let _ = self.users.delete_user(&user_id).await;
+                    return Err(err);
                 }
             }
             info!(
@@ -402,7 +413,7 @@ impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
                 .await
                 .map_err(Self::map_user_store_error)?
                 .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
-            if user.is_admin {
+            if user.is_admin || user.can_manage_server {
                 return Err(rpc_error(
                     HOST_PERMISSION_DENIED_CODE,
                     "plugins cannot mutate administrator accounts",
@@ -457,7 +468,7 @@ impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
                 .await
                 .map_err(Self::map_user_store_error)?
                 .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
-            if user.is_admin {
+            if user.is_admin || user.can_manage_server {
                 return Err(rpc_error(
                     HOST_PERMISSION_DENIED_CODE,
                     "plugins cannot mutate administrator accounts",
@@ -523,7 +534,7 @@ impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
                 .await
                 .map_err(Self::map_user_store_error)?
                 .ok_or_else(|| rpc_error("USER_NOT_FOUND", "user not found"))?;
-            if user.is_admin {
+            if user.is_admin || user.can_manage_server {
                 return Err(rpc_error(
                     HOST_PERMISSION_DENIED_CODE,
                     "plugins cannot mutate administrator accounts",
@@ -892,10 +903,13 @@ pub struct PluginTaskProgressSnapshot {
     pub total: Option<u64>,
 }
 
+const MAX_FINISHED_PLUGIN_TASK_RUNS: usize = 256;
+
 #[derive(Default)]
 struct PluginTaskTrackerState {
     active_by_slot: HashMap<(String, String, String), String>,
     runs: HashMap<String, PluginTaskProgressSnapshot>,
+    finished_run_ids: VecDeque<String>,
 }
 
 /// Tracks active and recent generic v2 plugin task runs (`tasks.run`) and progress reports.
@@ -945,12 +959,29 @@ impl PluginTaskTracker {
             task_type.to_owned(),
             owner_id.to_owned(),
         );
-        if state
+        let removed_active = if state
             .active_by_slot
             .get(&slot)
             .is_some_and(|current| current == run_id)
         {
             state.active_by_slot.remove(&slot);
+            true
+        } else {
+            false
+        };
+        if removed_active && state.runs.contains_key(run_id) {
+            state.finished_run_ids.push_back(run_id.to_owned());
+            while state.finished_run_ids.len() > MAX_FINISHED_PLUGIN_TASK_RUNS {
+                if let Some(oldest_run_id) = state.finished_run_ids.pop_front() {
+                    let still_active = state
+                        .active_by_slot
+                        .values()
+                        .any(|active_id| active_id == &oldest_run_id);
+                    if !still_active {
+                        state.runs.remove(&oldest_run_id);
+                    }
+                }
+            }
         }
     }
 
@@ -1914,6 +1945,8 @@ impl PluginHostApiHandler {
         let payload = format!("{content_line}\n");
 
         let root_path = PathBuf::from(&root.canonical_path);
+        let plugin_id_owned = plugin_id.to_owned();
+        let overwrite = request.overwrite;
         let (target_abs, existed) = tokio::task::spawn_blocking(move || {
             let canonical_root = std::fs::canonicalize(&root_path)
                 .map_err(|_| rpc_error("HOST_NOT_FOUND", "library root is unavailable on disk"))?;
@@ -1967,6 +2000,26 @@ impl PluginHostApiHandler {
                             "HOST_UNSAFE_PATH",
                             "target path must be a regular file",
                         ));
+                    }
+                    if overwrite {
+                        let canonical_target =
+                            std::fs::canonicalize(&target_abs).map_err(|_| {
+                                rpc_error("HOST_IO_ERROR", "failed to canonicalize target file")
+                            })?;
+                        if !canonical_target.starts_with(&canonical_root)
+                            || canonical_target == canonical_root
+                        {
+                            return Err(rpc_error(
+                                "HOST_UNSAFE_PATH",
+                                "target file escapes library root",
+                            ));
+                        }
+                        verify_existing_strm_ownership(
+                            &canonical_target,
+                            meta.len(),
+                            &plugin_id_owned,
+                            "cannot overwrite .strm file not owned by this plugin",
+                        )?;
                     }
                     true
                 }
@@ -2070,27 +2123,12 @@ impl PluginHostApiHandler {
                     "target file escapes library root",
                 ));
             }
-            if meta.len() > MAX_PLUGIN_STRM_CONTENT_BYTES as u64 + 16 {
-                return Err(rpc_error(
-                    HOST_PERMISSION_DENIED_CODE,
-                    "cannot delete .strm file not owned by this plugin",
-                ));
-            }
-            let existing = std::fs::read_to_string(&canonical_target)
-                .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to read existing .strm file"))?;
-            let first_line = existing
-                .lines()
-                .map(|line| line.trim().trim_start_matches('\u{feff}').trim())
-                .find(|line| !line.is_empty() && !line.starts_with('#'));
-            let is_owned = first_line
-                .and_then(parse_plugin_strm_target)
-                .is_some_and(|(owner, _)| owner == plugin_id_owned);
-            if !is_owned {
-                return Err(rpc_error(
-                    HOST_PERMISSION_DENIED_CODE,
-                    "cannot delete .strm file not owned by this plugin",
-                ));
-            }
+            verify_existing_strm_ownership(
+                &canonical_target,
+                meta.len(),
+                &plugin_id_owned,
+                "cannot delete .strm file not owned by this plugin",
+            )?;
             std::fs::remove_file(&canonical_target)
                 .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to remove .strm file"))?;
             let mut current = canonical_target.parent().map(Path::to_path_buf);
@@ -2313,6 +2351,9 @@ impl PluginHostApiHandler {
         if let Some(group_id) = request.group_id.as_deref() {
             let clean = validate_host_identifier(group_id, "groupId", 128)?;
             request.group_id = Some(clean);
+        }
+        if let Some(ts) = request.expires_at {
+            let _ = format_unix_timestamp_rfc3339(ts)?;
         }
         let bridge = self.require_user_lifecycle()?;
         let user = bridge.create_user(plugin_id.to_owned(), request).await?;
@@ -2882,6 +2923,42 @@ fn validate_p115_optional_account_name(
     Ok(Some(trimmed.to_owned()))
 }
 
+fn verify_existing_strm_ownership(
+    canonical_target: &Path,
+    meta_len: u64,
+    plugin_id: &str,
+    denied_message: &str,
+) -> Result<(), PluginRpcError> {
+    use std::io::Read as _;
+
+    let max_bytes = MAX_PLUGIN_STRM_CONTENT_BYTES as u64 + 16;
+    if meta_len > max_bytes {
+        return Err(rpc_error(HOST_PERMISSION_DENIED_CODE, denied_message));
+    }
+    let file = std::fs::File::open(canonical_target)
+        .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to read existing .strm file"))?;
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to read existing .strm file"))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(rpc_error(HOST_PERMISSION_DENIED_CODE, denied_message));
+    }
+    let existing = String::from_utf8(raw)
+        .map_err(|_| rpc_error(HOST_PERMISSION_DENIED_CODE, denied_message))?;
+    let first_line = existing
+        .lines()
+        .map(|line| line.trim().trim_start_matches('\u{feff}').trim())
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    let is_owned = first_line
+        .and_then(parse_plugin_strm_target)
+        .is_some_and(|(owner, _)| owner == plugin_id);
+    if !is_owned {
+        return Err(rpc_error(HOST_PERMISSION_DENIED_CODE, denied_message));
+    }
+    Ok(())
+}
+
 fn validate_p115_numeric_id(
     raw: &str,
     field: &str,
@@ -2897,10 +2974,16 @@ fn validate_p115_numeric_id(
             format!("{field} must be a 1-64 digit numeric 115 ID"),
         ));
     }
-    if !allow_zero && trimmed == "0" {
+    if !allow_zero && trimmed.bytes().all(|byte| byte == b'0') {
         return Err(rpc_error(
             "INVALID_PARAMS",
             format!("{field} must not target root directory '0'"),
+        ));
+    }
+    if trimmed.len() > 1 && trimmed.starts_with('0') {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            format!("{field} must not contain leading zeros"),
         ));
     }
     Ok(trimmed.to_owned())
@@ -3863,9 +3946,53 @@ mod strm_and_metadata_host_api_tests {
             .expect_err("non-.strm extension must be rejected");
         assert_eq!(non_strm.code, "INVALID_PARAMS");
 
-        // 5. Delete refuses non-owned .strm files, leaves them intact on disk.
+        // 5. Overwrite=true and delete both refuse non-owned .strm files and leave them intact.
         let foreign_path = media_root.join("Foreign.strm");
         tokio::fs::write(&foreign_path, "https://cdn.example.com/foreign.mp4\n").await?;
+        let foreign_overwrite = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "Foreign.strm",
+                    "content": "lux-plugin://org.example.strm-author/hijack",
+                    "overwrite": true
+                }),
+            )
+            .await
+            .expect_err("overwriting user-authored .strm must be denied");
+        assert_eq!(foreign_overwrite.code, HOST_PERMISSION_DENIED_CODE);
+        assert_eq!(
+            tokio::fs::read_to_string(&foreign_path).await?,
+            "https://cdn.example.com/foreign.mp4\n"
+        );
+
+        let other_plugin_path = media_root.join("OtherPlugin.strm");
+        tokio::fs::write(
+            &other_plugin_path,
+            "lux-plugin://org.example.other-author/item-9\n",
+        )
+        .await?;
+        let other_plugin_overwrite = handler
+            .dispatch(
+                plugin_id,
+                HOST_STRM_UPSERT_METHOD,
+                json!({
+                    "libraryId": library_id.to_string(),
+                    "relativePath": "OtherPlugin.strm",
+                    "content": "lux-plugin://org.example.strm-author/hijack",
+                    "overwrite": true
+                }),
+            )
+            .await
+            .expect_err("overwriting another plugin's .strm must be denied");
+        assert_eq!(other_plugin_overwrite.code, HOST_PERMISSION_DENIED_CODE);
+        assert_eq!(
+            tokio::fs::read_to_string(&other_plugin_path).await?,
+            "lux-plugin://org.example.other-author/item-9\n"
+        );
+
         let foreign_del = handler
             .dispatch(
                 plugin_id,
@@ -4508,6 +4635,181 @@ mod strm_and_metadata_host_api_tests {
             .expect_err("more than 200 fileIds must be rejected");
         assert_eq!(oversized_delete.code, "INVALID_PARAMS");
 
+        Ok(())
+    }
+
+    #[test]
+    fn validate_p115_numeric_id_rejects_leading_zeros_and_multi_zero_root_bypasses() {
+        assert_eq!(
+            validate_p115_numeric_id("0", "cid", true).expect("root allowed"),
+            "0"
+        );
+        assert_eq!(
+            validate_p115_numeric_id("12345", "cid", false).expect("valid numeric id"),
+            "12345"
+        );
+        for bad in ["0", "00", "000", "0123", "0001"] {
+            let err = validate_p115_numeric_id(bad, "cid", false)
+                .expect_err("must reject zero or leading-zero ID");
+            assert_eq!(err.code, "INVALID_PARAMS", "bad={bad}");
+        }
+        for bad_even_when_zero_allowed in ["00", "000", "0123", "0001"] {
+            let err = validate_p115_numeric_id(bad_even_when_zero_allowed, "cid", true)
+                .expect_err("must reject leading-zero multi-digit ID");
+            assert_eq!(
+                err.code, "INVALID_PARAMS",
+                "bad={bad_even_when_zero_allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_task_tracker_evicts_oldest_finished_runs_without_evicting_active_runs() {
+        let tracker = PluginTaskTracker::default();
+        assert!(
+            tracker
+                .try_start(
+                    "org.example.p",
+                    "PLUGIN_TASK:active",
+                    "global",
+                    "run-active"
+                )
+                .await
+        );
+
+        let total_finished = MAX_FINISHED_PLUGIN_TASK_RUNS + 10;
+        for idx in 0..total_finished {
+            let run_id = format!("run-finished-{idx}");
+            assert!(
+                tracker
+                    .try_start("org.example.p", "PLUGIN_TASK:batch", "global", &run_id)
+                    .await
+            );
+            tracker
+                .finish("org.example.p", "PLUGIN_TASK:batch", "global", &run_id)
+                .await;
+        }
+
+        // Active run must never be evicted.
+        assert!(tracker.snapshot("run-active").await.is_some());
+        // Oldest 10 finished runs must be evicted.
+        for idx in 0..10 {
+            assert!(
+                tracker
+                    .snapshot(&format!("run-finished-{idx}"))
+                    .await
+                    .is_none(),
+                "expected run-finished-{idx} to be evicted"
+            );
+        }
+        // Most recent MAX_FINISHED_PLUGIN_TASK_RUNS finished runs remain available.
+        for idx in 10..total_finished {
+            assert!(
+                tracker
+                    .snapshot(&format!("run-finished-{idx}"))
+                    .await
+                    .is_some(),
+                "expected run-finished-{idx} to remain cached"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn users_create_validates_expires_at_before_calling_bridge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::application::plugin_protocol::HOST_API_USERS_LIFECYCLE;
+
+        struct CountingBridge {
+            create_calls: AtomicUsize,
+        }
+
+        impl HostUserLifecycleBridge for CountingBridge {
+            fn get_user<'a>(&'a self, _user_id: String) -> HostUserLookupFuture<'a> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn resolve_by_username<'a>(&'a self, _username: String) -> HostUserLookupFuture<'a> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn list_users<'a>(&'a self, _request: HostUsersListRequest) -> HostUserListFuture<'a> {
+                Box::pin(async {
+                    Ok(HostUsersListResult {
+                        users: Vec::new(),
+                        total: 0,
+                        offset: 0,
+                        limit: 50,
+                    })
+                })
+            }
+
+            fn create_user<'a>(
+                &'a self,
+                _plugin_id: String,
+                _request: HostUsersCreateRequest,
+            ) -> HostUserMutationFuture<'a> {
+                self.create_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(rpc_error(
+                        "UNEXPECTED",
+                        "bridge should not have been invoked",
+                    ))
+                })
+            }
+
+            fn set_expiration<'a>(
+                &'a self,
+                _plugin_id: String,
+                _request: HostUsersSetExpirationRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async { Err(rpc_error("UNEXPECTED", "unused")) })
+            }
+
+            fn set_ban_state<'a>(
+                &'a self,
+                _plugin_id: String,
+                _request: HostUsersSetBanStateRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async { Err(rpc_error("UNEXPECTED", "unused")) })
+            }
+
+            fn set_group<'a>(
+                &'a self,
+                _plugin_id: String,
+                _request: HostUsersSetGroupRequest,
+            ) -> HostUserMutationFuture<'a> {
+                Box::pin(async { Err(rpc_error("UNEXPECTED", "unused")) })
+            }
+        }
+
+        let plugin_id = "org.example.users-validate";
+        let (_tmp, _, _, handler, _, _) = setup_host_api_fixture(
+            plugin_id,
+            &[HOST_API_USERS_LIFECYCLE],
+            &[HOST_API_USERS_LIFECYCLE],
+        )
+        .await?;
+        let bridge = Arc::new(CountingBridge {
+            create_calls: AtomicUsize::new(0),
+        });
+        handler.set_user_lifecycle(Some(bridge.clone()));
+
+        let err = handler
+            .dispatch(
+                plugin_id,
+                HOST_USERS_CREATE_METHOD,
+                json!({
+                    "username": "bob",
+                    "password": "secret-password-123",
+                    "expiresAt": i64::MAX
+                }),
+            )
+            .await
+            .expect_err("out-of-range expiresAt must fail before calling bridge");
+        assert_eq!(err.code, "INVALID_PARAMS");
+        assert_eq!(bridge.create_calls.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Check, Copy, Loader2 } from "lucide-react"
+import { AlertCircle, Check, Copy, Loader2, RefreshCw } from "lucide-react"
 import SlidePanel from "@/components/SlidePanel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -29,14 +29,23 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
   const { toast } = useToast()
   const [config, setConfig] = useState<ConfigData>(defaultConfig)
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState("")
+  const [reloadTick, setReloadTick] = useState(0)
   const [saving, setSaving] = useState(false)
   const [apiPathCopied, setAPIPathCopied] = useState(false)
   const [embeddedShareToken, setEmbeddedShareToken] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setLoaded(false)
+      setLoadError("")
+      return
+    }
     let active = true
     setLoading(true)
+    setLoaded(false)
+    setLoadError("")
     apiFetch("/api/config")
       .then(async r => {
         const data = await r.json().catch(() => ({}))
@@ -44,10 +53,15 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
         return mergeDefaults(data.data)
       })
       .then(merged => {
-        if (active) setConfig(merged)
+        if (!active) return
+        setConfig(merged)
+        setLoaded(true)
       })
       .catch(err => {
-        if (active) toast({ text: getErrorMessage(err, "加载管线规则失败"), variant: "error" })
+        if (!active) return
+        const msg = getErrorMessage(err, "加载管线规则失败")
+        setLoadError(msg)
+        toast({ text: msg, variant: "error" })
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -58,7 +72,7 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
       })
     }
     return () => { active = false }
-  }, [open, toast])
+  }, [open, reloadTick, toast])
 
   const updateConfig = (path: string[], value: ConfigValue) => {
     setConfig(prev => updateConfigByPath(prev, path, value))
@@ -74,6 +88,7 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
   }
 
   const handleSave = async () => {
+    if (!loaded) return
     setSaving(true)
     try {
       const res = await apiFetch("/api/config", {
@@ -124,6 +139,25 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
         <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           加载中...
+        </div>
+      ) : loadError || !loaded ? (
+        <div className="space-y-4 py-6">
+          <div className="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 p-3.5 text-xs text-destructive">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-medium">加载配置失败，已禁止编辑与保存以防覆盖服务器配置</div>
+              <div className="break-words opacity-90">{loadError || "未能获取当前配置"}</div>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+              关闭
+            </Button>
+            <Button type="button" size="sm" onClick={() => setReloadTick(t => t + 1)}>
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              重试
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="space-y-5">
@@ -237,7 +271,7 @@ export default function PipelineDefaultsDrawer({ open, onClose, onSaved }: Pipel
             <Button type="button" variant="outline" size="sm" onClick={onClose}>
               取消
             </Button>
-            <Button type="button" size="sm" onClick={handleSave} disabled={saving}>
+            <Button type="button" size="sm" onClick={handleSave} disabled={saving || !loaded}>
               {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
               保存规则
             </Button>

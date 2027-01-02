@@ -14,8 +14,11 @@
       "type": "array"
     },
     "apiVersion": {
-      "const": 2,
-      "description": "Integer protocol version 2.",
+      "description": "Integer protocol version (2 for bidirectional stdio JSON-RPC, 3 for uds-http).",
+      "enum": [
+        2,
+        3
+      ],
       "type": "integer"
     },
     "capabilities": {
@@ -36,9 +39,26 @@
         "SCRAPER",
         "NETWORK",
         "NOTIFICATION",
-        "MIGRATION"
+        "MIGRATION",
+        "STORAGE",
+        "SOURCE",
+        "DOWNLOADER"
       ],
       "type": "string"
+    },
+    "compatibleEditions": {
+      "default": [],
+      "description": "Optional Lux editions this plugin is compatible with. Omitted or empty means universal compatibility.",
+      "items": {
+        "enum": [
+          "lux",
+          "lux-hexgate"
+        ],
+        "type": "string"
+      },
+      "maxItems": 8,
+      "type": "array",
+      "uniqueItems": true
     },
     "configFields": {
       "default": [],
@@ -113,13 +133,12 @@
           "type": {
             "enum": [
               "text",
+              "textarea",
               "password",
-              "number",
-              "boolean",
               "select",
-              "multiselect",
-              "image",
-              "textarea"
+              "toggle",
+              "number",
+              "image"
             ],
             "type": "string"
           }
@@ -197,7 +216,10 @@
       "type": "array"
     },
     "formatVersion": {
-      "const": 1,
+      "enum": [
+        1,
+        2
+      ],
       "type": "integer"
     },
     "icon": {
@@ -250,7 +272,9 @@
               "users.read",
               "users.lifecycle",
               "notifications.send",
-              "runtime.public_url"
+              "runtime.public_url",
+              "organizer.naming.read",
+              "p115.proxy"
             ],
             "type": "string"
           },
@@ -346,6 +370,18 @@
             "builtin"
           ],
           "type": "string"
+        },
+        "transport": {
+          "description": "Wire transport protocol for process plugins ('stdio-jsonrpc' or 'uds-http').",
+          "enum": [
+            "stdio-jsonrpc",
+            "uds-http",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -501,7 +537,10 @@
         "data_migration",
         "danmaku",
         "subtitle",
-        "login_background"
+        "login_background",
+        "vfs_storage",
+        "vfs_source",
+        "vfs_downloader"
       ],
       "type": "string"
     },

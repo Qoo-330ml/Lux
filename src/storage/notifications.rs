@@ -183,6 +183,11 @@ impl NotificationsRepo<'_> {
         .map_err(self.db.sqlx_err())
     }
 
+    /// Partially updates a notification destination.
+    ///
+    /// `None` fields leave the existing column unchanged via `COALESCE(?, col)`, while
+    /// `url: Some("")` explicitly clears an optional provider URL back to the empty string
+    /// (`COALESCE('', url)` evaluates to `''` on both SQLite and PostgreSQL).
     pub(crate) async fn update_notification_destination(
         &self,
         id: &str,
@@ -775,6 +780,75 @@ mod tests {
                 .all(|d| !d.contains("SCAN d") && !d.contains("SCAN notification_deliveries")),
             "status+destination count must not scan notification_deliveries: {count_by_both_plan:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_notification_destination_clears_url_with_empty_string_and_keeps_on_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp_dir, database) = test_database().await?;
+        let repo = database.notifications();
+
+        repo.create_notification_destination(NewNotificationDestination {
+            id: "dest-clear",
+            name: "Provider Hook",
+            url: "http://192.168.10.50:5401/notify",
+            enabled: true,
+            allow_private_network: true,
+            event_types_json: "[\"SCAN_COMPLETED\"]",
+            payload_format: "LUX",
+            provider_plugin_id: "org.example.notifier",
+            provider_config_json: "{}",
+        })
+        .await?;
+
+        // `url: None` leaves the stored URL untouched.
+        assert!(
+            repo.update_notification_destination(
+                "dest-clear",
+                UpdateNotificationDestination {
+                    name: Some("Renamed"),
+                    url: None,
+                    enabled: None,
+                    allow_private_network: None,
+                    event_types_json: None,
+                    payload_format: None,
+                    provider_plugin_id: None,
+                    provider_config_json: None,
+                },
+            )
+            .await?
+        );
+        let preserved = repo
+            .find_notification_destination("dest-clear")
+            .await?
+            .expect("destination must exist");
+        assert_eq!(preserved.name, "Renamed");
+        assert_eq!(preserved.url, "http://192.168.10.50:5401/notify");
+
+        // `url: Some("")` explicitly clears the stored URL.
+        assert!(
+            repo.update_notification_destination(
+                "dest-clear",
+                UpdateNotificationDestination {
+                    name: None,
+                    url: Some(""),
+                    enabled: None,
+                    allow_private_network: Some(false),
+                    event_types_json: None,
+                    payload_format: None,
+                    provider_plugin_id: None,
+                    provider_config_json: None,
+                },
+            )
+            .await?
+        );
+        let cleared = repo
+            .find_notification_destination("dest-clear")
+            .await?
+            .expect("destination must exist");
+        assert_eq!(cleared.url, "");
+        assert!(!cleared.allow_private_network);
         Ok(())
     }
 }

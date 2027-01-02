@@ -9,7 +9,7 @@ use hexgate_organizer::is_video_file;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::identity::{parse_candidate, CandidateIdentityInput};
+use crate::identity::{CandidateIdentityInput, parse_candidate};
 
 /// One concrete offline submission unit produced by splitting a single-line or multi-line
 /// cloud offline candidate payload and matching lines against pending wanted episodes.
@@ -62,7 +62,11 @@ pub fn extract_ed2k_info_hash(raw_url: &str) -> Option<String> {
     if trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
     }
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("ed2k://") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"ed2k://"))
+    {
         return None;
     }
     let parts: Vec<&str> = trimmed.split('|').collect();
@@ -142,11 +146,7 @@ fn batch_from_rows(
     mut matched: Vec<SubscriptionWantedItemRow>,
 ) -> OfflineSubmissionBatch {
     sort_wanted_rows(&mut matched);
-    let wanted_ids = matched
-        .iter()
-        .filter(|w| w.id > 0)
-        .map(|w| w.id)
-        .collect();
+    let wanted_ids = matched.iter().filter(|w| w.id > 0).map(|w| w.id).collect();
     let units = matched
         .iter()
         .map(|w| (w.season_number, w.episode_number))
@@ -232,7 +232,11 @@ pub fn build_cloud_offline_batches(
             if is_ed2k && (name.is_empty() || !is_video_file(&name)) {
                 continue;
             }
-            if !is_ed2k && !name.is_empty() && has_non_empty_extension(&name) && !is_video_file(&name) {
+            if !is_ed2k
+                && !name.is_empty()
+                && has_non_empty_extension(&name)
+                && !is_video_file(&name)
+            {
                 continue;
             }
             if best_idx.is_none() || size > best_size {
@@ -247,7 +251,12 @@ pub fn build_cloud_offline_batches(
         let best_line = lines[idx].clone();
         let best_fp = offline_line_fingerprint(base_fp, &best_line);
         return (
-            vec![batch_from_rows(best_line, best_name, best_fp, units.to_vec())],
+            vec![batch_from_rows(
+                best_line,
+                best_name,
+                best_fp,
+                units.to_vec(),
+            )],
             true,
             lines.len().saturating_sub(1),
         );
@@ -296,11 +305,7 @@ pub fn build_cloud_offline_batches(
             ..Default::default()
         });
         let sn = if !parsed.season_explicit && parsed.season <= 0 {
-            if single_season > 0 {
-                single_season
-            } else {
-                1
-            }
+            if single_season > 0 { single_season } else { 1 }
         } else {
             i64::from(parsed.season)
         };
@@ -428,9 +433,11 @@ ed2k://|file|紫色大丽花 (2026).-.S01E06.-.4K.WEB-DL.HEVC.AAC2.0.HDR10.10BIT
             extract_ed2k_info_hash(&batches[0].url).as_deref(),
             Some("37a4d75b13f5c700682153e133742381")
         );
-        assert!(batches[0]
-            .fingerprint
-            .starts_with("7be144757df8981dc3df85ca4c7f6f9f#line:"));
+        assert!(
+            batches[0]
+                .fingerprint
+                .starts_with("7be144757df8981dc3df85ca4c7f6f9f#line:")
+        );
     }
 
     #[test]
@@ -463,7 +470,8 @@ ed2k://|file|紫色大丽花 (2026).-.S01E06.-.4K.WEB-DL.HEVC.AAC2.0.HDR10.10BIT
         assert!(batches.is_empty());
         assert_eq!(skipped, 1);
 
-        let sub_only = "ed2k://|file|紫色大丽花.S01E06.chs.srt|12345|37A4D75B13F5C700682153E133742381|/";
+        let sub_only =
+            "ed2k://|file|紫色大丽花.S01E06.chs.srt|12345|37A4D75B13F5C700682153E133742381|/";
         let (batches2, _, skipped2) =
             build_cloud_offline_batches("tv", "fp2", sub_only, &units, &HashSet::new());
         assert!(batches2.is_empty());
@@ -484,5 +492,20 @@ ed2k://|file|Dune.2021.chs.srt|90000|33333333333333333333333333333333|/";
         assert_eq!(batches.len(), 1);
         assert!(batches[0].url.contains("2160p"));
         assert!(batches[0].fingerprint.starts_with("mfp#line:"));
+    }
+
+    #[test]
+    fn m25_extract_ed2k_info_hash_is_utf8_safe_on_non_ascii() {
+        assert_eq!(extract_ed2k_info_hash("中文离线链接测试"), None);
+        assert_eq!(
+            extract_ed2k_info_hash(
+                "e中文://|file|movie.mkv|100|0123456789abcdef0123456789abcdef|/"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_ed2k_info_hash("ED2K://|file|电影.mkv|100|0123456789ABCDEF0123456789ABCDEF|/"),
+            Some("0123456789abcdef0123456789abcdef".into())
+        );
     }
 }
