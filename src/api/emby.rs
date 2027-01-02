@@ -68,7 +68,12 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route("/Branding/Css", get(emby_branding_css))
         .route("/Branding/Css.css", get(emby_branding_css))
         .route("/Users/Public", get(emby_public_users))
-        .route("/Auth/Keys", get(emby_auth_keys))
+        .route(
+            "/Auth/Keys",
+            get(emby_auth_keys)
+                .post(emby_create_auth_key)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/Users/AuthenticateByName", post(emby_authenticate))
         .route(
             "/Users/{user_id}/Authenticate",
@@ -78,6 +83,15 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
     let (routes, path_templates) = EmbyRouteBuilder::new()
         .route("/System/Info", get(emby_system_info))
         .route("/System/Endpoint", get(emby_system_endpoint))
+        .route("/System/Logs", get(emby_system_logs))
+        .route("/System/Logs/{name}", get(emby_system_log_file))
+        .route("/System/Logs/{name}/Lines", get(emby_system_log_lines))
+        .route(
+            "/System/ActivityLog/Entries",
+            get(emby_activity_log_entries),
+        )
+        .route("/Auth/Keys/{key}", delete(emby_delete_auth_key))
+        .route("/Auth/Keys/{key}/Delete", post(emby_delete_auth_key))
         .route(
             "/Playback/BitrateTest",
             get(emby_bitrate_test).head(emby_bitrate_test),
@@ -108,7 +122,7 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route("/Collections", post(emby_create_collection))
         .route(
             "/Collections/{collection_id}/Items",
-            post(emby_add_collection_items),
+            post(emby_add_collection_items).delete(emby_remove_collection_items),
         )
         .route(
             "/Collections/{collection_id}/Items/Delete",
@@ -147,16 +161,21 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
             post(emby_media_updated).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/ScheduledTasks", get(emby_scheduled_tasks))
+        .route("/ScheduledTasks/{task_id}", get(emby_scheduled_task))
         .route(
             "/ScheduledTasks/Running/{task_id}",
-            post(emby_run_scheduled_task),
+            post(emby_run_scheduled_task).delete(emby_stop_scheduled_task),
         )
         .route("/Persons", get(emby_persons))
         .route("/Genres", get(emby_genres))
+        .route("/Genres/{name}", get(emby_genre_detail))
         .route("/Studios", get(emby_studios))
+        .route("/Studios/{name}", get(emby_studio_detail))
         .route("/Years", get(emby_years))
+        .route("/Years/{year}", get(emby_year_detail))
         .route("/OfficialRatings", get(emby_official_ratings))
         .route("/Tags", get(emby_tags))
+        .route("/Tags/{name}", get(emby_tag_detail))
         .route("/Persons/{person_id}", get(emby_person))
         .route(
             "/Users/{user_id}",
@@ -258,6 +277,10 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route("/Items/{item_id}/ThemeVideos", get(emby_item_theme_videos))
         .route("/Items/{item_id}/Images", get(emby_list_item_images))
         .route(
+            "/Items/{item_id}/ExternalIdInfos",
+            get(emby_item_external_id_infos),
+        )
+        .route(
             "/Items/RemoteSearch/{search_type}",
             post(emby_remote_search).layer(DefaultBodyLimit::max(EMBY_REMOTE_SEARCH_BODY_BYTES)),
         )
@@ -315,6 +338,18 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route(
             "/Videos/ActiveEncodings/Delete",
             post(emby_delete_active_encodings),
+        )
+        .route(
+            "/Videos/MergeVersions",
+            post(emby_merge_versions).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/Videos/{item_id}/AlternateSources",
+            delete(emby_split_alternate_sources),
+        )
+        .route(
+            "/Videos/{item_id}/AlternateSources/Delete",
+            post(emby_split_alternate_sources),
         )
         .route(
             "/Videos/{item_id}/AdditionalParts",

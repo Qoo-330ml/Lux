@@ -42,6 +42,8 @@ pub(crate) use outbox_signals::OutboxSignals;
 mod auth_sessions;
 #[path = "catalog/mod.rs"]
 mod catalog;
+#[path = "catalog_extra_filters.rs"]
+mod catalog_extra_filters;
 #[path = "chapters.rs"]
 mod chapters;
 #[path = "danmaku.rs"]
@@ -50,6 +52,7 @@ mod danmaku;
 mod database_cleanup;
 #[path = "database_diagnostics.rs"]
 mod database_diagnostics;
+pub(crate) use catalog_extra_filters::CatalogExtraFilter;
 #[path = "discover.rs"]
 mod discover;
 #[path = "global_collections.rs"]

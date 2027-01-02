@@ -319,6 +319,40 @@ impl AdminApiKeyService {
         Ok(true)
     }
 
+    /// Deletes an `Admin`-scoped API token matched either by constant-time secret comparison or by
+    /// its token ID, returning the deleted token's ID if found.
+    pub async fn delete_admin_token_by_secret_or_id(
+        &self,
+        key_or_id: &str,
+    ) -> Result<Option<String>, AdminApiKeyError> {
+        let candidate = key_or_id.trim();
+        if candidate.is_empty() {
+            return Ok(None);
+        }
+        let candidate_digest = key_digest(candidate);
+        let _guard = self.write_lock.lock().await;
+        let mut store = self.load_store_with_legacy_admin().await?;
+        let Some(index) = store.file.tokens.iter().position(|item| {
+            item.scopes.contains(&ApiTokenScope::Admin)
+                && (hash_matches(&item.token, &candidate_digest) || item.id == candidate)
+        }) else {
+            return Ok(None);
+        };
+        let removed = store.file.tokens.remove(index);
+        let legacy_file_key = read_key(&self.key_path()).await?;
+        let should_remove_legacy_file = removed.legacy_role.as_deref() == Some(LEGACY_ROLE_ADMIN)
+            || legacy_file_key
+                .as_deref()
+                .is_some_and(|existing| hash_matches(existing, &key_digest(&removed.token)));
+
+        write_token_store(&self.tokens_path(), &store.file).await?;
+        if should_remove_legacy_file {
+            write_key(&self.key_path(), None).await?;
+        }
+        self.invalidate_cache();
+        Ok(Some(removed.id))
+    }
+
     /// Returns the first token plaintext granting `scope`, used by embedded Hexgate UIs
     /// (WeCom callback / share-transfer drawer) to build copyable URLs.
     pub async fn first_token_for_scope(

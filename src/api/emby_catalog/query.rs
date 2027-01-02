@@ -81,8 +81,32 @@ pub(in super::super) struct EmbyItemsQuery {
     /// Emby separates several values with `|`; an item matches when it has any of them.
     #[serde(rename = "Genres", alias = "genres", default)]
     pub(in super::super) genres: Option<String>,
+    #[serde(rename = "GenreIds", alias = "genreIds", default)]
+    pub(in super::super) genre_ids: Option<String>,
     #[serde(rename = "Studios", alias = "studios", default)]
     pub(in super::super) studios: Option<String>,
+    #[serde(rename = "StudioIds", alias = "studioIds", default)]
+    pub(in super::super) studio_ids: Option<String>,
+    #[serde(rename = "Tags", alias = "tags", default)]
+    pub(in super::super) tags: Option<String>,
+    #[serde(rename = "TagIds", alias = "tagIds", default)]
+    pub(in super::super) tag_ids: Option<String>,
+    #[serde(rename = "OfficialRatings", alias = "officialRatings", default)]
+    pub(in super::super) official_ratings: Option<String>,
+    #[serde(rename = "PersonIds", alias = "personIds", default)]
+    pub(in super::super) person_ids: Option<String>,
+    #[serde(rename = "Person", alias = "person", default)]
+    pub(in super::super) person: Option<String>,
+    #[serde(rename = "NameStartsWith", alias = "nameStartsWith", default)]
+    pub(in super::super) name_starts_with: Option<String>,
+    #[serde(
+        rename = "NameStartsWithOrGreater",
+        alias = "nameStartsWithOrGreater",
+        default
+    )]
+    pub(in super::super) name_starts_with_or_greater: Option<String>,
+    #[serde(rename = "NameLessThan", alias = "nameLessThan", default)]
+    pub(in super::super) name_less_than: Option<String>,
     #[serde(rename = "SortBy", alias = "sortBy", default)]
     pub(in super::super) sort_by: Option<String>,
     #[serde(rename = "SortOrder", alias = "sortOrder", default)]
@@ -651,6 +675,13 @@ pub(in super::super) fn catalog_filter_from_values(
         years,
         genre_keys: Vec::new(),
         studio_keys: Vec::new(),
+        tag_keys: Vec::new(),
+        official_ratings: Vec::new(),
+        person_ids: Vec::new(),
+        person_names: Vec::new(),
+        name_starts_with: None,
+        name_starts_with_or_greater: None,
+        name_less_than: None,
         is_played,
         is_favorite,
         is_resumable: false,
@@ -694,6 +725,49 @@ fn emby_facet_keys(value: Option<&str>) -> Vec<String> {
         }
     }
     keys
+}
+
+/// Splits a `|`- or `,`-separated Emby filter into distinct trimmed tokens up to `max_count`.
+fn emby_delimited_tokens(value: Option<&str>, max_count: usize) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for token in value
+        .unwrap_or_default()
+        .split(['|', ','])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .take(max_count)
+    {
+        let owned = token.to_owned();
+        if !tokens.contains(&owned) {
+            tokens.push(owned);
+        }
+    }
+    tokens
+}
+
+fn merge_decoded_facet_ids(target: &mut Vec<String>, raw_ids: Option<&str>, kind: MediaFacetKind) {
+    let raw_tokens = emby_delimited_tokens(raw_ids, 32);
+    if raw_tokens.is_empty() {
+        return;
+    }
+    let mut decoded_any = false;
+    for token in raw_tokens {
+        let decoded = decode_emby_facet_id(Some(kind), &token).or_else(|| {
+            // `GET /Tags` exposes the plain tag name as `Id`, so accept plain names for `TagIds`.
+            (kind == MediaFacetKind::Tag)
+                .then(|| token.trim().to_lowercase())
+                .filter(|value| !value.is_empty())
+        });
+        if let Some(key) = decoded {
+            decoded_any = true;
+            if target.len() < 32 && !target.contains(&key) {
+                target.push(key);
+            }
+        }
+    }
+    if !decoded_any && target.is_empty() {
+        target.push("__NO_MATCH__".to_owned());
+    }
 }
 
 /// The Emby `Filters` values Lux understands.
@@ -743,7 +817,53 @@ pub(in super::super) fn catalog_filter_from_emby(query: &EmbyItemsQuery) -> Cata
     );
     filter.min_date_last_saved = query.min_date_last_saved;
     filter.genre_keys = emby_facet_keys(query.genres.as_deref());
+    merge_decoded_facet_ids(
+        &mut filter.genre_keys,
+        query.genre_ids.as_deref(),
+        MediaFacetKind::Genre,
+    );
     filter.studio_keys = emby_facet_keys(query.studios.as_deref());
+    merge_decoded_facet_ids(
+        &mut filter.studio_keys,
+        query.studio_ids.as_deref(),
+        MediaFacetKind::Studio,
+    );
+    filter.tag_keys = emby_facet_keys(query.tags.as_deref());
+    merge_decoded_facet_ids(
+        &mut filter.tag_keys,
+        query.tag_ids.as_deref(),
+        MediaFacetKind::Tag,
+    );
+    filter.official_ratings = emby_facet_keys(query.official_ratings.as_deref())
+        .into_iter()
+        .map(|rating| rating.to_uppercase())
+        .collect();
+    filter.person_ids = emby_delimited_tokens(query.person_ids.as_deref(), 16)
+        .into_iter()
+        .map(|id| emby_internal_id(&id))
+        .collect();
+    filter.person_names = emby_delimited_tokens(query.person.as_deref(), 16)
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    filter.name_starts_with = query
+        .name_starts_with
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    filter.name_starts_with_or_greater = query
+        .name_starts_with_or_greater
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    filter.name_less_than = query
+        .name_less_than
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let requested_filters = emby_item_filters(query.filters.as_deref());
     if requested_filters.is_played.is_some() {
         filter.is_played = requested_filters.is_played;

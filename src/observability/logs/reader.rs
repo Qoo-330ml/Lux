@@ -1012,3 +1012,250 @@ pub(super) fn read_activity_events_from_sources(
 pub(super) fn sort_audit_events(events: &mut [AuditLogEvent]) {
     sort_by_rank(events);
 }
+
+pub(super) fn read_audit_events_filtered_from_sources(
+    sources: Vec<OpenedLogSource>,
+    offset: i64,
+    limit: i64,
+    min_created_at: Option<i64>,
+    has_user_id: Option<bool>,
+) -> io::Result<(i64, Vec<AuditLogEvent>)> {
+    let Some((offset, limit)) = bounded_page_window(offset, limit) else {
+        return Ok((0, Vec::new()));
+    };
+    let mut collector = PageCollector::new(offset, limit);
+    scan_opened_log_records(sources, MAX_RETAINED_SCAN_BYTES, |item| {
+        if let ScanItem::Line(line) = item
+            && contains_bytes(line, b"admin_audit_event")
+            && let Some(event) = parse_audit_event(line, None)
+        {
+            if let Some(min_ts) = min_created_at
+                && event.created_at < min_ts
+            {
+                return Ok(ScanControl::Continue);
+            }
+            if let Some(want_user) = has_user_id {
+                let present = event
+                    .actor_user_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
+                if present != want_user {
+                    return Ok(ScanControl::Continue);
+                }
+            }
+            collector.push(event);
+        }
+        Ok(ScanControl::Continue)
+    })?;
+    let total = i64::try_from(collector.distinct_total()).unwrap_or(i64::MAX);
+    Ok((total, collector.into_page()))
+}
+
+fn format_system_time_rfc3339(time: io::Result<std::time::SystemTime>) -> String {
+    let fallback = OffsetDateTime::UNIX_EPOCH;
+    let dt = time.map(OffsetDateTime::from).unwrap_or(fallback);
+    let truncated = dt.replace_nanosecond(0).unwrap_or(dt);
+    truncated
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
+}
+
+fn flush_active_log_file(manager: &SharedLogManager) -> io::Result<()> {
+    let mut guard = manager
+        .lock()
+        .map_err(|_| io::Error::other("日志 writer 状态不可用"))?;
+    if let Some(active) = guard
+        .as_mut()
+        .and_then(|instance| instance.active_file.as_mut())
+    {
+        active.flush()?;
+    }
+    Ok(())
+}
+
+fn collect_daily_log_paths(log_dir: &Path) -> io::Result<Vec<(Date, String, PathBuf)>> {
+    let mut files = Vec::new();
+    if let Some(entries) = read_directory(log_dir)? {
+        for entry in entries {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(date) = parse_daily_log_name(name) else {
+                continue;
+            };
+            files.push((date, name.to_owned(), path));
+        }
+    }
+    files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    Ok(files)
+}
+
+pub(super) fn list_daily_log_files_blocking(
+    manager: &SharedLogManager,
+    log_dir: &Path,
+) -> io::Result<Vec<LogFileSummary>> {
+    flush_active_log_file(manager)?;
+    let files = collect_daily_log_paths(log_dir)?;
+    let mut summaries = Vec::with_capacity(files.len());
+    for (_date, name, path) in files {
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let date_modified = format_system_time_rfc3339(metadata.modified());
+        let date_created =
+            format_system_time_rfc3339(metadata.created().or_else(|_| metadata.modified()));
+        summaries.push(LogFileSummary {
+            name,
+            date_created,
+            date_modified,
+            size: metadata.len(),
+        });
+    }
+    Ok(summaries)
+}
+
+fn open_daily_log_snapshot(
+    manager: &SharedLogManager,
+    log_dir: &Path,
+    name: &str,
+) -> io::Result<Option<(fs::File, u64)>> {
+    if !is_valid_daily_log_query_name(name) {
+        return Ok(None);
+    }
+    let mut guard = manager
+        .lock()
+        .map_err(|_| io::Error::other("日志 writer 状态不可用"))?;
+    if let Some(active) = guard
+        .as_mut()
+        .and_then(|instance| instance.active_file.as_mut())
+    {
+        active.flush()?;
+    }
+    let target_path = if name.eq_ignore_ascii_case(EMBY_VIRTUAL_SERVER_LOG_NAME) {
+        let files = collect_daily_log_paths(log_dir)?;
+        files.into_iter().next().map(|(_, _, path)| path)
+    } else {
+        let candidate = log_dir.join(name);
+        if candidate.is_file() {
+            Some(candidate)
+        } else {
+            None
+        }
+    };
+    let Some(path) = target_path else {
+        return Ok(None);
+    };
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let len = file.metadata()?.len();
+    drop(guard);
+    Ok(Some((file, len)))
+}
+
+fn redact_single_log_line(raw: &[u8]) -> String {
+    let trimmed = raw
+        .strip_suffix(b"\n")
+        .unwrap_or(raw)
+        .strip_suffix(b"\r")
+        .unwrap_or_else(|| raw.strip_suffix(b"\n").unwrap_or(raw));
+    if let Ok(value) = serde_json::from_slice::<Value>(trimmed)
+        && let Ok(encoded) = serde_json::to_string(&redact_sensitive_log_values(value))
+    {
+        return encoded;
+    }
+    let text = String::from_utf8_lossy(trimmed);
+    let lowered = text.to_ascii_lowercase();
+    if SENSITIVE_VALUE_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+        || SENSITIVE_URL_MARKERS
+            .iter()
+            .any(|marker| lowered.contains(marker))
+    {
+        return REDACTED_PLACEHOLDER.to_owned();
+    }
+    text.into_owned()
+}
+
+pub(super) fn read_daily_log_text_blocking(
+    manager: &SharedLogManager,
+    log_dir: &Path,
+    name: &str,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let Some((mut file, snapshot_len)) = open_daily_log_snapshot(manager, log_dir, name)? else {
+        return Ok(None);
+    };
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let skipped_head = snapshot_len > max_bytes_u64;
+    let start_offset = snapshot_len.saturating_sub(max_bytes_u64);
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
+    let to_read = snapshot_len.saturating_sub(start_offset);
+    let mut reader = io::BufReader::new(file.take(to_read));
+    let mut line_buf = Vec::new();
+    let mut output = String::new();
+    let mut first_line = true;
+    loop {
+        line_buf.clear();
+        let read_len = io::BufRead::read_until(&mut reader, b'\n', &mut line_buf)?;
+        if read_len == 0 {
+            break;
+        }
+        if first_line && skipped_head {
+            first_line = false;
+            continue;
+        }
+        first_line = false;
+        let redacted = redact_single_log_line(&line_buf);
+        if output
+            .len()
+            .saturating_add(redacted.len())
+            .saturating_add(1)
+            > max_bytes
+        {
+            break;
+        }
+        output.push_str(&redacted);
+        output.push('\n');
+    }
+    Ok(Some(output))
+}
+
+pub(super) fn read_daily_log_lines_blocking(
+    manager: &SharedLogManager,
+    log_dir: &Path,
+    name: &str,
+    offset: usize,
+    limit: usize,
+) -> io::Result<Option<(usize, Vec<String>)>> {
+    let Some((file, snapshot_len)) = open_daily_log_snapshot(manager, log_dir, name)? else {
+        return Ok(None);
+    };
+    let bounded_len = snapshot_len.min(MAX_DAILY_LOG_BYTES);
+    let mut reader = io::BufReader::new(file.take(bounded_len));
+    let mut line_buf = Vec::new();
+    let mut total = 0_usize;
+    let end = offset.saturating_add(limit);
+    let mut lines = Vec::with_capacity(limit.min(256));
+    loop {
+        line_buf.clear();
+        let read_len = io::BufRead::read_until(&mut reader, b'\n', &mut line_buf)?;
+        if read_len == 0 {
+            break;
+        }
+        if total >= offset && total < end {
+            lines.push(redact_single_log_line(&line_buf));
+        }
+        total = total.saturating_add(1);
+    }
+    Ok(Some((total, lines)))
+}

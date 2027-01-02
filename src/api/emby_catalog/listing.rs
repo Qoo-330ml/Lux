@@ -270,22 +270,11 @@ pub(in super::super) async fn emby_group_latest_page(
         let series_count = series_ids.len() as i64;
         let filter = CatalogFilter {
             item_types: vec!["SERIES".to_owned()],
-            excluded_item_types: Vec::new(),
             item_ids: Some(series_ids),
-            person_id: None,
-            media_source_ids: None,
-            provider_id_equals: None,
-            years: Vec::new(),
-            genre_keys: Vec::new(),
-            studio_keys: Vec::new(),
-            is_played: None,
-            is_favorite: None,
-            is_resumable: false,
-            min_date_last_saved: None,
-            metadata_pending: false,
             sort_by: CatalogSort::Name,
             descending: false,
             include_total: true,
+            ..CatalogFilter::default()
         };
         let series_page = catalog
             .list_all_items_filtered(principal, &filter, 0, series_count)

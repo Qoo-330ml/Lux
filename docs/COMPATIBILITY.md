@@ -1,5 +1,24 @@
 # Lux 客户端兼容性矩阵
 
+## Emby P2 兼容接口批次（筛选闭环、多版本管理、外链/分类详情、系统日志、任务控制与 API 密钥）
+
+分级：**服务端合同由本地 `arm64` 端到端集成测试固定；未在真机第三方客户端上复测**。本批次零新表、零迁移、零新增后端分支，复用现有 `CatalogService`、`ItemMergeService`、`CollectionService`、`LogStore`、`ScanJobService` 与 `AdminApiKeyService`。
+
+- **Slice 1（`/Items` 与 `/Users/{Id}/Items` 筛选闭环）**：补齐 `Tags` / `TagIds`、`OfficialRatings`、`GenreIds` / `StudioIds`、`PersonIds` / `Person`、`NameStartsWith`（含 `#` 非 A–Z 字母桶）/ `NameStartsWithOrGreater` / `NameLessThan`（同时支持 PascalCase 与 camelCase 别名）。全无效 `GenreIds`/`StudioIds` 返回空集合而非静默跳过过滤；完整复用库 ACL、内容分级限制与分页缓存键。
+- **Slice 2（合集删除与多版本合并/拆分）**：
+  - `DELETE /Collections/{Id}/Items` 复用既有 `emby_remove_collection_items` 语义（管理员 `204`，非管理员 `403`）。
+  - `POST /Videos/MergeVersions`（`Ids` 查询参数或 JSON 体，2–32 个 ID）与 `DELETE /Videos/{Id}/AlternateSources`（含 `POST .../AlternateSources/Delete` 别名）均为管理员接口，经 `ItemMergeService` 执行并写审计日志；ADR-058 `VirtualItemId` 拒绝返回 `422`。
+- **Slice 3（外部链接与单分类详情）**：
+  - `GET /Items/{Id}/ExternalIdInfos` 按条目可见性与类型（电影 / 剧集 / 虚拟条目）返回 IMDb / TheMovieDb / TheTVDB 外部链接模板；不可见条目返回 `404`。
+  - `GET /Genres/{Name}`、`GET /Studios/{Name}`、`GET /Tags/{Name}`、`GET /Years/{Year}` 在当前用户库 ACL 与内容限制范围内返回分类详情与 `ChildCount`（可见数为 0 时返回 `404`）。
+- **Slice 4（系统日志与活动日志）**：
+  - `GET /System/Logs`、`GET /System/Logs/{Name}`、`GET /System/Logs/{Name}/Lines`（管理员只读，`Cache-Control: no-store`）：提供 `embyserver.txt` 虚拟别名指向最新按日日志，严格校验文件名白名单拒绝路径穿越（`400`），所有读取在 `spawn_blocking` 中执行并逐行脱敏敏感字段与 URL（文本上限 2 MiB，`/Lines` 单页上限 1000 行）。
+  - `GET /System/ActivityLog/Entries`（管理员只读）：基于 `LogStore` 审计事件提供 `StartIndex`/`Limit`（上限 200）、`MinDate`（RFC3339）与 `HasUserId` 过滤。
+- **Slice 5（定时任务控制与 API 密钥管理）**：
+  - `GET /ScheduledTasks/{Id}` 与 `DELETE /ScheduledTasks/Running/{Id}`（管理员接口，未知任务 `404`，空闲停止幂等 `204`，运行中则取消活跃扫描任务）。
+  - `GET /Auth/Keys` 对普通用户与 playback-only token 保持向后兼容的空列表 `{"Items":[],"TotalRecordCount":0}`；管理员则列出 `Admin` 作用域密钥，并支持 `POST /Auth/Keys`（`App` 参数）与 `DELETE /Auth/Keys/{Key}`（含 `POST .../Delete` 别名，常量时间匹配，审计日志不记录明文密钥）。
+- 自动化：`cargo test --locked --test emby emby_p2_compat::`（5 例覆盖全部 5 个切片）。
+
 ## LUX-916/LUX-917 Emby 管理员端点（2026-11-18）
 
 分级：**请求形态来自静态反编译 + 服务端合同由自动化测试固定；未在 Yamby/Hills 真机复测**。请求形态来自

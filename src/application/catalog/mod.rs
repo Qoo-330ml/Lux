@@ -23,11 +23,12 @@ use crate::{
         daily_recommendation_items_with_cooldown, recommendation_library_scope_key,
     },
     storage::{
-        CatalogFilterQuery, CatalogSearchQuery, CatalogSort as StorageCatalogSort, Database,
-        GLOBAL_COLLECTION_LIBRARY_ID, MediaFacetKind, RecentByLibraryReadModelQuery,
-        RecentReadModelQuery, ResumeItemsQuery, ResumePointerQuery, ResumeThresholds, StorageError,
-        StoredCatalogDetail, StoredCatalogRow, StoredMediaCertification, StoredMediaChapter,
-        StoredMediaFacet, UserContentRestrictions, WatchHistoryQuery,
+        CatalogExtraFilter, CatalogFilterQuery, CatalogSearchQuery,
+        CatalogSort as StorageCatalogSort, Database, GLOBAL_COLLECTION_LIBRARY_ID, MediaFacetKind,
+        RecentByLibraryReadModelQuery, RecentReadModelQuery, ResumeItemsQuery, ResumePointerQuery,
+        ResumeThresholds, StorageError, StoredCatalogDetail, StoredCatalogRow,
+        StoredMediaCertification, StoredMediaChapter, StoredMediaFacet, UserContentRestrictions,
+        WatchHistoryQuery,
     },
 };
 
@@ -43,6 +44,21 @@ pub struct CatalogFilter {
     /// Lower-cased genre keys (any-of), matched against `media_item_facets`.
     pub genre_keys: Vec<String>,
     pub studio_keys: Vec<String>,
+    /// Lower-cased tag keys (any-of), matched against `media_item_facets` (`kind = 'TAG'`).
+    pub tag_keys: Vec<String>,
+    /// Upper-cased normalized certification codes (any-of), matched against
+    /// `media_content_restriction_index.certification_code`.
+    pub official_ratings: Vec<String>,
+    /// Emby `PersonIds` (any-of), resolved across compact and legacy person credit tables.
+    pub person_ids: Vec<String>,
+    /// Lower-cased Emby `Person` names (any-of).
+    pub person_names: Vec<String>,
+    /// Emby `NameStartsWith` prefix (`#` matches non-ASCII A–Z initials).
+    pub name_starts_with: Option<String>,
+    /// Emby `NameStartsWithOrGreater` inclusive lower bound on normalized sort title.
+    pub name_starts_with_or_greater: Option<String>,
+    /// Emby `NameLessThan` exclusive upper bound on normalized sort title.
+    pub name_less_than: Option<String>,
     pub is_played: Option<bool>,
     pub is_favorite: Option<bool>,
     /// Emby `Filters=IsResumable`: keep what the continue-watching list would offer the user.
@@ -66,6 +82,13 @@ impl Default for CatalogFilter {
             years: Vec::new(),
             genre_keys: Vec::new(),
             studio_keys: Vec::new(),
+            tag_keys: Vec::new(),
+            official_ratings: Vec::new(),
+            person_ids: Vec::new(),
+            person_names: Vec::new(),
+            name_starts_with: None,
+            name_starts_with_or_greater: None,
+            name_less_than: None,
             is_played: None,
             is_favorite: None,
             is_resumable: false,

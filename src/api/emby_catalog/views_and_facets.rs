@@ -484,6 +484,50 @@ pub(in super::super) fn emby_facet_id(kind: Option<MediaFacetKind>, name_key: &s
     encode_lower_hex_with_prefix(prefix, name_key.as_bytes())
 }
 
+/// Inverse of [`emby_facet_id`]: decodes `genre-<hex>` / `studio-<hex>` / `tag-<hex>` / `year-<hex>`
+/// back into the lower-cased facet `name_key`.
+pub(in super::super) fn decode_emby_facet_id(
+    expected_kind: Option<MediaFacetKind>,
+    encoded: &str,
+) -> Option<String> {
+    let prefix = match expected_kind {
+        Some(MediaFacetKind::Genre) => "genre",
+        Some(MediaFacetKind::Studio) => "studio",
+        Some(MediaFacetKind::Tag) => "tag",
+        None => "year",
+    };
+    let trimmed = encoded.trim();
+    let after_prefix = trimmed.strip_prefix(prefix).or_else(|| {
+        trimmed
+            .len()
+            .checked_sub(prefix.len())
+            .filter(|_| {
+                trimmed
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            })
+            .and_then(|_| trimmed.get(prefix.len()..))
+    })?;
+    let hex_part = after_prefix.strip_prefix('-')?;
+    if hex_part.is_empty() || !hex_part.len().is_multiple_of(2) {
+        return None;
+    }
+    let (chunks, remainder) = hex_part.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(chunks.len());
+    for &[hi_byte, lo_byte] in chunks {
+        let hi = (hi_byte as char).to_digit(16)?;
+        let lo = (lo_byte as char).to_digit(16)?;
+        bytes.push(((hi << 4) | lo) as u8);
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
 async fn emby_facets(
     headers: HeaderMap,
     query: EmbyFacetsQuery,

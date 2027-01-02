@@ -832,6 +832,45 @@ impl CatalogService {
             offset: request.offset,
             limit: request.limit,
         };
+        let extra = CatalogExtraFilter {
+            tag_keys: &filter.tag_keys,
+            official_ratings: &filter.official_ratings,
+            person_ids: &filter.person_ids,
+            person_names: &filter.person_names,
+            name_starts_with: filter.name_starts_with.as_deref(),
+            name_starts_with_or_greater: filter.name_starts_with_or_greater.as_deref(),
+            name_less_than: filter.name_less_than.as_deref(),
+        };
+        if !extra.is_empty() {
+            let (ids, total) = self
+                .database
+                .list_filtered_item_ids_with_extra(&query, &extra)
+                .await?;
+            let mut by_id = self.find_items(request.principal, &ids).await?;
+            let mut items = ids
+                .into_iter()
+                .filter_map(|id| by_id.remove(&id))
+                .collect::<Vec<_>>();
+            return if filter.include_total {
+                Ok(CatalogPage::new(
+                    items,
+                    total,
+                    request.offset,
+                    request.limit,
+                ))
+            } else {
+                let has_next = items.len() as i64 > request.limit;
+                if has_next {
+                    items.truncate(request.limit as usize);
+                }
+                Ok(CatalogPage::without_total(
+                    items,
+                    request.offset,
+                    request.limit,
+                    has_next,
+                ))
+            };
+        }
         let read_model_sort = self.read_model_sort(&query);
         let read_model_ready =
             self.read_model_mode == ReadModelMode::On && self.read_model_ready().await;
@@ -1302,6 +1341,35 @@ impl CatalogService {
             offset,
             limit,
         };
+        let extra = CatalogExtraFilter {
+            tag_keys: &filter.tag_keys,
+            official_ratings: &filter.official_ratings,
+            person_ids: &filter.person_ids,
+            person_names: &filter.person_names,
+            name_starts_with: filter.name_starts_with.as_deref(),
+            name_starts_with_or_greater: filter.name_starts_with_or_greater.as_deref(),
+            name_less_than: filter.name_less_than.as_deref(),
+        };
+        if !extra.is_empty() {
+            let (ids, total) = self
+                .database
+                .list_filtered_item_ids_with_extra(&query, &extra)
+                .await?;
+            let mut by_id = self.find_items(principal, &ids).await?;
+            let mut items = ids
+                .into_iter()
+                .filter_map(|id| by_id.remove(&id))
+                .collect::<Vec<_>>();
+            return if filter.include_total {
+                Ok(CatalogPage::new(items, total, offset, limit))
+            } else {
+                let has_next = items.len() as i64 > limit;
+                if has_next {
+                    items.truncate(limit as usize);
+                }
+                Ok(CatalogPage::without_total(items, offset, limit, has_next))
+            };
+        }
         let (rows, total) = self.database.list_filtered_catalog_rows(&query).await?;
         let mut items = assemble_items(rows);
         self.populate_item_details_and_episode_counts(&mut items, content_restrictions.as_ref())

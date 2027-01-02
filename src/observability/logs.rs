@@ -12,6 +12,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 pub const LOG_DIRECTORY: &str = "logs";
 pub const LOG_ARCHIVE_DIRECTORY: &str = "archive";
+pub const EMBY_VIRTUAL_SERVER_LOG_NAME: &str = "embyserver.txt";
+pub const MAX_LOG_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_LOG_LINES_LIMIT: usize = 1000;
 pub const MAX_EXPORT_DAYS: i64 = 31;
 pub const LOG_SEGMENT_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_LOG_ARCHIVES: usize = 20;
@@ -107,6 +110,28 @@ pub struct AuditLogEvent {
     pub target_id: Option<String>,
     pub metadata_json: String,
     pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LogFileSummary {
+    pub name: String,
+    pub date_created: String,
+    pub date_modified: String,
+    pub size: u64,
+}
+
+pub fn is_valid_daily_log_query_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    trimmed.eq_ignore_ascii_case(EMBY_VIRTUAL_SERVER_LOG_NAME)
+        || parse_daily_log_name(trimmed).is_some()
 }
 
 pub(crate) struct NewAuditLogEvent<'a> {
@@ -455,6 +480,83 @@ impl LogStore {
         })
         .await
         .map_err(|error| io::Error::other(format!("审计日志读取任务失败: {error}")))?
+    }
+
+    pub async fn list_audit_events_filtered(
+        &self,
+        offset: i64,
+        limit: i64,
+        min_created_at: Option<i64>,
+        has_user_id: Option<bool>,
+    ) -> io::Result<(i64, Vec<AuditLogEvent>)> {
+        self.initialize().await?;
+        let log_dir = log_dir(&self.config_dir);
+        let archive_dir = archive_dir(&self.config_dir);
+        let manager = Arc::clone(&self.manager);
+        tokio::task::spawn_blocking(move || {
+            let sources = snapshot_log_sources(&manager, &log_dir, &archive_dir)?;
+            reader::read_audit_events_filtered_from_sources(
+                sources,
+                offset,
+                limit,
+                min_created_at,
+                has_user_id,
+            )
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("审计日志读取任务失败: {error}")))?
+    }
+
+    pub async fn list_daily_log_files(&self) -> io::Result<Vec<LogFileSummary>> {
+        self.initialize().await?;
+        let log_dir = log_dir(&self.config_dir);
+        let manager = Arc::clone(&self.manager);
+        tokio::task::spawn_blocking(move || {
+            reader::list_daily_log_files_blocking(&manager, &log_dir)
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("日志文件列表读取失败: {error}")))?
+    }
+
+    pub async fn read_daily_log_text(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> io::Result<Option<String>> {
+        if !is_valid_daily_log_query_name(name) {
+            return Ok(None);
+        }
+        self.initialize().await?;
+        let log_dir = log_dir(&self.config_dir);
+        let manager = Arc::clone(&self.manager);
+        let name = name.trim().to_owned();
+        let max_bytes = max_bytes.clamp(1, MAX_LOG_TEXT_BYTES);
+        tokio::task::spawn_blocking(move || {
+            reader::read_daily_log_text_blocking(&manager, &log_dir, &name, max_bytes)
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("日志文件读取失败: {error}")))?
+    }
+
+    pub async fn read_daily_log_lines(
+        &self,
+        name: &str,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<Option<(usize, Vec<String>)>> {
+        if !is_valid_daily_log_query_name(name) {
+            return Ok(None);
+        }
+        self.initialize().await?;
+        let log_dir = log_dir(&self.config_dir);
+        let manager = Arc::clone(&self.manager);
+        let name = name.trim().to_owned();
+        let limit = limit.clamp(1, MAX_LOG_LINES_LIMIT);
+        tokio::task::spawn_blocking(move || {
+            reader::read_daily_log_lines_blocking(&manager, &log_dir, &name, offset, limit)
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("日志行读取失败: {error}")))?
     }
 
     pub async fn list_activity_events(&self, limit: i64) -> io::Result<Vec<AuditLogEvent>> {

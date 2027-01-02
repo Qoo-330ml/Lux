@@ -407,6 +407,33 @@ pub(super) fn is_emby_video_subtitles_upload_path(path: &str) -> bool {
         && segments.next().is_none()
 }
 
+pub(super) fn is_emby_merge_versions_path(path: &str) -> bool {
+    let path = emby_path_without_prefix(path);
+    let mut segments = path.split('/');
+    matches!(segments.next(), Some("Videos" | "videos"))
+        && segments
+            .next()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("MergeVersions"))
+        && segments.next().is_none()
+}
+
+pub(super) fn is_emby_alternate_sources_path(path: &str) -> bool {
+    let path = emby_path_without_prefix(path);
+    let mut segments = path.split('/');
+    if !matches!(segments.next(), Some("Videos" | "videos"))
+        || segments.next().is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(leaf), None, None) => leaf.eq_ignore_ascii_case("AlternateSources"),
+        (Some(leaf), Some(action), None) => {
+            leaf.eq_ignore_ascii_case("AlternateSources") && action.eq_ignore_ascii_case("Delete")
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn is_registered_emby_video_path(path: &str) -> bool {
     emby_media_stream_item_id(path).is_some()
         || is_emby_subtitle_path(path)
@@ -415,6 +442,8 @@ pub(super) fn is_registered_emby_video_path(path: &str) -> bool {
         || is_emby_active_encodings_path(path)
         || is_emby_additional_parts_path(path)
         || is_emby_video_subtitles_upload_path(path)
+        || is_emby_merge_versions_path(path)
+        || is_emby_alternate_sources_path(path)
 }
 
 fn emby_authorization_token_str(value: &str) -> Option<&str> {

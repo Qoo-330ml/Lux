@@ -73,9 +73,14 @@ pub(super) async fn emby_sync_media_info(
         if !route_response.validate_media_info_import(&host_capabilities, &target.capabilities) {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let (path, probe, chapters) = if let Some(operation) = media_info_import {
-            let path = match resolve_media_info_target(&state, &operation.target).await {
-                Ok(Some(path)) => path,
+        enum MediaInfoImportTarget {
+            SourceId(String),
+            AbsolutePath(String),
+        }
+
+        let (import_target, probe, chapters) = if let Some(operation) = media_info_import {
+            let source_id = match resolve_media_info_target(&state, &operation.target).await {
+                Ok(Some(source_id)) => source_id,
                 Ok(None) | Err(_) => return StatusCode::BAD_REQUEST.into_response(),
             };
             let probe = media_probe_result_from_rpc(operation.media);
@@ -88,15 +93,15 @@ pub(super) async fn emby_sync_media_info(
                     chapter_index: chapter.chapter_index,
                 })
                 .collect();
-            (path, probe, chapters)
+            (MediaInfoImportTarget::SourceId(source_id), probe, chapters)
         } else if !body.is_empty() {
             let path = raw_query.as_deref().and_then(|query| {
                 url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| {
                     key.eq_ignore_ascii_case("path").then(|| value.into_owned())
                 })
             });
-            let path = if let Some(path) = path {
-                path
+            let import_target = if let Some(path) = path {
+                MediaInfoImportTarget::AbsolutePath(path)
             } else {
                 let Some(id) = raw_query.as_deref().and_then(|query| {
                     url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| {
@@ -115,7 +120,7 @@ pub(super) async fn emby_sync_media_info(
                 else {
                     return StatusCode::BAD_REQUEST.into_response();
                 };
-                format!("{}/{}", source.root_path, source.relative_path)
+                MediaInfoImportTarget::SourceId(source.source_id)
             };
             let probe = match parse_media_info_json(&body) {
                 Ok(probe) => probe,
@@ -125,16 +130,24 @@ pub(super) async fn emby_sync_media_info(
                 Ok(chapters) => chapters,
                 Err(_) => return StatusCode::BAD_REQUEST.into_response(),
             };
-            (path, probe, chapters)
+            (import_target, probe, chapters)
         } else {
             return StatusCode::OK.into_response();
         };
         let service = state.probe();
-        if service
-            .import_media_info_for_absolute_path(&path, &probe, &chapters)
-            .await
-            .is_err()
-        {
+        let import_result = match import_target {
+            MediaInfoImportTarget::SourceId(source_id) => {
+                service
+                    .import_media_info_for_resolved_source(&source_id, &probe, &chapters)
+                    .await
+            }
+            MediaInfoImportTarget::AbsolutePath(path) => {
+                service
+                    .import_media_info_for_absolute_path(&path, &probe, &chapters)
+                    .await
+            }
+        };
+        if import_result.is_err() {
             return StatusCode::BAD_REQUEST.into_response();
         }
     }
@@ -164,14 +177,18 @@ async fn resolve_media_info_target(
 ) -> Result<Option<String>, ()> {
     let database = state.database();
     let source = if let Some(path) = target.path.as_deref() {
-        database
+        if let Some(source) = database
             .find_strm_source_by_absolute_path(path)
             .await
             .map_err(|_| ())?
-            .or(database
+        {
+            Some(source)
+        } else {
+            database
                 .find_strm_source_by_path_suffix(path)
                 .await
-                .map_err(|_| ())?)
+                .map_err(|_| ())?
+        }
     } else if let Some(id) = target
         .media_source_id
         .as_deref()
@@ -186,7 +203,7 @@ async fn resolve_media_info_target(
     } else {
         return Ok(None);
     };
-    Ok(source.map(|source| format!("{}/{}", source.root_path, source.relative_path)))
+    Ok(source.map(|source| source.source_id))
 }
 
 fn parse_media_info_chapters(bytes: &[u8]) -> Result<Vec<MediaInfoChapterUpdate>, ()> {
@@ -452,20 +469,51 @@ pub(super) async fn emby_system_info(
     .into_response()
 }
 
-/// `Auth/Keys` is what Emby proxies call to validate an `api_key` before serving a stream. Lux
-/// never hands out individually managed keys, so a valid credential simply sees an empty list.
-/// Playback-only tokens reach this route (it is on the playback allow-list) but get no new keys.
+/// `Auth/Keys` is called both by Emby proxies validating an `api_key` before serving a stream and
+/// by admin clients listing managed API keys.
+///
+/// Playback-only tokens and non-administrator users always receive an empty list (preserving
+/// proxy-validation compatibility without leaking server keys). Administrators receive the
+/// `Admin`-scoped keys managed by `AdminApiKeyService`.
 pub(super) async fn emby_auth_keys(
     headers: HeaderMap,
     Query(query): Query<EmbyTokenQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
-    if let Err(status) =
-        require_playback_route_principal(&headers, &state, query.api_key.as_deref()).await
-    {
-        return status.into_response();
+    let auth_principal =
+        match require_playback_route_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let is_playback_token = emby_token_from_headers(&headers)
+        .or_else(|| query.api_key.clone())
+        .is_some_and(|token| crate::auth::emby::is_playback_token(&token));
+    if !auth_principal.can_manage_server() || is_playback_token {
+        return Json(json!({ "Items": [], "TotalRecordCount": 0 })).into_response();
     }
-    Json(json!({ "Items": [], "TotalRecordCount": 0 })).into_response()
+    let tokens = match state.admin_api_key().list_tokens().await {
+        Ok(tokens) => tokens,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let items: Vec<Value> = tokens
+        .iter()
+        .filter(|record| {
+            record
+                .scopes
+                .contains(&crate::auth::admin_api_key::ApiTokenScope::Admin)
+        })
+        .map(super::emby_auth_key_json)
+        .collect();
+    let total = items.len();
+    (
+        StatusCode::OK,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "Items": items,
+            "TotalRecordCount": total,
+        })),
+    )
+        .into_response()
 }
 
 /// The scheduled task Lux reports to Emby clients.
@@ -479,7 +527,7 @@ const EMBY_SCAN_TASK_KEY: &str = "RefreshLibrary";
 /// scan state recognizable in logs and in the Lux task views.
 const EMBY_SCAN_TASK_ID: &str = "lux-refresh-media-library";
 
-fn is_library_scan_task(task_id: &str) -> bool {
+pub(super) fn is_library_scan_task(task_id: &str) -> bool {
     let task_id = task_id.trim();
     task_id.eq_ignore_ascii_case(EMBY_SCAN_TASK_ID)
         || task_id.eq_ignore_ascii_case(EMBY_SCAN_TASK_KEY)

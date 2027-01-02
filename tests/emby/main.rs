@@ -18,6 +18,7 @@ mod emby_multi_part_playback;
 mod emby_p0_compat;
 mod emby_p1_compat;
 mod emby_p1_playlists;
+mod emby_p2_compat;
 mod emby_scoped_search_ancestors_vf;
 mod emby_season_scope;
 mod emby_series_season_strm_paths;

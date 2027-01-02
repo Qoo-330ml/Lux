@@ -165,6 +165,12 @@ use emby_p1_subtitles::*;
 #[path = "emby_playlists.rs"]
 mod emby_playlists;
 use emby_playlists::*;
+#[path = "emby_p2_media.rs"]
+mod emby_p2_media;
+use emby_p2_media::*;
+#[path = "emby_p2_admin.rs"]
+mod emby_p2_admin;
+use emby_p2_admin::*;
 #[path = "playback.rs"]
 mod playback;
 use playback::*;
