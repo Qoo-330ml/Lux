@@ -72,7 +72,7 @@
   --lux-shadow-dialog: 0 28px 84px rgba(0, 0, 0, 0.72);
   --lux-poster-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
   --lux-poster-shadow-hover: 0 18px 40px rgba(0, 0, 0, 0.68);
-  --lux-poster-ring: rgba(255, 255, 255, 0.1);
+  --lux-poster-ring: transparent;
   --lux-cta-bg: #d6dae8;
   --lux-cta-fg: #111216;
   /* Dual-canvas Apple Podcasts editorial & Apple System Settings grouped tokens */
@@ -135,7 +135,6 @@ html[data-lux-theme="light"] {
   --lux-shadow-dialog: 0 28px 80px rgba(0, 0, 0, 0.18);
   --lux-poster-shadow: 0 6px 20px rgba(0, 0, 0, 0.09), 0 1px 3px rgba(0, 0, 0, 0.05);
   --lux-poster-shadow-hover: 0 14px 32px rgba(0, 0, 0, 0.16), 0 2px 8px rgba(0, 0, 0, 0.07);
-  --lux-poster-ring: rgba(0, 0, 0, 0.07);
   --lux-cta-bg: #2f3142;
   --lux-cta-fg: #ffffff;
   --lux-canvas-editorial: #ffffff;

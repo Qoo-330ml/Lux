@@ -308,8 +308,6 @@
   border-radius: 10px;
   background-color: var(--color-secondary);
   box-shadow: var(--hg-poster-shadow);
-  outline: 1px solid var(--lux-poster-ring, rgba(255, 255, 255, 0.11));
-  outline-offset: -1px;
 }
 
 .hg-inset-group {

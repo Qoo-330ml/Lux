@@ -71,7 +71,7 @@
   overflow: hidden;
   border-radius: 10px;
   background: #141416;
-  box-shadow: var(--lux-poster-shadow), inset 0 0 0 1px var(--lux-poster-ring);
+  box-shadow: var(--lux-poster-shadow);
 }
 
 .lux-history-art {

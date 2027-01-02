@@ -312,16 +312,30 @@
   
 }
 
-@media (hover: none) {
-  .lux-media-art-shell > .lux-media-actions, .lux-media-art-shell.is-touch-hovered > .lux-media-actions, .lux-media-art-shell:focus-within > .lux-media-actions { opacity: 1; pointer-events: auto; transform: none; }
-  .lux-library-card-cover-shell .lux-library-card-menu-trigger, .lux-library-card-cover-shell.is-touch-hovered .lux-library-card-menu-trigger, .lux-library-card-menu-trigger:focus-visible, .lux-library-card-menu-trigger[aria-expanded="true"] { opacity: 1; pointer-events: auto; transform: none; }
-  .lux-continue-remove { opacity: .92; pointer-events: auto; }
+@media (hover: none), (pointer: coarse) {
+  .lux-media-art-shell > .lux-media-actions,
+  .lux-media-art-shell:hover > .lux-media-actions,
+  .lux-media-art-shell:focus-within > .lux-media-actions,
+  .lux-library-card-cover-shell .lux-library-card-menu-trigger,
+  .lux-library-card-cover-shell:hover .lux-library-card-menu-trigger,
+  .lux-continue-card-shell .lux-continue-remove,
+  .lux-continue-card-shell:hover .lux-continue-remove,
+  .lux-continue-card-shell:focus-within .lux-continue-remove { opacity: 0; pointer-events: none; }
+  .lux-media-art-shell > .lux-media-actions:has(.lux-media-actions-trigger:focus-visible),
+  .lux-library-card-cover-shell .lux-library-card-menu-trigger:focus-visible,
+  .lux-continue-card-shell .lux-continue-remove:focus-visible { opacity: 1; pointer-events: auto; transform: none; }
+  .lux-media-card,
+  .lux-media-card a,
+  .lux-media-card img,
+  .lux-library-card,
+  .lux-library-card a,
+  .lux-library-card img,
+  .lux-continue-card-shell,
+  .lux-continue-card,
+  .lux-continue-card img { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 }
 
 @media (pointer: coarse) {
-  .lux-media-art-shell > .lux-media-actions { opacity: 1; pointer-events: auto; transform: none; }
-  .lux-library-card-cover-shell .lux-library-card-menu-trigger { opacity: 1; pointer-events: auto; transform: none; }
-  .lux-continue-remove { opacity: .92; pointer-events: auto; }
   .lux-media-action { min-height: var(--lux-button-height-touch); }
   /* iOS zooms small text fields on focus; the floor must beat page-specific fonts. */
   :where(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]):not([type="range"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), textarea, select) { font-size: max(16px, var(--lux-input-font-size, 1em)) !important; }
@@ -413,7 +427,7 @@
 
 .lux-settings-avatar-large { width: 72px; height: 72px; font-size: 1.45rem; }
 
-.lux-avatar-crop-preview { position: relative; width: 144px; height: 144px; overflow: hidden; border: 1px solid var(--lux-poster-ring); border-radius: 50%; background: radial-gradient(circle at 50% 28%, rgba(116,116,128,.42), rgba(25,25,30,.96)); box-shadow: var(--lux-poster-shadow); }
+.lux-avatar-crop-preview { position: relative; width: 144px; height: 144px; overflow: hidden; border: 0; border-radius: 50%; background: radial-gradient(circle at 50% 28%, rgba(116,116,128,.42), rgba(25,25,30,.96)); box-shadow: var(--lux-poster-shadow); }
 
 .lux-avatar-crop-preview img { position: absolute; display: block; max-width: none; object-fit: fill; pointer-events: none; user-select: none; }
 

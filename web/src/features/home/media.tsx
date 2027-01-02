@@ -13,8 +13,10 @@ import { MediaCardVisual, MediaCardCopy } from "./media-card-visual";
 import { useImageVariants } from "../../lib/media/image-variants";
 import { MediaCardOverlay } from "./media-card-overlay";
 import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode";
+import { positionMediaActionMenuAtPoint } from "../media/MediaActionMenu";
 import { usePopoverPosition } from "../media/usePopoverPosition";
 import { useLibraryGridKeepAlive } from "../library/LibraryGrid";
+import { useTouchLongPress } from "../../lib/hooks/useTouchLongPress";
 import type { MediaCardEditor } from "./media-card-editors";
 import { EpisodeCount, MediaPlaceholder, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress, playbackPositionTicks, remainingRuntimeLabel } from "../../lib/media/display";
 export { EpisodeCount, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackPositionTicks, playbackProgress, posterUrlWithFallback, remainingRuntimeLabel, runtimeLabel } from "../../lib/media/display";
@@ -107,17 +109,35 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
     ),
     [canTogglePosterSelection, detailHref, folderHref, item, landscape, selected, togglePosterSelection],
   );
+  const canOpenContextMenu = !readOnly && item.itemType !== "FOLDER" && hasContextMenuActions;
+  const openContextAtPoint = useCallback((point: { x: number; y: number }) => {
+    setContextPoint({ x: point.x, y: point.y });
+  }, []);
+  const longPress = useTouchLongPress({
+    enabled: canOpenContextMenu && !selectionMode,
+    onLongPress: openContextAtPoint,
+  });
+
   if (deleted) return null;
 
   function openContextMenu(event: MouseEvent<HTMLElement>) {
-    if (readOnly || item.itemType === "FOLDER" || !hasContextMenuActions) return;
+    if (!canOpenContextMenu) return;
     event.preventDefault();
+    if (longPress.shouldSuppressContextMenu()) return;
     setContextPoint({ x: event.clientX, y: event.clientY });
   }
 
   return (
     <>
-      <article className={[landscape ? "lux-media-card lux-media-card-landscape" : "lux-media-card", selected ? "is-selected" : ""].filter(Boolean).join(" ")} onContextMenu={openContextMenu}>
+      <article
+        className={[
+          landscape ? "lux-media-card lux-media-card-landscape" : "lux-media-card",
+          selected ? "is-selected" : "",
+          longPress.isPressing ? "is-long-pressing" : "",
+        ].filter(Boolean).join(" ")}
+        onContextMenu={openContextMenu}
+        {...longPress.handlers}
+      >
         <MediaCardOverlay item={item} selectionMode={selectionMode} selected={selected} readOnly={readOnly} canManageMedia={canManageMedia} canDownload={canDownloadMedia} artOverlay={artOverlay} onSelectionChange={onSelectionChange} onEditorChange={openEditor} onScrapeDanmaku={openDanmaku} contextPoint={contextPoint} onDelete={openDeleteDialog} onRefreshMetadata={refresh} refreshMode={metadataRefreshMode} onScanFolder={scan} onLockMetadata={lockMetadata} onUnlockMetadata={unlockMetadata}>
           {visual}
         </MediaCardOverlay>
@@ -191,9 +211,11 @@ function ContinueWatchingCard({
   removing?: boolean;
 }) {
   const { enabled } = useImageVariants();
+  const shellRef = useRef<HTMLDivElement>(null);
   const image = imageUrl(item, "fanart", enabled ? 360 : undefined)
     ?? imageUrl(item, "poster", enabled ? 360 : undefined);
   const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number } | null>(null);
   const showImage = Boolean(image) && failedImageUrl !== image;
   const progress = playbackProgress(item);
   const remaining = remainingRuntimeLabel(item);
@@ -208,8 +230,50 @@ function ContinueWatchingCard({
   const recency = recentPlaybackLabel(item);
   const metaSummary = [subtitle, remaining ? `还剩 ${remaining}` : undefined].filter(Boolean).join(" · ");
   const accessibleLabel = `继续播放 ${title}，${subtitle}${remaining ? `，还剩 ${remaining}` : ""}${recency ? `，${recency}` : ""}`;
+  const canOpenMenu = Boolean(onRemove);
+  const menuOpen = menuAnchor !== null && canOpenMenu;
+
+  const { menuRef, position: menuPosition } = usePopoverPosition({
+    open: menuOpen,
+    repositionKey: menuAnchor ? `${menuAnchor.x},${menuAnchor.y}` : "closed",
+    onClose: () => setMenuAnchor(null),
+    isInside: (target) => Boolean(shellRef.current?.contains(target)),
+    closeOnResize: true,
+    closeOnContextMenu: true,
+    fallbackMenuSize: { width: 226, height: 120 },
+    getPosition: (menu, viewport) => (
+      menuAnchor
+        ? positionMediaActionMenuAtPoint(menuAnchor, menu, viewport)
+        : { left: 16, top: 16 }
+    ),
+  });
+
+  const openMenuAtPoint = useCallback((point: { x: number; y: number }) => {
+    setMenuAnchor({ x: point.x, y: point.y });
+  }, []);
+
+  const longPress = useTouchLongPress({
+    enabled: canOpenMenu && !removing,
+    onLongPress: openMenuAtPoint,
+  });
+
+  function handleContextMenu(event: MouseEvent<HTMLElement>) {
+    if (!canOpenMenu) return;
+    event.preventDefault();
+    if (longPress.shouldSuppressContextMenu()) return;
+    setMenuAnchor({ x: event.clientX, y: event.clientY });
+  }
+
   return (
-    <div className="lux-continue-card-shell">
+    <div
+      ref={shellRef}
+      className={[
+        "lux-continue-card-shell",
+        longPress.isPressing ? "is-long-pressing" : "",
+      ].filter(Boolean).join(" ")}
+      onContextMenu={handleContextMenu}
+      {...longPress.handlers}
+    >
       <Link className="lux-continue-card" to={`/items/${item.id}`} aria-label={accessibleLabel}>
         <div className="lux-media-art">
           {showImage ? (
@@ -242,6 +306,39 @@ function ContinueWatchingCard({
         >
           <span className="lux-continue-remove-icon" aria-hidden="true"><X size={15} /></span>
         </button>
+      ) : null}
+      {menuOpen && onRemove ? createPortal(
+        <div
+          ref={menuRef}
+          className="lux-media-action-menu lux-continue-action-menu"
+          role="menu"
+          aria-label={`${title} 操作`}
+          onContextMenu={(event) => event.preventDefault()}
+          style={{ left: menuPosition.left, top: menuPosition.top, position: "fixed" }}
+        >
+          <div className="lux-media-action-menu-heading">
+            {showImage ? <img src={image} alt="" /> : <span aria-hidden="true"><Play size={14} /></span>}
+            <div>
+              <strong>{title}</strong>
+              <small>{metaSummary || recency || subtitle}</small>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            className="lux-media-action"
+            data-continue-action="remove"
+            disabled={removing}
+            onClick={() => {
+              setMenuAnchor(null);
+              onRemove(item);
+            }}
+          >
+            <X size={16} aria-hidden="true" />
+            <span>从继续观看移除</span>
+          </button>
+        </div>,
+        document.body,
       ) : null}
     </div>
   );
@@ -464,22 +561,28 @@ export function LibraryCard({
     },
   });
 
-  function openContextMenu(event: MouseEvent<HTMLElement>) {
+  const openContextMenuAt = useCallback((clientX: number, clientY: number) => {
     setActionError(undefined);
     setActionNotice(undefined);
     const cardRect = cardRef.current?.getBoundingClientRect();
     setContextAnchor({
-      offsetX: cardRect ? event.clientX - cardRect.left : event.clientX,
-      offsetY: cardRect ? event.clientY - cardRect.top : event.clientY,
-      fallback: { left: event.clientX, top: event.clientY },
+      offsetX: cardRect ? clientX - cardRect.left : clientX,
+      offsetY: cardRect ? clientY - cardRect.top : clientY,
+      fallback: { left: clientX, top: clientY },
     });
     setMenuOpen(true);
-  }
+  }, []);
+
+  const longPress = useTouchLongPress({
+    enabled: canOpenMenu,
+    onLongPress: ({ x, y }) => openContextMenuAt(x, y),
+  });
 
   function handleContextMenu(event: MouseEvent<HTMLElement>) {
     if (!canOpenMenu) return;
     event.preventDefault();
-    openContextMenu(event);
+    if (longPress.shouldSuppressContextMenu()) return;
+    openContextMenuAt(event.clientX, event.clientY);
   }
 
   function handleTriggerClick(event: MouseEvent<HTMLButtonElement>) {
@@ -535,8 +638,10 @@ export function LibraryCard({
         "lux-library-card",
         isGallery ? "lux-library-card-gallery" : "lux-library-card-tile",
         `is-tone-${mosaicMeta.tone}`,
-      ].join(" ")}
+        longPress.isPressing ? "is-long-pressing" : "",
+      ].filter(Boolean).join(" ")}
       onContextMenu={handleContextMenu}
+      {...longPress.handlers}
     >
       <div className="lux-library-card-cover-shell">
         <Link className={isGallery ? "lux-library-card-cover-link" : "lux-library-card-cover-link lux-library-card-copy-link"} to={`/libraries/${library.id}`} onMouseEnter={isSystemCollection ? undefined : onPrefetch} onFocus={isSystemCollection ? undefined : onPrefetch}>
@@ -588,7 +693,7 @@ export function LibraryCard({
           aria-expanded={menuOpen}
           onClick={handleTriggerClick}
         >
-          <MoreHorizontal size={16} aria-hidden="true" />
+          <span className="lux-library-card-menu-trigger-icon" aria-hidden="true"><MoreHorizontal size={16} /></span>
         </button> : null}
       </div>
       {isGallery ? (

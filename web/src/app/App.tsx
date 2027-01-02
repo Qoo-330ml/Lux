@@ -7,7 +7,6 @@ import { clearLocalAuthTokens, clearSessionCaches, clearUserCaches, subscribeCro
 import { queryKeys } from "../lib/api/query-keys";
 import type { LuxUser } from "../lib/api/types";
 import { LuxShell } from "../components/layout/LuxShell";
-import { attachTouchCardHoverTracking } from "./touch-card-hover";
 import { HomePage } from "../features/home/HomePage";
 import { ImageVariantsContext } from "../lib/media/image-variants";
 import {
@@ -245,7 +244,6 @@ function AuthenticatedRoutes({ user, serverName }: { user: LuxUser; serverName?:
   // once, in parallel with the AdminLayout chunk. In-app navigation is covered by the hover
   // prefetch in LuxShell, so this must not re-run when the location changes later.
   const entryPath = useRef(adminEntryPath(location.pathname));
-  useEffect(() => attachTouchCardHoverTracking(document, window), []);
   useEffect(() => {
     if (user.canManageServer && entryPath.current) {
       prefetchAdminPage(queryClient, entryPath.current);

@@ -135,13 +135,11 @@
 
 .lux-libraries-gallery .lux-library-card-gallery .lux-library-card-cover {
   border-radius: var(--lux-radius-lg);
-  border-color: var(--lux-poster-ring);
   box-shadow: var(--lux-poster-shadow);
-  transition: border-color 0.24s ease, box-shadow 0.24s ease;
+  transition: box-shadow 0.24s ease;
 }
 
 .lux-libraries-gallery .lux-library-card-gallery:hover .lux-library-card-cover {
-  border-color: var(--lux-line);
   box-shadow: var(--lux-poster-shadow-hover);
 }
 

@@ -229,7 +229,7 @@
 
 .lux-library-card-cover-link, .lux-library-card-copy-link { display: block; min-width: 0; }
 
-.lux-library-card-cover { position: relative; display: block; width: 100%; aspect-ratio: 16 / 10; overflow: hidden; border: 0; border-radius: var(--lux-radius-lg); background: linear-gradient(135deg, #2b2938, #16161c); box-shadow: var(--lux-poster-shadow); transition: box-shadow .24s var(--lux-ease); }
+.lux-library-card-cover { position: relative; display: block; width: 100%; aspect-ratio: 16 / 10; overflow: hidden; border: 0; border-radius: var(--lux-radius-lg); background: linear-gradient(135deg, #2b2938, #16161c); box-shadow: var(--lux-poster-shadow); transition: box-shadow .24s var(--lux-ease), transform .22s var(--lux-ease); }
 
 .lux-library-card.is-tone-movie .lux-library-card-cover { background: linear-gradient(135deg, #5e2b97 0%, #872ec4 52%, #2b1644 100%); }
 
@@ -250,8 +250,6 @@
 .lux-library-tile-overlay .lux-library-card-kind-meta { color: rgba(255, 255, 255, .82); font-size: .68rem; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; }
 
 .lux-library-card:hover .lux-library-card-cover { box-shadow: var(--lux-poster-shadow-hover); }
-
-.lux-library-card-cover::after { position: absolute; z-index: 4; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
 
 .lux-library-cover, .lux-library-cover-full { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .48s var(--lux-ease), filter .28s ease; }
 
@@ -307,6 +305,8 @@
 
 .lux-library-card-menu-trigger::before { position: absolute; inset: 0; width: 32px; height: 32px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; background: rgba(16,16,20,.68); box-shadow: 0 6px 16px rgba(0,0,0,.3); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease; }
 
+.lux-library-card-menu-trigger-icon { position: relative; z-index: 1; display: grid; place-items: center; }
+
 .lux-library-card-cover-shell:hover .lux-library-card-menu-trigger, .lux-library-card-menu-trigger:focus-visible, .lux-library-card-menu-trigger[aria-expanded="true"] { opacity: 1; pointer-events: auto; transform: translateY(0); }
 
 .lux-library-card-menu-trigger:hover::before, .lux-library-card-menu-trigger[aria-expanded="true"]::before { border-color: rgba(255,255,255,.52); background: rgba(28,28,34,.88); }
@@ -331,9 +331,11 @@ button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ri
 
 .lux-media-art-shell { position: relative; }
 
-.lux-media-art { position: relative; overflow: hidden; aspect-ratio: 2 / 3; border-radius: var(--lux-radius-md); background: var(--lux-canvas-card); box-shadow: var(--lux-poster-shadow); transition: box-shadow .24s var(--lux-ease); }
+.lux-media-art { position: relative; overflow: hidden; aspect-ratio: 2 / 3; border-radius: var(--lux-radius-md); background: var(--lux-canvas-card); box-shadow: var(--lux-poster-shadow); transition: box-shadow .24s var(--lux-ease), transform .22s var(--lux-ease); }
 
-.lux-media-art::after { position: absolute; z-index: 2; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
+.lux-media-card.is-long-pressing .lux-media-art,
+.lux-continue-card-shell.is-long-pressing .lux-media-art,
+.lux-library-card.is-long-pressing .lux-library-card-cover { transform: scale(.965); }
 
 .lux-media-card:hover .lux-media-art { box-shadow: var(--lux-poster-shadow-hover); }
 
@@ -482,6 +484,8 @@ button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ri
 .lux-media-action-menu-heading { display: flex; align-items: center; gap: 10px; min-height: 60px; margin-bottom: 4px; padding: 8px 10px 11px; border-bottom: 1px solid var(--lux-hairline); }
 
 .lux-media-action-menu-heading img, .lux-media-action-menu-heading > span { display: grid; place-items: center; flex: 0 0 auto; width: 42px; height: 50px; overflow: hidden; border-radius: 6px; color: var(--lux-subtle); background: var(--lux-bg-pill); object-fit: cover; font-size: .72rem; }
+
+.lux-continue-action-menu .lux-media-action-menu-heading img, .lux-continue-action-menu .lux-media-action-menu-heading > span { width: 58px; height: 34px; }
 
 .lux-media-action-menu-heading > div { min-width: 0; }
 

@@ -72,11 +72,13 @@ test("person details reserve top page clearance below the fixed header on deskto
   assert.doesNotMatch(personRule, /padding-top:\s*0/);
 });
 
-test("touch media cards expose their action controls", () => {
-  const touchStyles = stylesheet.match(/@media \(hover: none\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+test("touch media cards hide corner overlay buttons in favor of long-press menus", () => {
+  const touchStyles = stylesheet.match(/@media \(hover: none\),\s*\(pointer: coarse\)\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
 
-  assert.match(touchStyles, /\.lux-media-art-shell\.is-touch-hovered > \.lux-media-actions[^}]*opacity:\s*1[^}]*pointer-events:\s*auto/s);
-  assert.match(touchStyles, /\.lux-library-card-cover-shell\.is-touch-hovered \.lux-library-card-menu-trigger/s);
+  assert.match(touchStyles, /\.lux-media-art-shell > \.lux-media-actions[\s\S]*?\.lux-library-card-cover-shell \.lux-library-card-menu-trigger[\s\S]*?\.lux-continue-card-shell \.lux-continue-remove[\s\S]*?opacity:\s*0;\s*pointer-events:\s*none;/s);
+  assert.match(touchStyles, /\.lux-library-card-cover-shell \.lux-library-card-menu-trigger:focus-visible[\s\S]*?opacity:\s*1;\s*pointer-events:\s*auto;/s);
+  assert.match(touchStyles, /-webkit-touch-callout:\s*none/);
+  assert.match(rule(".lux-library-card-menu-trigger-icon"), /z-index:\s*1/);
 });
 
 test("touch text controls keep a 16px floor above page-specific font sizes", () => {

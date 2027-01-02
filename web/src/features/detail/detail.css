@@ -102,8 +102,6 @@
 
 .lux-person-detail-photo-frame { position: relative; width: 168px; aspect-ratio: 3 / 4; overflow: hidden; border: 0; border-radius: 16px; background: var(--lux-surface-strong); box-shadow: 0 18px 42px rgba(0,0,0,.28); }
 
-.lux-person-detail-photo-frame::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
-
 .lux-person-portrait-badge { position: absolute; bottom: 10px; left: 10px; padding: 4px 10px; border: 1px solid rgba(255,255,255,.18); border-radius: 999px; color: #fff; background: rgba(14,14,18,.72); backdrop-filter: blur(14px) saturate(160%); -webkit-backdrop-filter: blur(14px) saturate(160%); font-size: .68rem; font-weight: 640; line-height: 1.1; }
 
 .lux-person-detail-copy { min-width: 0; }
@@ -239,8 +237,6 @@ html[data-lux-theme="light"] .lux-season-episode-arrow:hover { color: var(--lux-
 
 .lux-media-cast-initials { font-size: 20px; font-weight: 700; letter-spacing: -.02em; line-height: 1; user-select: none; }
 
-.lux-media-cast-avatar::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
-
 .lux-media-cast-link:hover .lux-media-cast-avatar { box-shadow: var(--lux-poster-shadow-hover); }
 
 .lux-media-cast-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .36s var(--lux-ease); }
@@ -266,8 +262,6 @@ html[data-lux-theme="light"] .lux-season-episode-arrow:hover { color: var(--lux-
 .lux-media-stills-list { display: flex; gap: 18px; width: max-content; min-width: 100%; margin: 0; padding: 4px 2px 14px; list-style: none; }
 
 .lux-media-stills-card { position: relative; flex: 0 0 clamp(270px, 32vw, 430px); min-width: 0; aspect-ratio: 16 / 9; overflow: hidden; border: 0; border-radius: var(--lux-radius-lg); background: var(--lux-surface-strong); box-shadow: var(--lux-poster-shadow); transition: transform .24s var(--lux-ease), box-shadow .24s var(--lux-ease); }
-
-.lux-media-stills-card::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
 
 .lux-media-stills-card:hover { transform: translateY(-3px); box-shadow: var(--lux-poster-shadow-hover); }
 
@@ -608,8 +602,6 @@ html[data-lux-theme="light"] .lux-person-editor-field textarea { background: rgb
 
 .lux-season-card-art { position: relative; display: block; aspect-ratio: 2 / 3; overflow: hidden; border: 0; border-radius: 14px; background: var(--lux-surface-strong); box-shadow: var(--lux-poster-shadow); transition: transform .24s var(--lux-ease), box-shadow .24s var(--lux-ease); }
 
-.lux-season-card-art::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
-
 .lux-season-card:hover .lux-season-card-art { box-shadow: var(--lux-poster-shadow-hover); transform: translateY(-4px); }
 
 .lux-season-card-art img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .42s var(--lux-ease); }
@@ -631,8 +623,6 @@ html[data-lux-theme="light"] .lux-person-editor-field textarea { background: rgb
 .lux-season-episode-list.is-grid .lux-season-episode-row { border-bottom: 0; }
 
 .lux-season-episode-thumb { position: relative; display: block; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 12px; color: inherit; background: var(--lux-surface-strong); box-shadow: var(--lux-poster-shadow); text-decoration: none; }
-
-.lux-season-episode-thumb::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
 
 .lux-season-episode-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform .36s var(--lux-ease); }
 
@@ -661,8 +651,6 @@ html[data-lux-theme="light"] .lux-person-editor-field textarea { background: rgb
 .lux-episode-card:hover { color: var(--lux-text); transform: translateY(-3px); }
 
 .lux-episode-card-art { position: relative; display: block; aspect-ratio: 16 / 9; overflow: hidden; border: 0; border-radius: 14px; color: inherit; background: var(--lux-surface-strong); box-shadow: var(--lux-poster-shadow); text-decoration: none; transition: box-shadow .24s var(--lux-ease); }
-
-.lux-episode-card-art::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
 
 .lux-episode-card:hover .lux-episode-card-art { box-shadow: var(--lux-poster-shadow-hover); }
 
@@ -799,8 +787,6 @@ html[data-lux-theme="light"] .lux-season-episode-copy p { color: var(--lux-text)
 .lux-detail-poster-column { display: grid; gap: 12px; align-content: start; min-width: 0; }
 
 .lux-detail-poster { position: relative; aspect-ratio: 2 / 3; overflow: hidden; border: 0; border-radius: 14px; background: var(--lux-surface-strong); box-shadow: 0 22px 52px rgba(0,0,0,.32); }
-
-.lux-detail-poster::before { position: absolute; z-index: 2; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--lux-poster-ring); content: ""; pointer-events: none; }
 
 .lux-detail-poster.is-landscape { aspect-ratio: 16 / 9; }
 
@@ -1395,7 +1381,7 @@ html[data-lux-theme="light"] .lux-media-nfo-grid .lux-media-nfo-identity-item { 
 .lux-season-episode-list.is-rail .lux-season-episode-arrow { display: none; }
 .lux-season-episode-list.is-rail .lux-season-episode-copy strong { font-size: .86rem; }
 .lux-season-episode-list.is-rail .lux-season-episode-copy p { margin: 4px 0 0; font-size: .76rem; -webkit-line-clamp: 2; }
-.lux-season-episode-row.is-next .lux-season-episode-thumb::after { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--lux-accent) 88%, transparent); }
+.lux-season-episode-row.is-next .lux-season-episode-thumb::after { position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--lux-accent) 88%, transparent); content: ""; pointer-events: none; }
 .lux-season-episode-next-tag { position: absolute; top: 8px; right: 8px; z-index: 2; padding: 3px 8px; border-radius: 999px; color: #111318; background: rgba(255,255,255,.92); font-size: .64rem; font-weight: 700; line-height: 1.1; pointer-events: none; }
 .lux-rail-more-card { display: flex; flex: 0 0 160px; flex-direction: column; align-items: center; justify-content: center; gap: 8px; align-self: start; aspect-ratio: 16 / 9; padding: 12px; border: 1px dashed var(--lux-line); border-radius: 12px; color: var(--lux-text); background: var(--lux-glass-surface); font: inherit; font-size: .78rem; font-weight: 600; cursor: pointer; transition: background .18s ease, border-color .18s ease; }
 .lux-rail-more-card:hover:not(:disabled) { border-color: var(--lux-accent); background: var(--lux-surface-hover); }
