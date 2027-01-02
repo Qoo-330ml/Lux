@@ -2230,3 +2230,27 @@ scripts/check-backend-branches.py`、`scripts/check-proxy-config.sh`、`bash -n 
   - `POST /Users/{user_id}/Configuration`：允许本人或管理员提交受限 JSON 对象（64 KiB 上限），合并持久化到既有 `user_emby_configuration` 表并返回 `204`；读取沿用 `GET /Users/{user_id}`（含 `force_admin_library_order` 约束）。
   - `GET /Users/{user_id}/GroupingOptions`：按用户可见媒体库及排序返回 `NameIdPair[]`。
   - `GET /DisplayPreferences/{display_preferences_id}` 与 `POST /DisplayPreferences/{display_preferences_id}`：新增双后端表 `user_emby_display_preferences`（SQLite `0268` / PostgreSQL `0272`，按 `(user_id, client, display_preferences_id)` 隔离存储，单条上限 32 KiB、每用户上限 128 条并自动淘汰最旧记录），`Client` 不区分大小写归一，读取时合并默认值并始终回显当前 `Id` 与 `Client`。
+
+## Emby P1 兼容面补齐（零新表批次：Slice 1 / 2 / 3 / 5，2027-01-02）
+
+证据等级：**服务端行为、ACL 隔离、设备令牌吊销、`/embywebsocket` 下行消息、外挂字幕上传与流式读取由本地 macOS `arm64` 进程内真实 HTTP / WebSocket socket 集成测试覆盖（`tests/emby/emby_p1_compat.rs`）；第三方播放器（Infuse / VidHub / Hills / Yamby / SenPlayer / Emby Web）真机联调与启用外部字幕插件时的实机下载待部署后验证**。Slice 4（`Playlists`）因涉及新增双后端表，已按约定单独拆出留待后续确认。
+
+- **Slice 1（测速、网络拓扑判断与公开品牌配置）**：
+  - `GET` / `HEAD /Playback/BitrateTest`：要求 Emby 鉴权；`Size` 默认 `500_000` 字节，合法范围 `1..=10_000_000`（越界返回 `400`），通过异步重复流输出零落盘合成字节并附 `Content-Length` 与 `Cache-Control: no-store`。
+  - `GET /System/Endpoint`：要求 Emby 鉴权；通过 Lux 受信任代理 IP 解析器计算 `IsLocal`（回环地址）与 `IsInNetwork`（私网/回环），忽略不可信 `X-Forwarded-For` 且对畸形代理链 fail-closed。
+  - `GET /Branding/Configuration`、`GET /Branding/Css`、`GET /Branding/Css.css`：公开路由（免鉴权），返回空默认品牌配置与空 `text/css; charset=utf-8`，消除登录页 404 噪声。
+- **Slice 2（首页推荐、即将播出与 Latest 别名）**：
+  - `GET /Items/Latest`：与 `GET /Users/{user_id}/Items/Latest` 共用实现，按 `UserId` 或当前登录主体解析目标用户并沿用跨用户/媒体库 ACL。
+  - `GET /Users/{user_id}/Suggestions`：结合 `HomeService::carousel` 与有界高分回退构建推荐页，支持 `Type`、`MediaType`、`StartIndex`、`Limit` 与用户可见性 ACL。
+  - `GET /Movies/Recommendations`：返回裸 `RecommendationDto[]` 数组，按用户收藏/已播电影挑选种子（`CategoryLimit` 默认 5、上限 8）并经 `similar_items_page` 扩展（`ItemLimit` 默认 8、上限 20），严格执行 `ParentId` 与媒体库/分级 ACL。
+  - `GET /Shows/Upcoming`：返回用户可见且未播放、首播日期（`premiere_date` ISO 日期前缀）晚于当前 UTC 日期的 `EPISODE` 分页列表，按首播日期升序排列。
+- **Slice 3（通用 `UserData`、管理员设备管理与会话消息推送）**：
+  - `GET` / `POST /Users/{user_id}/Items/{item_id}/UserData`：统一读写 `Played`、`IsFavorite`、`PlaybackPositionTicks`、`PlayCount`、`LastPlayedDate`（RFC3339）、`HideFromResume` 并返回最新 `UserItemDataDto`；跨用户非管理员返回 `403`，不可见条目返回 `404`，非法负数/时间返回 `400`，对 ADR-058 `VirtualItemId` 禁止修改播放态（返回 `422`）。
+  - `GET /Devices`、`GET /Devices/Info`、`DELETE /Devices`、`POST /Devices/Delete`：严格限制管理员（`can_manage_server()`，非管理员返回 `403`）；复用既有 `user_devices` 表分页列举与查询；删除设备时在单事务内同时吊销该 `device_id` 对应的 `access_tokens` 与 `web_sessions` 并立即失效认证缓存。
+  - `POST /Sessions/{session_id}/Message`：严格限制管理员（`403`），请求体上限 16 KiB；向匹配的活动 `/embywebsocket` 连接发送有界 `GeneralCommand`（`DisplayMessage`，含 `Header`/`Text`/`TimeoutMs`），目标离线时返回幂等 `204`。
+- **Slice 5（本地化静态表、字幕扩展路由、远程/上传字幕与 FallbackFont）**：
+  - `GET /Localization/Cultures`、`GET /Localization/Countries`、`GET /Localization/ParentalRatings`、`GET /Localization/Options`：鉴权静态内置表，零数据库查询。
+  - `GET` / `HEAD /Items/{item_id}/Subtitles/{stream_index}/Stream.{format}`：复用无 sourceId 字幕读取链路，消除带扩展名字幕 URL 的 404。
+  - `GET /Items/{item_id}/RemoteSearch/Subtitles/{language}` 与 `POST /Items/{item_id}/RemoteSearch/Subtitles/{subtitle_id}`：严格限制管理员；完全通过 Plugin Platform v2 字幕插件执行搜索/下载与库根目录安全校验写入（核心进程不直连外部字幕站）；未启用字幕插件时搜索返回 `[]`。
+  - `POST /Videos/{item_id}/Subtitles`：已在 `/Videos/*` 路由白名单放行，严格限制管理员；解码 Base64 UTF-8 字幕内容并复用 `PluginService::write_item_subtitle_sidecar` 执行格式白名单、大小上限与规范化媒体库根目录边界校验，成功返回 `204`。
+  - `GET /FallbackFont/Fonts` 返回 `[]`，`GET /FallbackFont/Fonts/{name}` 返回 `404`。

@@ -151,7 +151,7 @@ mod sessions;
 #[path = "user_mail_flows.rs"]
 mod user_mail_flows;
 pub(crate) use sessions::{
-    NewTranscodingHistory, StoredTranscodingHistory, StoredTranscodingSessionRow,
+    NewTranscodingHistory, StoredTranscodingHistory, StoredTranscodingSessionRow, UserItemDataPatch,
 };
 #[path = "playback_history_archive.rs"]
 mod playback_history_archive;

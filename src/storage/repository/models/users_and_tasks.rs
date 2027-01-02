@@ -382,6 +382,17 @@ pub(crate) struct StoredUserDevice {
     pub(crate) last_remote_ip: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct StoredAdminDevice {
+    pub(crate) device_id: String,
+    pub(crate) user_id: String,
+    pub(crate) user_display_name: String,
+    pub(crate) device_name: Option<String>,
+    pub(crate) client_name: String,
+    pub(crate) client_version: Option<String>,
+    pub(crate) last_seen_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UserAccessBlacklistRuleScope<'a> {
     Global,

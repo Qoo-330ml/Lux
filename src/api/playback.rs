@@ -137,8 +137,9 @@ pub(super) use lux_web::{
     lux_web_playback_stats, web_playback_error,
 };
 pub(super) use user_item_flags::{
-    LuxFavoriteRequest, emby_mark_favorite, emby_mark_played, emby_unmark_favorite,
-    emby_unmark_played, lux_remove_continue_watching, lux_set_favorite, lux_set_played,
+    LuxFavoriteRequest, emby_get_user_item_data, emby_mark_favorite, emby_mark_played,
+    emby_unmark_favorite, emby_unmark_played, emby_update_user_item_data,
+    lux_remove_continue_watching, lux_set_favorite, lux_set_played,
 };
 
 #[cfg(test)]

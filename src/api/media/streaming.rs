@@ -456,6 +456,18 @@ pub(in super::super) async fn emby_subtitle_without_source(
     .await
 }
 
+/// `GET` / `HEAD /Items/{item_id}/Subtitles/{stream_index}/Stream.{format}`:
+/// format-suffixed variant of `emby_subtitle_without_source`.
+pub(in super::super) async fn emby_subtitle_without_source_and_format(
+    headers: HeaderMap,
+    method: Method,
+    Path((item_id, stream_index, _format)): Path<(String, String, String)>,
+    query: Query<EmbyTokenQuery>,
+    state: State<ReadyAppState>,
+) -> Response {
+    emby_subtitle_without_source(headers, method, Path((item_id, stream_index)), query, state).await
+}
+
 #[derive(Default)]
 pub(in super::super) struct EmbyStreamQuery {
     pub(in super::super) api_key: Option<String>,

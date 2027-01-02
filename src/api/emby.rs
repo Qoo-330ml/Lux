@@ -15,6 +15,11 @@ const EMBY_REMOTE_SEARCH_BODY_BYTES: usize = 64 * 1024;
 const EMBY_IMAGE_UPLOAD_BODY_BYTES: usize =
     crate::application::images::MAX_MANUAL_ITEM_IMAGE_BYTES as usize * 4 / 3 + 256 * 1024;
 
+/// Transport limit for Emby Base64 subtitle uploads (`POST /Videos/{Id}/Subtitles`), sized for
+/// the 4/3 Base64 expansion over `MAX_SUBTITLE_BYTES` plus JSON envelope and line-wrap overhead.
+const EMBY_SUBTITLE_UPLOAD_BODY_BYTES: usize =
+    lux_plugin_protocol::MAX_SUBTITLE_BYTES * 4 / 3 + 256 * 1024;
+
 struct EmbyRouteBuilder {
     router: Router<ReadyAppState>,
     path_templates: Vec<String>,
@@ -59,6 +64,9 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
     let (public_routes, public_path_templates) = EmbyRouteBuilder::new()
         .route("/System/Info/Public", get(emby_public_system_info))
         .route("/System/Ping", get(emby_ping).post(emby_ping))
+        .route("/Branding/Configuration", get(emby_branding_configuration))
+        .route("/Branding/Css", get(emby_branding_css))
+        .route("/Branding/Css.css", get(emby_branding_css))
         .route("/Users/Public", get(emby_public_users))
         .route("/Auth/Keys", get(emby_auth_keys))
         .route("/Users/AuthenticateByName", post(emby_authenticate))
@@ -69,6 +77,23 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .finish();
     let (routes, path_templates) = EmbyRouteBuilder::new()
         .route("/System/Info", get(emby_system_info))
+        .route("/System/Endpoint", get(emby_system_endpoint))
+        .route(
+            "/Playback/BitrateTest",
+            get(emby_bitrate_test).head(emby_bitrate_test),
+        )
+        .route("/Devices", get(emby_devices).delete(emby_delete_device))
+        .route("/Devices/Info", get(emby_device_info))
+        .route("/Devices/Delete", post(emby_delete_device))
+        .route("/Localization/Cultures", get(emby_localization_cultures))
+        .route("/Localization/Countries", get(emby_localization_countries))
+        .route(
+            "/Localization/ParentalRatings",
+            get(emby_localization_parental_ratings),
+        )
+        .route("/Localization/Options", get(emby_localization_options))
+        .route("/FallbackFont/Fonts", get(emby_fallback_fonts))
+        .route("/FallbackFont/Fonts/{name}", get(emby_fallback_font_file))
         .route(
             "/DisplayPreferences/{display_preferences_id}",
             get(emby_display_preferences)
@@ -145,12 +170,19 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
                 .layer(DefaultBodyLimit::max(MAX_USER_AVATAR_BYTES as usize)),
         )
         .route("/Users/{user_id}/Views", get(emby_user_views))
+        .route("/Users/{user_id}/Suggestions", get(emby_user_suggestions))
         .route("/Users/{user_id}/Items/Root", get(emby_user_root))
         .route("/Users/{user_id}/Items/Resume", get(emby_user_resume))
         .route("/Users/{user_id}/Items/Latest", get(emby_user_latest))
         .route("/Users/{user_id}/Items/NextUp", get(emby_user_next_up))
         .route("/Users/{user_id}/Items", get(emby_user_items))
         .route("/Users/{user_id}/Items/{item_id}", get(emby_user_item))
+        .route(
+            "/Users/{user_id}/Items/{item_id}/UserData",
+            get(emby_get_user_item_data)
+                .post(emby_update_user_item_data)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/Users/{user_id}/Items/{item_id}/SpecialFeatures",
             get(emby_item_special_features),
@@ -171,10 +203,13 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
             "/Persons/{person_id}/Images/{image_type}/{image_index}",
             get(emby_person_image_at_index).head(emby_person_image_at_index),
         )
+        .route("/Movies/Recommendations", get(emby_movies_recommendations))
         .route("/Shows/NextUp", get(emby_shows_next_up))
+        .route("/Shows/Upcoming", get(emby_shows_upcoming))
         .route("/Shows/{series_id}/Seasons", get(emby_show_seasons))
         .route("/Shows/{series_id}/Episodes", get(emby_show_episodes))
         .route("/Items", get(emby_items))
+        .route("/Items/Latest", get(emby_items_latest))
         .route("/Items/Counts", get(emby_items_counts))
         .route("/Items/Filters", get(emby_items_filters))
         .route("/Items/Filters2", get(emby_items_filters2))
@@ -214,6 +249,10 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
             "/Items/{item_id}/RemoteImages/Download",
             post(emby_remote_image_download)
                 .layer(DefaultBodyLimit::max(EMBY_REMOTE_SEARCH_BODY_BYTES)),
+        )
+        .route(
+            "/Items/{item_id}/RemoteSearch/Subtitles/{subtitle_key}",
+            get(emby_remote_search_subtitles).post(emby_download_remote_subtitle),
         )
         .route(
             "/Items/{item_id}/Images/{image_type}/{image_index}/Delete",
@@ -260,6 +299,11 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
             get(emby_video_additional_parts),
         )
         .route(
+            "/Videos/{item_id}/Subtitles",
+            post(emby_upload_video_subtitle)
+                .layer(DefaultBodyLimit::max(EMBY_SUBTITLE_UPLOAD_BODY_BYTES)),
+        )
+        .route(
             "/Videos/{item_id}/{media_source_id}/Subtitles/{stream_index}/Stream",
             get(emby_subtitle_with_source).head(emby_subtitle_with_source),
         )
@@ -274,6 +318,11 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route(
             "/Items/{item_id}/Subtitles/{stream_index}/Stream",
             get(emby_subtitle_without_source).head(emby_subtitle_without_source),
+        )
+        .route(
+            "/Items/{item_id}/Subtitles/{stream_index}/Stream.{format}",
+            get(emby_subtitle_without_source_and_format)
+                .head(emby_subtitle_without_source_and_format),
         )
         .route(
             "/Videos/{item_id}/stream",
@@ -326,6 +375,10 @@ pub(super) fn api_routes() -> (Router<ReadyAppState>, Vec<String>) {
         .route(
             "/Sessions/{session_id}/Playing/Stop",
             post(emby_stop_session),
+        )
+        .route(
+            "/Sessions/{session_id}/Message",
+            post(emby_session_message).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/Users/{user_id}/Items/{item_id}/HideFromResume",

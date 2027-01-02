@@ -929,6 +929,38 @@ impl UserStore {
             .map_err(UserStoreError::Storage)
     }
 
+    pub(crate) async fn list_admin_devices_page(
+        &self,
+        user_id_filter: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<crate::storage::StoredAdminDevice>, i64), UserStoreError> {
+        self.database
+            .list_all_devices_page(user_id_filter, offset, limit)
+            .await
+            .map_err(UserStoreError::Storage)
+    }
+
+    pub(crate) async fn find_admin_device_by_id(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<crate::storage::StoredAdminDevice>, UserStoreError> {
+        self.database
+            .find_admin_device_by_id(device_id)
+            .await
+            .map_err(UserStoreError::Storage)
+    }
+
+    pub(crate) async fn delete_device_and_revoke_tokens(
+        &self,
+        device_id: &str,
+    ) -> Result<bool, UserStoreError> {
+        self.database
+            .delete_device_and_revoke_tokens(device_id)
+            .await
+            .map_err(UserStoreError::Storage)
+    }
+
     async fn find_stored_emby_authentication_target(
         &self,
         username: &str,

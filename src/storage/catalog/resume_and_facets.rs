@@ -844,6 +844,62 @@ impl Database {
         Ok(prefixes)
     }
 
+    /// Upcoming unplayed episodes whose ISO `premiere_date` is strictly after `after_iso_date`
+    /// (`YYYY-MM-DD`, UTC), ordered soonest first.
+    pub(crate) async fn list_upcoming_episode_ids(
+        &self,
+        filter: &CatalogFilterQuery<'_>,
+        after_iso_date: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<String>, i64), StorageError> {
+        if filter.library_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let (where_clause, filter_binds) = catalog_filter_where_clause(filter);
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             {where_clause}
+               AND NULLIF(TRIM(mi.premiere_date), '') IS NOT NULL
+               AND SUBSTR(TRIM(mi.premiere_date), 1, 10) > ?"
+        );
+        let mut count_query = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
+        count_query = bind_catalog_values(count_query, filter_binds.iter().copied());
+        let total = count_query
+            .bind(after_iso_date)
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        if total <= 0 || offset >= total {
+            return Ok((Vec::new(), total.max(0)));
+        }
+        let page_sql = format!(
+            "SELECT mi.id
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             {where_clause}
+               AND NULLIF(TRIM(mi.premiere_date), '') IS NOT NULL
+               AND SUBSTR(TRIM(mi.premiere_date), 1, 10) > ?
+             ORDER BY SUBSTR(TRIM(mi.premiere_date), 1, 10) ASC,
+                      COALESCE(mi.season_number, 0) ASC,
+                      COALESCE(mi.episode_number, 0) ASC,
+                      mi.id ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut page_query = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(page_sql));
+        page_query = bind_catalog_values(page_query, filter_binds.iter().copied());
+        let ids = page_query
+            .bind(after_iso_date)
+            .bind(limit.clamp(1, 1000))
+            .bind(offset.max(0))
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        Ok((ids, total))
+    }
+
     /// Distinct production years of the items the filter can see (newest first) with item
     /// counts, in the same shape as [`Self::list_catalog_facets`].
     pub(crate) async fn list_catalog_years(

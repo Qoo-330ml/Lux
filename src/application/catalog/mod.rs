@@ -1644,6 +1644,24 @@ impl CatalogService {
         Ok(())
     }
 
+    pub(crate) async fn update_user_item_data(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        patch: crate::storage::UserItemDataPatch,
+    ) -> Result<(), StorageError> {
+        let sync_played = patch.is_played.is_some();
+        self.database
+            .update_user_item_data(user_id, item_id, patch)
+            .await?;
+        if sync_played {
+            self.database
+                .sync_played_container_states(user_id, item_id)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn find_media_item_metadata(
         &self,
         item_id: &str,

@@ -47,7 +47,7 @@ pub(in super::super) async fn emby_user_resume(
 pub(in super::super) async fn emby_user_latest(
     headers: HeaderMap,
     Path(user_id): Path<String>,
-    Query(mut query): Query<EmbyItemsQuery>,
+    Query(query): Query<EmbyItemsQuery>,
     State(state): State<ReadyAppState>,
 ) -> Response {
     let auth_principal =
@@ -60,9 +60,39 @@ pub(in super::super) async fn emby_user_latest(
             Ok(principal) => principal,
             Err(status) => return status.into_response(),
         };
+    emby_latest_for_principal(&state, &auth_principal, principal, query).await
+}
+
+pub(in super::super) async fn emby_items_latest(
+    headers: HeaderMap,
+    Query(query): Query<EmbyItemsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    emby_latest_for_principal(&state, &auth_principal, principal, query).await
+}
+
+async fn emby_latest_for_principal(
+    state: &ReadyAppState,
+    auth_principal: &crate::auth::users::AuthenticationPrincipal,
+    principal: AccessPrincipal,
+    mut query: EmbyItemsQuery,
+) -> Response {
+    let user_id = principal.user_id_string();
     let group_items = query.group_items.unwrap_or(true);
     let parent_is_library = match query.parent_id.as_deref() {
-        Some(parent_id) => emby_parent_is_library(&state, parent_id).await,
+        Some(parent_id) => emby_parent_is_library(state, parent_id).await,
         None => false,
     };
     if group_items
@@ -73,20 +103,20 @@ pub(in super::super) async fn emby_user_latest(
     }
     query.sort_by = Some("DateCreated".to_owned());
     query.sort_order = Some("Descending".to_owned());
-    let (page, _) = match emby_catalog_page_from_query(&state, principal, &query).await {
+    let (page, _) = match emby_catalog_page_from_query(state, principal, &query).await {
         Ok(result) => result,
         Err(status) => return status.into_response(),
     };
     if group_items && emby_latest_groups_children(&query) {
         let (grouped_page, group_counts) =
-            match emby_group_latest_page(&state, principal, std::sync::Arc::unwrap_or_clone(page))
+            match emby_group_latest_page(state, principal, std::sync::Arc::unwrap_or_clone(page))
                 .await
             {
                 Ok(result) => result,
                 Err(status) => return status.into_response(),
             };
         let ctx = match load_emby_catalog_batch_context(
-            &state,
+            state,
             &user_id,
             &grouped_page.items,
             query.fields.as_deref(),
@@ -112,7 +142,7 @@ pub(in super::super) async fn emby_user_latest(
         .into_response();
     }
     let ctx = match load_emby_catalog_batch_context(
-        &state,
+        state,
         &user_id,
         &page.items,
         query.fields.as_deref(),
@@ -2140,4 +2170,436 @@ pub(in super::super) fn emby_catalog_error_status(error: CatalogError) -> Status
         CatalogError::AccessDenied => StatusCode::FORBIDDEN,
         CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbySuggestionsQuery {
+    #[serde(flatten)]
+    auth: EmbyTokenQuery,
+    #[serde(rename = "MediaType", alias = "mediaType", default)]
+    media_type: Option<String>,
+    #[serde(rename = "Type", alias = "type", default)]
+    item_type: Option<String>,
+    #[serde(
+        rename = "StartIndex",
+        alias = "startIndex",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    start_index: Option<i64>,
+    #[serde(
+        rename = "Limit",
+        alias = "limit",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    limit: Option<i64>,
+    #[serde(rename = "Fields", alias = "fields", default)]
+    fields: Option<String>,
+}
+
+fn emby_suggestions_accept_video(media_type: Option<&str>) -> bool {
+    let Some(raw) = media_type.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    raw.split(',')
+        .map(str::trim)
+        .any(|value| value.eq_ignore_ascii_case("video"))
+}
+
+fn emby_suggestion_item_types(item_type: Option<&str>) -> Vec<String> {
+    let Some(raw) = item_type.map(str::trim).filter(|value| !value.is_empty()) else {
+        return vec!["MOVIE".to_owned(), "SERIES".to_owned()];
+    };
+    let mut out = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+        let mapped = match token.to_ascii_lowercase().as_str() {
+            "movie" => Some("MOVIE"),
+            "series" => Some("SERIES"),
+            "episode" => Some("EPISODE"),
+            "video" => Some("VIDEO"),
+            _ => None,
+        };
+        if let Some(kind) = mapped
+            && !out.iter().any(|existing| existing == kind)
+        {
+            out.push(kind.to_owned());
+        }
+    }
+    out
+}
+
+/// `GET /Users/{user_id}/Suggestions`: personalized suggestions backed by Lux's cached daily
+/// recommendation carousel with a bounded rating/recency catalog fallback.
+pub(in super::super) async fn emby_user_suggestions(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbySuggestionsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, Some(&user_id)).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let start_index = match query.start_index {
+        None => 0,
+        Some(value) if value >= 0 => value,
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let limit = match query.limit {
+        None | Some(0) => 20,
+        Some(value) if (1..=EMBY_MAX_PAGE_LIMIT).contains(&value) => value.min(100),
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if !emby_suggestions_accept_video(query.media_type.as_deref()) {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": start_index,
+        }))
+        .into_response();
+    }
+    let allowed_types = emby_suggestion_item_types(query.item_type.as_deref());
+    if allowed_types.is_empty() {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": start_index,
+        }))
+        .into_response();
+    }
+    let library_ids = match state.access().accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if library_ids.is_empty() {
+        return Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": start_index,
+        }))
+        .into_response();
+    }
+    let mut candidates = match state.home().carousel(principal, library_ids).await {
+        Ok(items) => items
+            .into_iter()
+            .filter(|item| allowed_types.iter().any(|kind| kind == &item.item_type))
+            .collect::<Vec<_>>(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let needed = (start_index as usize).saturating_add(limit as usize);
+    if candidates.len() < needed {
+        let mut seen = candidates
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<HashSet<_>>();
+        let filter = CatalogFilter {
+            item_types: allowed_types,
+            sort_by: CatalogSort::Rating,
+            descending: true,
+            ..CatalogFilter::default()
+        };
+        match state
+            .catalog()
+            .list_all_items_filtered(principal, &filter, 0, (needed.min(100) as i64).max(limit))
+            .await
+        {
+            Ok(fallback_page) => {
+                for item in fallback_page.items {
+                    if seen.insert(item.id.clone()) {
+                        candidates.push(item);
+                    }
+                }
+            }
+            Err(error) => return emby_catalog_error_status(error).into_response(),
+        }
+    }
+    let total = candidates.len() as i64;
+    let slice = candidates
+        .into_iter()
+        .skip(start_index as usize)
+        .take(limit as usize)
+        .collect::<Vec<_>>();
+    let page = CatalogPage::new(slice, total, start_index, limit);
+    let items = match emby_catalog_items_for_user_with_preferred_source(
+        &state,
+        &principal.user_id_string(),
+        &page,
+        query.fields.as_deref(),
+        auth_principal.can_download(),
+        auth_principal.can_manage_server(),
+        None,
+    )
+    .await
+    {
+        Ok(items) => items,
+        Err(status) => return status.into_response(),
+    };
+    Json(json!({
+        "Items": items,
+        "TotalRecordCount": total,
+        "StartIndex": start_index,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyMovieRecommendationsQuery {
+    #[serde(flatten)]
+    auth: EmbyTokenQuery,
+    #[serde(rename = "UserId", alias = "userId", alias = "userid", default)]
+    user_id: Option<String>,
+    #[serde(rename = "ParentId", alias = "parentId", default)]
+    parent_id: Option<String>,
+    #[serde(
+        rename = "CategoryLimit",
+        alias = "categoryLimit",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    category_limit: Option<i64>,
+    #[serde(
+        rename = "ItemLimit",
+        alias = "itemLimit",
+        default,
+        deserialize_with = "deserialize_optional_i64"
+    )]
+    item_limit: Option<i64>,
+    #[serde(rename = "Fields", alias = "fields", default)]
+    fields: Option<String>,
+}
+
+/// `GET /Movies/Recommendations`: returns bounded Emby `RecommendationDto[]` groups seeded from
+/// the user's liked or recently played movies and expanded via Lux's genre-similarity query.
+pub(in super::super) async fn emby_movies_recommendations(
+    headers: HeaderMap,
+    Query(query): Query<EmbyMovieRecommendationsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let category_limit = match query.category_limit {
+        None | Some(0) => 5,
+        Some(value) if value < 0 => return StatusCode::BAD_REQUEST.into_response(),
+        Some(value) => value.min(8),
+    };
+    let item_limit = match query.item_limit {
+        None | Some(0) => 8,
+        Some(value) if value < 0 => return StatusCode::BAD_REQUEST.into_response(),
+        Some(value) => value.min(20),
+    };
+    let library_id = query
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(emby_internal_id);
+    let favorite_filter = CatalogFilter {
+        item_types: vec!["MOVIE".to_owned()],
+        is_favorite: Some(true),
+        sort_by: CatalogSort::DateCreated,
+        descending: true,
+        ..CatalogFilter::default()
+    };
+    let favorite_page = match match library_id.as_deref() {
+        Some(library_id) => {
+            state
+                .catalog()
+                .list_library_items_filtered(
+                    principal,
+                    library_id,
+                    &favorite_filter,
+                    0,
+                    category_limit,
+                )
+                .await
+        }
+        None => {
+            state
+                .catalog()
+                .list_all_items_filtered(principal, &favorite_filter, 0, category_limit)
+                .await
+        }
+    } {
+        Ok(page) => page,
+        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let mut seeds: Vec<(CatalogItem, &'static str)> = favorite_page
+        .items
+        .into_iter()
+        .map(|item| (item, "SimilarToLikedItem"))
+        .collect();
+    if (seeds.len() as i64) < category_limit {
+        let played_filter = CatalogFilter {
+            item_types: vec!["MOVIE".to_owned()],
+            is_played: Some(true),
+            sort_by: CatalogSort::DateCreated,
+            descending: true,
+            ..CatalogFilter::default()
+        };
+        let played_page = match match library_id.as_deref() {
+            Some(library_id) => {
+                state
+                    .catalog()
+                    .list_library_items_filtered(
+                        principal,
+                        library_id,
+                        &played_filter,
+                        0,
+                        category_limit,
+                    )
+                    .await
+            }
+            None => {
+                state
+                    .catalog()
+                    .list_all_items_filtered(principal, &played_filter, 0, category_limit)
+                    .await
+            }
+        } {
+            Ok(page) => page,
+            Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            Err(CatalogError::Storage(_)) => {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
+        let mut seen_ids = seeds
+            .iter()
+            .map(|(item, _)| item.id.clone())
+            .collect::<HashSet<_>>();
+        for item in played_page.items {
+            if (seeds.len() as i64) >= category_limit {
+                break;
+            }
+            if seen_ids.insert(item.id.clone()) {
+                seeds.push((item, "SimilarToRecentlyPlayed"));
+            }
+        }
+    }
+    let user_id_string = principal.user_id_string();
+    let mut categories = Vec::new();
+    for (seed, recommendation_type) in seeds {
+        let similar_page =
+            match similar_items_page(&state, principal, &seed.id, 0, item_limit).await {
+                Ok(Some(page)) => page,
+                Ok(None) => continue,
+                Err(CatalogError::Storage(_)) => {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => continue,
+            };
+        if similar_page.items.is_empty() {
+            continue;
+        }
+        let items = match emby_catalog_items_for_user_with_preferred_source(
+            &state,
+            &user_id_string,
+            &similar_page,
+            query.fields.as_deref(),
+            auth_principal.can_download(),
+            auth_principal.can_manage_server(),
+            None,
+        )
+        .await
+        {
+            Ok(items) => items,
+            Err(status) => return status.into_response(),
+        };
+        categories.push(json!({
+            "Items": items,
+            "RecommendationType": recommendation_type,
+            "BaselineItemName": seed.title,
+            "CategoryId": emby_public_id(&seed.id),
+        }));
+    }
+    Json(categories).into_response()
+}
+
+/// `GET /Shows/Upcoming`: lists visible unplayed episodes whose ISO `premiere_date` lies after
+/// today (UTC), scoped by optional `ParentId` and user ACL.
+pub(in super::super) async fn emby_shows_upcoming(
+    headers: HeaderMap,
+    Query(query): Query<EmbyItemsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let start_index = match query.start_index {
+        None => 0,
+        Some(value) if value >= 0 => value,
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let limit = match query.limit {
+        None | Some(0) => 50,
+        Some(value) if (1..=EMBY_MAX_PAGE_LIMIT).contains(&value) => value,
+        Some(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let library_id = query
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(emby_internal_id);
+    let page = match state
+        .catalog()
+        .list_upcoming_episodes(principal, library_id.as_deref(), start_index, limit)
+        .await
+    {
+        Ok(page) => page,
+        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let items = match emby_catalog_items_for_user_with_preferred_source(
+        &state,
+        &principal.user_id_string(),
+        &page,
+        query.fields.as_deref(),
+        auth_principal.can_download(),
+        auth_principal.can_manage_server(),
+        None,
+    )
+    .await
+    {
+        Ok(items) => items,
+        Err(status) => return status.into_response(),
+    };
+    Json(json!({
+        "Items": items,
+        "TotalRecordCount": page.total,
+        "StartIndex": start_index,
+    }))
+    .into_response()
 }

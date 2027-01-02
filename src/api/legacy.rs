@@ -156,6 +156,12 @@ use emby_catalog::*;
 #[path = "emby_filter_metadata.rs"]
 mod emby_filter_metadata;
 use emby_filter_metadata::*;
+#[path = "emby_p1_system.rs"]
+mod emby_p1_system;
+use emby_p1_system::*;
+#[path = "emby_p1_subtitles.rs"]
+mod emby_p1_subtitles;
+use emby_p1_subtitles::*;
 #[path = "playback.rs"]
 mod playback;
 use playback::*;

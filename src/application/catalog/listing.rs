@@ -1128,6 +1128,69 @@ impl CatalogService {
         Ok(self.database.list_catalog_prefixes(&query).await?)
     }
 
+    /// Lists visible unplayed episodes whose stored ISO `premiere_date` is strictly after today
+    /// (UTC `YYYY-MM-DD`), ordered soonest first.
+    pub(crate) async fn list_upcoming_episodes(
+        &self,
+        principal: AccessPrincipal,
+        library_id: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<CatalogPage, CatalogError> {
+        let library_ids = self
+            .library_scope_for_principal(principal, library_id)
+            .await?;
+        let user_id = principal.user_id_string();
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
+        let item_types = ["EPISODE".to_owned()];
+        let no_values: [String; 0] = [];
+        let query = CatalogFilterQuery {
+            library_ids: &library_ids,
+            user_id: &user_id,
+            item_types: &item_types,
+            excluded_item_types: &no_values,
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: &[],
+            genre_keys: &no_values,
+            studio_keys: &no_values,
+            is_played: Some(false),
+            is_favorite: None,
+            is_resumable: None,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            parent_id_scope: None,
+            content_restrictions: content_restrictions.as_ref(),
+            sort_by: StorageCatalogSort::PremiereDate,
+            descending: false,
+            offset,
+            limit,
+            include_total: true,
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let today_iso = format!(
+            "{:04}-{:02}-{:02}",
+            now.year(),
+            u8::from(now.month()),
+            now.day()
+        );
+        let (ids, total) = self
+            .database
+            .list_upcoming_episode_ids(&query, &today_iso, offset, limit)
+            .await?;
+        if ids.is_empty() {
+            return Ok(CatalogPage::new(Vec::new(), total, offset, limit));
+        }
+        let mut by_id = self.find_items(principal, &ids).await?;
+        let items = ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect::<Vec<_>>();
+        Ok(CatalogPage::new(items, total, offset, limit))
+    }
+
     /// Same-type items that share at least one stored genre with `item_id`, most shared genres
     /// first and then by title.
     ///

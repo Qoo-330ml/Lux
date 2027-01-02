@@ -20,7 +20,7 @@ use crate::api::websocket::{
 };
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 /// How long a graceful shutdown waits for the open connections to finish closing.
@@ -28,6 +28,113 @@ pub(crate) const EMBY_WEBSOCKET_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::fro
 
 /// The reply to `KeepAlive`.
 const KEEP_ALIVE_REPLY: &str = r#"{"MessageType":"KeepAlive"}"#;
+
+/// Bounded per-connection outbound queue for server-initiated Emby messages (e.g.
+/// `POST /Sessions/{Id}/Message` -> `GeneralCommand: DisplayMessage`).
+const EMBY_WS_OUTBOUND_QUEUE_CAPACITY: usize = 8;
+const EMBY_WS_MAX_REGISTRY_ENTRIES: usize = 256;
+
+struct EmbyWsOutboundEntry {
+    server_id: String,
+    user_id: String,
+    device_id: Option<String>,
+    sender: mpsc::Sender<String>,
+}
+
+static EMBY_WS_OUTBOUND_REGISTRY: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<u64, EmbyWsOutboundEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static EMBY_WS_NEXT_CONNECTION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct EmbyWsOutboundGuard {
+    id: u64,
+}
+
+impl Drop for EmbyWsOutboundGuard {
+    fn drop(&mut self) {
+        let mut registry = EMBY_WS_OUTBOUND_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.remove(&self.id);
+    }
+}
+
+fn register_emby_ws_outbound(
+    server_id: String,
+    user_id: String,
+    device_id: Option<String>,
+) -> Option<(mpsc::Receiver<String>, EmbyWsOutboundGuard)> {
+    let mut registry = EMBY_WS_OUTBOUND_REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.len() >= EMBY_WS_MAX_REGISTRY_ENTRIES {
+        registry.retain(|_, entry| !entry.sender.is_closed());
+        if registry.len() >= EMBY_WS_MAX_REGISTRY_ENTRIES {
+            return None;
+        }
+    }
+    let id = EMBY_WS_NEXT_CONNECTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel(EMBY_WS_OUTBOUND_QUEUE_CAPACITY);
+    registry.insert(
+        id,
+        EmbyWsOutboundEntry {
+            server_id,
+            user_id,
+            device_id,
+            sender: tx,
+        },
+    );
+    Some((rx, EmbyWsOutboundGuard { id }))
+}
+
+/// Non-blocking, bounded delivery of an Emby WebSocket text frame to matching live connections on
+/// `server_id`. Returns the number of connections that accepted the frame.
+pub(super) fn deliver_emby_session_message(
+    server_id: &str,
+    user_id: Option<&str>,
+    device_id: Option<&str>,
+    payload: &str,
+) -> usize {
+    let targets: Vec<mpsc::Sender<String>> = {
+        let registry = EMBY_WS_OUTBOUND_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .values()
+            .filter(|entry| {
+                if entry.server_id != server_id {
+                    return false;
+                }
+                if let Some(target_user) = user_id
+                    && entry.user_id != target_user
+                {
+                    return false;
+                }
+                if let Some(target_device) = device_id
+                    && entry.device_id.as_deref() != Some(target_device)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|entry| entry.sender.clone())
+            .collect()
+    };
+    let mut delivered = 0usize;
+    for sender in targets {
+        if sender.try_send(payload.to_owned()).is_ok() {
+            delivered += 1;
+        }
+    }
+    delivered
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct EmbyWebsocketQuery {
+    #[serde(rename = "deviceId", alias = "DeviceId", default)]
+    device_id: Option<String>,
+}
 
 /// Resource limits of the endpoint, taken from the shared `WebsocketLimits` (ADR-054 D9).
 ///
@@ -51,6 +158,7 @@ impl CoreState {
 pub(super) async fn emby_websocket(
     State(state): State<ReadyAppState>,
     headers: HeaderMap,
+    Query(ws_query): Query<EmbyWebsocketQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // A shutting-down process must not complete a new handshake, exactly like `/api/v1/ws`: the
@@ -80,6 +188,27 @@ pub(super) async fn emby_websocket(
     };
     let limits = connections.limits().clone();
     let shutdown = state.emby_websocket_shutdown().subscribe();
+    let header_device = emby_device_info_from_headers(&headers);
+    let mut device_id = ws_query
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let id = header_device.device_id.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        });
+    if device_id.is_none()
+        && let Some(token) = emby_token_from_headers(&headers)
+        && let Ok(Some(device)) = state.emby_auth().device_info(&token).await
+    {
+        let id = device.device_id.trim();
+        if !id.is_empty() {
+            device_id = Some(id.to_owned());
+        }
+    }
+    let outbound = register_emby_ws_outbound(state.server_id.clone(), user_key.clone(), device_id);
     // The token selection already happened in `normalize_credentials`; the normalized header is
     // what the per-push revalidation reads. `query.api_key` stays empty because the middleware
     // removed the credential from the query string.
@@ -96,6 +225,7 @@ pub(super) async fn emby_websocket(
         limits: limits.clone(),
         shutdown,
         permit,
+        outbound,
     };
     tracing::debug!(user = %user_key, "emby websocket connection accepted");
     ws.max_message_size(limits.max_message_bytes)
@@ -118,6 +248,7 @@ struct ConnectionContext {
     limits: EmbyWebsocketLimits,
     shutdown: watch::Receiver<bool>,
     permit: WebsocketPermit,
+    outbound: Option<(mpsc::Receiver<String>, EmbyWsOutboundGuard)>,
 }
 
 /// One active push plan: the next push and the interval between pushes.
@@ -185,6 +316,7 @@ impl StreamState {
 
 enum Wake {
     Inbound(Option<Result<Message, axum::Error>>),
+    Outbound(Option<String>),
     Timer,
     Shutdown,
 }
@@ -261,7 +393,12 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
         limits,
         mut shutdown,
         permit,
+        outbound,
     } = context;
+    let (mut outbound_rx, outbound_guard) = match outbound {
+        Some((rx, guard)) => (Some(rx), Some(guard)),
+        None => (None, None),
+    };
     let mut sessions = StreamState::new(limits.min_interval);
     let mut tasks = StreamState::new(limits.min_interval);
     let mut idle_deadline = Instant::now() + limits.idle_timeout;
@@ -436,10 +573,39 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
                 }
             }
             message = socket.recv() => Wake::Inbound(message),
+            outbound_payload = async {
+                match outbound_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => Wake::Outbound(outbound_payload),
             () = tokio::time::sleep_until(next_wake) => Wake::Timer,
         };
         match wake {
             Wake::Shutdown => break Some(utf8_close(CLOSE_GOING_AWAY, "server shutting down")),
+            Wake::Outbound(Some(payload)) => {
+                if payload_fits(&payload, &limits) {
+                    if !send_bounded(
+                        &mut socket,
+                        Message::Text(payload.into()),
+                        limits.send_timeout,
+                    )
+                    .await
+                    {
+                        break None;
+                    }
+                } else {
+                    warn_document_too_large(
+                        &mut last_document_warning,
+                        Instant::now(),
+                        &limits,
+                        payload.len(),
+                    );
+                }
+            }
+            Wake::Outbound(None) => {
+                outbound_rx = None;
+            }
             // The peer went away, or the frame stream is already broken (protocol error, the
             // message size limit, transport); tungstenite queued its own close, so nothing more
             // can be sent on this socket.
@@ -487,7 +653,8 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
         )
         .await;
     }
-    // Releases the connection budget; must happen after the close frame was written.
+    // Releases the connection budget and outbound registry entry after the close frame was written.
+    drop(outbound_guard);
     drop(permit);
     tracing::debug!("emby websocket connection closed");
 }

@@ -32,11 +32,13 @@ pub(super) fn is_catalog_aggregation_path(path: &str) -> bool {
             | ["api", "v1", "items", _, "similar"]
             | ["api", "v1", "collections", _]
             | ["Users", _, "Items"]
+            | ["Users", _, "Suggestions"]
             | ["Users", _, "Items", "Root" | "Resume" | "Latest" | "NextUp"]
-            | ["Shows", "NextUp"]
+            | ["Movies", "Recommendations"]
+            | ["Shows", "NextUp" | "Upcoming"]
             | ["Shows", _, "Seasons" | "Episodes"]
             | ["Items"]
-            | ["Items", "Counts"]
+            | ["Items", "Counts" | "Latest"]
             | ["Items", "Root"]
             | ["Items", "Filters" | "Filters2" | "Prefixes"]
             | ["Search", "Hints"]
@@ -395,6 +397,15 @@ pub(super) fn is_emby_additional_parts_path(path: &str) -> bool {
         && segments.next().is_none()
 }
 
+pub(super) fn is_emby_video_subtitles_upload_path(path: &str) -> bool {
+    let path = emby_path_without_prefix(path);
+    let mut segments = path.split('/');
+    matches!(segments.next(), Some("Videos" | "videos"))
+        && segments.next().is_some_and(|segment| !segment.is_empty())
+        && segments.next() == Some("Subtitles")
+        && segments.next().is_none()
+}
+
 pub(super) fn is_registered_emby_video_path(path: &str) -> bool {
     emby_media_stream_item_id(path).is_some()
         || is_emby_subtitle_path(path)
@@ -402,6 +413,7 @@ pub(super) fn is_registered_emby_video_path(path: &str) -> bool {
         || is_emby_transcoding_path(path)
         || is_emby_active_encodings_path(path)
         || is_emby_additional_parts_path(path)
+        || is_emby_video_subtitles_upload_path(path)
 }
 
 fn emby_authorization_token_str(value: &str) -> Option<&str> {

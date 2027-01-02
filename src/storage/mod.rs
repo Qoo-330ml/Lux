@@ -925,7 +925,7 @@ pub(crate) use repository::{
     ReconciliationBatchCommitResult, ResumeItemsQuery, ResumePointerQuery, ResumeThresholds,
     SEARCH_OUTBOX, SEARCH_REINDEX_CONSUMER, ScanFingerprintMigrationCommit,
     ScanManifestRemovalCandidateQuery, SelectedMetadataUpdate, StoredAccessTokenDevice,
-    StoredActivityEvent, StoredAdminUserListItem, StoredCanonicalPerson,
+    StoredActivityEvent, StoredAdminDevice, StoredAdminUserListItem, StoredCanonicalPerson,
     StoredCanonicalPersonMatch, StoredCanonicalPersonMerge, StoredCatalogDetail,
     StoredCatalogImageTag, StoredCatalogItemCounts, StoredCatalogRow, StoredChapterDetectionItem,
     StoredChapterDetectionJob, StoredChapterDetectionSource, StoredChapterDetectionSourceState,
@@ -976,9 +976,10 @@ pub(crate) use repository::{
     UserAccessBlacklistRuleScope, UserAccessSnapshot, UserAccountPreferences,
     UserAccountPreferencesCasResult, UserActivityEventQuery, UserContentRestrictions,
     UserContentRestrictionsCasResult, UserDevicePageQuery, UserInvitationCreateResult,
-    UserInvitationPage, UserInvitationResendResult, UserInvitationStatus, WatchHistoryQuery,
-    WebPlaybackEventClaim, WebPlaybackTranscodingDetails, is_lite_manifest_discovery,
-    movie_parent_folder_identity, playback_reached_played_threshold, recommendation_batch_key_at,
+    UserInvitationPage, UserInvitationResendResult, UserInvitationStatus, UserItemDataPatch,
+    WatchHistoryQuery, WebPlaybackEventClaim, WebPlaybackTranscodingDetails,
+    is_lite_manifest_discovery, movie_parent_folder_identity, playback_reached_played_threshold,
+    recommendation_batch_key_at,
 };
 
 #[cfg(test)]

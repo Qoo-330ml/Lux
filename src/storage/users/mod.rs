@@ -269,6 +269,32 @@ impl UserDeviceRow {
     }
 }
 
+/// Typed projection of one server-wide `user_devices` row joined with its owner.
+#[derive(sqlx::FromRow)]
+struct AdminDeviceRow {
+    device_id: String,
+    user_id: String,
+    user_display_name: String,
+    device_name: Option<String>,
+    client_name: String,
+    client_version: Option<String>,
+    last_seen_at: i64,
+}
+
+impl AdminDeviceRow {
+    fn into_device(self) -> StoredAdminDevice {
+        StoredAdminDevice {
+            device_id: self.device_id,
+            user_id: self.user_id,
+            user_display_name: self.user_display_name,
+            device_name: self.device_name,
+            client_name: self.client_name,
+            client_version: self.client_version,
+            last_seen_at: self.last_seen_at,
+        }
+    }
+}
+
 /// Typed projection of one `user_access_blacklist_rules` row.
 ///
 /// The enabled flag stays an integer in both backends and is converted by

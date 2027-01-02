@@ -132,6 +132,139 @@ impl Database {
         Ok((devices, total_count))
     }
 
+    pub(crate) async fn list_all_devices_page(
+        &self,
+        user_id_filter: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<StoredAdminDevice>, i64), StorageError> {
+        let limit = limit.clamp(1, 200);
+        let offset = offset.max(0);
+        let total_count = match user_id_filter {
+            Some(user_id) => self
+                .query_scalar::<i64>(
+                    "SELECT COUNT(*) AS total_count FROM user_devices WHERE user_id = ?",
+                )
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?,
+            None => self
+                .query_scalar::<i64>("SELECT COUNT(*) AS total_count FROM user_devices")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?,
+        };
+        let rows = match user_id_filter {
+            Some(user_id) => self
+                .query_as::<AdminDeviceRow>(
+                    "SELECT ud.device_id, ud.user_id,
+                            COALESCE(NULLIF(u.display_name, ''), u.username_normalized) AS user_display_name,
+                            ud.device_name, ud.client_name,
+                            ud.client_version, ud.last_seen_at
+                     FROM user_devices ud
+                     JOIN users u ON u.id = ud.user_id
+                     WHERE ud.user_id = ?
+                     ORDER BY ud.last_seen_at DESC, ud.device_id ASC, ud.user_id ASC
+                     LIMIT ? OFFSET ?",
+                )
+                .bind(user_id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?,
+            None => self
+                .query_as::<AdminDeviceRow>(
+                    "SELECT ud.device_id, ud.user_id,
+                            COALESCE(NULLIF(u.display_name, ''), u.username_normalized) AS user_display_name,
+                            ud.device_name, ud.client_name,
+                            ud.client_version, ud.last_seen_at
+                     FROM user_devices ud
+                     JOIN users u ON u.id = ud.user_id
+                     ORDER BY ud.last_seen_at DESC, ud.device_id ASC, ud.user_id ASC
+                     LIMIT ? OFFSET ?",
+                )
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(self.sqlx_err())?,
+        };
+        Ok((
+            rows.into_iter().map(AdminDeviceRow::into_device).collect(),
+            total_count,
+        ))
+    }
+
+    pub(crate) async fn find_admin_device_by_id(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<StoredAdminDevice>, StorageError> {
+        self.query_as::<AdminDeviceRow>(
+            "SELECT ud.device_id, ud.user_id,
+                    COALESCE(NULLIF(u.display_name, ''), u.username_normalized) AS user_display_name,
+                    ud.device_name, ud.client_name,
+                    ud.client_version, ud.last_seen_at
+             FROM user_devices ud
+             JOIN users u ON u.id = ud.user_id
+             WHERE ud.device_id = ?
+             ORDER BY ud.last_seen_at DESC, ud.user_id ASC
+             LIMIT 1",
+        )
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map(|row| row.map(AdminDeviceRow::into_device))
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn delete_device_and_revoke_tokens(
+        &self,
+        device_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let revoked_tokens = self
+            .query(
+                "UPDATE access_tokens
+                 SET revoked_at = unixepoch(), updated_at = unixepoch()
+                 WHERE device_id = ? AND revoked_at IS NULL",
+            )
+            .bind(device_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
+        let revoked_sessions = self
+            .query(
+                "UPDATE web_sessions
+                 SET revoked_at = unixepoch(), updated_at = unixepoch()
+                 WHERE device_id = ? AND revoked_at IS NULL",
+            )
+            .bind(device_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
+        let deleted_devices = self
+            .query("DELETE FROM user_devices WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?
+            .rows_affected();
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        if revoked_tokens > 0 || revoked_sessions > 0 || deleted_devices > 0 {
+            self.auth_cache().invalidate_credentials();
+            if revoked_sessions > 0 {
+                self.auth_cache().invalidate_users();
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub(crate) async fn insert_user_access_blacklist_rule(
         &self,
         rule: NewUserAccessBlacklistRule<'_>,
@@ -1235,6 +1368,7 @@ impl Database {
     }
 }
 
+#[cfg(test)]
 impl Database {
     /// All enabled access rules that apply to `user_id` (including global rules), in one query.
     ///

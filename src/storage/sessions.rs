@@ -37,6 +37,27 @@ struct PlaySessionPointerRow {
     position_ticks: i64,
 }
 
+/// Partial update payload applied to `user_item_state` by Emby's generic `UserData` endpoint.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UserItemDataPatch {
+    pub(crate) is_played: Option<bool>,
+    pub(crate) is_favorite: Option<bool>,
+    pub(crate) position_ticks: Option<i64>,
+    pub(crate) play_count: Option<i64>,
+    pub(crate) last_played_at: Option<i64>,
+    pub(crate) hide_from_resume: Option<bool>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct EditableUserItemStateRow {
+    position_ticks: i64,
+    is_played: i64,
+    is_favorite: i64,
+    hide_from_resume: i64,
+    play_count: i64,
+    last_played_at: Option<i64>,
+}
+
 /// Row of the container-wide played aggregation read by
 /// [`Database::sync_played_container_states`].
 #[derive(Debug, sqlx::FromRow)]
@@ -511,6 +532,108 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    pub(crate) async fn update_user_item_data(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        patch: UserItemDataPatch,
+    ) -> Result<(), StorageError> {
+        if patch.is_played.is_none()
+            && patch.is_favorite.is_none()
+            && patch.position_ticks.is_none()
+            && patch.play_count.is_none()
+            && patch.last_played_at.is_none()
+            && patch.hide_from_resume.is_none()
+        {
+            return Ok(());
+        }
+        let refresh_next = patch.is_played.is_some()
+            || patch.position_ticks.is_some()
+            || patch.hide_from_resume.is_some();
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        let existing = self
+            .query_as::<EditableUserItemStateRow>(
+                "SELECT position_ticks, is_played, is_favorite, hide_from_resume,
+                        play_count, last_played_at
+                 FROM user_item_state
+                 WHERE user_id = ? AND item_id = ?",
+            )
+            .bind(user_id)
+            .bind(item_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+
+        let prev_position = existing.as_ref().map_or(0, |row| row.position_ticks);
+        let prev_played = existing.as_ref().is_some_and(|row| row.is_played != 0);
+        let prev_favorite = existing.as_ref().is_some_and(|row| row.is_favorite != 0);
+        let prev_hidden = existing
+            .as_ref()
+            .is_some_and(|row| row.hide_from_resume != 0);
+        let prev_play_count = existing.as_ref().map_or(0, |row| row.play_count);
+        let prev_last_played = existing.as_ref().and_then(|row| row.last_played_at);
+
+        let next_position = patch.position_ticks.unwrap_or(prev_position).max(0);
+        let next_played = patch.is_played.unwrap_or(prev_played);
+        let next_favorite = patch.is_favorite.unwrap_or(prev_favorite);
+        let next_hidden = patch.hide_from_resume.unwrap_or(prev_hidden);
+        let next_play_count = if let Some(play_count) = patch.play_count {
+            play_count.max(0)
+        } else if patch.is_played == Some(true) && !prev_played {
+            prev_play_count.saturating_add(1)
+        } else {
+            prev_play_count
+        };
+        let next_last_played = if let Some(last_played_at) = patch.last_played_at {
+            Some(last_played_at)
+        } else if patch.is_played == Some(true) {
+            Some(current_unix_timestamp())
+        } else {
+            prev_last_played
+        };
+
+        let changed = existing.is_none()
+            || next_position != prev_position
+            || next_played != prev_played
+            || next_favorite != prev_favorite
+            || next_hidden != prev_hidden
+            || next_play_count != prev_play_count
+            || next_last_played != prev_last_played;
+
+        if changed {
+            self.query(
+                "INSERT INTO user_item_state (
+                     user_id, item_id, position_ticks, is_played, is_favorite,
+                     hide_from_resume, play_count, last_played_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(user_id, item_id) DO UPDATE SET
+                     position_ticks = excluded.position_ticks,
+                     is_played = excluded.is_played,
+                     is_favorite = excluded.is_favorite,
+                     hide_from_resume = excluded.hide_from_resume,
+                     play_count = excluded.play_count,
+                     last_played_at = excluded.last_played_at,
+                     version = user_item_state.version + 1",
+            )
+            .bind(user_id)
+            .bind(item_id)
+            .bind(next_position)
+            .bind(database_flag(next_played))
+            .bind(database_flag(next_favorite))
+            .bind(database_flag(next_hidden))
+            .bind(next_play_count)
+            .bind(next_last_played)
+            .execute(&mut *transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            if refresh_next {
+                self.refresh_user_series_next_for_item_in(&mut transaction, user_id, item_id)
+                    .await?;
+            }
+        }
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
     /// Records one playback event and reports the state it changed.
     ///
     /// The session row, the user item state, the optional admission renewal, and the resume
@@ -888,6 +1011,10 @@ impl Database {
             .into_iter()
             .map(|row| (row.parent_id, row.is_played))
             .collect::<Vec<_>>();
+        if parent_states.is_empty() {
+            transaction.rollback().await.map_err(self.sqlx_err())?;
+            return Ok(());
+        }
 
         let values = std::iter::repeat_n("(?, ?, ?, CASE WHEN ? = 1 THEN 1 ELSE 0 END, CASE WHEN ? = 1 THEN unixepoch() ELSE NULL END)", parent_states.len())
             .collect::<Vec<_>>()
